@@ -370,10 +370,7 @@ fn test_list_cross_process_handles_for_pid_request_wire_format() {
         Request::ListCrossProcessHandlesForPid(ver) => {
             assert_eq!(ver, b"1".to_vec());
         }
-        other => panic!(
-            "expected ListCrossProcessHandlesForPid, got {:?}",
-            other
-        ),
+        other => panic!("expected ListCrossProcessHandlesForPid, got {:?}", other),
     }
 
     // Selector position: appended at the end of the Request union

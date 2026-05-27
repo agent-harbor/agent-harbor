@@ -140,30 +140,12 @@ fn test_list_cross_process_handles_returns_only_entries_for_caller_pid() {
     // Announce two entries for pid=10, one entry for pid=20.  Both
     // pid=10 entries refer to the same source fd_id (e.g. the same
     // file dup'd into the same target twice).
-    d.announce_cross_process_handle(
-        1,
-        10,
-        100,
-        std::ffi::OsString::from("/a"),
-        0,
-    )
-    .unwrap();
-    d.announce_cross_process_handle(
-        1,
-        10,
-        101,
-        std::ffi::OsString::from("/a"),
-        0,
-    )
-    .unwrap();
-    d.announce_cross_process_handle(
-        2,
-        20,
-        200,
-        std::ffi::OsString::from("/b"),
-        1,
-    )
-    .unwrap();
+    d.announce_cross_process_handle(1, 10, 100, std::ffi::OsString::from("/a"), 0)
+        .unwrap();
+    d.announce_cross_process_handle(1, 10, 101, std::ffi::OsString::from("/a"), 0)
+        .unwrap();
+    d.announce_cross_process_handle(2, 20, 200, std::ffi::OsString::from("/b"), 1)
+        .unwrap();
 
     let mut for_10 = d.list_cross_process_handles_for_pid(10);
     // Sort by handle for deterministic comparison.

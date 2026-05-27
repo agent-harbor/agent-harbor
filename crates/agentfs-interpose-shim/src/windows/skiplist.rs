@@ -347,7 +347,9 @@ mod tests {
         assert!(is_path_skipped(os(r"\Device\HarddiskVolume3").as_os_str()));
         assert!(is_path_skipped(os(r"\Device\KsecDD").as_os_str()));
         assert!(is_path_skipped(os(r"\Device\SrpDevice").as_os_str()));
-        assert!(is_path_skipped(os(r"\??\Device\HarddiskVolume3").as_os_str()));
+        assert!(is_path_skipped(
+            os(r"\??\Device\HarddiskVolume3").as_os_str()
+        ));
     }
 
     #[test]

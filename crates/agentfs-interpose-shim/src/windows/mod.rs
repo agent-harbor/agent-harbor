@@ -375,9 +375,8 @@ pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
         // only filesystem shape valid here.  Everything else under `\??\`
         // is an NT device alias.
         let bytes = p.as_bytes();
-        let is_drive_letter = bytes.len() >= 2
-            && (bytes[0].is_ascii_alphabetic())
-            && bytes[1] == b':';
+        let is_drive_letter =
+            bytes.len() >= 2 && (bytes[0].is_ascii_alphabetic()) && bytes[1] == b':';
         if !is_drive_letter {
             // Bare segment, `Device\…`, `Volume{…}`, `pipe\…`, `mailslot\…`,
             // `MountPointManager`, `Nsi`, `KsecDD`, `SrpDevice`, etc.
@@ -1278,9 +1277,7 @@ mod tests {
 
     fn cross_process_test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: StdOnceLock<StdMutex<()>> = StdOnceLock::new();
-        LOCK.get_or_init(|| StdMutex::new(()))
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        LOCK.get_or_init(|| StdMutex::new(())).lock().unwrap_or_else(|p| p.into_inner())
     }
 
     #[test]
@@ -1290,9 +1287,7 @@ mod tests {
         KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
 
         // Empty list: flag must remain false.
-        let response = Ok(agentfs_proto::messages::Response::cross_process_handle_list(
-            Vec::new(),
-        ));
+        let response = Ok(agentfs_proto::messages::Response::cross_process_handle_list(Vec::new()));
         apply_cross_process_init_response(response, false);
         assert!(
             !KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
@@ -1324,9 +1319,7 @@ mod tests {
                 kind: 1,
             },
         ];
-        let response = Ok(agentfs_proto::messages::Response::cross_process_handle_list(
-            entries,
-        ));
+        let response = Ok(agentfs_proto::messages::Response::cross_process_handle_list(entries));
         apply_cross_process_init_response(response, false);
 
         // Flag flipped.
@@ -1339,7 +1332,10 @@ mod tests {
         use windows_sys::Win32::Foundation::HANDLE;
         let entry_a = map.lookup(handle_a as usize as HANDLE).expect("a registered");
         assert_eq!(entry_a.fd_id, fd_id_a);
-        assert_eq!(entry_a.original_path, std::ffi::OsString::from("C:/ws/a.txt"));
+        assert_eq!(
+            entry_a.original_path,
+            std::ffi::OsString::from("C:/ws/a.txt")
+        );
         assert_eq!(entry_a.kind, handle_map::HandleKind::File);
         let entry_b = map.lookup(handle_b as usize as HANDLE).expect("b registered");
         assert_eq!(entry_b.fd_id, fd_id_b);

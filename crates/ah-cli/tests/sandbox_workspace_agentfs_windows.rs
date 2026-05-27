@@ -405,8 +405,7 @@ fn e2e_windows_sandbox_interpose_reads_lower_layer_file() {
     );
     std::fs::write(ws_path.join(&name), &content).expect("seed lower-layer file");
 
-    let bash_cmd =
-        format!("test -f '{name}' && cat '{name}'");
+    let bash_cmd = format!("test -f '{name}' && cat '{name}'");
     let (rc, stdout, stderr) =
         run_sandbox(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
 

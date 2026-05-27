@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 use agentfs_daemon::HandshakeMessage;
 use agentfs_daemon::handshake::{AllowlistInfo, HandshakeData, ProcessInfo, ShimInfo};
 use agentfs_daemon::named_pipe::SyncNamedPipeStream;
-use agentfs_proto::messages::{FdOpenRequest, FdOpenWindowsResponse, Request, Response, StatRequest};
+use agentfs_proto::messages::{
+    FdOpenRequest, FdOpenWindowsResponse, Request, Response, StatRequest,
+};
 use ssz::{Decode, Encode};
 
 /// Locate the production agentfs-daemon binary built by the test harness.
@@ -89,7 +91,8 @@ fn start_daemon_with_env(
 ) -> Option<(DaemonProcess, PathBuf)> {
     let pid = std::process::id();
     let nonce = Instant::now().elapsed().as_nanos();
-    let socket_path = std::env::temp_dir().join(format!("agentfs-daemon-test-{}-{}.sock", pid, nonce));
+    let socket_path =
+        std::env::temp_dir().join(format!("agentfs-daemon-test-{}-{}.sock", pid, nonce));
 
     let mut cmd = Command::new(daemon_binary);
     cmd.arg(socket_path.to_string_lossy().as_ref())
@@ -112,7 +115,13 @@ fn start_daemon_with_env(
     let pipe_name = ah_ipc::to_pipe_name(&socket_path);
     let pipe_path = PathBuf::from(&pipe_name);
     thread::sleep(Duration::from_millis(150));
-    Some((DaemonProcess { child, pipe_path: pipe_path.clone() }, pipe_path))
+    Some((
+        DaemonProcess {
+            child,
+            pipe_path: pipe_path.clone(),
+        },
+        pipe_path,
+    ))
 }
 
 fn start_daemon(
@@ -255,10 +264,7 @@ fn send_fd_open(
 /// Send a Stat request and read the structured Response.  Mirrors
 /// `send_fd_open` above but issues the metadata-only variant used by
 /// `NtQueryAttributesFile` / `NtQueryFullAttributesFile`.
-fn send_stat(
-    stream: &mut SyncNamedPipeStream,
-    path: &str,
-) -> Result<Response, String> {
+fn send_stat(stream: &mut SyncNamedPipeStream, path: &str) -> Result<Response, String> {
     let req = Request::Stat((
         b"1".to_vec(),
         StatRequest {
@@ -272,10 +278,14 @@ fn send_stat(
     stream.flush().map_err(|e| format!("flush request: {}", e))?;
 
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).map_err(|e| format!("read response len: {}", e))?;
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("read response len: {}", e))?;
     let n = u32::from_le_bytes(len_buf) as usize;
     let mut resp_buf = vec![0u8; n];
-    stream.read_exact(&mut resp_buf).map_err(|e| format!("read response body: {}", e))?;
+    stream
+        .read_exact(&mut resp_buf)
+        .map_err(|e| format!("read response body: {}", e))?;
     Response::from_ssz_bytes(&resp_buf).map_err(|e| format!("decode response: {:?}", e))
 }
 
@@ -821,13 +831,8 @@ fn test_daemon_windows_fd_open_lower_layer_file_readable_by_handle() {
         }
     };
 
-    let response = send_fd_open(
-        &mut stream,
-        &seeded.to_string_lossy(),
-        o::O_RDONLY,
-        0,
-    )
-    .expect("FdOpen request should round-trip");
+    let response = send_fd_open(&mut stream, &seeded.to_string_lossy(), o::O_RDONLY, 0)
+        .expect("FdOpen request should round-trip");
 
     match response {
         Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id }) => {
@@ -843,8 +848,8 @@ fn test_daemon_windows_fd_open_lower_layer_file_readable_by_handle() {
                 fd_id, 0,
                 "regular-file FdOpenWindows must set fd_id = 0 (directory-only field)"
             );
-            let read_back = read_handle_to_end(handle)
-                .expect("ReadFile on lower-layer HANDLE should succeed");
+            let read_back =
+                read_handle_to_end(handle).expect("ReadFile on lower-layer HANDLE should succeed");
             assert_eq!(
                 read_back, content,
                 "Bytes read from the daemon-supplied HANDLE must match the \
@@ -926,8 +931,8 @@ fn test_daemon_windows_stat_returns_metadata_for_workspace_file() {
         }
     };
 
-    let response = send_stat(&mut stream, &seeded.to_string_lossy())
-        .expect("Stat request should round-trip");
+    let response =
+        send_stat(&mut stream, &seeded.to_string_lossy()).expect("Stat request should round-trip");
 
     match response {
         Response::Stat(stat_resp) => {
@@ -1001,8 +1006,8 @@ fn test_daemon_windows_stat_returns_enoent_for_missing_path() {
     };
 
     let absent = lower.path().join("definitely_does_not_exist.txt");
-    let response = send_stat(&mut stream, &absent.to_string_lossy())
-        .expect("Stat request should round-trip");
+    let response =
+        send_stat(&mut stream, &absent.to_string_lossy()).expect("Stat request should round-trip");
 
     match response {
         Response::Error(err) => {
@@ -1093,16 +1098,15 @@ fn test_daemon_dispatcher_catches_handler_panic_and_serves_next_request() {
     // would unwind the connection thread and the read_exact below would
     // fail with broken-pipe — yielding a `failed to read response len`
     // .expect() failure instead of the structured Error we now require.
-    let first = send_stat(&mut stream, &panicky_path.to_string_lossy())
-        .expect(
-            "first Stat (panic-trigger path) must round-trip even though \
+    let first = send_stat(&mut stream, &panicky_path.to_string_lossy()).expect(
+        "first Stat (panic-trigger path) must round-trip even though \
              the handler panicked — a broken-pipe error here means the \
              daemon's per-request `catch_unwind` boundary is NOT in \
              place and the dispatch loop tore the connection down.  \
              That is the Fix-3.5 regression: handler panics must be \
              converted to `Response::Error` so the shim sees `Ok(_)` \
              rather than `STATUS_DAEMON_UNREACHABLE`.",
-        );
+    );
     match first {
         Response::Error(err) => {
             let msg = String::from_utf8_lossy(&err.error);
@@ -1121,15 +1125,14 @@ fn test_daemon_dispatcher_catches_handler_panic_and_serves_next_request() {
     }
 
     // Second request: MUST succeed on the SAME connection.
-    let second = send_stat(&mut stream, &seeded.to_string_lossy())
-        .expect(
-            "second Stat after handler panic must round-trip — \
+    let second = send_stat(&mut stream, &seeded.to_string_lossy()).expect(
+        "second Stat after handler panic must round-trip — \
              a broken-pipe error here means the daemon's per-request \
              `catch_unwind` is in place for the FIRST request but the \
              dispatch loop still exited after dispatching the error \
              response.  The loop MUST continue serving subsequent \
              requests on the connection.",
-        );
+    );
     match second {
         Response::Stat(_) => {}
         other => panic!(
@@ -1202,13 +1205,12 @@ fn test_daemon_dispatcher_survives_handler_error_and_serves_next_request() {
     // assertion below would never fire — the .expect() would carry the
     // "second Stat after error must round-trip" failure message
     // explaining the regression.
-    let second = send_stat(&mut stream, &seeded.to_string_lossy())
-        .expect(
-            "second Stat after a handler-side error must round-trip — \
+    let second = send_stat(&mut stream, &seeded.to_string_lossy()).expect(
+        "second Stat after a handler-side error must round-trip — \
              a broken-pipe error here means the daemon's per-connection \
              dispatch loop bailed out instead of catching the handler's \
              error path and continuing to serve subsequent requests.",
-        );
+    );
     match second {
         Response::Stat(_) => {}
         other => panic!("expected Stat response for present path, got {:?}", other),

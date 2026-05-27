@@ -13,8 +13,6 @@ pub mod validation;
 pub use messages::{
     BackstoreStatus,
     BranchBindRequest,
-    CrossProcessHandleEntry,
-    CrossProcessHandleListResponse,
     BranchBindResponse,
     BranchCreateRequest,
     BranchCreateResponse,
@@ -24,6 +22,8 @@ pub use messages::{
     BranchListResponse,
     BranchUnbindRequest,
     BranchUnbindResponse,
+    CrossProcessHandleEntry,
+    CrossProcessHandleListResponse,
     DaemonStateBackstoreRequest,
     // Daemon state types
     DaemonStateQuery,
