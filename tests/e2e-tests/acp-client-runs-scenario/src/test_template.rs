@@ -51,7 +51,9 @@ use ah_scenario_format::{
 };
 use anyhow::{Context, Result};
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -91,7 +93,35 @@ use tracing::{info, warn};
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Debug, Clone, Copy)]
+pub struct AfterTurnContext {
+    pub agent_type: AgentType,
+    pub completed_turn_index: usize,
+    pub total_turns: usize,
+}
+
+pub type AfterTurnHook =
+    Arc<dyn Fn(AfterTurnContext) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct AgentScenarioTestOptions {
+    pub after_turn_hook: Option<AfterTurnHook>,
+}
+
 pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path) -> Result<()> {
+    run_agent_scenario_test_with_options(
+        agent_type,
+        scenario_path,
+        AgentScenarioTestOptions::default(),
+    )
+    .await
+}
+
+pub async fn run_agent_scenario_test_with_options(
+    agent_type: AgentType,
+    scenario_path: &Path,
+    options: AgentScenarioTestOptions,
+) -> Result<()> {
     info!(
         "Running scenario {} for agent {:?}",
         scenario_path.display(),
@@ -310,6 +340,19 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
                 assert_scenario_tool_execution_for_expected(&ctx, &expected_tools, update_start)?;
                 assert_scenario_file_effects_for_expected(&ctx, &expected_tools)
                     .context("Scenario file-effect assertions failed")?;
+                drop(ctx);
+
+                if let Some(after_turn_hook) = options.after_turn_hook.as_ref() {
+                    after_turn_hook(AfterTurnContext {
+                        agent_type,
+                        completed_turn_index: turn_idx,
+                        total_turns: turns.len(),
+                    })
+                    .await
+                    .with_context(|| {
+                        format!("after-turn hook failed after turn {}", turn_idx + 1)
+                    })?;
+                }
             }
 
             info!("Test completed successfully for agent {:?}", agent_type);

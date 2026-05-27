@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof, mocked-LLM real adapter tests, AppImage, Incus/VM restore recipes, prepared VM pool integration, macOS, Windows, package-manager rollback fault injection, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, the Linux portable tarball side-by-side activation proof, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, Docker/Linux package-upgrade evidence-bundle gate, prepared-guest lease helper, Docker prepared-guest lifecycle proof, and Linux-local public activation rollback fault-injection proof are implemented.
+  :next_steps: M2 Darwin runtime proof, AppImage, Incus/VM restore recipes, prepared VM pool integration, macOS, Windows, package-manager rollback fault injection, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, Linux-local mocked-LLM real ACP adapter activation proof, the Linux portable tarball side-by-side activation proof, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, Docker/Linux package-upgrade evidence-bundle gate, prepared-guest lease helper, Docker prepared-guest lifecycle proof, and Linux-local public activation rollback fault-injection proof are implemented.
   :last_updated: 2026-05-27
   :current_milestone: M6 (Linux-verifiable slices in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, the Linux portable tarball path has a Docker-backed side-by-side activation proof, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, the prepared-guest lease helper has a local process-safety/quarantine integration test, a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases, and the public activation CLI now has a Linux-local rollback proof for successor adoption failure.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, a Linux-local mocked-LLM proof now runs real OpenCode, Codex, and Claude ACP adapters through production stable launcher semantics across an N to N+1 activation, the Linux portable tarball path has a Docker-backed side-by-side activation proof, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, the prepared-guest lease helper has a local process-safety/quarantine integration test, a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases, and the public activation CLI now has a Linux-local rollback proof for successor adoption failure.
   :END:
 
 * Introduction
@@ -518,6 +518,10 @@
       description: Builds real `agent-harbor-fs`, `agent-harbor-cli`, and `agent-harbor-ai-tools` Arch Linux packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable core Nix binaries; installs and upgrades them with `pacman -U --noconfirm` in an Arch Linux container; verifies the managed activation root contains `codex`, `codex-acp`, and `claude-code-acp`, `/usr/bin/codex` resolves through the activation store after install and upgrade, an old long-running `codex` payload under a real `ah agent record` runner stays on N, a new `codex` invocation uses N+1, and cleanup refuses N while the old runner live reference exists then succeeds after it exits.
       status: completed
       evidence: `just test-native-linux-pacman-ai-tools-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-pacman-ai-tools-upgrade/<run-id>/`, including package build logs, Pacman logs, generated Arch `.INSTALL` hook inspections for CLI and AI-tools packages, generated AI-tool fixture payloads, direct launcher metadata, old AI-tool readiness/cmdline captures, runner manifests, daemon PID evidence, cleanup refusal/success logs, live-reference snapshots, and `assertions.json`. The AI-tool binaries in this proof are deterministic shell fixtures; real third-party agent protocol behavior remains for mocked-LLM multi-session coverage.
+    - test_name: e2e_linux_local_installed_version_real_acp_adapters_survive_activation
+      description: Activates external immutable installed roots N and N+1 locally on Linux, launches real OpenCode, Codex, and Claude ACP adapters through the production nFPM stable launcher, uses the mocked LLM proxy with `multi_turn_basic.yaml`, activates N+1 while an old adapter session is still live, verifies the old session completes the existing file/tool assertions, then starts a new session and verifies wrapper metadata records N+1.
+      status: completed
+      evidence: `just test-installed-version-real-adapter-activation` added on 2026-05-27. This is a Linux-local proof with real third-party ACP adapter processes and mocked LLM responses. It does not claim package-manager, Docker, Incus, VM, macOS, Windows, AppImage, rollback package-manager fault injection, or full release-gate coverage.
     - test_name: portable_linux_tarball_upgrade_preserves_live_sessions
       description: Builds real portable Linux tarballs at versions N and N+1 from Nix portable outputs for `ah`, `ah-fs-snapshots-daemon`, `agentfs-fuse`, and `llm-api-proxy`; extracts them side by side in an Ubuntu container with no Nix guest dependency; installs the stable portable launcher as `ah`; activates N and N+1 as external immutable roots; verifies daemon handoff, old runner pinning on N, new runner execution on N+1, runner live references, cleanup refusal while the old runner is live, and not-managed cleanup without deleting the user-owned extracted root after the old runner exits.
       status: completed
@@ -606,8 +610,15 @@
     report the root as not managed without deleting user-owned tarball
     directories.
 
-    AppImage, macOS, Windows, and the full M6 multi-guest/multi-session
-    package matrix remain outstanding. The
+    The Linux-local real-adapter proof now covers the outstanding mocked-LLM
+    ACP adapter behavior slice for OpenCode, Codex, and Claude when their Nix
+    dev-shell binaries are present. It creates external immutable installed
+    roots N and N+1, runs real adapter processes through the production native
+    stable launcher, activates N+1 between turns of `multi_turn_basic.yaml`,
+    and proves a post-activation session launches from N+1 wrapper metadata.
+
+    AppImage, macOS, Windows, package-manager real-adapter sessions, and the
+    full M6 multi-guest/multi-session package matrix remain outstanding. The
     DEB/RPM/APK/Pacman core proofs and DEB/RPM/APK/Pacman AI-tools proofs
     intentionally do not require a real LLM server because this slice records
     shell commands directly and does not exercise LLM behavior.
@@ -653,7 +664,7 @@
     - [X] Add equivalent `agent-harbor-ai-tools` package-manager proof for RPM/dnf.
     - [X] Add equivalent `agent-harbor-ai-tools` package-manager proof for APK/apk.
     - [X] Add equivalent `agent-harbor-ai-tools` package-manager proof for Pacman.
-    - [ ] Add realistic multi-session AI-tool upgrade tests using only a mocked LLM server and real third-party ACP adapter behavior.
+    - [X] Add a Linux-local realistic multi-session AI-tool activation proof using only a mocked LLM server and real third-party ACP adapter behavior.
     - [X] Add Linux portable tarball side-by-side activation coverage.
     - [ ] Extend native activation coverage to AppImage, or explicitly move AppImage to a later milestone before claiming M3 complete.
 
@@ -807,6 +818,7 @@
     - [X] Build Docker prepared-base-image recipes and a prepared-image wrapper for the Linux-native package-upgrade matrix.
     - [X] Build a Docker/Linux evidence-bundle gate that inspects the nested native package proof directories from prepared-matrix evidence.
     - [X] Build a Docker-only prepared guest lifecycle proof that leases prepared base images, starts disposable containers from them, validates prerequisites, cleans up containers, and archives leases.
+    - [X] Build a Linux-local mocked-LLM real ACP adapter activation proof through the production native stable launcher.
     - [ ] Build the full host-side package-upgrade harness that starts from maintained Docker, Incus, VM, or disposable-host base artifacts.
     - [ ] Build guest-side drivers for Linux containers, NixOS system tests, macOS, and Windows package install/upgrade flows.
     - [X] Build a process-safe prepared guest lease helper that queues when all matching prepared environments are busy.
@@ -842,6 +854,10 @@
       description: Runs the real `ah daemon activate-installed-version --storage-mode managed` command against a live old daemon and live runner reference, injects `AH_DAEMON_UPGRADE_FAULT=before-adoption` into the successor daemon, and verifies the command fails before publishing the N+1 current pointer while daemon N and the live runner remain usable.
       status: completed
       evidence: `just test-rust-single e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption` passed on 2026-05-27 with 1 test passed, 0 failed, and 0 ignored. This is a Linux-local public activation regression; it does not claim package-manager, container, Incus, VM, macOS, Windows, AppImage, or full release rollback coverage.
+    - test_name: e2e_linux_local_installed_version_real_acp_adapters_survive_activation
+      description: Runs real OpenCode, Codex, and Claude ACP adapters through the production nFPM stable launcher with a mocked LLM proxy, activates external immutable root N+1 while an old multi-turn ACP session from N is still live, and verifies a new session launches from N+1 wrapper metadata.
+      status: completed
+      evidence: `just test-installed-version-real-adapter-activation` added on 2026-05-27. This is Linux-local and does not claim package-manager real-adapter sessions, Docker/Incus/VM package upgrades, macOS, Windows, AppImage, rollback package-manager fault injection, or full M6 release gates.
     - test_name: container_vm_package_upgrade_matrix_keeps_multi_session_workload_alive
       description: Runs the supported container/VM package upgrade matrix and verifies old live runners complete across every enabled package family.
       status: pending
@@ -999,6 +1015,24 @@
     post-takeover publication failure injection. Those remain outstanding
     before M6 and M7 release gates can be marked complete.
 
+    The seventh implemented M6 slice is the Linux-local mocked-LLM real ACP
+    adapter activation proof. It uses the ACP scenario harness rather than a
+    package-manager guest: the test constructs external immutable installed
+    roots N and N+1, installs wrapper payloads for OpenCode, Codex, and Claude
+    ACP adapters, and prepends copies of the production nFPM stable launcher to
+    `PATH`. The real adapter binaries are resolved before the launcher
+    override and execute normally against the existing LLM API proxy. The test
+    runs `multi_turn_basic.yaml`, activates N+1 after the first prompt while
+    the old adapter process remains live, completes the second turn with the
+    existing tool/file assertions, then starts a new adapter session and checks
+    wrapper metadata proving the new process came from N+1.
+
+    This real-adapter proof is intentionally Linux-local. It does not install
+    or upgrade native packages with dpkg/rpm/apk/pacman, does not use Docker
+    prepared guests, Incus, VM snapshots, macOS, Windows, or AppImage, and does
+    not add package-manager rollback fault injection or full release-gate
+    enforcement.
+
     The harness has a host controller, a prepared-guest lease manager, base
     artifact recipes, and a guest driver. The host controller builds package
     artifacts for N and N+1, starts clean Docker or Incus guests from maintained
@@ -1069,6 +1103,7 @@
     - [X] Define and test prepared guest lease storage, heartbeat, blocking wait, and quarantine behavior.
     - [X] Add a Docker-only prepared guest lifecycle proof that starts disposable containers from leased prepared base images and verifies cleanup before lease release.
     - [X] Add a Linux-local public activation rollback fault-injection proof for successor adoption failure before publishing the current pointer.
+    - [X] Add a Linux-local mocked-LLM real ACP adapter activation proof through production native stable launchers.
     - [ ] Define Incus image prerequisites, VM pool labels, base artifact ids, and host capability detection beyond Docker.
     - [ ] Integrate the lease helper with the full host-side package-upgrade harness, cleanup/restore executors, and operator stale-lease maintenance runbooks.
     - [ ] Define base image/snapshot rebuild and validation recipes for Incus, VM, and disposable-host prepared guest platforms.

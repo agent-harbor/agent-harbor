@@ -98,6 +98,11 @@ path = "tests/matrix_multi_turn.rs"
 harness = true
 
 [[test]]
+name = "installed_version_real_adapter_activation"
+path = "tests/installed_version_real_adapter_activation.rs"
+harness = true
+
+[[test]]
 name = "matrix_advanced"
 path = "tests/matrix_advanced.rs"
 harness = true
