@@ -82,7 +82,7 @@ Both modes are valid implementations of the cross-platform sandbox strategy. The
 
 - **AppContainer** support available for desktop apps, including `CreateAppContainerProfile`, `DeriveAppContainerSidFromAppContainerName`, `UpdateProcThreadAttribute`, and `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`.
 
-- **WinFsp** installed and usable for the AgentFS Windows adapter.
+- **WinFsp** installed and usable for the AgentFS Windows adapter. The DIY developer environment and the Windows CI runner both install WinFsp from the upstream MSI, pinned to `DIY_WINFSP_VERSION` in `scripts/windows-devenv/toolchain-versions.env` (currently `2.1.25156`) with SHA256 verification (`WINFSP_SHA256_MSI`). The CI runner additionally starts an `agentfs-winfsp-host` mount on drive `Z:` before the Rust test job via `scripts/start-agentfs-winfsp-host-ci.ps1`, so the `windows_sandbox_agentfs_interpose_*` integration tests exercise the live mount on every run.
 
 - The **AgentFS Windows interpose shim** and **WinFsp adapter** available on the machine.
 

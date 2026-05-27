@@ -568,9 +568,26 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just build-rust-test-binaries"
 
+      # Start agentfs-winfsp-host on drive Z: and export AGENTFS_CONTROL_PATH
+      # so the windows_sandbox_agentfs_interpose_* integration tests in
+      # crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs actually
+      # exercise (instead of printing "[skip] AgentFS WinFsp mount not
+      # available — set AGENTFS_CONTROL_PATH or start `agentfs-winfsp-host
+      # Z:`"). WinFsp itself is installed by the DIY bootstrap step above
+      # (scripts/windows-devenv/windows-diy-sync.ps1 installs the pinned
+      # DIY_WINFSP_VERSION MSI), so no separate MSI install is needed here.
+      - name: Mount AgentFS WinFsp host (drive Z:)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentfs-winfsp-host-ci.ps1 -DriveLetter Z:
+
       - name: Run Rust tests (shard ${{ matrix.shard }}/3)
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just test-rust-shard ${{ matrix.shard }} 3"
+
+      - name: Unmount AgentFS WinFsp host
+        if: always()
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-agentfs-winfsp-host-ci.ps1
 
       - name: Upload test results
         if: always()
@@ -580,6 +597,8 @@ jobs:
           path: |
             target/nextest/default/junit.xml
             .ci-skipped-tests/
+            target/agentfs-winfsp-host.ci.log
+            target/agentfs-winfsp-host.ci.log.err
           if-no-files-found: ignore
           include-hidden-files: true
 
