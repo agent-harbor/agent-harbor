@@ -110,10 +110,14 @@ deb:
   compression: xz
 
 # Arch Linux-specific settings
-# Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
 # Note: nfpm doesn't support optdepends; Arch users should install zellij manually if desired
+# Note: postinstall/preremove scripts are inherited from the global 'scripts:' section.
+# Arch runs a distinct post-upgrade hook, so package upgrades must wire the
+# same activation command explicitly for N to N+1 package-manager upgrades.
 archlinux:
   packager: 'Schelling Point Labs <support@schellingpoint.ai>'
+  scripts:
+    postupgrade: ${SCRIPTS_DIR}/postinstall.sh
 
 # Alpine Linux APK-specific settings
 # Note: postinstall/preremove scripts are inherited from the global 'scripts:' section.

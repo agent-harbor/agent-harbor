@@ -527,6 +527,10 @@ test-native-linux-rpm-upgrade:
 test-native-linux-apk-upgrade:
     ./tests/native-linux-package-upgrade/run-apk-upgrade-test.sh
 
+# Run the Docker-backed Pacman package-manager upgrade proof for M3.
+test-native-linux-pacman-upgrade:
+    ./tests/native-linux-package-upgrade/run-pacman-upgrade-test.sh
+
 # Download and validate local voice model caches.
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
