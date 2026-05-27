@@ -26,6 +26,7 @@ pub mod handle_map;
 pub mod hooks;
 pub mod log;
 pub mod nt_hooks;
+pub mod process_hooks;
 pub mod skiplist;
 
 use once_cell::sync::OnceCell;
@@ -55,6 +56,20 @@ static INIT_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 /// Called from `#[ctor::ctor]` during DLL attach. Only reads environment
 /// variables — no I/O or blocking calls (loader lock is held).
 pub fn init() {
+    // Detours child-process propagation requires this call BEFORE any
+    // other Detours operation.  `DetourRestoreAfterWith()` restores the
+    // import table that `DetourCreateProcessWithDllsW` temporarily
+    // modified in the parent so the child's IAT works as expected for
+    // subsequent in-process detours.  When the shim is loaded outside
+    // a Detours-injected context (e.g. via LoadLibrary), this is a
+    // no-op (returns FALSE).  Either way it MUST come first — calling
+    // it after any other Detours API can corrupt the runtime state.
+    //
+    // This also pre-warms the cache of injected DLL paths (read from
+    // the parent's helper payload) that `process_hooks::CreateProcess*`
+    // uses to propagate injection to grandchildren.
+    process_hooks::init_child_propagation();
+
     // Initialise the per-hook log gate from the environment.  This is a
     // single AtomicBool write; every subsequent hook invocation does a
     // relaxed load and short-circuits to no-op when disabled (see

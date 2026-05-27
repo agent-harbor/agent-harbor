@@ -905,6 +905,13 @@ stackable_hooks::hook! {
                 } else {
                     false
                 };
+                // M3.10: if the HANDLE isn't in our local map (it
+                // may have been duplicated cross-process from
+                // another process), ask the daemon to resolve it
+                // before flipping the pending_delete flag.
+                if super::handle_map::get().lookup_fd_id(FileHandle).is_none() {
+                    super::hooks::resolve_unknown_handle_via_daemon(FileHandle);
+                }
                 // Mirror the flag into the HANDLE map's per-fd_id
                 // FdState so the close-site hook can read it.  Set
                 // BEFORE call_next! so a concurrent thread that
@@ -1775,7 +1782,17 @@ stackable_hooks::hook! {
         // `Request::Unlink` through the daemon BEFORE the kernel
         // releases the backing-store HANDLE.  See the M3.9 milestone
         // block for the deferred-delete-on-close design.
-        let close_result = super::handle_map::get().unregister(Handle);
+        //
+        // M3.10: cross-process HANDLE resolution.  If the HANDLE is
+        // unknown locally, ask the daemon whether it was duplicated
+        // into us from another process (or inherited via
+        // CreateProcessW).
+        let mut close_result = super::handle_map::get().unregister(Handle);
+        if close_result.is_none()
+            && super::hooks::resolve_unknown_handle_via_daemon(Handle)
+        {
+            close_result = super::handle_map::get().unregister(Handle);
+        }
         if let Some(ref r) = close_result {
             log_hook_str("NtClose", None, None, "HandleClose", Outcome::Ok);
             if r.was_last && r.pending_delete {

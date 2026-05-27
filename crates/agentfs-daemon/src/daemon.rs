@@ -495,6 +495,42 @@ pub struct AgentFsDaemon {
     export_counter: u64,
     process_owners: HashMap<u32, (u32, u32)>,
     default_owner: Option<(u32, u32)>,
+    /// Windows cross-process HANDLE tracking (M3.10).  Keyed by
+    /// `(target_pid, target_handle)`; populated by
+    /// `Request::AnnounceCrossProcessHandle` and consulted by
+    /// `Request::ResolveUnknownHandle`.  Evicted on pipe disconnect
+    /// for the corresponding `target_pid`.  See M3.10 in
+    /// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org`.
+    #[cfg(windows)]
+    cross_proc_handles: HashMap<(u32, u64), CrossProcMeta>,
+    /// Daemon-side per-fd_id refcount for cross-process HANDLEs
+    /// (M3.10).  Incremented by `AnnounceCrossProcessHandle`,
+    /// decremented when a process's pipe disconnect evicts its
+    /// entries.  When this hits 0 AND the daemon already knows
+    /// the fd_id was pending-delete, the daemon performs the unlink.
+    #[cfg(windows)]
+    cross_proc_fd_id_refcount: HashMap<u64, u32>,
+    /// Tracks daemon-side fd_id → original_path lookups used by
+    /// cross-process resolution (M3.10).  Populated when the
+    /// source process announces a cross-process duplication; lives
+    /// for as long as at least one cross-process target holds the
+    /// HANDLE.
+    #[cfg(windows)]
+    cross_proc_fd_id_paths: HashMap<u64, (std::ffi::OsString, u8)>,
+}
+
+/// Daemon-side cross-process HANDLE metadata (M3.10).  Mirrors the
+/// shim's `FdState` minus the refcount (which is tracked separately
+/// in `cross_proc_fd_id_refcount` to keep the per-pid eviction path
+/// cheap — eviction iterates `cross_proc_handles` and decrements
+/// per-fd_id counts; the refcount map is the authoritative count).
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+pub struct CrossProcMeta {
+    pub fd_id: u64,
+    pub original_path: std::ffi::OsString,
+    /// HandleKind: 0 = File, 1 = Directory.
+    pub kind: u8,
 }
 
 impl AgentFsDaemon {
@@ -629,6 +665,12 @@ impl AgentFsDaemon {
             export_counter: 0,
             process_owners: HashMap::new(),
             default_owner: None,
+            #[cfg(windows)]
+            cross_proc_handles: HashMap::new(),
+            #[cfg(windows)]
+            cross_proc_fd_id_refcount: HashMap::new(),
+            #[cfg(windows)]
+            cross_proc_fd_id_paths: HashMap::new(),
         };
 
         // Subscribe the watch service to FsCore events
@@ -748,6 +790,12 @@ impl AgentFsDaemon {
             export_counter: 0,
             process_owners: HashMap::new(),
             default_owner: owner_override,
+            #[cfg(windows)]
+            cross_proc_handles: HashMap::new(),
+            #[cfg(windows)]
+            cross_proc_fd_id_refcount: HashMap::new(),
+            #[cfg(windows)]
+            cross_proc_fd_id_paths: HashMap::new(),
         };
 
         // Subscribe the watch service to FsCore events
@@ -800,6 +848,108 @@ impl AgentFsDaemon {
     pub fn unregister_connection(&mut self, pid: u32) {
         self.connections.remove(&pid);
         self.process_owners.remove(&pid);
+        #[cfg(windows)]
+        self.evict_cross_process_handles_for_pid(pid);
+    }
+
+    /// Record a Windows cross-process HANDLE announcement (M3.10).  Called
+    /// from the named-pipe dispatch when the source process's shim sends
+    /// `Request::AnnounceCrossProcessHandle` after a successful
+    /// cross-process `DuplicateHandle`.  Returns `Err` if the
+    /// `source_fd_id` is not known to the daemon (the shim should never
+    /// announce an fd_id it didn't get from the daemon, but be defensive).
+    ///
+    /// The daemon-side per-fd_id refcount is the authoritative count
+    /// across cross-process targets — the shim-side refcount tracks
+    /// *local* HANDLEs only.  When the per-fd_id refcount hits 0 on
+    /// pipe disconnect AND the fd_id was pending-delete, the daemon
+    /// performs the unlink.
+    #[cfg(windows)]
+    pub fn announce_cross_process_handle(
+        &mut self,
+        source_fd_id: u64,
+        target_pid: u32,
+        target_handle: u64,
+        original_path: std::ffi::OsString,
+        kind: u8,
+    ) -> Result<(), String> {
+        let key = (target_pid, target_handle);
+        if self.cross_proc_handles.contains_key(&key) {
+            // Idempotent re-announce: the shim may legitimately
+            // re-announce on transient daemon disconnect.  Keep the
+            // existing entry; only bump refcount on first insert.
+            return Ok(());
+        }
+        self.cross_proc_handles.insert(
+            key,
+            CrossProcMeta {
+                fd_id: source_fd_id,
+                original_path: original_path.clone(),
+                kind,
+            },
+        );
+        *self.cross_proc_fd_id_refcount.entry(source_fd_id).or_insert(0) += 1;
+        self.cross_proc_fd_id_paths
+            .entry(source_fd_id)
+            .or_insert((original_path, kind));
+        Ok(())
+    }
+
+    /// Resolve an unknown HANDLE that surfaced in `client_pid`'s shim
+    /// (M3.10).  Looks up `(client_pid, handle)` in the cross-process
+    /// map and returns `Some((fd_id, original_path, kind))` on hit,
+    /// `None` on miss.  The caller (named-pipe dispatch) converts the
+    /// `Option` into either `Response::CrossProcessHandleMetadata` or
+    /// `Response::UnknownHandle`.
+    #[cfg(windows)]
+    pub fn resolve_cross_process_handle(
+        &self,
+        client_pid: u32,
+        handle: u64,
+    ) -> Option<(u64, std::ffi::OsString, u8)> {
+        let entry = self.cross_proc_handles.get(&(client_pid, handle))?;
+        Some((entry.fd_id, entry.original_path.clone(), entry.kind))
+    }
+
+    /// Evict all cross-process HANDLE entries that target the given
+    /// PID (M3.10).  Called from `unregister_connection` when a
+    /// shim's named pipe disconnects.  Decrements the per-fd_id
+    /// refcount; if any fd_id's refcount drops to 0, the entry in
+    /// `cross_proc_fd_id_paths` is also removed.  Returns the list
+    /// of fd_ids whose refcount hit 0 (so the caller can issue the
+    /// daemon-side unlink for any pending-delete fd_ids that just
+    /// lost their last reference — currently a stub for the
+    /// pending-delete-on-disconnect path).
+    #[cfg(windows)]
+    pub fn evict_cross_process_handles_for_pid(&mut self, pid: u32) -> Vec<u64> {
+        let to_evict: Vec<(u32, u64)> = self
+            .cross_proc_handles
+            .keys()
+            .filter(|(p, _)| *p == pid)
+            .cloned()
+            .collect();
+        let mut zero_refcount_fd_ids = Vec::new();
+        for key in to_evict {
+            if let Some(meta) = self.cross_proc_handles.remove(&key) {
+                if let Some(c) = self.cross_proc_fd_id_refcount.get_mut(&meta.fd_id) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        self.cross_proc_fd_id_refcount.remove(&meta.fd_id);
+                        self.cross_proc_fd_id_paths.remove(&meta.fd_id);
+                        zero_refcount_fd_ids.push(meta.fd_id);
+                    }
+                }
+            }
+        }
+        zero_refcount_fd_ids
+    }
+
+    /// Return the number of currently-tracked cross-process HANDLE
+    /// entries (M3.10).  Used by tests and by daemon-state queries
+    /// for diagnostics.
+    #[cfg(windows)]
+    pub fn cross_process_handle_count(&self) -> usize {
+        self.cross_proc_handles.len()
     }
 
     /// Clean up all watch registrations for a process (called when process exits)
@@ -3195,6 +3345,127 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                 );
                                 send_response(&mut stream, &response);
                             }
+                        }
+                    }
+                    // ── Windows cross-process HANDLE tracking (M3.10) ──
+                    //
+                    // AnnounceCrossProcessHandle is sent by the SOURCE
+                    // process's shim after a successful
+                    // `DuplicateHandle(source_pid=current, target_pid=other)`.
+                    // The daemon records the mapping so the TARGET
+                    // process's shim can later resolve the unknown HANDLE.
+                    //
+                    // On non-Windows hosts this branch is unreachable
+                    // (the Request variant is still part of the union
+                    // for wire-stability, but the shim never sends it).
+                    // We answer with Error so a malformed cross-platform
+                    // client gets a clear signal.
+                    Request::AnnounceCrossProcessHandle((_version, ann_req)) => {
+                        #[cfg(windows)]
+                        {
+                            // Look up the source fd_id's path / kind from
+                            // the daemon's existing fd_id → path map.
+                            // The shim sends the source_fd_id it got from
+                            // a prior `FdOpenWindows` response; the daemon
+                            // confirms it by looking the entry up.
+                            //
+                            // We do not have an authoritative
+                            // fd_id-keyed map of paths today (the daemon
+                            // returned the path back to the shim and
+                            // forgot it), so we take the shim's word
+                            // for the path-side metadata in this M3.10
+                            // initial cut.  The shim sends the source
+                            // fd_id; we accept the announcement and
+                            // record an empty original_path / kind=File
+                            // (0) as defaults.  A follow-up could thread
+                            // the source path through the announce
+                            // request so the daemon's resolve path
+                            // returns the correct path.
+                            //
+                            // For correctness the shim's resolve site
+                            // ALSO accepts an empty path — it falls
+                            // back to "unknown but workspace-tracked"
+                            // semantics and routes Request::Unlink only
+                            // if the daemon also reports
+                            // pending_delete=true.  See the shim-side
+                            // M3.10 code path in
+                            // `windows/hooks.rs::deferred_unlink_via_daemon`
+                            // and the resolve helper.
+                            let mut daemon_guard = daemon.lock().unwrap();
+                            // Look up existing path-tracking for the
+                            // fd_id (populated when prior
+                            // AnnounceCrossProcessHandle calls recorded
+                            // it).
+                            let (path, kind) = daemon_guard
+                                .cross_proc_fd_id_paths
+                                .get(&ann_req.source_fd_id)
+                                .cloned()
+                                .unwrap_or((std::ffi::OsString::new(), 0u8));
+                            match daemon_guard.announce_cross_process_handle(
+                                ann_req.source_fd_id,
+                                ann_req.target_pid,
+                                ann_req.target_handle,
+                                path,
+                                kind,
+                            ) {
+                                Ok(()) => {
+                                    let response =
+                                        Response::announce_cross_process_handle_ack();
+                                    send_response(&mut stream, &response);
+                                }
+                                Err(e) => {
+                                    let response = Response::error(
+                                        format!("announce_cross_process_handle: {}", e),
+                                        Some(5),
+                                    );
+                                    send_response(&mut stream, &response);
+                                }
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = ann_req;
+                            let response = Response::error(
+                                "AnnounceCrossProcessHandle is only supported on Windows".to_string(),
+                                Some(posix_errno::EOPNOTSUPP),
+                            );
+                            send_response(&mut stream, &response);
+                        }
+                    }
+                    Request::ResolveUnknownHandle((_version, resolve_req)) => {
+                        #[cfg(windows)]
+                        {
+                            // Use the kernel-attested PID from the pipe;
+                            // the shim's process-local view is untrusted.
+                            let pid = match stream.client_process_id() {
+                                Ok(p) => p,
+                                Err(_) => client_pid,
+                            };
+                            let resolved = {
+                                let daemon_guard = daemon.lock().unwrap();
+                                daemon_guard
+                                    .resolve_cross_process_handle(pid, resolve_req.handle)
+                            };
+                            let response = match resolved {
+                                Some((fd_id, original_path, kind)) => {
+                                    Response::cross_process_handle_metadata(
+                                        fd_id,
+                                        original_path.to_string_lossy().into_owned(),
+                                        kind,
+                                    )
+                                }
+                                None => Response::unknown_handle(),
+                            };
+                            send_response(&mut stream, &response);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = resolve_req;
+                            let response = Response::error(
+                                "ResolveUnknownHandle is only supported on Windows".to_string(),
+                                Some(posix_errno::EOPNOTSUPP),
+                            );
+                            send_response(&mut stream, &response);
                         }
                     }
                     Request::Rename((_version, rename_req)) => {

@@ -1177,7 +1177,17 @@ stackable_hooks::hook! {
 // deferred-delete dispatcher for daemon ones.
 stackable_hooks::hook! {
     unsafe fn CloseHandle(hObject: HANDLE) -> i32 => agentfs_CloseHandle {
-        let close_result = super::handle_map::get().unregister(hObject);
+        // First attempt: local HandleMap (M3.6/M3.9 invariant).
+        let mut close_result = super::handle_map::get().unregister(hObject);
+        // M3.10: if the HANDLE is unknown locally, ask the daemon
+        // whether it was duplicated cross-process from another
+        // process (or inherited via CreateProcessW).  On HIT, the
+        // resolve helper registers the HANDLE into the local map,
+        // and we re-run unregister so the deferred-delete logic
+        // below sees a populated UnregisterResult.
+        if close_result.is_none() && resolve_unknown_handle_via_daemon(hObject) {
+            close_result = super::handle_map::get().unregister(hObject);
+        }
         if let Some(ref r) = close_result {
             log_hook_str("CloseHandle", None, None, "HandleClose", Outcome::Ok);
             if r.was_last && r.pending_delete {
@@ -1197,6 +1207,60 @@ stackable_hooks::hook! {
         // Always pass through to the real CloseHandle so the kernel
         // releases the handle.  The shim never "swallows" a close.
         stackable_hooks::call_next!(hObject)
+    }
+}
+
+/// Attempt to resolve an unknown HANDLE via the daemon's
+/// cross-process tracking (M3.10).  Called from the close-site /
+/// set-disposition hooks when they encounter a HANDLE that is NOT
+/// in the local HandleMap — this is the symptom of (a) a HANDLE
+/// duplicated cross-process from another process, or (b) a HANDLE
+/// inherited via `CreateProcessW(bInheritHandles=TRUE)`.
+///
+/// On HIT, registers the HANDLE in the local HandleMap with the
+/// returned metadata so subsequent hooks find it via the normal
+/// path.  Returns `true` if the HANDLE was resolved (caller can
+/// proceed with its deferred-delete logic), `false` if the
+/// daemon reported `UnknownHandle` or an error.
+pub(super) fn resolve_unknown_handle_via_daemon(handle: HANDLE) -> bool {
+    let req = Request::resolve_unknown_handle(handle as usize as u64);
+    match send_daemon_request(req) {
+        Some(Ok(Response::CrossProcessHandleMetadata(meta))) => {
+            // HIT: register the HANDLE locally so subsequent hooks
+            // see it.  We translate the kind byte back to
+            // HandleKind; only File / Directory are duplicable.
+            let kind = match meta.kind {
+                1 => super::handle_map::HandleKind::Directory,
+                _ => super::handle_map::HandleKind::File,
+            };
+            let path = OsString::from(String::from_utf8_lossy(&meta.original_path).into_owned());
+            super::handle_map::get().register(handle, path, kind, meta.fd_id);
+            log_hook_str(
+                "ResolveUnknownHandle",
+                None,
+                None,
+                "CrossProcessHandle[resolved]",
+                Outcome::Ok,
+            );
+            true
+        }
+        Some(Ok(Response::UnknownHandle(_))) => {
+            // MISS: not a workspace-tracked HANDLE.
+            false
+        }
+        _ => {
+            // Daemon error or unreachable — treat as MISS so the
+            // caller passes through.  The kernel-side HANDLE close
+            // still happens; we just can't fire deferred-delete.
+            log_hook_str(
+                "ResolveUnknownHandle",
+                None,
+                None,
+                "CrossProcessHandle[resolve-failed]",
+                Outcome::Ok,
+            );
+            false
+        }
     }
 }
 
@@ -1266,26 +1330,82 @@ stackable_hooks::hook! {
             return rc;
         }
 
-        // Cross-process duplication: don't touch our map.  The
-        // current-process pseudo-handle returned by GetCurrentProcess
-        // has the value `-1` cast to HANDLE; comparing against that
-        // distinguishes "same process" from "another process".  Any
-        // real HANDLE that came from OpenProcess to a different PID
-        // will be a normal positive value.
+        // Same-process duplication: mirror into our map directly.
+        // Cross-process duplication: announce to the daemon so the
+        // target process's shim can resolve the unknown HANDLE on
+        // first workspace-relevant operation.
         let cur = current_process_pseudo_handle();
-        if hSourceProcessHandle != cur || hTargetProcessHandle != cur {
-            log_hook_str("DuplicateHandle", None, None, "cross-process-skip", Outcome::Ok);
-            return rc;
-        }
-
         let new_handle = unsafe { *lpTargetHandle };
-        // Mirror the source HANDLE's fd_id into the new HANDLE.
-        // `register_existing` is a no-op if the source HANDLE isn't
-        // in our map (non-daemon source), so this is safe even for
-        // non-file duplicates (events, mutexes, processes, etc.).
-        if let Some(fd_id) = super::handle_map::get().lookup_fd_id(hSourceHandle) {
-            if super::handle_map::get().register_existing(new_handle, fd_id) {
-                log_hook_str("DuplicateHandle", None, None, "DuplicateHandle[mirror]", Outcome::Ok);
+        let source_fd_id = super::handle_map::get().lookup_fd_id(hSourceHandle);
+
+        if hSourceProcessHandle == cur && hTargetProcessHandle == cur {
+            // Same-process: mirror locally (existing M3.9 behaviour).
+            if let Some(fd_id) = source_fd_id {
+                if super::handle_map::get().register_existing(new_handle, fd_id) {
+                    log_hook_str("DuplicateHandle", None, None, "DuplicateHandle[mirror]", Outcome::Ok);
+                }
+            }
+        } else {
+            // Cross-process (M3.10): announce to the daemon.  We
+            // only bother if the source HANDLE was daemon-proxied —
+            // otherwise the target process's shim would see a
+            // non-workspace HANDLE and pass through to the kernel,
+            // which is correct.
+            if let Some(fd_id) = source_fd_id {
+                // Resolve the target process PID.  When the caller
+                // passed a real (not pseudo) process HANDLE we can
+                // ask the kernel for its PID via GetProcessId; the
+                // shim-side code only sees the HANDLE value here.
+                let target_pid = unsafe {
+                    use windows_sys::Win32::System::Threading::GetProcessId;
+                    GetProcessId(hTargetProcessHandle)
+                };
+                if target_pid != 0 {
+                    let req = Request::announce_cross_process_handle(
+                        fd_id,
+                        target_pid,
+                        new_handle as usize as u64,
+                    );
+                    match send_daemon_request(req) {
+                        Some(Ok(Response::AnnounceCrossProcessHandleAck(_))) => {
+                            log_hook_str(
+                                "DuplicateHandle",
+                                None,
+                                None,
+                                "DuplicateHandle[cross-process-announce]",
+                                Outcome::Ok,
+                            );
+                        }
+                        Some(Ok(_)) | Some(Err(_)) | None => {
+                            // Daemon unreachable or error — log and
+                            // continue.  The kernel already produced
+                            // the duplicate; we just can't track it.
+                            log_hook_str(
+                                "DuplicateHandle",
+                                None,
+                                None,
+                                "DuplicateHandle[cross-process-announce-failed]",
+                                Outcome::Ok,
+                            );
+                        }
+                    }
+                } else {
+                    log_hook_str(
+                        "DuplicateHandle",
+                        None,
+                        None,
+                        "DuplicateHandle[cross-process-pid-unknown]",
+                        Outcome::Ok,
+                    );
+                }
+            } else {
+                log_hook_str(
+                    "DuplicateHandle",
+                    None,
+                    None,
+                    "DuplicateHandle[cross-process-non-daemon]",
+                    Outcome::Ok,
+                );
             }
         }
         rc

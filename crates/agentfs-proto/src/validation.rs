@@ -113,7 +113,9 @@ pub fn validate_request(request: &Request) -> Result<(), ValidationError> {
         | Request::WatchDrainEvents((version, _))
         | Request::Rmdir((version, _))
         | Request::Mkfifo((version, _))
-        | Request::Mkfifoat((version, _)) => {
+        | Request::Mkfifoat((version, _))
+        | Request::AnnounceCrossProcessHandle((version, _))
+        | Request::ResolveUnknownHandle((version, _)) => {
             if version != b"1" {
                 return Err(ValidationError::Schema("version must be '1'".to_string()));
             }
@@ -234,6 +236,9 @@ pub fn validate_response(response: &Response) -> Result<(), ValidationError> {
         | Response::Mkfifo(_)
         | Response::Mkfifoat(_)
         | Response::FdOpenWindows(_)
+        | Response::CrossProcessHandleMetadata(_)
+        | Response::UnknownHandle(_)
+        | Response::AnnounceCrossProcessHandleAck(_)
         | Response::Error(_) => Ok(()),
     }
 }

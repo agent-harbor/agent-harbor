@@ -112,6 +112,28 @@ pub enum Request {
     Rmdir((Vec<u8>, RmdirRequest)),                       // (version, request)
     Mkfifo((Vec<u8>, MkfifoRequest)),                     // (version, request)
     Mkfifoat((Vec<u8>, MkfifoatRequest)),                 // (version, request)
+    /// Windows cross-process `DuplicateHandle` announcement (M3.10).
+    ///
+    /// Sent by process A immediately after a successful cross-process
+    /// `DuplicateHandle` call that targets a DIFFERENT process B.
+    /// The daemon records `(target_pid, target_handle) → fd_id` so
+    /// process B's shim — which never saw the open call and therefore
+    /// has no local HandleMap entry — can resolve the unknown HANDLE
+    /// via `ResolveUnknownHandle` when it encounters it in a delete-on-
+    /// close-relevant hook (CloseHandle / NtClose / Set...DispositionInfo).
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable.
+    AnnounceCrossProcessHandle((Vec<u8>, AnnounceCrossProcessHandleRequest)),
+    /// Resolution query for an unknown HANDLE (M3.10).  Sent by the
+    /// shim's close-site / set-disposition hooks when they encounter
+    /// a HANDLE that is not in the local HandleMap.  The daemon
+    /// looks up `(client_pid, handle)` (where client_pid is the
+    /// kernel-attested PID from `GetNamedPipeClientProcessId`) in its
+    /// `cross_proc_handles` map and answers with either
+    /// `Response::CrossProcessHandleMetadata` (HIT) or
+    /// `Response::UnknownHandle` (MISS — caller passes through).
+    ResolveUnknownHandle((Vec<u8>, ResolveUnknownHandleRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -228,6 +250,30 @@ pub enum Response {
     /// SSZ union encoding uses the leading byte as the selector, and new
     /// variants only consume previously-unused selector values.
     FdOpenWindows(FdOpenWindowsResponse),
+    /// Windows cross-process HANDLE resolution HIT (M3.10).  Returned
+    /// by the daemon in response to `Request::ResolveUnknownHandle`
+    /// when the `(client_pid, handle)` tuple matches an entry in
+    /// `cross_proc_handles`.  Carries the source fd_id, the original
+    /// workspace path, and the HandleKind discriminator so the
+    /// requesting shim can populate its local HandleMap and proceed
+    /// with the same deferred-delete-on-close semantics it uses for
+    /// locally-opened HANDLEs.
+    ///
+    /// Added at the END of the union so existing variant selectors
+    /// are byte-stable for already-deployed Unix daemons + shims.
+    CrossProcessHandleMetadata(CrossProcessHandleMetadataResponse),
+    /// Windows cross-process HANDLE resolution MISS (M3.10).  Returned
+    /// by the daemon in response to `Request::ResolveUnknownHandle`
+    /// when the `(client_pid, handle)` tuple does NOT match any
+    /// entry in `cross_proc_handles`.  The shim should treat the
+    /// HANDLE as a non-workspace handle and pass through to the
+    /// kernel without further bookkeeping.
+    UnknownHandle(UnknownHandleResponse),
+    /// Acknowledgement for [`Request::AnnounceCrossProcessHandle`]
+    /// (M3.10).  Empty payload — the daemon-side bookkeeping is
+    /// fire-and-forget from the source process's POV.  Errors are
+    /// signaled via `Response::Error` as usual.
+    AnnounceCrossProcessHandleAck(AnnounceCrossProcessHandleResponse),
 }
 
 /// Error response
@@ -417,6 +463,77 @@ pub struct FdOpenWindowsResponse {
     /// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org`.
     pub fd_id: u64,
 }
+
+/// Windows cross-process `DuplicateHandle` announcement payload (M3.10).
+///
+/// Sent by the source process's shim immediately after a successful
+/// `DuplicateHandle` whose target is a DIFFERENT process.  Records the
+/// `(target_pid, target_handle) → source_fd_id` mapping daemon-side
+/// so the target process's shim can later resolve the unknown HANDLE.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct AnnounceCrossProcessHandleRequest {
+    /// The daemon-side fd_id of the source HANDLE (the one process A
+    /// already had registered in its HandleMap).
+    pub source_fd_id: u64,
+    /// The target process's PID — the process that received the
+    /// duplicated HANDLE in its handle table.
+    pub target_pid: u32,
+    /// The numeric HANDLE value valid in the TARGET process's handle
+    /// table (the value `DuplicateHandle` wrote into `*lpTargetHandle`).
+    /// Cast to u64 so the wire format is platform-neutral.
+    pub target_handle: u64,
+}
+
+/// Acknowledgement response for [`AnnounceCrossProcessHandleRequest`] (M3.10).
+/// Empty on success — the daemon-side bookkeeping is fire-and-forget
+/// from the source process's POV.  Errors are reported via
+/// `Response::Error`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct AnnounceCrossProcessHandleResponse {}
+
+/// Windows unknown-HANDLE resolution query payload (M3.10).
+///
+/// Sent by the target process's shim when its close-site / set-
+/// disposition hook encounters a HANDLE that is not in the local
+/// HandleMap.  The daemon looks up `(client_pid, handle)` where
+/// `client_pid` is the kernel-attested PID from
+/// `GetNamedPipeClientProcessId` on the named pipe carrying the
+/// request — NEVER a shim-provided value, since the shim runs in
+/// the untrusted process.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct ResolveUnknownHandleRequest {
+    /// The numeric HANDLE value in the requesting process's handle
+    /// table.  Cast to u64 so the wire format is platform-neutral.
+    pub handle: u64,
+}
+
+/// Successful HANDLE-resolution response (M3.10).  Carries the
+/// daemon-side `fd_id`, the original workspace path, and the kind
+/// of HANDLE so the requesting shim can populate its local
+/// HandleMap with the same metadata it would have if it had opened
+/// the HANDLE itself.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct CrossProcessHandleMetadataResponse {
+    /// Daemon-side fd_id the requesting shim should register the
+    /// HANDLE against.  Already refcount-tracked by the daemon — the
+    /// shim's `register_existing` will increment the local-map
+    /// refcount; daemon-side eviction happens on pipe disconnect.
+    pub fd_id: u64,
+    /// Original workspace path that was passed to the open call in
+    /// the source process.  UTF-8 bytes.
+    pub original_path: Vec<u8>,
+    /// HandleKind discriminator: 0 = File, 1 = Directory.  Find-handle
+    /// entries are not duplicable cross-process (they're synthetic
+    /// shim pointers) and never appear here.
+    pub kind: u8,
+}
+
+/// Unknown-HANDLE response (M3.10).  Indicates the
+/// `(client_pid, handle)` tuple did not match any tracked
+/// cross-process HANDLE.  The shim should treat the HANDLE as
+/// non-workspace and pass through.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct UnknownHandleResponse {}
 
 /// FdDup request payload for duplicating file descriptors
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -2227,6 +2344,32 @@ impl Request {
             },
         ))
     }
+
+    /// Construct an `AnnounceCrossProcessHandle` request (M3.10).  See
+    /// the request struct docs for the call-site contract.
+    pub fn announce_cross_process_handle(
+        source_fd_id: u64,
+        target_pid: u32,
+        target_handle: u64,
+    ) -> Self {
+        Self::AnnounceCrossProcessHandle((
+            b"1".to_vec(),
+            AnnounceCrossProcessHandleRequest {
+                source_fd_id,
+                target_pid,
+                target_handle,
+            },
+        ))
+    }
+
+    /// Construct a `ResolveUnknownHandle` request (M3.10).  See the
+    /// request struct docs for the call-site contract.
+    pub fn resolve_unknown_handle(handle: u64) -> Self {
+        Self::ResolveUnknownHandle((
+            b"1".to_vec(),
+            ResolveUnknownHandleRequest { handle },
+        ))
+    }
 }
 
 impl Response {
@@ -2562,6 +2705,28 @@ impl Response {
             error: message.into_bytes(),
             code,
         })
+    }
+
+    /// Cross-process HANDLE resolution HIT (M3.10).  Build a
+    /// `CrossProcessHandleMetadata` response carrying the original
+    /// workspace path, daemon-side fd_id, and HandleKind discriminator.
+    pub fn cross_process_handle_metadata(fd_id: u64, original_path: String, kind: u8) -> Self {
+        Self::CrossProcessHandleMetadata(CrossProcessHandleMetadataResponse {
+            fd_id,
+            original_path: original_path.into_bytes(),
+            kind,
+        })
+    }
+
+    /// Cross-process HANDLE resolution MISS (M3.10).
+    pub fn unknown_handle() -> Self {
+        Self::UnknownHandle(UnknownHandleResponse {})
+    }
+
+    /// Acknowledge an `AnnounceCrossProcessHandle` request (M3.10).
+    /// Empty payload — errors are signaled via `Response::Error`.
+    pub fn announce_cross_process_handle_ack() -> Self {
+        Self::AnnounceCrossProcessHandleAck(AnnounceCrossProcessHandleResponse {})
     }
 }
 

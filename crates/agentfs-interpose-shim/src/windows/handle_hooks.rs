@@ -278,6 +278,13 @@ stackable_hooks::hook! {
                 } else {
                     false
                 };
+                // M3.10: if the HANDLE isn't in our local map (it
+                // may have been duplicated cross-process from
+                // another process), ask the daemon to resolve it
+                // before flipping the pending_delete flag.
+                if super::handle_map::get().lookup_fd_id(hFile).is_none() {
+                    super::hooks::resolve_unknown_handle_via_daemon(hFile);
+                }
                 // Mirror the flag into the HANDLE map's per-fd_id
                 // FdState so the close-site hook can read it.
                 let updated = super::handle_map::get().set_pending_delete(hFile, delete);

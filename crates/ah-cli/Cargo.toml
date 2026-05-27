@@ -52,6 +52,18 @@ path = "src/bin/nt_query_dir_probe.rs"
 name = "deferred_delete_probe"
 path = "src/bin/deferred_delete_probe.rs"
 
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+#  e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink`
+# to pin the M3.10 cross-process DuplicateHandle tracking.  The
+# parent process opens a workspace file, marks it delete-on-close,
+# spawns a child process, DuplicateHandles the file HANDLE into the
+# child, waits for the child to read+close it, then closes its own.
+# The shim's M3.10 announce + resolve path is exercised end-to-end.
+[[bin]]
+name = "cross_proc_dup_probe"
+path = "src/bin/cross_proc_dup_probe.rs"
+
 [features]
 # All snapshot providers enabled by default. Runtime availability checks
 # determine which providers can actually be used on each platform:

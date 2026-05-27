@@ -466,6 +466,16 @@ const NON_FS_ISOLATION_INJECT_TESTS: &[&str] = &[
     "e2e_windows_noninteractive_defaults_to_deny",
     "e2e_windows_denied_path_no_real_syscall_fallthrough",
     "e2e_windows_getfinalpathname_overlay_translation",
+    // agentfs_shim_child_propagation.rs — exercises Detours
+    // child-process auto-propagation (CreateProcessW hook).  Does NOT
+    // test filesystem isolation directly; it asserts the shim DLL
+    // loads into grandchildren by counting `init pid=` log lines in
+    // captured stderr.  The CLI-level coverage of the *consequence*
+    // (cross-process HANDLE tracking) is the M3.10 e2e test
+    // `e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink`
+    // which depends on this propagation working.
+    "agentfs_shim_propagates_injection_to_grandchildren",
+    "no_shim_load_when_not_injected",
 ];
 
 /// Lint-style meta-test (Gap 1 of Windows-Interpose-Parity M6). Scans
@@ -1968,5 +1978,163 @@ fn e2e_windows_sandbox_interpose_deferred_delete_on_close() {
     assert_eq!(
         second_n, 1,
         "M3.9 deferred-delete: second read through B (after closing A) should still return 1 byte (the file is not yet deleted); got {second_n}.\nstdout:\n{stdout}",
+    );
+}
+
+/// M3.10 (2026-05-27): exercises cross-process `DuplicateHandle`
+/// tracking end-to-end.  The parent probe opens a workspace file,
+/// marks it delete-on-close, spawns a child process, duplicates the
+/// HANDLE into the child, the child reads via the duplicated HANDLE
+/// then closes it, the parent then closes its own HANDLE.  The shim's
+/// M3.10 path is exercised at three points:
+///
+///   1. Parent's `DuplicateHandle` hook detects the cross-process
+///      target and sends `Request::AnnounceCrossProcessHandle` to the
+///      daemon.
+///   2. Child's `CloseHandle` (or `NtClose`) hook encounters an
+///      unknown HANDLE and queries `Request::ResolveUnknownHandle`,
+///      which HITs and populates the child's local HandleMap.
+///   3. At the child's last close of the duplicated HANDLE, the shim
+///      issues `Request::Unlink` because `pending_delete=true` and
+///      `was_last=true`.
+///
+/// Skips with `[skip] AgentFS WinFsp mount not available` when no
+/// AgentFS daemon mount is reachable.  Does NOT use `#[ignore]`.
+///
+/// Known limitation surfaced by this test on the CI runner: Detours'
+/// child-process auto-injection MAY or may not propagate to the
+/// `cross_proc_dup_probe child` invocation spawned by the parent
+/// probe.  If it doesn't, the child won't have the shim loaded and
+/// the `Request::ResolveUnknownHandle` will never fire — the test
+/// detects this via the missing `CrossProcessHandle[resolved]` log
+/// line and fails with a diagnostic message recommending the
+/// follow-up (hooking `CreateProcessW` in the shim to force
+/// `DetourCreateProcessWithDllsW` for child spawns).
+#[test]
+fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        eprintln!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let pid = std::process::id();
+
+    let probe_path = PathBuf::from(env!("CARGO_BIN_EXE_cross_proc_dup_probe"));
+    assert!(
+        probe_path.exists(),
+        "cross_proc_dup_probe binary not found at {} — did Cargo build it? \
+         See [[bin]] declaration in crates/ah-cli/Cargo.toml.",
+        probe_path.display(),
+    );
+
+    // Seed the target file in the workspace.
+    let target_name = format!("cross_proc_dup_{pid}.txt");
+    std::fs::write(
+        ws_path.join(&target_name),
+        b"cross-process-duplicate-handle-content",
+    )
+    .expect("seed cross-proc-dup target");
+
+    let probe_path_bash = probe_path.to_string_lossy().replace('\\', "/");
+    let bash_cmd = format!("'{probe_path_bash}' parent '{target_name}'");
+
+    let (rc, stdout, stderr) =
+        run_sandbox_with_log(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+
+    assert_eq!(
+        rc, 0,
+        "M3.10 cross-process-dup probe exited non-zero ({rc}).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+
+    // Verify the parent's diagnostic lines.
+    let parent_must_contain = [
+        "OPENED=",
+        "MARKED_DELETE_OK",
+        "CHILD_SPAWNED",
+        "DUP_TO_CHILD_OK",
+        "CLOSED_PARENT",
+        "DONE",
+    ];
+    for needle in &parent_must_contain {
+        assert!(
+            stdout.contains(needle),
+            "M3.10 cross-process-dup: parent missing `{needle}` line.\n\
+             stdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+    }
+
+    // Verify the child's diagnostic lines.  These prove the child
+    // was successfully launched with the shim injected — if the
+    // child were unshimmed, the `READ_OK=` and `CHILD_CLOSED` lines
+    // would still print (no shim required to call ReadFile +
+    // CloseHandle) but the daemon-side log signals below would be
+    // absent.
+    let child_must_contain = ["CHILD_STARTED", "READ_OK=", "CHILD_CLOSED", "CHILD_DONE"];
+    for needle in &child_must_contain {
+        assert!(
+            stdout.contains(needle),
+            "M3.10 cross-process-dup: child missing `{needle}` line — the parent's \
+             CreateProcessW didn't spawn the child correctly or the child crashed.\n\
+             stdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+    }
+
+    // Shim log signals.  These prove the M3.10 code path fired
+    // end-to-end:
+    //
+    //   - `hook=DuplicateHandle` + `DuplicateHandle[cross-process-announce]`
+    //     proves the parent's DuplicateHandle hook saw the cross-
+    //     process target and announced to the daemon.
+    //   - `CrossProcessHandle[resolved]` proves the child's shim
+    //     resolved an unknown HANDLE via the daemon.
+    //   - `FileDispositionInfo[deferred-unlink]` proves the child's
+    //     close-site issued Request::Unlink at last-close.
+    //
+    // If `CrossProcessHandle[resolved]` is missing, the most likely
+    // cause is that the child process did NOT have the shim
+    // injected (Detours' auto-propagation to child processes did
+    // not fire).  In that case the test fails here with a
+    // diagnostic, and the follow-up is to hook CreateProcessW in
+    // the shim so the parent's spawn-of-child always goes through
+    // DetourCreateProcessWithDllsW.
+    assert!(
+        stderr.contains("DuplicateHandle[cross-process-announce]"),
+        "M3.10: the parent's DuplicateHandle hook did NOT log the cross-process announce. \
+         Either the hook isn't firing (Detours injection failed in the parent), or the \
+         M3.10 announce code path is broken.  AGENTFS_INTERPOSE_LOG=1 is set.\n\
+         stderr:\n{stderr}",
+    );
+    assert!(
+        stderr.contains("CrossProcessHandle[resolved]"),
+        "M3.10: the child's CloseHandle did NOT resolve the cross-process HANDLE via \
+         the daemon.  Most likely cause: the child process was launched without the \
+         shim injected (Detours did NOT auto-propagate to the child).  The fix is to \
+         hook CreateProcessW in the shim so child processes are spawned via \
+         DetourCreateProcessWithDllsW.\nstderr:\n{stderr}",
+    );
+    assert!(
+        stderr.contains("FileDispositionInfo[deferred-unlink]"),
+        "M3.10: the deferred Request::Unlink did not fire at last-close.  This means \
+         the cross-process HANDLE was either never resolved (so the child's HandleMap \
+         entry was never created), or the pending_delete flag was lost between \
+         parent and child.\nstderr:\n{stderr}",
+    );
+
+    // Critical invariant: after both HANDLEs are closed, the file
+    // is gone from the host workspace.
+    let host_after = ws_path.join(&target_name);
+    assert!(
+        !host_after.exists(),
+        "M3.10 cross-process-dup: target file `{}` should have been deleted by the \
+         deferred Request::Unlink at last-handle-close (which occurred in the CHILD \
+         process, with the daemon resolving the unknown HANDLE), but it still exists \
+         on the host.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        host_after.display(),
     );
 }
