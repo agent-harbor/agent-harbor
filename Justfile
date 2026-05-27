@@ -511,6 +511,10 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
 test-rust-package pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
+# Run the local Linux-verifiable nFPM activation contract tests for M3.
+test-native-linux-nfpm-activation:
+    just test-rust-package ah-activation-store --test m3_native_linux_nfpm_activation
+
 # Download and validate local voice model caches.
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}

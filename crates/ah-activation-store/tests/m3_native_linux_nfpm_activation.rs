@@ -1,0 +1,446 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![cfg(unix)]
+
+use ah_activation_store::{ActivationStore, LiveReference, VersionId};
+use serde_json::Value;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tempfile::TempDir;
+
+static TEST_NONCE: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn native_linux_postinstall_stages_and_activates_installed_version() {
+    let mut log = TestLog::new("native_linux_postinstall_stages_and_activates_installed_version");
+    let temp = TempDir::new().expect("tempdir");
+    let harness = HookHarness::new(temp.path());
+    let version = "2026.05.27";
+    stage_native_package_source(temp.path(), version, "postinstall", &mut log);
+
+    run_postinstall(&harness, temp.path(), version, &mut log);
+
+    let store = ActivationStore::open(temp.path().join("store")).expect("open activation store");
+    let version_id = VersionId::new(version).expect("version id");
+    let version_root = store.version_root(&version_id);
+    assert_eq!(
+        store.current_version().expect("current version").as_ref(),
+        Some(&version_id),
+        "{}",
+        log.failure_hint()
+    );
+    assert!(
+        version_root.join("bin/ah").is_file(),
+        "postinstall did not stage ah into {}; {}",
+        version_root.display(),
+        log.failure_hint()
+    );
+    assert_file_eq(
+        version_root.join("share/agent-harbor/ah-lib/version"),
+        "postinstall-ah-lib\n",
+        &log,
+    );
+    assert_current_json_root(temp.path().join("store/current.json"), &version_root, &log);
+    assert_log_lines_exactly(&harness.systemctl_log, &["daemon-reload"], &log);
+}
+
+#[test]
+fn native_linux_launcher_resolves_activation_store_current() {
+    let mut log = TestLog::new("native_linux_launcher_resolves_activation_store_current");
+    let temp = TempDir::new().expect("tempdir");
+    let store = ActivationStore::open(temp.path().join("store")).expect("open activation store");
+    let version = VersionId::new("current-version").expect("version");
+    let staged = store.stage_version(version.clone()).expect("stage version");
+    write_executable(
+        staged.path().join("bin/ah"),
+        "printf 'activated-current\\n'\n",
+    );
+    staged.commit().expect("commit version");
+    store.activate_version(&version).expect("activate current");
+
+    let fallback = temp.path().join("pkg/9999.99.99/bin/ah");
+    write_executable(&fallback, "printf 'package-source-fallback\\n'\n");
+
+    let launcher = temp.path().join("ah");
+    fs::copy(
+        repo_root().join("packaging/nfpm/launchers/agent-harbor-launcher"),
+        &launcher,
+    )
+    .expect("copy launcher");
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("chmod launcher");
+
+    let output = Command::new(&launcher)
+        .env("AH_ACTIVATION_STORE", temp.path().join("store"))
+        .env("AH_PACKAGE_SOURCE_ROOT", temp.path().join("pkg"))
+        .output()
+        .expect("run launcher through current symlink");
+    write_output(&mut log, "launcher_current_symlink", &output);
+    assert!(output.status.success(), "{}", log.failure_hint());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout utf8"),
+        "activated-current\n",
+        "{}",
+        log.failure_hint()
+    );
+
+    fs::remove_file(temp.path().join("store/current")).expect("remove current symlink");
+    let output = Command::new(&launcher)
+        .env("AH_ACTIVATION_STORE", temp.path().join("store"))
+        .env("AH_PACKAGE_SOURCE_ROOT", temp.path().join("pkg"))
+        .output()
+        .expect("run launcher through current.json root");
+    write_output(&mut log, "launcher_current_json", &output);
+    assert!(output.status.success(), "{}", log.failure_hint());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout utf8"),
+        "activated-current\n",
+        "{}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+fn native_linux_upgrade_does_not_stop_daemon_or_runners() {
+    let mut log = TestLog::new("native_linux_upgrade_does_not_stop_daemon_or_runners");
+    let temp = TempDir::new().expect("tempdir");
+    let harness = HookHarness::new(temp.path());
+    stage_native_package_source(temp.path(), "1.0.0", "upgrade-old", &mut log);
+    run_postinstall(&harness, temp.path(), "1.0.0", &mut log);
+    clear_log(&harness.systemctl_log);
+
+    let mut daemon = ChildGuard::spawn("daemon", &mut log);
+    let mut runner = ChildGuard::spawn("runner", &mut log);
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let old = VersionId::new("1.0.0").expect("old version");
+    let old_root = store.version_root(&old);
+    store
+        .write_live_reference(&LiveReference::activation_daemon(
+            "native-linux-live-daemon",
+            daemon.id(),
+            old.clone(),
+            old_root.join("bin/ah"),
+        ))
+        .expect("write daemon reference");
+    store
+        .write_live_reference(&LiveReference::activation_runner(
+            "native-linux-live-runner",
+            runner.id(),
+            old.clone(),
+            old_root.join("share/agent-harbor/ah-lib"),
+        ))
+        .expect("write runner reference");
+
+    run_preremove(&harness, &["upgrade"], &mut log);
+    assert_log_lines_exactly(&harness.systemctl_log, &[], &log);
+
+    stage_native_package_source(temp.path(), "1.1.0", "upgrade-new", &mut log);
+    run_postinstall(&harness, temp.path(), "1.1.0", &mut log);
+
+    assert_child_still_running(&mut daemon, &log);
+    assert_child_still_running(&mut runner, &log);
+    assert_eq!(
+        store.current_version().expect("current version").as_ref(),
+        Some(&VersionId::new("1.1.0").expect("new version")),
+        "{}",
+        log.failure_hint()
+    );
+    assert!(
+        old_root.join("bin/ah").is_file()
+            && store.live_references_dir().join("native-linux-live-runner.json").is_file(),
+        "upgrade removed live old payloads or references; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
+fn native_linux_final_remove_preserves_live_activation_payloads() {
+    let mut log = TestLog::new("native_linux_final_remove_preserves_live_activation_payloads");
+    let temp = TempDir::new().expect("tempdir");
+    let harness = HookHarness::new(temp.path());
+    stage_native_package_source(temp.path(), "2.0.0", "final-remove", &mut log);
+    run_postinstall(&harness, temp.path(), "2.0.0", &mut log);
+    clear_log(&harness.systemctl_log);
+
+    let mut runner = ChildGuard::spawn("runner", &mut log);
+    let store = ActivationStore::open(temp.path().join("store")).expect("open store");
+    let version = VersionId::new("2.0.0").expect("version");
+    let version_root = store.version_root(&version);
+    store
+        .write_live_reference(&LiveReference::activation_runner(
+            "native-linux-final-remove-runner",
+            runner.id(),
+            version.clone(),
+            version_root.join("bin/ah"),
+        ))
+        .expect("write runner reference");
+
+    run_preremove(&harness, &["remove"], &mut log);
+
+    assert_log_lines_exactly(
+        &harness.systemctl_log,
+        &[
+            "stop ah-fs-snapshots-daemon",
+            "disable ah-fs-snapshots-daemon",
+        ],
+        &log,
+    );
+    assert_child_still_running(&mut runner, &log);
+    assert!(
+        version_root.join("bin/ah").is_file()
+            && store
+                .live_references_dir()
+                .join("native-linux-final-remove-runner.json")
+                .is_file(),
+        "final removal deleted a live activation payload or reference; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        store.current_version().expect("current version").as_ref(),
+        Some(&version),
+        "{}",
+        log.failure_hint()
+    );
+}
+
+struct HookHarness {
+    fake_bin: PathBuf,
+    fake_systemd: PathBuf,
+    systemctl_log: PathBuf,
+}
+
+impl HookHarness {
+    fn new(root: &Path) -> Self {
+        let fake_bin = root.join("bin");
+        let fake_systemd = root.join("run-systemd-system");
+        let systemctl_log = root.join("systemctl.log");
+        fs::create_dir_all(&fake_bin).expect("create fake bin");
+        fs::create_dir_all(&fake_systemd).expect("create fake systemd runtime");
+        fs::write(&systemctl_log, "").expect("create systemctl log");
+        write_executable(
+            fake_bin.join("systemctl"),
+            "printf '%s\\n' \"$*\" >> \"$SYSTEMCTL_LOG\"\n",
+        );
+        Self {
+            fake_bin,
+            fake_systemd,
+            systemctl_log,
+        }
+    }
+}
+
+struct ChildGuard {
+    label: &'static str,
+    child: Child,
+}
+
+impl ChildGuard {
+    fn spawn(label: &'static str, log: &mut TestLog) -> Self {
+        let child = Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawn {label}: {error}; {}", log.failure_hint()));
+        writeln!(log.file, "{label}_pid={}", child.id()).expect("write child pid");
+        Self { label, child }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn assert_child_still_running(child: &mut ChildGuard, log: &TestLog) {
+    match child.child.try_wait().expect("check child status") {
+        None => {}
+        Some(status) => panic!(
+            "{} exited during package hook with status {status}; {}",
+            child.label,
+            log.failure_hint()
+        ),
+    }
+}
+
+fn stage_native_package_source(root: &Path, version: &str, marker: &str, log: &mut TestLog) {
+    let source = root.join("pkg").join(version);
+    fs::create_dir_all(source.join("bin")).expect("create package bin");
+    fs::create_dir_all(source.join("share/agent-harbor/ah-lib")).expect("create ah-lib");
+    let real_ah = assert_cmd::cargo::cargo_bin("ah");
+    fs::copy(&real_ah, source.join("bin/ah")).unwrap_or_else(|error| {
+        panic!(
+            "copy real ah from {}: {error}; {}",
+            real_ah.display(),
+            log.failure_hint()
+        )
+    });
+    fs::set_permissions(source.join("bin/ah"), fs::Permissions::from_mode(0o755))
+        .expect("chmod copied ah");
+    fs::write(
+        source.join("share/agent-harbor/ah-lib/version"),
+        format!("{marker}-ah-lib\n"),
+    )
+    .expect("write ah-lib marker");
+}
+
+fn run_postinstall(harness: &HookHarness, root: &Path, version: &str, log: &mut TestLog) {
+    run_hook(
+        &repo_root().join("packaging/nfpm/scripts/postinstall.sh"),
+        harness,
+        root,
+        &[("AH_NFPM_VERSION", version)],
+        &["configure"],
+        log,
+    );
+}
+
+fn run_preremove(harness: &HookHarness, arguments: &[&str], log: &mut TestLog) {
+    run_hook(
+        &repo_root().join("packaging/nfpm/scripts/preremove.sh"),
+        harness,
+        harness.systemctl_log.parent().expect("systemctl log parent"),
+        &[],
+        arguments,
+        log,
+    );
+}
+
+fn run_hook(
+    script: &Path,
+    harness: &HookHarness,
+    root: &Path,
+    extra_env: &[(&str, &str)],
+    arguments: &[&str],
+    log: &mut TestLog,
+) {
+    let mut command = Command::new("sh");
+    command
+        .arg(script)
+        .args(arguments)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                harness.fake_bin.display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("SYSTEMCTL_LOG", &harness.systemctl_log)
+        .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", &harness.fake_systemd)
+        .env("AH_PACKAGE_SOURCE_ROOT", root.join("pkg"))
+        .env("AH_ACTIVATION_STORE", root.join("store"))
+        .env(
+            "AH_NFPM_DAEMON_PID_FILE",
+            root.join("run/missing-daemon.pid"),
+        );
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let output = command.output().expect("run package hook");
+    write_output(log, &format!("hook {}", script.display()), &output);
+    assert!(
+        output.status.success(),
+        "hook {} {arguments:?} failed; {}",
+        script.display(),
+        log.failure_hint()
+    );
+}
+
+fn write_executable(path: impl AsRef<Path>, body: &str) {
+    let path = path.as_ref();
+    fs::create_dir_all(path.parent().expect("executable parent")).expect("create parent");
+    fs::write(path, format!("#!/bin/sh\n{body}")).expect("write executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+}
+
+fn assert_file_eq(path: impl AsRef<Path>, expected: &str, log: &TestLog) {
+    let path = path.as_ref();
+    let actual = fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read {}: {error}; {}", path.display(), log.failure_hint()));
+    assert_eq!(actual, expected, "{}", log.failure_hint());
+}
+
+fn assert_current_json_root(path: impl AsRef<Path>, expected: &Path, log: &TestLog) {
+    let path = path.as_ref();
+    let current: Value = serde_json::from_str(&fs::read_to_string(path).unwrap_or_else(|error| {
+        panic!("read {}: {error}; {}", path.display(), log.failure_hint())
+    }))
+    .unwrap_or_else(|error| panic!("parse current.json: {error}; {}", log.failure_hint()));
+    assert_eq!(
+        current["root"],
+        expected.to_string_lossy().as_ref(),
+        "{}",
+        log.failure_hint()
+    );
+}
+
+fn assert_log_lines_exactly(log_path: &Path, expected: &[&str], log: &TestLog) {
+    let contents = fs::read_to_string(log_path).expect("read systemctl log");
+    let actual: Vec<&str> = contents.lines().collect();
+    assert_eq!(
+        actual,
+        expected,
+        "systemctl log was not exact; contents={contents:?}; {}",
+        log.failure_hint()
+    );
+}
+
+fn clear_log(path: &Path) {
+    fs::write(path, "").expect("clear log");
+}
+
+fn write_output(log: &mut TestLog, label: &str, output: &std::process::Output) {
+    writeln!(
+        log.file,
+        "{label} status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .expect("write command output");
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("repo root")
+        .to_path_buf()
+}
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(test_name: &str) -> Self {
+        let log_dir = repo_root().join("target/test-logs/ah-activation-store");
+        fs::create_dir_all(&log_dir).expect("create log dir");
+        let path = log_dir.join(format!(
+            "{test_name}-{}-{}.log",
+            std::process::id(),
+            TEST_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .expect("create test log");
+        writeln!(file, "test_name={test_name}").expect("write test name");
+        Self { path, file }
+    }
+
+    fn failure_hint(&self) -> String {
+        format!("full log: {}", self.path.display())
+    }
+}

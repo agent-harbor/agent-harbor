@@ -18,6 +18,14 @@ if [ -x "${store}/current/bin/${tool}" ]; then
 fi
 
 if [ -f "${store}/current.json" ]; then
+  current_root="$(
+    sed -n 's/.*"root"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+      "${store}/current.json" | head -n 1
+  )"
+  if [ -n "${current_root:-}" ] && [ -x "${current_root}/bin/${tool}" ]; then
+    exec "${current_root}/bin/${tool}" "$@"
+  fi
+
   current_version="$(
     sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
       "${store}/current.json" | head -n 1

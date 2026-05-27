@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Home Manager, NixOS, and local dotfiles proofs are complete; run `just test-nix-darwin-switch` against a prepared macOS guest or dedicated Darwin host and attach the evidence before completion.
-  :last_updated: 2026-05-26
-  :current_milestone: M2 (in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, and the nix-darwin runtime proof harness is implemented but not yet executed.
+  :next_steps: M2 Darwin runtime proof and M3 native Linux package-manager container matrix remain outstanding; the local Linux nFPM hook and launcher contract slice is implemented and verified.
+  :last_updated: 2026-05-27
+  :current_milestone: M3 (Linux-verifiable slice in progress)
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, and local native Linux nFPM postinstall/launcher/removal contracts now pass against real package scripts.
   :END:
 
 * Introduction
@@ -423,7 +423,7 @@
 
 ** M3: Native Linux Package Activation
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M1
    :END:
 
@@ -432,26 +432,30 @@
    runners during upgrades.
 
 *** Deliverables
-    - [ ] Stage native package payloads into `/var/lib/agent-harbor/versions/<version>`.
-    - [ ] Add stable `/usr/bin/ah` launcher behavior that resolves the activation store current pointer.
-    - [ ] Update nFPM lifecycle hooks to distinguish upgrade from final removal for every native format.
-    - [ ] Ensure `ah-fs-snapshots-daemon` upgrade does not interrupt live sessions.
+    - [X] Stage native nFPM package payloads into `/var/lib/agent-harbor/versions/<version>` from the package source root during postinstall, with test overrides for non-root local execution.
+    - [X] Add stable `/usr/bin/ah` launcher behavior that resolves the activation store current pointer before falling back to package-source payloads.
+    - [X] Update nFPM lifecycle hooks to distinguish upgrade from final removal for local DEB/RPM/APK/Arch hook semantics.
+    - [X] Ensure `ah-fs-snapshots-daemon` nFPM upgrade hooks do not stop or restart live services or runners in the local hook simulator.
     - [ ] Add cleanup commands that refuse live versions and print blocking references.
     - [ ] Add container-backed package-manager tests for dpkg, rpm, apk, and pacman packages.
 
 *** Verification
     - test_name: native_linux_postinstall_stages_and_activates_installed_version
-      description: Builds a native package, runs its post-install hook, and verifies the managed activation store is current.
-      status: pending
+      description: Runs the native nFPM post-install hook against a versioned package-source payload containing a real `ah` binary, then verifies the managed activation store is current.
+      status: completed
+      evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_postinstall_stages_and_activates_installed_version`.
     - test_name: native_linux_upgrade_does_not_stop_daemon_or_runners
-      description: Executes an upgrade with live daemon and runner processes and verifies they continue running.
-      status: pending
+      description: Executes the native nFPM upgrade hook path with live process sentinels and verifies the hooks do not stop them while postinstall activates N+1.
+      status: completed
+      evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_upgrade_does_not_stop_daemon_or_runners`.
     - test_name: native_linux_launcher_resolves_activation_store_current
       description: Verifies new invocations go through the stable launcher to the activated version.
-      status: pending
+      status: completed
+      evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_launcher_resolves_activation_store_current`.
     - test_name: native_linux_final_remove_preserves_live_activation_payloads
       description: Verifies final removal leaves live referenced versions in place unless explicitly forced.
-      status: pending
+      status: completed
+      evidence: `just test-native-linux-nfpm-activation` passed on 2026-05-27; this includes `native_linux_final_remove_preserves_live_activation_payloads`.
     - test_name: container_native_linux_deb_upgrade_preserves_live_sessions
       description: Installs version N with dpkg or apt in an Ubuntu or Debian container, upgrades to N+1, and verifies live sessions survive.
       status: pending
@@ -463,9 +467,34 @@
       status: pending
 
 *** Implementation Details
-    Native Linux packaging currently installs package-owned files and has only
-    partial upgrade-safe behavior. The desired path is managed activation-store
-    staging plus package hooks that invoke the generic activation command.
+    Native Linux nFPM packaging now has a locally verified managed activation
+    path. `packaging/nfpm/scripts/postinstall.sh` discovers the installed
+    version under `/usr/lib/agent-harbor/pkg/<version>` by default, stages that
+    payload under `/var/lib/agent-harbor/versions/<version>`, and invokes the
+    generic `ah daemon activate-installed-version --storage-mode managed`
+    command from the staged payload. Test-only environment overrides cover the
+    package source root, activation store, version id, daemon PID/control paths,
+    and systemd runtime marker so the same script can run without root in the
+    local Linux test environment.
+
+    The stable nFPM launcher resolves `/var/lib/agent-harbor/current` first,
+    then the `current.json` root, then a managed-version id in `current.json`,
+    and only then falls back to `/usr/lib/agent-harbor/pkg/<version>/bin/<tool>`
+    for bootstrap. This keeps new invocations on the activated payload when an
+    activation exists while preserving package-source fallback for first-run or
+    partial installs.
+
+    `packaging/nfpm/scripts/preremove.sh` continues to treat upgrade,
+    failed-upgrade, abort-upgrade, deconfigure, and RPM `$1 == 1` as upgrade
+    paths that do not stop or disable the package-owned snapshot daemon. Final
+    removal may stop and disable `ah-fs-snapshots-daemon`, but the hook does
+    not delete activation-store payloads or live-reference manifests.
+
+    This is the local Linux-verifiable nFPM hook and launcher slice only. It
+    does not yet prove upgrades through dpkg/apt, rpm/dnf, apk, or pacman in
+    containers; it does not cover AppImage or portable tarball activation; and
+    it does not prove the broader multi-session mocked-LLM package-manager
+    matrix.
 
     Local hook simulations are kept as fast unit-level package contract tests.
     The Linux release proof extends the existing container package-verification
@@ -493,10 +522,12 @@
     - tests/fleet-container-harness - Existing Docker and Incus harness pieces.
 
 *** Outstanding Tasks
-    - [ ] Audit every nFPM hook for upgrade versus final-removal semantics.
-    - [ ] Add package-build fixtures that can run lifecycle hooks locally.
+    - [X] Audit every nFPM hook for upgrade versus final-removal semantics.
+    - [X] Add package-build fixtures that can run lifecycle hooks locally.
+    - [X] Add focused local Linux nFPM postinstall, launcher, upgrade, and final-removal tests using the real scripts and a real `ah` activation binary where practical.
     - [ ] Add guest-side container drivers for package install, upgrade, evidence capture, and cleanup assertions.
     - [ ] Add realistic multi-session upgrade tests using only a mocked LLM server.
+    - [ ] Extend native activation coverage to AppImage and portable tarball flows, or explicitly move those package families to a later milestone before claiming M3 complete.
 
 ** M4: Homebrew and macOS App Activation
    :PROPERTIES:

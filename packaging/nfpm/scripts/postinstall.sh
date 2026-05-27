@@ -9,6 +9,77 @@
 #
 # M21: This script now handles systemd service setup for ah-fs-snapshots-daemon.
 
+set -eu
+
+activation_store="${AH_ACTIVATION_STORE:-/var/lib/agent-harbor}"
+package_source_root="${AH_PACKAGE_SOURCE_ROOT:-/usr/lib/agent-harbor/pkg}"
+runtime_channel="${AH_NFPM_RUNTIME_CHANNEL:-native-linux}"
+
+detect_package_source_dir() {
+  if [ -n "${AH_NFPM_INSTALLED_VERSION_DIR:-}" ]; then
+    printf '%s\n' "$AH_NFPM_INSTALLED_VERSION_DIR"
+    return 0
+  fi
+
+  if [ -n "${AH_NFPM_VERSION:-}" ]; then
+    printf '%s/%s\n' "$package_source_root" "$AH_NFPM_VERSION"
+    return 0
+  fi
+
+  if [ ! -d "$package_source_root" ]; then
+    return 1
+  fi
+
+  find "$package_source_root" -mindepth 1 -maxdepth 1 -type d 2>/dev/null |
+    sort |
+    tail -n 1
+}
+
+activate_installed_version() {
+  source_dir="$(detect_package_source_dir || true)"
+  if [ -z "${source_dir:-}" ] || [ ! -d "$source_dir" ]; then
+    echo "Agent Harbor package source root not found; skipping installed-version activation."
+    return 0
+  fi
+
+  version_id="${AH_NFPM_VERSION:-$(basename "$source_dir")}"
+  version_dir="${activation_store}/versions/${version_id}"
+
+  if [ ! -d "$version_dir" ]; then
+    staging_parent="${activation_store}/.staging"
+    staging_dir="${staging_parent}/nfpm-${version_id}.$$"
+    mkdir -p "${activation_store}/versions" "$staging_parent"
+    rm -rf "$staging_dir"
+    mkdir -p "$staging_dir"
+    cp -a "${source_dir}/." "$staging_dir/"
+    mv "$staging_dir" "$version_dir"
+  fi
+
+  ah_bin="${AH_NFPM_AH_BIN:-${version_dir}/bin/ah}"
+  if [ ! -x "$ah_bin" ]; then
+    echo "Agent Harbor staged payload does not contain executable bin/ah: ${ah_bin}" >&2
+    return 1
+  fi
+
+  set -- daemon activate-installed-version \
+    --installed-version-dir "$version_dir" \
+    --storage-mode managed \
+    --version-id "$version_id" \
+    --activation-store "$activation_store" \
+    --runtime-channel "$runtime_channel"
+
+  if [ -n "${AH_NFPM_DAEMON_PID_FILE:-}" ]; then
+    set -- "$@" --pid-file "$AH_NFPM_DAEMON_PID_FILE"
+  fi
+  if [ -n "${AH_NFPM_DAEMON_CONTROL_SOCK:-}" ]; then
+    set -- "$@" --control-sock "$AH_NFPM_DAEMON_CONTROL_SOCK"
+  fi
+
+  "$ah_bin" "$@"
+}
+
+activate_installed_version
+
 # Reload systemd to pick up the new service file (if systemd is available)
 # The daemon-reload is necessary after installing new service files.
 # See: https://www.freedesktop.org/software/systemd/man/systemctl.html#daemon-reload
