@@ -210,10 +210,15 @@ stackable_hooks::hook! {
                 let request = Request::rename(original_path.clone(), new_abs.clone());
                 match send_daemon_request(request) {
                     Some(Ok(Response::Rename(_))) => {
+                        // Preserve the entry's fd_id across the rename
+                        // (M3.7): the daemon's directory-stream HandleId
+                        // is unchanged by the rename — only the stored
+                        // path is updated.
                         super::handle_map::get().register(
                             hFile,
                             std::ffi::OsString::from(&new_abs),
                             entry.kind,
+                            entry.fd_id,
                         );
                         log_hook_str("SetFileInformationByHandle", Some(&original_path), Some(&new_abs), "Rename", Outcome::Ok);
                         1

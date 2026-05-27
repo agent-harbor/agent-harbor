@@ -127,42 +127,98 @@ fn test_fd_open_response_wire_format_is_stable() {
     }
 }
 
-/// Wire-format check for the new `FdOpenWindows` variant.  This is the
+/// Wire-format check for the `FdOpenWindows` variant.  This is the
 /// counterpart to `test_fd_open_response_wire_format_is_stable` for the
-/// new variant introduced in M2: it must decode cleanly and the payload
-/// must carry a u64 HANDLE value in little-endian order.
+/// new variant introduced in M2 and extended in M3.7: it must decode
+/// cleanly and the payload must carry `handle` (u64, little-endian)
+/// followed by `fd_id` (u64, little-endian), in that order.
+///
+/// The M3.7 layout adds an `fd_id: u64` field at the END of the
+/// container.  SSZ container encoding lays fixed-size fields out in
+/// declaration order, so the leading bytes carrying `handle` are
+/// preserved byte-for-byte.  Existing daemons writing the pre-M3.7
+/// layout would emit only 8 payload bytes; new daemons emit 16
+/// (8 for `handle` + 8 for `fd_id`).  Decoders therefore MUST be
+/// updated in lockstep with daemon producers — there is no
+/// forward-compat option for an in-place extension, but the byte
+/// layout of `handle` is preserved as required by the M3.7 design.
+///
+/// For non-directory opens the daemon sets `fd_id = 0`; the shim
+/// only consults `fd_id` for `HandleKind::Directory` entries.
 #[test]
 fn test_fd_open_windows_response_wire_format() {
-    let response = Response::fd_open_windows(0x0000_0000_DEAD_BEEFu64);
+    let response =
+        Response::fd_open_windows_with_fd_id(0x0000_0000_DEAD_BEEFu64, 0x1122_3344_5566_7788u64);
     let bytes = response.as_ssz_bytes();
 
-    // The new variant is the LAST entry in the Response union, so its
-    // selector byte is whatever the union's current arity yields.  We
-    // assert structural properties (length and round-trip) rather than
-    // pin a numeric selector — the selector value depends on the exact
-    // count of preceding variants and is allowed to shift if additional
-    // variants are added after this one in the future.  The Unix-side
-    // byte-stability assertion above (FdOpen) is what protects
-    // backward compatibility with deployed peers.
-    let payload_len = std::mem::size_of::<u64>();
+    // Structural assertions: 1 selector byte + 8 bytes (handle) + 8 bytes (fd_id).
+    let payload_len = std::mem::size_of::<u64>() * 2;
     assert_eq!(
         bytes.len(),
         1 + payload_len,
-        "FdOpenWindows wire format should be 1 selector byte + 8 payload bytes"
+        "FdOpenWindows wire format should be 1 selector byte + 16 payload bytes (handle u64 + fd_id u64)"
     );
-    let payload = &bytes[1..];
-    let mut le = [0u8; 8];
-    le.copy_from_slice(payload);
+
+    // Pin the byte layout: handle is the first 8 bytes (little-endian),
+    // fd_id is the next 8 bytes (little-endian).  This guarantees the
+    // M3.7 extension preserves the leading `handle` bytes.
+    let handle_bytes = &bytes[1..9];
+    let mut handle_le = [0u8; 8];
+    handle_le.copy_from_slice(handle_bytes);
     assert_eq!(
-        u64::from_le_bytes(le),
+        u64::from_le_bytes(handle_le),
         0x0000_0000_DEAD_BEEF,
-        "HANDLE payload should be little-endian u64"
+        "HANDLE payload should be the first 8 little-endian bytes after the selector"
+    );
+    let fd_id_bytes = &bytes[9..17];
+    let mut fd_id_le = [0u8; 8];
+    fd_id_le.copy_from_slice(fd_id_bytes);
+    assert_eq!(
+        u64::from_le_bytes(fd_id_le),
+        0x1122_3344_5566_7788,
+        "fd_id payload should be the second 8 little-endian bytes after the selector"
     );
 
     let decoded = Response::from_ssz_bytes(&bytes)
         .expect("Response::FdOpenWindows should round-trip via SSZ");
     match decoded {
-        Response::FdOpenWindows(r) => assert_eq!(r.handle, 0x0000_0000_DEAD_BEEFu64),
+        Response::FdOpenWindows(r) => {
+            assert_eq!(r.handle, 0x0000_0000_DEAD_BEEFu64);
+            assert_eq!(r.fd_id, 0x1122_3344_5566_7788u64);
+        }
+        other => panic!("expected FdOpenWindows, got {:?}", other),
+    }
+}
+
+/// M3.7 wire-stability pin: the legacy two-arg `Response::fd_open_windows(handle)`
+/// constructor MUST set `fd_id = 0`, and the encoded payload MUST be
+/// exactly `<handle bytes><8 zero bytes>`.  This guarantees pre-M3.7
+/// File handles (which the shim doesn't need `fd_id` for) continue to
+/// have a deterministic on-wire form for golden-byte fixture tests.
+#[test]
+fn test_fd_open_windows_response_legacy_constructor_zeros_fd_id() {
+    let response = Response::fd_open_windows(0xABCD_1234_5678_9ABCu64);
+    let bytes = response.as_ssz_bytes();
+
+    assert_eq!(
+        bytes.len(),
+        1 + 16,
+        "legacy fd_open_windows() should still produce the 17-byte (selector + handle + zero fd_id) form"
+    );
+    // Bytes [9..17] are the fd_id field; legacy constructor MUST zero it.
+    assert_eq!(
+        &bytes[9..17],
+        &[0u8; 8],
+        "legacy fd_open_windows(handle) constructor must encode fd_id = 0"
+    );
+
+    let decoded = Response::from_ssz_bytes(&bytes)
+        .expect("Response::FdOpenWindows from legacy constructor should round-trip via SSZ");
+    match decoded {
+        Response::FdOpenWindows(r) => {
+            assert_eq!(r.handle, 0xABCD_1234_5678_9ABCu64);
+            assert_eq!(r.fd_id, 0);
+        }
         other => panic!("expected FdOpenWindows, got {:?}", other),
     }
 }

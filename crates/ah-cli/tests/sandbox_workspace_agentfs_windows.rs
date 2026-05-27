@@ -1527,3 +1527,133 @@ fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
          AGENTFS_INTERPOSE_LOG is honored.\nstderr:\n{stderr}",
     );
 }
+
+/// M3.7 deliverable — `NtQueryDirectoryFile` on a daemon-proxied
+/// directory HANDLE applies the overlay's whiteout filtering.
+///
+/// Repro shape (the M3.6 gap this test closes):
+///   1. Lower layer contains `A.txt`, `B.txt`, `C.txt`.
+///   2. Inside the sandbox, `rm B.txt` records a whiteout on `B.txt`
+///      in the daemon's overlay.
+///   3. A helper binary invokes `NtCreateFile(FILE_DIRECTORY_FILE)`
+///      on the workspace dir, then `NtQueryDirectoryFile` to
+///      enumerate.
+///   4. The enumeration MUST observe `A.txt` and `C.txt` only.
+///      Before M3.7 the shim passed `NtQueryDirectoryFile` through
+///      to the kernel on the daemon's backing-store directory
+///      HANDLE — which sees raw upper-layer contents WITHOUT the
+///      daemon's whiteout filter, so `B.txt` could resurrect (or
+///      never appear if it was never upperized).  M3.7 routes the
+///      call through `Request::DirRead { handle: fd_id }` which
+///      applies upper/lower merge + whiteout filtering.
+///
+/// Skip pattern matches the existing `[skip] AgentFS WinFsp mount
+/// not available` shape.
+#[test]
+fn e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        eprintln!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let pid = std::process::id();
+
+    // Seed three files in the workspace; B will be deleted inside the
+    // sandbox so the daemon records a whiteout on it.
+    let suffix = pid;
+    let names = [
+        format!("A_{suffix}.txt"),
+        format!("B_{suffix}.txt"),
+        format!("C_{suffix}.txt"),
+    ];
+    for name in &names {
+        std::fs::write(ws_path.join(name), b"seed").expect("seed file in workspace");
+    }
+
+    // Locate the helper binary.
+    let probe_path = PathBuf::from(env!("CARGO_BIN_EXE_nt_query_dir_probe"));
+    assert!(
+        probe_path.exists(),
+        "nt_query_dir_probe binary not found at {} — did Cargo build it? \
+         See [[bin]] declaration in crates/ah-cli/Cargo.toml.",
+        probe_path.display(),
+    );
+
+    // Build a bash recipe that (a) removes B (creating a daemon whiteout)
+    // and (b) invokes the probe to enumerate the workspace directory.
+    let probe_path_bash = probe_path.to_string_lossy().replace('\\', "/");
+    let b_name = &names[1];
+    let bash_cmd = format!(
+        "set -e; \
+         rm -f '{b_name}'; \
+         '{probe_path_bash}' '.'"
+    );
+
+    let (rc, stdout, stderr) =
+        run_sandbox_with_log(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+
+    assert_eq!(
+        rc, 0,
+        "ah agent sandbox (M3.7 NtQueryDirectoryFile probe) exited non-zero ({rc}).\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+
+    // Parse ENTRY=... lines.
+    let entries: Vec<String> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("ENTRY=").map(str::to_string))
+        .collect();
+    assert!(
+        stdout.contains("DONE"),
+        "probe did not emit `DONE` line — it likely errored before completing enumeration. \
+         stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    // The CRITICAL assertion: B_{suffix}.txt MUST NOT appear.  If
+    // M3.7 regresses, the kernel-pass-through path would see the
+    // raw backing-store directory (which may or may not include
+    // a stale B.txt depending on upper-layer materialization
+    // state), so the deleted entry could resurrect.
+    let a_name = &names[0];
+    let c_name = &names[2];
+    let saw_a = entries.iter().any(|e| e == a_name);
+    let saw_b = entries.iter().any(|e| e == b_name);
+    let saw_c = entries.iter().any(|e| e == c_name);
+
+    assert!(
+        saw_a,
+        "M3.7 NtQueryDirectoryFile: expected A entry `{a_name}` was missing.\n\
+         entries seen: {entries:?}\nstderr:\n{stderr}"
+    );
+    assert!(
+        saw_c,
+        "M3.7 NtQueryDirectoryFile: expected C entry `{c_name}` was missing.\n\
+         entries seen: {entries:?}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !saw_b,
+        "M3.7 NtQueryDirectoryFile WHITEOUT LEAK: `{b_name}` was deleted inside the sandbox \
+         (which recorded a whiteout in the daemon's overlay), but it appeared in the \
+         NtQueryDirectoryFile enumeration on a daemon-proxied directory HANDLE.  This \
+         indicates the shim's NtQueryDirectoryFile hook is passing through to the kernel \
+         on the backing-store directory HANDLE instead of routing through \
+         Request::DirRead {{ handle: fd_id }} (which applies the daemon's upper/lower \
+         overlay merge + whiteout filtering).  Check nt_hooks.rs::NtQueryDirectoryFile \
+         and the HandleEntry::fd_id population in nt_fd_open_via_daemon.\n\
+         entries seen: {entries:?}\nstderr:\n{stderr}"
+    );
+
+    // Belt-and-braces: confirm the hook fired in the log channel.
+    assert!(
+        stderr.contains("hook=NtQueryDirectoryFile"),
+        "M3.7 NtQueryDirectoryFile: hook did not log even though the helper invoked it. \
+         Check that the hook is wired into the shim's hook list and that \
+         AGENTFS_INTERPOSE_LOG is honored.\nstderr:\n{stderr}"
+    );
+}

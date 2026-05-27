@@ -310,8 +310,14 @@ fn test_daemon_windows_fd_open_duplicates_handle_into_caller() {
         .expect("FdOpen request should round-trip");
 
     match response {
-        Response::FdOpenWindows(FdOpenWindowsResponse { handle }) => {
+        Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id }) => {
             assert!(handle != 0, "daemon returned a NULL HANDLE");
+            // M3.7: regular-file opens return fd_id = 0; the shim only
+            // consults fd_id for directory HANDLEs.
+            assert_eq!(
+                fd_id, 0,
+                "regular-file FdOpenWindows should set fd_id = 0 (it's a Directory-only field)"
+            );
             // The HANDLE must be usable for ReadFile in our process.
             let read_back = read_handle_to_end(handle)
                 .expect("ReadFile on duplicated HANDLE should succeed");
@@ -379,7 +385,7 @@ fn test_daemon_windows_fd_open_eager_upperize_on_first_write() {
         .expect("FdOpen RDWR request should round-trip");
 
     match response {
-        Response::FdOpenWindows(FdOpenWindowsResponse { handle }) => {
+        Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id: _ }) => {
             assert!(handle != 0, "daemon returned a NULL HANDLE on write open");
         }
         Response::Error(e) => panic!(
@@ -528,5 +534,89 @@ fn test_daemon_windows_fd_open_declines_when_path_blacklisted() {
              blacklist/refusal codepath is broken"
         ),
         other => panic!("expected Error response, got {:?}", other),
+    }
+}
+
+/// M3.7 contract: when `FdOpen` is called against a directory path,
+/// the daemon must allocate a directory-stream HandleId (the dir
+/// fd_id) alongside the duplicated NTFS HANDLE.  The returned
+/// `FdOpenWindowsResponse.fd_id` MUST be non-zero so the shim can
+/// pass it to `Request::DirRead` (the M3.7 fix for the
+/// `NtQueryDirectoryFile` whiteout-bypass gap).  Without this, the
+/// shim's HANDLE map would carry `fd_id = 0` and the
+/// `nt_query_directory_via_daemon` fallback would treat the HANDLE
+/// as "no dir stream available" and pass through to the kernel.
+#[test]
+fn test_daemon_windows_fd_open_directory_returns_nonzero_fd_id() {
+    let daemon_bin = match try_daemon_binary() {
+        Some(p) => p,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_directory_returns_nonzero_fd_id",
+                "agentfs-daemon binary not found (build with `just build-rust-test-binaries`)",
+            );
+            return;
+        }
+    };
+
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    // Seed a directory in the lower layer so the path exists in the
+    // overlay.  The daemon's fd_open_windows_resolve will resolve it
+    // to a backstore directory (lazily upperized as needed).
+    let dir_in_lower = lower.path().join("a_directory");
+    std::fs::create_dir(&dir_in_lower).expect("seed lower directory");
+    // Drop a file inside so a subsequent NtQueryDirectoryFile would
+    // have something to enumerate (the test itself doesn't drive
+    // NtQueryDirectoryFile; that's covered by the CLI-level test).
+    std::fs::write(dir_in_lower.join("a.txt"), b"alpha").expect("seed file in dir");
+
+    let (_daemon, pipe_path) = match start_daemon(&daemon_bin, lower.path(), backstore.path()) {
+        Some(d) => d,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_directory_returns_nonzero_fd_id",
+                "agentfs-daemon failed to start within the timeout",
+            );
+            return;
+        }
+    };
+
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(
+                "test_daemon_windows_fd_open_directory_returns_nonzero_fd_id",
+                &format!("handshake failed: {}", e),
+            );
+            return;
+        }
+    };
+
+    let path_for_request = dir_in_lower.to_string_lossy().to_string();
+    let response = send_fd_open(&mut stream, &path_for_request, o::O_RDONLY, 0)
+        .expect("FdOpen directory request should round-trip");
+
+    match response {
+        Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id }) => {
+            assert!(
+                handle != 0,
+                "daemon returned a NULL HANDLE for the directory open"
+            );
+            assert_ne!(
+                fd_id, 0,
+                "M3.7 contract: directory FdOpenWindows MUST return a non-zero fd_id \
+                 so the shim can route subsequent NtQueryDirectoryFile through \
+                 Request::DirRead (the overlay-merged + whiteout-filtered enumeration). \
+                 An fd_id of 0 means the daemon did not allocate a dir stream and \
+                 the shim will fall back to the M3.6 kernel-pass-through behavior."
+            );
+        }
+        Response::Error(e) => panic!(
+            "expected FdOpenWindows for directory open, daemon returned Error: code={:?} msg={}",
+            e.code,
+            String::from_utf8_lossy(&e.error)
+        ),
+        other => panic!("expected FdOpenWindows, got {:?}", other),
     }
 }

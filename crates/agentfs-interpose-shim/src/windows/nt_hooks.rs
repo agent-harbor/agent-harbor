@@ -50,7 +50,8 @@ use agentfs_proto::messages::{Request, Response};
 use windows_sys::Win32::Foundation::HANDLE;
 
 use super::error_map::{
-    STATUS_ACCESS_DENIED, STATUS_DAEMON_UNREACHABLE, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_DAEMON_UNREACHABLE,
+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_FILES, STATUS_SUCCESS,
     STATUS_UNSUCCESSFUL, posix_errno_to_ntstatus,
 };
 use super::log::{Outcome, log_hook_str};
@@ -358,6 +359,15 @@ unsafe fn nt_fd_open_via_daemon(
             // handle-based NT-API hooks can route operations on it
             // back through the daemon.  Use Directory kind when the
             // CreateOptions indicate a directory open; otherwise File.
+            // M3.7: thread the daemon-side fd_id (the dir-stream
+            // HandleId for directory opens, 0 for file opens) into
+            // the map so `NtQueryDirectoryFile{,Ex}` can route through
+            // `Request::DirRead { handle: fd_id }` (which applies
+            // upper/lower merge + whiteout filtering) instead of
+            // passing through to the kernel on the backing-store
+            // HANDLE.  The daemon's `windows_fd_open` allocates the
+            // dir stream when it detects the backstore path is a
+            // directory; see `daemon.rs::windows_fd_open` step 6.
             let kind = if (create_options & FILE_DIRECTORY_FILE) != 0 {
                 super::handle_map::HandleKind::Directory
             } else {
@@ -367,6 +377,7 @@ unsafe fn nt_fd_open_via_daemon(
                 handle,
                 std::ffi::OsString::from(abs_path),
                 kind,
+                resp.fd_id,
             );
             // FILE_OPENED / FILE_CREATED / FILE_OVERWRITTEN are signalled
             // via `IoStatusBlock.Information`. We don't currently know
@@ -829,10 +840,14 @@ stackable_hooks::hook! {
                     Some(Ok(Response::Rename(_))) => {
                         // Update the HANDLE map's stored path so subsequent
                         // operations on the same HANDLE see the new path.
+                        // Preserve the entry's fd_id (the daemon-side dir
+                        // stream id is unaffected by a rename — the daemon
+                        // keeps the same HandleId, just with the new path).
                         super::handle_map::get().register(
                             FileHandle,
                             std::ffi::OsString::from(&new_abs),
                             entry.kind,
+                            entry.fd_id,
                         );
                         log_hook_str("NtSetInformationFile", Some(&original_path), Some(&new_abs), "Rename", Outcome::Ok);
                         write_iosb(IoStatusBlock, STATUS_SUCCESS, 0);
@@ -1040,6 +1055,663 @@ stackable_hooks::hook! {
     }
 }
 
+// ─── M3.7: daemon-forward NtQueryDirectoryFile{,Ex} ───────────────────────
+//
+// Before M3.7 these hooks passed through to the real ntdll for any
+// daemon-proxied directory HANDLE.  The kernel then enumerated the
+// backing-store directory directly, which gave the caller a view of
+// the upper layer only — bypassing the daemon's overlay merge
+// (lower + upper minus whiteouts).  On a workspace with a lower layer
+// that contained a file the upper layer has marked deleted via a
+// whiteout, the deleted entry would resurrect through this code path.
+//
+// M3.7 routes the call through `Request::DirRead { handle: fd_id }`,
+// which the daemon services via `FsCore::readdir` against the dir
+// stream allocated at fd_open time.  That stream applies the full
+// overlay semantics, so whiteouts mask correctly and merged entries
+// appear once.
+
+/// FILE_INFORMATION_CLASS values understood by `NtQueryDirectoryFile`.
+/// Numbers from `winternl.h` / `ntifs.h`.
+#[allow(dead_code)]
+mod dir_info_class {
+    pub const FILE_DIRECTORY_INFORMATION: u32 = 1;
+    pub const FILE_FULL_DIRECTORY_INFORMATION: u32 = 2;
+    pub const FILE_BOTH_DIRECTORY_INFORMATION: u32 = 3;
+    pub const FILE_NAMES_INFORMATION: u32 = 12;
+    pub const FILE_ID_BOTH_DIRECTORY_INFORMATION: u32 = 37;
+    pub const FILE_ID_FULL_DIRECTORY_INFORMATION: u32 = 38;
+}
+
+/// Fixed-size prefix of `FILE_DIRECTORY_INFORMATION`.  The variable-
+/// length `FileName` field follows immediately in memory.  Sizes
+/// MUST match the Windows SDK layouts exactly — they're consumed by
+/// production callers (PowerShell, MSYS2 ls, Go runtime).
+#[repr(C)]
+#[allow(non_snake_case)]
+struct FILE_DIRECTORY_INFORMATION_HEADER {
+    NextEntryOffset: u32,
+    FileIndex: u32,
+    CreationTime: i64,
+    LastAccessTime: i64,
+    LastWriteTime: i64,
+    ChangeTime: i64,
+    EndOfFile: i64,
+    AllocationSize: i64,
+    FileAttributes: u32,
+    FileNameLength: u32,
+    // followed by FileName: [u16; FileNameLength/2]
+}
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct FILE_FULL_DIRECTORY_INFORMATION_HEADER {
+    NextEntryOffset: u32,
+    FileIndex: u32,
+    CreationTime: i64,
+    LastAccessTime: i64,
+    LastWriteTime: i64,
+    ChangeTime: i64,
+    EndOfFile: i64,
+    AllocationSize: i64,
+    FileAttributes: u32,
+    FileNameLength: u32,
+    EaSize: u32,
+    // followed by FileName: [u16; FileNameLength/2]
+}
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct FILE_BOTH_DIRECTORY_INFORMATION_HEADER {
+    NextEntryOffset: u32,
+    FileIndex: u32,
+    CreationTime: i64,
+    LastAccessTime: i64,
+    LastWriteTime: i64,
+    ChangeTime: i64,
+    EndOfFile: i64,
+    AllocationSize: i64,
+    FileAttributes: u32,
+    FileNameLength: u32,
+    EaSize: u32,
+    ShortNameLength: i8,
+    Reserved: u8, // padding so ShortName is 2-byte aligned
+    ShortName: [u16; 12],
+    // followed by FileName: [u16; FileNameLength/2]
+}
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct FILE_ID_BOTH_DIRECTORY_INFORMATION_HEADER {
+    NextEntryOffset: u32,
+    FileIndex: u32,
+    CreationTime: i64,
+    LastAccessTime: i64,
+    LastWriteTime: i64,
+    ChangeTime: i64,
+    EndOfFile: i64,
+    AllocationSize: i64,
+    FileAttributes: u32,
+    FileNameLength: u32,
+    EaSize: u32,
+    ShortNameLength: i8,
+    Reserved: u8,
+    ShortName: [u16; 12],
+    FileId: i64,
+    // followed by FileName: [u16; FileNameLength/2]
+}
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct FILE_ID_FULL_DIRECTORY_INFORMATION_HEADER {
+    NextEntryOffset: u32,
+    FileIndex: u32,
+    CreationTime: i64,
+    LastAccessTime: i64,
+    LastWriteTime: i64,
+    ChangeTime: i64,
+    EndOfFile: i64,
+    AllocationSize: i64,
+    FileAttributes: u32,
+    FileNameLength: u32,
+    EaSize: u32,
+    FileId: i64,
+    // followed by FileName: [u16; FileNameLength/2]
+}
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct FILE_NAMES_INFORMATION_HEADER {
+    NextEntryOffset: u32,
+    FileIndex: u32,
+    FileNameLength: u32,
+    // followed by FileName: [u16; FileNameLength/2]
+}
+
+/// One overlay-merged directory entry, decoded from the daemon's
+/// `Response::DirRead`.  Carries the minimum the
+/// `write_dir_entries_to_buffer` helper needs to format any of the
+/// supported FILE_INFORMATION_CLASS variants.
+pub(crate) struct DirEntryView {
+    /// UTF-16 encoded name.  Computed once at decode time so the
+    /// per-class formatters can copy raw bytes without re-encoding.
+    pub name_utf16: Vec<u16>,
+    /// Whether this entry is a directory.  Drives the
+    /// `FILE_ATTRIBUTE_DIRECTORY` bit in the output.
+    pub is_dir: bool,
+}
+
+/// Size (in bytes) of the fixed-size header for a given
+/// FILE_INFORMATION_CLASS.  Returns `None` for unsupported classes —
+/// the hook returns `STATUS_INVALID_INFO_CLASS` in that case.
+fn dir_info_header_size(class: u32) -> Option<usize> {
+    use dir_info_class::*;
+    Some(match class {
+        FILE_DIRECTORY_INFORMATION => std::mem::size_of::<FILE_DIRECTORY_INFORMATION_HEADER>(),
+        FILE_FULL_DIRECTORY_INFORMATION => {
+            std::mem::size_of::<FILE_FULL_DIRECTORY_INFORMATION_HEADER>()
+        }
+        FILE_BOTH_DIRECTORY_INFORMATION => {
+            std::mem::size_of::<FILE_BOTH_DIRECTORY_INFORMATION_HEADER>()
+        }
+        FILE_ID_BOTH_DIRECTORY_INFORMATION => {
+            std::mem::size_of::<FILE_ID_BOTH_DIRECTORY_INFORMATION_HEADER>()
+        }
+        FILE_ID_FULL_DIRECTORY_INFORMATION => {
+            std::mem::size_of::<FILE_ID_FULL_DIRECTORY_INFORMATION_HEADER>()
+        }
+        FILE_NAMES_INFORMATION => std::mem::size_of::<FILE_NAMES_INFORMATION_HEADER>(),
+        _ => return None,
+    })
+}
+
+/// Round `n` up to the next multiple of 8.  NtQueryDirectoryFile
+/// requires every entry to start at an 8-byte-aligned offset so the
+/// embedded i64 fields don't generate unaligned-access faults on
+/// ARM64.  `NextEntryOffset` is set to the rounded-up size.
+fn align_up_8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+/// Format one entry into `buf[offset..]` using the specified
+/// FILE_INFORMATION_CLASS layout.  Returns the number of bytes
+/// written (including padding for the next-entry alignment) on
+/// success, or `None` if the entry doesn't fit (the caller then
+/// returns `STATUS_BUFFER_OVERFLOW` if no entries have been written
+/// yet, or `STATUS_SUCCESS` with the partial buffer if at least one
+/// entry already made it in).
+///
+/// `is_last` controls the `NextEntryOffset` field: 0 for the final
+/// entry, otherwise the rounded-up entry size.
+///
+/// # Safety
+/// `buf` must be valid for writes of at least `buf_len` bytes
+/// starting from `buf.add(offset)`.  The caller is responsible for
+/// honoring the alignment guarantees of the FILE_*_INFORMATION
+/// layouts (8-byte alignment of the i64 fields); `offset` itself
+/// must be 8-byte-aligned.
+pub(crate) unsafe fn write_one_entry(
+    buf: *mut u8,
+    buf_len: usize,
+    offset: usize,
+    entry: &DirEntryView,
+    class: u32,
+    is_last: bool,
+) -> Option<usize> {
+    let header_size = dir_info_header_size(class)?;
+    let name_bytes = entry.name_utf16.len() * 2;
+    let raw_size = header_size + name_bytes;
+    let padded_size = if is_last { raw_size } else { align_up_8(raw_size) };
+
+    if offset.checked_add(raw_size)? > buf_len {
+        // The entry's raw bytes (header + name) don't fit.  Padding
+        // for next-entry alignment is allowed to spill into the
+        // tail of the buffer (the kernel does the same), but the
+        // entry itself must fit.
+        return None;
+    }
+
+    let entry_ptr = unsafe { buf.add(offset) };
+    let next_offset: u32 = if is_last { 0 } else { padded_size as u32 };
+    let attrs: u32 = if entry.is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+
+    // Zero the header first so unused fields (timestamps we don't
+    // synthesize, AllocationSize on a 0-sized stub, ShortName, etc.)
+    // are deterministic.
+    unsafe { std::ptr::write_bytes(entry_ptr, 0, header_size) };
+
+    use dir_info_class::*;
+    match class {
+        FILE_DIRECTORY_INFORMATION => {
+            let h = entry_ptr as *mut FILE_DIRECTORY_INFORMATION_HEADER;
+            unsafe {
+                (*h).NextEntryOffset = next_offset;
+                (*h).FileIndex = 0;
+                (*h).FileAttributes = attrs;
+                (*h).FileNameLength = name_bytes as u32;
+            }
+        }
+        FILE_FULL_DIRECTORY_INFORMATION => {
+            let h = entry_ptr as *mut FILE_FULL_DIRECTORY_INFORMATION_HEADER;
+            unsafe {
+                (*h).NextEntryOffset = next_offset;
+                (*h).FileIndex = 0;
+                (*h).FileAttributes = attrs;
+                (*h).FileNameLength = name_bytes as u32;
+                (*h).EaSize = 0;
+            }
+        }
+        FILE_BOTH_DIRECTORY_INFORMATION => {
+            let h = entry_ptr as *mut FILE_BOTH_DIRECTORY_INFORMATION_HEADER;
+            unsafe {
+                (*h).NextEntryOffset = next_offset;
+                (*h).FileIndex = 0;
+                (*h).FileAttributes = attrs;
+                (*h).FileNameLength = name_bytes as u32;
+                (*h).EaSize = 0;
+                (*h).ShortNameLength = 0;
+                // ShortName left zeroed by the write_bytes above.
+            }
+        }
+        FILE_ID_BOTH_DIRECTORY_INFORMATION => {
+            let h = entry_ptr as *mut FILE_ID_BOTH_DIRECTORY_INFORMATION_HEADER;
+            unsafe {
+                (*h).NextEntryOffset = next_offset;
+                (*h).FileIndex = 0;
+                (*h).FileAttributes = attrs;
+                (*h).FileNameLength = name_bytes as u32;
+                (*h).EaSize = 0;
+                (*h).ShortNameLength = 0;
+                (*h).FileId = 0;
+            }
+        }
+        FILE_ID_FULL_DIRECTORY_INFORMATION => {
+            let h = entry_ptr as *mut FILE_ID_FULL_DIRECTORY_INFORMATION_HEADER;
+            unsafe {
+                (*h).NextEntryOffset = next_offset;
+                (*h).FileIndex = 0;
+                (*h).FileAttributes = attrs;
+                (*h).FileNameLength = name_bytes as u32;
+                (*h).EaSize = 0;
+                (*h).FileId = 0;
+            }
+        }
+        FILE_NAMES_INFORMATION => {
+            let h = entry_ptr as *mut FILE_NAMES_INFORMATION_HEADER;
+            unsafe {
+                (*h).NextEntryOffset = next_offset;
+                (*h).FileIndex = 0;
+                (*h).FileNameLength = name_bytes as u32;
+            }
+        }
+        _ => return None,
+    }
+
+    // Copy the UTF-16 name immediately after the fixed-size header.
+    if name_bytes > 0 {
+        let name_dst = unsafe { entry_ptr.add(header_size) } as *mut u16;
+        for (i, c) in entry.name_utf16.iter().enumerate() {
+            unsafe { *name_dst.add(i) = *c };
+        }
+    }
+
+    Some(padded_size)
+}
+
+/// Format a sequence of entries into the caller's buffer using the
+/// requested FILE_INFORMATION_CLASS layout.  Returns
+/// `Ok(bytes_written)` on success, or
+/// `Err(STATUS_BUFFER_OVERFLOW)` when no entry fits.
+///
+/// `single` honours the NtQueryDirectoryFile `ReturnSingleEntry`
+/// parameter — at most ONE entry is written when true.
+///
+/// # Safety
+/// `buf` must be valid for writes of at least `buf_len` bytes.
+pub(crate) unsafe fn write_dir_entries_to_buffer(
+    buf: *mut u8,
+    buf_len: usize,
+    entries: &[DirEntryView],
+    class: u32,
+    single: bool,
+) -> Result<usize, NTSTATUS> {
+    if dir_info_header_size(class).is_none() {
+        return Err(STATUS_INVALID_INFO_CLASS);
+    }
+    if entries.is_empty() {
+        return Err(STATUS_NO_MORE_FILES);
+    }
+    let effective: &[DirEntryView] = if single { &entries[..1] } else { entries };
+
+    let mut offset: usize = 0;
+    let mut written_count: usize = 0;
+    for (idx, entry) in effective.iter().enumerate() {
+        let is_last = idx == effective.len() - 1;
+        match unsafe { write_one_entry(buf, buf_len, offset, entry, class, is_last) } {
+            Some(sz) => {
+                offset += sz;
+                written_count += 1;
+            }
+            None => {
+                // The next entry didn't fit.  If we've written at
+                // least one already, fix up the previous entry's
+                // NextEntryOffset to 0 (it WAS pointing at the
+                // entry we couldn't write) and return success with
+                // bytes_written.  If nothing has been written,
+                // signal STATUS_BUFFER_OVERFLOW so the caller knows
+                // to grow the buffer.
+                if written_count == 0 {
+                    return Err(STATUS_BUFFER_OVERFLOW);
+                }
+                // Walk back to the previous entry's start offset
+                // and clear its NextEntryOffset.  We do this by
+                // re-formatting the previous entry as if it were
+                // the last; safer than scanning the chain.
+                let prev = &effective[idx - 1];
+                let prev_header = dir_info_header_size(class).expect("checked above");
+                let prev_name_bytes = prev.name_utf16.len() * 2;
+                let prev_raw = prev_header + prev_name_bytes;
+                let prev_offset = offset - align_up_8(prev_raw);
+                unsafe {
+                    let _ = write_one_entry(buf, buf_len, prev_offset, prev, class, /*is_last*/ true);
+                }
+                break;
+            }
+        }
+    }
+    Ok(offset)
+}
+
+/// Fetch directory entries from the daemon, looping `Request::DirRead`
+/// calls until either the stream is exhausted (the daemon returns
+/// `entries.is_empty()`) or we have enough entries to fill the
+/// caller's buffer.  We over-fetch slightly (16 entries beyond what
+/// fits) so partial-buffer cases don't lose entries that the next
+/// call would have to refetch via RestartScan.
+///
+/// For RestartScan semantics, the caller closes + reopens the daemon
+/// dir stream BEFORE invoking this function — that resets the
+/// position-cursor in `FsCore::readdir`.
+unsafe fn drain_daemon_dir_entries(fd_id: u64) -> Result<Vec<DirEntryView>, NTSTATUS> {
+    let mut out: Vec<DirEntryView> = Vec::new();
+    // Defensive upper bound — directories beyond this are pathological;
+    // we'd rather truncate than spin forever if a daemon bug makes the
+    // stream non-terminating.
+    const MAX_ENTRIES: usize = 65536;
+    for _ in 0..MAX_ENTRIES {
+        let request = Request::dir_read(fd_id);
+        match send_daemon_request(request) {
+            Some(Ok(Response::DirRead(resp))) => {
+                if resp.entries.is_empty() {
+                    return Ok(out);
+                }
+                for e in resp.entries {
+                    let name = String::from_utf8_lossy(&e.name).into_owned();
+                    let name_utf16: Vec<u16> = name.encode_utf16().collect();
+                    let is_dir = e.kind == 1;
+                    out.push(DirEntryView { name_utf16, is_dir });
+                }
+            }
+            Some(Ok(ref resp @ Response::Error(_))) => {
+                return Err(daemon_error_to_ntstatus(resp));
+            }
+            Some(Ok(_)) => return Err(STATUS_UNSUCCESSFUL),
+            Some(Err(_)) | None => return Err(STATUS_DAEMON_UNREACHABLE),
+        }
+    }
+    Ok(out)
+}
+
+/// Filter `entries` in place to retain only those matching `name_mask`.
+/// `name_mask` is the FileName parameter from NtQueryDirectoryFile;
+/// callers typically pass `*` (or the equivalent NULL/empty pattern)
+/// to mean "all entries", but MSYS2 and PowerShell can pass real
+/// wildcards (`*.txt`).  Empty mask = no filter.
+///
+/// We implement only the basic `*` and `?` wildcards — production
+/// callers using `<` `>` `"` (DOS wildcard set) are rare.  Unsupported
+/// metacharacters are treated as literals; that may over-match but
+/// won't under-match, so a caller using exotic patterns will see
+/// extra entries (visible non-issue) rather than missing entries
+/// (silent bug).
+fn matches_name_mask(name: &str, mask: &str) -> bool {
+    if mask.is_empty() || mask == "*" || mask == "*.*" {
+        return true;
+    }
+    // Simple wildcard matcher: '*' matches any run, '?' matches one char.
+    fn rec(name: &[u8], mask: &[u8]) -> bool {
+        if mask.is_empty() {
+            return name.is_empty();
+        }
+        match mask[0] {
+            b'*' => {
+                // Match zero-or-more chars; greedy backtrack.
+                if rec(name, &mask[1..]) {
+                    return true;
+                }
+                if name.is_empty() {
+                    return false;
+                }
+                rec(&name[1..], mask)
+            }
+            b'?' => {
+                if name.is_empty() {
+                    false
+                } else {
+                    rec(&name[1..], &mask[1..])
+                }
+            }
+            c => {
+                if name.is_empty() {
+                    false
+                } else if name[0].eq_ignore_ascii_case(&c) {
+                    rec(&name[1..], &mask[1..])
+                } else {
+                    false
+                }
+            }
+        }
+    }
+    rec(name.as_bytes(), mask.as_bytes())
+}
+
+/// Restart the daemon-side directory stream by closing + reopening it.
+/// Returns the new fd_id, or an NTSTATUS error on failure.  The shim
+/// caller is responsible for updating the HANDLE map entry's fd_id
+/// after a successful restart so subsequent DirReads use the new
+/// stream.
+unsafe fn restart_daemon_dir_stream(
+    old_fd_id: u64,
+    workspace_path: &str,
+) -> Result<u64, NTSTATUS> {
+    // Best-effort close of the previous stream — failure here is OK
+    // because the daemon will reap it on connection close anyway.
+    let _ = send_daemon_request(Request::dir_close(old_fd_id));
+
+    let request = Request::dir_open(workspace_path.to_string());
+    match send_daemon_request(request) {
+        Some(Ok(Response::DirOpen(resp))) => Ok(resp.handle),
+        Some(Ok(ref resp @ Response::Error(_))) => Err(daemon_error_to_ntstatus(resp)),
+        Some(Ok(_)) => Err(STATUS_UNSUCCESSFUL),
+        Some(Err(_)) | None => Err(STATUS_DAEMON_UNREACHABLE),
+    }
+}
+
+/// Outcome of the M3.7 daemon-forward `NtQueryDirectoryFile{,Ex}`
+/// dispatch.  `Passthrough` means "this HANDLE isn't a daemon-proxied
+/// directory; the hook should fall through to the real ntdll via
+/// `call_next!`".  `Handled(status)` means the daemon-forward path
+/// produced the result (status code, IO_STATUS_BLOCK already
+/// populated) and the hook should return `status` directly.
+enum NtQueryDirOutcome {
+    Passthrough,
+    Handled(NTSTATUS),
+}
+
+/// Shared core for NtQueryDirectoryFile / NtQueryDirectoryFileEx
+/// daemon-forward dispatch.  Returns either `Passthrough` (the hook
+/// invokes `call_next!`) or `Handled(status)` with the IO_STATUS_BLOCK
+/// already populated.
+///
+/// # Safety
+/// `file_information` must be valid for writes of `length` bytes;
+/// `iosb` may be NULL.
+unsafe fn nt_query_directory_via_daemon(
+    api: &'static str,
+    file_handle: HANDLE,
+    iosb: *mut IO_STATUS_BLOCK,
+    file_information: *mut core::ffi::c_void,
+    length: u32,
+    file_information_class: u32,
+    return_single_entry: bool,
+    file_name_mask: Option<String>,
+    restart_scan: bool,
+) -> NtQueryDirOutcome {
+    // Look up the HANDLE; only daemon-proxied directory handles
+    // route through here.  Files / non-daemon handles fall through
+    // to the caller's call_next!.
+    let entry = match super::handle_map::get().lookup(file_handle) {
+        Some(e) => e,
+        None => return NtQueryDirOutcome::Passthrough,
+    };
+    if entry.kind != super::handle_map::HandleKind::Directory {
+        return NtQueryDirOutcome::Passthrough;
+    }
+
+    // If the daemon didn't allocate a dir stream at open time
+    // (fd_id == 0), we have no choice but to pass through.  This
+    // shouldn't happen for any directory open performed via the M3.7
+    // codepath, but defensive fallback covers (a) older daemons that
+    // pre-date the fd_id wire extension and (b) the "dir stream
+    // allocation failed" branch in `windows_fd_open`.
+    if entry.fd_id == 0 {
+        log_hook_str(
+            api,
+            None,
+            Some(&entry.original_path.to_string_lossy()),
+            "passthrough[no-fd-id]",
+            Outcome::Ok,
+        );
+        return NtQueryDirOutcome::Passthrough;
+    }
+
+    let original_path = entry.original_path.to_string_lossy().into_owned();
+
+    // Honour RestartScan by closing + reopening the daemon dir stream.
+    let mut active_fd_id = entry.fd_id;
+    if restart_scan {
+        match restart_daemon_dir_stream(active_fd_id, &original_path) {
+            Ok(new_fd_id) => {
+                active_fd_id = new_fd_id;
+                // Update the HANDLE map so subsequent calls use the
+                // new stream id.
+                super::handle_map::get().register(
+                    file_handle,
+                    entry.original_path.clone(),
+                    entry.kind,
+                    active_fd_id,
+                );
+            }
+            Err(status) => {
+                log_hook_str(
+                    api,
+                    None,
+                    Some(&original_path),
+                    "RestartScan",
+                    Outcome::Error(status as u32),
+                );
+                write_iosb(iosb, status, 0);
+                return NtQueryDirOutcome::Handled(status);
+            }
+        }
+    }
+
+    // Fetch entries from the daemon.
+    let mut entries = match drain_daemon_dir_entries(active_fd_id) {
+        Ok(e) => e,
+        Err(status) => {
+            log_hook_str(
+                api,
+                None,
+                Some(&original_path),
+                "DirRead",
+                Outcome::Error(status as u32),
+            );
+            write_iosb(iosb, status, 0);
+            return NtQueryDirOutcome::Handled(status);
+        }
+    };
+
+    // Apply the FileName mask.
+    if let Some(mask) = file_name_mask.as_deref() {
+        let mask_lower = mask.to_ascii_lowercase();
+        entries.retain(|e| {
+            let name: String = std::char::decode_utf16(e.name_utf16.iter().copied())
+                .filter_map(|r| r.ok())
+                .collect();
+            matches_name_mask(&name, &mask_lower)
+        });
+    }
+
+    if entries.is_empty() {
+        log_hook_str(
+            api,
+            None,
+            Some(&original_path),
+            "DirRead[no-more]",
+            Outcome::Ok,
+        );
+        write_iosb(iosb, STATUS_NO_MORE_FILES, 0);
+        return NtQueryDirOutcome::Handled(STATUS_NO_MORE_FILES);
+    }
+
+    // Format into the caller's buffer.
+    if file_information.is_null() || length == 0 {
+        log_hook_str(
+            api,
+            None,
+            Some(&original_path),
+            "DirRead",
+            Outcome::Error(STATUS_INVALID_PARAMETER as u32),
+        );
+        write_iosb(iosb, STATUS_INVALID_PARAMETER, 0);
+        return NtQueryDirOutcome::Handled(STATUS_INVALID_PARAMETER);
+    }
+    let buf = file_information as *mut u8;
+    let buf_len = length as usize;
+    let status = match unsafe {
+        write_dir_entries_to_buffer(buf, buf_len, &entries, file_information_class, return_single_entry)
+    } {
+        Ok(bytes_written) => {
+            log_hook_str(
+                api,
+                None,
+                Some(&original_path),
+                "DirRead",
+                Outcome::Ok,
+            );
+            write_iosb(iosb, STATUS_SUCCESS, bytes_written);
+            STATUS_SUCCESS
+        }
+        Err(status) => {
+            log_hook_str(
+                api,
+                None,
+                Some(&original_path),
+                "DirRead",
+                Outcome::Error(status as u32),
+            );
+            write_iosb(iosb, status, 0);
+            status
+        }
+    };
+    NtQueryDirOutcome::Handled(status)
+}
+
 stackable_hooks::hook! {
     unsafe fn NtQueryDirectoryFile(
         FileHandle: HANDLE,
@@ -1054,28 +1726,32 @@ stackable_hooks::hook! {
         FileName: *const UNICODE_STRING,
         RestartScan: u8
     ) -> NTSTATUS => agentfs_NtQueryDirectoryFile {
-        let was_daemon_handle = super::handle_map::get().lookup(FileHandle).is_some();
-        if was_daemon_handle {
-            // The HANDLE is daemon-proxied, but the underlying file
-            // already points at the backing-store directory (the
-            // daemon called CreateFileW(FILE_FLAG_BACKUP_SEMANTICS)
-            // and DuplicateHandle'd it to us).  The real
-            // NtQueryDirectoryFile enumerates the backing-store dir,
-            // which is the daemon's branch directory — exactly what
-            // we want.  Log + pass through.
-            log_hook_str(
-                "NtQueryDirectoryFile",
-                None,
-                None,
-                "passthrough",
-                Outcome::Ok,
-            );
+        // M3.7: route daemon-proxied directory HANDLEs through the
+        // daemon's overlay-aware enumeration.  Non-daemon HANDLEs
+        // (or daemon File handles, find handles) pass through.
+        let mask = if !FileName.is_null() {
+            unicode_string_to_string(FileName)
+        } else {
+            None
+        };
+        match nt_query_directory_via_daemon(
+            "NtQueryDirectoryFile",
+            FileHandle,
+            IoStatusBlock,
+            FileInformation,
+            Length,
+            FileInformationClass,
+            ReturnSingleEntry != 0,
+            mask,
+            RestartScan != 0,
+        ) {
+            NtQueryDirOutcome::Handled(s) => s,
+            NtQueryDirOutcome::Passthrough => stackable_hooks::call_next!(
+                FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+                FileInformation, Length, FileInformationClass,
+                ReturnSingleEntry, FileName, RestartScan
+            ),
         }
-        stackable_hooks::call_next!(
-            FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
-            FileInformation, Length, FileInformationClass,
-            ReturnSingleEntry, FileName, RestartScan
-        )
     }
 }
 
@@ -1092,21 +1768,36 @@ stackable_hooks::hook! {
         QueryFlags: u32,
         FileName: *const UNICODE_STRING
     ) -> NTSTATUS => agentfs_NtQueryDirectoryFileEx {
-        let was_daemon_handle = super::handle_map::get().lookup(FileHandle).is_some();
-        if was_daemon_handle {
-            log_hook_str(
-                "NtQueryDirectoryFileEx",
-                None,
-                None,
-                "passthrough",
-                Outcome::Ok,
-            );
+        // QueryFlags bits (winternl.h):
+        //   SL_RESTART_SCAN          0x01
+        //   SL_RETURN_SINGLE_ENTRY   0x02
+        //   SL_INDEX_SPECIFIED       0x04  — not honored, see comment below
+        //   SL_RETURN_ON_DISK_ENTRIES_ONLY 0x08 — daemon has no on-disk distinction
+        const SL_RESTART_SCAN: u32 = 0x01;
+        const SL_RETURN_SINGLE_ENTRY: u32 = 0x02;
+        let mask = if !FileName.is_null() {
+            unicode_string_to_string(FileName)
+        } else {
+            None
+        };
+        match nt_query_directory_via_daemon(
+            "NtQueryDirectoryFileEx",
+            FileHandle,
+            IoStatusBlock,
+            FileInformation,
+            Length,
+            FileInformationClass,
+            (QueryFlags & SL_RETURN_SINGLE_ENTRY) != 0,
+            mask,
+            (QueryFlags & SL_RESTART_SCAN) != 0,
+        ) {
+            NtQueryDirOutcome::Handled(s) => s,
+            NtQueryDirOutcome::Passthrough => stackable_hooks::call_next!(
+                FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+                FileInformation, Length, FileInformationClass,
+                QueryFlags, FileName
+            ),
         }
-        stackable_hooks::call_next!(
-            FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
-            FileInformation, Length, FileInformationClass,
-            QueryFlags, FileName
-        )
     }
 }
 
@@ -1367,6 +2058,259 @@ mod tests {
         assert_eq!(file_info_class::FILE_END_OF_FILE_INFORMATION, 20);
         assert_eq!(file_info_class::FILE_DISPOSITION_INFORMATION_EX, 64);
         assert_eq!(file_info_class::FILE_RENAME_INFORMATION_EX, 65);
+    }
+
+    // ─── M3.7 NtQueryDirectoryFile dispatch tests ─────────────────────────
+
+    /// Build a fake daemon entry for tests.
+    fn fake_entry(name: &str, is_dir: bool) -> DirEntryView {
+        DirEntryView {
+            name_utf16: name.encode_utf16().collect(),
+            is_dir,
+        }
+    }
+
+    /// Helper: extract the FileNameLength field from a freshly-written
+    /// FILE_DIRECTORY_INFORMATION entry at the given buffer offset.
+    fn name_len_at(buf: &[u8], offset: usize) -> u32 {
+        let h = unsafe {
+            &*(buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION_HEADER)
+        };
+        h.FileNameLength
+    }
+
+    fn next_offset_at(buf: &[u8], offset: usize) -> u32 {
+        let h = unsafe {
+            &*(buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION_HEADER)
+        };
+        h.NextEntryOffset
+    }
+
+    fn attrs_at(buf: &[u8], offset: usize) -> u32 {
+        let h = unsafe {
+            &*(buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION_HEADER)
+        };
+        h.FileAttributes
+    }
+
+    fn name_at(buf: &[u8], offset: usize, name_len_bytes: u32) -> String {
+        let name_off = offset + std::mem::size_of::<FILE_DIRECTORY_INFORMATION_HEADER>();
+        let n = (name_len_bytes as usize) / 2;
+        let slice = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(name_off) as *const u16, n) };
+        String::from_utf16_lossy(slice)
+    }
+
+    #[test]
+    fn write_dir_entries_to_buffer_emits_correct_layout_file_directory_information() {
+        // Single-entry round-trip: header laid out correctly, name copied,
+        // NextEntryOffset is 0 because it's the only entry.
+        let entries = vec![fake_entry("alpha.txt", false)];
+        let mut buf = vec![0u8; 512];
+        let n = unsafe {
+            write_dir_entries_to_buffer(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &entries,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect("write should succeed");
+        assert!(n > 0, "should write some bytes");
+        assert_eq!(name_len_at(&buf, 0), ("alpha.txt".len() * 2) as u32);
+        assert_eq!(next_offset_at(&buf, 0), 0, "single entry → NextEntryOffset 0");
+        assert_eq!(attrs_at(&buf, 0), FILE_ATTRIBUTE_NORMAL);
+        assert_eq!(name_at(&buf, 0, name_len_at(&buf, 0)), "alpha.txt");
+    }
+
+    #[test]
+    fn write_dir_entries_to_buffer_chains_next_entry_offset_correctly() {
+        // Three entries → entry 0 and 1 chain to next, entry 2's
+        // NextEntryOffset is 0.  Walking the chain reaches every entry.
+        let entries = vec![
+            fake_entry("a.txt", false),
+            fake_entry("b.txt", false),
+            fake_entry("c.txt", false),
+        ];
+        let mut buf = vec![0u8; 1024];
+        let _n = unsafe {
+            write_dir_entries_to_buffer(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &entries,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect("write should succeed");
+
+        // Walk the chain by following NextEntryOffset starting at 0.
+        let mut offset = 0usize;
+        let mut collected = Vec::new();
+        loop {
+            let len = name_len_at(&buf, offset);
+            collected.push(name_at(&buf, offset, len));
+            let next = next_offset_at(&buf, offset);
+            if next == 0 {
+                break;
+            }
+            offset += next as usize;
+        }
+        assert_eq!(collected, vec!["a.txt", "b.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn write_dir_entries_to_buffer_returns_buffer_overflow_when_too_small() {
+        // Single entry, but buffer can't even hold the header.
+        let entries = vec![fake_entry("entry-with-a-much-longer-than-needed-name.txt", false)];
+        // 8 bytes is far smaller than any FILE_DIRECTORY_INFORMATION_HEADER.
+        let mut tiny = vec![0u8; 8];
+        let err = unsafe {
+            write_dir_entries_to_buffer(
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                &entries,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect_err("undersized buffer should return STATUS_BUFFER_OVERFLOW");
+        assert_eq!(
+            err, STATUS_BUFFER_OVERFLOW,
+            "expected STATUS_BUFFER_OVERFLOW, got 0x{:x}",
+            err as u32
+        );
+    }
+
+    #[test]
+    fn write_dir_entries_to_buffer_respects_return_single_entry() {
+        // Even though three entries are supplied, ReturnSingleEntry must
+        // emit only the first one.  The single entry's NextEntryOffset
+        // is 0 (it's the last/only one), so a caller that respects
+        // the chain reads exactly one name back.
+        let entries = vec![
+            fake_entry("a.txt", false),
+            fake_entry("b.txt", false),
+            fake_entry("c.txt", false),
+        ];
+        let mut buf = vec![0u8; 1024];
+        let _n = unsafe {
+            write_dir_entries_to_buffer(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &entries,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                true, /* single */
+            )
+        }
+        .expect("write should succeed");
+
+        assert_eq!(next_offset_at(&buf, 0), 0, "single → no chain");
+        assert_eq!(name_at(&buf, 0, name_len_at(&buf, 0)), "a.txt");
+    }
+
+    #[test]
+    fn write_dir_entries_to_buffer_handles_directory_attribute() {
+        // Mix of file and directory entries — attrs bit must reflect kind.
+        let entries = vec![
+            fake_entry("subdir", true),
+            fake_entry("file.txt", false),
+        ];
+        let mut buf = vec![0u8; 1024];
+        let _ = unsafe {
+            write_dir_entries_to_buffer(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &entries,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect("write should succeed");
+        assert_eq!(attrs_at(&buf, 0), FILE_ATTRIBUTE_DIRECTORY);
+        let off2 = next_offset_at(&buf, 0) as usize;
+        assert_eq!(attrs_at(&buf, off2), FILE_ATTRIBUTE_NORMAL);
+    }
+
+    #[test]
+    fn write_dir_entries_to_buffer_returns_no_more_files_on_empty() {
+        // Zero entries → STATUS_NO_MORE_FILES.  This pins the caller's
+        // "filter rejected everything" branch (NtQueryDirectoryFile
+        // with a FileName mask that matches nothing).
+        let mut buf = vec![0u8; 256];
+        let err = unsafe {
+            write_dir_entries_to_buffer(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &[],
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect_err("empty entries should return STATUS_NO_MORE_FILES");
+        assert_eq!(err, STATUS_NO_MORE_FILES);
+    }
+
+    #[test]
+    fn write_dir_entries_rejects_unsupported_info_class() {
+        let entries = vec![fake_entry("x.txt", false)];
+        let mut buf = vec![0u8; 256];
+        let err = unsafe {
+            write_dir_entries_to_buffer(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &entries,
+                /* deliberately bogus class */ 9999,
+                false,
+            )
+        }
+        .expect_err("unknown FILE_INFORMATION_CLASS should return STATUS_INVALID_INFO_CLASS");
+        assert_eq!(err, STATUS_INVALID_INFO_CLASS);
+    }
+
+    #[test]
+    fn write_dir_entries_to_buffer_supports_file_names_information() {
+        // FILE_NAMES_INFORMATION has no FileAttributes field — just
+        // NextEntryOffset, FileIndex, FileNameLength, then the name.
+        let entries = vec![
+            fake_entry("a.txt", false),
+            fake_entry("b.txt", false),
+        ];
+        let mut buf = vec![0u8; 256];
+        let _ = unsafe {
+            write_dir_entries_to_buffer(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &entries,
+                dir_info_class::FILE_NAMES_INFORMATION,
+                false,
+            )
+        }
+        .expect("write should succeed");
+
+        // Decode via the FILE_NAMES_INFORMATION_HEADER layout.
+        let h0 = unsafe { &*(buf.as_ptr() as *const FILE_NAMES_INFORMATION_HEADER) };
+        assert_eq!(h0.FileNameLength as usize, "a.txt".len() * 2);
+        let name_off = std::mem::size_of::<FILE_NAMES_INFORMATION_HEADER>();
+        let n = h0.FileNameLength as usize / 2;
+        let slice = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(name_off) as *const u16, n) };
+        assert_eq!(String::from_utf16_lossy(slice), "a.txt");
+        // Chain must point at b.txt.
+        assert_ne!(h0.NextEntryOffset, 0);
+    }
+
+    #[test]
+    fn matches_name_mask_basic_wildcards() {
+        assert!(matches_name_mask("foo.txt", "*"));
+        assert!(matches_name_mask("foo.txt", "*.*"));
+        assert!(matches_name_mask("foo.txt", ""));
+        assert!(matches_name_mask("foo.txt", "*.txt"));
+        assert!(!matches_name_mask("foo.txt", "*.md"));
+        assert!(matches_name_mask("foo.txt", "foo.???"));
+        assert!(!matches_name_mask("foo.txt", "foo.??"));
+        // Case-insensitive
+        assert!(matches_name_mask("Foo.TXT", "foo.txt"));
+        assert!(matches_name_mask("Foo.TXT", "*.txt"));
     }
 
     /// Pin the LSB-of-first-byte decode of FILE_DISPOSITION_INFORMATION

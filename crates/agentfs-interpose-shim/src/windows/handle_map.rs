@@ -98,6 +98,24 @@ pub struct HandleEntry {
     pub original_path: OsString,
     /// What the handle refers to.  See [`HandleKind`].
     pub kind: HandleKind,
+    /// Daemon-side identifier the shim sends back to the daemon when
+    /// routing handle-based operations.  Semantics depend on `kind`:
+    ///   * `HandleKind::Directory` — the daemon's directory-stream
+    ///     HandleId (the same id the daemon's `Request::DirRead`
+    ///     consumes).  Set at registration to the `fd_id` field of
+    ///     `Response::FdOpenWindows`.  Zero means "no dir stream
+    ///     allocated; fall back to kernel pass-through" — that
+    ///     situation should be rare and is logged at open time.
+    ///   * `HandleKind::FindHandle` — the daemon's dir-stream
+    ///     HandleId returned by `Request::DirOpen` (used by
+    ///     `FindFirst/NextFileW`).  Equivalent to the value
+    ///     `DirIterState::daemon_handle` stores; duplicated here so
+    ///     audit-level tooling can see "is this a daemon-proxied
+    ///     handle?" with a single lookup.
+    ///   * `HandleKind::File` — currently unused (set to 0).  Future
+    ///     work that needs a daemon-side fd for file handles can
+    ///     populate this field without a wire-format change.
+    pub fd_id: u64,
 }
 
 /// The map itself.  Thin wrapper around `RwLock<HashMap<usize, HandleEntry>>`
@@ -112,12 +130,33 @@ impl HandleMap {
     }
 
     /// Register a daemon-proxied HANDLE with its original workspace
-    /// path.  Registering the same HANDLE value twice REPLACES the
-    /// prior entry — see invariant 4 in the module docs.
-    pub fn register(&self, handle: HANDLE, original_path: OsString, kind: HandleKind) {
+    /// path and the daemon-side identifier (`fd_id`) the shim will
+    /// pass back to the daemon for handle-based operations.  For
+    /// `HandleKind::Directory` this is the daemon's directory-stream
+    /// HandleId returned alongside the duplicated NTFS HANDLE in
+    /// `Response::FdOpenWindows`; for `HandleKind::FindHandle` it's
+    /// the HandleId from `Request::DirOpen`; for `HandleKind::File`
+    /// it's currently 0 (unused).
+    ///
+    /// Registering the same HANDLE value twice REPLACES the prior
+    /// entry — see invariant 4 in the module docs.
+    pub fn register(
+        &self,
+        handle: HANDLE,
+        original_path: OsString,
+        kind: HandleKind,
+        fd_id: u64,
+    ) {
         let key = handle as usize;
         let mut guard = self.inner.write().expect("HandleMap RwLock poisoned");
-        guard.insert(key, HandleEntry { original_path, kind });
+        guard.insert(
+            key,
+            HandleEntry {
+                original_path,
+                kind,
+                fd_id,
+            },
+        );
     }
 
     /// Look up a HANDLE.  Returns `None` if the handle was not
@@ -175,10 +214,16 @@ mod tests {
     fn register_lookup_roundtrip() {
         let map = HandleMap::new();
         let h = fake_handle(0x1234);
-        map.register(h, OsString::from("C:/ws/foo.txt"), HandleKind::File);
+        map.register(
+            h,
+            OsString::from("C:/ws/foo.txt"),
+            HandleKind::File,
+            0xDEADBEEF,
+        );
         let entry = map.lookup(h).expect("registered handle should be found");
         assert_eq!(entry.original_path, OsString::from("C:/ws/foo.txt"));
         assert_eq!(entry.kind, HandleKind::File);
+        assert_eq!(entry.fd_id, 0xDEADBEEF);
     }
 
     #[test]
@@ -191,10 +236,16 @@ mod tests {
     fn unregister_returns_prior_entry() {
         let map = HandleMap::new();
         let h = fake_handle(0xABCD);
-        map.register(h, OsString::from("C:/ws/x"), HandleKind::Directory);
+        map.register(
+            h,
+            OsString::from("C:/ws/x"),
+            HandleKind::Directory,
+            42,
+        );
         let removed = map.unregister(h).expect("unregister should return entry");
         assert_eq!(removed.original_path, OsString::from("C:/ws/x"));
         assert_eq!(removed.kind, HandleKind::Directory);
+        assert_eq!(removed.fd_id, 42);
         // Subsequent lookup is None — entry was drained.
         assert!(map.lookup(h).is_none());
     }
@@ -209,14 +260,27 @@ mod tests {
     fn register_twice_replaces_prior_entry() {
         // Invariant 4: a HANDLE value re-issued by the kernel after a
         // close must NOT carry forward the previous entry's data.
-        // The map silently overwrites.
+        // The map silently overwrites — including the fd_id (so a
+        // stale dir-stream id can't bleed through to a new directory
+        // handle that happens to be issued the same numeric HANDLE).
         let map = HandleMap::new();
         let h = fake_handle(0x9999);
-        map.register(h, OsString::from("C:/ws/first.txt"), HandleKind::File);
-        map.register(h, OsString::from("C:/ws/second.txt"), HandleKind::Directory);
+        map.register(
+            h,
+            OsString::from("C:/ws/first.txt"),
+            HandleKind::File,
+            0xAAAA,
+        );
+        map.register(
+            h,
+            OsString::from("C:/ws/second.txt"),
+            HandleKind::Directory,
+            0xBBBB,
+        );
         let entry = map.lookup(h).expect("handle should still be present");
         assert_eq!(entry.original_path, OsString::from("C:/ws/second.txt"));
         assert_eq!(entry.kind, HandleKind::Directory);
+        assert_eq!(entry.fd_id, 0xBBBB);
     }
 
     #[test]
@@ -230,6 +294,7 @@ mod tests {
                 fake_handle(0x1_0000 + i),
                 OsString::from(format!("C:/ws/file_{i}")),
                 HandleKind::File,
+                0xDEADBEEF,
             );
         }
         assert_eq!(map.len(), count);
@@ -262,6 +327,7 @@ mod tests {
                         h,
                         OsString::from(format!("C:/ws/w_{tid}_{i}")),
                         HandleKind::File,
+                        0xDEADBEEF,
                     );
                 }
             }));

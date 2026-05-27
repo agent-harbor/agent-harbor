@@ -188,10 +188,15 @@ unsafe fn fd_open_via_daemon(
             // (NtSetInformationFile, GetFileInformationByHandle, etc.)
             // can map it back to the workspace path.  Only registered
             // handles incur the daemon-routing indirection in those hooks.
+            // M3.7: also pass through the daemon-side fd_id (zero for
+            // file opens; non-zero for directory opens — `CreateFileW`
+            // on a directory path with FILE_FLAG_BACKUP_SEMANTICS hits
+            // this code path).
             super::handle_map::get().register(
                 handle,
                 std::ffi::OsString::from(abs_path),
                 super::handle_map::HandleKind::File,
+                resp.fd_id,
             );
             handle
         }
@@ -1060,6 +1065,7 @@ unsafe fn find_first_via_daemon(
         find_handle,
         std::ffi::OsString::from(log_path),
         super::handle_map::HandleKind::FindHandle,
+        daemon_handle,
     );
     Some(find_handle)
 }

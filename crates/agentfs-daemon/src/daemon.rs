@@ -3973,8 +3973,8 @@ pub(crate) fn windows_fd_open(
         INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
+        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
         TRUNCATE_EXISTING,
     };
     use windows_sys::Win32::System::Threading::{
@@ -4095,6 +4095,22 @@ pub(crate) fn windows_fd_open(
             .collect()
     };
 
+    // M3.7: detect whether the resolved backstore path is a directory.
+    // CreateFileW on a directory requires FILE_FLAG_BACKUP_SEMANTICS;
+    // without it, the kernel returns ACCESS_DENIED for any directory
+    // open.  When the open IS a directory, we also pre-allocate a
+    // daemon-side dir stream (a `HandleId` from `FsCore::opendir`) so
+    // the shim can issue subsequent `Request::DirRead { handle: fd_id }`
+    // calls that go through the daemon's upper/lower-merge + whiteout
+    // filter — closing the M3.6-era pass-through gap where
+    // `NtQueryDirectoryFile` on a daemon-proxied directory HANDLE saw
+    // raw backstore entries.
+    let is_directory = std::fs::metadata(&backstore_path)
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    let create_flags = FILE_ATTRIBUTE_NORMAL
+        | if is_directory { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
+
     // 4. Open a daemon-local HANDLE against the backstore file.
     let daemon_handle: HANDLE = unsafe {
         CreateFileW(
@@ -4103,7 +4119,7 @@ pub(crate) fn windows_fd_open(
             share_mode,
             std::ptr::null(),
             creation_disposition,
-            FILE_ATTRIBUTE_NORMAL,
+            create_flags,
             std::ptr::null_mut(),
         )
     };
@@ -4167,7 +4183,45 @@ pub(crate) fn windows_fd_open(
         );
     }
 
-    // 6. Return the raw HANDLE value as a u64 — the shim casts it back to
-    //    HANDLE in its own process.
-    Response::fd_open_windows(duplicated_handle as usize as u64)
+    // 6. For directory opens, allocate a daemon-side dir stream so the
+    //    shim can subsequently call `Request::DirRead { handle: fd_id }`
+    //    against the upper/lower-merge + whiteout-aware enumeration
+    //    instead of letting `NtQueryDirectoryFile` pass through to the
+    //    kernel on the backing-store HANDLE.  For file opens we return
+    //    `fd_id = 0`; the shim only consults `fd_id` for
+    //    `HandleKind::Directory` entries.
+    //
+    //    We pass the *workspace-side* host path (the one the shim
+    //    requested, i.e. `path_str`) to `handle_dir_open`, not the
+    //    backstore path — `FsCore::opendir` performs its own path
+    //    classification and overlay resolution.  Failure to open the
+    //    dir stream is non-fatal for the open call (the file HANDLE is
+    //    already in the caller's handle table); we log + return
+    //    `fd_id = 0`, in which case `NtQueryDirectoryFile` on that
+    //    HANDLE will fall back to the pre-M3.7 pass-through behavior
+    //    for that one HANDLE.  Most error paths here are programmer
+    //    bugs (resolved-but-can't-opendir is essentially "impossible"
+    //    once the path passed `fd_open_windows_resolve`).
+    let fd_id: u64 = if is_directory {
+        let mut daemon_guard = daemon.lock().unwrap();
+        match daemon_guard.handle_dir_open(path_str.clone(), caller_pid, "windows-fd-open-dir") {
+            Ok(handle_id) => handle_id,
+            Err(e) => {
+                tracing::warn!(
+                    "windows_fd_open: failed to allocate dir stream for '{}': {} \
+                     — NtQueryDirectoryFile on this HANDLE will fall back to kernel pass-through",
+                    path_str,
+                    e
+                );
+                0
+            }
+        }
+    } else {
+        0
+    };
+
+    // 7. Return the raw HANDLE value as a u64 — the shim casts it back to
+    //    HANDLE in its own process — along with the directory-stream
+    //    fd_id (zero for non-directory opens).
+    Response::fd_open_windows_with_fd_id(duplicated_handle as usize as u64, fd_id)
 }

@@ -25,6 +25,19 @@ path = "src/main.rs"
 name = "get_final_path_probe"
 path = "src/bin/get_final_path_probe.rs"
 
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+#  e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts`
+# to pin the M3.7 `NtQueryDirectoryFile` overlay-aware enumeration
+# end-to-end.  Opens a workspace directory via `NtCreateFile(
+# FILE_DIRECTORY_FILE)` and enumerates it via `NtQueryDirectoryFile`,
+# printing one `ENTRY=<name>` line per visible entry.  Without the
+# M3.7 shim fix, lower-layer entries that have been whited-out in
+# the upper layer would (incorrectly) appear in the output.
+[[bin]]
+name = "nt_query_dir_probe"
+path = "src/bin/nt_query_dir_probe.rs"
+
 [features]
 # All snapshot providers enabled by default. Runtime availability checks
 # determine which providers can actually be used on each platform:

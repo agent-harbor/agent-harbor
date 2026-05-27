@@ -5440,6 +5440,28 @@ impl FsCore {
                             if create && excl {
                                 return Err(FsError::AlreadyExists);
                             }
+                            // M3.7: directories must NOT be copy-up'd via
+                            // `std::fs::copy` (which only works on regular
+                            // files — Win32 returns Access Denied otherwise).
+                            // Instead, materialize an empty upper directory
+                            // (overlay's "this directory exists in the
+                            // merged view" marker) and return its backstore
+                            // path so the daemon's CreateFileW(...,
+                            // FILE_FLAG_BACKUP_SEMANTICS) succeeds.  No
+                            // contents are copied — the upper directory is
+                            // initially empty; readdir merges upper +
+                            // lower minus whiteouts at enumeration time.
+                            if attrs.is_dir {
+                                std::fs::create_dir_all(&upper_path)
+                                    .map_err(FsError::Io)?;
+                                let _ = self.register_fd_copyup_node(
+                                    &pid_struct,
+                                    path,
+                                    vfs_rel,
+                                    &attrs,
+                                );
+                                return Ok(upper_path);
+                            }
                             if attrs.len > self.config.interpose.max_copy_bytes {
                                 return Err(FsError::Unsupported);
                             }

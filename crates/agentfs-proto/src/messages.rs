@@ -396,11 +396,26 @@ pub struct FdOpenResponse {
 /// receiving shim casts it to `HANDLE` directly.  The Unix-side flow uses
 /// `FdOpenResponse` paired with an out-of-band fd over SCM_RIGHTS; the
 /// Windows-side flow uses *this* variant with the HANDLE carried in-band.
+///
+/// M3.7 (NtQueryDirectoryFile whiteout fix) appended `fd_id` at the END of
+/// this container so existing wire bytes for the leading `handle` field are
+/// preserved (the SSZ container encoding lays fixed-size fields out in
+/// declaration order; appending another fixed-size field only extends the
+/// payload).  For File handles the daemon returns `fd_id = 0` (the shim
+/// only consults `fd_id` for `HandleKind::Directory` lookups, where it's
+/// the daemon's directory-stream HandleId that the shim will pass to
+/// `Request::DirRead`).
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct FdOpenWindowsResponse {
     /// Raw HANDLE value duplicated into the requesting process.  Receiver
     /// must own this handle (close via `CloseHandle` when done).
     pub handle: u64,
+    /// Daemon-side directory-stream identifier for directory opens.  Set
+    /// to the daemon's `HandleId` (the same id the daemon's
+    /// `Request::DirRead` consumes) when the open is for a directory;
+    /// set to `0` for regular-file opens.  See M3.7 in
+    /// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org`.
+    pub fd_id: u64,
 }
 
 /// FdDup request payload for duplicating file descriptors
@@ -2272,7 +2287,20 @@ impl Response {
     /// responsible for closing its own copy of the handle before sending this
     /// response.  The receiving shim owns the HANDLE thereafter.
     pub fn fd_open_windows(handle: u64) -> Self {
-        Self::FdOpenWindows(FdOpenWindowsResponse { handle })
+        Self::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id: 0 })
+    }
+
+    /// Build a Windows-specific FdOpen response for a directory open,
+    /// carrying both the duplicated NTFS HANDLE and the daemon-side
+    /// directory-stream HandleId.  See M3.7 of
+    /// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org`:
+    /// the shim threads `fd_id` into its HANDLE map so subsequent
+    /// `NtQueryDirectoryFile` calls on the HANDLE can route through
+    /// `Request::DirRead { handle: fd_id }` (which applies the daemon's
+    /// upper/lower merge + whiteout filtering) instead of passing
+    /// through to the kernel on the backing-store HANDLE.
+    pub fn fd_open_windows_with_fd_id(handle: u64, fd_id: u64) -> Self {
+        Self::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id })
     }
 
     pub fn fd_dup(fd: u32) -> Self {

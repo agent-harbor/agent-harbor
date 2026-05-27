@@ -96,6 +96,23 @@ pub const STATUS_NO_MORE_FILES: i32 = 0x8000_0006_u32 as i32;
 pub const STATUS_INTERNAL_ERROR: i32 = 0xC000_00E5_u32 as i32;
 #[allow(dead_code)]
 pub const STATUS_MEDIA_WRITE_PROTECTED: i32 = 0xC000_00A2_u32 as i32;
+/// Warning-severity NTSTATUS used by `NtQueryDirectoryFile` when the
+/// supplied output buffer is too small to hold even one entry of the
+/// requested `FILE_INFORMATION_CLASS` layout.  The kernel writes a
+/// partial header (when the buffer can hold at least the fixed-size
+/// portion) and returns this code; the I/O Status Block's
+/// `Information` field carries the number of bytes that WERE written.
+#[allow(dead_code)]
+pub const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005_u32 as i32;
+/// Error-severity NTSTATUS returned by `NtQueryDirectoryFile` (and
+/// other NT-API entry points) when the caller asks for a
+/// `FILE_INFORMATION_CLASS` value the implementation doesn't support.
+/// The M3.7 shim returns this for classes outside the implemented
+/// set (FileDirectoryInformation, FileFullDirectoryInformation,
+/// FileBothDirectoryInformation, FileIdBothDirectoryInformation,
+/// FileNamesInformation).
+#[allow(dead_code)]
+pub const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
 
 /// NTSTATUS the shim returns when the daemon is unreachable or the response
 /// shape is unexpected. Maps to a generic "internal error" on the NT side,
