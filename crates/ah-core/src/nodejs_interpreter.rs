@@ -713,9 +713,9 @@ pub fn validate_interpreter_path(path: &Path) -> Result<()> {
 
 /// Check if a path appears to be an Electron binary.
 ///
-/// This heuristic checks if the path contains "Electron" or "AgentHarbor" in its
-/// components, which would indicate it's the Electron runtime rather than vanilla
-/// Node.js.
+/// This heuristic checks the binary name and known app-bundle layout, rather
+/// than arbitrary parent directories. Repository checkouts and temp dirs may be
+/// named after the product and must not turn a plain executable into Electron.
 fn is_electron_binary(path: &Path) -> bool {
     // Check the filename
     if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
@@ -728,12 +728,9 @@ fn is_electron_binary(path: &Path) -> bool {
         }
     }
 
-    // Check the path components for common Electron app bundle patterns
-    let path_str = path.to_string_lossy().to_lowercase();
-    path_str.contains("electron")
-        || path_str.contains("agentharbor")
-        || path_str.contains("agent-harbor")
-        || path_str.contains(".app/contents/macos/")
+    // Check for macOS app bundle binary layout.
+    let path_str = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    path_str.contains(".app/contents/macos/")
 }
 
 // =============================================================================
@@ -943,6 +940,9 @@ mod tests {
         // Standard node paths should not be detected as Electron
         assert!(!is_electron_binary(Path::new("/usr/bin/node")));
         assert!(!is_electron_binary(Path::new("/usr/local/bin/node")));
+        assert!(!is_electron_binary(Path::new(
+            "/home/user/src/agent-harbor/.tmp/my_node"
+        )));
         assert!(!is_electron_binary(Path::new(
             "C:\\Program Files\\nodejs\\node.exe"
         )));

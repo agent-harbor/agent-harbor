@@ -37,6 +37,12 @@ if [[ $# -eq 0 ]]; then
   exit 1
 fi
 
+_wt_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+if [[ -n "$_wt_root" ]]; then
+  _wt_hash=$(printf '%s' "$_wt_root" | md5sum | cut -c1-8)
+  _wt_name=$(basename "$_wt_root")
+fi
+
 # ── Worktree-specific tmux test socket ────────────────────────────────────
 # Derive a unique TMUX_TEST_SOCKET per git worktree to prevent cross-fire
 # between parallel test runs.  The Rust code in ah-mux/src/tmux.rs already
@@ -44,10 +50,7 @@ fi
 #
 # Mirrors the workspace_identifier() pattern from ah-domain-types: {dirname}-{hash}
 if [[ -z "${TMUX_TEST_SOCKET:-}" ]]; then
-  _wt_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
   if [[ -n "$_wt_root" ]]; then
-    _wt_hash=$(printf '%s' "$_wt_root" | md5sum | cut -c1-8)
-    _wt_name=$(basename "$_wt_root")
     export TMUX_TEST_SOCKET="ah-test-${_wt_name}-${_wt_hash}"
   else
     export TMUX_TEST_SOCKET="ah-test-guard"
@@ -103,6 +106,31 @@ if [[ -n "${_wt_root:-}" ]]; then
   export AGENTFS_BUMP_BACKING_DIR="$_wt_root/target/agentfs-bump-backstores"
   cleanup_agentfs_bump_backing_files
   echo "AGENTFS_BUMP_BACKING_DIR=$AGENTFS_BUMP_BACKING_DIR"
+fi
+
+# ── Worktree-local test temp files ────────────────────────────────────────
+# Several e2e suites create large recordings, imported snapshots, databases,
+# and dev-server state through tempfile APIs. On Linux, the default /tmp is
+# often rootfs-sized and can fill during a full nextest run even when the
+# worktree filesystem has ample space. Keep test temp files outside the
+# repository but on the same parent filesystem by default; repository discovery
+# tests intentionally assert that temp dirs are not inside the current repo.
+if [[ -n "${_wt_root:-}" ]]; then
+  _default_test_tmpdir=""
+  if [[ -z "${AH_TEST_TMPDIR:-}" ]]; then
+    _test_tmp_base="${AH_TEST_TMPDIR_BASE:-$(dirname "$_wt_root")}"
+    _test_tmp_base="${_test_tmp_base%/}"
+    _default_test_tmpdir="$_test_tmp_base/.ah-test-tmp-${_wt_name}-${_wt_hash}"
+    export AH_TEST_TMPDIR="$_default_test_tmpdir"
+  fi
+
+  if [[ -n "$_default_test_tmpdir" ]]; then
+    rm -rf "$AH_TEST_TMPDIR"
+  fi
+  mkdir -p "$AH_TEST_TMPDIR"
+
+  export TMPDIR="$AH_TEST_TMPDIR"
+  echo "TMPDIR=$TMPDIR"
 fi
 
 # ── Guard env var ─────────────────────────────────────────────────────────
