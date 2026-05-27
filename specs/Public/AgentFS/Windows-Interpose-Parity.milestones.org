@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Two residual known limitations remain after the M3.10 + M3.10b landing.  (1) HANDLE inheritance via =CreateProcessW(bInheritHandles=TRUE)= — the reactive =Request::ResolveUnknownHandle= path introduced in M3.10 already catches the inherited HANDLE at the first daemon-aware close, so the symptom (orphaned overlay state on cross-process delete-on-close) is closed in practice.  A small surgical daemon-side enhancement — a parent-PID fallback in =AgentFsDaemon::resolve_cross_process_handle= using =NtQueryInformationProcess(ProcessBasicInformation)= — would close it more eagerly (at first close in the inheriting process, even before any disposition flag changes), but is intentionally not yet wired because no real workload has surfaced the inheritance vector.  (2) =CreateProcessAsUserW/A= pass-through limitation: the M3.10b child-propagation hooks re-route =CreateProcessW/A= through =DetourCreateProcessWithDllsW/A=, but Detours exposes no equivalent helper that accepts the token =HANDLE= argument of =CreateProcessAsUserW/A=, so those two hooks deliberately fall through to the real API without injecting the shim.  Workloads that spawn worker processes via the AsUser variants (uncommon outside services / scheduled tasks) therefore run unshimmed in the spawned child.  Fix path is documented inline in =process_hooks.rs= — reimplement manually via =CreateProcessAsUserW= (CREATE_SUSPENDED) + =DetourUpdateProcessWithDll= + =ResumeThread=.
-  :last_updated: 2026-05-27 (Fix-3.5)
+  :last_updated: 2026-05-27 (Fix-4)
   :current_milestone: M3.10 completed 2026-05-27 — cross-process =DuplicateHandle= now produces deterministic NT delete-on-close semantics across processes.  The shim's DuplicateHandle hook announces cross-process duplications to the daemon; the target process's shim resolves unknown HANDLEs via the daemon at close-site / set-disposition time and proceeds with the standard refcount + pending-delete dispatch.  6 new daemon unit tests + 6 new proto wire-stability tests + 1 new integration test extend the existing M3.6 / M3.7 / M3.8 / M3.9 verification suite.  Alongside M3.10 the foundational child-process shim propagation infrastructure landed (M3.10b, 2026-05-27): the shim now hooks =CreateProcessW/A= and re-routes them through =DetourCreateProcessWithDllsW/A= so injection cascades automatically from sandboxed parent → child → grandchild — which is what finally makes the existing M3.6 / M3.7 / M3.8 / M3.9 / M3.10 integration tests actually exercise the shim when they spawn probe binaries from inside the sandbox (previously those tests passed by skipping when WinFsp was absent, or ran with the shim only in the immediate child).  A new smoke test (=agentfs_shim_propagates_injection_to_grandchildren=) asserts =>= 2 ctor =init pid== log lines, proving the shim loads into BOTH =cmd.exe= AND its =sandbox_test_helper.exe= grandchild on the local dev box.  Residual known limitations are the parent-PID fallback for =CreateProcessW(bInheritHandles=TRUE)= and the =CreateProcessAsUserW/A= pass-through — see =:next_steps:= above.
   :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2 added daemon-side `DuplicateHandle` marshaling. M3 landed the Win32-side shim hook surface (open/create/rename/delete/mkdir/rmdir/link/symlink/directory-enumeration/path-metadata) AND the CLI plumbing that spawns the per-session `agentfs-daemon`, sets `AGENTFS_INTERPOSE_PIPE` + `AGENTFS_INTERPOSE_WORKDIR` in the child env, and tears the daemon down via RAII on sandbox exit. M3.5 (2026-05-26) added the path-based NT-API hooks (`NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`) so MSYS2/Cygwin bash's `touch` and shell-redirect file creates — which route through `msys-2.0.dll` → ntdll, bypassing kernel32's `CreateFileW` — are now mediated by the daemon. M4 (2026-05-26) landed the optional safety-net device-map subst as defense in depth. M5 (2026-05-26) landed the hook-coverage parity audit, the `AGENTFS_INTERPOSE_LOG=1` structured-logging channel, and the hard skip-list. M3.6 (2026-05-26) landed the HANDLE-tracking map (`windows/handle_map.rs`) and the ten handle-based hooks (`NtSetInformationFile`, `NtQueryInformationFile`, `NtQueryDirectoryFile{,Ex}`, `SetFileInformationByHandle`, `GetFileInformationByHandle{,Ex}`, `GetFileTime`, `SetFileTime`, `GetFinalPathNameByHandleW`) plus the two close-site hooks (`CloseHandle`, `NtClose`) that drain the map. `GetFinalPathNameByHandleW` rewrites the answer to the original interpose-side path so callers can't bypass the shim by re-opening the daemon's backing-store path. The handle-based surface now has parity with macOS/Linux. 2026-05-27 the end-to-end WinFsp-equipped CI runner landed — the `test-rust-windows` job in `.github/workflows/ci.yml` now mounts `agentfs-winfsp-host` on `Z:` and exports `AGENTFS_CONTROL_PATH` before `just test-rust-shard`, so the four `windows_sandbox_agentfs_interpose_*`, the two M3.6, and the two M5 integration tests now exercise end-to-end on every CI run instead of printing `[skip] AgentFS WinFsp mount not available`. M3.7 (2026-05-27) closed the `NtQueryDirectoryFile{,Ex}` whiteout-bypass gap by threading a daemon-side directory-stream `fd_id` through `Response::FdOpenWindows` and routing the query via `Request::DirRead`. M3.8 (2026-05-27) closed the `GetFinalPathNameByHandleW` flag-variants limitation — all eight (volume × name) combinations now return workspace-side paths in the requested form, with per-drive volume identifiers resolved lazily and cached. M3.10 (2026-05-27) closed the cross-process =DuplicateHandle= tracking limitation with proactive-announce / reactive-resolve daemon mediation. M3.10b (2026-05-27) landed the foundational child-process shim propagation infrastructure — the shim's =CreateProcessW/A= hooks now re-route through =DetourCreateProcessWithDllsW/A=, so injection cascades automatically to grandchild probe binaries spawned by sandboxed shells; this is what makes the M3.6 / M3.7 / M3.8 / M3.9 / M3.10 integration tests actually exercise the shim end-to-end on the local dev box. M6 (test-suite hardening) is complete.
   :END:
@@ -2267,3 +2267,173 @@
       =daemon_error_to_ntstatus=, giving the bench/sandbox child a
       meaningful NTSTATUS rather than the historical
       =STATUS_DAEMON_UNREACHABLE=.
+
+** Fix-4 (2026-05-27): Win32 reserved device names misclassified as workspace paths
+   :PROPERTIES:
+   :status: completed
+   :depends_on: Fix-1, Fix-3.5
+   :END:
+
+*** Background
+    A bench smoke run on 2026-05-27 surfaced the following failure
+    in the =nim-bootstrap= clone+reset phase under
+    =--fs-snapshots agentfs-interpose=:
+
+    #+begin_example
+    [agentfs-interpose-shim] hook=CreateFileW raw=nul resolved=D:\blocksense\agent-harbor\main\resources\bench-repos\nim-bootstrap\nul req=FdOpen outcome=error:2
+    fatal: could not open '/dev/null' for reading and writing: No such file or directory
+    #+end_example
+
+    Diagnosis: =git= running under MSYS2 bash issues
+    =open("/dev/null", ...)=.  Cygwin1.dll translates =/dev/null= into
+    the Win32 reserved device name =nul= and calls
+    =CreateFileW("nul", ...)=.  The shim's =CreateFileW= hook saw a
+    bare relative name with no drive letter and no =\??\= prefix,
+    routed it through =workspace_absolute= → =canonicalize_for_daemon=
+    which prepended the workspace CWD, producing
+    =D:\…\nim-bootstrap\nul=, then forwarded it to the daemon as
+    =Request::FdOpen=.  The daemon returned =ENOENT= (errno=2) because
+    no such file existed; =CreateFileW= returned =INVALID_HANDLE_VALUE=
+    and git failed with the "fatal: could not open '/dev/null'"
+    message, breaking every redirection that targets =/dev/null= in a
+    sandboxed shell.
+
+    The bug is symmetric to Fix-1 (which closed NT-namespace
+    misclassification under =\??\=) but on the WIN32 side: Microsoft
+    reserves a fixed set of base names that =CreateFileW= treats as
+    aliases for kernel-mode devices REGARDLESS of any directory prefix
+    or extension suffix:
+
+    - =NUL= — null device.
+    - =CON= — console.
+    - =PRN= — default printer.
+    - =AUX= — auxiliary device.
+    - =COM[0-9]= — serial ports.
+    - =LPT[0-9]= — printer ports.
+
+    Microsoft's rule (per "Naming Files, Paths, and Namespaces"): a
+    Win32 path classifies as a device when the basename (after stripping
+    the directory prefix AND any trailing =.<ext>=) matches one of the
+    reserved names, case-insensitively.  So all of the following open
+    the NUL device, NOT a file:
+
+    - =CreateFileW("nul")=
+    - =CreateFileW("NUL.txt")=
+    - =CreateFileW("D:\\foo\\nul")=
+    - =CreateFileW("subdir\\nul.bak")=
+
+    Conversely, these are NOT reserved (must NOT be misclassified):
+
+    - =nuls=        — trailing letter without a separator.
+    - =console.txt= — basename is =console=, not =con=.
+    - =com10=       — only =COM[0-9]= is reserved, not multi-digit.
+    - =mynul=       — leading prefix without a separator.
+
+*** Deliverables
+    - [x] *New helper* =is_win32_reserved_device= in
+      =crates/agentfs-interpose-shim/src/windows/mod.rs=.  Pure
+      function: strips the directory prefix to a basename, strips the
+      first =.<ext>= suffix to a stem, lowercases the stem
+      (ASCII-only — all reserved names are ASCII), then matches against
+      =nul=/=con=/=prn=/=aux= and the =com[0-9]=/=lpt[0-9]= numbered
+      variants.  Returns =true= for reserved names, =false= otherwise.
+    - [x] *Classifier gate* at the top of =canonicalize_for_daemon=
+      (immediately after the empty-input check, BEFORE any NT-namespace
+      prefix stripping).  If =is_win32_reserved_device(input)= returns
+      true, =canonicalize_for_daemon= returns =None= so the hook passes
+      through to the real =CreateFileW= unchanged.  Placing the check
+      on the ORIGINAL input covers all the shapes the bug can take:
+      bare =nul=, =nul.txt=, =subdir\nul=, =D:\path\nul.bak=, the rare
+      =\??\nul= (which Fix-1 also catches), and the
+      forward-slash MSYS2-translated form =subdir/nul=.
+    - [x] *Skip-list NOT extended* (defense in depth was considered
+      but rejected): adding =nul= / =con= / =prn= / =aux= / =com[0-9]=
+      / =lpt[0-9]= to =SKIP_PREFIXES= would only catch the bare-name
+      case, not =nul.txt= or =subdir\nul=, and adding name-based
+      matching to =skiplist.rs= would duplicate the basename + extension
+      logic that already lives in =is_win32_reserved_device=.  The
+      classifier gate is load-bearing and sufficient.
+    - [x] *No symmetric extension of Fix-1 for NT side* (lower
+      priority — the observed bug is in the Win32 path).  The NT-API
+      path remains protected by Fix-1's drive-letter requirement:
+      after stripping =\??\=, bare =nul= is not a drive letter, so
+      =canonicalize_for_daemon= already returns =None=.  We DID add
+      a test (=win32_classifier_passes_through_nul_with_directory_prefix=
+      includes =\??\nul=) that pins this symmetric behaviour so any
+      future refactor that loosens Fix-1's check is forced to re-add
+      coverage for the device-name case.
+
+*** Verification
+    Thirteen new unit tests in
+    =crates/agentfs-interpose-shim/src/windows/mod.rs::tests=:
+
+    - =win32_classifier_passes_through_nul_bare= — the exact symptom
+      from the bench log: =CreateFileW("nul")= → =None=.
+    - =win32_classifier_passes_through_NUL_uppercase= — case
+      insensitivity.
+    - =win32_classifier_passes_through_nul_with_extension= —
+      =nul.txt=, =NUL.anything=, =con.bak= → =None= (extension is
+      ignored for the device-name match).
+    - =win32_classifier_passes_through_con_prn_aux= — the three
+      other simple reserves, with and without extensions.
+    - =win32_classifier_passes_through_com1_lpt2_etc= — all ten
+      digit variants of =com[0-9]= and =lpt[0-9]=.
+    - =win32_classifier_does_NOT_pass_through_nuls= — anti-regression:
+      =nuls= (trailing letter) must resolve as a normal filename.
+    - =win32_classifier_does_NOT_pass_through_console_txt= —
+      anti-regression: =console.txt=, =auxiliary=, =mynul.txt=, =com10=,
+      =lpt99.txt= must NOT be classified as devices.
+    - =win32_classifier_passes_through_nul_with_directory_prefix= —
+      =subdir\nul=, =.\nul=, =D:\foo\nul=, =D:\workspace\nul.txt=,
+      forward-slash =subdir/nul=, and =\??\nul= all classify as
+      pass-through.
+    - =win32_classifier_still_resolves_normal_workspace_files= —
+      anti-regression: =regular_file.txt=, =src/main.rs=, =Cargo.toml=
+      must still resolve to workspace paths (=Some(...)=).
+    - =is_win32_reserved_device_recognises_simple_names= — direct
+      test on the predicate covering all simple reserves with mixed
+      casing.
+    - =is_win32_reserved_device_recognises_numbered_ports= — direct
+      test on the predicate covering all =com[0-9]= / =lpt[0-9]=.
+    - =is_win32_reserved_device_rejects_non_reserved= — direct test
+      on the predicate covering the empty string, =nuls=, =console=,
+      =mynul=, =auxiliary=, =com=, =lpt= (bare prefixes without
+      digits), =com10=, =lpt99=, =coma= (letter-suffixed), and
+      ordinary filenames.
+    - =is_win32_reserved_device_handles_extensions_and_prefixes= —
+      direct test on the predicate covering extension stripping
+      (=nul.txt=, =CON.bak=, =com1.log=) and directory prefixes
+      (=subdir\nul=, =D:\some\path\nul.txt=, forward-slash
+      =subdir/nul=, NT-form =\??\nul=).
+
+    Test counts after the fix:
+    - =cargo test -p agentfs-interpose-shim --lib= → *148 passed*
+      (was 135 — thirteen new tests).
+    - =cargo test -p agentfs-proto= → 22 passed (unchanged).
+    - =cargo test -p agentfs-daemon --test cross_process_handles= → 7
+      passed (unchanged).
+    - =cargo test -p agentfs-daemon --test windows_fd_open= → 10
+      passed (unchanged).
+    - =cargo test -p ah-sandbox-windows --lib= → 65 passed (unchanged).
+    - =cargo test -p ah-cli --test sandbox_workspace_agentfs_windows=
+      → 17 passed (unchanged).
+    - =cargo test -p ah-sandbox-windows-e2e-tests --test
+      agentfs_shim_child_propagation= → 2 passed (unchanged).
+
+*** Key Source Files
+    - =crates/agentfs-interpose-shim/src/windows/mod.rs= — new
+      =is_win32_reserved_device= helper (with docstring listing the
+      reserved names, Microsoft's basename-plus-extension rule, and
+      the concrete anti-patterns).  New classifier gate at the top of
+      =canonicalize_for_daemon= (immediately after the empty-input
+      check) that returns =None= for any input whose basename is
+      reserved.  Thirteen new unit tests in the inline =tests= module.
+
+*** Outstanding Tasks
+    - None.  The bench's =/dev/null= failure is resolved by the
+      classifier gate.  Any future MSYS2/Cygwin workload that opens a
+      reserved Win32 device name (=nul=, =con=, =prn=, =aux=,
+      =com[0-9]=, =lpt[0-9]=) — regardless of whether the caller
+      provides a directory prefix or extension suffix — will now
+      bypass the daemon and reach the kernel directly, restoring the
+      semantic the application expects.

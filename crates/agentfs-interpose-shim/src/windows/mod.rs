@@ -197,6 +197,97 @@ pub fn relativize_path(abs_path: &str) -> Option<String> {
     }
 }
 
+/// Returns true if `path` resolves to a Win32 reserved device name (case-
+/// insensitive match on the basename before any extension):
+///
+///   * `NUL`  — null device.
+///   * `CON`  — console.
+///   * `PRN`  — default printer.
+///   * `AUX`  — auxiliary device.
+///   * `COM[0-9]` — serial ports.
+///   * `LPT[0-9]` — printer ports.
+///
+/// These are special device names that the Win32 layer reserves at the
+/// `CreateFile` level: ANY path whose final basename (after stripping the
+/// directory prefix and trailing extension) matches one of these names
+/// opens the device, NOT a real file.  Examples that all open the NUL
+/// device:
+///
+///   * `CreateFileW("nul",      …)`
+///   * `CreateFileW("NUL.txt",  …)`
+///   * `CreateFileW("D:\\some\\path\\nul",     …)`
+///   * `CreateFileW("subdir\\nul.bak",         …)`
+///
+/// The shim's path classifier MUST return `None` for these inputs so the
+/// hook passes them through to the real kernel API.  Without this gate,
+/// MSYS2/Cygwin's translation of POSIX `/dev/null` → Win32 `nul` would be
+/// joined with the workspace CWD and shipped to the daemon as
+/// `<workspace>/nul`, which fails with ENOENT.  The concrete bug (git
+/// failing with `fatal: could not open '/dev/null' for reading and
+/// writing`) was observed in the bench harness on 2026-05-27.
+///
+/// Anti-patterns (NOT reserved — must NOT match):
+///
+///   * `nuls`        — trailing letter without a separator → real name.
+///   * `console.txt` — basename is `console`, not `con`.
+///   * `com10`       — only `COM0`–`COM9` are reserved.
+///   * `mynul`       — leading prefix without a separator.
+///
+/// Reference: Microsoft "Naming Files, Paths, and Namespaces" doc
+/// (Reserved Characters and File Names).
+pub(crate) fn is_win32_reserved_device(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+
+    // Extract the basename: the substring after the last path separator
+    // (`/` or `\`).  If there's no separator, the whole path is the basename.
+    // Handles both Win32 and NT prefixes implicitly because the prefixes
+    // contain separators — `\??\nul` → basename `nul`.
+    let basename = match path.rfind(|c| c == '\\' || c == '/') {
+        Some(idx) => &path[idx + 1..],
+        None => path,
+    };
+    if basename.is_empty() {
+        return false;
+    }
+
+    // Microsoft's rule: a path with a stream/extension suffix still hits
+    // the device if the part BEFORE the first `.` matches a reserved name.
+    // We take the substring up to the first '.' (basename only — extension
+    // is irrelevant to the device-name match).
+    let stem = match basename.find('.') {
+        Some(idx) => &basename[..idx],
+        None => basename,
+    };
+    if stem.is_empty() {
+        return false;
+    }
+
+    // Lowercase the stem for case-insensitive comparison.  ASCII-only
+    // because all reserved names are ASCII.
+    let lower: String = stem.chars().map(|c| c.to_ascii_lowercase()).collect();
+
+    // Simple names (single fixed string).
+    if matches!(lower.as_str(), "nul" | "con" | "prn" | "aux") {
+        return true;
+    }
+
+    // Numbered variants: `com[0-9]`, `lpt[0-9]` — exactly the prefix plus
+    // one ASCII digit.  Anything longer (`com10`, `lpt99`) is NOT reserved.
+    let bytes = lower.as_bytes();
+    if bytes.len() == 4 {
+        if (bytes[0] == b'c' && bytes[1] == b'o' && bytes[2] == b'm')
+            || (bytes[0] == b'l' && bytes[1] == b'p' && bytes[2] == b't')
+        {
+            if bytes[3].is_ascii_digit() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Normalize an input path string (possibly with NT-namespace prefixes, MSYS-
 /// style forward slashes, relative segments, etc.) into a host-absolute
 /// Windows path suitable for the daemon's path-mediated handlers.
@@ -226,6 +317,21 @@ pub fn relativize_path(abs_path: &str) -> Option<String> {
 /// the CWD).
 pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
     if input.is_empty() {
+        return None;
+    }
+
+    // Fix-4 (2026-05-27): Win32 reserved device names (NUL, CON, PRN, AUX,
+    // COM[0-9], LPT[0-9]) must pass through to the kernel regardless of any
+    // directory prefix or file extension.  Without this gate, MSYS2/Cygwin
+    // bash's translation of `/dev/null` → bare `nul` would be joined with
+    // the workspace CWD and shipped to the daemon as `<workspace>/nul`,
+    // which fails with ENOENT and breaks `git --git-dir … reset …` and
+    // any other tool that redirects to `/dev/null`.  The check runs on
+    // the ORIGINAL input so both `nul`, `nul.txt`, `subdir\nul`,
+    // `D:\path\nul.bak`, and the NT-form `\??\nul` all classify as
+    // pass-through.  See Fix-4 in
+    // `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org`.
+    if is_win32_reserved_device(input) {
         return None;
     }
 
@@ -783,6 +889,270 @@ mod tests {
         // `\??\` alone (no remainder) is meaningless — pass through.
         assert!(canonicalize_for_daemon(r"\??\").is_none());
         assert!(canonicalize_for_daemon(r"\\?\").is_none());
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Fix-4 (2026-05-27): Win32 reserved device names must classify as
+    // pass-through.
+    //
+    // Background: MSYS2/Cygwin bash (used by git, make, configure, …)
+    // translates POSIX `/dev/null` to the Win32 reserved name `nul` and
+    // calls `CreateFileW("nul", …)`.  The shim's path classifier had no
+    // gate for reserved device names: it treated `nul` as a workspace-
+    // relative file, joined it with the workspace CWD, and shipped
+    // `<workspace>/nul` to the daemon as `FdOpen` — earning errno=2 and
+    // breaking every `git`-shells `2>/dev/null` redirection.  The
+    // observed failure in the bench harness was
+    //     `fatal: could not open '/dev/null' for reading and writing: No
+    //      such file or directory`
+    // emitted during `nim-bootstrap` clone+reset.
+    //
+    // The fix gates `canonicalize_for_daemon` on
+    // `is_win32_reserved_device(input)` — any basename (sans extension)
+    // matching NUL/CON/PRN/AUX/COM[0-9]/LPT[0-9] returns `None` so the
+    // hook passes through to the real CreateFileW.
+    // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn win32_classifier_passes_through_nul_bare() {
+        // The exact symptom from the bench log:
+        //   `CreateFileW("nul", …)` → must pass through (None).
+        assert!(
+            canonicalize_for_daemon("nul").is_none(),
+            "bare 'nul' is the Win32 null device and must pass through to the kernel"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn win32_classifier_passes_through_NUL_uppercase() {
+        // Case-insensitive match.  All these variants must classify the
+        // same way — the Win32 reserved-name rule is case-insensitive.
+        assert!(canonicalize_for_daemon("NUL").is_none());
+        assert!(canonicalize_for_daemon("Nul").is_none());
+        assert!(canonicalize_for_daemon("nUL").is_none());
+    }
+
+    #[test]
+    fn win32_classifier_passes_through_nul_with_extension() {
+        // Microsoft's rule: the extension is ignored for the device-name
+        // match — `nul.txt` still opens the null device, NOT a file.
+        assert!(
+            canonicalize_for_daemon("nul.txt").is_none(),
+            "`nul.txt` opens the NUL device — must pass through"
+        );
+        assert!(canonicalize_for_daemon("NUL.anything").is_none());
+        assert!(canonicalize_for_daemon("con.bak").is_none());
+    }
+
+    #[test]
+    fn win32_classifier_passes_through_con_prn_aux() {
+        // The three other simple reserved names.  All bare,
+        // case-insensitive.
+        assert!(
+            canonicalize_for_daemon("con").is_none(),
+            "`con` is the console device — must pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("prn").is_none(),
+            "`prn` is the default printer — must pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("aux").is_none(),
+            "`aux` is the auxiliary device — must pass through"
+        );
+        // And with extensions.
+        assert!(canonicalize_for_daemon("CON.log").is_none());
+        assert!(canonicalize_for_daemon("PRN.tmp").is_none());
+        assert!(canonicalize_for_daemon("AUX.ini").is_none());
+    }
+
+    #[test]
+    fn win32_classifier_passes_through_com1_lpt2_etc() {
+        // Numbered serial / printer ports.  Exactly `com[0-9]` and
+        // `lpt[0-9]` are reserved — `com10` and `lpt99` are NOT
+        // (asserted separately below).
+        for digit in '0'..='9' {
+            let com = format!("com{}", digit);
+            assert!(
+                canonicalize_for_daemon(&com).is_none(),
+                "`{}` is a serial port — must pass through",
+                com
+            );
+            let lpt = format!("lpt{}", digit);
+            assert!(
+                canonicalize_for_daemon(&lpt).is_none(),
+                "`{}` is a printer port — must pass through",
+                lpt
+            );
+        }
+        // Case-insensitive + extension.
+        assert!(canonicalize_for_daemon("COM1.txt").is_none());
+        assert!(canonicalize_for_daemon("LPT3.log").is_none());
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn win32_classifier_does_NOT_pass_through_nuls() {
+        // Anti-regression: `nuls` (trailing letter, no separator) is a
+        // legitimate filename — only the EXACT reserved names match.
+        // The shim must canonicalize it via the usual CWD-prepend path.
+        // We assert non-None (the result will depend on CWD but it must
+        // not be filtered out as a reserved device).
+        let result = canonicalize_for_daemon("nuls");
+        assert!(
+            result.is_some(),
+            "`nuls` (trailing letter) is a real filename, not the NUL device"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn win32_classifier_does_NOT_pass_through_console_txt() {
+        // Anti-regression: `console.txt` has basename `console` (not
+        // `con`), so it is NOT reserved.  Same rule applies for any name
+        // that starts with a reserved prefix but has more letters before
+        // the extension.
+        assert!(
+            canonicalize_for_daemon("console.txt").is_some(),
+            "`console.txt` has basename `console` (not `con`) — must NOT pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("auxiliary").is_some(),
+            "`auxiliary` has basename `auxiliary` (not `aux`) — must NOT pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("mynul.txt").is_some(),
+            "`mynul.txt` has basename `mynul` (not `nul`) — must NOT pass through"
+        );
+        // `com10`, `lpt99` — numbered variants with multi-digit suffix
+        // are NOT reserved (Microsoft only reserves `com[0-9]` /
+        // `lpt[0-9]`).
+        assert!(
+            canonicalize_for_daemon("com10").is_some(),
+            "`com10` is NOT a reserved Win32 device — must NOT pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("lpt99.txt").is_some(),
+            "`lpt99.txt` is NOT a reserved Win32 device — must NOT pass through"
+        );
+    }
+
+    #[test]
+    fn win32_classifier_passes_through_nul_with_directory_prefix() {
+        // Microsoft's rule applies regardless of directory prefix: ANY
+        // path whose basename (sans extension) is reserved opens the
+        // device.  Both `.\nul`, `subdir\nul`, and absolute paths must
+        // classify the same way.
+        assert!(
+            canonicalize_for_daemon(r"subdir\nul").is_none(),
+            "`subdir\\nul` opens the NUL device regardless of prefix"
+        );
+        assert!(
+            canonicalize_for_daemon(r".\nul").is_none(),
+            "`.\\nul` opens the NUL device regardless of prefix"
+        );
+        assert!(
+            canonicalize_for_daemon(r"D:\some\path\nul").is_none(),
+            "`D:\\…\\nul` opens the NUL device regardless of prefix"
+        );
+        assert!(
+            canonicalize_for_daemon(r"D:\workspace\nul.txt").is_none(),
+            "`D:\\workspace\\nul.txt` opens the NUL device — must pass through"
+        );
+        // Forward-slash form (MSYS2 / git-bash translated paths).
+        assert!(
+            canonicalize_for_daemon("subdir/nul").is_none(),
+            "`subdir/nul` opens the NUL device — must pass through"
+        );
+        // NT-namespace prefix + reserved basename — also pass-through.
+        // (Already covered by Fix-1 for bare `\??\nul`, but `\??\D:\…\nul`
+        // also reaches the device on Win32.)
+        assert!(
+            canonicalize_for_daemon(r"\??\nul").is_none(),
+            "`\\??\\nul` opens the NUL device — must pass through"
+        );
+    }
+
+    #[test]
+    fn win32_classifier_still_resolves_normal_workspace_files() {
+        // Anti-regression: workspace-relative paths that are NOT reserved
+        // device names must still resolve via the CWD-prepend branch.
+        // We can't predict the exact resolved value (depends on the test
+        // process's CWD), but the classifier MUST return Some(...).
+        assert!(
+            canonicalize_for_daemon("regular_file.txt").is_some(),
+            "ordinary relative filename must resolve, not pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("src/main.rs").is_some(),
+            "ordinary relative path must resolve, not pass through"
+        );
+        assert!(
+            canonicalize_for_daemon("Cargo.toml").is_some(),
+            "ordinary filename must resolve, not pass through"
+        );
+    }
+
+    // Direct tests on the predicate itself — covers cases the
+    // canonicalize-level tests can't (e.g. the empty-string branch
+    // that canonicalize_for_daemon already filters out).
+    #[test]
+    fn is_win32_reserved_device_recognises_simple_names() {
+        for name in ["nul", "NUL", "Nul", "con", "CON", "prn", "PRN", "aux", "AUX"] {
+            assert!(
+                is_win32_reserved_device(name),
+                "{} must be recognised as a reserved Win32 device",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn is_win32_reserved_device_recognises_numbered_ports() {
+        for digit in '0'..='9' {
+            assert!(is_win32_reserved_device(&format!("com{}", digit)));
+            assert!(is_win32_reserved_device(&format!("COM{}", digit)));
+            assert!(is_win32_reserved_device(&format!("lpt{}", digit)));
+            assert!(is_win32_reserved_device(&format!("LPT{}", digit)));
+        }
+    }
+
+    #[test]
+    fn is_win32_reserved_device_rejects_non_reserved() {
+        for name in [
+            "",            // empty
+            "nuls",        // trailing letter
+            "console",     // longer name with `con` prefix
+            "mynul",       // leading prefix
+            "auxiliary",
+            "com",         // bare prefix without digit
+            "lpt",
+            "com10",       // multi-digit suffix
+            "lpt99",
+            "coma",        // letter-suffixed
+            "file.txt",
+            "main.rs",
+        ] {
+            assert!(
+                !is_win32_reserved_device(name),
+                "{:?} must NOT be classified as a reserved device",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn is_win32_reserved_device_handles_extensions_and_prefixes() {
+        // Extensions are ignored — `nul.txt` opens the device.
+        assert!(is_win32_reserved_device("nul.txt"));
+        assert!(is_win32_reserved_device("CON.bak"));
+        assert!(is_win32_reserved_device("com1.log"));
+        // Directory prefixes are also ignored — only the basename matters.
+        assert!(is_win32_reserved_device(r"subdir\nul"));
+        assert!(is_win32_reserved_device(r"D:\some\path\nul.txt"));
+        assert!(is_win32_reserved_device("subdir/nul"));
+        assert!(is_win32_reserved_device(r"\??\nul"));
     }
 
     // ─────────────────────────────────────────────────────────────────────
