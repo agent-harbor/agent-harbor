@@ -637,6 +637,8 @@ impl DirfdMapping {
     fn dup_fd(&mut self, old_fd: RawFd, new_fd: RawFd) {
         if let Some(path) = self.fd_paths.get(&old_fd).cloned() {
             self.fd_paths.insert(new_fd, path);
+        } else {
+            self.fd_paths.remove(&new_fd);
         }
     }
 }
@@ -1379,6 +1381,78 @@ fn resolve_at_path(dirfd: RawFd, path: &CStr) -> PathBuf {
     })
 }
 
+/// Resolve a path into the absolute form expected by daemon fd_open requests.
+fn resolve_fd_open_path(
+    dirfd: RawFd,
+    path: &CStr,
+    operation: &str,
+) -> Result<(PathBuf, CString), c_int> {
+    let resolved_path = resolve_at_path(dirfd, path);
+    let resolved_cpath =
+        CString::new(resolved_path.to_string_lossy().into_owned()).map_err(|_| {
+            log_message(&format!(
+                "{}: failed to create CString for resolved path",
+                operation
+            ));
+            libc::EINVAL
+        })?;
+
+    Ok((resolved_path, resolved_cpath))
+}
+
+#[cfg(target_os = "linux")]
+fn translate_namespace_id_from_map_contents(id: u32, contents: &str) -> Option<u32> {
+    let id = u64::from(id);
+
+    for line in contents.lines() {
+        let mut parts = line.split_whitespace();
+        let ns_start = parts.next()?.parse::<u64>().ok()?;
+        let host_start = parts.next()?.parse::<u64>().ok()?;
+        let length = parts.next()?.parse::<u64>().ok()?;
+        if length == 0 {
+            continue;
+        }
+
+        let ns_end = ns_start.checked_add(length)?;
+        if id >= ns_start && id < ns_end {
+            let host_id = host_start.checked_add(id - ns_start)?;
+            return u32::try_from(host_id).ok();
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn translate_namespace_id_from_map(id: u32, map_path: &Path) -> u32 {
+    std::fs::read_to_string(map_path)
+        .ok()
+        .and_then(|contents| translate_namespace_id_from_map_contents(id, &contents))
+        .unwrap_or(id)
+}
+
+#[cfg(target_os = "linux")]
+fn handshake_host_identity(namespace_uid: u32, namespace_gid: u32) -> (u32, u32) {
+    (
+        translate_namespace_id_from_map(namespace_uid, Path::new("/proc/self/uid_map")),
+        translate_namespace_id_from_map(namespace_gid, Path::new("/proc/self/gid_map")),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn handshake_host_identity(namespace_uid: u32, namespace_gid: u32) -> (u32, u32) {
+    (namespace_uid, namespace_gid)
+}
+
+fn dup_fd_handle(oldfd: c_int, newfd: c_int) {
+    let mut fd_handle_map = FD_HANDLE_MAP.lock().unwrap();
+    if let Some(handle_token) = fd_handle_map.get(&oldfd).copied() {
+        fd_handle_map.insert(newfd, handle_token);
+    } else {
+        fd_handle_map.remove(&newfd);
+    }
+}
+
 static INIT_GUARD: OnceCell<()> = OnceCell::new();
 static STREAM: Mutex<Option<Arc<Mutex<UnixStream>>>> = Mutex::new(None);
 
@@ -1516,6 +1590,10 @@ fn initialize() {
             EVER_CONNECTED.store(true, std::sync::atomic::Ordering::SeqCst);
             log_message("EVER_CONNECTED set to true - shim is now fully active");
 
+            // The shim is an isolation boundary, so it must keep flowing into
+            // exec'd descendants. stackable-hooks strips registered preload
+            // libraries unless they explicitly opt in to propagation.
+            stackable_hooks::enable_auto_propagation();
             stackable_hooks::enable_hooks();
         }
         Err(err) => {
@@ -1958,11 +2036,16 @@ fn attempt_handshake(
     let socket_display = socket_path.display();
     let pid = std::process::id();
     let ppid = unsafe { libc::getppid() as u32 };
-    let uid = unsafe { libc::geteuid() as u32 };
-    let gid = unsafe { libc::getegid() as u32 };
+    let namespace_uid = unsafe { libc::geteuid() as u32 };
+    let namespace_gid = unsafe { libc::getegid() as u32 };
+    let (uid, gid) = handshake_host_identity(namespace_uid, namespace_gid);
     let exe_name = exe.file_name().and_then(OsStr::to_str).unwrap_or("<unknown>");
     let exe_path_owned = exe.to_string_lossy().into_owned();
     let exe_name_owned = exe_name.to_string();
+    log_message(&format!(
+        "handshake identity pid={} ppid={} namespace_uid={} namespace_gid={} host_uid={} host_gid={}",
+        pid, ppid, namespace_uid, namespace_gid, uid, gid
+    ));
 
     let process_config = ProcessConfig::new(
         pid,
@@ -2067,6 +2150,37 @@ mod tests {
         let decision = AllowDecision::from_env(exe);
         assert!(!decision.allowed);
         assert!(decision.matched_entry.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespace_id_translation_maps_single_id_range() {
+        assert_eq!(
+            translate_namespace_id_from_map_contents(0, "         0       1000          1\n"),
+            Some(1000)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespace_id_translation_maps_offset_inside_range() {
+        assert_eq!(
+            translate_namespace_id_from_map_contents(1002, "      1000      50000       1000\n"),
+            Some(50002)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namespace_id_translation_rejects_unmapped_or_invalid_ids() {
+        assert_eq!(
+            translate_namespace_id_from_map_contents(2, "         0       1000          1\n"),
+            None
+        );
+        assert_eq!(
+            translate_namespace_id_from_map_contents(0, "not a map\n"),
+            None
+        );
     }
 
     /// Verifies that the FSEvents path translation stub returns an empty vector for null input.
@@ -2881,19 +2995,24 @@ mod interpose {
 
             log_message(&format!("interposing open({}, {:#x}, {:#o})", c_path.to_string_lossy(), flags, mode));
 
+            let (resolved_path, resolved_cpath) =
+                match resolve_fd_open_path(libc::AT_FDCWD, c_path, "open") {
+                    Ok(resolved) => resolved,
+                    Err(errno) => {
+                        unsafe { set_errno(errno) };
+                        return -1;
+                    }
+                };
+
             // Send fd_open request to daemon - NO FALLBACK on errors
-            match send_fd_open_request(c_path, flags, mode) {
+            match send_fd_open_request(&resolved_cpath, flags, mode) {
                 Ok(fd) => {
                     // Track directory fd if needed
                     if (flags & libc::O_DIRECTORY) != 0 {
-                        if let Ok(path_str) = c_path.to_str() {
-                            with_dirfd_mapping(|mapping| {
-                                let path_buf = PathBuf::from(path_str);
-                                let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
-                                mapping.set_path(fd, canonical_path);
-                                log_message(&format!("tracked directory fd {} -> {}", fd, path_str));
-                            });
-                        }
+                        with_dirfd_mapping(|mapping| {
+                            mapping.set_path(fd, resolved_path.clone());
+                            log_message(&format!("tracked directory fd {} -> {:?}", fd, resolved_path));
+                        });
                     }
                     log_message(&format!("fd_open succeeded, returning fd {}", fd));
                     fd as c_int
@@ -2933,15 +3052,14 @@ mod interpose {
             log_message(&format!("interposing openat({}, {}, {:#x}, {:#o})", dirfd, c_path.to_string_lossy(), flags, mode));
 
             // Resolve the path using dirfd
-            let resolved_path = resolve_at_path(dirfd, c_path);
-            let resolved_cpath = match CString::new(resolved_path.to_string_lossy().into_owned()) {
-                Ok(cstr) => cstr,
-                Err(_) => {
-                    log_message("openat: failed to create CString for resolved path");
-                    unsafe { set_errno(libc::EINVAL) };
-                    return -1;
-                }
-            };
+            let (resolved_path, resolved_cpath) =
+                match resolve_fd_open_path(dirfd, c_path, "openat") {
+                    Ok(resolved) => resolved,
+                    Err(errno) => {
+                        unsafe { set_errno(errno) };
+                        return -1;
+                    }
+                };
 
             // Use the resolved path with fd_open
             match send_fd_open_request(&resolved_cpath, flags, mode) {
@@ -2990,7 +3108,16 @@ mod interpose {
 
             log_message(&format!("interposing creat({}, {:#o})", c_path.to_string_lossy(), mode));
 
-            match send_fd_open_request(c_path, flags, mode) {
+            let (_resolved_path, resolved_cpath) =
+                match resolve_fd_open_path(libc::AT_FDCWD, c_path, "creat") {
+                    Ok(resolved) => resolved,
+                    Err(errno) => {
+                        unsafe { set_errno(errno) };
+                        return -1;
+                    }
+                };
+
+            match send_fd_open_request(&resolved_cpath, flags, mode) {
                 Ok(fd) => {
                     log_message(&format!("fd_open succeeded, returning fd {}", fd));
                     fd as c_int
@@ -5399,6 +5526,7 @@ mod interpose {
                     mapping.dup_fd(oldfd, result);
                     log_message(&format!("duplicated fd {} -> {}", oldfd, result));
                 });
+                dup_fd_handle(oldfd, result);
             }
             result
         }
@@ -5414,6 +5542,7 @@ mod interpose {
                     mapping.dup_fd(oldfd, newfd);
                     log_message(&format!("duplicated fd {} -> {} with dup2", oldfd, newfd));
                 });
+                dup_fd_handle(oldfd, newfd);
             }
             result
         }
@@ -5430,6 +5559,7 @@ mod interpose {
                     mapping.dup_fd(oldfd, newfd);
                     log_message(&format!("duplicated fd {} -> {} with dup3", oldfd, newfd));
                 });
+                dup_fd_handle(oldfd, newfd);
             }
             result
         }
