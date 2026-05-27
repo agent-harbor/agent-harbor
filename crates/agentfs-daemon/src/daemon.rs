@@ -950,6 +950,31 @@ impl AgentFsDaemon {
         self.cross_proc_handles.len()
     }
 
+    /// Enumerate every cross-process HANDLE entry tracked for the
+    /// given PID (Fix-2, 2026-05-27).  Called from the named-pipe
+    /// dispatch when the shim sends `Request::ListCrossProcessHandlesForPid`
+    /// at init time, so the shim can decide whether to enable its
+    /// per-close `ResolveUnknownHandle` round-trip at all.  Returns
+    /// the list of `(handle, fd_id, original_path, kind)` tuples.
+    /// An empty vec signals "no cross-process HANDLEs tracked for
+    /// this PID".
+    #[cfg(windows)]
+    pub fn list_cross_process_handles_for_pid(
+        &self,
+        client_pid: u32,
+    ) -> Vec<(u64, u64, std::ffi::OsString, u8)> {
+        self.cross_proc_handles
+            .iter()
+            .filter_map(|((pid, handle), meta)| {
+                if *pid == client_pid {
+                    Some((*handle, meta.fd_id, meta.original_path.clone(), meta.kind))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Clean up all watch registrations for a process (called when process exits)
     pub fn cleanup_process_watches(&mut self, pid: u32, session_id: &str) {
         debug!(
@@ -3456,6 +3481,57 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                             let _ = resolve_req;
                             let response = Response::error(
                                 "ResolveUnknownHandle is only supported on Windows".to_string(),
+                                Some(posix_errno::EOPNOTSUPP),
+                            );
+                            send_response(&mut stream, &response);
+                        }
+                    }
+                    // ── Fix-2 (2026-05-27): bulk-list cross-process
+                    // HANDLEs for the caller PID at shim init.  The
+                    // response gates the shim's per-close
+                    // `ResolveUnknownHandle` round-trip: empty list ⇒
+                    // skip the round-trip on every unknown HANDLE
+                    // close; non-empty ⇒ pre-populate the local
+                    // HandleMap and keep doing per-close queries.
+                    Request::ListCrossProcessHandlesForPid(_version) => {
+                        #[cfg(windows)]
+                        {
+                            // Kernel-attested PID via
+                            // GetNamedPipeClientProcessId — the shim's
+                            // process-local view is untrusted, so we
+                            // ignore any PID it might try to pass.
+                            let pid = match stream.client_process_id() {
+                                Ok(p) => p,
+                                Err(_) => client_pid,
+                            };
+                            let entries = {
+                                let daemon_guard = daemon.lock().unwrap();
+                                daemon_guard.list_cross_process_handles_for_pid(pid)
+                            };
+                            let wire_entries: Vec<
+                                agentfs_proto::CrossProcessHandleEntry,
+                            > = entries
+                                .into_iter()
+                                .map(|(handle, fd_id, original_path, kind)| {
+                                    agentfs_proto::CrossProcessHandleEntry {
+                                        handle,
+                                        fd_id,
+                                        original_path: original_path
+                                            .to_string_lossy()
+                                            .into_owned()
+                                            .into_bytes(),
+                                        kind,
+                                    }
+                                })
+                                .collect();
+                            let response = Response::cross_process_handle_list(wire_entries);
+                            send_response(&mut stream, &response);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let response = Response::error(
+                                "ListCrossProcessHandlesForPid is only supported on Windows"
+                                    .to_string(),
                                 Some(posix_errno::EOPNOTSUPP),
                             );
                             send_response(&mut stream, &response);

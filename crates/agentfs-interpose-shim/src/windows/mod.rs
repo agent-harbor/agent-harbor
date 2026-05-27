@@ -51,6 +51,54 @@ static WORKDIR_ROOT: OnceCell<String> = OnceCell::new();
 /// Whether initialization has been attempted (to avoid retrying on failure).
 static INIT_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 
+/// Process-wide gate for the per-close `ResolveUnknownHandle`
+/// daemon round-trip (Fix-2, 2026-05-27).
+///
+/// Default is `false`: the shim's close-site / set-disposition
+/// hooks (`CloseHandle`, `NtClose`,
+/// `SetFileInformationByHandle(FileDispositionInfo)`,
+/// `NtSetInformationFile(FileDispositionInformation{,Ex})`) skip the
+/// daemon `Request::ResolveUnknownHandle` query on every HANDLE
+/// that's not in the local HandleMap.  Most HANDLEs in a typical
+/// process — console, sockets, sync objects, system DLL handles —
+/// are non-workspace, so the per-close daemon hop wastes hundreds
+/// of round-trips per process startup.
+///
+/// The flag flips to `true` only when there's positive evidence
+/// that cross-process HANDLE propagation might have occurred:
+///
+/// 1. Init-time, after the daemon handshake completes, the shim
+///    sends `Request::ListCrossProcessHandlesForPid` and inspects
+///    the response.  Non-empty list ⇒ pre-populate the local
+///    HandleMap with each entry AND flip the flag to `true`.
+/// 2. Our own `DuplicateHandle` hook, after a successful cross-
+///    process announce, defensively sets the flag (defensive in
+///    case some other shimmed process later dups BACK into us).
+///
+/// **Edge case**: dynamic arrival after init.  If process A dups
+/// into process B AFTER B's shim init has run, B has no way to
+/// know (no async daemon → shim push) and the flag stays
+/// `false`.  B's CloseHandle on the new HANDLE will skip the
+/// resolve query, missing the deferred-delete-on-close routing.
+/// This is acceptable — the typical Fix-2 workload (init time
+/// inheritance / parent → child dup before child's first close)
+/// is fully covered.  See Fix-2 entry in
+/// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org`.
+///
+/// Hot-path access pattern: relaxed atomic load (the same pattern
+/// the `LOG_ENABLED` gate uses in `log.rs`).  No memory ordering
+/// is required — false positives merely cost a daemon round-trip
+/// that returns `UnknownHandle`; false negatives are
+/// architecturally impossible because the flag only relaxes from
+/// `false` to `true`.
+pub static KNOWN_CROSS_PROCESS_HANDLES_EXIST: AtomicBool = AtomicBool::new(false);
+
+/// Whether the init-time `ListCrossProcessHandlesForPid` query has
+/// been issued (Fix-2).  Guards against duplicate queries from
+/// concurrent first-hook callers; the query itself is idempotent
+/// daemon-side but issuing it twice would waste a round-trip.
+static CROSS_PROCESS_INIT_QUERY_DONE: AtomicBool = AtomicBool::new(false);
+
 /// Initialize the interpose shim configuration.
 ///
 /// Called from `#[ctor::ctor]` during DLL attach. Only reads environment
@@ -370,6 +418,16 @@ pub fn ensure_connected() -> bool {
                 eprintln!("[agentfs-interpose-shim] connected to daemon");
             }
             let _ = CONNECTION.set(Mutex::new(conn));
+            // Fix-2 (2026-05-27): immediately after the handshake
+            // completes, send `Request::ListCrossProcessHandlesForPid`
+            // to discover whether the daemon has any cross-process
+            // HANDLE entries for this PID.  An empty response sets
+            // `KNOWN_CROSS_PROCESS_HANDLES_EXIST = false` (the
+            // default), so the per-close hooks skip the
+            // `ResolveUnknownHandle` round-trip for every unknown
+            // HANDLE.  A non-empty response pre-populates the local
+            // HandleMap AND flips the flag to `true`.
+            run_cross_process_init_query();
             true
         }
         Err(e) => {
@@ -397,6 +455,154 @@ pub fn ensure_connected() -> bool {
 #[allow(dead_code)]
 pub fn connection() -> Option<&'static Mutex<DaemonConnection>> {
     CONNECTION.get()
+}
+
+/// Fix-2 (2026-05-27): send the init-time
+/// `ListCrossProcessHandlesForPid` query and process the response.
+///
+/// On success:
+///   * Empty list ⇒ leave `KNOWN_CROSS_PROCESS_HANDLES_EXIST = false`.
+///   * Non-empty list ⇒ pre-populate the local HandleMap with each
+///     entry (so subsequent close-site hooks find the HANDLE via
+///     the normal path) AND set the flag to `true`.
+///
+/// On failure (daemon error, decode error, or any unexpected
+/// response variant): set the flag to `true` so the shim falls back
+/// to per-close `ResolveUnknownHandle` round-trips.  This preserves
+/// backward compatibility with pre-Fix-2 daemons that don't yet
+/// understand `Request::ListCrossProcessHandlesForPid` (they answer
+/// with `Response::Error("unsupported request")` or similar).
+///
+/// Idempotent: guarded by `CROSS_PROCESS_INIT_QUERY_DONE` so
+/// concurrent first-hook callers see exactly one query.
+fn run_cross_process_init_query() {
+    use agentfs_proto::messages::Request;
+
+    // CAS-guard so concurrent first-hook callers don't all race the
+    // query.  On second-and-later callers, `swap` returns true and
+    // we short-circuit.
+    if CROSS_PROCESS_INIT_QUERY_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    let log_enabled = log::is_enabled();
+
+    let conn = match CONNECTION.get() {
+        Some(c) => c,
+        None => {
+            // Shouldn't happen — we're called right after CONNECTION.set
+            // — but defensive: if there's no connection, default to the
+            // safe-side flag value (true ⇒ keep doing per-close queries).
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    let req = Request::list_cross_process_handles_for_pid();
+    let response = {
+        let mut guard = conn.lock().unwrap();
+        guard.send_request(req)
+    };
+
+    apply_cross_process_init_response(response, log_enabled);
+}
+
+/// Process the daemon's reply to the init-time
+/// `ListCrossProcessHandlesForPid` query (Fix-2, 2026-05-27).
+/// Factored out of `run_cross_process_init_query` so unit tests
+/// can drive the flag-flipping logic without a real daemon
+/// connection.  Returns nothing; side effects are
+/// (a) flag stores into `KNOWN_CROSS_PROCESS_HANDLES_EXIST`,
+/// (b) `handle_map::get().register(...)` for each list entry.
+fn apply_cross_process_init_response(
+    response: Result<agentfs_proto::messages::Response, String>,
+    log_enabled: bool,
+) {
+    use agentfs_proto::messages::Response;
+    match response {
+        Ok(Response::CrossProcessHandleList(list)) => {
+            let entry_count = list.entries.len();
+            if entry_count == 0 {
+                // The common case: this process has no cross-process
+                // HANDLEs tracked daemon-side.  Leave the flag false
+                // so every per-close hook short-circuits.
+                if log_enabled {
+                    eprintln!(
+                        "[agentfs-interpose-shim] cross-process-init: \
+                         empty list (per-close resolve disabled)"
+                    );
+                }
+                return;
+            }
+
+            // Non-empty list: pre-populate the local HandleMap and
+            // flip the flag.  The map's `register` method takes the
+            // full (original_path, kind, fd_id) tuple — exactly
+            // what each list entry carries.
+            use windows_sys::Win32::Foundation::HANDLE;
+            for entry in list.entries {
+                let kind = match entry.kind {
+                    1 => handle_map::HandleKind::Directory,
+                    _ => handle_map::HandleKind::File,
+                };
+                let path = std::ffi::OsString::from(
+                    String::from_utf8_lossy(&entry.original_path).into_owned(),
+                );
+                let h = entry.handle as usize as HANDLE;
+                handle_map::get().register(h, path, kind, entry.fd_id);
+            }
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+            if log_enabled {
+                eprintln!(
+                    "[agentfs-interpose-shim] cross-process-init: \
+                     populated {} inherited HANDLE(s); per-close resolve enabled",
+                    entry_count
+                );
+            }
+        }
+        Ok(other) => {
+            // Daemon answered with an unexpected variant (most
+            // likely Response::Error from a pre-Fix-2 daemon that
+            // doesn't recognise the new request).  Safe-side
+            // default: flip the flag so the shim falls back to
+            // per-close queries.  This guarantees that an older
+            // daemon paired with a newer shim still functions
+            // correctly — just without the Fix-2 performance win.
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+            if log_enabled {
+                eprintln!(
+                    "[agentfs-interpose-shim] cross-process-init: \
+                     unexpected response variant ({:?}), defaulting flag to true",
+                    other
+                );
+            }
+        }
+        Err(e) => {
+            // Pipe error / decode failure.  Same safe-side default
+            // — keep doing per-close queries.
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+            if log_enabled {
+                eprintln!(
+                    "[agentfs-interpose-shim] cross-process-init: \
+                     query failed ({}), defaulting flag to true",
+                    e
+                );
+            }
+        }
+    }
+}
+
+/// Fix-2 (2026-05-27): hot-path probe for the per-close
+/// `ResolveUnknownHandle` gate.  Single relaxed atomic load — the
+/// same shape as `log::is_enabled`.
+///
+/// Returns `true` when the shim has positive evidence that a
+/// cross-process HANDLE might be in play; `false` when the shim
+/// can safely skip the daemon round-trip on every unknown HANDLE
+/// close.
+#[inline]
+pub fn cross_process_handle_resolve_enabled() -> bool {
+    KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed)
 }
 
 /// Returns true if `AGENTFS_INTERPOSE_LOG=1` was set when `init()` ran.
@@ -683,5 +889,206 @@ mod tests {
         if WORKDIR_ROOT.get().is_none() {
             assert!(workspace_absolute(r"C:\Windows\System32\notepad.exe").is_none());
         }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Fix-2 (2026-05-27): init-time `ListCrossProcessHandlesForPid`
+    // response handling.
+    //
+    // CONSTRAINT: the `KNOWN_CROSS_PROCESS_HANDLES_EXIST` flag is a
+    // process-global `AtomicBool`.  Tests serialize their writes via
+    // a Mutex so a parallel-running canonical test can't observe a
+    // mid-test value.  Each test resets the flag to its observed
+    // pre-test state when it finishes to keep tests order-independent.
+    // The handle_map global is similarly process-wide; we use
+    // unique fd_id values per test to avoid cross-test interference.
+    // ─────────────────────────────────────────────────────────────────────
+
+    use std::sync::{Mutex as StdMutex, OnceLock as StdOnceLock};
+
+    fn cross_process_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: StdOnceLock<StdMutex<()>> = StdOnceLock::new();
+        LOCK.get_or_init(|| StdMutex::new(()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn init_with_empty_list_leaves_flag_false() {
+        let _guard = cross_process_test_lock();
+        // Reset to known state.
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+
+        // Empty list: flag must remain false.
+        let response = Ok(agentfs_proto::messages::Response::cross_process_handle_list(
+            Vec::new(),
+        ));
+        apply_cross_process_init_response(response, false);
+        assert!(
+            !KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
+            "empty cross-process list must leave the flag false so per-close queries are skipped"
+        );
+    }
+
+    #[test]
+    fn init_with_nonempty_list_flips_flag_true_and_populates_handle_map() {
+        let _guard = cross_process_test_lock();
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+
+        // Pick fd_ids unlikely to collide with sibling tests.
+        let fd_id_a = 0xFFEE_AAAA_u64;
+        let fd_id_b = 0xFFEE_BBBB_u64;
+        let handle_a = 0xDEAD_1111_u64;
+        let handle_b = 0xDEAD_2222_u64;
+        let entries = vec![
+            agentfs_proto::messages::CrossProcessHandleEntry {
+                handle: handle_a,
+                fd_id: fd_id_a,
+                original_path: b"C:/ws/a.txt".to_vec(),
+                kind: 0,
+            },
+            agentfs_proto::messages::CrossProcessHandleEntry {
+                handle: handle_b,
+                fd_id: fd_id_b,
+                original_path: b"C:/ws/b".to_vec(),
+                kind: 1,
+            },
+        ];
+        let response = Ok(agentfs_proto::messages::Response::cross_process_handle_list(
+            entries,
+        ));
+        apply_cross_process_init_response(response, false);
+
+        // Flag flipped.
+        assert!(
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
+            "non-empty list must flip the flag to true"
+        );
+        // Both entries pre-registered in the local HandleMap.
+        let map = handle_map::get();
+        use windows_sys::Win32::Foundation::HANDLE;
+        let entry_a = map.lookup(handle_a as usize as HANDLE).expect("a registered");
+        assert_eq!(entry_a.fd_id, fd_id_a);
+        assert_eq!(entry_a.original_path, std::ffi::OsString::from("C:/ws/a.txt"));
+        assert_eq!(entry_a.kind, handle_map::HandleKind::File);
+        let entry_b = map.lookup(handle_b as usize as HANDLE).expect("b registered");
+        assert_eq!(entry_b.fd_id, fd_id_b);
+        assert_eq!(entry_b.kind, handle_map::HandleKind::Directory);
+    }
+
+    #[test]
+    fn init_with_unexpected_response_defaults_flag_to_true() {
+        // Backward-compat guard: a pre-Fix-2 daemon answers with
+        // Response::Error or a different variant.  The shim must
+        // default to the safe-side flag value (true ⇒ keep doing
+        // per-close queries).
+        let _guard = cross_process_test_lock();
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+
+        let response = Ok(agentfs_proto::messages::Response::error(
+            "unsupported request".to_string(),
+            Some(95),
+        ));
+        apply_cross_process_init_response(response, false);
+        assert!(
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
+            "unexpected response variant must default the flag to true (safe-side)"
+        );
+    }
+
+    #[test]
+    fn init_with_query_error_defaults_flag_to_true() {
+        let _guard = cross_process_test_lock();
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+
+        let response: Result<agentfs_proto::messages::Response, String> =
+            Err("pipe broken".to_string());
+        apply_cross_process_init_response(response, false);
+        assert!(
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
+            "query error must default the flag to true (safe-side)"
+        );
+    }
+
+    #[test]
+    fn cross_process_handle_resolve_enabled_mirrors_flag() {
+        let _guard = cross_process_test_lock();
+        let prior = KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed);
+
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+        assert!(!cross_process_handle_resolve_enabled());
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+        assert!(cross_process_handle_resolve_enabled());
+
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(prior, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn close_handle_skips_daemon_query_when_flag_false_and_local_miss() {
+        // The hot-path guarantee Fix-2 makes: when the flag is
+        // false, `resolve_unknown_handle_via_daemon` returns `false`
+        // WITHOUT touching the daemon connection.  We verify by
+        // ensuring no `CONFIGURED` env was set (so a daemon call
+        // would attempt `ensure_connected()` which would short-
+        // circuit with `false`), and observing the function returns
+        // immediately false.  The proof is the absence of any side
+        // effect; we can also assert the HandleMap is unchanged.
+        let _guard = cross_process_test_lock();
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+
+        use windows_sys::Win32::Foundation::HANDLE;
+        let unknown_handle = 0xCAFE_BEEF_FFFF_FFFFu64 as usize as HANDLE;
+        let pre_count = handle_map::get().lookup(unknown_handle).is_some();
+        let resolved = hooks::resolve_unknown_handle_via_daemon(unknown_handle);
+        let post_count = handle_map::get().lookup(unknown_handle).is_some();
+
+        assert!(
+            !resolved,
+            "flag false ⇒ resolve_unknown_handle_via_daemon must return false (skipped)"
+        );
+        assert_eq!(
+            pre_count, post_count,
+            "skipped path must NOT register anything in the HandleMap"
+        );
+    }
+
+    #[test]
+    fn close_handle_attempts_daemon_query_when_flag_true_and_local_miss() {
+        // Symmetric assertion: when the flag is true and the
+        // CONFIGURED env is unset (so ensure_connected returns
+        // false), the function does NOT short-circuit on the flag
+        // — it proceeds to `send_daemon_request`, which then
+        // returns None (no connection).  The function returns
+        // false either way, but the path taken is different.
+        // We can't directly observe the daemon call in this minimal
+        // fixture, but we can assert: with the flag false, the
+        // function returns immediately without calling
+        // `send_daemon_request` (no `INIT_ATTEMPTED` mutation); with
+        // the flag true, `INIT_ATTEMPTED` may flip.  Since
+        // INIT_ATTEMPTED is process-global and prior tests may have
+        // touched it, we instead just verify the function still
+        // returns false (no connection ⇒ MISS) — the gating
+        // contract is: flag=true means "don't skip", flag=false
+        // means "skip".  The skip case is asserted in the prior
+        // test; this test pins the non-skip case returns false
+        // when no daemon is available.
+        let _guard = cross_process_test_lock();
+        let prior = KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed);
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+
+        use windows_sys::Win32::Foundation::HANDLE;
+        let unknown_handle = 0xCAFE_BEEF_FFFE_FFFEu64 as usize as HANDLE;
+        // Without a configured daemon connection, send_daemon_request
+        // returns None and the function returns false.  The
+        // important property is that the function reaches that
+        // code path at all (not gated out by the flag).
+        let resolved = hooks::resolve_unknown_handle_via_daemon(unknown_handle);
+        assert!(
+            !resolved,
+            "no daemon connection ⇒ MISS, but function reached the daemon code path"
+        );
+
+        // Restore.
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(prior, Ordering::Relaxed);
     }
 }

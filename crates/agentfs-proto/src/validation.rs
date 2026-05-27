@@ -121,7 +121,9 @@ pub fn validate_request(request: &Request) -> Result<(), ValidationError> {
             }
             Ok(())
         }
-        Request::SnapshotList(version) | Request::BranchList(version) => {
+        Request::SnapshotList(version)
+        | Request::BranchList(version)
+        | Request::ListCrossProcessHandlesForPid(version) => {
             if version != b"1" {
                 return Err(ValidationError::Schema("version must be '1'".to_string()));
             }
@@ -239,6 +241,7 @@ pub fn validate_response(response: &Response) -> Result<(), ValidationError> {
         | Response::CrossProcessHandleMetadata(_)
         | Response::UnknownHandle(_)
         | Response::AnnounceCrossProcessHandleAck(_)
+        | Response::CrossProcessHandleList(_)
         | Response::Error(_) => Ok(()),
     }
 }

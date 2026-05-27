@@ -1282,7 +1282,27 @@ stackable_hooks::hook! {
 /// path.  Returns `true` if the HANDLE was resolved (caller can
 /// proceed with its deferred-delete logic), `false` if the
 /// daemon reported `UnknownHandle` or an error.
+///
+/// **Fix-2 (2026-05-27) fast path**: when
+/// `KNOWN_CROSS_PROCESS_HANDLES_EXIST = false` (the default for
+/// processes that have no cross-process HANDLE registrations at
+/// shim init), the daemon round-trip is skipped entirely and this
+/// function returns `false`.  Most HANDLEs in a typical process
+/// are non-workspace (console, sockets, sync objects, system DLL
+/// handles), so the per-close daemon query was wasted on the
+/// overwhelming majority of unknown HANDLEs.  The init-time
+/// `Request::ListCrossProcessHandlesForPid` query (in
+/// `super::run_cross_process_init_query`) sets the flag to `true`
+/// iff the daemon reports at least one cross-process HANDLE for
+/// this PID; the cross-process branch of our own `DuplicateHandle`
+/// hook also flips it defensively after a successful announce.
 pub(super) fn resolve_unknown_handle_via_daemon(handle: HANDLE) -> bool {
+    // Fix-2: gate the daemon round-trip on the process-wide opt-in
+    // flag.  Single relaxed atomic load; false-by-default for the
+    // common no-cross-process case.
+    if !super::cross_process_handle_resolve_enabled() {
+        return false;
+    }
     let req = Request::resolve_unknown_handle(handle as usize as u64);
     match send_daemon_request(req) {
         Some(Ok(Response::CrossProcessHandleMetadata(meta))) => {
@@ -1452,6 +1472,20 @@ stackable_hooks::hook! {
                     );
                     match send_daemon_request(req) {
                         Some(Ok(Response::AnnounceCrossProcessHandleAck(_))) => {
+                            // Fix-2 (2026-05-27): defensively flip our
+                            // own gate flag to `true` after a successful
+                            // cross-process announce.  Rationale: the
+                            // target process is now tracked daemon-side,
+                            // and if that process later duplicates the
+                            // HANDLE BACK into us, we have no way to
+                            // know via an async daemon → shim push — but
+                            // we MIGHT then see an "unknown" HANDLE that
+                            // actually IS workspace-tracked.  Flipping
+                            // the flag now keeps the resolve path armed
+                            // for that rare scenario, at the cost of a
+                            // few extra per-close round-trips.
+                            super::KNOWN_CROSS_PROCESS_HANDLES_EXIST
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
                             log_hook_str(
                                 "DuplicateHandle",
                                 None,

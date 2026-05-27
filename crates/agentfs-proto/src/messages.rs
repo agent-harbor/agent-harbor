@@ -134,6 +134,27 @@ pub enum Request {
     /// `Response::CrossProcessHandleMetadata` (HIT) or
     /// `Response::UnknownHandle` (MISS — caller passes through).
     ResolveUnknownHandle((Vec<u8>, ResolveUnknownHandleRequest)),
+    /// Bulk list query for the requesting process's tracked
+    /// cross-process HANDLEs (Fix-2, 2026-05-27).  Sent by the
+    /// shim at init time, immediately after the daemon handshake
+    /// completes.  Returns every `(handle, fd_id, original_path,
+    /// kind)` tuple currently registered for the caller's PID
+    /// (kernel-attested via `GetNamedPipeClientProcessId`).  The
+    /// shim uses the response to (a) pre-populate its local
+    /// HandleMap with entries inherited from any earlier
+    /// cross-process duplication, and (b) decide whether the
+    /// per-close `ResolveUnknownHandle` round-trip is required at
+    /// all — if the list is empty, the shim sets a process-wide
+    /// `KNOWN_CROSS_PROCESS_HANDLES_EXIST` flag to `false` and
+    /// skips the round-trip on every unknown HANDLE close,
+    /// eliminating the hundreds-per-process daemon hops that
+    /// previously fired for non-workspace HANDLEs (console,
+    /// sockets, sync objects, system DLL handles).
+    ///
+    /// Added at the END of the union so existing variant selectors
+    /// are byte-stable.  Empty payload (no fields) — the caller PID
+    /// comes from the kernel-attested pipe.
+    ListCrossProcessHandlesForPid(Vec<u8>),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -274,6 +295,16 @@ pub enum Response {
     /// fire-and-forget from the source process's POV.  Errors are
     /// signaled via `Response::Error` as usual.
     AnnounceCrossProcessHandleAck(AnnounceCrossProcessHandleResponse),
+    /// Reply to [`Request::ListCrossProcessHandlesForPid`] (Fix-2,
+    /// 2026-05-27).  Carries the list of cross-process HANDLE
+    /// entries currently registered for the requesting PID.  An
+    /// empty list signals "no cross-process HANDLEs for this PID";
+    /// the shim sets the per-process opt-in flag accordingly to
+    /// skip the per-close daemon round-trip.
+    ///
+    /// Added at the END of the union so existing variant selectors
+    /// are byte-stable.
+    CrossProcessHandleList(CrossProcessHandleListResponse),
 }
 
 /// Error response
@@ -534,6 +565,38 @@ pub struct CrossProcessHandleMetadataResponse {
 /// non-workspace and pass through.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct UnknownHandleResponse {}
+
+/// Per-entry payload of [`CrossProcessHandleListResponse`] (Fix-2,
+/// 2026-05-27).  Mirrors the daemon-side `CrossProcMeta` plus the
+/// `(target_pid, target_handle)` key the daemon stores in
+/// `cross_proc_handles` — the shim already knows its own PID, so
+/// only the HANDLE value is wire-relevant.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct CrossProcessHandleEntry {
+    /// Numeric HANDLE value in the requesting process's handle
+    /// table.  Cast to u64 so the wire format is platform-neutral.
+    pub handle: u64,
+    /// Daemon-side fd_id the shim should register the HANDLE
+    /// against.  Same semantics as
+    /// [`CrossProcessHandleMetadataResponse::fd_id`].
+    pub fd_id: u64,
+    /// Original workspace path that was passed to the open call in
+    /// the source process.  UTF-8 bytes.
+    pub original_path: Vec<u8>,
+    /// HandleKind discriminator: 0 = File, 1 = Directory.
+    pub kind: u8,
+}
+
+/// Bulk list response (Fix-2, 2026-05-27).  Carries every
+/// cross-process HANDLE entry currently tracked for the requesting
+/// PID.  Empty list ⇒ no cross-process HANDLEs tracked ⇒ the shim
+/// is free to short-circuit the per-close `ResolveUnknownHandle`
+/// round-trip via the
+/// `KNOWN_CROSS_PROCESS_HANDLES_EXIST = false` fast path.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct CrossProcessHandleListResponse {
+    pub entries: Vec<CrossProcessHandleEntry>,
+}
 
 /// FdDup request payload for duplicating file descriptors
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -2367,6 +2430,14 @@ impl Request {
     pub fn resolve_unknown_handle(handle: u64) -> Self {
         Self::ResolveUnknownHandle((b"1".to_vec(), ResolveUnknownHandleRequest { handle }))
     }
+
+    /// Construct a `ListCrossProcessHandlesForPid` request (Fix-2,
+    /// 2026-05-27).  See the request variant docs for the call-site
+    /// contract.  No payload — the caller PID comes from the
+    /// kernel-attested named pipe via `GetNamedPipeClientProcessId`.
+    pub fn list_cross_process_handles_for_pid() -> Self {
+        Self::ListCrossProcessHandlesForPid(b"1".to_vec())
+    }
 }
 
 impl Response {
@@ -2724,6 +2795,15 @@ impl Response {
     /// Empty payload — errors are signaled via `Response::Error`.
     pub fn announce_cross_process_handle_ack() -> Self {
         Self::AnnounceCrossProcessHandleAck(AnnounceCrossProcessHandleResponse {})
+    }
+
+    /// Bulk-list reply for [`Request::ListCrossProcessHandlesForPid`]
+    /// (Fix-2, 2026-05-27).  Pass an empty vec for "no cross-process
+    /// HANDLEs tracked for this PID" — the shim treats that as
+    /// permission to short-circuit the per-close `ResolveUnknownHandle`
+    /// round-trip.
+    pub fn cross_process_handle_list(entries: Vec<CrossProcessHandleEntry>) -> Self {
+        Self::CrossProcessHandleList(CrossProcessHandleListResponse { entries })
     }
 }
 

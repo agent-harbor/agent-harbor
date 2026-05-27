@@ -125,6 +125,69 @@ fn test_disconnect_with_pending_delete_fires_unlink() {
     assert_eq!(d.cross_process_handle_count(), 0);
 }
 
+/// Fix-2 (2026-05-27): `list_cross_process_handles_for_pid` MUST
+/// return entries ONLY for the requested PID, even when the
+/// daemon tracks entries for several different PIDs.  The shim's
+/// init-time query uses this to populate its local HandleMap and
+/// to decide whether to enable the per-close `ResolveUnknownHandle`
+/// round-trip at all.
+#[test]
+fn test_list_cross_process_handles_returns_only_entries_for_caller_pid() {
+    let mut d = make_daemon();
+    // No entries → empty list.
+    assert!(d.list_cross_process_handles_for_pid(10).is_empty());
+
+    // Announce two entries for pid=10, one entry for pid=20.  Both
+    // pid=10 entries refer to the same source fd_id (e.g. the same
+    // file dup'd into the same target twice).
+    d.announce_cross_process_handle(
+        1,
+        10,
+        100,
+        std::ffi::OsString::from("/a"),
+        0,
+    )
+    .unwrap();
+    d.announce_cross_process_handle(
+        1,
+        10,
+        101,
+        std::ffi::OsString::from("/a"),
+        0,
+    )
+    .unwrap();
+    d.announce_cross_process_handle(
+        2,
+        20,
+        200,
+        std::ffi::OsString::from("/b"),
+        1,
+    )
+    .unwrap();
+
+    let mut for_10 = d.list_cross_process_handles_for_pid(10);
+    // Sort by handle for deterministic comparison.
+    for_10.sort_by_key(|(h, _, _, _)| *h);
+    assert_eq!(for_10.len(), 2);
+    assert_eq!(for_10[0].0, 100);
+    assert_eq!(for_10[0].1, 1); // fd_id
+    assert_eq!(for_10[0].2, std::ffi::OsString::from("/a"));
+    assert_eq!(for_10[0].3, 0u8); // kind=File
+    assert_eq!(for_10[1].0, 101);
+    assert_eq!(for_10[1].1, 1);
+
+    let for_20 = d.list_cross_process_handles_for_pid(20);
+    assert_eq!(for_20.len(), 1);
+    assert_eq!(for_20[0].0, 200);
+    assert_eq!(for_20[0].1, 2);
+    assert_eq!(for_20[0].2, std::ffi::OsString::from("/b"));
+    assert_eq!(for_20[0].3, 1u8); // kind=Directory
+
+    // A PID with no entries returns an empty vec — the fast-path
+    // signal for the shim to skip the per-close round-trip.
+    assert!(d.list_cross_process_handles_for_pid(999).is_empty());
+}
+
 /// M3.10 idempotency: announcing the same (pid, handle) twice is a
 /// no-op on the second call — keeps the existing entry and does NOT
 /// double-increment the refcount.  Real shims may legitimately

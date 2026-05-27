@@ -13,6 +13,8 @@ pub mod validation;
 pub use messages::{
     BackstoreStatus,
     BranchBindRequest,
+    CrossProcessHandleEntry,
+    CrossProcessHandleListResponse,
     BranchBindResponse,
     BranchCreateRequest,
     BranchCreateResponse,

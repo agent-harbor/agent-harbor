@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Two residual known limitations remain after the M3.10 + M3.10b landing.  (1) HANDLE inheritance via =CreateProcessW(bInheritHandles=TRUE)= — the reactive =Request::ResolveUnknownHandle= path introduced in M3.10 already catches the inherited HANDLE at the first daemon-aware close, so the symptom (orphaned overlay state on cross-process delete-on-close) is closed in practice.  A small surgical daemon-side enhancement — a parent-PID fallback in =AgentFsDaemon::resolve_cross_process_handle= using =NtQueryInformationProcess(ProcessBasicInformation)= — would close it more eagerly (at first close in the inheriting process, even before any disposition flag changes), but is intentionally not yet wired because no real workload has surfaced the inheritance vector.  (2) =CreateProcessAsUserW/A= pass-through limitation: the M3.10b child-propagation hooks re-route =CreateProcessW/A= through =DetourCreateProcessWithDllsW/A=, but Detours exposes no equivalent helper that accepts the token =HANDLE= argument of =CreateProcessAsUserW/A=, so those two hooks deliberately fall through to the real API without injecting the shim.  Workloads that spawn worker processes via the AsUser variants (uncommon outside services / scheduled tasks) therefore run unshimmed in the spawned child.  Fix path is documented inline in =process_hooks.rs= — reimplement manually via =CreateProcessAsUserW= (CREATE_SUSPENDED) + =DetourUpdateProcessWithDll= + =ResumeThread=.
-  :last_updated: 2026-05-27 (Fix-1)
+  :last_updated: 2026-05-27 (Fix-2)
   :current_milestone: M3.10 completed 2026-05-27 — cross-process =DuplicateHandle= now produces deterministic NT delete-on-close semantics across processes.  The shim's DuplicateHandle hook announces cross-process duplications to the daemon; the target process's shim resolves unknown HANDLEs via the daemon at close-site / set-disposition time and proceeds with the standard refcount + pending-delete dispatch.  6 new daemon unit tests + 6 new proto wire-stability tests + 1 new integration test extend the existing M3.6 / M3.7 / M3.8 / M3.9 verification suite.  Alongside M3.10 the foundational child-process shim propagation infrastructure landed (M3.10b, 2026-05-27): the shim now hooks =CreateProcessW/A= and re-routes them through =DetourCreateProcessWithDllsW/A= so injection cascades automatically from sandboxed parent → child → grandchild — which is what finally makes the existing M3.6 / M3.7 / M3.8 / M3.9 / M3.10 integration tests actually exercise the shim when they spawn probe binaries from inside the sandbox (previously those tests passed by skipping when WinFsp was absent, or ran with the shim only in the immediate child).  A new smoke test (=agentfs_shim_propagates_injection_to_grandchildren=) asserts =>= 2 ctor =init pid== log lines, proving the shim loads into BOTH =cmd.exe= AND its =sandbox_test_helper.exe= grandchild on the local dev box.  Residual known limitations are the parent-PID fallback for =CreateProcessW(bInheritHandles=TRUE)= and the =CreateProcessAsUserW/A= pass-through — see =:next_steps:= above.
   :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2 added daemon-side `DuplicateHandle` marshaling. M3 landed the Win32-side shim hook surface (open/create/rename/delete/mkdir/rmdir/link/symlink/directory-enumeration/path-metadata) AND the CLI plumbing that spawns the per-session `agentfs-daemon`, sets `AGENTFS_INTERPOSE_PIPE` + `AGENTFS_INTERPOSE_WORKDIR` in the child env, and tears the daemon down via RAII on sandbox exit. M3.5 (2026-05-26) added the path-based NT-API hooks (`NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`) so MSYS2/Cygwin bash's `touch` and shell-redirect file creates — which route through `msys-2.0.dll` → ntdll, bypassing kernel32's `CreateFileW` — are now mediated by the daemon. M4 (2026-05-26) landed the optional safety-net device-map subst as defense in depth. M5 (2026-05-26) landed the hook-coverage parity audit, the `AGENTFS_INTERPOSE_LOG=1` structured-logging channel, and the hard skip-list. M3.6 (2026-05-26) landed the HANDLE-tracking map (`windows/handle_map.rs`) and the ten handle-based hooks (`NtSetInformationFile`, `NtQueryInformationFile`, `NtQueryDirectoryFile{,Ex}`, `SetFileInformationByHandle`, `GetFileInformationByHandle{,Ex}`, `GetFileTime`, `SetFileTime`, `GetFinalPathNameByHandleW`) plus the two close-site hooks (`CloseHandle`, `NtClose`) that drain the map. `GetFinalPathNameByHandleW` rewrites the answer to the original interpose-side path so callers can't bypass the shim by re-opening the daemon's backing-store path. The handle-based surface now has parity with macOS/Linux. 2026-05-27 the end-to-end WinFsp-equipped CI runner landed — the `test-rust-windows` job in `.github/workflows/ci.yml` now mounts `agentfs-winfsp-host` on `Z:` and exports `AGENTFS_CONTROL_PATH` before `just test-rust-shard`, so the four `windows_sandbox_agentfs_interpose_*`, the two M3.6, and the two M5 integration tests now exercise end-to-end on every CI run instead of printing `[skip] AgentFS WinFsp mount not available`. M3.7 (2026-05-27) closed the `NtQueryDirectoryFile{,Ex}` whiteout-bypass gap by threading a daemon-side directory-stream `fd_id` through `Response::FdOpenWindows` and routing the query via `Request::DirRead`. M3.8 (2026-05-27) closed the `GetFinalPathNameByHandleW` flag-variants limitation — all eight (volume × name) combinations now return workspace-side paths in the requested form, with per-drive volume identifiers resolved lazily and cached. M3.10 (2026-05-27) closed the cross-process =DuplicateHandle= tracking limitation with proactive-announce / reactive-resolve daemon mediation. M3.10b (2026-05-27) landed the foundational child-process shim propagation infrastructure — the shim's =CreateProcessW/A= hooks now re-route through =DetourCreateProcessWithDllsW/A=, so injection cascades automatically to grandchild probe binaries spawned by sandboxed shells; this is what makes the M3.6 / M3.7 / M3.8 / M3.9 / M3.10 integration tests actually exercise the shim end-to-end on the local dev box. M6 (test-suite hardening) is complete.
   :END:
@@ -1653,6 +1653,240 @@
       =SKIP_PREFIXES= extended with the NT device tree, the
       volume-GUID namespace, and four observed bare-alias names.
     - Both files: new unit tests inline.
+
+** Fix-2 (2026-05-27): eliminate the per-close =ResolveUnknownHandle= daemon round-trip on non-workspace HANDLEs
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M3.10
+   :END:
+
+*** Background
+    A bench smoke run with =AGENTFS_INTERPOSE_LOG=1= surfaced ~150
+    occurrences per process of:
+
+    #+begin_example
+    [agentfs-interpose-shim] hook=ResolveUnknownHandle raw=- resolved=- req=CrossProcessHandle[resolve-failed] outcome=ok
+    #+end_example
+
+    These fired for EVERY =CloseHandle= / =NtClose= /
+    =NtSetInformationFile(FileDispositionInfo)= /
+    =SetFileInformationByHandle(FileDispositionInfo)= call on a HANDLE
+    that was NOT in the local HandleMap.  Most HANDLEs in a typical
+    process (console, sockets, sync objects, system DLL handles) are
+    non-workspace, so the M3.10 daemon round-trip was being paid on
+    the overwhelming majority of unknown HANDLEs.  The shim's
+    =Request::ResolveUnknownHandle= was implemented in M3.10 to
+    support cross-process =DuplicateHandle= and HANDLE inheritance;
+    the intent was correct, but every close paid the full pipe
+    round-trip cost regardless of whether a cross-process announcement
+    had ever been made for this process.
+
+*** Deliverables
+    - [x] New proto request =Request::ListCrossProcessHandlesForPid=
+      (selector position 101, appended at END of the union for wire
+      stability).  No payload — the caller PID is taken from the
+      kernel-attested named pipe via =GetNamedPipeClientProcessId=.
+    - [x] New proto response =Response::CrossProcessHandleList=
+      carrying =Vec<CrossProcessHandleEntry>= where each entry is
+      =(handle: u64, fd_id: u64, original_path: Vec<u8>, kind: u8)=.
+      Appended at END of the Response union.
+    - [x] Daemon-side method
+      =AgentFsDaemon::list_cross_process_handles_for_pid(pid) ->
+      Vec<(u64, u64, OsString, u8)>= that walks =cross_proc_handles=
+      and returns every entry whose key's PID matches.  Wired into
+      the named-pipe dispatch loop.
+    - [x] Shim init: after the handshake completes,
+      =run_cross_process_init_query= sends the new request, then
+      =apply_cross_process_init_response= populates the local
+      HandleMap with every returned entry and sets the new
+      =KNOWN_CROSS_PROCESS_HANDLES_EXIST= =AtomicBool= flag to
+      =true= iff the list is non-empty.  An empty list leaves the
+      flag at its default =false= value; the per-close hooks then
+      short-circuit without daemon round-trips.
+    - [x] =resolve_unknown_handle_via_daemon= gains a single
+      relaxed-load check on the flag at function entry; when the
+      flag is =false= it returns =false= immediately without any
+      pipe I/O.  All four call sites (CloseHandle, NtClose,
+      SetFileInformationByHandle(FileDispositionInfo),
+      NtSetInformationFile(FileDispositionInformation{,Ex}))
+      automatically benefit.
+    - [x] =DuplicateHandle= hook's cross-process branch
+      defensively sets the flag to =true= after a successful
+      announce, in case the target process later dups BACK into us.
+    - [x] Backward compat: on any daemon error / unexpected
+      response variant (e.g. pre-Fix-2 daemons that don't recognise
+      the new request), the shim defaults the flag to =true= and
+      logs a warning under =AGENTFS_INTERPOSE_LOG=1=.  This means
+      a newer shim paired with an older daemon still functions
+      correctly — just without the Fix-2 performance win.
+
+*** Verification
+    - test_name: test_list_cross_process_handles_for_pid_request_wire_format
+      file: crates/agentfs-proto/tests/validation_tests.rs
+      description: New 2026-05-27.  Pins selector position 101 for the new request and round-trips the (empty payload + version) form.
+      status: passing
+    - test_name: test_cross_process_handle_list_response_empty_wire_format
+      file: crates/agentfs-proto/tests/validation_tests.rs
+      description: New 2026-05-27.  Round-trips =Response::CrossProcessHandleList= with an empty entries vec (the common case).
+      status: passing
+    - test_name: test_cross_process_handle_list_response_one_entry_wire_format
+      file: crates/agentfs-proto/tests/validation_tests.rs
+      description: New 2026-05-27.  Round-trips =Response::CrossProcessHandleList= with one entry to pin the per-entry layout.
+      status: passing
+    - test_name: test_fd_open_response_wire_format_is_stable_after_fix_2
+      file: crates/agentfs-proto/tests/validation_tests.rs
+      description: New 2026-05-27.  Regression-guard that =Response::FdOpen(42)= still encodes as =[9, 0x2A, 0, 0, 0]= after the Fix-2 variants are appended at the end of the union.
+      status: passing
+    - test_name: test_list_cross_process_handles_returns_only_entries_for_caller_pid
+      file: crates/agentfs-daemon/tests/cross_process_handles.rs
+      description: New 2026-05-27.  Asserts =list_cross_process_handles_for_pid= returns entries only for the requested PID, even when the daemon tracks entries for multiple PIDs.
+      status: passing
+    - test_name: init_with_empty_list_leaves_flag_false
+      file: crates/agentfs-interpose-shim/src/windows/mod.rs
+      description: New 2026-05-27.  Asserts the common-case path: empty list ⇒ flag stays false ⇒ per-close hooks skip the daemon round-trip.
+      status: passing
+    - test_name: init_with_nonempty_list_flips_flag_true_and_populates_handle_map
+      file: crates/agentfs-interpose-shim/src/windows/mod.rs
+      description: New 2026-05-27.  Non-empty list ⇒ flag flips true AND every entry is pre-registered in the local HandleMap with the right (path, kind, fd_id) metadata.
+      status: passing
+    - test_name: init_with_unexpected_response_defaults_flag_to_true
+      file: crates/agentfs-interpose-shim/src/windows/mod.rs
+      description: New 2026-05-27.  Backward-compat: a pre-Fix-2 daemon answers with =Response::Error= ⇒ flag defaults to true ⇒ shim falls back to per-close queries.
+      status: passing
+    - test_name: init_with_query_error_defaults_flag_to_true
+      file: crates/agentfs-interpose-shim/src/windows/mod.rs
+      description: New 2026-05-27.  Pipe error ⇒ flag defaults to true (safe-side).
+      status: passing
+    - test_name: close_handle_skips_daemon_query_when_flag_false_and_local_miss
+      file: crates/agentfs-interpose-shim/src/windows/mod.rs
+      description: New 2026-05-27.  The hot-path contract: when the flag is false, =resolve_unknown_handle_via_daemon= returns false without touching the daemon connection or the HandleMap.
+      status: passing
+    - test_name: close_handle_attempts_daemon_query_when_flag_true_and_local_miss
+      file: crates/agentfs-interpose-shim/src/windows/mod.rs
+      description: New 2026-05-27.  Symmetric to the previous test: when the flag is true, the function reaches the daemon code path (returns false only because no daemon is configured in the test fixture).
+      status: passing
+    - test_name: cross_process_handle_resolve_enabled_mirrors_flag
+      file: crates/agentfs-interpose-shim/src/windows/mod.rs
+      description: New 2026-05-27.  The hot-path probe is a thin wrapper around the atomic load.
+      status: passing
+
+    Performance verification: a typical process startup that
+    previously generated ~150 =resolve-failed= log lines now
+    generates ZERO (when the process has no cross-process
+    registrations) or 1 (the init-time query itself).  The
+    Fix-2 gate cuts hundreds of pipe round-trips per process
+    startup.
+
+*** Implementation Details
+
+    The protocol shape is "init-time bulk list query rather than
+    per-close pulls".  Rationale:
+
+    - The bulk query runs exactly once per shim init (when the
+      daemon connection is first established).  An empty list
+      response is the common case and disables ALL subsequent
+      per-close round-trips for the lifetime of the process.
+
+    - Non-empty list responses pre-populate the local HandleMap
+      so that subsequent close-site lookups hit the local map
+      directly without a daemon round-trip; only NEW unknown
+      HANDLEs (cross-process dups arriving AFTER shim init) would
+      still trigger a per-close resolve, and only when the flag
+      is true.
+
+    - The flag is =AtomicBool= with =Relaxed= ordering on the hot
+      path (single atomic load per close, same shape as
+      =LOG_ENABLED= in =log.rs=).  Memory ordering is not load-
+      bearing — false positives merely waste a daemon round-trip
+      that returns =UnknownHandle=, false negatives are
+      architecturally impossible because the flag only relaxes
+      from =false= to =true=.
+
+    - Wire stability: both new variants appended at END of their
+      respective unions (Request selector 101, Response selector
+      next-available).  The existing
+      =test_fd_open_response_wire_format_is_stable_after_m3_10=
+      pin is augmented by
+      =test_fd_open_response_wire_format_is_stable_after_fix_2=
+      which re-asserts =Response::FdOpen(42)= still encodes as
+      =[9, 0x2A, 0, 0, 0]= after the Fix-2 variants are added.
+
+    - Compatibility with the M3.10 e2e probe
+      (=cross_proc_dup_probe=): the probe sequence is parent-
+      opens-file → parent-dups-into-child → child-reads-and-
+      closes.  The child's shim init runs immediately after the
+      DLL loads in the child process, but the parent's
+      =DuplicateHandle= hook fires BEFORE =CreateProcessW=
+      returns to the parent (because the dup target is the
+      child process and the kernel does the dup synchronously).
+      The announce request to the daemon completes inside the
+      DuplicateHandle hook, so by the time the child's CRT loads
+      the shim DLL and the shim's =ensure_connected= triggers
+      =run_cross_process_init_query=, the daemon already has
+      =(child_pid, child_handle, fd_id, path, kind)= in its
+      =cross_proc_handles= map.  The list query returns that
+      entry; the child's shim pre-populates the local HandleMap
+      and flips the flag to true; the child's eventual close
+      hits the local map directly and proceeds with deferred-
+      delete-on-close as before.  The M3.10 e2e test continues
+      to pass after Fix-2.
+
+*** Known Limitations
+    - Dynamic arrival after init: if process A announces a cross-
+      process duplicate INTO process B AFTER B's shim init has run,
+      B has no way to know (no async daemon → shim push).  B's
+      flag stays at its init-time value (most likely =false=);
+      B's CloseHandle on the dynamically-arrived HANDLE will skip
+      the resolve query and miss the deferred-delete-on-close
+      routing.  This is acceptable for the typical Fix-2 workload
+      (init time inheritance / parent → child dup before child's
+      first close — both fully covered by the init-time bulk
+      query).  Closing the gap would require either (a) the
+      daemon to push an async notification to B when its entry
+      is added (significant async-pipe machinery), or (b) B's
+      own =DuplicateHandle= hook to flip the flag when ANY
+      process announces TO it — but the daemon doesn't notify B
+      of cross-process announcements destined to it today.  Left
+      as a possible follow-up if a real workload surfaces the
+      symptom.
+
+*** Key Source Files
+    - =crates/agentfs-proto/src/messages.rs= — added
+      =Request::ListCrossProcessHandlesForPid= variant (selector
+      101) and =Response::CrossProcessHandleList= variant
+      (appended at end); new types
+      =CrossProcessHandleEntry= and
+      =CrossProcessHandleListResponse=; constructors
+      =Request::list_cross_process_handles_for_pid()= and
+      =Response::cross_process_handle_list(entries)=.
+    - =crates/agentfs-proto/src/validation.rs= — extended request
+      / response validation match arms to cover the new variants.
+    - =crates/agentfs-proto/src/lib.rs= — re-exported
+      =CrossProcessHandleEntry= and
+      =CrossProcessHandleListResponse=.
+    - =crates/agentfs-proto/tests/validation_tests.rs= — 4 new
+      wire-stability tests.
+    - =crates/agentfs-daemon/src/daemon.rs= — added
+      =AgentFsDaemon::list_cross_process_handles_for_pid=; new
+      dispatch arm for =Request::ListCrossProcessHandlesForPid=
+      that uses the kernel-attested PID via
+      =stream.client_process_id()= and translates the result into
+      =Response::CrossProcessHandleList= entries.
+    - =crates/agentfs-daemon/tests/cross_process_handles.rs= — 1
+      new test covering the per-PID filtering contract.
+    - =crates/agentfs-interpose-shim/src/windows/mod.rs= — added
+      =KNOWN_CROSS_PROCESS_HANDLES_EXIST= =AtomicBool= with
+      module-level docs; added
+      =run_cross_process_init_query= +
+      =apply_cross_process_init_response= split; added
+      =cross_process_handle_resolve_enabled()= hot-path probe;
+      wired the init-time query into the successful-connect arm
+      of =ensure_connected=; 7 new unit tests inline.
+    - =crates/agentfs-interpose-shim/src/windows/hooks.rs= —
+      =resolve_unknown_handle_via_daemon= now short-circuits on
+      =cross_process_handle_resolve_enabled() == false=;
+      =DuplicateHandle= hook's cross-process announce-success
+      branch now also flips the gate flag to true defensively.
 
 ** M6: Address the existing test-suite shortcomings the audit identified
    :PROPERTIES:

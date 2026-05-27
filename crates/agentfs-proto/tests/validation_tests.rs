@@ -351,6 +351,109 @@ fn test_announce_cross_process_handle_ack_response_wire_format() {
     ));
 }
 
+/// Fix-2 (2026-05-27) wire-format pin for
+/// `Request::ListCrossProcessHandlesForPid`.  The payload is a
+/// single `Vec<u8>` (version), so the SSZ container encoding is
+/// just the selector byte + a 4-byte offset + the variable-length
+/// version bytes.  The selector is appended at the END of the
+/// `Request` union (one past `ResolveUnknownHandle=100`), so
+/// selector position 101 is pinned.  Round-trip must decode to
+/// the same logical request.
+#[test]
+fn test_list_cross_process_handles_for_pid_request_wire_format() {
+    let request = Request::list_cross_process_handles_for_pid();
+    let bytes = request.as_ssz_bytes();
+
+    let decoded = Request::from_ssz_bytes(&bytes)
+        .expect("Request::ListCrossProcessHandlesForPid must round-trip via SSZ");
+    match decoded {
+        Request::ListCrossProcessHandlesForPid(ver) => {
+            assert_eq!(ver, b"1".to_vec());
+        }
+        other => panic!(
+            "expected ListCrossProcessHandlesForPid, got {:?}",
+            other
+        ),
+    }
+
+    // Selector position: appended at the end of the Request union
+    // after `ResolveUnknownHandle=100` ⇒ this is the 101st variant.
+    assert_eq!(
+        bytes[0], 101,
+        "ListCrossProcessHandlesForPid selector position changed; \
+         wire compat broken for already-deployed shims/daemons"
+    );
+}
+
+/// Fix-2 wire-format pin for `Response::CrossProcessHandleList`
+/// with an EMPTY entries vec — the common case for processes
+/// without any cross-process registrations.  Pins (a) round-trip
+/// stability, (b) that the empty payload decodes cleanly.
+#[test]
+fn test_cross_process_handle_list_response_empty_wire_format() {
+    let response = Response::cross_process_handle_list(Vec::new());
+    let bytes = response.as_ssz_bytes();
+
+    let decoded = Response::from_ssz_bytes(&bytes)
+        .expect("Response::CrossProcessHandleList empty must round-trip via SSZ");
+    match decoded {
+        Response::CrossProcessHandleList(r) => {
+            assert!(
+                r.entries.is_empty(),
+                "empty constructor must round-trip to empty entries"
+            );
+        }
+        other => panic!("expected CrossProcessHandleList, got {:?}", other),
+    }
+}
+
+/// Fix-2 wire-format pin for `Response::CrossProcessHandleList`
+/// with one entry.  Pins round-trip stability of the per-entry
+/// `(handle, fd_id, original_path, kind)` payload.
+#[test]
+fn test_cross_process_handle_list_response_one_entry_wire_format() {
+    let entry = CrossProcessHandleEntry {
+        handle: 0x1234_5678_9ABC_DEF0u64,
+        fd_id: 0xCAFE_F00Du64,
+        original_path: b"C:/ws/example.txt".to_vec(),
+        kind: 0u8,
+    };
+    let response = Response::cross_process_handle_list(vec![entry]);
+    let bytes = response.as_ssz_bytes();
+
+    let decoded = Response::from_ssz_bytes(&bytes)
+        .expect("Response::CrossProcessHandleList(one) must round-trip via SSZ");
+    match decoded {
+        Response::CrossProcessHandleList(r) => {
+            assert_eq!(r.entries.len(), 1);
+            let e = &r.entries[0];
+            assert_eq!(e.handle, 0x1234_5678_9ABC_DEF0u64);
+            assert_eq!(e.fd_id, 0xCAFE_F00Du64);
+            assert_eq!(e.original_path, b"C:/ws/example.txt".to_vec());
+            assert_eq!(e.kind, 0u8);
+        }
+        other => panic!("expected CrossProcessHandleList, got {:?}", other),
+    }
+}
+
+/// Fix-2 wire-stability regression guard: appending the new
+/// `Response::CrossProcessHandleList` variant at the END of the
+/// union MUST NOT change the selector byte for
+/// `Response::FdOpen(42)`.  This re-asserts the same invariant the
+/// M3.10 test pins, but specifically after Fix-2's variant
+/// addition.
+#[test]
+fn test_fd_open_response_wire_format_is_stable_after_fix_2() {
+    let response = Response::fd_open(42);
+    let bytes = response.as_ssz_bytes();
+    let expected: Vec<u8> = vec![9, 0x2A, 0x00, 0x00, 0x00];
+    assert_eq!(
+        bytes, expected,
+        "Response::FdOpen wire format changed after Fix-2 — \
+         pre-Fix-2 daemons/shims would mis-decode"
+    );
+}
+
 /// M3.7 wire-stability pin: the legacy two-arg `Response::fd_open_windows(handle)`
 /// constructor MUST set `fd_id = 0`, and the encoded payload MUST be
 /// exactly `<handle bytes><8 zero bytes>`.  This guarantees pre-M3.7
