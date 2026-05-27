@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof, AppImage, Incus/VM restore recipes, prepared VM pool integration, macOS, Windows, RPM/APK/Pacman AI-tools rollback fault injection, broader package-manager/container/VM rollback coverage, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, Linux-local mocked-LLM real ACP adapter activation proof, the Linux portable tarball side-by-side activation proof, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, Docker/Linux package-upgrade evidence-bundle gate, prepared-guest lease helper, Docker prepared-guest lifecycle proof, Linux-local public activation rollback fault-injection proof, DEB/apt, RPM/dnf, APK/apk, and Pacman package-manager rollback fault-injection proofs, and the DEB/apt AI-tools package-manager rollback fault-injection proof are implemented.
+  :next_steps: M2 Darwin runtime proof, AppImage, Incus/VM restore recipes, prepared VM pool integration, macOS, Windows, APK/Pacman AI-tools rollback fault injection, broader package-manager/container/VM rollback coverage, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, Linux-local mocked-LLM real ACP adapter activation proof, the Linux portable tarball side-by-side activation proof, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, Docker/Linux package-upgrade evidence-bundle gate, prepared-guest lease helper, Docker prepared-guest lifecycle proof, Linux-local public activation rollback fault-injection proof, DEB/apt, RPM/dnf, APK/apk, and Pacman package-manager rollback fault-injection proofs, and the DEB/apt plus RPM/dnf AI-tools package-manager rollback fault-injection proofs are implemented.
   :last_updated: 2026-05-27
   :current_milestone: M6 (Linux-verifiable slices in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, a Linux-local mocked-LLM proof now runs real OpenCode, Codex, and Claude ACP adapters through production stable launcher semantics across an N to N+1 activation, the Linux portable tarball path has a Docker-backed side-by-side activation proof, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, the prepared-guest lease helper has a local process-safety/quarantine integration test, a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases, the public activation CLI now has a Linux-local rollback proof for successor adoption failure, DEB/apt, RPM/dnf, and Pacman have Docker-backed package-manager rollback proofs for `AH_DAEMON_UPGRADE_FAULT=before-adoption`, APK/apk has a Docker-backed package-manager rollback proof using a stale runner live-reference fault because apk strips `AH_DAEMON_UPGRADE_FAULT` from maintainer scripts, and DEB/apt has a Docker-backed AI-tools rollback proof using deterministic AI-tool payload fixtures.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, a Linux-local mocked-LLM proof now runs real OpenCode, Codex, and Claude ACP adapters through production stable launcher semantics across an N to N+1 activation, the Linux portable tarball path has a Docker-backed side-by-side activation proof, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, the prepared-guest lease helper has a local process-safety/quarantine integration test, a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases, the public activation CLI now has a Linux-local rollback proof for successor adoption failure, DEB/apt, RPM/dnf, and Pacman have Docker-backed package-manager rollback proofs for `AH_DAEMON_UPGRADE_FAULT=before-adoption`, APK/apk has a Docker-backed package-manager rollback proof using a stale runner live-reference fault because apk strips `AH_DAEMON_UPGRADE_FAULT` from maintainer scripts, and DEB/apt plus RPM/dnf have Docker-backed AI-tools rollback proofs using deterministic AI-tool payload fixtures.
   :END:
 
 * Introduction
@@ -824,6 +824,7 @@
     - [X] Build an APK/apk package-manager rollback fault-injection proof for failed successor adoption before current metadata publication.
     - [X] Build a Pacman/Arch package-manager rollback fault-injection proof for failed successor adoption before current metadata publication.
     - [X] Build a DEB/apt `agent-harbor-ai-tools` package-manager rollback fault-injection proof for installed-version activation.
+    - [X] Build an RPM/dnf `agent-harbor-ai-tools` package-manager rollback fault-injection proof for installed-version activation.
     - [ ] Build the full host-side package-upgrade harness that starts from maintained Docker, Incus, VM, or disposable-host base artifacts.
     - [ ] Build guest-side drivers for Linux containers, NixOS system tests, macOS, and Windows package install/upgrade flows.
     - [X] Build a process-safe prepared guest lease helper that queues when all matching prepared environments are busy.
@@ -841,7 +842,7 @@
       status: completed
       evidence: `just test-native-linux-package-upgrade-matrix` writes evidence under `target/test-logs/native-linux-package-upgrade-matrix/<run-id>/`, including Docker metadata, effective Ubuntu/Fedora/Alpine/Arch image variables, one full stdout/stderr log per package proof, parsed subtest evidence directories, and `matrix-summary.json`.
     - test_name: linux_native_docker_package_upgrade_matrix_keeps_m6_scope_bounded
-      description: Documents that the Linux Docker matrix is only an implemented M6 slice and leaves Incus, prepared VM lease pools, macOS, Windows, real-adapter mocked-LLM sessions, AppImage, broader portable release gates, remaining RPM/APK/Pacman AI-tools rollback fault injection, broader package-manager/container/VM rollback coverage, and full release gates outstanding.
+      description: Documents that the Linux Docker matrix is only an implemented M6 slice and leaves Incus, prepared VM lease pools, macOS, Windows, real-adapter mocked-LLM sessions, AppImage, broader portable release gates, remaining APK/Pacman AI-tools rollback fault injection, broader package-manager/container/VM rollback coverage, and full release gates outstanding.
       status: completed
     - test_name: linux_native_docker_base_images_are_prepared_and_validated_separately
       description: Runs `just test-native-linux-package-base-images`, building maintained Agent Harbor Docker images for DEB/RPM/APK/Pacman guests, validating image labels/fingerprints and package-manager prerequisites, and writing an env file that maps all eight package matrix image variables to the prepared image tags.
@@ -854,7 +855,7 @@
     - test_name: linux_native_docker_package_upgrade_evidence_bundle_gate_inspects_nested_proofs
       description: Runs `just test-native-linux-package-evidence-gate`, creates fresh prepared-matrix evidence by default, parses the nested matrix summary, requires all eight Docker/Linux package proof evidence directories, and validates package-family-aware logs, runner/process captures, activation-store snapshots, cleanup evidence, and `assertions.json`.
       status: completed
-      evidence: `just test-native-linux-package-evidence-gate` writes evidence under `target/test-logs/native-linux-package-evidence-gate/<run-id>/`, including the prepared-matrix log when run fresh and `evidence-gate-summary.json` with per-proof required artifacts and pass/fail assertion checks. This is Docker/Linux-only and does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, DEB/apt AI-tools rollback, remaining RPM/APK/Pacman AI-tools rollback package-manager fault injection, or full release gates.
+      evidence: `just test-native-linux-package-evidence-gate` writes evidence under `target/test-logs/native-linux-package-evidence-gate/<run-id>/`, including the prepared-matrix log when run fresh and `evidence-gate-summary.json` with per-proof required artifacts and pass/fail assertion checks. This is Docker/Linux package-upgrade evidence only and does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, APK/Pacman AI-tools rollback package-manager fault injection, or full release gates.
     - test_name: e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption
       description: Runs the real `ah daemon activate-installed-version --storage-mode managed` command against a live old daemon and live runner reference, injects `AH_DAEMON_UPGRADE_FAULT=before-adoption` into the successor daemon, and verifies the command fails before publishing the N+1 current pointer while daemon N and the live runner remain usable.
       status: completed
@@ -871,6 +872,10 @@
       description: Builds real `agent-harbor-fs`, `agent-harbor-cli`, and `agent-harbor-ai-tools` DEB packages at versions N and N+1 with production nFPM manifests, scripts, launchers, real portable core Nix binaries, and deterministic shell payload fixtures for `codex`, `codex-acp`, and `claude-code-acp`; installs N with apt in an Ubuntu or Debian Docker guest; starts a real packaged daemon and a long-running packaged `ah agent record` runner whose child is `/usr/bin/codex --hold ...` from N; injects `AH_DAEMON_UPGRADE_FAULT=before-adoption` into an apt N+1 upgrade and requires the package-manager attempt to fail or leave configuration incomplete; records actual dpkg configure ordering across `agent-harbor-fs`, `agent-harbor-cli`, and `agent-harbor-ai-tools`; verifies current metadata, daemon PID, the old codex child, the old runner, a new post-failure `/usr/bin/codex` invocation, and a new post-failure AI-tool runner all remain on N; clears the fault and repairs through `dpkg --configure -a`; verifies current metadata advances to N+1, daemon handoff occurs, N+1 contains all AI tools, old N AI-tool runners remain live, new `codex` launches and runners use N+1, and cleanup refuses N until old AI-tool runners exit.
       status: completed
       evidence: `just test-native-linux-deb-ai-tools-rollback-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-deb-ai-tools-rollback-upgrade/<run-id>/`, including package build logs, apt/dpkg logs, faulted apt status, `dpkg --audit` output before and after repair, package query evidence, dpkg configure-order extracts, current metadata snapshots, daemon PID evidence, AI-tool metadata outputs, runner manifests, `/proc/<pid>/exe` captures, shell cmdline captures, live-reference snapshots, cleanup refusal/success logs, and `assertions.json`. This is DEB/apt AI-tools rollback only and does not claim RPM/dnf, APK/apk, Pacman, AppImage, Incus/VM, macOS, Windows, real-adapter package-manager sessions, or full release-gate coverage.
+    - test_name: container_native_linux_rpm_ai_tools_rollback_upgrade_preserves_installed_version
+      description: Builds real `agent-harbor-fs`, `agent-harbor-cli`, and `agent-harbor-ai-tools` RPM packages at versions N and N+1 with production nFPM manifests, scripts, launchers, real portable core Nix binaries, and deterministic shell payload fixtures for `codex`, `codex-acp`, and `claude-code-acp`; installs N with dnf in a Fedora-family Docker guest; starts a real packaged daemon and a long-running packaged `ah agent record` runner whose child is `/usr/bin/codex --hold ...` from N; injects `AH_DAEMON_UPGRADE_FAULT=before-adoption` into a dnf N+1 upgrade and records RPM scriptlet failure evidence, whether dnf exits nonzero, and whether rpm metadata records N+1; verifies current metadata, daemon PID, the old codex child, the old runner, a new post-failure `/usr/bin/codex` invocation, and a new post-failure AI-tool runner all remain on N; clears the fault and repairs through `rpm -Uvh --replacepkgs`; verifies current metadata advances to N+1, daemon handoff occurs, N+1 contains all AI tools, old N AI-tool runners remain live, new `codex` launches and runners use N+1, and cleanup refuses N until old AI-tool runners exit.
+      status: completed
+      evidence: `just test-native-linux-rpm-ai-tools-rollback-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-rpm-ai-tools-rollback-upgrade/<run-id>/`, including package build logs, dnf/rpm logs, faulted dnf status, scriptlet failure evidence, package query evidence before install, after install, after failure, and after repair, current metadata snapshots, daemon PID evidence, AI-tool metadata outputs, runner manifests, `/proc/<pid>/exe` captures, shell cmdline captures, live-reference snapshots, cleanup refusal/success logs, repair reinstall logs, and `assertions.json`. This is RPM/dnf AI-tools rollback only and does not claim APK/apk, Pacman, AppImage, Incus/VM, macOS, Windows, real-adapter package-manager sessions, or full release-gate coverage.
     - test_name: container_native_linux_rpm_rollback_upgrade_preserves_old_generation
       description: Builds real `agent-harbor-fs` and `agent-harbor-cli` RPM packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable Nix binaries; installs N with dnf in a Fedora-family Docker guest; starts a real packaged daemon and a long-running packaged `ah agent record` runner from N; injects `AH_DAEMON_UPGRADE_FAULT=before-adoption` into a dnf N+1 upgrade and records the actual RPM scriptlet-failure semantics, including whether dnf exits nonzero or rpm records N+1 despite the scriptlet failure; verifies current metadata, daemon PID, the old runner, and a new post-failure `/usr/bin/ah` runner all remain on N; clears the fault and repairs through `rpm -Uvh --replacepkgs`; verifies current metadata advances to N+1, daemon handoff occurs, old N runners remain live, new runners use N+1, and cleanup refuses N until old runners exit.
       status: completed
@@ -905,7 +910,7 @@
     - test_name: docker_prepared_guest_lifecycle_starts_from_base_artifact_and_cleans_up
       description: Runs `just test-prepared-docker-guest-lifecycle`, prepares and validates Docker base images for DEB/RPM/APK/Pacman guests, builds a Docker prepared guest pool, leases each package family with `with-prepared-guest-lease.sh`, starts a fresh disposable Docker container from the leased base image, validates package-manager and common prerequisites, removes the container before lease release, and verifies archived lease records plus host-side cleanup evidence.
       status: completed
-      evidence: `just test-prepared-docker-guest-lifecycle` writes evidence under `target/test-logs/prepared-docker-guest-lifecycle/<run-id>/`, including prepared-image metadata, the generated Docker guest pool, selected lease labels, Docker image/container inspect output, package-manager prerequisite logs, cleanup evidence, lease archives, and `assertions.json`. This is Docker-only and does not claim Incus snapshots, VM snapshots, macOS/Windows disposable hosts, package-upgrade driver integration, real-adapter mocked-LLM sessions, AppImage, DEB/apt AI-tools rollback, remaining RPM/APK/Pacman AI-tools rollback package-manager fault injection, or full release gates.
+      evidence: `just test-prepared-docker-guest-lifecycle` writes evidence under `target/test-logs/prepared-docker-guest-lifecycle/<run-id>/`, including prepared-image metadata, the generated Docker guest pool, selected lease labels, Docker image/container inspect output, package-manager prerequisite logs, cleanup evidence, lease archives, and `assertions.json`. This is Docker-only and does not claim Incus snapshots, VM snapshots, macOS/Windows disposable hosts, package-upgrade driver integration, real-adapter mocked-LLM sessions, AppImage, APK/Pacman AI-tools rollback package-manager fault injection, or full release gates.
     - test_name: prepared_guest_runs_start_from_base_artifact_and_cleanup
       description: Verifies each package test starts from the maintained Docker image, Incus snapshot, VM snapshot, or host profile and cleans it up before releasing the lease.
       status: pending
@@ -915,7 +920,7 @@
     - test_name: package_upgrade_evidence_bundle_contains_required_artifacts
       description: Verifies each guest run exports process paths, runner manifests, service-manager logs, package-manager logs, current pointer history, and decoded session events.
       status: pending
-      evidence: The Docker/Linux native package slice is covered by `just test-native-linux-package-evidence-gate`, which validates the prepared matrix's eight nested DEB/RPM/APK/Pacman core and AI-tools proof evidence directories. Decoded real third-party adapter session events with mocked LLM, Incus, VM, macOS, Windows, AppImage, remaining RPM/APK/Pacman AI-tools rollback package-manager fault injection, and full release gates remain outstanding.
+      evidence: The Docker/Linux native package slice is covered by `just test-native-linux-package-evidence-gate`, which validates the prepared matrix's eight nested DEB/RPM/APK/Pacman core and AI-tools proof evidence directories; the RPM/dnf AI-tools rollback proof writes its own evidence bundle under `target/test-logs/native-linux-rpm-ai-tools-rollback-upgrade/<run-id>/`. Decoded real third-party adapter session events with mocked LLM, Incus, VM, macOS, Windows, AppImage, remaining APK/Pacman AI-tools rollback package-manager fault injection, and full release gates remain outstanding.
 
 *** Implementation Details
     The existing hot-upgrade campaign already introduced strong integration
@@ -936,7 +941,7 @@
     This Linux Docker matrix is deliberately not the full M6 package matrix.
     It does not add Incus base snapshots, prepared VM lease pools, macOS,
     Windows, real third-party adapter sessions with a mocked LLM server,
-    AppImage flows, broader portable release gates, remaining RPM/APK/Pacman
+    AppImage flows, broader portable release gates, remaining APK/Pacman
     AI-tools rollback fault injection, broader package-manager/container/VM
     rollback coverage, or release-gate policy enforcement. Those remain
     outstanding before M6 can be marked complete.
@@ -957,7 +962,7 @@
     harness requested by M6. It does not add Incus snapshots, VM lease pools,
     restore-to-base-snapshot behavior, macOS or Windows
     prepared hosts, real-adapter mocked-LLM sessions, AppImage flows,
-    broader portable release gates, remaining RPM/APK/Pacman AI-tools rollback
+    broader portable release gates, remaining APK/Pacman AI-tools rollback
     fault injection, broader package-manager/container/VM rollback coverage, or
     full release-gate enforcement. Those remain outstanding and are tracked
     below.
@@ -1000,7 +1005,7 @@
     `prepared_guest_runs_start_from_base_artifact_and_cleanup` for Docker only.
     It still does not add Incus clone/restore behavior, VM snapshot restore,
     macOS or Windows disposable hosts, package-upgrade driver integration,
-    real-adapter mocked-LLM sessions, AppImage flows, remaining RPM/APK/Pacman
+    real-adapter mocked-LLM sessions, AppImage flows, remaining APK/Pacman
     AI-tools rollback fault injection, broader package-manager/container/VM
     rollback coverage, or full release-gate enforcement.
 
@@ -1023,7 +1028,7 @@
     Docker/Linux native package proofs only. It still does not decode real
     third-party adapter session events against a mocked LLM server; add Incus,
     VM, macOS, or Windows evidence; cover AppImage; perform DEB/apt
-    AI-tools rollback or remaining RPM/APK/Pacman AI-tools rollback fault
+    AI-tools rollback or remaining APK/Pacman AI-tools rollback fault
     injection; or cover broader package-manager/container/VM rollback; or
     enforce the final release policy across every package family.
 
@@ -1041,8 +1046,8 @@
 
     The public activation rollback proof is not a package-manager rollback
     gate by itself. The DEB/apt, RPM/dnf, APK/apk, and Pacman package-manager
-    rollback slices are tracked as separate Docker proofs; DEB/apt AI-tools
-    rollback is tracked separately; remaining RPM/APK/Pacman AI-tools rollback,
+    rollback slices are tracked as separate Docker proofs; DEB/apt and RPM/dnf
+    AI-tools rollback are tracked separately; remaining APK/Pacman AI-tools rollback,
     Docker prepared-guest integration, Incus, VM snapshots, macOS, Windows,
     AppImage, and post-takeover publication failure injection remain
     outstanding before M6 and M7 release gates can be marked complete.
@@ -1062,7 +1067,7 @@
     This real-adapter proof is intentionally Linux-local. It does not install
     or upgrade native packages with dpkg/rpm/apk/pacman, does not use Docker
     prepared guests, Incus, VM snapshots, macOS, Windows, or AppImage, and does
-    not add real-adapter package-manager sessions, remaining package-manager
+    not add real-adapter package-manager sessions, remaining APK/Pacman
     AI-tools rollback fault injection, or full release-gate enforcement.
 
     The eighth implemented M6 slice is the DEB/apt package-manager rollback
@@ -1184,10 +1189,36 @@
     use N+1, and cleanup refuses N until old AI-tool runners exit.
 
     This rollback proof is deliberately DEB/apt AI-tools only. It does not
-    claim RPM/dnf, APK/apk, Pacman, AppImage, Incus or VM restore behavior,
+    claim APK/apk, Pacman, AppImage, Incus or VM restore behavior,
     macOS, Windows, real-adapter package-manager sessions, post-takeover
     publication failure injection, broader package-manager/container/VM
     rollback coverage, or full release gates.
+
+    The thirteenth implemented M6 slice is the RPM/dnf
+    `agent-harbor-ai-tools` rollback fault-injection proof. `just
+    test-native-linux-rpm-ai-tools-rollback-upgrade` builds real
+    `agent-harbor-fs`, `agent-harbor-cli`, and `agent-harbor-ai-tools` RPM
+    packages for N and N+1 with production nFPM manifests, lifecycle scripts,
+    stable launchers, real portable core Nix binaries, and deterministic shell
+    payload fixtures for `codex`, `codex-acp`, and `claude-code-acp`. It
+    installs N with dnf in a Fedora-family Docker guest, starts a real packaged
+    daemon from N, and starts a long-running packaged `ah agent record` runner
+    whose child is `/usr/bin/codex --hold ...` from N. The N+1 dnf upgrade
+    inherits `AH_DAEMON_UPGRADE_FAULT=before-adoption` into RPM scriptlets and
+    records scriptlet failure evidence even if dnf exits 0 and rpm metadata
+    records N+1. The proof verifies current metadata, daemon PID, old codex
+    child, old runner, a new post-failure `/usr/bin/codex` invocation, and a
+    new post-failure AI-tool runner remain on N; repairs with
+    `rpm -Uvh --replacepkgs` on the same N+1 RPM files; verifies current
+    metadata advances to N+1, daemon handoff occurs, N+1 contains all AI tools,
+    old N AI-tool runners stay live, new codex launches and runners use N+1,
+    and cleanup refuses N until old AI-tool runners exit.
+
+    This rollback proof is deliberately RPM/dnf AI-tools only. It does not
+    claim APK/apk, Pacman, AppImage, Incus or VM restore behavior, macOS,
+    Windows, real-adapter package-manager sessions, post-takeover publication
+    failure injection, broader package-manager/container/VM rollback coverage,
+    or full release gates.
 
     The harness has a host controller, a prepared-guest lease manager, base
     artifact recipes, and a guest driver. The host controller builds package
@@ -1253,7 +1284,9 @@
     - tests/native-linux-package-upgrade/run-pacman-rollback-upgrade-test.sh - Host-side Pacman/Arch rollback package proof that builds N/N+1 packages and runs the Docker guest.
     - tests/native-linux-package-upgrade/guest-pacman-rollback-upgrade-driver.sh - Arch guest driver for Pacman fault injection, Pacman reinstall repair, and rollback evidence.
     - tests/native-linux-package-upgrade/DEB-AI-Tools-Rollback-Upgrade-Test-Design.md - DEB/apt-only AI-tools rollback proof design, configure-order evidence, fixture boundary, and non-goals.
+    - tests/native-linux-package-upgrade/RPM-AI-Tools-Rollback-Upgrade-Test-Design.md - RPM/dnf-only AI-tools rollback proof design, observed RPM scriptlet semantics, repair path, and non-goals.
     - tests/native-linux-package-upgrade/run-deb-ai-tools-rollback-upgrade-test.sh - Host-side DEB/apt AI-tools rollback package proof that builds N/N+1 packages and deterministic AI-tool fixtures.
+    - tests/native-linux-package-upgrade/run-rpm-ai-tools-rollback-upgrade-test.sh - Host-side RPM/dnf AI-tools rollback package proof that builds N/N+1 packages and deterministic AI-tool fixtures.
     - tests/native-linux-package-upgrade/guest-deb-ai-tools-rollback-upgrade-driver.sh - Ubuntu/Debian guest driver for apt AI-tools fault injection, dpkg repair, AI-tool process pinning, and rollback evidence.
     - tests/prepared-guest-leases/Prepared-Guest-Lease-Test-Design.md - Focused lease helper design and non-goals.
     - tests/prepared-guest-leases/with-prepared-guest-lease.sh - Generic process-safe prepared guest lease helper.
@@ -1283,7 +1316,7 @@
     - [ ] Define Incus image prerequisites, VM pool labels, base artifact ids, and host capability detection beyond Docker.
     - [ ] Integrate the lease helper with the full host-side package-upgrade harness, cleanup/restore executors, and operator stale-lease maintenance runbooks.
     - [ ] Define base image/snapshot rebuild and validation recipes for Incus, VM, and disposable-host prepared guest platforms.
-    - [ ] Add remaining RPM/APK/Pacman AI-tools and broader package-manager/container/VM rollback fault-injection coverage for failed activation and successor-daemon failures.
+    - [ ] Add remaining APK/Pacman AI-tools and broader package-manager/container/VM rollback fault-injection coverage for failed activation and successor-daemon failures.
     - [ ] Add separate fast local package contract tests and slow container/VM release-gate tests.
     - [ ] Add per-test log files and concise failure summaries.
     - [ ] Gate developer convenience runs by host capability while keeping release-gate container/VM jobs mandatory.

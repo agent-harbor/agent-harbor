@@ -97,11 +97,16 @@ remain in the nested proof evidence directories listed in
 
 This gate partially satisfies M6
 `package_upgrade_evidence_bundle_contains_required_artifacts` only for
-Docker-backed Linux native package proofs. It does not claim:
+Docker-backed Linux native package upgrade proofs. The RPM/dnf AI-tools
+rollback fault-injection proof is a separate Docker-backed target with its own
+evidence bundle under
+`target/test-logs/native-linux-rpm-ai-tools-rollback-upgrade/<run-id>/`; it is
+not part of the eight-entry prepared matrix consumed by this gate. The gate
+does not claim:
 
 - Decoded real third-party adapter session events with a mocked LLM server.
 - Incus package-upgrade runs.
 - Prepared VM pools, macOS, or Windows package-upgrade proofs.
 - AppImage proofs.
-- Rollback or successor-daemon fault injection.
+- APK/Pacman AI-tools rollback or broader successor-daemon fault injection.
 - Full release-gate policy enforcement across every package family.

@@ -543,6 +543,10 @@ test-native-linux-rpm-rollback-upgrade:
 test-native-linux-rpm-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-rpm-ai-tools-upgrade-test.sh
 
+# Run the Docker-backed RPM/dnf rollback fault-injection proof for native AI tools.
+test-native-linux-rpm-ai-tools-rollback-upgrade:
+    ./tests/native-linux-package-upgrade/run-rpm-ai-tools-rollback-upgrade-test.sh
+
 # Run the Docker-backed APK package-manager upgrade proof for M3.
 test-native-linux-apk-upgrade:
     ./tests/native-linux-package-upgrade/run-apk-upgrade-test.sh

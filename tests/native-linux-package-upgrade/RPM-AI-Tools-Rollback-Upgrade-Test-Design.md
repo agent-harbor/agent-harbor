@@ -1,0 +1,95 @@
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+cspell:words replacepkgs scriptlet
+-->
+
+# RPM AI Tools Rollback Upgrade Test Design
+
+## Scope
+
+This proof is the RPM/dnf package-manager rollback slice for the
+`agent-harbor-ai-tools` split package. It builds real `agent-harbor-fs`,
+`agent-harbor-cli`, and `agent-harbor-ai-tools` RPM packages for versions N and
+N+1 with the production nFPM manifests, production lifecycle scripts, stable
+launchers, real portable Nix binaries for the core payload, and deterministic
+AI-tool payload fixtures.
+
+The guest runs in a Fedora-family Docker container. Installs, the faulted
+upgrade, package queries, and repair are performed with real `dnf` and `rpm`.
+No production package script is replaced by the test.
+
+## Observed RPM Semantics
+
+The N+1 faulted upgrade runs:
+
+```text
+env AH_DAEMON_UPGRADE_FAULT=before-adoption dnf install -y ...
+```
+
+RPM scriptlet failures are not equivalent to DEB configuration failures. In the
+observed Fedora/dnf path, a failing `%post` can still leave `dnf` exiting 0 and
+the RPM database recording the N+1 package versions. Therefore the proof does
+not rely on the package-manager exit status alone. It requires scriptlet or
+activation fault evidence from the dnf/rpm logs, records whether `dnf` exited
+nonzero, records whether RPM metadata already shows N+1, and asserts the
+activation boundary instead: `current.json`, the current daemon, old AI-tool
+processes, and post-fault launches must remain on N until repair.
+
+Repair clears the fault and reruns the same N+1 RPM payloads with:
+
+```text
+rpm -Uvh --replacepkgs ...
+```
+
+That repair path reruns the production scriptlets against the same package
+files and must publish N+1 through daemon handoff.
+
+## Assertions
+
+The proof verifies:
+
+- Version N installs through dnf and publishes current metadata for N.
+- The N managed root contains `codex`, `codex-acp`, and `claude-code-acp`.
+- A real packaged daemon starts from N.
+- A long-running packaged `ah agent record` runner starts from N with child
+  `/usr/bin/codex --hold ...`; both the runner and shell fixture resolve under
+  the N activation root.
+- The N+1 upgrade exposes RPM scriptlet or activation fault evidence even if
+  `dnf` exits 0 and RPM metadata records N+1.
+- After the fault, current metadata remains N, the old daemon PID/version
+  remains N, the old codex child and runner stay alive under N, and new
+  post-failure direct and recorded `codex` launches still use N.
+- Repair with `rpm -Uvh --replacepkgs` advances current metadata to N+1, hands
+  the daemon to an N+1 process, and leaves N+1 `codex`, `codex-acp`, and
+  `claude-code-acp` present in the managed root.
+- Old N codex children and runners survive the repair; new direct and recorded
+  `codex` launches use N+1.
+- Cleanup refuses N while old AI-tool runner live references exist, then
+  succeeds after those old runners exit.
+
+## Evidence Layout
+
+Every run writes a unique directory:
+
+```text
+target/test-logs/native-linux-rpm-ai-tools-rollback-upgrade/<run-id>/
+```
+
+The evidence includes package build logs, expanded nFPM configs, dnf/rpm logs,
+faulted dnf status, package query evidence before install, after install, after
+failure, and after repair, current metadata snapshots, scriptlet failure
+evidence, daemon PID/version evidence, AI-tool metadata outputs, runner
+manifests, `/proc/<pid>/exe` captures for daemon and runner processes, shell
+cmdline captures for AI-tool fixtures, live-reference snapshots, cleanup
+refusal/success logs, repair reinstall logs, and `assertions.json`.
+
+## Non-Goals
+
+This proof is deliberately RPM/dnf-only and uses deterministic AI-tool shell
+fixtures. It does not claim APK/apk or Pacman AI-tools rollback, AppImage,
+Incus or VM prepared snapshot execution, macOS, Windows, decoded real
+third-party adapter package-manager sessions with a mocked LLM, post-takeover
+publication failure injection, broader package-manager/container/VM rollback
+coverage, or full M6/M7 release gates.
