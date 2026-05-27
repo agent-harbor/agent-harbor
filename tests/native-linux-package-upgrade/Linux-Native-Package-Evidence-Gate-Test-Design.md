@@ -97,17 +97,18 @@ remain in the nested proof evidence directories listed in
 
 This gate partially satisfies M6
 `package_upgrade_evidence_bundle_contains_required_artifacts` only for
-Docker-backed Linux native package upgrade proofs. The RPM/dnf and APK/apk
-AI-tools rollback fault-injection proofs are separate Docker-backed targets
-with their own evidence bundles under
-`target/test-logs/native-linux-rpm-ai-tools-rollback-upgrade/<run-id>/` and
-`target/test-logs/native-linux-apk-ai-tools-rollback-upgrade/<run-id>/`; they
-are not part of the eight-entry prepared matrix consumed by this gate. The gate
-does not claim:
+Docker-backed Linux native package upgrade proofs. The RPM/dnf, APK/apk, and
+Pacman/Arch AI-tools rollback fault-injection proofs are separate
+Docker-backed targets with their own evidence bundles under
+`target/test-logs/native-linux-rpm-ai-tools-rollback-upgrade/<run-id>/`,
+`target/test-logs/native-linux-apk-ai-tools-rollback-upgrade/<run-id>/`, and
+`target/test-logs/native-linux-pacman-ai-tools-rollback-upgrade/<run-id>/`;
+they are not part of the eight-entry prepared matrix consumed by this gate.
+The gate does not claim:
 
 - Decoded real third-party adapter session events with a mocked LLM server.
 - Incus package-upgrade runs.
 - Prepared VM pools, macOS, or Windows package-upgrade proofs.
 - AppImage proofs.
-- Pacman AI-tools rollback or broader successor-daemon fault injection.
+- Broader successor-daemon fault injection.
 - Full release-gate policy enforcement across every package family.

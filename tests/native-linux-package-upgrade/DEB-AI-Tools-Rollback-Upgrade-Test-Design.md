@@ -129,7 +129,8 @@ live-reference snapshots, cleanup refusal/success logs, and `assertions.json`.
 ## Non-Goals
 
 This proof is deliberately DEB/apt-only and uses deterministic AI-tool shell
-fixtures. It does not claim RPM/dnf, APK/apk, Pacman, AppImage, Incus or VM
-restore behavior, macOS, Windows, real third-party adapter package-manager
-sessions, post-takeover publication failure injection, broader
-package-manager/container/VM rollback coverage, or full release gates.
+fixtures. It does not claim other package managers' AI-tools rollback
+semantics, AppImage, Incus or VM restore behavior, macOS, Windows, real
+third-party adapter package-manager sessions, post-takeover publication failure
+injection, broader package-manager/container/VM rollback coverage, or full
+release gates.

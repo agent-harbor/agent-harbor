@@ -1,0 +1,675 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+set -euo pipefail
+
+VERSION_N=${AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_VERSION_N:-0.0.240}
+VERSION_N_PLUS_ONE=${AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-0.0.241}
+
+EVIDENCE_DIR=/evidence
+PACKAGES_DIR=/packages
+ROOT=/tmp/ah-native-linux-pacman-ai-tools-rollback-upgrade
+HOME_DIR="$ROOT/home"
+STATE_DIR="$ROOT/state"
+RUNTIME_DIR="$ROOT/runtime"
+WORK_DIR="$ROOT/work"
+AH_HOME="$STATE_DIR/agent-harbor"
+ACTIVATION_STORE=/var/lib/agent-harbor
+PID_FILE="$AH_HOME/daemon.pid"
+CONTROL_SOCK="$RUNTIME_DIR/agentharbor/daemon.sock"
+TASK_MANAGER_SOCK="$RUNTIME_DIR/agentharbor/task-manager.sock"
+OLD_SESSION_SOCK="$RUNTIME_DIR/old-ai-tool-runner.session.sock"
+POST_FAILURE_SESSION_SOCK="$RUNTIME_DIR/post-failure-ai-tool-runner.session.sock"
+NEW_SESSION_SOCK="$RUNTIME_DIR/new-ai-tool-runner.session.sock"
+OLD_MANIFEST="$EVIDENCE_DIR/old-ai-tool-runner.manifest.json"
+POST_FAILURE_MANIFEST="$EVIDENCE_DIR/post-failure-ai-tool-runner.manifest.json"
+NEW_MANIFEST="$EVIDENCE_DIR/new-ai-tool-runner.manifest.json"
+OLD_READY="$EVIDENCE_DIR/old-codex.ready"
+POST_FAILURE_READY="$EVIDENCE_DIR/post-failure-codex.ready"
+NEW_READY="$EVIDENCE_DIR/new-codex.ready"
+OLD_STOP="$WORK_DIR/old-codex.stop"
+POST_FAILURE_STOP="$WORK_DIR/post-failure-codex.stop"
+NEW_STOP="$WORK_DIR/new-codex.stop"
+
+mkdir -p \
+  "$EVIDENCE_DIR" \
+  "$HOME_DIR" \
+  "$STATE_DIR" \
+  "$RUNTIME_DIR/agentharbor" \
+  "$WORK_DIR" \
+  "$AH_HOME"
+chmod 700 "$HOME_DIR" "$RUNTIME_DIR" "$AH_HOME" 2>/dev/null || true
+
+export HOME="$HOME_DIR"
+export XDG_STATE_HOME="$STATE_DIR"
+export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+export AH_HOME
+export AH_ACTIVATION_STORE="$ACTIVATION_STORE"
+export USER=root
+export LOGNAME=root
+
+old_runner_launcher_pid=
+post_failure_runner_launcher_pid=
+new_runner_launcher_pid=
+daemon_pid_before=
+daemon_pid_after=
+faulted_pacman_status=
+pacman_recorded_n_plus_one_after_fault=false
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+run_logged() {
+  local label=$1
+  shift
+  "$@" >"$EVIDENCE_DIR/${label}.stdout.log" 2>"$EVIDENCE_DIR/${label}.stderr.log"
+}
+
+pacman_query_all() {
+  pacman -Q agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools
+  pacman -Qi agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools
+}
+
+copy_package_state() {
+  local label=${1:-final}
+  local local_db_dir="$EVIDENCE_DIR/pacman-local-db-${label}"
+  cp /var/log/pacman.log "$EVIDENCE_DIR/pacman-log-${label}.log" 2>/dev/null || true
+  mkdir -p "$local_db_dir"
+  find /var/lib/pacman/local -maxdepth 1 -type d -name 'agent-harbor-*' -exec cp -a {} "$local_db_dir/" \; 2>/dev/null || true
+}
+
+copy_evidence_snapshot() {
+  local label=${1:-final}
+  cp "$ACTIVATION_STORE/current.json" "$EVIDENCE_DIR/current-${label}.json" 2>/dev/null || true
+  cp "$PID_FILE" "$EVIDENCE_DIR/daemon-${label}.pid.json" 2>/dev/null || true
+  run_logged "pacman-query-${label}" pacman_query_all || true
+  run_logged "pacman-files-${label}" pacman -Ql agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools || true
+  if [ -d "$ACTIVATION_STORE/live-references" ]; then
+    mkdir -p "$EVIDENCE_DIR/live-references-${label}"
+    cp "$ACTIVATION_STORE"/live-references/*.json "$EVIDENCE_DIR/live-references-${label}/" 2>/dev/null || true
+  fi
+  find "$ACTIVATION_STORE" -maxdepth 4 -mindepth 1 -print >"$EVIDENCE_DIR/activation-store-${label}.tree" 2>/dev/null || true
+  copy_package_state "$label"
+}
+
+copy_final_evidence_aliases() {
+  cp "$ACTIVATION_STORE/current.json" "$EVIDENCE_DIR/current.json" 2>/dev/null || true
+  cp "$PID_FILE" "$EVIDENCE_DIR/daemon.pid.json" 2>/dev/null || true
+  cp /var/log/pacman.log "$EVIDENCE_DIR/pacman.log" 2>/dev/null || true
+  run_logged pacman-query pacman_query_all || true
+  run_logged pacman-files pacman -Ql agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools || true
+  if [ -d "$ACTIVATION_STORE/live-references" ]; then
+    mkdir -p "$EVIDENCE_DIR/live-references"
+    cp "$ACTIVATION_STORE"/live-references/*.json "$EVIDENCE_DIR/live-references/" 2>/dev/null || true
+  fi
+  find "$ACTIVATION_STORE" -maxdepth 4 -mindepth 1 -print >"$EVIDENCE_DIR/activation-store.tree" 2>/dev/null || true
+}
+
+cleanup() {
+  set +e
+  touch "$OLD_STOP" "$POST_FAILURE_STOP" "$NEW_STOP"
+  [ -n "${old_runner_launcher_pid:-}" ] && wait "$old_runner_launcher_pid" 2>/dev/null
+  [ -n "${post_failure_runner_launcher_pid:-}" ] && wait "$post_failure_runner_launcher_pid" 2>/dev/null
+  [ -n "${new_runner_launcher_pid:-}" ] && wait "$new_runner_launcher_pid" 2>/dev/null
+  if [ -f "$PID_FILE" ]; then
+    daemon_pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
+    [ -n "$daemon_pid" ] && kill "$daemon_pid" 2>/dev/null
+  fi
+  [ -n "${daemon_pid_before:-}" ] && kill "$daemon_pid_before" 2>/dev/null
+  [ -n "${daemon_pid_after:-}" ] && kill "$daemon_pid_after" 2>/dev/null
+  copy_evidence_snapshot final
+  copy_final_evidence_aliases
+}
+trap cleanup EXIT
+
+assert_file() {
+  local path=$1
+  [ -f "$path" ] || fail "expected file $path"
+}
+
+assert_dir() {
+  local path=$1
+  [ -d "$path" ] || fail "expected directory $path"
+}
+
+assert_no_dir() {
+  local path=$1
+  [ ! -d "$path" ] || fail "expected directory to be removed: $path"
+}
+
+wait_for_path() {
+  local path=$1
+  local timeout=${2:-30}
+  local waited=0
+  while [ "$waited" -lt "$timeout" ]; do
+    [ -e "$path" ] && return 0
+    sleep 1
+    waited=$((waited + 1))
+  done
+  fail "timed out waiting for $path"
+}
+
+wait_for_json_root() {
+  local file=$1
+  local version=$2
+  local timeout=${3:-30}
+  local expected_root="$ACTIVATION_STORE/versions/$version"
+  local waited=0
+  while [ "$waited" -lt "$timeout" ]; do
+    if [ -f "$file" ] &&
+      jq -e --arg version "$version" --arg root "$expected_root" \
+        '.root == $root and .source.activation_store_version.version == $version' \
+        "$file" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  cp "$file" "$EVIDENCE_DIR/failed-$(basename "$file")" 2>/dev/null || true
+  fail "$file did not point at managed version $version"
+}
+
+wait_for_manifest_root() {
+  local manifest=$1
+  local version=$2
+  local timeout=${3:-30}
+  local expected_root="$ACTIVATION_STORE/versions/$version"
+  local waited=0
+  while [ "$waited" -lt "$timeout" ]; do
+    if [ -f "$manifest" ] &&
+      jq -e --arg root "$expected_root" '.payload_root == $root' "$manifest" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  cp "$manifest" "$EVIDENCE_DIR/failed-$(basename "$manifest")" 2>/dev/null || true
+  fail "$manifest did not record payload root $expected_root"
+}
+
+wait_for_daemon_version() {
+  local version=$1
+  local previous_pid=${2:-}
+  local timeout=${3:-45}
+  local waited=0
+  while [ "$waited" -lt "$timeout" ]; do
+    if [ -f "$PID_FILE" ]; then
+      local pid pid_version
+      pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
+      pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+      if [ -n "$pid" ] &&
+        [ "$pid_version" = "$version" ] &&
+        { [ -z "$previous_pid" ] || [ "$pid" != "$previous_pid" ]; } &&
+        kill -0 "$pid" 2>/dev/null; then
+        printf '%s\n' "$pid"
+        return 0
+      fi
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  cp "$PID_FILE" "$EVIDENCE_DIR/failed-daemon.pid.json" 2>/dev/null || true
+  fail "timed out waiting for daemon version $version"
+}
+
+assert_proc_exe_under_version() {
+  local pid=$1
+  local version=$2
+  local label=$3
+  local exe
+  exe=$(readlink -f "/proc/$pid/exe") || fail "$label pid $pid has no /proc exe"
+  printf '%s\n' "$exe" >"$EVIDENCE_DIR/${label}.proc-exe.txt"
+  case "$exe" in
+  "$ACTIVATION_STORE/versions/$version/"*) ;;
+  *)
+    fail "$label pid $pid executes $exe, expected under $ACTIVATION_STORE/versions/$version"
+    ;;
+  esac
+}
+
+assert_shell_tool_cmdline_under_version() {
+  local pid=$1
+  local version=$2
+  local tool=$3
+  local label=$4
+  local expected="$ACTIVATION_STORE/versions/$version/bin/$tool"
+  tr '\0' '\n' <"/proc/$pid/cmdline" >"$EVIDENCE_DIR/${label}.cmdline.txt"
+  grep -Fx "$expected" "$EVIDENCE_DIR/${label}.cmdline.txt" >/dev/null ||
+    fail "$label pid $pid cmdline does not include $expected"
+  if grep -F "/usr/lib/agent-harbor/pkg/$version/bin/$tool" "$EVIDENCE_DIR/${label}.cmdline.txt" >/dev/null; then
+    fail "$label pid $pid resolved to package-source payload instead of activation-store payload"
+  fi
+}
+
+assert_live_reference_for_runner() {
+  local version=$1
+  local session_id=$2
+  jq -e --arg version "$version" --arg session_id "$session_id" \
+    'select(.kind == "runner" and .runtime_root.root == ("/var/lib/agent-harbor/versions/" + $version) and .metadata.session_id == $session_id)' \
+    "$ACTIVATION_STORE"/live-references/*.json >/dev/null ||
+    fail "missing runner live reference for $session_id on version $version"
+}
+
+assert_ai_tools_present() {
+  local version=$1
+  for tool in codex codex-acp claude-code-acp; do
+    assert_file "$ACTIVATION_STORE/versions/$version/bin/$tool"
+  done
+  assert_file "$ACTIVATION_STORE/versions/$version/lib/agent-harbor/claude-code-acp/package-marker.txt"
+}
+
+assert_tool_metadata() {
+  local file=$1
+  local version=$2
+  local tool=$3
+  local expected_root="$ACTIVATION_STORE/versions/$version"
+  grep -Fx "tool=$tool" "$file" >/dev/null || fail "$file did not report tool=$tool"
+  grep -Fx "version=$version" "$file" >/dev/null || fail "$file did not report version=$version"
+  grep -Fx "argv0=$expected_root/bin/$tool" "$file" >/dev/null ||
+    fail "$file did not report activation-store argv0 for $tool version $version"
+  grep -Fx "runtime_root=$expected_root" "$file" >/dev/null ||
+    fail "$file did not report runtime root $expected_root"
+  if grep -F "/usr/lib/agent-harbor/pkg/$version/bin/$tool" "$file" >/dev/null; then
+    fail "$file reported package-source path for $tool version $version"
+  fi
+}
+
+assert_daemon_still_old_after_failed_upgrade() {
+  local pid pid_version
+  pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
+  pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+  printf 'expected_old_pid=%s\nactual_pid=%s\nactual_version=%s\n' \
+    "$daemon_pid_before" "$pid" "$pid_version" >"$EVIDENCE_DIR/daemon-after-failed-upgrade.txt"
+  [ "$pid" = "$daemon_pid_before" ] || fail "failed upgrade changed daemon pid from $daemon_pid_before to $pid"
+  [ "$pid_version" = "$VERSION_N" ] || fail "failed upgrade changed daemon version to $pid_version"
+  kill -0 "$pid" 2>/dev/null || fail "old daemon pid $pid is not live after failed upgrade"
+  assert_proc_exe_under_version "$pid" "$VERSION_N" daemon-after-failed-upgrade
+}
+
+pacman_installed_upstream_version() {
+  local package=$1
+  local full without_epoch
+  full=$(pacman -Q "$package" 2>/dev/null | awk '{ print $2 }') || return 1
+  [ -n "$full" ] || return 1
+  without_epoch="${full#*:}"
+  printf '%s\n' "${without_epoch%-*}"
+}
+
+assert_pacman_installed_version() {
+  local package=$1
+  local version=$2
+  local installed
+  installed=$(pacman_installed_upstream_version "$package") ||
+    fail "$package is not installed"
+  printf '%s\n' "$installed" >"$EVIDENCE_DIR/${package}-installed-${version}.txt"
+  [ "$installed" = "$version" ] || fail "$package is installed at $installed, expected $version"
+}
+
+inspect_arch_package_hooks() {
+  local package_file=$1
+  local label=$2
+  local listing="$EVIDENCE_DIR/${label}.pkg-files.txt"
+  local install_script="$EVIDENCE_DIR/${label}.INSTALL"
+
+  bsdtar -tf "$package_file" >"$listing"
+  grep -qx '.INSTALL' "$listing" || fail "$package_file does not contain .INSTALL"
+  bsdtar -xOf "$package_file" .INSTALL >"$install_script"
+  grep -q 'post_install()' "$install_script" || fail "$package_file .INSTALL lacks post_install hook"
+  grep -q 'post_upgrade()' "$install_script" || fail "$package_file .INSTALL lacks post_upgrade hook"
+  grep -q 'daemon activate-installed-version' "$install_script" ||
+    fail "$package_file .INSTALL does not run installed-version activation"
+}
+
+inspect_arch_package_listing() {
+  local package_file=$1
+  local label=$2
+  bsdtar -tf "$package_file" >"$EVIDENCE_DIR/${label}.pkg-files.txt"
+}
+
+run_pacman_environment_probe() {
+  inspect_arch_package_listing "$PACKAGES_DIR"/probe/ah-pacman-env-probe-0.0.2-*.pkg.tar.zst pacman-env-probe-v2
+  bsdtar -xOf "$PACKAGES_DIR"/probe/ah-pacman-env-probe-0.0.2-*.pkg.tar.zst .INSTALL \
+    >"$EVIDENCE_DIR/pacman-env-probe-v2.INSTALL"
+
+  run_logged pacman-env-probe-install \
+    pacman -U --noconfirm "$PACKAGES_DIR"/probe/ah-pacman-env-probe-0.0.1-*.pkg.tar.zst
+
+  set +e
+  env AH_DAEMON_UPGRADE_FAULT=before-adoption \
+    pacman -U --noconfirm "$PACKAGES_DIR"/probe/ah-pacman-env-probe-0.0.2-*.pkg.tar.zst \
+    >"$EVIDENCE_DIR/pacman-env-probe-upgrade.stdout.log" \
+    2>"$EVIDENCE_DIR/pacman-env-probe-upgrade.stderr.log"
+  local status=$?
+  set -e
+  printf '%s\n' "$status" >"$EVIDENCE_DIR/pacman-env-probe-upgrade.status"
+  [ "$status" -eq 0 ] || fail "Pacman environment probe package upgrade failed"
+  cp /pacman-scriptlet-env-probe-install.env "$EVIDENCE_DIR/pacman-scriptlet-env-probe-install.env"
+  cp /pacman-scriptlet-env-probe-install.fault "$EVIDENCE_DIR/pacman-scriptlet-env-probe-install.fault"
+  cp /pacman-scriptlet-env-probe-upgrade.env "$EVIDENCE_DIR/pacman-scriptlet-env-probe-upgrade.env"
+  cp /pacman-scriptlet-env-probe-upgrade.fault "$EVIDENCE_DIR/pacman-scriptlet-env-probe-upgrade.fault"
+  grep -qx 'AH_DAEMON_UPGRADE_FAULT=before-adoption' "$EVIDENCE_DIR/pacman-scriptlet-env-probe-upgrade.fault" ||
+    fail "pacman did not preserve AH_DAEMON_UPGRADE_FAULT into post_upgrade; inspect pacman-scriptlet-env-probe-*"
+  grep -qx 'AH_DAEMON_UPGRADE_FAULT=before-adoption' "$EVIDENCE_DIR/pacman-scriptlet-env-probe-upgrade.env" ||
+    fail "pacman post_upgrade environment did not contain AH_DAEMON_UPGRADE_FAULT"
+}
+
+assert_scriptlet_failure_evidence() {
+  local output="$EVIDENCE_DIR/pacman-ai-tools-upgrade-fault.expected-error-lines.log"
+  local found=0
+  local file
+  : >"$output"
+  for file in \
+    "$EVIDENCE_DIR/pacman-upgrade-fault.stdout.log" \
+    "$EVIDENCE_DIR/pacman-upgrade-fault.stderr.log" \
+    "$EVIDENCE_DIR/pacman-log-after-fault-command.log" \
+    "$EVIDENCE_DIR/pacman-log-after-failed-upgrade.log"; do
+    if [ -f "$file" ] &&
+      grep -E 'before-adoption|fault injection|ALPM-SCRIPTLET|scriptlet|post_upgrade|command failed to execute correctly|error:' "$file" >>"$output"; then
+      found=1
+    fi
+  done
+  [ "$found" -eq 1 ] || fail "faulted pacman upgrade did not expose scriptlet or activation fault evidence"
+}
+
+pacman_install_version() {
+  local version=$1
+  run_logged "pacman-install-$version" \
+    env \
+    AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
+    AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
+    pacman -U --noconfirm \
+    "$PACKAGES_DIR/$version"/agent-harbor-fs-*.pkg.tar.zst \
+    "$PACKAGES_DIR/$version"/agent-harbor-cli-*.pkg.tar.zst \
+    "$PACKAGES_DIR/$version"/agent-harbor-ai-tools-*.pkg.tar.zst
+}
+
+pacman_upgrade_with_fault() {
+  set +e
+  env \
+    AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
+    AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
+    AH_DAEMON_UPGRADE_FAULT=before-adoption \
+    pacman -U --noconfirm \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.pkg.tar.zst \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.pkg.tar.zst \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.pkg.tar.zst \
+    >"$EVIDENCE_DIR/pacman-upgrade-fault.stdout.log" \
+    2>"$EVIDENCE_DIR/pacman-upgrade-fault.stderr.log"
+  faulted_pacman_status=$?
+  set -e
+  printf '%s\n' "$faulted_pacman_status" >"$EVIDENCE_DIR/pacman-upgrade-fault.status"
+  copy_package_state after-fault-command
+  pacman_query_all >"$EVIDENCE_DIR/pacman-query-after-fault-command.txt" 2>&1 || true
+  assert_scriptlet_failure_evidence
+
+  local fs_version cli_version ai_tools_version
+  fs_version=$(pacman_installed_upstream_version agent-harbor-fs || true)
+  cli_version=$(pacman_installed_upstream_version agent-harbor-cli || true)
+  ai_tools_version=$(pacman_installed_upstream_version agent-harbor-ai-tools || true)
+  {
+    printf 'pacman_status=%s\n' "$faulted_pacman_status"
+    printf 'agent_harbor_fs_version=%s\n' "$fs_version"
+    printf 'agent_harbor_cli_version=%s\n' "$cli_version"
+    printf 'agent_harbor_ai_tools_version=%s\n' "$ai_tools_version"
+  } >"$EVIDENCE_DIR/pacman-fault-transaction-result.txt"
+
+  if [ "$fs_version" = "$VERSION_N_PLUS_ONE" ] &&
+    [ "$cli_version" = "$VERSION_N_PLUS_ONE" ] &&
+    [ "$ai_tools_version" = "$VERSION_N_PLUS_ONE" ]; then
+    pacman_recorded_n_plus_one_after_fault=true
+    printf 'true\n' >"$EVIDENCE_DIR/pacman-recorded-n-plus-one-after-fault.txt"
+  else
+    pacman_recorded_n_plus_one_after_fault=false
+    printf 'false\n' >"$EVIDENCE_DIR/pacman-recorded-n-plus-one-after-fault.txt"
+    [ "$faulted_pacman_status" -ne 0 ] ||
+      fail "faulted pacman exited 0 but package database did not record all split packages at $VERSION_N_PLUS_ONE"
+  fi
+}
+
+pacman_repair_after_fault() {
+  run_logged pacman-reinstall-after-fault \
+    env \
+    AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
+    AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
+    pacman -U --noconfirm \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.pkg.tar.zst \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.pkg.tar.zst \
+    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.pkg.tar.zst
+  copy_package_state after-repair-command
+}
+
+start_daemon() {
+  local version=$1
+  /usr/bin/ah daemon serve \
+    --pid-file "$PID_FILE" \
+    --control-sock "$CONTROL_SOCK" \
+    --task-manager-sock "$TASK_MANAGER_SOCK" \
+    --no-rest \
+    --no-acp \
+    >"$EVIDENCE_DIR/daemon-$version.stdout.log" \
+    2>"$EVIDENCE_DIR/daemon-$version.stderr.log" &
+}
+
+start_ai_tool_runner() {
+  local label=$1
+  local session_id=$2
+  local session_sock=$3
+  local manifest=$4
+  local ready_file=$5
+  local stop_file=$6
+
+  /usr/bin/ah agent record \
+    --headless \
+    --passthrough \
+    --session-id "$session_id" \
+    --task-manager-socket "$TASK_MANAGER_SOCK" \
+    --session-socket "$session_sock" \
+    --runner-manifest "$manifest" \
+    --out-file "$EVIDENCE_DIR/$label-ai-tool-runner.ahr" \
+    -- \
+    /usr/bin/codex --hold "$ready_file" "$stop_file" \
+    >"$EVIDENCE_DIR/$label-ai-tool-runner.stdout.log" \
+    2>"$EVIDENCE_DIR/$label-ai-tool-runner.stderr.log" &
+}
+
+cleanup_old_version_expect_refusal() {
+  set +e
+  /usr/bin/ah daemon cleanup-installed-version \
+    --storage-mode managed \
+    --version-id "$VERSION_N" \
+    --activation-store "$ACTIVATION_STORE" \
+    >"$EVIDENCE_DIR/cleanup-refusal.stdout.log" \
+    2>"$EVIDENCE_DIR/cleanup-refusal.stderr.log"
+  local status=$?
+  set -e
+  printf '%s\n' "$status" >"$EVIDENCE_DIR/cleanup-refusal.status"
+  [ "$status" -ne 0 ] || fail "cleanup unexpectedly succeeded while old AI-tool runners were live"
+  grep -q 'refusing to clean installed version root' "$EVIDENCE_DIR/cleanup-refusal.stderr.log" ||
+    fail "cleanup refusal did not report installed-version root"
+  grep -q 'kind: runner' "$EVIDENCE_DIR/cleanup-refusal.stderr.log" ||
+    fail "cleanup refusal did not report runner blocker"
+  grep -q "$ACTIVATION_STORE/versions/$VERSION_N" "$EVIDENCE_DIR/cleanup-refusal.stderr.log" ||
+    fail "cleanup refusal did not report old version root"
+}
+
+cleanup_old_version_expect_success() {
+  run_logged cleanup-success \
+    /usr/bin/ah daemon cleanup-installed-version \
+    --storage-mode managed \
+    --version-id "$VERSION_N" \
+    --activation-store "$ACTIVATION_STORE"
+  grep -q "removed managed installed version $VERSION_N" "$EVIDENCE_DIR/cleanup-success.stdout.log" ||
+    fail "cleanup success output did not report removed version $VERSION_N"
+}
+
+printf 'version_n=%s\nversion_n_plus_one=%s\n' "$VERSION_N" "$VERSION_N_PLUS_ONE" >"$EVIDENCE_DIR/versions.txt"
+
+run_logged pacman-prereqs pacman -Sy --noconfirm --needed jq procps-ng ca-certificates bash fuse3 tmux
+run_pacman_environment_probe
+copy_evidence_snapshot before-install
+
+inspect_arch_package_listing "$PACKAGES_DIR/$VERSION_N"/agent-harbor-fs-*.pkg.tar.zst agent-harbor-fs-n
+inspect_arch_package_listing "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.pkg.tar.zst agent-harbor-fs-n-plus-one
+inspect_arch_package_hooks "$PACKAGES_DIR/$VERSION_N"/agent-harbor-cli-*.pkg.tar.zst agent-harbor-cli-n
+inspect_arch_package_hooks "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.pkg.tar.zst agent-harbor-cli-n-plus-one
+inspect_arch_package_hooks "$PACKAGES_DIR/$VERSION_N"/agent-harbor-ai-tools-*.pkg.tar.zst agent-harbor-ai-tools-n
+inspect_arch_package_hooks "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools-*.pkg.tar.zst agent-harbor-ai-tools-n-plus-one
+
+pacman_install_version "$VERSION_N"
+wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
+assert_dir "$ACTIVATION_STORE/versions/$VERSION_N"
+assert_file "$ACTIVATION_STORE/versions/$VERSION_N/bin/ah"
+assert_ai_tools_present "$VERSION_N"
+assert_pacman_installed_version agent-harbor-fs "$VERSION_N"
+assert_pacman_installed_version agent-harbor-cli "$VERSION_N"
+assert_pacman_installed_version agent-harbor-ai-tools "$VERSION_N"
+run_logged ah-version-n /usr/bin/ah --version
+run_logged codex-direct-n /usr/bin/codex
+assert_tool_metadata "$EVIDENCE_DIR/codex-direct-n.stdout.log" "$VERSION_N" codex
+copy_evidence_snapshot after-install-n
+
+start_daemon "$VERSION_N"
+daemon_pid_before=$(wait_for_daemon_version "$VERSION_N")
+wait_for_path "$TASK_MANAGER_SOCK" 30
+assert_proc_exe_under_version "$daemon_pid_before" "$VERSION_N" daemon-before-failed-upgrade
+
+start_ai_tool_runner old old-pacman-ai-tools-rollback-session "$OLD_SESSION_SOCK" "$OLD_MANIFEST" "$OLD_READY" "$OLD_STOP"
+old_runner_launcher_pid=$!
+wait_for_manifest_root "$OLD_MANIFEST" "$VERSION_N"
+wait_for_path "$OLD_READY" 30
+assert_tool_metadata "$OLD_READY" "$VERSION_N" codex
+old_tool_pid=$(grep '^pid=' "$OLD_READY" | cut -d= -f2)
+kill -0 "$old_tool_pid" 2>/dev/null || fail "old codex pid $old_tool_pid is not live before failed upgrade"
+assert_shell_tool_cmdline_under_version "$old_tool_pid" "$VERSION_N" codex old-codex-before-failed-upgrade
+old_runner_pid=$(jq -r '.pid' "$OLD_MANIFEST")
+kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid is not live before failed upgrade"
+assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-ai-tool-runner-before-failed-upgrade
+assert_live_reference_for_runner "$VERSION_N" old-pacman-ai-tools-rollback-session
+
+pacman_upgrade_with_fault
+copy_evidence_snapshot after-failed-upgrade
+wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
+assert_daemon_still_old_after_failed_upgrade
+kill -0 "$old_tool_pid" 2>/dev/null || fail "old codex pid $old_tool_pid died during faulted pacman upgrade"
+assert_tool_metadata "$OLD_READY" "$VERSION_N" codex
+assert_shell_tool_cmdline_under_version "$old_tool_pid" "$VERSION_N" codex old-codex-after-failed-upgrade
+kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid died during faulted pacman upgrade"
+assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-ai-tool-runner-after-failed-upgrade
+assert_live_reference_for_runner "$VERSION_N" old-pacman-ai-tools-rollback-session
+
+run_logged codex-direct-after-failed-upgrade /usr/bin/codex
+assert_tool_metadata "$EVIDENCE_DIR/codex-direct-after-failed-upgrade.stdout.log" "$VERSION_N" codex
+
+start_ai_tool_runner post-failure post-failure-pacman-ai-tools-rollback-session "$POST_FAILURE_SESSION_SOCK" "$POST_FAILURE_MANIFEST" "$POST_FAILURE_READY" "$POST_FAILURE_STOP"
+post_failure_runner_launcher_pid=$!
+wait_for_manifest_root "$POST_FAILURE_MANIFEST" "$VERSION_N"
+wait_for_path "$POST_FAILURE_READY" 30
+assert_tool_metadata "$POST_FAILURE_READY" "$VERSION_N" codex
+post_failure_tool_pid=$(grep '^pid=' "$POST_FAILURE_READY" | cut -d= -f2)
+kill -0 "$post_failure_tool_pid" 2>/dev/null || fail "post-failure codex pid $post_failure_tool_pid is not live"
+assert_shell_tool_cmdline_under_version "$post_failure_tool_pid" "$VERSION_N" codex post-failure-codex-before-repair
+post_failure_runner_pid=$(jq -r '.pid' "$POST_FAILURE_MANIFEST")
+kill -0 "$post_failure_runner_pid" 2>/dev/null || fail "post-failure runner pid $post_failure_runner_pid is not live"
+assert_proc_exe_under_version "$post_failure_runner_pid" "$VERSION_N" post-failure-ai-tool-runner-before-repair
+assert_live_reference_for_runner "$VERSION_N" post-failure-pacman-ai-tools-rollback-session
+copy_evidence_snapshot before-repair
+
+pacman_repair_after_fault
+assert_pacman_installed_version agent-harbor-fs "$VERSION_N_PLUS_ONE"
+assert_pacman_installed_version agent-harbor-cli "$VERSION_N_PLUS_ONE"
+assert_pacman_installed_version agent-harbor-ai-tools "$VERSION_N_PLUS_ONE"
+wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
+assert_ai_tools_present "$VERSION_N_PLUS_ONE"
+daemon_pid_after=$(wait_for_daemon_version "$VERSION_N_PLUS_ONE" "$daemon_pid_before")
+[ "$daemon_pid_after" != "$daemon_pid_before" ] || fail "daemon PID did not advance after pacman repair"
+assert_proc_exe_under_version "$daemon_pid_after" "$VERSION_N_PLUS_ONE" daemon-after-repair
+copy_evidence_snapshot after-repair
+
+kill -0 "$old_tool_pid" 2>/dev/null || fail "old codex pid $old_tool_pid died during repair"
+assert_tool_metadata "$OLD_READY" "$VERSION_N" codex
+assert_shell_tool_cmdline_under_version "$old_tool_pid" "$VERSION_N" codex old-codex-after-repair
+kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid died during repair"
+assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-ai-tool-runner-after-repair
+assert_live_reference_for_runner "$VERSION_N" old-pacman-ai-tools-rollback-session
+
+kill -0 "$post_failure_tool_pid" 2>/dev/null || fail "post-failure codex pid $post_failure_tool_pid died during repair"
+assert_tool_metadata "$POST_FAILURE_READY" "$VERSION_N" codex
+assert_shell_tool_cmdline_under_version "$post_failure_tool_pid" "$VERSION_N" codex post-failure-codex-after-repair
+kill -0 "$post_failure_runner_pid" 2>/dev/null || fail "post-failure runner pid $post_failure_runner_pid died during repair"
+assert_proc_exe_under_version "$post_failure_runner_pid" "$VERSION_N" post-failure-ai-tool-runner-after-repair
+assert_live_reference_for_runner "$VERSION_N" post-failure-pacman-ai-tools-rollback-session
+
+run_logged codex-direct-after-repair /usr/bin/codex
+assert_tool_metadata "$EVIDENCE_DIR/codex-direct-after-repair.stdout.log" "$VERSION_N_PLUS_ONE" codex
+
+start_ai_tool_runner new new-pacman-ai-tools-rollback-session "$NEW_SESSION_SOCK" "$NEW_MANIFEST" "$NEW_READY" "$NEW_STOP"
+new_runner_launcher_pid=$!
+wait_for_manifest_root "$NEW_MANIFEST" "$VERSION_N_PLUS_ONE"
+wait_for_path "$NEW_READY" 30
+assert_tool_metadata "$NEW_READY" "$VERSION_N_PLUS_ONE" codex
+new_tool_pid=$(grep '^pid=' "$NEW_READY" | cut -d= -f2)
+kill -0 "$new_tool_pid" 2>/dev/null || fail "new codex pid $new_tool_pid is not live"
+assert_shell_tool_cmdline_under_version "$new_tool_pid" "$VERSION_N_PLUS_ONE" codex new-codex-after-repair
+new_runner_pid=$(jq -r '.pid' "$NEW_MANIFEST")
+kill -0 "$new_runner_pid" 2>/dev/null || fail "new runner pid $new_runner_pid is not live"
+assert_proc_exe_under_version "$new_runner_pid" "$VERSION_N_PLUS_ONE" new-ai-tool-runner-after-repair
+assert_live_reference_for_runner "$VERSION_N_PLUS_ONE" new-pacman-ai-tools-rollback-session
+
+cleanup_old_version_expect_refusal
+
+touch "$OLD_STOP" "$POST_FAILURE_STOP"
+wait "$old_runner_launcher_pid"
+old_runner_launcher_pid=
+wait "$post_failure_runner_launcher_pid"
+post_failure_runner_launcher_pid=
+copy_evidence_snapshot after-old-runners-exit
+
+cleanup_old_version_expect_success
+assert_no_dir "$ACTIVATION_STORE/versions/$VERSION_N"
+assert_dir "$ACTIVATION_STORE/versions/$VERSION_N_PLUS_ONE"
+wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
+kill -0 "$new_tool_pid" 2>/dev/null || fail "new codex died before final assertions"
+kill -0 "$new_runner_pid" 2>/dev/null || fail "new runner died before final assertions"
+
+cat >"$EVIDENCE_DIR/assertions.json" <<EOF
+{
+  "pacman_ai_tools_rollback_upgrade_used_pacman_u_for_faulted_attempt": true,
+  "pacman_ai_tools_rollback_upgrade_used_pacman_u_reinstall_for_repair": true,
+  "version_n": "$VERSION_N",
+  "version_n_plus_one": "$VERSION_N_PLUS_ONE",
+  "pacman_scriptlet_preserved_ah_daemon_upgrade_fault": true,
+  "pacman_scriptlet_environment_probe_recorded": true,
+  "fault": "before-adoption",
+  "faulted_pacman_status": $faulted_pacman_status,
+  "pacman_recorded_n_plus_one_after_fault": $pacman_recorded_n_plus_one_after_fault,
+  "scriptlet_failure_evidence_recorded": true,
+  "ai_tool_payloads_are_deterministic_shell_fixtures": true,
+  "current_metadata_stayed_on_n_after_fault": true,
+  "daemon_pid_after_fault": $daemon_pid_before,
+  "daemon_pid_unchanged_after_fault": true,
+  "old_codex_survived_faulted_pacman_upgrade": true,
+  "old_ai_tool_runner_survived_faulted_pacman_upgrade": true,
+  "post_failure_direct_codex_payload_root": "$ACTIVATION_STORE/versions/$VERSION_N",
+  "post_failure_runner_payload_root": "$ACTIVATION_STORE/versions/$VERSION_N",
+  "pacman_reinstall_repair_succeeded": true,
+  "current_metadata_advanced_to_n_plus_one_after_repair": true,
+  "n_plus_one_activation_root_contains_ai_tools": true,
+  "daemon_pid_before": $daemon_pid_before,
+  "daemon_pid_after": $daemon_pid_after,
+  "daemon_handoff_observed_after_repair": true,
+  "old_n_ai_tool_runners_survived_repair": true,
+  "new_direct_codex_payload_root": "$ACTIVATION_STORE/versions/$VERSION_N_PLUS_ONE",
+  "new_runner_payload_root": "$ACTIVATION_STORE/versions/$VERSION_N_PLUS_ONE",
+  "cleanup_refused_live_old_ai_tool_runners": true,
+  "cleanup_removed_old_after_runners_exit": true,
+  "arch_cli_package_contains_post_upgrade_activation_hook": true,
+  "arch_ai_tools_package_contains_post_upgrade_activation_hook": true
+}
+EOF
+
+copy_evidence_snapshot final-pass
+copy_final_evidence_aliases
+printf 'Pacman AI tools package-manager rollback upgrade assertions passed\n'

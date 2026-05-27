@@ -132,8 +132,8 @@ live-reference snapshots, cleanup refusal/success logs, and `assertions.json`.
 ## Non-Goals
 
 This proof is deliberately APK/apk-only and uses deterministic AI-tool shell
-fixtures. It does not claim Pacman AI-tools rollback, AppImage, Incus or VM
-prepared snapshot execution, macOS, Windows, decoded real third-party adapter
-package-manager sessions with a mocked LLM, post-takeover publication failure
-injection, broader package-manager/container/VM rollback coverage, or full
-M6/M7 release gates.
+fixtures. It does not claim other package managers' AI-tools rollback
+semantics, AppImage, Incus or VM prepared snapshot execution, macOS, Windows,
+decoded real third-party adapter package-manager sessions with a mocked LLM,
+post-takeover publication failure injection, broader package-manager/container/VM
+rollback coverage, or full M6/M7 release gates.

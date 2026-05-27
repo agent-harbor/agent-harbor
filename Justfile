@@ -575,6 +575,10 @@ test-native-linux-pacman-rollback-upgrade:
 test-native-linux-pacman-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-pacman-ai-tools-upgrade-test.sh
 
+# Run the Docker-backed Pacman/Arch rollback fault-injection proof for native AI tools.
+test-native-linux-pacman-ai-tools-rollback-upgrade:
+    ./tests/native-linux-package-upgrade/run-pacman-ai-tools-rollback-upgrade-test.sh
+
 # Run the Linux-only Docker package-upgrade matrix over native package proofs.
 test-native-linux-package-upgrade-matrix:
     @./tests/native-linux-package-upgrade/run-linux-native-package-matrix.sh
