@@ -796,13 +796,42 @@ impl FsCore {
             .to_string_lossy()
             .to_string();
 
-        // Check if node already exists (avoid duplicates)
+        // Check if node already exists.  If it does and the existing kind
+        // matches what the caller is registering (file/dir), the
+        // registration is a no-op.  If the kinds disagree — e.g. an
+        // earlier probe registered `.git` as a file via the
+        // O_CREAT-without-O_DIRECTORY path, and the current call wants a
+        // directory because the on-disk entry is actually a dir — the
+        // stale node must be replaced so subsequent `resolve_path()` for
+        // children inside this directory don't hit `NotADirectory` and
+        // bail.
+        //
+        // This case arises in interpose mode when callers issue a
+        // stat/open sequence that races directory creation: a `da=0
+        // OPEN_EXISTING` probe creates a placeholder entry as a regular
+        // file (no `O_DIRECTORY` flag), and a subsequent
+        // CreateDirectory / NtCreateFile(FILE_DIRECTORY_FILE) materialises
+        // the upper-layer entry as a directory on disk but the VFS
+        // metadata's parent-children map still points at the stale file
+        // node.  Replacing the entry here keeps the metadata aligned with
+        // the on-disk reality.
         {
             let nodes = self.nodes.lock().unwrap();
             if let Some(parent_node) = nodes.get(&parent_node_id) {
                 if let NodeKind::Directory { children } = &parent_node.kind {
-                    if children.contains_key(&file_name) {
-                        return Ok(()); // Already registered
+                    if let Some(existing_id) = children.get(&file_name).copied() {
+                        let existing_is_dir = nodes
+                            .get(&existing_id)
+                            .map(|n| matches!(n.kind, NodeKind::Directory { .. }))
+                            .unwrap_or(false);
+                        if existing_is_dir == attrs.is_dir {
+                            return Ok(()); // Already registered with matching kind
+                        }
+                        // Kind mismatch: fall through to overwrite the
+                        // existing entry below.  Note we drop the lock
+                        // before mutating to avoid a double-lock; the
+                        // mutation code below re-acquires under
+                        // `nodes.lock()`.
                     }
                 }
             }
