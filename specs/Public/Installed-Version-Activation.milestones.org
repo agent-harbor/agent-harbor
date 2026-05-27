@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof, AppImage, Incus/VM restore recipes, prepared VM pool integration, macOS, Windows, package-manager rollback fault injection, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, Linux-local mocked-LLM real ACP adapter activation proof, the Linux portable tarball side-by-side activation proof, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, Docker/Linux package-upgrade evidence-bundle gate, prepared-guest lease helper, Docker prepared-guest lifecycle proof, and Linux-local public activation rollback fault-injection proof are implemented.
+  :next_steps: M2 Darwin runtime proof, AppImage, Incus/VM restore recipes, prepared VM pool integration, macOS, Windows, non-DEB package-manager rollback fault injection, broader package-manager/container/VM rollback coverage, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, Linux-local mocked-LLM real ACP adapter activation proof, the Linux portable tarball side-by-side activation proof, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, Docker/Linux package-upgrade evidence-bundle gate, prepared-guest lease helper, Docker prepared-guest lifecycle proof, Linux-local public activation rollback fault-injection proof, and DEB/apt package-manager rollback fault-injection proof are implemented.
   :last_updated: 2026-05-27
   :current_milestone: M6 (Linux-verifiable slices in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, a Linux-local mocked-LLM proof now runs real OpenCode, Codex, and Claude ACP adapters through production stable launcher semantics across an N to N+1 activation, the Linux portable tarball path has a Docker-backed side-by-side activation proof, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, the prepared-guest lease helper has a local process-safety/quarantine integration test, a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases, and the public activation CLI now has a Linux-local rollback proof for successor adoption failure.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, a Linux-local mocked-LLM proof now runs real OpenCode, Codex, and Claude ACP adapters through production stable launcher semantics across an N to N+1 activation, the Linux portable tarball path has a Docker-backed side-by-side activation proof, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, the prepared-guest lease helper has a local process-safety/quarantine integration test, a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases, the public activation CLI now has a Linux-local rollback proof for successor adoption failure, and DEB/apt now has a Docker-backed package-manager rollback proof for `AH_DAEMON_UPGRADE_FAULT=before-adoption`.
   :END:
 
 * Introduction
@@ -819,6 +819,7 @@
     - [X] Build a Docker/Linux evidence-bundle gate that inspects the nested native package proof directories from prepared-matrix evidence.
     - [X] Build a Docker-only prepared guest lifecycle proof that leases prepared base images, starts disposable containers from them, validates prerequisites, cleans up containers, and archives leases.
     - [X] Build a Linux-local mocked-LLM real ACP adapter activation proof through the production native stable launcher.
+    - [X] Build a DEB/apt package-manager rollback fault-injection proof for failed successor adoption before current metadata publication.
     - [ ] Build the full host-side package-upgrade harness that starts from maintained Docker, Incus, VM, or disposable-host base artifacts.
     - [ ] Build guest-side drivers for Linux containers, NixOS system tests, macOS, and Windows package install/upgrade flows.
     - [X] Build a process-safe prepared guest lease helper that queues when all matching prepared environments are busy.
@@ -836,7 +837,7 @@
       status: completed
       evidence: `just test-native-linux-package-upgrade-matrix` writes evidence under `target/test-logs/native-linux-package-upgrade-matrix/<run-id>/`, including Docker metadata, effective Ubuntu/Fedora/Alpine/Arch image variables, one full stdout/stderr log per package proof, parsed subtest evidence directories, and `matrix-summary.json`.
     - test_name: linux_native_docker_package_upgrade_matrix_keeps_m6_scope_bounded
-      description: Documents that the Linux Docker matrix is only an implemented M6 slice and leaves Incus, prepared VM lease pools, macOS, Windows, real-adapter mocked-LLM sessions, AppImage, broader portable release gates, package-manager rollback fault injection, and full release gates outstanding.
+      description: Documents that the Linux Docker matrix is only an implemented M6 slice and leaves Incus, prepared VM lease pools, macOS, Windows, real-adapter mocked-LLM sessions, AppImage, broader portable release gates, non-DEB package-manager rollback fault injection, broader package-manager/container/VM rollback coverage, and full release gates outstanding.
       status: completed
     - test_name: linux_native_docker_base_images_are_prepared_and_validated_separately
       description: Runs `just test-native-linux-package-base-images`, building maintained Agent Harbor Docker images for DEB/RPM/APK/Pacman guests, validating image labels/fingerprints and package-manager prerequisites, and writing an env file that maps all eight package matrix image variables to the prepared image tags.
@@ -858,6 +859,10 @@
       description: Runs real OpenCode, Codex, and Claude ACP adapters through the production nFPM stable launcher with a mocked LLM proxy, activates external immutable root N+1 while an old multi-turn ACP session from N is still live, and verifies a new session launches from N+1 wrapper metadata.
       status: completed
       evidence: `just test-installed-version-real-adapter-activation` added on 2026-05-27. This is Linux-local and does not claim package-manager real-adapter sessions, Docker/Incus/VM package upgrades, macOS, Windows, AppImage, rollback package-manager fault injection, or full M6 release gates.
+    - test_name: container_native_linux_deb_rollback_upgrade_preserves_old_generation
+      description: Builds real `agent-harbor-fs` and `agent-harbor-cli` DEB packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable Nix binaries; installs N with apt in an Ubuntu or Debian Docker guest; starts a real packaged daemon and a long-running packaged `ah agent record` runner from N; injects `AH_DAEMON_UPGRADE_FAULT=before-adoption` into an apt N+1 upgrade and requires the package-manager attempt to fail or leave configuration incomplete; verifies current metadata, daemon PID, the old runner, and a new post-failure `/usr/bin/ah` runner all remain on N; clears the fault and repairs through `dpkg --configure -a`; verifies current metadata advances to N+1, daemon handoff occurs, old N runners remain live, new runners use N+1, and cleanup refuses N until old runners exit.
+      status: completed
+      evidence: `just test-native-linux-deb-rollback-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-deb-rollback-upgrade/<run-id>/`, including package build logs, apt/dpkg logs, faulted apt status, `dpkg --audit` output before and after repair, current metadata snapshots before failure, after failure, and after repair, daemon PID evidence, runner manifests, `/proc/<pid>/exe` captures, live-reference snapshots, cleanup refusal/success logs, and `assertions.json`. This is DEB/apt only and does not claim RPM/dnf, APK, Pacman, AI-tools rollback, AppImage, Incus/VM, macOS, Windows, real-adapter package-manager sessions, or full release-gate coverage.
     - test_name: container_vm_package_upgrade_matrix_keeps_multi_session_workload_alive
       description: Runs the supported container/VM package upgrade matrix and verifies old live runners complete across every enabled package family.
       status: pending
@@ -911,8 +916,10 @@
     This Linux Docker matrix is deliberately not the full M6 package matrix.
     It does not add Incus base snapshots, prepared VM lease pools, macOS,
     Windows, real third-party adapter sessions with a mocked LLM server,
-    AppImage flows, broader portable release gates, package-manager rollback fault injection, or release-gate policy
-    enforcement. Those remain outstanding before M6 can be marked complete.
+    AppImage flows, broader portable release gates, non-DEB package-manager
+    rollback fault injection, broader package-manager/container/VM rollback
+    coverage, or release-gate policy enforcement. Those remain outstanding
+    before M6 can be marked complete.
 
     The second implemented M6 slice keeps Docker base image preparation as a
     separately maintained artifact. `just test-native-linux-package-base-images`
@@ -931,8 +938,9 @@
     restore-to-base-snapshot behavior, macOS or Windows
     prepared hosts, real-adapter mocked-LLM sessions, AppImage flows,
     broader portable release gates,
-    package-manager rollback fault injection, or full release-gate enforcement. Those remain
-    outstanding and are tracked below.
+    non-DEB package-manager rollback fault injection, broader
+    package-manager/container/VM rollback coverage, or full release-gate
+    enforcement. Those remain outstanding and are tracked below.
 
     The third implemented M6 slice is a Linux-verifiable prepared-guest lease
     helper. `just test-prepared-guest-leases` exercises
@@ -972,8 +980,9 @@
     `prepared_guest_runs_start_from_base_artifact_and_cleanup` for Docker only.
     It still does not add Incus clone/restore behavior, VM snapshot restore,
     macOS or Windows disposable hosts, package-upgrade driver integration,
-    real-adapter mocked-LLM sessions, AppImage flows, package-manager rollback fault injection,
-    or full release-gate enforcement.
+    real-adapter mocked-LLM sessions, AppImage flows, non-DEB
+    package-manager rollback fault injection, broader package-manager/container/VM
+    rollback coverage, or full release-gate enforcement.
 
     The fifth implemented M6 slice is the Docker/Linux package-upgrade evidence
     bundle gate. `just test-native-linux-package-evidence-gate` runs the
@@ -993,8 +1002,9 @@
     `package_upgrade_evidence_bundle_contains_required_artifacts` for the
     Docker/Linux native package proofs only. It still does not decode real
     third-party adapter session events against a mocked LLM server; add Incus,
-    VM, macOS, or Windows evidence; cover AppImage; perform package-manager rollback
-    fault-injection; or enforce the final release policy across every package
+    VM, macOS, or Windows evidence; cover AppImage; perform non-DEB
+    package-manager rollback fault injection or broader package-manager/container/VM
+    rollback coverage; or enforce the final release policy across every package
     family.
 
     The sixth implemented M6 slice is the Linux-local public activation
@@ -1009,11 +1019,12 @@
     `AH_DAEMON_UPGRADE_FAULT=before-adoption` hook with a live
     `ah agent record` runner reference.
 
-    The public activation rollback proof is not the full package-manager
-    rollback gate. It does not exercise dpkg/rpm/apk/pacman package hooks,
-    Docker prepared guests, Incus, VM snapshots, macOS, Windows, AppImage, or
-    post-takeover publication failure injection. Those remain outstanding
-    before M6 and M7 release gates can be marked complete.
+    The public activation rollback proof is not a package-manager rollback
+    gate by itself. The DEB/apt package-manager rollback slice is tracked as a
+    separate Docker proof; RPM/dnf, APK, Pacman, Docker prepared-guest
+    integration, Incus, VM snapshots, macOS, Windows, AppImage, and
+    post-takeover publication failure injection remain outstanding before M6
+    and M7 release gates can be marked complete.
 
     The seventh implemented M6 slice is the Linux-local mocked-LLM real ACP
     adapter activation proof. It uses the ACP scenario harness rather than a
@@ -1030,8 +1041,28 @@
     This real-adapter proof is intentionally Linux-local. It does not install
     or upgrade native packages with dpkg/rpm/apk/pacman, does not use Docker
     prepared guests, Incus, VM snapshots, macOS, Windows, or AppImage, and does
-    not add package-manager rollback fault injection or full release-gate
-    enforcement.
+    not add real-adapter package-manager sessions, non-DEB package-manager
+    rollback fault injection, or full release-gate enforcement.
+
+    The eighth implemented M6 slice is the DEB/apt package-manager rollback
+    fault-injection proof. `just test-native-linux-deb-rollback-upgrade` builds
+    real DEB packages for N and N+1 with the production nFPM manifests,
+    lifecycle scripts, stable launcher, and portable Nix binaries, installs N
+    with apt in an Ubuntu or Debian Docker guest, then attempts the N+1 upgrade
+    with `AH_DAEMON_UPGRADE_FAULT=before-adoption` inherited by the package
+    maintainer script. The test requires that apt attempt to fail or leave
+    package configuration incomplete, verifies `current.json`, the daemon PID,
+    the old runner, and a new post-failure `/usr/bin/ah` runner remain on N,
+    then clears the fault and repairs through `dpkg --configure -a`. After the
+    repair it verifies current metadata advances to N+1, daemon handoff
+    occurs, old N runners stay live, new runners use N+1, and cleanup refuses
+    N until old runners exit.
+
+    This rollback proof is deliberately DEB/apt-only. It does not claim
+    RPM/dnf, APK, Pacman, AI-tools rollback, AppImage, Incus or VM restore
+    behavior, macOS, Windows, real-adapter package-manager sessions,
+    post-takeover publication failure injection, broader
+    package-manager/container/VM rollback coverage, or full release gates.
 
     The harness has a host controller, a prepared-guest lease manager, base
     artifact recipes, and a guest driver. The host controller builds package
@@ -1084,6 +1115,9 @@
     - tests/native-linux-package-upgrade/run-linux-native-package-prepared-matrix.sh - Prepared-image wrapper around the existing Linux native package matrix.
     - tests/native-linux-package-upgrade/Linux-Native-Package-Evidence-Gate-Test-Design.md - Docker/Linux evidence-bundle gate design and remaining M6 scope.
     - tests/native-linux-package-upgrade/run-linux-native-package-evidence-gate.sh - Evidence-bundle validator over prepared or raw Linux native package matrix evidence.
+    - tests/native-linux-package-upgrade/DEB-Rollback-Upgrade-Test-Design.md - DEB/apt-only package-manager rollback proof design and non-goals.
+    - tests/native-linux-package-upgrade/run-deb-rollback-upgrade-test.sh - Host-side DEB/apt rollback package proof that builds N/N+1 packages and runs the Docker guest.
+    - tests/native-linux-package-upgrade/guest-deb-rollback-upgrade-driver.sh - Ubuntu/Debian guest driver for apt fault injection, dpkg repair, and rollback evidence.
     - tests/prepared-guest-leases/Prepared-Guest-Lease-Test-Design.md - Focused lease helper design and non-goals.
     - tests/prepared-guest-leases/with-prepared-guest-lease.sh - Generic process-safe prepared guest lease helper.
     - tests/prepared-guest-leases/run-prepared-guest-lease-test.sh - Linux integration test for queueing, metadata, heartbeat, and quarantine behavior.
@@ -1104,10 +1138,11 @@
     - [X] Add a Docker-only prepared guest lifecycle proof that starts disposable containers from leased prepared base images and verifies cleanup before lease release.
     - [X] Add a Linux-local public activation rollback fault-injection proof for successor adoption failure before publishing the current pointer.
     - [X] Add a Linux-local mocked-LLM real ACP adapter activation proof through production native stable launchers.
+    - [X] Add a DEB/apt package-manager rollback fault-injection proof for failed successor adoption before publishing the current pointer.
     - [ ] Define Incus image prerequisites, VM pool labels, base artifact ids, and host capability detection beyond Docker.
     - [ ] Integrate the lease helper with the full host-side package-upgrade harness, cleanup/restore executors, and operator stale-lease maintenance runbooks.
     - [ ] Define base image/snapshot rebuild and validation recipes for Incus, VM, and disposable-host prepared guest platforms.
-    - [ ] Add package-manager/container/VM rollback fault-injection coverage for failed activation and successor-daemon failures.
+    - [ ] Add non-DEB package-manager/container/VM rollback fault-injection coverage for failed activation and successor-daemon failures.
     - [ ] Add separate fast local package contract tests and slow container/VM release-gate tests.
     - [ ] Add per-test log files and concise failure summaries.
     - [ ] Gate developer convenience runs by host capability while keeping release-gate container/VM jobs mandatory.

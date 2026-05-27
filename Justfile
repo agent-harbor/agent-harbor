@@ -519,6 +519,10 @@ test-native-linux-nfpm-activation:
 test-native-linux-deb-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-upgrade-test.sh
 
+# Run the Docker-backed DEB/apt package-manager rollback fault-injection proof.
+test-native-linux-deb-rollback-upgrade:
+    ./tests/native-linux-package-upgrade/run-deb-rollback-upgrade-test.sh
+
 # Run the Docker-backed DEB package-manager upgrade proof for native AI tools.
 test-native-linux-deb-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-ai-tools-upgrade-test.sh
