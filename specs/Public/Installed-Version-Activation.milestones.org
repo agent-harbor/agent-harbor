@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof plus M3 AppImage/tarball, non-DEB AI-tools package-manager proofs, and full M6 package matrix remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, and first DEB AI-tools activation proof are implemented.
+  :next_steps: M2 Darwin runtime proof plus M3 AppImage/tarball, APK/Pacman AI-tools package-manager proofs, and full M6 package matrix remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, and DEB/RPM AI-tools activation proofs are implemented.
   :last_updated: 2026-05-27
   :current_milestone: M3 (Linux-verifiable slice in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, and agent-harbor-ai-tools now has a first Docker-backed DEB proof using real nFPM packages plus deterministic AI-tool payload fixtures.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, and agent-harbor-ai-tools now has Docker-backed DEB and RPM proofs using real nFPM packages plus deterministic AI-tool payload fixtures.
   :END:
 
 * Introduction
@@ -439,6 +439,7 @@
     - [X] Add cleanup commands that refuse live versions and print blocking references.
     - [X] Add container-backed package-manager tests for dpkg, rpm, apk, and pacman packages. DEB/dpkg, RPM/dnf, APK/apk, and Pacman are implemented.
     - [X] Add the first native Linux `agent-harbor-ai-tools` package-manager proof for DEB/apt, including split-package merge/activation behavior and old/new AI-tool process pinning with deterministic payload fixtures.
+    - [X] Add the native Linux `agent-harbor-ai-tools` package-manager proof for RPM/dnf, including split-package merge/activation behavior and old/new AI-tool process pinning with deterministic payload fixtures.
 
 *** Verification
     - test_name: native_linux_postinstall_stages_and_activates_installed_version
@@ -501,6 +502,10 @@
       description: Builds real `agent-harbor-fs`, `agent-harbor-cli`, and `agent-harbor-ai-tools` DEB packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable core Nix binaries; installs and upgrades them with `apt-get` in an Ubuntu container; verifies the managed activation root contains `codex`, `codex-acp`, and `claude-code-acp`, `/usr/bin/codex` resolves through the activation store after install and upgrade, an old long-running `codex` payload under a real `ah agent record` runner stays on N, a new `codex` invocation uses N+1, and cleanup refuses N while the old runner live reference exists.
       status: completed
       evidence: `just test-native-linux-deb-ai-tools-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-deb-ai-tools-upgrade/<run-id>/`, including package build logs, apt/dpkg logs, generated AI-tool fixture payloads, direct launcher metadata, old AI-tool readiness/cmdline captures, runner manifests, daemon PID evidence, cleanup refusal/success logs, live-reference snapshots, and `assertions.json`. The AI-tool binaries in this proof are deterministic shell fixtures; real third-party agent protocol behavior remains for mocked-LLM multi-session coverage.
+    - test_name: container_native_linux_rpm_ai_tools_upgrade_activates_split_payloads
+      description: Builds real `agent-harbor-fs`, `agent-harbor-cli`, and `agent-harbor-ai-tools` RPM packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable core Nix binaries; installs and upgrades them with `dnf install -y` in a Fedora-family container; verifies the managed activation root contains `codex`, `codex-acp`, and `claude-code-acp`, `/usr/bin/codex` resolves through the activation store after install and upgrade, an old long-running `codex` payload under a real `ah agent record` runner stays on N, a new `codex` invocation uses N+1, and cleanup refuses N while the old runner live reference exists then succeeds after it exits.
+      status: completed
+      evidence: `just test-native-linux-rpm-ai-tools-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-rpm-ai-tools-upgrade/<run-id>/`, including package build logs, dnf/rpm logs, generated AI-tool fixture payloads, direct launcher metadata, old AI-tool readiness/cmdline captures, runner manifests, daemon PID evidence, cleanup refusal/success logs, live-reference snapshots, and `assertions.json`. The AI-tool binaries in this proof are deterministic shell fixtures; real third-party agent protocol behavior remains for mocked-LLM multi-session coverage.
 
 *** Implementation Details
     Native Linux nFPM packaging now has a locally verified managed activation
@@ -566,20 +571,20 @@
     daemon handoff PID evidence, and verify managed cleanup refuses live
     blockers before removing N after the old runner drains.
 
-    The DEB AI-tools guest driver extends this pattern to split packages. It
-    builds `agent-harbor-ai-tools` alongside the core packages and uses
-    deterministic shell payloads for `codex`, `codex-acp`, and
+    The DEB and RPM AI-tools guest drivers extend this pattern to split
+    packages. They build `agent-harbor-ai-tools` alongside the core packages
+    and use deterministic shell payloads for `codex`, `codex-acp`, and
     `claude-code-acp` so the package manager, nFPM manifests, production
     postinstall hook, production launchers, daemon activation command, daemon,
     and `ah agent record` runner are exercised without requiring real LLM
-    credentials. It proves activation-store merge behavior and old/new AI-tool
-    process pinning for DEB only.
+    credentials. They prove activation-store merge behavior and old/new AI-tool
+    process pinning for DEB/apt and RPM/dnf only.
 
-    AppImage, portable tarball, macOS, Windows, and the full M6
-    multi-guest/multi-session package matrix remain outstanding. The
-    DEB/RPM/APK/Pacman proofs intentionally do not require a real LLM server
-    because this slice records shell commands directly and does not exercise
-    LLM behavior.
+    APK/Pacman AI-tools proofs, AppImage, portable tarball, macOS, Windows, and
+    the full M6 multi-guest/multi-session package matrix remain outstanding.
+    The DEB/RPM/APK/Pacman core proofs and DEB/RPM AI-tools proofs
+    intentionally do not require a real LLM server because this slice records
+    shell commands directly and does not exercise LLM behavior.
 
     Local hook simulations are kept as fast unit-level package contract tests.
     The Linux release proof extends the existing container package-verification
@@ -606,7 +611,7 @@
     - scripts/verify-arch-install.sh - Existing Arch package container verification.
     - scripts/verify-install-script-e2e.sh - Existing install-script container E2E entry point.
     - tests/native-linux-package-upgrade - Docker-backed DEB/RPM/APK/Pacman package-manager upgrade proofs.
-    - tests/native-linux-package-upgrade/AI-Tools-Upgrade-Test-Design.md - Bounded design for the DEB AI-tools activation proof and remaining work.
+    - tests/native-linux-package-upgrade/AI-Tools-Upgrade-Test-Design.md - Bounded design for the DEB/RPM AI-tools activation proofs and remaining work.
     - tests/fleet-container-harness - Existing Docker and Incus harness pieces.
 
 *** Outstanding Tasks
@@ -617,7 +622,8 @@
     - [X] Add guest-side RPM/APK container drivers for package install, upgrade, evidence capture, and cleanup assertions.
     - [X] Add guest-side Pacman container driver for package install, upgrade, evidence capture, and cleanup assertions.
     - [X] Add first DEB package-manager proof for `agent-harbor-ai-tools` split-package activation and old/new AI-tool process pinning with deterministic payload fixtures.
-    - [ ] Add equivalent `agent-harbor-ai-tools` package-manager proofs for RPM/dnf, APK/apk, and Pacman.
+    - [X] Add equivalent `agent-harbor-ai-tools` package-manager proof for RPM/dnf.
+    - [ ] Add equivalent `agent-harbor-ai-tools` package-manager proofs for APK/apk and Pacman.
     - [ ] Add realistic multi-session AI-tool upgrade tests using only a mocked LLM server and real third-party ACP adapter behavior.
     - [ ] Extend native activation coverage to AppImage and portable tarball flows, or explicitly move those package families to a later milestone before claiming M3 complete.
 

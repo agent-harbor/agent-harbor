@@ -527,6 +527,10 @@ test-native-linux-deb-ai-tools-upgrade:
 test-native-linux-rpm-upgrade:
     ./tests/native-linux-package-upgrade/run-rpm-upgrade-test.sh
 
+# Run the Docker-backed RPM/dnf package-manager upgrade proof for native AI tools.
+test-native-linux-rpm-ai-tools-upgrade:
+    ./tests/native-linux-package-upgrade/run-rpm-ai-tools-upgrade-test.sh
+
 # Run the Docker-backed APK package-manager upgrade proof for M3.
 test-native-linux-apk-upgrade:
     ./tests/native-linux-package-upgrade/run-apk-upgrade-test.sh
