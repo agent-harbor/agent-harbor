@@ -781,6 +781,37 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let apk_rollback = m6_verifications
+        .get("container_native_linux_apk_rollback_upgrade_preserves_old_generation")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the APK/apk package-manager rollback proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        apk_rollback.status,
+        "completed",
+        "APK/apk rollback proof must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`agent-harbor-fs`",
+        "`agent-harbor-cli`",
+        "apk strips `AH_DAEMON_UPGRADE_FAULT=before-adoption`",
+        "stale dead-pid runner live reference",
+        "`apk fix --reinstall`",
+        "new post-failure `/usr/bin/ah` runner",
+        "cleanup refuses N until old runners exit",
+    ] {
+        assert!(
+            apk_rollback.description.contains(term),
+            "APK/apk rollback proof must mention `{term}`; description={:?}; {}",
+            apk_rollback.description,
+            log.failure_hint()
+        );
+    }
+
     let broad_prepared_guest_gate = m6_verifications
         .get("prepared_guest_runs_start_from_base_artifact_and_cleanup")
         .unwrap_or_else(|| {
@@ -822,7 +853,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "rollback",
             "full release gates",
             "Decoded real third-party adapter session events with mocked LLM",
-            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, APK/Pacman/AI-tools rollback package-manager fault injection, or full release gates",
+            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, Pacman/AI-tools rollback package-manager fault injection, or full release gates",
         ],
         &log,
     );

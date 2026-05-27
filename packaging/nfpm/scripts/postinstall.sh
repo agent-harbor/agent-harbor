@@ -15,6 +15,42 @@ activation_store="${AH_ACTIVATION_STORE:-/var/lib/agent-harbor}"
 package_source_root="${AH_PACKAGE_SOURCE_ROOT:-/usr/lib/agent-harbor/pkg}"
 runtime_channel="${AH_NFPM_RUNTIME_CHANNEL:-native-linux}"
 
+bootstrap_package_script_environment() {
+  # Alpine apk maintainer scripts run with a sanitized environment that omits
+  # HOME, USER, LOGNAME, and XDG_STATE_HOME. The activation command may need
+  # those variables when it starts a successor daemon, so provide conservative
+  # defaults matching the script's effective user.
+  if [ -z "${HOME:-}" ]; then
+    script_home=""
+    if command -v getent >/dev/null 2>&1; then
+      script_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+    fi
+    if [ -z "$script_home" ] && [ "$(id -u)" = "0" ]; then
+      script_home="/root"
+    fi
+    if [ -z "$script_home" ]; then
+      script_home="/tmp"
+    fi
+    HOME="$script_home"
+    export HOME
+  fi
+
+  if [ -z "${USER:-}" ]; then
+    USER="$(id -un 2>/dev/null || printf 'user')"
+    export USER
+  fi
+
+  if [ -z "${LOGNAME:-}" ]; then
+    LOGNAME="$USER"
+    export LOGNAME
+  fi
+
+  if [ -z "${XDG_STATE_HOME:-}" ]; then
+    XDG_STATE_HOME="${HOME}/.local/state"
+    export XDG_STATE_HOME
+  fi
+}
+
 merge_missing_package_files() {
   source_dir="$1"
   target_dir="$2"
@@ -101,6 +137,7 @@ activate_installed_version() {
   "$ah_bin" "$@"
 }
 
+bootstrap_package_script_environment
 activate_installed_version
 
 # Reload systemd to pick up the new service file (if systemd is available)

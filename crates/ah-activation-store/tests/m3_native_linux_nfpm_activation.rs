@@ -153,6 +153,56 @@ fn native_linux_core_postinstall_activates_root_preseeded_by_ai_tools() {
 }
 
 #[test]
+fn native_linux_postinstall_bootstraps_sanitized_package_environment() {
+    let mut log = TestLog::new("native_linux_postinstall_bootstraps_sanitized_package_environment");
+    let temp = TempDir::new().expect("tempdir");
+    let version = "2026.05.27-sanitized";
+    let source = temp.path().join("pkg").join(version);
+    let env_probe = temp.path().join("postinstall-env.txt");
+    fs::create_dir_all(source.join("bin")).expect("create package bin");
+    write_postinstall_env_probe_executable(source.join("bin/ah"), &env_probe);
+
+    run_postinstall_sanitized(temp.path(), &mut log);
+
+    let output = fs::read_to_string(&env_probe)
+        .unwrap_or_else(|error| panic!("read env probe: {error}; {}", log.failure_hint()));
+    let home = env_probe_value(&output, "HOME")
+        .unwrap_or_else(|| panic!("missing HOME in env probe; {}", log.failure_hint()));
+    let user = env_probe_value(&output, "USER")
+        .unwrap_or_else(|| panic!("missing USER in env probe; {}", log.failure_hint()));
+    let logname = env_probe_value(&output, "LOGNAME")
+        .unwrap_or_else(|| panic!("missing LOGNAME in env probe; {}", log.failure_hint()));
+    let xdg_state_home = env_probe_value(&output, "XDG_STATE_HOME").unwrap_or_else(|| {
+        panic!(
+            "missing XDG_STATE_HOME in env probe; {}",
+            log.failure_hint()
+        )
+    });
+    assert!(
+        !home.is_empty() && !user.is_empty(),
+        "sanitized postinstall did not provide HOME/USER; output={output:?}; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        logname,
+        user,
+        "sanitized postinstall did not align LOGNAME with USER; output={output:?}; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        xdg_state_home,
+        format!("{home}/.local/state"),
+        "sanitized postinstall did not derive XDG_STATE_HOME from HOME; output={output:?}; {}",
+        log.failure_hint()
+    );
+    assert!(
+        output.contains("AH_ACTIVATION_STORE="),
+        "env probe did not execute through postinstall activation; output={output:?}; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
 fn native_linux_launcher_resolves_activation_store_current() {
     let mut log = TestLog::new("native_linux_launcher_resolves_activation_store_current");
     let temp = TempDir::new().expect("tempdir");
@@ -487,6 +537,35 @@ fn run_postinstall(harness: &HookHarness, root: &Path, version: &str, log: &mut 
     );
 }
 
+fn run_postinstall_sanitized(root: &Path, log: &mut TestLog) {
+    let script = repo_root().join("packaging/nfpm/scripts/postinstall.sh");
+    let output = Command::new("sh")
+        .arg(&script)
+        .arg("configure")
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap())
+        .env("AH_PACKAGE_SOURCE_ROOT", root.join("pkg"))
+        .env("AH_ACTIVATION_STORE", root.join("store"))
+        .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", root.join("missing-systemd"))
+        .env(
+            "AH_NFPM_SYSTEMD_SERVICE_FILE",
+            root.join("missing-systemd-service"),
+        )
+        .output()
+        .expect("run sanitized package hook");
+    write_output(
+        log,
+        &format!("sanitized hook {}", script.display()),
+        &output,
+    );
+    assert!(
+        output.status.success(),
+        "sanitized hook {} failed; {}",
+        script.display(),
+        log.failure_hint()
+    );
+}
+
 fn run_preremove(harness: &HookHarness, arguments: &[&str], log: &mut TestLog) {
     run_hook(
         &repo_root().join("packaging/nfpm/scripts/preremove.sh"),
@@ -565,6 +644,20 @@ fn write_env_probe_executable(path: impl AsRef<Path>, payload: &str) {
     );
 }
 
+fn write_postinstall_env_probe_executable(path: impl AsRef<Path>, output: &Path) {
+    let output = output.to_string_lossy();
+    write_executable(
+        path,
+        &format!(
+            "printf 'HOME=%s\\n' \"$HOME\" > '{output}'\n\
+             printf 'USER=%s\\n' \"$USER\" >> '{output}'\n\
+             printf 'LOGNAME=%s\\n' \"$LOGNAME\" >> '{output}'\n\
+             printf 'XDG_STATE_HOME=%s\\n' \"$XDG_STATE_HOME\" >> '{output}'\n\
+             printf 'AH_ACTIVATION_STORE=%s\\n' \"$AH_ACTIVATION_STORE\" >> '{output}'\n"
+        ),
+    );
+}
+
 fn copy_nfpm_launcher(root: &Path) -> PathBuf {
     let launcher = root.join("ah");
     fs::copy(
@@ -621,6 +714,10 @@ fn assert_file_eq(path: impl AsRef<Path>, expected: &str, log: &TestLog) {
     let actual = fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("read {}: {error}; {}", path.display(), log.failure_hint()));
     assert_eq!(actual, expected, "{}", log.failure_hint());
+}
+
+fn env_probe_value<'a>(output: &'a str, key: &str) -> Option<&'a str> {
+    output.lines().find_map(|line| line.strip_prefix(&format!("{key}=")))
 }
 
 fn assert_current_json_root(path: impl AsRef<Path>, expected: &Path, log: &TestLog) {

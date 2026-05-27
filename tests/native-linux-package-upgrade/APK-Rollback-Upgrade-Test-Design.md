@@ -1,0 +1,168 @@
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+cspell:words scriptlet scriptlets SHLVL
+-->
+
+# APK Rollback Upgrade Test Design
+
+## Scope
+
+This proof is the APK/apk package-manager rollback slice for installed-version
+activation. It builds real `agent-harbor-fs` and `agent-harbor-cli` APK
+packages for versions N and N+1 with the production nFPM manifests, production
+post-install and pre-remove package lifecycle hooks, the production stable
+launcher, and real portable Nix binaries.
+
+The guest runs in an Alpine Docker container. It installs version N and
+attempts the faulted N+1 upgrade with `apk add --allow-untrusted`, so the
+initial install and upgrade use Alpine's package manager and the nFPM-generated
+APK scriptlets.
+
+## APK Scriptlet Environment
+
+The rollback proof does not use `AH_DAEMON_UPGRADE_FAULT=before-adoption` as
+the effective fault trigger under APK. A real `apk add --allow-untrusted`
+environment probe in the driver installs a tiny APK whose post-install script
+records its environment. On Alpine 3.20 / apk-tools 2.14, the scriptlet sees a
+sanitized environment containing only the basic execution variables such as
+`PATH`, `PWD`, and `SHLVL`; `AH_DAEMON_UPGRADE_FAULT` is absent even when it is
+set on the `apk add` command line.
+
+That behavior also affects test-only hook overrides such as
+`AH_NFPM_DAEMON_PID_FILE`. The Agent Harbor APK proof therefore starts the test
+daemon with the normal root daemon PID file location used by the production
+activation hook, allowing the post-upgrade activation command to discover the
+live daemon without relying on sanitized-away environment variables.
+
+The production post-install hook also bootstraps a minimal process environment
+when the package manager omits it: `HOME`, `USER`, `LOGNAME`, and
+`XDG_STATE_HOME` are derived from the script's effective user before the hook
+invokes `ah daemon activate-installed-version`. This is required for real APK
+daemon handoff because the successor daemon can touch normal user/state path
+helpers while starting under the package scriptlet.
+
+The evidence directory records:
+
+- `apk-env-probe.status`
+- `apk-scriptlet-env-probe.env`
+- `apk-scriptlet-env-probe.fault`
+- `apk-env-probe.stdout.log`
+- `apk-env-probe.stderr.log`
+
+## Fault Model
+
+Because APK strips `AH_DAEMON_UPGRADE_FAULT`, the proof uses a
+production-realistic activation-state fault instead of a test-only environment
+fault. The guest starts a real packaged N `ah agent record` runner, waits for
+its runner live reference, kills and reaps that runner with `SIGKILL`, and
+keeps the resulting dead-pid live-reference file in the activation store.
+
+The N+1 APK upgrade then runs:
+
+```text
+env AH_DAEMON_UPGRADE_FAULT=before-adoption apk add --allow-untrusted ...
+```
+
+The environment variable is intentionally recorded as stripped by APK. The
+actual failure route is the stale runner live reference: the N+1 package
+post-upgrade script invokes the production `ah daemon activate-installed-version`
+command, the successor daemon validates existing runner live references before
+draining the old daemon, and the stale dead-pid reference causes the successor
+to exit before taking over the daemon PID file. The package scriptlet fails and
+`apk add` exits nonzero.
+
+This is still a package-manager proof: the N+1 activation is reached only
+through the real APK post-upgrade script from the real N+1 package. The proof
+does not modify packaged binaries, does not add a test-only package-script
+backdoor, and does not invoke the package script directly.
+
+## APK Failure Semantics
+
+The proof records APK's actual scriptlet-failure semantics. On Alpine 3.20,
+when an N to N+1 post-upgrade script fails, `apk add --allow-untrusted` exits
+nonzero and the APK database records both upgraded packages at N+1. Agent
+Harbor activation state is separate: `current.json`, the daemon PID file, and
+new stable-launcher invocations remain on N because the successor never took
+over and the activation command never published N+1 current metadata.
+
+The proof asserts both layers explicitly:
+
+- APK command exit status is nonzero.
+- APK package database records `agent-harbor-fs` and `agent-harbor-cli` at
+  N+1 after the failed scriptlet.
+- Activation-store current metadata remains on N.
+- The old daemon PID and executable remain on N.
+- The old live runner remains on N.
+- A new post-failure `/usr/bin/ah agent record` runner still resolves to N.
+
+## Repair Path
+
+After the fault is observed, the test clears only the induced stale runner
+fault by removing the dead runner live-reference file that it created. It then
+builds a local APK repository from the same N+1 package files and retries
+through APK:
+
+```text
+apk index --output <repair-repo>/APKINDEX.tar.gz <repair-repo>/*.apk
+apk fix --allow-untrusted --repository <repair-repo> --reinstall agent-harbor-cli
+```
+
+This repair is intentionally a package-manager retry rather than a direct script
+invocation. APK records the N+1 package version even when the post-upgrade
+scriptlet fails, so re-adding the same local N+1 APK files is a no-op and does
+not rerun the scriptlet. `apk fix --reinstall` is apk-tools' package repair
+operation; pointing it at a local repository containing the exact N+1 APK files
+gives apk a package source for the installed N+1 `agent-harbor-cli` package and
+causes apk to reinstall that package and rerun its N+1 post-upgrade scriptlet
+after the stale live-reference fault has been cleared.
+
+## Assertions
+
+The proof records and verifies:
+
+- Version N installs through `apk add --allow-untrusted` and publishes current
+  metadata for N.
+- A real packaged daemon runs from N.
+- A long-running real packaged `ah agent record` runner runs from N.
+- APK strips `AH_DAEMON_UPGRADE_FAULT` from maintainer scripts.
+- A killed real N runner leaves a stale runner live reference, and the N+1 APK
+  post-upgrade activation fails before daemon takeover.
+- After the failed upgrade, current metadata still points at N, the daemon PID
+  remains the old N daemon, the old N runner is still live, and a new
+  `/usr/bin/ah agent record` runner still resolves to N.
+- `apk fix --reinstall` against a local N+1 repair repository reruns the N+1
+  package scriptlet after the stale live reference is cleared.
+- Current metadata advances to N+1 and daemon handoff occurs after repair.
+- Old N runners survive the repair; new runners launched after repair use N+1.
+- Managed cleanup refuses N while old N runners are live and removes N after
+  those runners exit.
+
+## Evidence Layout
+
+Every run writes a unique directory:
+
+```text
+target/test-logs/native-linux-apk-rollback-upgrade/<run-id>/
+```
+
+The evidence includes package build logs, expanded nFPM configs, APK command
+logs, the scriptlet environment probe, the faulted APK exit status, package
+database snapshots before install, after install, after fault, and after
+repair, current metadata snapshots before failure, after failure, and after
+repair, daemon PID snapshots, runner manifests, `/proc/<pid>/exe` captures,
+the stale runner live-reference evidence, repair repository index and
+`apk fix --reinstall` logs, live-reference snapshots, cleanup refusal/success
+logs, and `assertions.json` naming the rollback facts.
+
+## Non-Goals
+
+This proof is intentionally limited to APK packages installed and repaired
+with apk inside an Alpine Docker guest. It does not prove that
+`AH_DAEMON_UPGRADE_FAULT=before-adoption` can reach APK maintainer scripts; the
+evidence demonstrates the opposite on the tested Alpine/apk version. It does
+not claim DEB/apt, RPM/dnf, Pacman, AI-tools split-package rollback, AppImage,
+portable tarball rollback, Incus or VM restore behavior, macOS, Windows,
+real-adapter package-manager sessions, post-takeover publication failure
+injection, or full release-gate coverage.

@@ -543,6 +543,10 @@ test-native-linux-rpm-ai-tools-upgrade:
 test-native-linux-apk-upgrade:
     ./tests/native-linux-package-upgrade/run-apk-upgrade-test.sh
 
+# Run the Docker-backed APK/apk package-manager rollback fault-injection proof.
+test-native-linux-apk-rollback-upgrade:
+    ./tests/native-linux-package-upgrade/run-apk-rollback-upgrade-test.sh
+
 # Run the Docker-backed APK package-manager upgrade proof for native AI tools.
 test-native-linux-apk-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-apk-ai-tools-upgrade-test.sh
