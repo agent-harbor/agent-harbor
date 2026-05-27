@@ -11,7 +11,9 @@ pub mod embedding;
 pub mod scanner;
 mod sqlite_backend;
 
-pub use embedding::{EmbeddingProvider, FastEmbedProvider};
+pub use embedding::EmbeddingProvider;
+#[cfg(feature = "fastembed")]
+pub use embedding::FastEmbedProvider;
 pub use sqlite_backend::SqliteSemanticIndex;
 
 use serde::{Deserialize, Serialize};

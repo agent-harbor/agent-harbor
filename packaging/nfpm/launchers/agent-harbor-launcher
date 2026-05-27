@@ -40,6 +40,10 @@ exec_payload() {
   export AH_RUNTIME_ROOT_CHANNEL
   AH_RUNTIME_VERSION="$(basename "$runtime_root")"
   export AH_RUNTIME_VERSION
+  AH_DAEMON_PAYLOAD_VERSION="$AH_RUNTIME_VERSION"
+  export AH_DAEMON_PAYLOAD_VERSION
+  AH_RUNNER_VERSION="$AH_RUNTIME_VERSION"
+  export AH_RUNNER_VERSION
 
   exec "$payload" "$@"
 }

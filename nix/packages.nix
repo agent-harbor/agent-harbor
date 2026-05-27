@@ -965,6 +965,9 @@
           cargoBuildFlags = [
             "-p"
             "ah-cli"
+            "--no-default-features"
+            "--features"
+            "zfs,btrfs"
           ];
           doCheck = false;
 
@@ -984,6 +987,10 @@
             # openssl for TLS (if needed)
             openssl.dev
             openssl.out
+            # alsa-sys is pulled in by voice/audio support and requires alsa.pc
+            # during the musl build, matching the glibc CLI derivation above.
+            alsa-lib.dev
+            alsa-lib.out
           ];
 
           # Static linking flags

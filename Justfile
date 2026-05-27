@@ -515,6 +515,10 @@ test-rust-package pkg *args: clean-ci-skipped-tests
 test-native-linux-nfpm-activation:
     just test-rust-package ah-activation-store --test m3_native_linux_nfpm_activation
 
+# Run the Docker-backed DEB package-manager upgrade proof for M3.
+test-native-linux-deb-upgrade:
+    ./tests/native-linux-package-upgrade/run-deb-upgrade-test.sh
+
 # Download and validate local voice model caches.
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}

@@ -3,7 +3,11 @@
 
 //! Embedding providers for the Semantic Index.
 
-use crate::{Result, SemanticIndexError};
+use crate::Result;
+
+#[cfg(feature = "fastembed")]
+use crate::SemanticIndexError;
+#[cfg(feature = "fastembed")]
 use std::sync::Mutex;
 
 /// Trait for computing text embeddings.
@@ -22,10 +26,12 @@ pub trait EmbeddingProvider: Send + Sync {
 ///
 /// Uses the all-MiniLM-L6-v2 model by default (384 dimensions, ~22MB).
 /// The model is downloaded on first use and cached.
+#[cfg(feature = "fastembed")]
 pub struct FastEmbedProvider {
     model: Mutex<fastembed::TextEmbedding>,
 }
 
+#[cfg(feature = "fastembed")]
 impl FastEmbedProvider {
     /// Create a new provider with the default model (all-MiniLM-L6-v2).
     pub fn new() -> Result<Self> {
@@ -45,6 +51,7 @@ impl FastEmbedProvider {
     }
 }
 
+#[cfg(feature = "fastembed")]
 impl EmbeddingProvider for FastEmbedProvider {
     fn embed(&self, text: &str) -> Result<Vec<f32>> {
         let mut model = self.model.lock().map_err(|e| {

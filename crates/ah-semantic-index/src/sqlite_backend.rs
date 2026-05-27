@@ -849,6 +849,7 @@ mod tests {
 
     /// Test hybrid search with embeddings using the actual fastembed model.
     /// Requires model download (~22MB), run with: cargo test -- --ignored
+    #[cfg(feature = "fastembed")]
     #[tokio::test]
     #[ignore = "requires fastembed model download (~22MB); run with --ignored"]
     async fn test_hybrid_search_beats_keyword() {
@@ -911,6 +912,7 @@ mod tests {
 
     /// Test vector-only search using the actual fastembed model.
     /// Requires model download (~22MB), run with: cargo test -- --ignored
+    #[cfg(feature = "fastembed")]
     #[tokio::test]
     #[ignore = "requires fastembed model download (~22MB); run with --ignored"]
     async fn test_vector_only_search() {

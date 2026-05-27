@@ -107,9 +107,10 @@ path = "src/bin/cross_proc_dup_probe.rs"
 # - agentfs: Linux (FUSE), macOS (interpose), Windows (WinFSP)
 # - zfs: Linux, macOS (where ZFS is installed)
 # - btrfs: Linux only (where Btrfs is available)
-default = ["zfs", "btrfs"]
+default = ["zfs", "btrfs", "embeddings"]
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
+embeddings = ["ah-rest-server/embeddings", "ah-semantic-index/fastembed"]
 
 # Voice backends. These re-expose the corresponding `ah-voice` Cargo features
 # so a release `ah.exe` can be built with voice support compiled in. They are
@@ -139,7 +140,6 @@ voice = ["local-whisper", "cloud-whisper", "neural-vad-onnx"]
 agent-browser-profiles = { workspace = true }
 agent-browser-profiles-utils = { workspace = true }
 agent-client-protocol = { workspace = true }
-browser-credentials-migration = { workspace = true }
 
 # AgentFS dependencies
 agentfs-proto = { workspace = true }
@@ -163,10 +163,6 @@ ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
-ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
-ah-starting-point = { workspace = true }
-ah-vm = { workspace = true }
-ah-voice = { workspace = true, default-features = false }
 
 # UI and TUI dependencies
 ah-mux = { workspace = true, features = ["ah-native"] }
@@ -177,18 +173,23 @@ ah-repo = { workspace = true }
 ah-repo-providers = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
-ah-semantic-index = { workspace = true }
-ah-tui-multiplexer = { workspace = true }
 
 # Mock REST client for testing
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
+ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
+ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
+ah-starting-point = { workspace = true }
 ah-tui = { workspace = true }
+ah-tui-multiplexer = { workspace = true }
+ah-vm = { workspace = true }
+ah-voice = { workspace = true, default-features = false }
 ah-workflows = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"
+browser-credentials-migration = { workspace = true }
 
 # Time handling
 chrono = { workspace = true }
@@ -208,13 +209,13 @@ nucleo-matcher = "0.3"
 quinn = { workspace = true }
 ratatui = "0.29"
 rcgen = { workspace = true }
-rustls = { workspace = true }
-rustls-native-certs = { workspace = true }
-rustls-pemfile = { workspace = true }
 
 # HTTP client
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+rustls-pemfile = { workspace = true }
 sandbox-core = { workspace = true, features = [
   "cgroups",
   "seccomp",

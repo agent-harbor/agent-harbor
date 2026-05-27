@@ -425,7 +425,9 @@ fn write_env_probe_executable(path: impl AsRef<Path>, payload: &str) {
              printf 'AH_ACTIVATION_STORE=%s\\n' \"$AH_ACTIVATION_STORE\"\n\
              printf 'AH_RUNTIME_ROOT=%s\\n' \"$AH_RUNTIME_ROOT\"\n\
              printf 'AH_RUNTIME_ROOT_CHANNEL=%s\\n' \"$AH_RUNTIME_ROOT_CHANNEL\"\n\
-             printf 'AH_RUNTIME_VERSION=%s\\n' \"$AH_RUNTIME_VERSION\"\n"
+             printf 'AH_RUNTIME_VERSION=%s\\n' \"$AH_RUNTIME_VERSION\"\n\
+             printf 'AH_DAEMON_PAYLOAD_VERSION=%s\\n' \"$AH_DAEMON_PAYLOAD_VERSION\"\n\
+             printf 'AH_RUNNER_VERSION=%s\\n' \"$AH_RUNNER_VERSION\"\n"
         ),
     );
 }
@@ -462,11 +464,15 @@ fn assert_launcher_env_output(
          AH_ACTIVATION_STORE={}\n\
          AH_RUNTIME_ROOT={}\n\
          AH_RUNTIME_ROOT_CHANNEL={}\n\
-         AH_RUNTIME_VERSION={}\n",
+         AH_RUNTIME_VERSION={}\n\
+         AH_DAEMON_PAYLOAD_VERSION={}\n\
+         AH_RUNNER_VERSION={}\n",
         expected.payload,
         expected.activation_store.display(),
         expected.runtime_root.display(),
         expected.runtime_root_channel,
+        expected.runtime_version,
+        expected.runtime_version,
         expected.runtime_version,
     );
     assert_eq!(

@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof and M3 native Linux package-manager container matrix remain outstanding; the local Linux nFPM hook and launcher contract slice is implemented and verified.
+  :next_steps: M2 Darwin runtime proof plus M3 RPM/APK/Pacman/AppImage/tarball and full M6 package matrix remain outstanding; the local Linux nFPM hook/launcher slice and Docker-backed DEB upgrade proof are implemented.
   :last_updated: 2026-05-27
   :current_milestone: M3 (Linux-verifiable slice in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, and local native Linux nFPM postinstall/launcher/removal contracts now pass against real package scripts.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, and DEB upgrades now have a Docker-backed apt/dpkg proof using real nFPM packages and live packaged runners.
   :END:
 
 * Introduction
@@ -437,7 +437,7 @@
     - [X] Update nFPM lifecycle hooks to distinguish upgrade from final removal for local DEB/RPM/APK/Arch hook semantics.
     - [X] Ensure `ah-fs-snapshots-daemon` nFPM upgrade hooks do not stop or restart live services or runners in the local hook simulator.
     - [X] Add cleanup commands that refuse live versions and print blocking references.
-    - [ ] Add container-backed package-manager tests for dpkg, rpm, apk, and pacman packages.
+    - [ ] Add container-backed package-manager tests for dpkg, rpm, apk, and pacman packages. DEB/dpkg is implemented; RPM/APK/Pacman remain outstanding.
 
 *** Verification
     - test_name: native_linux_postinstall_stages_and_activates_installed_version
@@ -477,8 +477,9 @@
       status: completed
       evidence: Focused CLI test added on 2026-05-27; run with `just test-rust-single daemon_cleanup_external_immutable_reports_not_managed_without_deleting_files`.
     - test_name: container_native_linux_deb_upgrade_preserves_live_sessions
-      description: Installs version N with dpkg or apt in an Ubuntu or Debian container, upgrades to N+1, and verifies live sessions survive.
-      status: pending
+      description: Builds real `agent-harbor-fs` and `agent-harbor-cli` DEB packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable Nix binaries; installs and upgrades them with dpkg or apt in an Ubuntu or Debian container; verifies live sessions survive by keeping an old packaged `ah agent record` runner live on N, advancing current metadata and daemon handoff to N+1, starting a new packaged runner on N+1, refusing cleanup while the old runner is live, then removing N after the old runner exits.
+      status: completed
+      evidence: `just test-native-linux-deb-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-deb-upgrade/<run-id>/`, including package build logs, apt/dpkg logs, runner manifests, `/proc/<pid>/exe` captures, daemon PID evidence, cleanup refusal/success logs, live-reference snapshots, and `assertions.json`.
     - test_name: container_native_linux_rpm_upgrade_preserves_live_sessions
       description: Installs version N with rpm or dnf in a Fedora-family container, upgrades to N+1, and verifies package scripts do not stop live sessions.
       status: pending
@@ -524,11 +525,25 @@
     each blocker reference id, kind, PID when present, root, and GC root when
     present.
 
-    This is the local Linux-verifiable nFPM hook and launcher slice only. It
-    does not yet prove upgrades through dpkg/apt, rpm/dnf, apk, or pacman in
-    containers; it does not cover AppImage or portable tarball activation; and
-    it does not prove the broader multi-session mocked-LLM package-manager
-    matrix.
+    The first package-manager proof for this milestone is now the Docker-backed
+    DEB target `just test-native-linux-deb-upgrade`. The host harness builds
+    real `agent-harbor-fs` and `agent-harbor-cli` packages for deterministic
+    versions `0.0.100` and `0.0.101` from the production nFPM YAML files,
+    production postinstall/preremove scripts, production stable launcher, and
+    real portable Nix outputs for `ah`, `ah-fs-snapshots-daemon`,
+    `agentfs-fuse`, and `llm-api-proxy`. The guest driver uses Ubuntu
+    `apt-get`/`dpkg` rather than direct script calls, starts a real packaged
+    daemon with PID/control/task-manager sockets, starts long-running packaged
+    `ah agent record --headless --passthrough` processes around shell loops,
+    verifies `/proc/<pid>/exe` and runner manifests stay on N for old sessions
+    and move to N+1 for new sessions, verifies `current.json` advances, verifies
+    daemon handoff PID evidence, and verifies managed cleanup refuses live
+    blockers before removing N after the old runner drains.
+
+    RPM/dnf, APK, Pacman, AppImage, portable tarball, macOS, Windows, and the
+    full M6 multi-guest/multi-session package matrix remain outstanding. The
+    DEB proof intentionally does not require a real LLM server because this
+    slice records shell commands directly and does not exercise LLM behavior.
 
     Local hook simulations are kept as fast unit-level package contract tests.
     The Linux release proof extends the existing container package-verification
@@ -553,13 +568,15 @@
     - scripts/verify-alpine-install.sh - Existing Alpine package container verification.
     - scripts/verify-arch-install.sh - Existing Arch package container verification.
     - scripts/verify-install-script-e2e.sh - Existing install-script container E2E entry point.
+    - tests/native-linux-package-upgrade - Docker-backed DEB package-manager upgrade proof.
     - tests/fleet-container-harness - Existing Docker and Incus harness pieces.
 
 *** Outstanding Tasks
     - [X] Audit every nFPM hook for upgrade versus final-removal semantics.
     - [X] Add package-build fixtures that can run lifecycle hooks locally.
     - [X] Add focused local Linux nFPM postinstall, launcher, upgrade, and final-removal tests using the real scripts and a real `ah` activation binary where practical.
-    - [ ] Add guest-side container drivers for package install, upgrade, evidence capture, and cleanup assertions.
+    - [X] Add guest-side DEB container driver for package install, upgrade, evidence capture, and cleanup assertions.
+    - [ ] Add guest-side RPM/APK/Pacman container drivers for package install, upgrade, evidence capture, and cleanup assertions.
     - [ ] Add realistic multi-session upgrade tests using only a mocked LLM server.
     - [ ] Extend native activation coverage to AppImage and portable tarball flows, or explicitly move those package families to a later milestone before claiming M3 complete.
 

@@ -14,19 +14,20 @@ repository.workspace = true
 default = []
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
+embeddings = ["ah-semantic-index/fastembed"]
 
 [dependencies]
 
 # ACP runtime (vendored)
 agent-client-protocol = { workspace = true }
 
-# API contracts
-ah-acp-bridge = { workspace = true }
-
 # AgentFS (FSKit extension enablement)
 agentfs = { workspace = true }
 agentfs-cas = { workspace = true }
 agentfs-core = { workspace = true }
+
+# API contracts
+ah-acp-bridge = { workspace = true }
 
 # Core functionality
 ah-agents = { workspace = true }
@@ -45,7 +46,7 @@ ah-rest-api-contract = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-sandbox-windows = { workspace = true }
 ah-scenario-format = { workspace = true }
-ah-semantic-index = { workspace = true }
+ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
@@ -53,10 +54,6 @@ ah-workspace-delta = { workspace = true }
 
 # Error handling
 anyhow = { workspace = true }
-
-# RFC 2616 / IMF-fixdate parsing for the context-files API's
-# `Last-Modified` and `If-Unmodified-Since` headers.
-httpdate = "1.0"
 
 # Async traits
 async-trait = { workspace = true }
@@ -77,13 +74,13 @@ blake3 = "1.8"
 
 # Time handling
 chrono = { workspace = true }
-data-encoding = "2.10"
 
 # CLI parsing
 clap = { workspace = true }
 
 # Concurrent hash maps with fine-grained locking
 dashmap = { workspace = true }
+data-encoding = "2.10"
 
 # XDG / platform config directories
 dirs = { workspace = true }
@@ -93,6 +90,10 @@ dunce = "1.0"
 
 # SSE streaming
 futures = { workspace = true }
+
+# RFC 2616 / IMF-fixdate parsing for the context-files API's
+# `Last-Modified` and `If-Unmodified-Since` headers.
+httpdate = "1.0"
 hyper = "1.5"
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
