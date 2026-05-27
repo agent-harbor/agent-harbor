@@ -375,15 +375,11 @@ fn windows_sandbox_agentfs_interpose_can_read_workspace_file() {
 /// reads" fails immediately at the CLI level instead of only surfacing
 /// inside a multi-hour bench run.
 ///
-/// Currently `#[ignore]`d because the stat-path side of the overlay
-/// transport (`NtQueryAttributesFile` → `Request::Stat`) returns
-/// `STATUS_DAEMON_UNREACHABLE` to the shim, even though the open-path
-/// (`NtCreateFile` → `Request::FdOpen`) round-trip works.  Fix-3.5 will
-/// root-cause the stat-path transport failure and unignore this test;
-/// until then it stands as the canonical regression pin for the bench's
-/// `[ -f koch.nim ]` FATAL.
+/// Fix-3.5 added a per-request `catch_unwind` boundary in
+/// `agentfs-daemon::daemon::handle_client_connection` plus unit-level
+/// regression pins. Re-validated end-to-end against a WinFsp-equipped
+/// host with `agentfs-winfsp-host Z:` mounted: 1 passed; 0 failed.
 #[test]
-#[ignore = "Fix-3.5: NtQueryAttributesFile/Request::Stat returns STATUS_DAEMON_UNREACHABLE; open-path works, stat-path transport still under investigation"]
 fn e2e_windows_sandbox_interpose_reads_lower_layer_file() {
     let Some(control_path) = resolve_agentfs_control_path() else {
         eprintln!(

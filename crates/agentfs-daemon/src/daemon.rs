@@ -2430,6 +2430,22 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                     ?request,
                     "received daemon request"
                 );
+                // Fix-3.5 (2026-05-27): the per-request dispatch lives in a
+                // labeled block so handler arms can `break 'dispatch` (the
+                // moral equivalent of the historic `continue;`-on-error
+                // statements they used to use) to skip to the next request
+                // without exiting the labeled block via a return that would
+                // also abort the surrounding closure.  The labeled block in
+                // turn lives inside a `catch_unwind` closure so a panic in any
+                // handler is converted to a `Response::Error` reply and the
+                // dispatch loop continues serving the connection.  Pre-fix a
+                // handler-side panic tore the connection down silently and
+                // the shim observed the broken pipe as
+                // `STATUS_DAEMON_UNREACHABLE` — surfaced into bash as
+                // "file absent" rather than a real error.
+                use std::panic::{catch_unwind, AssertUnwindSafe};
+                let dispatch_panic = catch_unwind(AssertUnwindSafe(|| {
+                'dispatch: {
                 match request {
                     Request::SnapshotExport((_, export_req)) => {
                         let snapshot_id = match parse_snapshot_id_bytes(&export_req.snapshot) {
@@ -2440,7 +2456,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                     Some(22),
                                 );
                                 send_response(&mut stream, &response);
-                                continue;
+                                break 'dispatch;
                             }
                         };
 
@@ -2456,7 +2472,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                         Some(22),
                                     );
                                     send_response(&mut stream, &response);
-                                    continue;
+                                    break 'dispatch;
                                 }
                             }
                         };
@@ -2494,7 +2510,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                     Some(22),
                                 );
                                 send_response(&mut stream, &response);
-                                continue;
+                                break 'dispatch;
                             }
                         };
 
@@ -2526,7 +2542,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                         Some(22),
                                     );
                                     send_response(&mut stream, &response);
-                                    return;
+                                    break 'dispatch;
                                 }
                             },
                             None => None,
@@ -2866,6 +2882,27 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                     // Metadata operations
                     Request::Stat((_version, stat_req)) => {
                         let path = String::from_utf8_lossy(&stat_req.path).to_string();
+                        // Fix-3.5 test hook: when the env var
+                        // `AGENTFS_DAEMON_TEST_PANIC_ON_STAT_PATH` is set and
+                        // its value is a substring of the requested path,
+                        // panic inside the Stat handler.  Exclusively a
+                        // test-side injection point exercised by
+                        // `test_daemon_dispatcher_catches_handler_panic_and_serves_next_request`
+                        // — production runs never set this env var and the
+                        // check is a single string comparison, so the cost on
+                        // the happy path is negligible.
+                        if let Ok(pattern) =
+                            std::env::var("AGENTFS_DAEMON_TEST_PANIC_ON_STAT_PATH")
+                        {
+                            if !pattern.is_empty() && path.contains(&pattern) {
+                                panic!(
+                                    "synthetic Stat panic injected by \
+                                     AGENTFS_DAEMON_TEST_PANIC_ON_STAT_PATH={} \
+                                     (path={})",
+                                    pattern, path
+                                );
+                            }
+                        }
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         match daemon.lock().unwrap().core.lock().unwrap().stat(&pid, path.as_ref())
                         {
@@ -3559,7 +3596,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                 Some(posix_errno::EINVAL),
                             );
                             send_response(&mut stream, &response);
-                            continue;
+                            break 'dispatch;
                         }
 
                         match daemon.lock().unwrap().core.lock().unwrap().rename(
@@ -3675,7 +3712,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                 Some(libc::ENAMETOOLONG as u32),
                             );
                             send_response(&mut stream, &response);
-                            continue;
+                            break 'dispatch;
                         }
 
                         // Open via fd_open to resolve path to the backstore file,
@@ -3745,7 +3782,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                     Some(posix_errno::EBADF),
                                 );
                                 send_response(&mut stream, &response);
-                                continue;
+                                break 'dispatch;
                             }
                             // Interpose mode: open via fd_open to resolve path to
                             // the backstore file, then ftruncate the real fd and close it.
@@ -3975,16 +4012,14 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                     Some(22),
                                 );
                                 send_response(&mut stream, &response);
-                                cleanup();
-                                return;
+                                break 'dispatch;
                             }
                             let port = match create_remote_port(&port_name_str) {
                                 Ok(port) => port,
                                 Err(err) => {
                                     let response = Response::error(err, Some(22));
                                     send_response(&mut stream, &response);
-                                    cleanup();
-                                    return;
+                                    break 'dispatch;
                                 }
                             };
                             let mut daemon_guard = daemon.lock().unwrap();
@@ -4016,7 +4051,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                             Err(err) => {
                                 let response = Response::error(err, Some(22));
                                 send_response(&mut stream, &response);
-                                return;
+                                break 'dispatch;
                             }
                         };
 
@@ -4029,7 +4064,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                         Some(22),
                                     );
                                     send_response(&mut stream, &response);
-                                    return;
+                                    break 'dispatch;
                                 }
                             },
                             None => None,
@@ -4069,7 +4104,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                             Err(err) => {
                                 let response = Response::error(err, Some(22));
                                 send_response(&mut stream, &response);
-                                return;
+                                break 'dispatch;
                             }
                         };
 
@@ -4100,6 +4135,31 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                             Response::error("unsupported request (lib)".to_string(), Some(3));
                         send_response(&mut stream, &response);
                     }
+                }
+                } // close 'dispatch labeled block
+                })); // close catch_unwind closure
+                if let Err(panic_payload) = dispatch_panic {
+                    // Convert the panic into a structured error response so
+                    // the shim's `send_request` returns `Ok(Response::Error)`
+                    // instead of observing a broken pipe (which it would
+                    // translate to `STATUS_DAEMON_UNREACHABLE`).  Surface
+                    // the panic message in the daemon log so production
+                    // debugging can correlate to the root cause.
+                    let msg = if let Some(s) = panic_payload.downcast_ref::<&'static str>() {
+                        format!("daemon handler panicked: {}", s)
+                    } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                        format!("daemon handler panicked: {}", s)
+                    } else {
+                        "daemon handler panicked (unknown payload)".to_string()
+                    };
+                    error!(
+                        component = COMPONENT,
+                        operation = "handle_request",
+                        panic = %msg,
+                        "request handler panicked; replying with structured error and continuing dispatch"
+                    );
+                    let response = Response::error(msg, Some(posix_errno::EIO));
+                    send_response(&mut stream, &response);
                 }
             }
             Err(e) => {

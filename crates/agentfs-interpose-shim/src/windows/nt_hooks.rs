@@ -2365,4 +2365,42 @@ mod tests {
         // byte-0 read returns 0, so we won't issue a spurious unlink.
         assert_eq!(ex_no_delete[0] & 0x01, 0x00);
     }
+
+    /// Fix-3.5: pin the wire-format the
+    /// `NtQueryAttributesFile` / `NtQueryFullAttributesFile` hooks
+    /// must produce when forwarding a workspace path to the daemon.
+    /// The hooks themselves are unsafe `extern "system"` macros and
+    /// can't be invoked from unit-test context, but the
+    /// shim-internal helper that drives them (`Request::stat(...)`)
+    /// is a thin wrapper on the proto type — so by asserting that
+    /// constructor produces the exact variant + path bytes the
+    /// daemon's Stat arm reads at `daemon.rs:Request::Stat(...)`,
+    /// we lock the contract without needing to spin up ntdll.
+    #[test]
+    fn nt_query_attributes_file_with_known_workspace_path_routes_through_stat() {
+        use agentfs_proto::messages::Request;
+        let abs_path = r"C:\workspace\greeting.txt".to_string();
+        let request = Request::stat(abs_path.clone());
+        match request {
+            Request::Stat((_version, stat_req)) => {
+                assert_eq!(
+                    String::from_utf8_lossy(&stat_req.path),
+                    abs_path,
+                    "Request::stat must round-trip the path bytes the \
+                     hook canonicalised via super::workspace_absolute(...)"
+                );
+            }
+            other => panic!(
+                "NtQueryAttributesFile hook MUST route the canonical \
+                 workspace path through Request::Stat — the daemon's \
+                 dispatcher reads the path off the StatRequest in the \
+                 `Request::Stat((_version, stat_req)) =>` arm of \
+                 `agentfs-daemon::daemon::handle_client_connection`.  \
+                 Pre-Fix-3.5 the absence of an explicit pinning test \
+                 here meant a wire-format drift would only surface \
+                 end-to-end as STATUS_DAEMON_UNREACHABLE.  Got: {:?}",
+                other,
+            ),
+        }
+    }
 }

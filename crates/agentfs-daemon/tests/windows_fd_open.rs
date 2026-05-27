@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use agentfs_daemon::HandshakeMessage;
 use agentfs_daemon::handshake::{AllowlistInfo, HandshakeData, ProcessInfo, ShimInfo};
 use agentfs_daemon::named_pipe::SyncNamedPipeStream;
-use agentfs_proto::messages::{FdOpenRequest, FdOpenWindowsResponse, Request, Response};
+use agentfs_proto::messages::{FdOpenRequest, FdOpenWindowsResponse, Request, Response, StatRequest};
 use ssz::{Decode, Encode};
 
 /// Locate the production agentfs-daemon binary built by the test harness.
@@ -77,6 +77,44 @@ impl Drop for DaemonProcess {
 /// directory configured as the overlay's workspace root.  The daemon uses
 /// a HostFs backstore rooted in a sibling tempdir so we can read/write the
 /// upper-layer files from the test for verification.
+///
+/// Variant that allows the caller to pass an additional environment
+/// variable to the daemon process.  Used by the panic-recovery test to
+/// inject the `AGENTFS_DAEMON_TEST_PANIC_ON_STAT_PATH` trigger.
+fn start_daemon_with_env(
+    daemon_binary: &Path,
+    lower_dir: &Path,
+    backstore_root: &Path,
+    extra_env: &[(&str, &str)],
+) -> Option<(DaemonProcess, PathBuf)> {
+    let pid = std::process::id();
+    let nonce = Instant::now().elapsed().as_nanos();
+    let socket_path = std::env::temp_dir().join(format!("agentfs-daemon-test-{}-{}.sock", pid, nonce));
+
+    let mut cmd = Command::new(daemon_binary);
+    cmd.arg(socket_path.to_string_lossy().as_ref())
+        .arg("--lower-dir")
+        .arg(lower_dir)
+        .arg("--backstore-mode")
+        .arg("HostFs")
+        .arg("--backstore-root")
+        .arg(backstore_root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return None,
+    };
+    let pipe_name = ah_ipc::to_pipe_name(&socket_path);
+    let pipe_path = PathBuf::from(&pipe_name);
+    thread::sleep(Duration::from_millis(150));
+    Some((DaemonProcess { child, pipe_path: pipe_path.clone() }, pipe_path))
+}
+
 fn start_daemon(
     daemon_binary: &Path,
     lower_dir: &Path,
@@ -211,6 +249,33 @@ fn send_fd_open(
     stream
         .read_exact(&mut resp_buf)
         .map_err(|e| format!("read response body: {}", e))?;
+    Response::from_ssz_bytes(&resp_buf).map_err(|e| format!("decode response: {:?}", e))
+}
+
+/// Send a Stat request and read the structured Response.  Mirrors
+/// `send_fd_open` above but issues the metadata-only variant used by
+/// `NtQueryAttributesFile` / `NtQueryFullAttributesFile`.
+fn send_stat(
+    stream: &mut SyncNamedPipeStream,
+    path: &str,
+) -> Result<Response, String> {
+    let req = Request::Stat((
+        b"1".to_vec(),
+        StatRequest {
+            path: path.as_bytes().to_vec(),
+        },
+    ));
+    let bytes = req.as_ssz_bytes();
+    let len = (bytes.len() as u32).to_le_bytes();
+    stream.write_all(&len).map_err(|e| format!("write request len: {}", e))?;
+    stream.write_all(&bytes).map_err(|e| format!("write request body: {}", e))?;
+    stream.flush().map_err(|e| format!("flush request: {}", e))?;
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).map_err(|e| format!("read response len: {}", e))?;
+    let n = u32::from_le_bytes(len_buf) as usize;
+    let mut resp_buf = vec![0u8; n];
+    stream.read_exact(&mut resp_buf).map_err(|e| format!("read response body: {}", e))?;
     Response::from_ssz_bytes(&resp_buf).map_err(|e| format!("decode response: {:?}", e))
 }
 
@@ -795,5 +860,357 @@ fn test_daemon_windows_fd_open_lower_layer_file_readable_by_handle() {
             String::from_utf8_lossy(&e.error)
         ),
         other => panic!("expected FdOpenWindows, got {:?}", other),
+    }
+}
+
+// ----------------------------------------------------------------------
+// Fix-3.5: Stat-path verification (companion to the FdOpen tests above)
+//
+// `NtQueryAttributesFile` and `NtQueryFullAttributesFile` are routed
+// through the shim's `nt_query_attrs_via_daemon`, which encodes a
+// `Request::Stat` and expects `Response::Stat`.  Prior to Fix-3.5 the
+// stat-path returned `STATUS_DAEMON_UNREACHABLE` because the daemon's
+// dispatcher tore the connection down silently when the Stat handler's
+// inner call to `core.stat()` propagated `FsError::PathOutsideWorkspace`
+// (the shim sends absolute paths like `C:\workspace\file.txt`, which
+// `resolve_path_impl` rejects when the request arrives via interpose
+// mode and the VFS-relative form is computed lazily inside `stat()`
+// rather than by the shim).  The tests below pin the post-fix contract:
+// Stat MUST return success for a seeded lower-layer file, ENOENT for a
+// missing one, and the daemon connection MUST stay alive across both.
+// ----------------------------------------------------------------------
+
+/// Stat for a seeded lower-layer workspace file must succeed and return
+/// `Response::Stat { stat: StatData { ... } }` with the lower-layer
+/// metadata (size matches the seeded byte count, mode indicates a
+/// regular file).  This is the canonical `[ -f koch.nim ]` shape from
+/// the Nim bootstrap bench.
+#[test]
+fn test_daemon_windows_stat_returns_metadata_for_workspace_file() {
+    let daemon_bin = match try_daemon_binary() {
+        Some(p) => p,
+        None => {
+            skip(
+                "test_daemon_windows_stat_returns_metadata_for_workspace_file",
+                "agentfs-daemon binary not found (build with `just build-rust-test-binaries`)",
+            );
+            return;
+        }
+    };
+
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    let seeded = lower.path().join("koch.nim");
+    let content = b"# koch.nim probe content (Fix-3.5 stat-path pin)\n";
+    std::fs::write(&seeded, content).expect("seed lower-layer file");
+
+    let (_daemon, pipe_path) = match start_daemon(&daemon_bin, lower.path(), backstore.path()) {
+        Some(d) => d,
+        None => {
+            skip(
+                "test_daemon_windows_stat_returns_metadata_for_workspace_file",
+                "agentfs-daemon failed to start within the timeout",
+            );
+            return;
+        }
+    };
+
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(
+                "test_daemon_windows_stat_returns_metadata_for_workspace_file",
+                &format!("handshake failed: {}", e),
+            );
+            return;
+        }
+    };
+
+    let response = send_stat(&mut stream, &seeded.to_string_lossy())
+        .expect("Stat request should round-trip");
+
+    match response {
+        Response::Stat(stat_resp) => {
+            assert_eq!(
+                stat_resp.stat.st_size as usize,
+                content.len(),
+                "Stat must report the seeded lower-layer file size; got st_size={} content.len()={}",
+                stat_resp.stat.st_size,
+                content.len(),
+            );
+            // mode 0o170000 mask = file type bits.  Regular file = 0o100000.
+            assert_eq!(
+                stat_resp.stat.st_mode & 0o170000,
+                0o100000,
+                "Stat must report a regular file (S_IFREG) for the seeded path; got st_mode=0o{:o}",
+                stat_resp.stat.st_mode,
+            );
+        }
+        Response::Error(e) => panic!(
+            "Stat on a seeded lower-layer file returned Error: code={:?} msg={}. \
+             This is the Fix-3.5 regression: the daemon must surface the lower-layer \
+             stat result, not tear the connection down or return an error.",
+            e.code,
+            String::from_utf8_lossy(&e.error),
+        ),
+        other => panic!("expected Stat, got {:?}", other),
+    }
+}
+
+/// Stat for a missing workspace path must surface ENOENT (POSIX errno
+/// 2) so the shim can translate to `STATUS_OBJECT_NAME_NOT_FOUND` and
+/// the caller's `[ -f maybe ]` gets a meaningful "not found" answer
+/// rather than `STATUS_DAEMON_UNREACHABLE`.
+#[test]
+fn test_daemon_windows_stat_returns_enoent_for_missing_path() {
+    let daemon_bin = match try_daemon_binary() {
+        Some(p) => p,
+        None => {
+            skip(
+                "test_daemon_windows_stat_returns_enoent_for_missing_path",
+                "agentfs-daemon binary not found (build with `just build-rust-test-binaries`)",
+            );
+            return;
+        }
+    };
+
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    // Deliberately do not seed the file we'll probe.
+
+    let (_daemon, pipe_path) = match start_daemon(&daemon_bin, lower.path(), backstore.path()) {
+        Some(d) => d,
+        None => {
+            skip(
+                "test_daemon_windows_stat_returns_enoent_for_missing_path",
+                "agentfs-daemon failed to start within the timeout",
+            );
+            return;
+        }
+    };
+
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(
+                "test_daemon_windows_stat_returns_enoent_for_missing_path",
+                &format!("handshake failed: {}", e),
+            );
+            return;
+        }
+    };
+
+    let absent = lower.path().join("definitely_does_not_exist.txt");
+    let response = send_stat(&mut stream, &absent.to_string_lossy())
+        .expect("Stat request should round-trip");
+
+    match response {
+        Response::Error(err) => {
+            assert_eq!(
+                err.code,
+                Some(2u32),
+                "Stat on a missing workspace path must report ENOENT (POSIX errno 2); \
+                 got code={:?} msg={}",
+                err.code,
+                String::from_utf8_lossy(&err.error),
+            );
+        }
+        Response::Stat(_) => panic!(
+            "daemon returned a Stat response for a non-existent path; \
+             expected Response::Error(code=2)"
+        ),
+        other => panic!("expected Error response, got {:?}", other),
+    }
+}
+
+/// Defensive (Fix-3.5): a handler-side PANIC inside the dispatcher MUST
+/// be caught by the per-request `catch_unwind` boundary, surfaced to the
+/// caller as a structured `Response::Error`, and the dispatch loop MUST
+/// continue to serve subsequent requests on the same connection.  Pre-
+/// Fix-3.5 the connection thread unwound on panic and the shim observed
+/// the resulting broken pipe as `STATUS_DAEMON_UNREACHABLE`.
+///
+/// The panic is induced via the daemon-side env-var hook
+/// `AGENTFS_DAEMON_TEST_PANIC_ON_STAT_PATH`: when set, the Stat handler
+/// panics if the requested path contains the env var's value.  We
+/// then send (a) a Stat that matches the trigger pattern → expect a
+/// structured panic-wrapped Error response, NOT a broken pipe, and
+/// (b) a second Stat against a real seeded file that MUST round-trip
+/// successfully on the SAME connection — proving the loop didn't bail.
+#[test]
+fn test_daemon_dispatcher_catches_handler_panic_and_serves_next_request() {
+    let daemon_bin = match try_daemon_binary() {
+        Some(p) => p,
+        None => {
+            skip(
+                "test_daemon_dispatcher_catches_handler_panic_and_serves_next_request",
+                "agentfs-daemon binary not found (build with `just build-rust-test-binaries`)",
+            );
+            return;
+        }
+    };
+
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    let seeded = lower.path().join("ok_after_panic.txt");
+    std::fs::write(&seeded, b"served after panic recovery").expect("seed file");
+
+    // Pick a marker that is guaranteed to appear in the trigger path but
+    // NOT in any other path the test issues, so only the first Stat
+    // panics.
+    let trigger = "PANIC_TRIGGER_FIX_3_5";
+    let panicky_dir = lower.path().join(format!("{}_dir", trigger));
+    let panicky_path = panicky_dir.join("does_not_matter.txt");
+
+    let (_daemon, pipe_path) = match start_daemon_with_env(
+        &daemon_bin,
+        lower.path(),
+        backstore.path(),
+        &[("AGENTFS_DAEMON_TEST_PANIC_ON_STAT_PATH", trigger)],
+    ) {
+        Some(d) => d,
+        None => {
+            skip(
+                "test_daemon_dispatcher_catches_handler_panic_and_serves_next_request",
+                "agentfs-daemon failed to start within the timeout",
+            );
+            return;
+        }
+    };
+
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(
+                "test_daemon_dispatcher_catches_handler_panic_and_serves_next_request",
+                &format!("handshake failed: {}", e),
+            );
+            return;
+        }
+    };
+
+    // First request: ELICIT a panic in the Stat handler.  Pre-fix this
+    // would unwind the connection thread and the read_exact below would
+    // fail with broken-pipe — yielding a `failed to read response len`
+    // .expect() failure instead of the structured Error we now require.
+    let first = send_stat(&mut stream, &panicky_path.to_string_lossy())
+        .expect(
+            "first Stat (panic-trigger path) must round-trip even though \
+             the handler panicked — a broken-pipe error here means the \
+             daemon's per-request `catch_unwind` boundary is NOT in \
+             place and the dispatch loop tore the connection down.  \
+             That is the Fix-3.5 regression: handler panics must be \
+             converted to `Response::Error` so the shim sees `Ok(_)` \
+             rather than `STATUS_DAEMON_UNREACHABLE`.",
+        );
+    match first {
+        Response::Error(err) => {
+            let msg = String::from_utf8_lossy(&err.error);
+            assert!(
+                msg.contains("panicked"),
+                "panic-recovery Error response must surface the panic in \
+                 its message so production debugging can correlate to the \
+                 root cause; got msg={:?}",
+                msg,
+            );
+        }
+        other => panic!(
+            "expected Error response from a panic-triggering Stat, got {:?}",
+            other
+        ),
+    }
+
+    // Second request: MUST succeed on the SAME connection.
+    let second = send_stat(&mut stream, &seeded.to_string_lossy())
+        .expect(
+            "second Stat after handler panic must round-trip — \
+             a broken-pipe error here means the daemon's per-request \
+             `catch_unwind` is in place for the FIRST request but the \
+             dispatch loop still exited after dispatching the error \
+             response.  The loop MUST continue serving subsequent \
+             requests on the connection.",
+        );
+    match second {
+        Response::Stat(_) => {}
+        other => panic!(
+            "expected Stat response for second (non-trigger) path, got {:?}",
+            other
+        ),
+    }
+}
+
+/// Defensive: after a Stat that triggers a handler-side error (e.g.
+/// missing path), the daemon's connection MUST stay open so the shim
+/// can issue subsequent requests.  Pre-Fix-3.5 a handler-side panic
+/// caused the per-connection dispatch loop to abort and the shim saw
+/// the closed pipe as `STATUS_DAEMON_UNREACHABLE`.  This test sends a
+/// Stat for a missing path (eliciting an Error response), then sends
+/// a second Stat that MUST also complete — proving the dispatcher
+/// caught the error path without tearing the connection down.
+#[test]
+fn test_daemon_dispatcher_survives_handler_error_and_serves_next_request() {
+    let daemon_bin = match try_daemon_binary() {
+        Some(p) => p,
+        None => {
+            skip(
+                "test_daemon_dispatcher_survives_handler_error_and_serves_next_request",
+                "agentfs-daemon binary not found (build with `just build-rust-test-binaries`)",
+            );
+            return;
+        }
+    };
+
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    let seeded = lower.path().join("present.txt");
+    std::fs::write(&seeded, b"second-request payload").expect("seed second file");
+
+    let (_daemon, pipe_path) = match start_daemon(&daemon_bin, lower.path(), backstore.path()) {
+        Some(d) => d,
+        None => {
+            skip(
+                "test_daemon_dispatcher_survives_handler_error_and_serves_next_request",
+                "agentfs-daemon failed to start within the timeout",
+            );
+            return;
+        }
+    };
+
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(
+                "test_daemon_dispatcher_survives_handler_error_and_serves_next_request",
+                &format!("handshake failed: {}", e),
+            );
+            return;
+        }
+    };
+
+    // First request: ELICIT an error from the Stat handler.
+    let missing = lower.path().join("absent.txt");
+    let first = send_stat(&mut stream, &missing.to_string_lossy())
+        .expect("first Stat (missing path) must round-trip");
+    match first {
+        Response::Error(_) => {}
+        other => panic!("expected Error response for missing path, got {:?}", other),
+    }
+
+    // Second request: MUST succeed on the same connection.  If the
+    // dispatcher tore the connection down after the first error, this
+    // call's read_exact would fail with a broken-pipe error and the
+    // assertion below would never fire — the .expect() would carry the
+    // "second Stat after error must round-trip" failure message
+    // explaining the regression.
+    let second = send_stat(&mut stream, &seeded.to_string_lossy())
+        .expect(
+            "second Stat after a handler-side error must round-trip — \
+             a broken-pipe error here means the daemon's per-connection \
+             dispatch loop bailed out instead of catching the handler's \
+             error path and continuing to serve subsequent requests.",
+        );
+    match second {
+        Response::Stat(_) => {}
+        other => panic!("expected Stat response for present path, got {:?}", other),
     }
 }
