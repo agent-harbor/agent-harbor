@@ -150,6 +150,26 @@ const GENERIC_WRITE: u32 = 0x4000_0000;
 const FILE_READ_DATA: u32 = 0x0000_0001;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
 const FILE_APPEND_DATA: u32 = 0x0000_0004;
+// Additional FILE_* access mask bits we need to inspect when
+// translating a Win32/NT DesiredAccess into POSIX open-mode flags.
+// Cygwin/MSYS2 `chmod()` opens the target with FILE_WRITE_ATTRIBUTES
+// alone (no FILE_WRITE_DATA) and then issues
+// `NtSetInformationFile(FileBasicInformation)` to flip the read-only
+// bit — without these bits in the "wants_write" predicate the
+// proxied HANDLE would be opened read-only and the kernel-direct
+// `SetInformationFile` would fail with STATUS_ACCESS_DENIED.
+// Values from `winnt.h` (SDK 10.x).
+#[allow(dead_code)]
+const FILE_READ_EA: u32 = 0x0000_0008;
+const FILE_WRITE_EA: u32 = 0x0000_0010;
+#[allow(dead_code)]
+const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+const DELETE_ACCESS: u32 = 0x0001_0000;
+#[allow(dead_code)]
+const READ_CONTROL: u32 = 0x0002_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
+const WRITE_OWNER: u32 = 0x0008_0000;
 
 // POSIX open flags — mirror the values used by win32_to_posix_flags in
 // the kernel32 hook module (kept in sync but duplicated here to avoid an
@@ -240,8 +260,35 @@ pub(crate) fn nt_to_posix_flags(
     create_options: u32,
 ) -> u32 {
     // Derive an access mode.
+    //
+    // "wants_write" must include the attribute / EA / DAC /
+    // ownership / delete bits — NOT just the data-write bits.
+    // Concrete callers that depend on this:
+    //
+    //   * MSYS2/cygwin `chmod()` opens the file with
+    //     `DesiredAccess = FILE_WRITE_ATTRIBUTES` (0x100) alone and
+    //     then issues `NtSetInformationFile(FileBasicInformation)`
+    //     to flip the FILE_ATTRIBUTE_READONLY bit.  Treating that
+    //     open as read-only made the kernel-direct
+    //     `SetInformationFile` fail with STATUS_ACCESS_DENIED — git
+    //     surfaced this as "error: chmod on .git/config.lock failed:
+    //     Permission denied".  See commit hash of this fix.
+    //   * Native Win32 `SetFileSecurity` /
+    //     `SetNamedSecurityInfo` flows that open with WRITE_DAC /
+    //     WRITE_OWNER alone.
+    //   * Delete-on-close callers that open with `DELETE` alone
+    //     (no FILE_WRITE_DATA) and then issue
+    //     `NtSetInformationFile(FileDispositionInformation)`.
+    const WRITE_ACCESS_MASK: u32 = GENERIC_WRITE
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_ATTRIBUTES
+        | FILE_WRITE_EA
+        | DELETE_ACCESS
+        | WRITE_DAC
+        | WRITE_OWNER;
     let wants_read = (desired_access & (GENERIC_READ | FILE_READ_DATA)) != 0 || desired_access == 0;
-    let wants_write = (desired_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
+    let wants_write = (desired_access & WRITE_ACCESS_MASK) != 0;
     let access = match (wants_read, wants_write) {
         (true, true) => O_RDWR,
         (false, true) => O_WRONLY,
@@ -1040,12 +1087,30 @@ stackable_hooks::hook! {
             // FilePositionInformation / etc.) are pure-metadata
             // updates that the real OS API can apply to the
             // backing-store HANDLE without daemon involvement.
+            //
+            // NOTE: the actual NTSTATUS the kernel returns from
+            // `call_next!` is propagated to the caller, but the log
+            // line below currently records `outcome=ok` because the
+            // shim's *own* dispatch succeeded — we do not inspect
+            // the kernel's status here.  When diagnosing chmod-style
+            // failures, look at the `req=passthrough(cls=...)` tag
+            // emitted here and cross-reference with the caller's
+            // observed NTSTATUS in its trace.
             _ => {
+                let kind: &'static str = match FileInformationClass {
+                    cls if cls == file_info_class::FILE_BASIC_INFORMATION => "passthrough(FileBasicInformation)",
+                    cls if cls == file_info_class::FILE_STANDARD_INFORMATION => "passthrough(FileStandardInformation)",
+                    cls if cls == file_info_class::FILE_INTERNAL_INFORMATION => "passthrough(FileInternalInformation)",
+                    cls if cls == file_info_class::FILE_NAME_INFORMATION => "passthrough(FileNameInformation)",
+                    cls if cls == file_info_class::FILE_POSITION_INFORMATION => "passthrough(FilePositionInformation)",
+                    cls if cls == file_info_class::FILE_ATTRIBUTE_TAG_INFORMATION => "passthrough(FileAttributeTagInformation)",
+                    _ => "passthrough(other)",
+                };
                 log_hook_str(
                     "NtSetInformationFile",
                     Some(&original_path),
                     None,
-                    "passthrough",
+                    kind,
                     Outcome::Ok,
                 );
                 stackable_hooks::call_next!(

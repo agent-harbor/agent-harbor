@@ -338,12 +338,28 @@ stackable_hooks::hook! {
             }
 
             // ── Catch-all (FileBasicInfo, etc.): log + pass through
+            //
+            // NOTE: chmod-style requests from MSYS2/cygwin do NOT
+            // reach this hook — cygwin's `chmod()` lowers to
+            // `NtSetSecurityObject` (DACL edit), which we do not
+            // currently hook.  The proxied HANDLE has WRITE_DAC
+            // granted at open-time (see `windows_fd_open` in
+            // agentfs-daemon) so the kernel-direct DACL update
+            // succeeds.  This catch-all therefore covers the
+            // benign-metadata classes (FileBasicInfo's timestamps,
+            // FileAllocationInfo's preallocation, etc.).
             _ => {
+                let kind: &'static str = match FileInformationClass {
+                    cls if cls == file_info_class::FILE_BASIC_INFO => "passthrough(FileBasicInfo)",
+                    cls if cls == file_info_class::FILE_STANDARD_INFO => "passthrough(FileStandardInfo)",
+                    cls if cls == file_info_class::FILE_NAME_INFO => "passthrough(FileNameInfo)",
+                    _ => "passthrough(other)",
+                };
                 log_hook_str(
                     "SetFileInformationByHandle",
                     Some(&original_path),
                     None,
-                    "passthrough",
+                    kind,
                     Outcome::Ok,
                 );
                 stackable_hooks::call_next!(

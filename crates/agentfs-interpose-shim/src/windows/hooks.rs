@@ -47,6 +47,20 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 // Win32 access flags
 const GENERIC_READ: u32 = 0x80000000;
 const GENERIC_WRITE: u32 = 0x40000000;
+// Additional Win32 access-right bits the desired-access ⇒ POSIX-flags
+// mapping must recognise.  See the matching block in
+// `windows/nt_hooks.rs` for the chmon-on-config.lock failure these
+// bits cover; the Win32 surface needs the same treatment because
+// callers like MSYS2 git also issue `CreateFileW` with attribute-only
+// access masks.  Values from `winnt.h`.
+const FILE_WRITE_DATA: u32 = 0x0000_0002;
+const FILE_APPEND_DATA: u32 = 0x0000_0004;
+const FILE_WRITE_EA: u32 = 0x0000_0010;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+const DELETE_ACCESS: u32 = 0x0001_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
+const WRITE_OWNER: u32 = 0x0008_0000;
+const FILE_READ_DATA: u32 = 0x0000_0001;
 
 // Win32 creation disposition values
 const CREATE_NEW: u32 = 1;
@@ -108,12 +122,26 @@ fn daemon_error_to_win32(response: &Response) -> u32 {
 
 /// Convert Win32 creation disposition and desired access flags to POSIX open flags.
 fn win32_to_posix_flags(desired_access: u32, creation_disposition: u32) -> u32 {
-    let access = if (desired_access & GENERIC_READ != 0) && (desired_access & GENERIC_WRITE != 0) {
-        O_RDWR
-    } else if desired_access & GENERIC_WRITE != 0 {
-        O_WRONLY
-    } else {
-        O_RDONLY
+    // Mirror the predicate in `nt_hooks.rs::nt_to_posix_flags`:
+    // anything that requires a write-capable HANDLE in the kernel
+    // (data, append, attributes, EA, DACL, ownership, delete) must
+    // produce an O_WRONLY / O_RDWR open at the daemon so the proxied
+    // HANDLE carries the matching access rights.
+    const WRITE_ACCESS_MASK: u32 = GENERIC_WRITE
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_ATTRIBUTES
+        | FILE_WRITE_EA
+        | DELETE_ACCESS
+        | WRITE_DAC
+        | WRITE_OWNER;
+    const READ_ACCESS_MASK: u32 = GENERIC_READ | FILE_READ_DATA;
+    let wants_read = (desired_access & READ_ACCESS_MASK) != 0;
+    let wants_write = (desired_access & WRITE_ACCESS_MASK) != 0;
+    let access = match (wants_read, wants_write) {
+        (true, true) => O_RDWR,
+        (false, true) => O_WRONLY,
+        _ => O_RDONLY,
     };
 
     let creation = match creation_disposition {

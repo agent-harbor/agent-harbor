@@ -4498,6 +4498,22 @@ pub(crate) fn windows_fd_open(
 
     const GENERIC_READ_W: u32 = 0x80000000;
     const GENERIC_WRITE_W: u32 = 0x40000000;
+    // Standard-rights bits from `winnt.h`.  The daemon-proxied HANDLE
+    // must carry these for write-capable opens so MSYS2/cygwin's
+    // `chmod()` (which lowers to `NtSetSecurityObject` against the
+    // existing HANDLE) does not fail with STATUS_ACCESS_DENIED.
+    //
+    // Concretely: MSYS2 git's `chmod on .git/config.lock failed:
+    // Permission denied` regression at commit 7c27cd12d was caused by
+    // the proxied HANDLE being opened with only
+    // GENERIC_READ|GENERIC_WRITE — neither of those imply WRITE_DAC
+    // (which is required for SetSecurityInfo / NtSetSecurityObject).
+    // Granting WRITE_DAC (and the symmetric WRITE_OWNER /
+    // READ_CONTROL so the caller can also query the existing DACL
+    // before patching it) lets the kernel-direct chmod call succeed.
+    const READ_CONTROL_W: u32 = 0x00020000;
+    const WRITE_DAC_W: u32 = 0x00040000;
+    const WRITE_OWNER_W: u32 = 0x00080000;
 
     let path_str = String::from_utf8_lossy(&fd_open_req.path).to_string();
     let flags = fd_open_req.flags;
@@ -4582,7 +4598,12 @@ pub(crate) fn windows_fd_open(
         desired_access |= GENERIC_READ_W;
     }
     if write {
-        desired_access |= GENERIC_WRITE_W;
+        // Include the DAC-modification standard rights for write-
+        // capable opens.  See the constant block above for the
+        // chmod-on-config.lock failure this avoids.  These are
+        // cheap: the underlying NTFS object always carries a DACL,
+        // and the daemon process always runs as the workspace owner.
+        desired_access |= GENERIC_WRITE_W | READ_CONTROL_W | WRITE_DAC_W | WRITE_OWNER_W;
     }
     let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let creation_disposition = if create && excl {
