@@ -535,6 +535,10 @@ test-native-linux-rpm-ai-tools-upgrade:
 test-native-linux-apk-upgrade:
     ./tests/native-linux-package-upgrade/run-apk-upgrade-test.sh
 
+# Run the Docker-backed APK package-manager upgrade proof for native AI tools.
+test-native-linux-apk-ai-tools-upgrade:
+    ./tests/native-linux-package-upgrade/run-apk-ai-tools-upgrade-test.sh
+
 # Run the Docker-backed Pacman package-manager upgrade proof for M3.
 test-native-linux-pacman-upgrade:
     ./tests/native-linux-package-upgrade/run-pacman-upgrade-test.sh
