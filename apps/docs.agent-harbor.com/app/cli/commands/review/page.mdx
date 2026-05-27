@@ -3,24 +3,31 @@
 
 # ah review
 
-Review code changes using automated review agents.
+Review code changes or a codebase slice using automated review agents.
 
 ```bash
-ah review [OPTIONS]
+ah review changes [COMMIT|BRANCH|RANGE] [OPTIONS]
+ah review codebase [OPTIONS]
 ```
 
-By default, reviews the currently modified files. If the working tree is clean, reviews the last commit.
+`changes` reviews staged changes, then unstaged changes, then the last commit when no target is provided. `codebase` performs a repository review without assuming a diff. Review agents run sequentially through the normal foreground `ah <agent>` launchers, so their sessions are recorded and reported like direct agent runs.
 
 ## Options
 
-| Option               | Description                               | Default             |
-| -------------------- | ----------------------------------------- | ------------------- |
-| `--commits <RANGE>`  | VCS revision range (e.g., `HEAD~3..HEAD`) | auto-detect         |
-| `--reviewers <LIST>` | Comma-separated reviewer types            | all non-conditional |
-| `--agent <TYPE>`     | Agent software for reviews                | claude              |
-| `--model <MODEL>`    | Model override                            | --                  |
-| `--parallel`         | Run reviewers in parallel                 | sequential          |
-| `--output-dir <DIR>` | Directory for review JSON outputs         | --                  |
+| Option               | Description                             | Default             |
+| -------------------- | --------------------------------------- | ------------------- |
+| `--path <PATH>`      | Restrict the diff or codebase inventory | all tracked scope   |
+| `--focus <TEXT>`     | Free-form review focus; repeatable      | --                  |
+| `--reviewers <LIST>` | Comma-separated reviewer types          | all non-conditional |
+| `--security`         | Shortcut for the security reviewer      | --                  |
+| `--agent <TYPE>`     | Agent software for reviews              | claude              |
+| `--model <MODEL>`    | Model override                          | --                  |
+| `--account <NAME>`   | Credential account for the launcher     | configured default  |
+| `--output-dir <DIR>` | Directory for prompts and JSON reports  | `target/ah-review`  |
+| `--dry-run`          | Generate prompts and command lines only | false               |
+| `--print-prompts`    | Print generated reviewer prompts        | false               |
+
+`--parallel` is accepted but rejected at runtime for fix-first review execution because reviewers may edit the shared working copy.
 
 ## Available Reviewers
 
@@ -43,11 +50,16 @@ By default, reviews the currently modified files. If the working tree is clean, 
 
 ```bash
 # Review current changes
-ah review
+ah review changes
 
 # Review last 3 commits with specific reviewers
-ah review --commits HEAD~3..HEAD --reviewers security,test-integrity
+ah review changes HEAD~3..HEAD --reviewers security,test-integrity
 
-# Review in parallel using Codex
-ah review --agent codex --parallel
+# Review the REST server security model without a diff
+ah review codebase --security \
+  --focus "authentication, authorization, and tenant isolation" \
+  --path crates/ah-rest-server
+
+# Preview generated prompts without launching agents
+ah review changes --security --agent codex --dry-run --print-prompts
 ```

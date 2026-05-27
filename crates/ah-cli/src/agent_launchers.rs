@@ -550,6 +550,13 @@ macro_rules! define_agent_launcher {
             /// Task prompt (optional in interactive mode, required with --non-interactive)
             pub prompt: Option<String>,
 
+            /// Read the task prompt from a UTF-8 file.
+            ///
+            /// This is primarily used by orchestration commands that generate
+            /// prompts too large to pass safely as a command-line argument.
+            #[arg(long = "prompt-file", value_name = "PATH", conflicts_with = "prompt")]
+            pub prompt_file: Option<PathBuf>,
+
             #[command(flatten)]
             pub common: CommonAgentFlags,
 
@@ -563,6 +570,7 @@ macro_rules! define_agent_launcher {
                 // Check recording flags before consuming self
                 let should_record = !self.common.no_record;
                 let headless = self.common.recording_headless();
+                let prompt = self.resolve_prompt()?;
 
                 if should_record {
                     // Wrap execution with the recorder: re-invoke ourselves
@@ -572,7 +580,7 @@ macro_rules! define_agent_launcher {
 
                 // No recording — run the agent directly
                 let mut args = self.common.into_agent_start_args($agent)?;
-                if let Some(p) = self.prompt {
+                if let Some(p) = prompt {
                     args.prompt = Some(p);
                 }
                 if !self.extra_args.is_empty() {
@@ -583,6 +591,20 @@ macro_rules! define_agent_launcher {
                     });
                 }
                 args.run().await
+            }
+
+            fn resolve_prompt(&self) -> anyhow::Result<Option<String>> {
+                if let Some(path) = &self.prompt_file {
+                    let prompt = std::fs::read_to_string(path).map_err(|error| {
+                        anyhow::anyhow!(
+                            "failed to read prompt file {}: {error}",
+                            path.display()
+                        )
+                    })?;
+                    Ok(Some(prompt))
+                } else {
+                    Ok(self.prompt.clone())
+                }
             }
 
             async fn run_with_recording(self, headless: bool) -> anyhow::Result<()> {

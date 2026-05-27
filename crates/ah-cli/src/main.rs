@@ -413,7 +413,7 @@ async fn main() -> Result<()> {
 
         // Workflow commands
         Commands::Code(args) => args.run().await,
-        Commands::Review(args) => args.run().await,
+        Commands::Review(args) => args.run(&ah_lib).await,
         Commands::Implement(ref args) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
