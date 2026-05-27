@@ -805,7 +805,20 @@ pub(crate) unsafe fn extract_rename_target(
     if buf.is_null() {
         return None;
     }
-    let header_size = std::mem::size_of::<FILE_RENAME_INFORMATION_HEADER>();
+    // CRITICAL: the offset of the `FileName` field in the C
+    // `FILE_RENAME_INFORMATION` struct is NOT
+    // `size_of::<FILE_RENAME_INFORMATION_HEADER>()` — Rust's `size_of`
+    // includes trailing struct-alignment padding (4 bytes on x64), but
+    // the kernel writes `FileName` immediately after `FileNameLength`.
+    // The C layout on Windows x64:
+    //   offset 0  : BOOLEAN ReplaceIfExists  (1 byte)
+    //   offset 1  : 7 bytes padding (HANDLE alignment)
+    //   offset 8  : HANDLE  RootDirectory    (8 bytes)
+    //   offset 16 : DWORD   FileNameLength   (4 bytes)
+    //   offset 20 : WCHAR   FileName[]       (FileNameLength bytes)
+    // Using `size_of` would skip 4 bytes of the FileName.
+    const FIELD_OFFSET_FILENAME: usize = 20;
+    let header_size = FIELD_OFFSET_FILENAME;
     if (length as usize) < header_size {
         return None;
     }
@@ -814,7 +827,6 @@ pub(crate) unsafe fn extract_rename_target(
     if name_len_bytes == 0 {
         return Some(String::new());
     }
-    // FileName immediately follows the fixed-size header in memory.
     let name_ptr = unsafe { (buf as *const u8).add(header_size) } as *const u16;
     if (length as usize) < header_size + name_len_bytes {
         return None;
@@ -2017,7 +2029,10 @@ mod tests {
     fn build_rename_info(target: &str, replace: bool) -> (Vec<u8>, u32) {
         let wide: Vec<u16> = target.encode_utf16().collect();
         let name_bytes = wide.len() * 2;
-        let header_size = std::mem::size_of::<FILE_RENAME_INFORMATION_HEADER>();
+        // Match the C struct's actual `FileName` offset, NOT Rust's
+        // size_of which would include trailing-alignment padding.
+        const FIELD_OFFSET_FILENAME: usize = 20;
+        let header_size = FIELD_OFFSET_FILENAME;
         let total = header_size + name_bytes;
         let mut buf = vec![0u8; total];
         unsafe {

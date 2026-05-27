@@ -157,7 +157,15 @@ unsafe fn extract_rename_info_target(buf: *const core::ffi::c_void, length: u32)
     if buf.is_null() {
         return None;
     }
-    let header_size = std::mem::size_of::<FILE_RENAME_INFO_HEADER>();
+    // CRITICAL: `size_of::<FILE_RENAME_INFO_HEADER>()` is 24 on x64
+    // (Rust appends 4 bytes of trailing padding to make the struct's
+    // size a multiple of its 8-byte alignment).  The kernel writes
+    // `FileName` immediately after `FileNameLength` (at offset 20),
+    // NOT at offset 24, so using size_of would skip 4 bytes of the
+    // filename and run past the buffer end.  This matches the layout
+    // bug previously fixed in `nt_hooks::extract_rename_target`.
+    const FIELD_OFFSET_FILENAME: usize = 20;
+    let header_size = FIELD_OFFSET_FILENAME;
     if (length as usize) < header_size {
         return None;
     }
