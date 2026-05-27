@@ -535,6 +535,11 @@ async fn start_webui(
         .env("QUIET_MODE", "true")
         .env("AH_HOME", &webui_home)
         .env("_AH_TEST_HOME", &webui_test_home)
+        // Full-suite nextest runs can start enough file-watching tests in
+        // parallel to exhaust inotify watches. Polling keeps this dev-server
+        // harness deterministic without weakening the browser assertions.
+        .env("CHOKIDAR_USEPOLLING", "true")
+        .env("CHOKIDAR_INTERVAL", "250")
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
         .kill_on_drop(true)
