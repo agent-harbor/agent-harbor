@@ -141,10 +141,11 @@ There are two storage modes:
   the Agent Harbor activation store, normally
   `versions/<version-id>`. Agent Harbor owns the current pointer and may clean
   up the directory after all live references drain.
-- **External immutable installed version**: the package manager already provides
-  an immutable version directory, such as a Nix store path. Agent Harbor records
-  that directory as current and records live references to it, but cleanup and
-  pinning stay with the package manager.
+- **External immutable installed version**: the package manager or user already
+  provides an immutable version directory, such as a Nix store path or a
+  side-by-side portable tarball extraction. Agent Harbor records that directory
+  as current and records live references to it, but cleanup and pinning stay
+  with the package manager or user-owned install workflow.
 
 Installers activate either mode with the same CLI contract:
 
@@ -172,16 +173,16 @@ responsibility of the package integration.
 
 ### Canonical Locations
 
-| Channel                  | Package source                                       | Activation store                                                                                                                                                                             | Current launcher                             |
-| ------------------------ | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
-| Nix profile/home-manager | `/nix/store/<hash>-...` via profile symlinks         | Nix store path plus explicit runner GC root                                                                                                                                                  | Profile `bin/ah`                             |
-| Linux native packages    | `/usr/lib/agent-harbor/pkg/<version>/`               | `/var/lib/agent-harbor/versions/<version>/`                                                                                                                                                  | `/usr/bin/ah` launcher                       |
-| Linux AppImage           | Versioned AppImage artifact                          | Versioned AppImage path or extracted payload under `~/.local/share/agent-harbor/versions/<version>/`                                                                                         | User or system `ah` launcher                 |
-| Portable tarball         | Extracted tarball directory                          | Same directory if extracted side by side                                                                                                                                                     | User-managed `current` symlink or PATH entry |
-| macOS DMG/cask           | `/Applications/Agent Harbor.app/Contents/Resources/` | `~/Library/Application Support/Agent Harbor/versions/<version>/` for user daemons/runners; `/Library/Application Support/Agent Harbor/privileged/versions/<version>/` for privileged helpers | `/usr/local/bin/ah` launcher                 |
-| Homebrew formula         | `$(brew --cellar)/agent-harbor/<version>/`           | `$(brew --prefix)/var/agent-harbor/versions/<version>/` unless running directly from a pinned keg                                                                                            | Homebrew `bin/ah` wrapper                    |
-| Windows NSIS/MSI         | `<install dir>\\resources\\`                         | `%ProgramData%\\Agent Harbor\\versions\\<version>\\` for per-machine installs or `%LOCALAPPDATA%\\Agent Harbor\\versions\\<version>\\` for per-user installs                                 | Stable `ah.exe` launcher                     |
-| Docker image             | Immutable image layer                                | Container filesystem                                                                                                                                                                         | Not hot-upgrade capable in-place             |
+| Channel                  | Package source                                       | Activation store                                                                                                                                                                             | Current launcher                                          |
+| ------------------------ | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| Nix profile/home-manager | `/nix/store/<hash>-...` via profile symlinks         | Nix store path plus explicit runner GC root                                                                                                                                                  | Profile `bin/ah`                                          |
+| Linux native packages    | `/usr/lib/agent-harbor/pkg/<version>/`               | `/var/lib/agent-harbor/versions/<version>/`                                                                                                                                                  | `/usr/bin/ah` launcher                                    |
+| Linux AppImage           | Versioned AppImage artifact                          | Versioned AppImage path or extracted payload under `~/.local/share/agent-harbor/versions/<version>/`                                                                                         | User or system `ah` launcher                              |
+| Portable tarball         | User-owned side-by-side extracted tarball directory  | Same external immutable directory; Agent Harbor records live references but does not delete it                                                                                               | Stable `ah` launcher resolving activation-store `current` |
+| macOS DMG/cask           | `/Applications/Agent Harbor.app/Contents/Resources/` | `~/Library/Application Support/Agent Harbor/versions/<version>/` for user daemons/runners; `/Library/Application Support/Agent Harbor/privileged/versions/<version>/` for privileged helpers | `/usr/local/bin/ah` launcher                              |
+| Homebrew formula         | `$(brew --cellar)/agent-harbor/<version>/`           | `$(brew --prefix)/var/agent-harbor/versions/<version>/` unless running directly from a pinned keg                                                                                            | Homebrew `bin/ah` wrapper                                 |
+| Windows NSIS/MSI         | `<install dir>\\resources\\`                         | `%ProgramData%\\Agent Harbor\\versions\\<version>\\` for per-machine installs or `%LOCALAPPDATA%\\Agent Harbor\\versions\\<version>\\` for per-user installs                                 | Stable `ah.exe` launcher                                  |
+| Docker image             | Immutable image layer                                | Container filesystem                                                                                                                                                                         | Not hot-upgrade capable in-place                          |
 
 The activation store contains every file a runner may need after the
 package source changes: `ah`, `llm-api-proxy`, bundled agent helpers, `ah-lib`,

@@ -89,6 +89,17 @@ fn verify_packaging_spec_describes_installed_version_activation() {
     );
     assert_row_mentions(
         &canonical_by_channel,
+        "Portable tarball",
+        &[
+            "side-by-side extracted tarball directory",
+            "Same external immutable directory",
+            "Stable `ah` launcher",
+            "activation-store `current`",
+        ],
+        &log,
+    );
+    assert_row_mentions(
+        &canonical_by_channel,
         "macOS DMG/cask",
         &[
             "/Applications/Agent Harbor.app/Contents/Resources/",
@@ -191,6 +202,7 @@ fn verify_cli_spec_describes_activate_installed_version() {
                 "<NAME>",
                 "nix",
                 "native-linux",
+                "portable-linux",
                 "homebrew",
                 "macos-app",
                 "windows-msi",
@@ -237,6 +249,7 @@ fn verify_cli_spec_describes_activate_installed_version() {
             "--storage-mode managed",
             "--version-id 1.2.3",
             "--runtime-channel native-linux",
+            "--runtime-channel portable-linux",
         ],
         &log,
     );

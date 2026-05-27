@@ -455,6 +455,7 @@ fn collect_portable(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
         "scripts/verify-package-completeness.sh",
         "scripts/compare-portable-builds.sh",
         "scripts/verify-appimage.sh",
+        "packaging/portable/ah-launcher",
     ] {
         let content = read(&root.join(source));
         collect_portable_script(source, &content, inventory);
@@ -502,6 +503,10 @@ fn collect_portable_script(
     content: &str,
     inventory: &mut BTreeSet<InventoryItem>,
 ) {
+    if source == "packaging/portable/ah-launcher" {
+        add_component(inventory, "Portable", source, "ah-launcher");
+    }
+
     for capture in Regex::new(r#"\.#([A-Za-z0-9_.-]+-portable)\b"#).unwrap().captures_iter(content)
     {
         add_component(inventory, "Portable", source, &capture[1]);

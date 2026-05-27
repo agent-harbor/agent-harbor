@@ -127,8 +127,8 @@ OPTIONS
   `managed`; optional for `external-immutable` when the directory basename is
   sufficient for diagnostics.
 - `--runtime-channel <NAME>`: Package channel or installer family such as
-  `nix`, `native-linux`, `homebrew`, `macos-app`, or `windows-msi`. Defaults to
-  `package`.
+  `nix`, `native-linux`, `portable-linux`, `homebrew`, `macos-app`, or
+  `windows-msi`. Defaults to `package`.
 - `--daemon-bin <PATH>`: Daemon-capable `ah` binary to probe and start. Defaults
   to `<installed-version-dir>/bin/ah`.
 - `--runtime-pin <PATH>`: Optional package-manager-owned pin that keeps an
@@ -160,6 +160,13 @@ ah daemon activate-installed-version \
   --version-id 1.2.3 \
   --runtime-channel native-linux \
   --activation-store /var/lib/agent-harbor
+
+# Portable Linux tarball: user extracted an immutable side-by-side payload.
+ah daemon activate-installed-version \
+  --installed-version-dir "$HOME/opt/agent-harbor/agent-harbor-portable-1.2.3-x86_64-linux" \
+  --storage-mode external-immutable \
+  --runtime-channel portable-linux \
+  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
 ```
 
 Package integrations must not call this command before their installed-version
@@ -212,6 +219,12 @@ ah daemon cleanup-installed-version \
 ah daemon cleanup-installed-version \
   --storage-mode external-immutable \
   --installed-version-dir /nix/store/hash-agent-harbor \
+  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
+
+# Probe an old portable tarball extraction before user-owned cleanup.
+ah daemon cleanup-installed-version \
+  --storage-mode external-immutable \
+  --installed-version-dir "$HOME/opt/agent-harbor/agent-harbor-portable-1.2.2-x86_64-linux" \
   --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
 ```
 

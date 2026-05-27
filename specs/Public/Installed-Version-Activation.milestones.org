@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof, mocked-LLM real adapter tests, AppImage/tarball, Incus, prepared VM lease pools, macOS, Windows, rollback fault injection, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, and the Linux-native Docker package-upgrade matrix gate are implemented.
+  :next_steps: M2 Darwin runtime proof, mocked-LLM real adapter tests, AppImage, Incus, prepared VM lease pools, macOS, Windows, rollback fault injection, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, the Linux portable tarball side-by-side activation proof, and the Linux-native Docker package-upgrade matrix gate are implemented.
   :last_updated: 2026-05-27
   :current_milestone: M3 (Linux-verifiable slice in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, and a Linux-only Docker matrix gate now runs those native package proofs sequentially.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, the Linux portable tarball path has a Docker-backed side-by-side activation proof, and a Linux-only Docker matrix gate now runs the native package proofs sequentially.
   :END:
 
 * Introduction
@@ -427,9 +427,10 @@
    :depends_on: M1
    :END:
 
-   Wire DEB, RPM, APK, Arch, AppImage, and tarball packaging to managed
+   Wire DEB, RPM, APK, Arch, AppImage, and tarball packaging to
    installed-version activation without stopping live user daemons or session
-   runners during upgrades.
+   runners during upgrades. Native package managers use managed roots; portable
+   tarballs use external immutable side-by-side roots.
 
 *** Deliverables
     - [X] Stage native nFPM package payloads into `/var/lib/agent-harbor/versions/<version>` from the package source root during postinstall, with test overrides for non-root local execution.
@@ -442,6 +443,7 @@
     - [X] Add the native Linux `agent-harbor-ai-tools` package-manager proof for RPM/dnf, including split-package merge/activation behavior and old/new AI-tool process pinning with deterministic payload fixtures.
     - [X] Add the native Linux `agent-harbor-ai-tools` package-manager proof for APK/apk, including split-package merge/activation behavior and old/new AI-tool process pinning with deterministic payload fixtures.
     - [X] Add the native Linux `agent-harbor-ai-tools` package-manager proof for Pacman, including split-package merge/activation behavior and old/new AI-tool process pinning with deterministic payload fixtures.
+    - [X] Add the Linux portable tarball side-by-side activation proof with a stable portable launcher and external immutable extracted payload roots.
 
 *** Verification
     - test_name: native_linux_postinstall_stages_and_activates_installed_version
@@ -516,6 +518,10 @@
       description: Builds real `agent-harbor-fs`, `agent-harbor-cli`, and `agent-harbor-ai-tools` Arch Linux packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable core Nix binaries; installs and upgrades them with `pacman -U --noconfirm` in an Arch Linux container; verifies the managed activation root contains `codex`, `codex-acp`, and `claude-code-acp`, `/usr/bin/codex` resolves through the activation store after install and upgrade, an old long-running `codex` payload under a real `ah agent record` runner stays on N, a new `codex` invocation uses N+1, and cleanup refuses N while the old runner live reference exists then succeeds after it exits.
       status: completed
       evidence: `just test-native-linux-pacman-ai-tools-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-pacman-ai-tools-upgrade/<run-id>/`, including package build logs, Pacman logs, generated Arch `.INSTALL` hook inspections for CLI and AI-tools packages, generated AI-tool fixture payloads, direct launcher metadata, old AI-tool readiness/cmdline captures, runner manifests, daemon PID evidence, cleanup refusal/success logs, live-reference snapshots, and `assertions.json`. The AI-tool binaries in this proof are deterministic shell fixtures; real third-party agent protocol behavior remains for mocked-LLM multi-session coverage.
+    - test_name: portable_linux_tarball_upgrade_preserves_live_sessions
+      description: Builds real portable Linux tarballs at versions N and N+1 from Nix portable outputs for `ah`, `ah-fs-snapshots-daemon`, `agentfs-fuse`, and `llm-api-proxy`; extracts them side by side in an Ubuntu container with no Nix guest dependency; installs the stable portable launcher as `ah`; activates N and N+1 as external immutable roots; verifies daemon handoff, old runner pinning on N, new runner execution on N+1, runner live references, cleanup refusal while the old runner is live, and not-managed cleanup without deleting the user-owned extracted root after the old runner exits.
+      status: completed
+      evidence: `just test-portable-linux-tarball-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/portable-linux-tarball-upgrade/<run-id>/`, including launcher-contract logs, portable build logs, tarball contents, Docker logs, runner manifests, `/proc/<pid>/exe` captures, daemon PID evidence, cleanup refusal/not-managed logs, live-reference snapshots, extracted payload tree snapshots, and `assertions.json`.
 
 *** Implementation Details
     Native Linux nFPM packaging now has a locally verified managed activation
@@ -590,8 +596,18 @@
     credentials. They prove activation-store merge behavior and old/new AI-tool
     process pinning for DEB/apt, RPM/dnf, APK/apk, and Pacman.
 
-    AppImage, portable tarball, macOS, Windows, and the full M6
-    multi-guest/multi-session package matrix remain outstanding. The
+    The Linux portable tarball proof uses the external immutable activation
+    mode rather than managed copies. The user extracts N and N+1 tarballs into
+    side-by-side roots, installs `packaging/portable/ah-launcher` as the stable
+    `ah` PATH entry, activates each extracted root with
+    `--runtime-channel portable-linux`, and relies on the launcher to export
+    activation-store/runtime metadata before execing the selected payload. The
+    proof verifies that cleanup probes refuse live old runner roots and later
+    report the root as not managed without deleting user-owned tarball
+    directories.
+
+    AppImage, macOS, Windows, and the full M6 multi-guest/multi-session
+    package matrix remain outstanding. The
     DEB/RPM/APK/Pacman core proofs and DEB/RPM/APK/Pacman AI-tools proofs
     intentionally do not require a real LLM server because this slice records
     shell commands directly and does not exercise LLM behavior.
@@ -622,6 +638,8 @@
     - scripts/verify-install-script-e2e.sh - Existing install-script container E2E entry point.
     - tests/native-linux-package-upgrade - Docker-backed DEB/RPM/APK/Pacman package-manager upgrade proofs.
     - tests/native-linux-package-upgrade/AI-Tools-Upgrade-Test-Design.md - Bounded design for the DEB/RPM/APK/Pacman AI-tools activation proofs and remaining work.
+    - packaging/portable/ah-launcher - Stable portable Linux launcher for side-by-side tarball roots.
+    - tests/portable-linux-upgrade - Docker-backed portable Linux tarball side-by-side activation proof.
     - tests/fleet-container-harness - Existing Docker and Incus harness pieces.
 
 *** Outstanding Tasks
@@ -636,7 +654,8 @@
     - [X] Add equivalent `agent-harbor-ai-tools` package-manager proof for APK/apk.
     - [X] Add equivalent `agent-harbor-ai-tools` package-manager proof for Pacman.
     - [ ] Add realistic multi-session AI-tool upgrade tests using only a mocked LLM server and real third-party ACP adapter behavior.
-    - [ ] Extend native activation coverage to AppImage and portable tarball flows, or explicitly move those package families to a later milestone before claiming M3 complete.
+    - [X] Add Linux portable tarball side-by-side activation coverage.
+    - [ ] Extend native activation coverage to AppImage, or explicitly move AppImage to a later milestone before claiming M3 complete.
 
 ** M4: Homebrew and macOS App Activation
    :PROPERTIES:
@@ -803,7 +822,7 @@
       status: completed
       evidence: `just test-native-linux-package-upgrade-matrix` writes evidence under `target/test-logs/native-linux-package-upgrade-matrix/<run-id>/`, including Docker metadata, effective Ubuntu/Fedora/Alpine/Arch image variables, one full stdout/stderr log per package proof, parsed subtest evidence directories, and `matrix-summary.json`.
     - test_name: linux_native_docker_package_upgrade_matrix_keeps_m6_scope_bounded
-      description: Documents that the Linux Docker matrix is only an implemented M6 slice and leaves Incus, prepared VM lease pools, macOS, Windows, real-adapter mocked-LLM sessions, AppImage/tarball, rollback fault injection, and full release gates outstanding.
+      description: Documents that the Linux Docker matrix is only an implemented M6 slice and leaves Incus, prepared VM lease pools, macOS, Windows, real-adapter mocked-LLM sessions, AppImage, broader portable release gates, rollback fault injection, and full release gates outstanding.
       status: completed
     - test_name: linux_native_docker_base_images_are_prepared_and_validated_separately
       description: Runs `just test-native-linux-package-base-images`, building maintained Agent Harbor Docker images for DEB/RPM/APK/Pacman guests, validating image labels/fingerprints and package-manager prerequisites, and writing an env file that maps all eight package matrix image variables to the prepared image tags.
@@ -860,7 +879,7 @@
     This Linux Docker matrix is deliberately not the full M6 package matrix.
     It does not add Incus base snapshots, prepared VM lease pools, macOS,
     Windows, real third-party adapter sessions with a mocked LLM server,
-    AppImage/tarball flows, rollback fault injection, or release-gate policy
+    AppImage flows, broader portable release gates, rollback fault injection, or release-gate policy
     enforcement. Those remain outstanding before M6 can be marked complete.
 
     The second implemented M6 slice keeps Docker base image preparation as a
@@ -878,7 +897,8 @@
     The Docker base-image slice is still not the full prepared-environment
     harness requested by M6. It does not add Incus snapshots, VM lease pools,
     restore-to-base-snapshot behavior, guest quarantine, macOS or Windows
-    prepared hosts, real-adapter mocked-LLM sessions, AppImage/tarball flows,
+    prepared hosts, real-adapter mocked-LLM sessions, AppImage flows,
+    broader portable release gates,
     rollback fault injection, or full release-gate enforcement. Those remain
     outstanding and are tracked below.
 
