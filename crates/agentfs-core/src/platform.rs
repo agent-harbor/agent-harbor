@@ -146,6 +146,14 @@ pub const O_NOFOLLOW: u32 = 0o0400000; // 0x20000
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub const O_NOFOLLOW: u32 = 0o0400000; // Default to Linux value
 
+/// Indicates the target is a directory.  On Linux this is part of
+/// fcntl.h (`O_DIRECTORY = 0200000` octal = 0x10000).  The Windows
+/// interpose shim sets it when the NT-API caller passed
+/// `FILE_DIRECTORY_FILE` in `CreateOptions`; the daemon then materialises
+/// the upper-layer entry as a directory (via `create_dir_all`) instead of
+/// a regular file.
+pub const O_DIRECTORY: u32 = 0o0200000; // 0x10000
+
 // =============================================================================
 // Directory Descriptor Flags (*at functions)
 // =============================================================================

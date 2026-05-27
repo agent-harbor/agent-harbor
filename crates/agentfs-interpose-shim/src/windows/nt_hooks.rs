@@ -262,9 +262,25 @@ pub(crate) fn nt_to_posix_flags(
     // we lose that semantic in the daemon-side open (it's a handle-based
     // hint that will need its own dispatch via SetInformationFile when
     // the handle-map work lands).
-    let _ = create_options & (FILE_DIRECTORY_FILE | FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE);
+    let _ = create_options & (FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE);
 
-    access | creation
+    // FILE_DIRECTORY_FILE: caller wants a directory.  Without this bit
+    // the daemon's `fd_open_windows_resolve` would materialise the upper-
+    // layer entry as a regular file (`std::fs::File::create`), so e.g.
+    // `git clone` creating `csources_v3/.git` would end up with a plain
+    // file named `.git` and every subsequent stat / readdir fails with
+    // EINVAL.  Pass this through as O_DIRECTORY so the daemon creates
+    // a real directory in the backstore.  Value matches Linux fcntl.h
+    // (0200000 octal = 0x10000) — kept in sync with
+    // `agentfs_core::platform::O_DIRECTORY`.
+    const O_DIRECTORY_LINUX: u32 = 0o0200000;
+    let directory_flag = if (create_options & FILE_DIRECTORY_FILE) != 0 {
+        O_DIRECTORY_LINUX
+    } else {
+        0
+    };
+
+    access | creation | directory_flag
 }
 
 /// Convert POSIX seconds+nsec → Windows FILETIME (100ns intervals since

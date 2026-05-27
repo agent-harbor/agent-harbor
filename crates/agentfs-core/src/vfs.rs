@@ -5480,16 +5480,27 @@ impl FsCore {
                         }
                         Err(_) => {
                             // Path doesn't exist in lower layer.  If O_CREAT
-                            // was requested, materialize an empty file in the
-                            // backstore AND register it in the VFS metadata
-                            // tree.  Without the register call subsequent
-                            // resolve_path() lookups (e.g. when a different
-                            // process opens the same path) return NotFound
-                            // and the daemon would respond with ENOENT even
-                            // though the file is sitting in the backstore.
+                            // was requested, materialize the upper-layer
+                            // entry in the backstore AND register it in the
+                            // VFS metadata tree.  Without the register call
+                            // subsequent resolve_path() lookups (e.g. when a
+                            // different process opens the same path) return
+                            // NotFound and the daemon would respond with
+                            // ENOENT even though the file is sitting in
+                            // the backstore.
                             if create {
-                                std::fs::File::create(&upper_path).map_err(FsError::Io)?;
-                                let new_attrs = synthesize_new_file_attrs();
+                                let want_dir = (flags & platform::O_DIRECTORY) != 0;
+                                if want_dir {
+                                    std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                                } else {
+                                    std::fs::File::create(&upper_path).map_err(FsError::Io)?;
+                                }
+                                let mut new_attrs = synthesize_new_file_attrs();
+                                new_attrs.is_dir = want_dir;
+                                if want_dir {
+                                    new_attrs.mode_bits = 0o755;
+                                    new_attrs.nlink = 2;
+                                }
                                 let _ = self.register_fd_copyup_node(
                                     &pid_struct,
                                     path,
@@ -5503,8 +5514,18 @@ impl FsCore {
                         }
                     }
                 } else if create {
-                    std::fs::File::create(&upper_path).map_err(FsError::Io)?;
-                    let new_attrs = synthesize_new_file_attrs();
+                    let want_dir = (flags & platform::O_DIRECTORY) != 0;
+                    if want_dir {
+                        std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                    } else {
+                        std::fs::File::create(&upper_path).map_err(FsError::Io)?;
+                    }
+                    let mut new_attrs = synthesize_new_file_attrs();
+                    new_attrs.is_dir = want_dir;
+                    if want_dir {
+                        new_attrs.mode_bits = 0o755;
+                        new_attrs.nlink = 2;
+                    }
                     let _ = self.register_fd_copyup_node(
                         &pid_struct,
                         path,
@@ -8879,6 +8900,28 @@ impl FsCore {
 
     fn sanitize_mode_change(&self, pid: &PID, node: &Node, requested: u32) -> FsResult<u32> {
         let mut mode = requested & 0o7777;
+
+        // Directories MUST keep execute (search) bits set, otherwise the
+        // directory becomes unlistable / un-traversable.  Win32 file-API
+        // callers (notably MSYS2 / Cygwin git) translate `chmod 0644` for
+        // a regular file's permissions to chmod on the file's parent
+        // directory on certain edge cases — and on Windows the underlying
+        // ACL semantics make the request meaningless anyway.  Preserve
+        // the directory's prior X bits by OR-ing the existing X bits
+        // back in.  This matches typical POSIX behaviour where directories
+        // retain their search bits across most chmod operations.
+        if matches!(node.kind, NodeKind::Directory { .. }) {
+            let existing_x = node.mode & 0o0111;
+            if existing_x != 0 {
+                mode |= existing_x;
+            } else {
+                // First-time chmod on a newly-registered directory without
+                // X bits; grant the standard 0o755 fallback so subsequent
+                // listdir / opendir succeed.
+                mode |= 0o0111;
+            }
+        }
+
         if !self.config.security.enforce_posix_permissions {
             return Ok(mode);
         }

@@ -4377,8 +4377,18 @@ fn send_response(stream: &mut impl Write, response: &Response) {
     let mut buf = Vec::with_capacity(4 + encoded.len());
     buf.extend_from_slice(&len_bytes);
     buf.extend_from_slice(&encoded);
-    let _ = stream.write_all(&buf);
-    let _ = stream.flush();
+    if let Err(e) = stream.write_all(&buf) {
+        tracing::warn!(
+            component = COMPONENT,
+            "send_response write_all failed (len={}, encoded={}): {}",
+            buf.len(),
+            encoded.len(),
+            e
+        );
+    }
+    if let Err(e) = stream.flush() {
+        tracing::warn!(component = COMPONENT, "send_response flush failed: {}", e);
+    }
 }
 
 /// Send an FdOpen response with the actual file descriptor via SCM_RIGHTS.
