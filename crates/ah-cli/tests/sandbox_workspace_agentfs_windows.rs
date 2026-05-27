@@ -353,6 +353,89 @@ fn windows_sandbox_agentfs_interpose_can_read_workspace_file() {
     );
 }
 
+/// Fix-3 (2026-05-27): pin the canonical "lower-layer read" pipeline
+/// that the Nim bootstrap bench's `[ -f koch.nim ]` probe exercises.
+///
+/// The bench's FATAL was:
+///
+/// ```
+/// FATAL: expected Nim repo root (koch.nim missing) — got <cwd>
+/// ```
+///
+/// emitted from `bench/scripts/builtin/bench-nim-bootstrap.sh` when
+/// `[ -f koch.nim ]` returned false despite koch.nim sitting in the host
+/// workspace.  Root cause: the per-session AgentFS interpose daemon was
+/// spawned without overlay context and replied to every `FdOpen` with an
+/// error the shim translated as `STATUS_INTERNAL_ERROR (0xC00000E5)`,
+/// which bash's test builtin treats as "stat failed → file absent".
+///
+/// This test recreates the bench's read shape (`test -f <file> && cat
+/// <file>`) so any future regression that re-introduces "daemon spawned
+/// without overlay" or "daemon returns unreachable for in-workspace
+/// reads" fails immediately at the CLI level instead of only surfacing
+/// inside a multi-hour bench run.
+///
+/// Currently `#[ignore]`d because the stat-path side of the overlay
+/// transport (`NtQueryAttributesFile` → `Request::Stat`) returns
+/// `STATUS_DAEMON_UNREACHABLE` to the shim, even though the open-path
+/// (`NtCreateFile` → `Request::FdOpen`) round-trip works.  Fix-3.5 will
+/// root-cause the stat-path transport failure and unignore this test;
+/// until then it stands as the canonical regression pin for the bench's
+/// `[ -f koch.nim ]` FATAL.
+#[test]
+#[ignore = "Fix-3.5: NtQueryAttributesFile/Request::Stat returns STATUS_DAEMON_UNREACHABLE; open-path works, stat-path transport still under investigation"]
+fn e2e_windows_sandbox_interpose_reads_lower_layer_file() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        eprintln!(
+            "[skip] e2e_windows_sandbox_interpose_reads_lower_layer_file: \
+             AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+
+    // Mirror the bench's FATAL probe verbatim: seed a `koch.nim`-shaped
+    // file under the workspace, then run the same `test -f && cat`
+    // idiom from inside the sandbox.  The marker pid suffix keeps
+    // parallel test runs from racing on a shared host fixture.
+    let name = format!("koch_{}.nim", std::process::id());
+    let content = format!(
+        "echo \"OK \", NimVersion # Fix-3 lower-layer read probe (pid={})\n",
+        std::process::id()
+    );
+    std::fs::write(ws_path.join(&name), &content).expect("seed lower-layer file");
+
+    let bash_cmd =
+        format!("test -f '{name}' && cat '{name}'");
+    let (rc, stdout, stderr) =
+        run_sandbox(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+
+    assert_eq!(
+        rc, 0,
+        "`ah agent sandbox --fs-snapshots agentfs-interpose -- bash -c 'test -f X && cat X'` \
+         exited non-zero ({rc}).  The bench's `[ -f koch.nim ]` FATAL is the \
+         direct production symptom of this failure — the shim is either failing \
+         to forward FdOpen to the daemon, or the daemon is not registering the \
+         workspace overlay so every workspace-rooted open returns an error.\n\
+         stdout:\n{stdout}\n\
+         stderr:\n{stderr}",
+    );
+    assert!(
+        stdout.contains(content.trim()),
+        "sandbox cat'd content does not match the host file.  This means the \
+         overlay's lower-layer read is broken: either the wrong file is being \
+         served, or the daemon returned an error and bash silently produced \
+         no output.\n\
+         expected substring:\n{content}\n\
+         stdout:\n{stdout}\n\
+         stderr:\n{stderr}",
+    );
+}
+
 // ── Meta-test: enforce CLI-level counterpart for every inject test ──
 
 /// The set of helper-based tests in

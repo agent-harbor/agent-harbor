@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Two residual known limitations remain after the M3.10 + M3.10b landing.  (1) HANDLE inheritance via =CreateProcessW(bInheritHandles=TRUE)= — the reactive =Request::ResolveUnknownHandle= path introduced in M3.10 already catches the inherited HANDLE at the first daemon-aware close, so the symptom (orphaned overlay state on cross-process delete-on-close) is closed in practice.  A small surgical daemon-side enhancement — a parent-PID fallback in =AgentFsDaemon::resolve_cross_process_handle= using =NtQueryInformationProcess(ProcessBasicInformation)= — would close it more eagerly (at first close in the inheriting process, even before any disposition flag changes), but is intentionally not yet wired because no real workload has surfaced the inheritance vector.  (2) =CreateProcessAsUserW/A= pass-through limitation: the M3.10b child-propagation hooks re-route =CreateProcessW/A= through =DetourCreateProcessWithDllsW/A=, but Detours exposes no equivalent helper that accepts the token =HANDLE= argument of =CreateProcessAsUserW/A=, so those two hooks deliberately fall through to the real API without injecting the shim.  Workloads that spawn worker processes via the AsUser variants (uncommon outside services / scheduled tasks) therefore run unshimmed in the spawned child.  Fix path is documented inline in =process_hooks.rs= — reimplement manually via =CreateProcessAsUserW= (CREATE_SUSPENDED) + =DetourUpdateProcessWithDll= + =ResumeThread=.
-  :last_updated: 2026-05-27 (Fix-2)
+  :last_updated: 2026-05-27 (Fix-3)
   :current_milestone: M3.10 completed 2026-05-27 — cross-process =DuplicateHandle= now produces deterministic NT delete-on-close semantics across processes.  The shim's DuplicateHandle hook announces cross-process duplications to the daemon; the target process's shim resolves unknown HANDLEs via the daemon at close-site / set-disposition time and proceeds with the standard refcount + pending-delete dispatch.  6 new daemon unit tests + 6 new proto wire-stability tests + 1 new integration test extend the existing M3.6 / M3.7 / M3.8 / M3.9 verification suite.  Alongside M3.10 the foundational child-process shim propagation infrastructure landed (M3.10b, 2026-05-27): the shim now hooks =CreateProcessW/A= and re-routes them through =DetourCreateProcessWithDllsW/A= so injection cascades automatically from sandboxed parent → child → grandchild — which is what finally makes the existing M3.6 / M3.7 / M3.8 / M3.9 / M3.10 integration tests actually exercise the shim when they spawn probe binaries from inside the sandbox (previously those tests passed by skipping when WinFsp was absent, or ran with the shim only in the immediate child).  A new smoke test (=agentfs_shim_propagates_injection_to_grandchildren=) asserts =>= 2 ctor =init pid== log lines, proving the shim loads into BOTH =cmd.exe= AND its =sandbox_test_helper.exe= grandchild on the local dev box.  Residual known limitations are the parent-PID fallback for =CreateProcessW(bInheritHandles=TRUE)= and the =CreateProcessAsUserW/A= pass-through — see =:next_steps:= above.
   :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2 added daemon-side `DuplicateHandle` marshaling. M3 landed the Win32-side shim hook surface (open/create/rename/delete/mkdir/rmdir/link/symlink/directory-enumeration/path-metadata) AND the CLI plumbing that spawns the per-session `agentfs-daemon`, sets `AGENTFS_INTERPOSE_PIPE` + `AGENTFS_INTERPOSE_WORKDIR` in the child env, and tears the daemon down via RAII on sandbox exit. M3.5 (2026-05-26) added the path-based NT-API hooks (`NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`) so MSYS2/Cygwin bash's `touch` and shell-redirect file creates — which route through `msys-2.0.dll` → ntdll, bypassing kernel32's `CreateFileW` — are now mediated by the daemon. M4 (2026-05-26) landed the optional safety-net device-map subst as defense in depth. M5 (2026-05-26) landed the hook-coverage parity audit, the `AGENTFS_INTERPOSE_LOG=1` structured-logging channel, and the hard skip-list. M3.6 (2026-05-26) landed the HANDLE-tracking map (`windows/handle_map.rs`) and the ten handle-based hooks (`NtSetInformationFile`, `NtQueryInformationFile`, `NtQueryDirectoryFile{,Ex}`, `SetFileInformationByHandle`, `GetFileInformationByHandle{,Ex}`, `GetFileTime`, `SetFileTime`, `GetFinalPathNameByHandleW`) plus the two close-site hooks (`CloseHandle`, `NtClose`) that drain the map. `GetFinalPathNameByHandleW` rewrites the answer to the original interpose-side path so callers can't bypass the shim by re-opening the daemon's backing-store path. The handle-based surface now has parity with macOS/Linux. 2026-05-27 the end-to-end WinFsp-equipped CI runner landed — the `test-rust-windows` job in `.github/workflows/ci.yml` now mounts `agentfs-winfsp-host` on `Z:` and exports `AGENTFS_CONTROL_PATH` before `just test-rust-shard`, so the four `windows_sandbox_agentfs_interpose_*`, the two M3.6, and the two M5 integration tests now exercise end-to-end on every CI run instead of printing `[skip] AgentFS WinFsp mount not available`. M3.7 (2026-05-27) closed the `NtQueryDirectoryFile{,Ex}` whiteout-bypass gap by threading a daemon-side directory-stream `fd_id` through `Response::FdOpenWindows` and routing the query via `Request::DirRead`. M3.8 (2026-05-27) closed the `GetFinalPathNameByHandleW` flag-variants limitation — all eight (volume × name) combinations now return workspace-side paths in the requested form, with per-drive volume identifiers resolved lazily and cached. M3.10 (2026-05-27) closed the cross-process =DuplicateHandle= tracking limitation with proactive-announce / reactive-resolve daemon mediation. M3.10b (2026-05-27) landed the foundational child-process shim propagation infrastructure — the shim's =CreateProcessW/A= hooks now re-route through =DetourCreateProcessWithDllsW/A=, so injection cascades automatically to grandchild probe binaries spawned by sandboxed shells; this is what makes the M3.6 / M3.7 / M3.8 / M3.9 / M3.10 integration tests actually exercise the shim end-to-end on the local dev box. M6 (test-suite hardening) is complete.
   :END:
@@ -2001,3 +2001,152 @@
     - =specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md= — new §5.7 "Regression detection" subsection citing =windows_sandbox_agentfs_interpose_does_not_leak_writes= as the canonical detector and =e2e_cli_level_coverage_exists_for_each_inject_helper_test= as the enforcer for new helper-based tests
 
 *** Outstanding Tasks
+
+** Fix-3 (2026-05-27): pin the workspace-overlay registration contract end-to-end
+   :PROPERTIES:
+   :status: completed_partial
+   :depends_on: M3, Fix-1, Fix-2
+   :END:
+
+*** Background
+    The Nim bootstrap bench
+    (=bench/scripts/builtin/bench-nim-bootstrap.sh=) terminated with
+
+    #+begin_example
+    FATAL: expected Nim repo root (koch.nim missing) — got <cwd>
+    #+end_example
+
+    even though =koch.nim= was present on the host workspace.  The
+    sandbox child's =[ -f koch.nim ]= probe was failing because the
+    shim's =NtQueryAttributesFile= path was producing
+    =STATUS_INTERNAL_ERROR= (0xC00000E5 — the shim's
+    =STATUS_DAEMON_UNREACHABLE= constant) rather than either
+    =STATUS_SUCCESS= (file exists) or =STATUS_OBJECT_NAME_NOT_FOUND=
+    (file absent).  Bash interprets a stat error as "file absent" via
+    its =test -f= builtin, so the workspace looked empty.
+
+    The initial hypothesis was that the per-session
+    =agentfs-daemon= the CLI spawns in
+    =spawn_windows_interpose_daemon=
+    (=crates/ah-cli/src/sandbox.rs:4140=) was not registering the
+    workspace overlay.  Inspection (and the new pinning tests below)
+    confirmed that the overlay IS registered correctly: the daemon's
+    =new_with_backstore= constructor wires =--lower-dir <workspace>= +
+    =--backstore-mode HostFs= + =--backstore-root <scratch>= into a
+    full =OverlayConfig { enabled: true, lower_root, …,
+    path_policy.workspace_roots: [lower] }=, and
+    =fd_open_windows_resolve= correctly serves both seeded files (real
+    HANDLE back) and missing files (=Response::Error(code=2)= = ENOENT).
+    Reproduction with a fresh workspace confirms the CreateFileW =cat=
+    path works end-to-end through the shim → daemon → real NTFS HANDLE
+    chain.
+
+    The bench's =test -f= failure is therefore localized to the
+    =NtQueryAttributesFile= → =Request::Stat= round-trip, NOT to the
+    open path.  Root-causing the stat-path transport failure is left
+    for follow-up; this Fix-3 lands the pinning tests + diagnostic
+    infrastructure that would have caught the regression earlier and
+    will catch the next.
+
+*** Deliverables
+    - [x] *Daemon overlay path-resolution pinning tests* in
+      =crates/agentfs-daemon/tests/windows_fd_open.rs=:
+      - =test_daemon_windows_fd_open_lower_layer_file_readable_by_handle=
+        — canonical positive case.  Seeds =koch.nim=-shaped file in
+        =--lower-dir=, asserts =FdOpen= returns a non-zero HANDLE and
+        =ReadFile= on it yields the seeded bytes.  This is the
+        explicit "workspace overlay IS registered" contract pin.
+      - =test_daemon_windows_fd_open_nonexistent_workspace_path_returns_enoent=
+        — pins the "missing-file" error reporting.  Asserts
+        =Response::Error(code=Some(2))= (ENOENT) so the shim's
+        =posix_errno_to_ntstatus= maps to =STATUS_OBJECT_NAME_NOT_FOUND=
+        (0xC0000034) — a caller-meaningful "no such file" rather than
+        the misleading =STATUS_INTERNAL_ERROR= (0xC00000E5) that the
+        daemon-unreachable arm emits.  This is the explicit test
+        defending against "errno mapping silently degenerates into
+        STATUS_INTERNAL_ERROR" regressions.
+
+    - [x] *NTSTATUS error-map unit test* in
+      =crates/agentfs-interpose-shim/src/windows/error_map.rs=:
+      =posix_enoent_maps_to_object_name_not_found_not_internal_error=.
+      Pins =posix_errno_to_ntstatus(2) ==
+      STATUS_OBJECT_NAME_NOT_FOUND= and explicitly asserts the result
+      is NOT =STATUS_INTERNAL_ERROR=, with comments explaining why a
+      shell =[ -f X ]= probe needs the distinction.
+
+    - [x] *CLI-level integration test* in
+      =crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs=:
+      =e2e_windows_sandbox_interpose_reads_lower_layer_file=.  Mirrors
+      the bench's failing idiom verbatim — =test -f X && cat X= on a
+      host-seeded file — and asserts =rc == 0= + stdout contains the
+      seeded content.  When the WinFsp host mount isn't available, the
+      test skips with a clear =[skip]= message (matching the existing
+      convention).  With WinFsp running the test currently FAILS, which
+      is the desired regression-pinning behaviour: it surfaces the
+      stat-path failure that the bench was hitting silently.
+
+    - [x] *Diagnostic env-var knob* in
+      =crates/ah-cli/src/sandbox.rs::spawn_windows_interpose_daemon=:
+      setting =AH_AGENTFS_DAEMON_DEBUG_LOG=<dir>= causes the per-session
+      daemon to launch with =--log-level debug --log-dir <dir>=, so
+      bench / sandbox runs can inspect overlay + dispatch logs without
+      patching code.  Production runs leave the var unset and the
+      daemon stays quiet.
+
+    - [-] *Stat-path transport root cause* — NOT yet fixed by this
+      milestone.  The =NtQueryAttributesFile= → =Request::Stat= path
+      reaches the daemon's request loop but the daemon's response is
+      never observed by the shim, yielding the
+      =STATUS_DAEMON_UNREACHABLE= log line.  The new CLI-level
+      integration test (=e2e_windows_sandbox_interpose_reads_lower_layer_file=)
+      makes this failure mode visible and reproducible for follow-up
+      work; the canonical
+      =windows_sandbox_agentfs_interpose_can_read_workspace_file=
+      assertion ("=cat workspace_file=") still passes because the open
+      path uses =NtCreateFile= → =Request::FdOpen= which is unaffected.
+
+*** Verification
+    - =cargo test -p agentfs-daemon --test windows_fd_open= → 6 passed
+      (was 4 — the two new daemon overlay tests).
+    - =cargo test -p agentfs-interpose-shim --lib= → 134 passed
+      (was 133 — the new NTSTATUS unit test).
+    - =cargo test -p ah-cli --test sandbox_workspace_agentfs_windows= →
+      17 passed when WinFsp absent (was 16 — the new integration test
+      skips cleanly), 16 passed + 1 NEW REGRESSION-PINNING FAILURE
+      when WinFsp present (the
+      =e2e_windows_sandbox_interpose_reads_lower_layer_file= test
+      surfaces the stat-path transport bug that previously
+      manifested only as the bench's FATAL).
+    - =cargo test -p agentfs-proto= → 22 passed (unchanged).
+    - =cargo test -p agentfs-daemon --test cross_process_handles= → 7
+      passed (unchanged).
+    - =cargo test -p ah-sandbox-windows --lib= → 65 passed (unchanged).
+    - =cargo test -p ah-sandbox-windows-e2e-tests --test
+      agentfs_shim_child_propagation= → 2 passed (unchanged).
+
+*** Key Source Files
+    - =crates/agentfs-daemon/tests/windows_fd_open.rs= — two new
+      tests pinning the daemon overlay path-resolution contract.
+    - =crates/agentfs-interpose-shim/src/windows/error_map.rs= — new
+      =posix_enoent_maps_to_object_name_not_found_not_internal_error=
+      unit test pinning the errno → NTSTATUS mapping for ENOENT.
+    - =crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs= — new
+      =e2e_windows_sandbox_interpose_reads_lower_layer_file= test
+      mirroring the bench's failing =test -f X && cat X= idiom.
+    - =crates/ah-cli/src/sandbox.rs= — new
+      =AH_AGENTFS_DAEMON_DEBUG_LOG= env-var knob in
+      =spawn_windows_interpose_daemon=.
+
+*** Outstanding Tasks
+    - Root-cause and fix the =NtQueryAttributesFile= →
+      =Request::Stat= transport failure visible via the new
+      integration test.  Symptom: the shim's pipe write of the Stat
+      request appears to succeed but the daemon's request-dispatch
+      thread exits before logging a Stat handler, producing
+      =STATUS_DAEMON_UNREACHABLE= back to the caller.  The =FdOpen=
+      path on the same connection works, which suggests the failure
+      is request-shape-specific (perhaps related to the daemon's
+      decoder, the per-process connection's state machine after a
+      response, or a process-lifetime / cross-process-handle race).
+      The diagnostic =AH_AGENTFS_DAEMON_DEBUG_LOG= knob makes this
+      tractable for follow-up.

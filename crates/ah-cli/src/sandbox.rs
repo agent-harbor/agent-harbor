@@ -4187,8 +4187,17 @@ fn spawn_windows_interpose_daemon(
         .arg("--backstore-mode")
         .arg("HostFs")
         .arg("--backstore-root")
-        .arg(backstore_root)
-        .stdout(std::process::Stdio::null())
+        .arg(backstore_root);
+    // When AH_AGENTFS_DAEMON_DEBUG_LOG is set to a directory path, enable
+    // verbose daemon logging into that directory.  This is a diagnostic-only
+    // knob — production runs leave it unset and the daemon stays quiet.
+    if let Ok(log_dir) = std::env::var("AH_AGENTFS_DAEMON_DEBUG_LOG") {
+        cmd.arg("--log-level")
+            .arg("debug")
+            .arg("--log-dir")
+            .arg(log_dir);
+    }
+    cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
 
     let mut child = cmd.spawn().with_context(|| {

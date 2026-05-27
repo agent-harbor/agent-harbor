@@ -198,4 +198,32 @@ mod tests {
         assert_eq!(posix_errno_to_ntstatus(9999), STATUS_UNSUCCESSFUL);
         assert_ne!(posix_errno_to_ntstatus(9999), STATUS_SUCCESS);
     }
+
+    /// Fix-3 (2026-05-27): the "file not found in overlay" path MUST map
+    /// to a caller-meaningful "no such file" NTSTATUS, not the misleading
+    /// STATUS_INTERNAL_ERROR (0xC00000E5) used by the daemon-unreachable
+    /// arm.  Bench shell probes like `[ -f koch.nim ]` rely on the
+    /// distinction: STATUS_OBJECT_NAME_NOT_FOUND lets the test expression
+    /// evaluate to false (no koch.nim), while STATUS_INTERNAL_ERROR is
+    /// interpreted as an actual system fault and surfaces as a FATAL
+    /// terminating the build script.
+    #[test]
+    fn posix_enoent_maps_to_object_name_not_found_not_internal_error() {
+        let mapped = posix_errno_to_ntstatus(2);
+        assert_eq!(
+            mapped, STATUS_OBJECT_NAME_NOT_FOUND,
+            "ENOENT (POSIX 2) must map to STATUS_OBJECT_NAME_NOT_FOUND \
+             (0xC0000034), not STATUS_INTERNAL_ERROR (0xC00000E5). \
+             A `[ -f workspace_file ]` shell probe in a sandboxed child \
+             relies on this so a genuine 'no such file' answer flows back \
+             cleanly through bash's test builtin."
+        );
+        assert_ne!(
+            mapped, STATUS_INTERNAL_ERROR,
+            "ENOENT must never alias STATUS_INTERNAL_ERROR — the latter \
+             is reserved for `STATUS_DAEMON_UNREACHABLE` (transport \
+             failure) and conflating the two makes 'file not found' \
+             debug as if the daemon were down."
+        );
+    }
 }

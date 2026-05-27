@@ -625,3 +625,175 @@ fn test_daemon_windows_fd_open_directory_returns_nonzero_fd_id() {
         other => panic!("expected FdOpenWindows, got {:?}", other),
     }
 }
+
+/// Fix-3 (2026-05-27): an FdOpen for a workspace path that does NOT exist
+/// (neither in upper nor lower) AND was NOT opened with O_CREAT must return
+/// a structured `Response::Error` whose POSIX errno is ENOENT (2).  The
+/// shim translates that to NTSTATUS via `posix_errno_to_ntstatus`, which
+/// maps errno=2 → STATUS_OBJECT_NAME_NOT_FOUND (0xC0000034) — a
+/// caller-meaningful "no such file" rather than the misleading
+/// STATUS_INTERNAL_ERROR (0xC00000E5) the shim emits when the daemon is
+/// unreachable.
+///
+/// This pins the read-side error reporting contract: a bench / sandbox child
+/// that probes for an unrelated file with `[ -f maybefile ]` must get a
+/// real "not found" answer back through the shim, not a transport-level
+/// "daemon unreachable" that would terminate the script.
+#[test]
+fn test_daemon_windows_fd_open_nonexistent_workspace_path_returns_enoent() {
+    let daemon_bin = match try_daemon_binary() {
+        Some(p) => p,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_nonexistent_workspace_path_returns_enoent",
+                "agentfs-daemon binary not found (build with `just build-rust-test-binaries`)",
+            );
+            return;
+        }
+    };
+
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    // Deliberately do NOT seed the file we'll probe — exercising the
+    // "lower stat returns NotFound, no O_CREAT, return ENOENT" branch of
+    // `fd_open_windows_resolve`.
+
+    let (_daemon, pipe_path) = match start_daemon(&daemon_bin, lower.path(), backstore.path()) {
+        Some(d) => d,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_nonexistent_workspace_path_returns_enoent",
+                "agentfs-daemon failed to start within the timeout",
+            );
+            return;
+        }
+    };
+
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(
+                "test_daemon_windows_fd_open_nonexistent_workspace_path_returns_enoent",
+                &format!("handshake failed: {}", e),
+            );
+            return;
+        }
+    };
+
+    let absent = lower.path().join("definitely_does_not_exist.txt");
+    let path_for_request = absent.to_string_lossy().to_string();
+    let response = send_fd_open(&mut stream, &path_for_request, o::O_RDONLY, 0)
+        .expect("FdOpen request should round-trip");
+
+    match response {
+        Response::Error(err) => {
+            assert_eq!(
+                err.code,
+                Some(2u32),
+                "FdOpen on a missing workspace file must report ENOENT (POSIX errno 2). \
+                 The shim's `posix_errno_to_ntstatus(2)` then maps to \
+                 STATUS_OBJECT_NAME_NOT_FOUND (0xC0000034), so a caller's \
+                 `if [ -f x ]; then …; fi` gets a meaningful 'not found' answer \
+                 rather than the misleading STATUS_INTERNAL_ERROR (0xC00000E5). \
+                 Got code={:?} msg={}",
+                err.code,
+                String::from_utf8_lossy(&err.error)
+            );
+        }
+        Response::FdOpenWindows(_) => panic!(
+            "daemon issued a HANDLE for a non-existent workspace path (no O_CREAT). \
+             The overlay's lower-stat branch must surface NotFound through \
+             `Response::Error(code=2)`, not silently materialize the file."
+        ),
+        other => panic!("expected Error response, got {:?}", other),
+    }
+}
+
+/// Companion to the ENOENT test: read-then-success path.  Pins the
+/// "workspace overlay is configured" contract: when the CLI passes
+/// `--lower-dir <workspace>`, the daemon's resolver must find a file
+/// seeded in that lower layer and return a usable HANDLE whose contents
+/// match the lower-layer bytes.  This is the canonical
+/// `[ -f koch.nim ] && cat koch.nim` shape from the Nim bootstrap bench.
+#[test]
+fn test_daemon_windows_fd_open_lower_layer_file_readable_by_handle() {
+    let daemon_bin = match try_daemon_binary() {
+        Some(p) => p,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_lower_layer_file_readable_by_handle",
+                "agentfs-daemon binary not found (build with `just build-rust-test-binaries`)",
+            );
+            return;
+        }
+    };
+
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    let seeded = lower.path().join("koch.nim");
+    let content = b"# koch.nim probe content (Fix-3 read-path pin)\n";
+    std::fs::write(&seeded, content).expect("seed lower-layer file");
+
+    let (_daemon, pipe_path) = match start_daemon(&daemon_bin, lower.path(), backstore.path()) {
+        Some(d) => d,
+        None => {
+            skip(
+                "test_daemon_windows_fd_open_lower_layer_file_readable_by_handle",
+                "agentfs-daemon failed to start within the timeout",
+            );
+            return;
+        }
+    };
+
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(
+                "test_daemon_windows_fd_open_lower_layer_file_readable_by_handle",
+                &format!("handshake failed: {}", e),
+            );
+            return;
+        }
+    };
+
+    let response = send_fd_open(
+        &mut stream,
+        &seeded.to_string_lossy(),
+        o::O_RDONLY,
+        0,
+    )
+    .expect("FdOpen request should round-trip");
+
+    match response {
+        Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id }) => {
+            assert!(
+                handle != 0,
+                "lower-layer file FdOpen returned NULL HANDLE — the daemon's \
+                 overlay resolver failed to materialize the lower-layer file \
+                 into a backstore HANDLE.  This is the canonical 'workspace \
+                 overlay registered' contract: `--lower-dir <X>` MUST cause \
+                 the daemon to expose files under X for reading."
+            );
+            assert_eq!(
+                fd_id, 0,
+                "regular-file FdOpenWindows must set fd_id = 0 (directory-only field)"
+            );
+            let read_back = read_handle_to_end(handle)
+                .expect("ReadFile on lower-layer HANDLE should succeed");
+            assert_eq!(
+                read_back, content,
+                "Bytes read from the daemon-supplied HANDLE must match the \
+                 seeded lower-layer content.  Mismatch implies the overlay \
+                 served a different file (upper-layer artifact, wrong path \
+                 mapping, etc.)."
+            );
+        }
+        Response::Error(e) => panic!(
+            "FdOpen on a seeded lower-layer file returned Error: code={:?} msg={}. \
+             This is the 'workspace overlay not registered' regression Fix-3 prevents.",
+            e.code,
+            String::from_utf8_lossy(&e.error)
+        ),
+        other => panic!("expected FdOpenWindows, got {:?}", other),
+    }
+}
