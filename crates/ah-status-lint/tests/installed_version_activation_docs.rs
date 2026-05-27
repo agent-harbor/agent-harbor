@@ -877,6 +877,38 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let apk_ai_tools_rollback = m6_verifications
+        .get("container_native_linux_apk_ai_tools_rollback_upgrade_preserves_installed_version")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the APK/apk AI-tools package-manager rollback proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        apk_ai_tools_rollback.status,
+        "completed",
+        "APK/apk AI-tools rollback proof must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`agent-harbor-ai-tools`",
+        "deterministic shell payload fixtures",
+        "`/usr/bin/codex --hold ...`",
+        "apk strips `AH_DAEMON_UPGRADE_FAULT=before-adoption`",
+        "stale dead-pid runner live reference",
+        "`apk fix --reinstall`",
+        "new post-failure `/usr/bin/codex` invocation",
+        "cleanup refuses N until old AI-tool runners exit",
+    ] {
+        assert!(
+            apk_ai_tools_rollback.description.contains(term),
+            "APK/apk AI-tools rollback proof must mention `{term}`; description={:?}; {}",
+            apk_ai_tools_rollback.description,
+            log.failure_hint()
+        );
+    }
+
     let pacman_rollback = m6_verifications
         .get("container_native_linux_pacman_rollback_upgrade_preserves_old_generation")
         .unwrap_or_else(|| {
@@ -948,9 +980,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "AppImage",
             "rollback",
             "full release gates",
-            "remaining APK/Pacman AI-tools rollback package-manager fault injection",
+            "remaining Pacman AI-tools rollback package-manager fault injection",
             "Decoded real third-party adapter session events with mocked LLM",
-            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, APK/Pacman AI-tools rollback package-manager fault injection, or full release gates",
+            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage, Pacman AI-tools rollback package-manager fault injection, or full release gates",
         ],
         &log,
     );

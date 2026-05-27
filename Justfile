@@ -559,6 +559,10 @@ test-native-linux-apk-rollback-upgrade:
 test-native-linux-apk-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-apk-ai-tools-upgrade-test.sh
 
+# Run the Docker-backed APK/apk rollback fault-injection proof for native AI tools.
+test-native-linux-apk-ai-tools-rollback-upgrade:
+    ./tests/native-linux-package-upgrade/run-apk-ai-tools-rollback-upgrade-test.sh
+
 # Run the Docker-backed Pacman package-manager upgrade proof for M3.
 test-native-linux-pacman-upgrade:
     ./tests/native-linux-package-upgrade/run-pacman-upgrade-test.sh
