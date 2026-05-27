@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof plus M3 APK/Pacman/AppImage/tarball and full M6 package matrix remain outstanding; the local Linux nFPM hook/launcher slice and Docker-backed DEB/RPM upgrade proofs are implemented.
+  :next_steps: M2 Darwin runtime proof plus M3 Pacman/AppImage/tarball and full M6 package matrix remain outstanding; the local Linux nFPM hook/launcher slice and Docker-backed DEB/RPM/APK upgrade proofs are implemented.
   :last_updated: 2026-05-27
   :current_milestone: M3 (Linux-verifiable slice in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, and DEB/RPM upgrades now have Docker-backed apt/dpkg and dnf/rpm proofs using real nFPM packages and live packaged runners.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, and DEB/RPM/APK upgrades now have Docker-backed apt/dpkg, dnf/rpm, and apk proofs using real nFPM packages and live packaged runners.
   :END:
 
 * Introduction
@@ -437,7 +437,7 @@
     - [X] Update nFPM lifecycle hooks to distinguish upgrade from final removal for local DEB/RPM/APK/Arch hook semantics.
     - [X] Ensure `ah-fs-snapshots-daemon` nFPM upgrade hooks do not stop or restart live services or runners in the local hook simulator.
     - [X] Add cleanup commands that refuse live versions and print blocking references.
-    - [ ] Add container-backed package-manager tests for dpkg, rpm, apk, and pacman packages. DEB/dpkg and RPM/dnf are implemented; APK/Pacman remain outstanding.
+    - [ ] Add container-backed package-manager tests for dpkg, rpm, apk, and pacman packages. DEB/dpkg, RPM/dnf, and APK/apk are implemented; Pacman remains outstanding.
 
 *** Verification
     - test_name: native_linux_postinstall_stages_and_activates_installed_version
@@ -484,8 +484,12 @@
       description: Builds real `agent-harbor-fs` and `agent-harbor-cli` RPM packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable Nix binaries; installs and upgrades them with dnf/rpm in a Fedora-family container; verifies live sessions survive by keeping an old packaged `ah agent record` runner live on N, advancing current metadata and daemon handoff to N+1, starting a new packaged runner on N+1, refusing cleanup while the old runner is live, then removing N after the old runner exits.
       status: completed
       evidence: `just test-native-linux-rpm-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-rpm-upgrade/<run-id>/`, including package build logs, dnf/rpm logs, runner manifests, `/proc/<pid>/exe` captures, daemon PID evidence, cleanup refusal/success logs, live-reference snapshots, and `assertions.json`.
-    - test_name: container_native_linux_apk_and_pacman_upgrade_hooks_are_safe
-      description: Runs Alpine and Arch container upgrades and verifies upgrade hooks activate N+1 without stopping live daemon or runner processes.
+    - test_name: container_native_linux_apk_upgrade_preserves_live_sessions
+      description: Builds real `agent-harbor-fs` and `agent-harbor-cli` APK packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable Nix binaries; installs and upgrades them with apk in an Alpine container; verifies live sessions survive by keeping an old packaged `ah agent record` runner live on N, advancing current metadata and daemon handoff to N+1, starting a new packaged runner on N+1, refusing cleanup while the old runner is live, then removing N after the old runner exits.
+      status: completed
+      evidence: `just test-native-linux-apk-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-apk-upgrade/<run-id>/`, including package build logs, apk logs, runner manifests, `/proc/<pid>/exe` captures, daemon PID evidence, cleanup refusal/success logs, live-reference snapshots, and `assertions.json`.
+    - test_name: container_native_linux_pacman_upgrade_hooks_are_safe
+      description: Runs Arch container upgrades and verifies upgrade hooks activate N+1 without stopping live daemon or runner processes.
       status: pending
 
 *** Implementation Details
@@ -526,24 +530,27 @@
     each blocker reference id, kind, PID when present, root, and GC root when
     present.
 
-    The first package-manager proof for this milestone is now the Docker-backed
-    DEB target `just test-native-linux-deb-upgrade`. The host harness builds
-    real `agent-harbor-fs` and `agent-harbor-cli` packages for deterministic
-    versions `0.0.100` and `0.0.101` from the production nFPM YAML files,
-    production postinstall/preremove scripts, production stable launcher, and
-    real portable Nix outputs for `ah`, `ah-fs-snapshots-daemon`,
-    `agentfs-fuse`, and `llm-api-proxy`. The guest driver uses Ubuntu
-    `apt-get`/`dpkg` rather than direct script calls, starts a real packaged
-    daemon with PID/control/task-manager sockets, starts long-running packaged
+    The Docker-backed package-manager proofs now include DEB, RPM, and APK
+    targets. Each host harness builds real `agent-harbor-fs` and
+    `agent-harbor-cli` packages for deterministic versions `0.0.100` and
+    `0.0.101` from the production nFPM YAML files, production
+    postinstall/preremove scripts, production stable launcher, and real
+    portable Nix outputs for `ah`, `ah-fs-snapshots-daemon`, `agentfs-fuse`,
+    and `llm-api-proxy`.
+
+    The DEB, RPM, and APK guest drivers use Ubuntu `apt-get`/`dpkg`, Fedora
+    `dnf`/`rpm`, and Alpine `apk add --allow-untrusted` respectively rather
+    than direct script calls. They start a real packaged daemon with
+    PID/control/task-manager sockets, start long-running packaged
     `ah agent record --headless --passthrough` processes around shell loops,
-    verifies `/proc/<pid>/exe` and runner manifests stay on N for old sessions
-    and move to N+1 for new sessions, verifies `current.json` advances, verifies
-    daemon handoff PID evidence, and verifies managed cleanup refuses live
+    verify `/proc/<pid>/exe` and runner manifests stay on N for old sessions
+    and move to N+1 for new sessions, verify `current.json` advances, verify
+    daemon handoff PID evidence, and verify managed cleanup refuses live
     blockers before removing N after the old runner drains.
 
-    APK, Pacman, AppImage, portable tarball, macOS, Windows, and the
+    Pacman, AppImage, portable tarball, macOS, Windows, and the
     full M6 multi-guest/multi-session package matrix remain outstanding. The
-    DEB/RPM proofs intentionally do not require a real LLM server because this
+    DEB/RPM/APK proofs intentionally do not require a real LLM server because this
     slice records shell commands directly and does not exercise LLM behavior.
 
     Local hook simulations are kept as fast unit-level package contract tests.
@@ -569,7 +576,7 @@
     - scripts/verify-alpine-install.sh - Existing Alpine package container verification.
     - scripts/verify-arch-install.sh - Existing Arch package container verification.
     - scripts/verify-install-script-e2e.sh - Existing install-script container E2E entry point.
-    - tests/native-linux-package-upgrade - Docker-backed DEB package-manager upgrade proof.
+    - tests/native-linux-package-upgrade - Docker-backed DEB/RPM/APK package-manager upgrade proofs.
     - tests/fleet-container-harness - Existing Docker and Incus harness pieces.
 
 *** Outstanding Tasks
@@ -577,7 +584,8 @@
     - [X] Add package-build fixtures that can run lifecycle hooks locally.
     - [X] Add focused local Linux nFPM postinstall, launcher, upgrade, and final-removal tests using the real scripts and a real `ah` activation binary where practical.
     - [X] Add guest-side DEB container driver for package install, upgrade, evidence capture, and cleanup assertions.
-    - [ ] Add guest-side RPM/APK/Pacman container drivers for package install, upgrade, evidence capture, and cleanup assertions.
+    - [X] Add guest-side RPM/APK container drivers for package install, upgrade, evidence capture, and cleanup assertions.
+    - [ ] Add guest-side Pacman container driver for package install, upgrade, evidence capture, and cleanup assertions.
     - [ ] Add realistic multi-session upgrade tests using only a mocked LLM server.
     - [ ] Extend native activation coverage to AppImage and portable tarball flows, or explicitly move those package families to a later milestone before claiming M3 complete.
 

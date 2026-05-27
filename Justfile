@@ -523,6 +523,10 @@ test-native-linux-deb-upgrade:
 test-native-linux-rpm-upgrade:
     ./tests/native-linux-package-upgrade/run-rpm-upgrade-test.sh
 
+# Run the Docker-backed APK package-manager upgrade proof for M3.
+test-native-linux-apk-upgrade:
+    ./tests/native-linux-package-upgrade/run-apk-upgrade-test.sh
+
 # Download and validate local voice model caches.
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
