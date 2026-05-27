@@ -281,8 +281,121 @@ fn encode_payload(dlls: &[CString]) -> Vec<u8> {
 /// Build the `*mut *const i8` array Detours wants from the cached
 /// `CString`s.  Returned `Vec` must outlive the
 /// `DetourCreateProcessWithDlls*` call.
+/// Read a NUL-terminated UTF-16 string from a Win32 LPCWSTR pointer (lossy).
+/// Returns None if pointer is null. Capped at 32K chars to avoid runaway.
+unsafe fn read_lpcwstr_lossy(p: *const u16) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while unsafe { *p.add(len) } != 0 {
+        len += 1;
+        if len > 32_768 {
+            break;
+        }
+    }
+    let slice = unsafe { std::slice::from_raw_parts(p, len) };
+    Some(String::from_utf16_lossy(slice))
+}
+
+/// Mutable variant — same semantics.
+unsafe fn read_lpwstr_lossy(p: *mut u16) -> Option<String> {
+    unsafe { read_lpcwstr_lossy(p as *const u16) }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLastError() -> u32;
+}
+
 fn dll_ptr_vec(dlls: &[CString]) -> Vec<*const i8> {
     dlls.iter().map(|c| c.as_ptr()).collect()
+}
+
+/// Environment variables that propagate to all shim-injected children.
+/// These configure the shim's daemon endpoint, workspace root, and
+/// fail-fast / logging modes.  MSYS2 / Cygwin processes construct their
+/// own environment blocks when spawning children and may strip Win32 vars
+/// that aren't on their allowlist; we re-inject these into every
+/// `CreateProcessW` invocation so every shim instance — including
+/// grandchildren spawned via MSYS2 bash — sees them.
+const PROPAGATED_ENV_VARS: &[&str] = &[
+    "AGENTFS_INTERPOSE_PIPE",
+    "AGENTFS_INTERPOSE_WORKDIR",
+    "AGENTFS_INTERPOSE_FAIL_FAST",
+    "AGENTFS_INTERPOSE_LOG",
+    "AGENTFS_CONTROL_PATH",
+];
+
+/// Build a UTF-16 environment block (`KEY=VALUE\0KEY=VALUE\0\0`) that
+/// starts from the caller-supplied block (or the current process env if
+/// the caller passed NULL) and overlays the shim's propagated vars.
+///
+/// The returned `Vec<u16>` is double-NUL-terminated and may be passed
+/// directly as `lpEnvironment` to a `CreateProcess` family call.  Returns
+/// `None` if the caller asked for an ANSI environment block (low byte of
+/// `dwCreationFlags`) — that path is rare and we leave it to the caller.
+unsafe fn build_propagated_env_block(orig: *const c_void, unicode: bool) -> Option<Vec<u16>> {
+    if !unicode {
+        // ANSI env handling is more annoying; skip for now.  If
+        // a caller ever uses it we'll lose env propagation but the
+        // child will still load the DLL via Detours.
+        return None;
+    }
+
+    // 1. Read existing block (if any) into a Vec<(key, value)>.
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if !orig.is_null() {
+        let ptr = orig as *const u16;
+        let mut idx = 0usize;
+        loop {
+            if unsafe { *ptr.add(idx) } == 0 {
+                break;
+            }
+            // Read one entry up to the next NUL.
+            let start = idx;
+            while unsafe { *ptr.add(idx) } != 0 {
+                idx += 1;
+                if idx - start > 32_768 {
+                    return None;
+                }
+            }
+            let slice = unsafe { std::slice::from_raw_parts(ptr.add(start), idx - start) };
+            let s = String::from_utf16_lossy(slice);
+            if let Some(eq) = s.find('=') {
+                entries.push((s[..eq].to_string(), s[eq + 1..].to_string()));
+            }
+            idx += 1; // skip the NUL terminator
+        }
+    } else {
+        // Inherit current process env.
+        for (k, v) in std::env::vars() {
+            entries.push((k, v));
+        }
+    }
+
+    // 2. Overlay each PROPAGATED_ENV_VARS with the value from our process env.
+    //    If our env doesn't have it, leave the entry alone (don't blank).
+    for name in PROPAGATED_ENV_VARS {
+        let our_value = match std::env::var_os(name) {
+            Some(v) => v.to_string_lossy().into_owned(),
+            None => continue,
+        };
+        // Remove any existing entry with this key (case-insensitive — Windows env is case-insensitive).
+        entries.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        entries.push((name.to_string(), our_value));
+    }
+
+    // 3. Serialise as UTF-16 with KEY=VALUE\0...\0\0 framing.
+    let mut out: Vec<u16> = Vec::new();
+    for (k, v) in entries {
+        out.extend(k.encode_utf16());
+        out.push(b'=' as u16);
+        out.extend(v.encode_utf16());
+        out.push(0);
+    }
+    out.push(0); // double-NUL terminator
+    Some(out)
 }
 
 // ─── kernel32 declarations (passthrough targets) ───────────────────────────
@@ -331,22 +444,51 @@ stackable_hooks::hook! {
         };
 
         let mut dll_ptrs = dll_ptr_vec(dlls);
+        let app_name = unsafe { read_lpcwstr_lossy(lpApplicationName) };
+        let cmd_line = unsafe { read_lpwstr_lossy(lpCommandLine) };
+
+        // Inject AGENTFS_INTERPOSE_* into the child env block.  Required
+        // because MSYS2 / Cygwin bash strips Win32 env vars not on their
+        // allowlist when spawning children, so cat / git / etc. would
+        // otherwise see AGENTFS_INTERPOSE_PIPE / WORKDIR as unset and
+        // their shims would classify all paths as out-of-workspace.
+        let unicode_env = (dwCreationFlags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) != 0
+            || lpEnvironment.is_null();
+        let env_block = unsafe { build_propagated_env_block(lpEnvironment, unicode_env) };
+        let env_ptr: *const c_void = match env_block.as_ref() {
+            Some(blob) => blob.as_ptr() as *const c_void,
+            None => lpEnvironment,
+        };
+        let effective_flags = if env_block.is_some() {
+            dwCreationFlags | 0x400 // ensure CREATE_UNICODE_ENVIRONMENT for our blob
+        } else {
+            dwCreationFlags
+        };
+
+        let detail = format!(
+            "app={:?} cmdline={:?} dlls={} flags=0x{:x} env_injected={}",
+            app_name.as_deref().unwrap_or("<null>"),
+            cmd_line.as_deref().unwrap_or("<null>"),
+            dll_ptrs.len(),
+            effective_flags,
+            env_block.is_some(),
+        );
         log_hook_str(
             "CreateProcessW",
-            None,
+            Some(&detail),
             None,
             "ChildPropagate",
             Outcome::Ok,
         );
-        unsafe {
+        let result = unsafe {
             DetourCreateProcessWithDllsW(
                 lpApplicationName,
                 lpCommandLine,
                 lpProcessAttributes,
                 lpThreadAttributes,
                 bInheritHandles,
-                dwCreationFlags,
-                lpEnvironment,
+                effective_flags,
+                env_ptr,
                 lpCurrentDirectory,
                 lpStartupInfo,
                 lpProcessInformation,
@@ -354,7 +496,16 @@ stackable_hooks::hook! {
                 dll_ptrs.as_mut_ptr(),
                 std::ptr::null(),
             )
+        };
+        if result == 0 && super::log::is_enabled() {
+            let err = unsafe { GetLastError() };
+            eprintln!(
+                "[agentfs-interpose-shim] CreateProcessW DetourCreateProcessWithDllsW FAILED rc=0 GLE={err} app={:?} cmd={:?}",
+                app_name.as_deref().unwrap_or("<null>"),
+                cmd_line.as_deref().unwrap_or("<null>"),
+            );
         }
+        result
     }
 }
 

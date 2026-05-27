@@ -130,6 +130,21 @@ pub fn init() {
     // diagnosing "DLL didn't load" vs "DLL loaded but env was missing" — the
     // first shows nothing in the child stderr, the second shows this line
     // with `<unset>` for the missing var.
+    // DLL-load diagnostic: emit ALWAYS (not gated on AGENTFS_INTERPOSE_LOG) so
+    // we can see DllMain firing in every shim-injected process — including
+    // grandchildren — to verify Detours child-propagation. The log line is
+    // tagged `dll-loaded` to distinguish it from the gated `init` lines.
+    {
+        let pid = std::process::id();
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "<unknown>".into());
+        let cmdline = current_process_cmdline();
+        let ppid = parent_pid();
+        eprintln!(
+            "[agentfs-interpose-shim] dll-loaded pid={pid} ppid={ppid} exe={exe} cmdline={cmdline:?}"
+        );
+    }
     if log::is_enabled() {
         let pid = std::process::id();
         let pipe = std::env::var("AGENTFS_INTERPOSE_PIPE").unwrap_or_else(|_| "<unset>".into());
@@ -432,6 +447,71 @@ pub fn workspace_absolute(input: &str) -> Option<String> {
 }
 
 /// Best-effort wrapper around `GetCurrentDirectoryW`. Used by
+/// Read the calling process's full command line (UTF-16 → lossy UTF-8).
+/// Uses `GetCommandLineW` which is safe to call during DllMain.
+fn current_process_cmdline() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCommandLineW() -> *const u16;
+    }
+    let ptr = unsafe { GetCommandLineW() };
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+        if len > 32_768 {
+            break;
+        }
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(slice)
+}
+
+/// Look up the parent process ID via toolhelp snapshot.
+fn parent_pid() -> u32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> usize;
+        fn Process32FirstW(hSnapshot: usize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(hSnapshot: usize, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h: usize) -> i32;
+    }
+    const TH32CS_SNAPPROCESS: u32 = 0x00000002;
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == 0 || snap == usize::MAX {
+        return 0;
+    }
+    let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+    entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+    let self_pid = std::process::id();
+    let mut ppid = 0u32;
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        if entry.th32_process_id == self_pid {
+            ppid = entry.th32_parent_process_id;
+            break;
+        }
+        ok = unsafe { Process32NextW(snap, &mut entry) };
+    }
+    unsafe { CloseHandle(snap) };
+    ppid
+}
+
 /// `canonicalize_for_daemon` to resolve relative paths into absolute form
 /// without invoking any hooked APIs.
 fn get_current_directory() -> Option<String> {
