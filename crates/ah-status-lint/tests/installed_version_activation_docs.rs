@@ -778,6 +778,37 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let docker_rollback_evidence_gate = m6_verifications
+        .get("linux_native_docker_package_rollback_evidence_bundle_gate_inspects_nested_proofs")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Docker/Linux rollback evidence-bundle gate separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        docker_rollback_evidence_gate.status,
+        "completed",
+        "Docker/Linux rollback evidence-bundle gate must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-native-linux-package-rollback-evidence-gate`",
+        "fresh prepared rollback matrix evidence",
+        "all eight Docker/Linux rollback proof evidence directories",
+        "package-family-aware fault logs",
+        "repair logs",
+        "AI-tool cmdline captures",
+        "`assertions.json`",
+    ] {
+        assert!(
+            docker_rollback_evidence_gate.description.contains(term),
+            "Docker/Linux rollback evidence-bundle gate must mention `{term}`; description={:?}; {}",
+            docker_rollback_evidence_gate.description,
+            log.failure_hint()
+        );
+    }
+
     let deb_rollback = m6_verifications
         .get("container_native_linux_deb_rollback_upgrade_preserves_old_generation")
         .unwrap_or_else(|| {

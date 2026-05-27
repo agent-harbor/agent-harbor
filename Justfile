@@ -595,6 +595,18 @@ test-native-linux-package-prepared-matrix:
 test-native-linux-package-evidence-gate:
     @./tests/native-linux-package-upgrade/run-linux-native-package-evidence-gate.sh
 
+# Run the Linux-only Docker rollback matrix over native package proofs.
+test-native-linux-package-rollback-matrix:
+    @./tests/native-linux-package-upgrade/run-linux-native-package-rollback-matrix.sh
+
+# Run the native Linux rollback matrix against prepared Docker base images.
+test-native-linux-package-prepared-rollback-matrix:
+    @./tests/native-linux-package-upgrade/run-linux-native-package-prepared-rollback-matrix.sh
+
+# Run the Docker/Linux rollback evidence-bundle gate over fresh prepared package rollback matrix evidence.
+test-native-linux-package-rollback-evidence-gate:
+    @./tests/native-linux-package-upgrade/run-linux-native-package-rollback-evidence-gate.sh
+
 # Run the process-safe prepared guest lease helper integration test.
 test-prepared-guest-leases:
     @./tests/prepared-guest-leases/run-prepared-guest-lease-test.sh
