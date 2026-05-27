@@ -21,8 +21,8 @@ principal can reach protected behavior or where session state can be confused.
 SEARCH METHOD:
 
 1. Build an entrypoint inventory: HTTP routes, RPC handlers, websocket/SSE
-   endpoints, file/download endpoints, admin/background APIs, CLI or SDK
-   integrations, and browser/application shell routes.
+   endpoints, file/download endpoints, administrative or background-operation
+   APIs, CLI or SDK integrations, and browser/application shell routes.
 2. For each entrypoint, trace the request from public boundary through
    authentication middleware, claim/session extraction, authorization context
    construction, and the first storage or side-effect operation.
@@ -56,8 +56,8 @@ HIGH-SIGNAL CHECKS:
 - JWT/session claims accepted without validating issuer, audience, expiry,
   signature, subject/resource binding required by the spec, or revocation state
   required by the spec.
-- Role, user, account, organization, project, workspace, or tenant context
-  derived from request parameters instead of authenticated identity.
+- Principal, role, resource owner, or security-scope context derived from
+  request parameters instead of authenticated identity.
 - Session fixation, logout not invalidating state, refresh-token confusion,
   bearer tokens leaked in URLs, logs, errors, redirects, traces, or transcripts.
 - Different credential classes confused across user, service, admin,

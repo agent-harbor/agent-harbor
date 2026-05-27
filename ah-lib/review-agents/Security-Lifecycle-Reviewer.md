@@ -20,9 +20,9 @@ stale authority, cancellation, cleanup, or cross-session lifecycle confusion.
 
 SEARCH METHOD:
 
-1. Inventory stateful resources: sessions, jobs, tasks, documents, records,
-   exports, imports, share links, background jobs, queues, locks, caches,
-   sockets, sandboxed processes, credentials, and subscriptions.
+1. Inventory stateful resources: sessions, jobs, tasks, protected domain
+   objects, exports, imports, share links, queues, locks, caches, sockets,
+   sandboxed or privileged processes, credentials, and subscriptions.
 2. Trace lifecycle transitions: create, authorize, use, stream, mutate, share,
    cancel, expire, delete, cleanup, restore, and retry.
 3. Look for authority that is checked once and reused after ownership, account,
@@ -52,8 +52,8 @@ HIGH-SIGNAL CHECKS:
 - Stale share URLs, websocket/SSE subscriptions, job capabilities, resource ids,
   versioned-resource ids, export/import ids, or worker handles remaining valid
   after revocation/deletion.
-- Cross-session cache, temp directory, queue, or singleton state reused without
-  principal/account/session keying.
+- Cross-principal or cross-scope cache, temp directory, queue, or singleton
+  state reused without the correct security keying.
 - Cancellation or failed cleanup leaving worker processes, local service
   sockets, browser profiles, credentials, mounts, or network listeners
   reachable.

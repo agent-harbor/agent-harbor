@@ -35,8 +35,13 @@ specialist agents and running those specialists independently when isolated
 workspaces are available. The role split uses broad OWASP/CWE-style security
 categories and the detector/validator/PoC-backed review patterns summarized in
 [How to Confirm and Fix Security Issues](../../docs/contributors/how-to-confirm-and-fix-security-issues.md).
-The prompts here are original, project-agnostic prompts rather than vendor
-prompt copies.
+The reusable prompt patterns are: build a threat model for the selected scope,
+map project-specific nouns into generic principals/resources/scopes/capabilities,
+require a concrete attack path before reporting, reject speculative or
+best-practice-only findings, validate confirmed issues with an automated attack
+test, patch the enforcing boundary, and keep the same attack path as the
+post-fix regression assertion. The prompts here are original, project-agnostic
+prompts rather than vendor prompt copies.
 
 ## Shared Infrastructure
 
@@ -53,7 +58,7 @@ All review agents use the [Shared Review Harness](Shared-Review-Harness.md) as a
 | Security                | Vulnerabilities, injection, auth bypass | Yes                     | [Security-Reviewer.md](Security-Reviewer.md)                                           |
 | Security Auth           | Auth/session/entrypoint access          | Yes                     | [Security-Auth-Reviewer.md](Security-Auth-Reviewer.md)                                 |
 | Security Access Control | Authorization, ownership, IDOR          | Yes                     | [Security-Access-Control-Reviewer.md](Security-Access-Control-Reviewer.md)             |
-| Security Execution      | Execution/tool/sandbox boundaries       | Yes                     | [Security-Execution-Boundaries-Reviewer.md](Security-Execution-Boundaries-Reviewer.md) |
+| Security Execution      | Execution/extension/sandbox boundaries  | Yes                     | [Security-Execution-Boundaries-Reviewer.md](Security-Execution-Boundaries-Reviewer.md) |
 | Security Injection      | Injection, traversal, unsafe parsing    | Yes                     | [Security-Injection-Reviewer.md](Security-Injection-Reviewer.md)                       |
 | Security Secrets        | Sensitive data exposure and audit       | Yes                     | [Security-Secrets-Reviewer.md](Security-Secrets-Reviewer.md)                           |
 | Security Lifecycle      | Races, stale capabilities, cleanup      | Yes                     | [Security-Lifecycle-Reviewer.md](Security-Lifecycle-Reviewer.md)                       |

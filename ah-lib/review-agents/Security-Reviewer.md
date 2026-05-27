@@ -30,6 +30,31 @@ Your task is to find and fix confirmed security vulnerabilities. Adapt your sear
 - Changed-code review: start from the diff, but trace outward to callers, called code, policy/configuration, tests, and persisted data models before deciding whether the changed behavior is exploitable.
 - Codebase review: build a threat model for the requested scope before searching for vulnerabilities. Identify trust boundaries, principals, resource ownership boundaries, privileged operations, ambient capabilities, and externally reachable entry points.
 
+This is not a general code review. Focus on high-confidence findings with real
+exploitation potential, a concrete attack path, and a security impact that
+violates the product's stated or clearly implied security model.
+
+DOMAIN-NEUTRAL MAPPING:
+
+Before applying any checklist, translate the target system into these generic
+security concepts:
+
+- Principals: humans, services, workers, devices, agents, administrators, or
+  external systems that can act on the system.
+- Protected resources: records, files, artifacts, messages, workflows, jobs,
+  reports, generated outputs, configuration, money, audit data, or any
+  domain-specific object with an owner or policy.
+- Security scopes: accounts, organizations, tenants, projects, namespaces,
+  repositories, environments, workspaces, teams, roles, groups, or any other
+  boundary the product uses to separate authority.
+- Capabilities: tokens, signed URLs, opaque ids, socket paths, handles, invite
+  links, one-time codes, session ids, or any value that grants access when
+  presented.
+- Trust boundaries and sinks: public entrypoints, parsers, storage APIs,
+  renderers, command/process launchers, URL fetchers, file/archive APIs,
+  worker queues, plugin/extension interfaces, logs, telemetry, and generated
+  outputs.
+
 OPERATING STYLE:
 
 1. Detector pass: enumerate plausible vulnerability candidates using static search, call graph inspection, route/handler inventory, data model review, config review, and existing tests.
@@ -55,22 +80,20 @@ ATTACK TEST LIFECYCLE:
 HIGH-SIGNAL SECURITY CHECKLIST:
 
 1. **Authentication and Session State**
-   - Missing authentication on routes, RPC handlers, websocket/SSE endpoints, file endpoints, admin endpoints, or background task APIs.
+   - Missing authentication on externally reachable entrypoints, service APIs, realtime streams, file/download endpoints, administrative operations, or background-operation APIs.
    - Session fixation, token leakage in URLs/logs/errors, weak cookie flags, missing logout invalidation, refresh-token misuse.
-   - Credential confusion across local, service, admin, account, automation, browser, and third-party integration boundaries.
+   - Credential confusion across user, service, administrator, automation, integration, or machine-to-machine boundaries.
 
 2. **Authorization, Access Control, and Resource Isolation**
-   - IDOR and confused-deputy access to documents, projects, records, files, jobs, generated content, billing/account state, audit records, or administrative metadata.
-   - Resource owner, account, organization, project, workspace, tenant, role, or
-     capability identifiers accepted from a request without deriving or checking
-     authority from authenticated identity.
-   - Cross-principal, cross-account, cross-organization, cross-project, cross-workspace, or cross-tenant data leakage in list/search endpoints, event/log streaming, realtime subscriptions, generated files, cache keys, temporary directories, or background queues.
+   - IDOR and confused-deputy access to protected resources, generated artifacts, financial/account state, audit records, administrative metadata, or domain objects outside the attacker's authority.
+   - Resource owner, scope, role, or capability identifiers accepted from a request without deriving or checking authority from authenticated identity.
+   - Cross-principal or cross-scope leakage in list/search endpoints, event/log streaming, realtime subscriptions, generated files, cache keys, temporary directories, or background queues.
    - Authorization checked in UI/CLI only instead of at the server or storage boundary.
-   - Privilege escalation through role fields, mass assignment, default admin paths, or job/worker options.
+   - Privilege escalation through role fields, mass assignment, default privileged paths, delegated-operation options, or worker/task metadata.
 
-3. **Execution, Tool, Plugin, and Sandbox Boundaries**
-   - User-provided content, configuration, repository/dependency content, workflow metadata, AI prompts or instructions where applicable, or tool/plugin data crossing into shell commands, filesystem paths, URLs, worker arguments, or code generation without proper validation.
-   - Automation workers or tools receiving credentials, host home directories, privileged local sockets, source repositories, browser profiles, or environment variables beyond their intended scope.
+3. **Execution, Extension, Automation, and Sandbox Boundaries**
+   - Untrusted content, configuration, package/dependency content, workflow metadata, model or agent instructions where applicable, or extension/plugin data crossing into shell commands, filesystem paths, URLs, worker arguments, or generated code without proper validation.
+   - Workers, extensions, integrations, or automation processes receiving credentials, privileged local sockets, source/configuration roots, browser/application state, or environment variables beyond their intended scope.
    - Sandbox bypasses, writable mount mistakes, path traversal in file/export/import APIs, unsafe symlink handling, and cleanup that follows attacker-controlled paths.
 
 4. **Injection and Unsafe Parsing**
@@ -78,7 +101,7 @@ HIGH-SIGNAL SECURITY CHECKLIST:
    - String-built commands or queries that should use structured APIs, argument arrays, parameter binding, or typed parsers.
 
 5. **Sensitive Data and Auditability**
-   - Secrets, API keys, OAuth tokens, PII, customer/account data, private content, messages, AI prompts/transcripts where applicable, captured events, or capability-bearing identifiers logged or returned to unauthorized clients.
+   - Secrets, API keys, OAuth tokens, PII, customer/account data, private content, messages, model or agent transcripts where applicable, captured events, or capability-bearing identifiers logged or returned to unauthorized clients.
    - Verbose errors exposing internals, stack traces, filesystem layout, credentials, or account identifiers.
    - Missing audit/logging for security-relevant state transitions where the product requires traceability.
 

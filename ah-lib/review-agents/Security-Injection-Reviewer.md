@@ -21,9 +21,10 @@ input boundaries.
 SEARCH METHOD:
 
 1. Inventory external inputs: HTTP bodies, query/path parameters, headers,
-   webhook payloads, websocket messages, CLI args, config files, repository or
-   dependency files, user-authored instructions or AI prompts where applicable,
-   tool/plugin data, archive contents, and generated metadata.
+   webhook payloads, websocket messages, CLI args, config files, package or
+   dependency files, user-authored instructions, model or agent prompts where
+   applicable, extension/plugin data where applicable, archive contents, and
+   generated metadata.
 2. Trace those inputs into SQL/NoSQL/LDAP/query builders, shell/process
    execution, templates, headers, redirects, URL fetchers, filesystem paths,
    archive extraction, deserializers, regexes, and dynamic code/config loaders.
@@ -50,12 +51,13 @@ HIGH-SIGNAL CHECKS:
 
 - SQL or query strings built with user-controlled values instead of parameter
   binding or typed query builders.
-- Shell command construction from user, project, repository, dependency, or
+- Shell command construction from user, scope, package, dependency, or
   configuration data instead of argv arrays.
 - Path traversal or symlink traversal in file storage, export/import, preview,
   archive extraction, backup, restore, or cleanup paths.
 - SSRF or unsafe redirects through user-controlled URLs, callback URLs, webhook
-  targets, model endpoints, tool/plugin endpoint URLs, or proxy configuration.
+  targets, model endpoints, extension/plugin endpoint URLs, or proxy
+  configuration.
 - Header injection, template injection, unsafe deserialization, XML entity
   processing, regex DoS, or unbounded parser/resource consumption.
 

@@ -22,18 +22,19 @@ control.
 SEARCH METHOD:
 
 1. Build an authorization model for the requested scope. Identify principals,
-   roles, groups, accounts, organizations, projects, workspaces, tenants when
-   the product has them, resource owners, resource ids, capability tokens, and
-   ownership columns or registries.
+   roles, groups, security scopes, resource owners, resource ids, capability
+   tokens, and ownership columns or registries. Security scopes are whatever the
+   product uses to separate authority, such as account, organization, tenant,
+   project, namespace, repository, environment, workspace, or team.
 2. Inventory list/read/write/delete/share/export/import/stream/subscription
    endpoints and any helper that dereferences an id after an earlier filter.
 3. Trace every user-controlled id, role, owner, or capability from request input
    to authorization check to storage or side-effect boundary. Prefer centralized
    authorization helpers and scoped store APIs.
-4. Confirm issues with an automated test using two distinct principals,
-   accounts, roles, organizations, projects, workspaces, or tenants as
-   appropriate for the product. The attacker principal must attempt the
-   forbidden operation through the real boundary.
+4. Confirm issues with an automated test using two distinct principals and,
+   where applicable, two distinct resource owners or security scopes. The
+   attacker principal must attempt the forbidden operation through the real
+   boundary.
 5. Assert both the denial/filtering behavior and absence of the victim's
    content, ids, metadata, paths, logs, audit details, or capability tokens.
 
@@ -54,22 +55,21 @@ ATTACK TEST LIFECYCLE:
 
 HIGH-SIGNAL CHECKS:
 
-- IDOR on documents, projects, records, jobs, conversations, files, exports,
-  generated content, billing/account state, audit records, or administrative
-  metadata.
-- List/search endpoints missing owner/account/organization/project/workspace
-  filters, or tenant filters in multi-tenant products, or using caller-supplied
-  filters as the source of truth.
+- IDOR on protected domain objects, generated artifacts, export/import
+  artifacts, financial/account state, audit records, administrative metadata, or
+  any resource whose authority should be scoped to a principal or owner.
+- List/search endpoints missing owner or security-scope filters, or using
+  caller-supplied filters as the source of truth.
 - A handler checks ownership before listing, then later dereferences an
   attacker-supplied id, related id, or metadata reference without rechecking.
 - Cross-boundary leakage via realtime subscriptions, event/log streaming,
   background queues, cache keys, generated files, temporary paths, exports, or
   share URLs.
 - Ownership or privilege accepted from request JSON, query params, route params,
-  job options, mass-assigned role fields, webhooks, or worker-provided metadata.
+  delegated-operation options, mass-assigned role fields, webhooks, or
+  worker-provided metadata.
 - Legacy single-user or single-account assumptions visible in a mode that is
-  supposed to enforce per-principal, per-account, per-project, per-workspace, or
-  per-tenant isolation.
+  supposed to enforce per-principal or per-scope isolation.
 
 REJECT WEAK EVIDENCE:
 

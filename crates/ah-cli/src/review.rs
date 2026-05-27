@@ -136,7 +136,8 @@ pub struct ReviewCommonArgs {
     #[arg(long = "security-access-control")]
     pub security_access_control: bool,
 
-    /// Run the focused execution, tool, plugin, and sandbox boundary reviewer.
+    /// Run the focused execution, extension, automation, and sandbox boundary
+    /// reviewer.
     #[arg(long = "security-execution-boundaries")]
     pub security_execution_boundaries: bool,
 

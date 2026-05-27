@@ -4528,7 +4528,7 @@ OPTIONS
                           Run the focused authorization/IDOR reviewer.
   --security-auth         Run the focused auth/session security reviewer.
   --security-execution-boundaries
-                          Run the focused execution/tool/sandbox boundary
+                          Run the focused execution/extension/sandbox boundary
                           reviewer.
   --security-injection    Run the focused injection/unsafe parsing reviewer.
   --security-secrets      Run the focused secrets/data exposure reviewer.

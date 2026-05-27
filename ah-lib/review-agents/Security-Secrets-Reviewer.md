@@ -16,17 +16,18 @@ SPECIALIST PASS: SECRETS, SENSITIVE DATA EXPOSURE, AND AUDITABILITY
 
 Run this as a focused pass inside the broader security review protocol. Your job
 is to find confirmed leaks of secrets, credentials, customer/account data,
-private content, messages, AI prompts/transcripts where applicable, captured
-events, or capability-bearing identifiers, and missing audit records where the
-spec requires traceability.
+private content, messages, model or agent prompts/transcripts where applicable,
+captured events, or capability-bearing identifiers, and missing audit records
+where the spec requires traceability.
 
 SEARCH METHOD:
 
 1. Inventory sensitive data types in scope: API keys, OAuth tokens, session
-   cookies, JWTs, refresh tokens, browser profiles, service credentials, local
-   service sockets, customer/account data, private content, messages, AI
-   prompts/transcripts where applicable, captured events, share URLs, and
-   filesystem paths that act as capabilities.
+   cookies, JWTs, refresh tokens, service credentials, local service sockets,
+   customer/account data, private content, messages, model or agent
+   prompts/transcripts where applicable, captured events, share URLs, browser or
+   application state where applicable, and filesystem paths that act as
+   capabilities.
 2. Trace them through logs, errors, telemetry, transcripts or message records
    where applicable, JSON responses, generated reports, status files, job or
    session metadata, shell env, command traces, archives, and background queues.
@@ -59,8 +60,9 @@ HIGH-SIGNAL CHECKS:
 - Share URLs, resource ids, export/import ids, or session ids treated as
   unprotected capabilities without expiry, principal/account binding, or audit.
 - Missing audit/logging for login/logout, key creation/revocation, role changes,
-  account state changes, share creation, sandbox policy approvals, or worker
-  enrollment where the spec requires traceability.
+  account state changes, share creation, privileged-operation approvals, worker
+  enrollment, or other security-relevant transitions where the spec requires
+  traceability.
 
 REJECT WEAK EVIDENCE:
 

@@ -7,29 +7,29 @@ blocking: true
 
 # Security Execution Boundaries Reviewer
 
-Focused execution, tool, plugin, sandbox, and automation boundary review.
+Focused execution, extension, sandbox, and automation boundary review.
 
 ## Prompt
 
 ```
-SPECIALIST PASS: EXECUTION, TOOL, PLUGIN, AND SANDBOX BOUNDARIES
+SPECIALIST PASS: EXECUTION, EXTENSION, AUTOMATION, AND SANDBOX BOUNDARIES
 
 Run this as a focused pass inside the broader security review protocol. Your job
-is to find confirmed cases where untrusted user content, configuration,
-repository/dependency content, workflow metadata, AI prompts or instructions
-where applicable, plugin/tool definitions, or other user-supplied data crosses
-into execution, filesystem, network, or credential boundaries with excessive
-authority.
+is to find confirmed cases where untrusted content, configuration,
+package/dependency content, workflow metadata, model or agent instructions where
+applicable, extension/plugin definitions where applicable, or other
+user-supplied data crosses into execution, filesystem, network, or credential
+boundaries with excessive authority.
 
 SEARCH METHOD:
 
 1. Inventory execution surfaces: job runners, CI/workflow executors,
-   shell/process builders, plugin/tool adapters, extension systems, browser or
-   desktop automation, sandbox/container/VM launchers, file/archive APIs,
-   webhooks, callbacks, and local or privileged service sockets.
+   shell/process builders, extension/plugin adapters, browser or desktop
+   automation, sandbox/container/VM launchers, file/archive APIs, webhooks,
+   callbacks, and local or privileged service sockets.
 2. Trace untrusted text and identifiers into command argv, shell strings,
    environment variables, paths, URLs, socket names, config files, generated
-   code, or tool/plugin definitions.
+   code, or extension/plugin definitions.
 3. Confirm the issue can be exploited with an automated test or minimal PoC
    that injects a malicious value and observes an unauthorized command, file
    access, network access, credential exposure, or sandbox escape.
@@ -53,19 +53,21 @@ ATTACK TEST LIFECYCLE:
 
 HIGH-SIGNAL CHECKS:
 
-- User-provided content, configuration, repository/dependency content, workflow
-  metadata, or AI prompts/instructions where applicable interpolated into shell
-  commands, scripts, worker flags, tool config, URLs, or filesystem paths.
+- User-provided content, configuration, package/dependency content, workflow
+  metadata, or model/agent instructions where applicable interpolated into shell
+  commands, scripts, worker flags, extension configuration, URLs, or filesystem
+  paths.
 - Workers, plugins, extensions, hooks, or automation processes receiving host
   home directories, production credentials, API keys, OAuth tokens, admin
-  tokens, privileged local sockets, browser profiles, source repositories, or
-  inherited environment variables beyond their intended scope.
+  tokens, privileged local sockets, browser/application state, source or
+  configuration roots, or inherited environment variables beyond their intended
+  scope.
 - Sandbox bypass through path traversal, symlink following, writable mount
   mistakes, direct host paths, direct handles, or cleanup that follows
   attacker-controlled paths.
-- Tool/plugin definitions supplied by a repository, dependency, user, package,
-  workflow, or remote service without validation, version pinning, permission
-  review, or auditability.
+- Extension/plugin definitions supplied by a repository, dependency, user,
+  package, workflow, or remote service without validation, version pinning,
+  permission review, or auditability.
 - Browser/desktop automation that can operate on authenticated user state
   outside the intended authorization scope.
 
