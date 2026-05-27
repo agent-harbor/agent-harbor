@@ -81,10 +81,37 @@ const SKIP_PREFIXES: &[&str] = &[
     r"\\.\mailslot\",
     r"\??\mailslot\",
     r"\device\mailslot\",
-    // ── Other NT device objects that aren't filesystems ─────────────
-    // `\Device\NamedPipe`, `\Device\Mailslot`, `\Device\Tcp`,
-    // `\Device\Udp`, etc.  We deliberately don't list every NT device;
-    // the ones above are the ones the shim is most likely to see.
+    // ── NT device tree (general) ────────────────────────────────────
+    // `\Device\HarddiskVolumeN`, `\Device\KsecDD`, `\Device\SrpDevice`,
+    // `\Device\Tcp`, `\Device\Udp`, etc.  These are NT device objects
+    // reached via the device tree, not filesystem paths.  The
+    // canonicalization classifier (windows::mod::canonicalize_for_daemon)
+    // already pass-throughs `\??\Device\…` because it's not a drive-letter
+    // form, but we also list it here so that any code path that consults
+    // the skip-list with the raw `\Device\…` form (e.g. `nt_should_skip_path`
+    // sees the unstripped raw path) short-circuits before classification.
+    r"\device\",
+    r"\??\device\",
+    // ── NT volume-GUID namespace ────────────────────────────────────
+    // `\??\Volume{GUID}\…` is an NT alias for a volume's device path.
+    // Defense-in-depth alongside the classifier check.
+    r"\??\volume{",
+    r"\\?\volume{",
+    // ── NT named-device aliases under DosDevices ────────────────────
+    // These are kernel-mode services and drivers reached via `\??\name`
+    // (no path beyond the name itself).  The classifier's drive-letter
+    // check in `canonicalize_for_daemon` already covers these as a class
+    // (bare segments after `\??\` → pass through), but we list the
+    // commonly-observed names explicitly so a `nt_should_skip_path`
+    // call short-circuits even before canonicalization runs.  This
+    // list is illustrative, not exhaustive — Windows ships hundreds of
+    // such aliases and new ones appear with every release.  The
+    // load-bearing safety belongs to the classifier; this list is
+    // belt-and-suspenders for the most frequently observed names.
+    r"\??\mountpointmanager",
+    r"\??\nsi",
+    r"\??\ksecdd",
+    r"\??\srpdevice",
 ];
 
 /// Substring patterns that mark a path as a loader DLL search target.
@@ -305,6 +332,42 @@ mod tests {
     #[test]
     fn empty_path_is_not_skipped() {
         assert!(!is_path_skipped(os("").as_os_str()));
+    }
+
+    // ── NT-named-device prefix tests (2026-05-27) ────────────────────
+    // The classifier in `canonicalize_for_daemon` is the load-bearing
+    // safety against NT-named-device misclassification.  These skip-list
+    // entries are belt-and-suspenders: the skip-list runs BEFORE
+    // canonicalization, so if any code path forwards a raw NT path
+    // (e.g. `\??\MountPointManager` from `nt_should_skip_path`) the
+    // skip-list short-circuits even before the classifier sees it.
+
+    #[test]
+    fn skips_nt_device_subtree() {
+        assert!(is_path_skipped(os(r"\Device\HarddiskVolume3").as_os_str()));
+        assert!(is_path_skipped(os(r"\Device\KsecDD").as_os_str()));
+        assert!(is_path_skipped(os(r"\Device\SrpDevice").as_os_str()));
+        assert!(is_path_skipped(os(r"\??\Device\HarddiskVolume3").as_os_str()));
+    }
+
+    #[test]
+    fn skips_nt_named_device_aliases() {
+        assert!(is_path_skipped(os(r"\??\MountPointManager").as_os_str()));
+        assert!(is_path_skipped(os(r"\??\Nsi").as_os_str()));
+        assert!(is_path_skipped(os(r"\??\KsecDD").as_os_str()));
+        assert!(is_path_skipped(os(r"\??\SrpDevice").as_os_str()));
+        // Case-insensitive
+        assert!(is_path_skipped(os(r"\??\MOUNTPOINTMANAGER").as_os_str()));
+    }
+
+    #[test]
+    fn skips_nt_volume_guid_namespace() {
+        assert!(is_path_skipped(
+            os(r"\??\Volume{12345678-1234-1234-1234-123456789abc}\foo").as_os_str()
+        ));
+        assert!(is_path_skipped(
+            os(r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\foo").as_os_str()
+        ));
     }
 
     #[test]

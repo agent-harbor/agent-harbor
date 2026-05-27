@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Two residual known limitations remain after the M3.10 + M3.10b landing.  (1) HANDLE inheritance via =CreateProcessW(bInheritHandles=TRUE)= — the reactive =Request::ResolveUnknownHandle= path introduced in M3.10 already catches the inherited HANDLE at the first daemon-aware close, so the symptom (orphaned overlay state on cross-process delete-on-close) is closed in practice.  A small surgical daemon-side enhancement — a parent-PID fallback in =AgentFsDaemon::resolve_cross_process_handle= using =NtQueryInformationProcess(ProcessBasicInformation)= — would close it more eagerly (at first close in the inheriting process, even before any disposition flag changes), but is intentionally not yet wired because no real workload has surfaced the inheritance vector.  (2) =CreateProcessAsUserW/A= pass-through limitation: the M3.10b child-propagation hooks re-route =CreateProcessW/A= through =DetourCreateProcessWithDllsW/A=, but Detours exposes no equivalent helper that accepts the token =HANDLE= argument of =CreateProcessAsUserW/A=, so those two hooks deliberately fall through to the real API without injecting the shim.  Workloads that spawn worker processes via the AsUser variants (uncommon outside services / scheduled tasks) therefore run unshimmed in the spawned child.  Fix path is documented inline in =process_hooks.rs= — reimplement manually via =CreateProcessAsUserW= (CREATE_SUSPENDED) + =DetourUpdateProcessWithDll= + =ResumeThread=.
-  :last_updated: 2026-05-27
+  :last_updated: 2026-05-27 (Fix-1)
   :current_milestone: M3.10 completed 2026-05-27 — cross-process =DuplicateHandle= now produces deterministic NT delete-on-close semantics across processes.  The shim's DuplicateHandle hook announces cross-process duplications to the daemon; the target process's shim resolves unknown HANDLEs via the daemon at close-site / set-disposition time and proceeds with the standard refcount + pending-delete dispatch.  6 new daemon unit tests + 6 new proto wire-stability tests + 1 new integration test extend the existing M3.6 / M3.7 / M3.8 / M3.9 verification suite.  Alongside M3.10 the foundational child-process shim propagation infrastructure landed (M3.10b, 2026-05-27): the shim now hooks =CreateProcessW/A= and re-routes them through =DetourCreateProcessWithDllsW/A= so injection cascades automatically from sandboxed parent → child → grandchild — which is what finally makes the existing M3.6 / M3.7 / M3.8 / M3.9 / M3.10 integration tests actually exercise the shim when they spawn probe binaries from inside the sandbox (previously those tests passed by skipping when WinFsp was absent, or ran with the shim only in the immediate child).  A new smoke test (=agentfs_shim_propagates_injection_to_grandchildren=) asserts =>= 2 ctor =init pid== log lines, proving the shim loads into BOTH =cmd.exe= AND its =sandbox_test_helper.exe= grandchild on the local dev box.  Residual known limitations are the parent-PID fallback for =CreateProcessW(bInheritHandles=TRUE)= and the =CreateProcessAsUserW/A= pass-through — see =:next_steps:= above.
   :executive_summary: Detours injection + CLI integration test landed (M0/M1). M2 added daemon-side `DuplicateHandle` marshaling. M3 landed the Win32-side shim hook surface (open/create/rename/delete/mkdir/rmdir/link/symlink/directory-enumeration/path-metadata) AND the CLI plumbing that spawns the per-session `agentfs-daemon`, sets `AGENTFS_INTERPOSE_PIPE` + `AGENTFS_INTERPOSE_WORKDIR` in the child env, and tears the daemon down via RAII on sandbox exit. M3.5 (2026-05-26) added the path-based NT-API hooks (`NtCreateFile`, `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`) so MSYS2/Cygwin bash's `touch` and shell-redirect file creates — which route through `msys-2.0.dll` → ntdll, bypassing kernel32's `CreateFileW` — are now mediated by the daemon. M4 (2026-05-26) landed the optional safety-net device-map subst as defense in depth. M5 (2026-05-26) landed the hook-coverage parity audit, the `AGENTFS_INTERPOSE_LOG=1` structured-logging channel, and the hard skip-list. M3.6 (2026-05-26) landed the HANDLE-tracking map (`windows/handle_map.rs`) and the ten handle-based hooks (`NtSetInformationFile`, `NtQueryInformationFile`, `NtQueryDirectoryFile{,Ex}`, `SetFileInformationByHandle`, `GetFileInformationByHandle{,Ex}`, `GetFileTime`, `SetFileTime`, `GetFinalPathNameByHandleW`) plus the two close-site hooks (`CloseHandle`, `NtClose`) that drain the map. `GetFinalPathNameByHandleW` rewrites the answer to the original interpose-side path so callers can't bypass the shim by re-opening the daemon's backing-store path. The handle-based surface now has parity with macOS/Linux. 2026-05-27 the end-to-end WinFsp-equipped CI runner landed — the `test-rust-windows` job in `.github/workflows/ci.yml` now mounts `agentfs-winfsp-host` on `Z:` and exports `AGENTFS_CONTROL_PATH` before `just test-rust-shard`, so the four `windows_sandbox_agentfs_interpose_*`, the two M3.6, and the two M5 integration tests now exercise end-to-end on every CI run instead of printing `[skip] AgentFS WinFsp mount not available`. M3.7 (2026-05-27) closed the `NtQueryDirectoryFile{,Ex}` whiteout-bypass gap by threading a daemon-side directory-stream `fd_id` through `Response::FdOpenWindows` and routing the query via `Request::DirRead`. M3.8 (2026-05-27) closed the `GetFinalPathNameByHandleW` flag-variants limitation — all eight (volume × name) combinations now return workspace-side paths in the requested form, with per-drive volume identifiers resolved lazily and cached. M3.10 (2026-05-27) closed the cross-process =DuplicateHandle= tracking limitation with proactive-announce / reactive-resolve daemon mediation. M3.10b (2026-05-27) landed the foundational child-process shim propagation infrastructure — the shim's =CreateProcessW/A= hooks now re-route through =DetourCreateProcessWithDllsW/A=, so injection cascades automatically to grandchild probe binaries spawned by sandboxed shells; this is what makes the M3.6 / M3.7 / M3.8 / M3.9 / M3.10 integration tests actually exercise the shim end-to-end on the local dev box. M6 (test-suite hardening) is complete.
   :END:
@@ -1551,6 +1551,108 @@
 
 *** Outstanding Tasks
     - =CreateProcessAsUserW= and =CreateProcessAsUserA= hooks remain pass-through — no Detours helper accepts the token =HANDLE= argument.  Fix path is documented inline.  No real workload has surfaced the need to date.
+
+** Fix-1 (2026-05-27): NT-device paths under =\??\= must not be misclassified as workspace files
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M3.5, M5
+   :END:
+
+*** Background
+    A bench smoke run with =AGENTFS_INTERPOSE_LOG=1= surfaced the
+    following asymmetry in the structured-log stream during MSYS2 bash
+    startup:
+
+    #+begin_example
+    [agentfs-interpose-shim] hook=NtCreateFile raw=\??\MountPointManager  resolved=D:\…\nim-bootstrap\MountPointManager req=FdOpen outcome=error:0xC00000E5
+    [agentfs-interpose-shim] hook=NtCreateFile raw=\??\Nsi                resolved=D:\…\nim-bootstrap\Nsi                req=FdOpen outcome=error:0xC00000E5
+    [agentfs-interpose-shim] hook=NtOpenFile   raw=\Device\SrpDevice      resolved=-                                       req=passthrough outcome=ok
+    [agentfs-interpose-shim] hook=NtOpenFile   raw=\Device\KsecDD         resolved=-                                       req=passthrough outcome=ok
+    #+end_example
+
+    =\Device\KsecDD= and =\Device\SrpDevice= are correctly
+    pass-throughed (the kernel-rooted form is rejected by the
+    classifier's drive-letter check), but =\??\MountPointManager= and
+    =\??\Nsi= are being mis-routed: the shim strips the =\??\=
+    NT-namespace prefix, sees a bare segment with no drive letter,
+    treats it as a *relative* file path, prepends the workspace CWD,
+    and ships =workspace/MountPointManager= to the daemon — which
+    returns =0xC00000E5= (STATUS_NOT_SUPPORTED) because no such file
+    exists.
+
+    The NT =\??\= prefix introduces the "DosDevices" namespace, which
+    contains BOTH drive-letter aliases (=\??\C:=, =\??\D:=) AND
+    kernel-mode service / driver aliases (=\??\MountPointManager=,
+    =\??\Nsi=, =\??\KsecDD=, =\??\SrpDevice=, =\??\NamedPipe\…=, …).
+    Single-segment paths after =\??\= are NEVER filesystem paths.
+
+*** Deliverables
+    - [x] Fixed =canonicalize_for_daemon= in
+      =crates/agentfs-interpose-shim/src/windows/mod.rs= to track
+      whether an NT-namespace prefix was stripped, and to require a
+      drive-letter remainder when so.  Anything else after =\??\= or
+      =\\?\= (bare segments, =Device\…=, =Volume{…}=, …) now returns
+      =None= → pass through.  The CWD-prepend branch is reached only
+      for inputs that lacked an NT-namespace prefix to begin with
+      (legitimate relative paths).
+    - [x] Extended the skip-list in
+      =crates/agentfs-interpose-shim/src/windows/skiplist.rs= with
+      belt-and-suspenders prefix patterns for the NT device tree
+      (=\Device\=, =\??\Device\=), the volume-GUID namespace
+      (=\??\Volume{=, =\\?\Volume{=), and the four most frequently
+      observed bare aliases (=\??\MountPointManager=, =\??\Nsi=,
+      =\??\KsecDD=, =\??\SrpDevice=).  The skip-list runs BEFORE
+      canonicalization, so it short-circuits the raw NT form even
+      before the classifier sees it.  The classifier change is the
+      load-bearing fix — the skip-list is defense in depth.
+
+*** Verification
+    Ten new unit tests pin the classifier behavior end-to-end:
+
+    - =canonicalize_passes_through_nt_named_device_MountPointManager=
+      =crates/agentfs-interpose-shim/src/windows/mod.rs= — asserts
+      =\??\MountPointManager= → =None=.
+    - =canonicalize_passes_through_nt_named_device_Nsi= — asserts
+      =\??\Nsi= → =None=.
+    - =canonicalize_passes_through_unknown_bare_segment_after_qq= —
+      general policy: any bare segment after =\??\= / =\\?\= → =None=.
+    - =canonicalize_passes_through_device_subtree= — =\??\Device\…=
+      always pass-through.
+    - =canonicalize_passes_through_volume_guid_namespace= —
+      =\??\Volume{GUID}\…= pass-through.
+    - =canonicalize_still_handles_drive_letter_paths= — anti-regression:
+      =\??\D:\workspace\file.txt= still resolves to a drive-letter
+      form so the workspace check downstream can route it.
+    - =canonicalize_passes_through_empty_after_strip= — defensive:
+      =\??\= alone returns =None=.
+    - =skips_nt_device_subtree= /
+      =skips_nt_named_device_aliases= /
+      =skips_nt_volume_guid_namespace= in
+      =crates/agentfs-interpose-shim/src/windows/skiplist.rs= — the
+      skip-list also catches these paths in case any code path reaches
+      it with the raw NT form before canonicalization.
+
+    Test counts after the fix:
+    - =cargo test -p agentfs-interpose-shim --lib= → 126 passed
+      (was 116 before this fix).
+    - =cargo test -p agentfs-proto= → 18 passed (unchanged).
+    - =cargo test -p agentfs-daemon --test cross_process_handles= → 6
+      passed (unchanged).
+    - =cargo test -p ah-cli --test sandbox_workspace_agentfs_windows= →
+      16 passed (unchanged).
+    - =cargo test -p ah-sandbox-windows-e2e-tests --test
+      agentfs_shim_child_propagation= → 2 passed (unchanged).
+
+*** Key Source Files
+    - =crates/agentfs-interpose-shim/src/windows/mod.rs= —
+      =canonicalize_for_daemon= now tracks =stripped_nt_namespace= and
+      gates the CWD-prepend branch on a drive-letter remainder check.
+      Module docs above the function explain the NT-namespace
+      classification rule.
+    - =crates/agentfs-interpose-shim/src/windows/skiplist.rs= —
+      =SKIP_PREFIXES= extended with the NT device tree, the
+      volume-GUID namespace, and four observed bare-alias names.
+    - Both files: new unit tests inline.
 
 ** M6: Address the existing test-suite shortcomings the audit identified
    :PROPERTIES:

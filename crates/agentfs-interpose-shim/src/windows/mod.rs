@@ -159,23 +159,77 @@ pub fn relativize_path(abs_path: &str) -> Option<String> {
 ///
 /// This function must NOT call any hooked Win32 APIs (CreateFileW, etc.) to
 /// avoid infinite recursion.
+///
+/// # NT-namespace classification
+///
+/// The NT `\??\` prefix introduces the "DosDevices" namespace, which contains
+/// BOTH drive-letter aliases (`\??\C:`, `\??\D:`) AND named-device aliases
+/// (`\??\MountPointManager`, `\??\Nsi`, `\??\KsecDD`, `\??\NamedPipe\foo`, …).
+/// Similarly, `\??\Device\…` and `\??\Volume{…}` reach the NT device tree
+/// directly, not the filesystem. The shim mediates ONLY filesystem paths —
+/// it must NOT treat a bare NT-device name as a workspace-relative file and
+/// must NOT prepend the workspace dir to it (which would send a bogus
+/// "<workspace>/MountPointManager" path to the daemon and earn 0xC00000E5).
+///
+/// Returns `None` for inputs that resolve to an NT device / named pipe /
+/// non-filesystem object — the caller should pass through to the real API.
+/// Returns `Some(absolute_path)` only for inputs that look like filesystem
+/// paths (drive-letter form, UNC form, or relative paths that resolve against
+/// the CWD).
 pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
     if input.is_empty() {
         return None;
     }
 
-    // Strip NT and Win32 long-path namespace prefixes.
+    // Strip NT and Win32 long-path namespace prefixes.  Remember whether we
+    // stripped a namespace prefix — if so, a bare segment in the remainder
+    // is an NT named-device alias, NOT a relative file path.
     let mut p = input;
+    let mut stripped_nt_namespace = false;
     if let Some(rest) = p.strip_prefix(r"\??\") {
         p = rest;
+        stripped_nt_namespace = true;
     } else if let Some(rest) = p.strip_prefix(r"\\?\") {
         p = rest;
+        stripped_nt_namespace = true;
     }
+
+    // After stripping the prefix, an empty remainder is meaningless — pass
+    // through.  (This also defends against `\??\` and `\\?\` standalone.)
+    if p.is_empty() {
+        return None;
+    }
+
     // Strip the "UNC\" sub-form (`\\?\UNC\server\share\…` → `\\server\share\…`).
     if let Some(rest) = p.strip_prefix("UNC\\") {
         // re-prefix with double-backslash to form a real UNC path
         let unc = format!(r"\\{}", rest);
         return Some(unc);
+    }
+
+    // If we stripped an NT-namespace prefix, the remainder must be a
+    // recognizable filesystem-path form to be treated as a workspace
+    // candidate.  Anything else (bare named device, `Device\…`,
+    // `Volume{…}`, `pipe\…`, etc.) is an NT object → pass through.
+    //
+    // We check this BEFORE the CWD-prepend branch because that branch is
+    // the source of the misclassification bug: a bare segment like
+    // `MountPointManager` would otherwise be joined with the workspace CWD
+    // and shipped to the daemon as a workspace file.
+    if stripped_nt_namespace {
+        // Drive-letter form (single ASCII letter followed by `:`) is the
+        // only filesystem shape valid here.  Everything else under `\??\`
+        // is an NT device alias.
+        let bytes = p.as_bytes();
+        let is_drive_letter = bytes.len() >= 2
+            && (bytes[0].is_ascii_alphabetic())
+            && bytes[1] == b':';
+        if !is_drive_letter {
+            // Bare segment, `Device\…`, `Volume{…}`, `pipe\…`, `mailslot\…`,
+            // `MountPointManager`, `Nsi`, `KsecDD`, `SrpDevice`, etc.
+            // All are NT-device-namespace objects → pass through.
+            return None;
+        }
     }
 
     // Try to resolve relative paths against the CWD.
@@ -414,6 +468,115 @@ mod tests {
     #[test]
     fn canonicalize_empty_returns_none() {
         assert!(canonicalize_for_daemon("").is_none());
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // NT-named-device classification tests
+    //
+    // Background: under the NT `\??\` (DosDevices) namespace, single-segment
+    // paths like `\??\MountPointManager`, `\??\Nsi`, `\??\KsecDD` are aliases
+    // for kernel-mode services / drivers, NOT filesystem paths.  Before the
+    // 2026-05-27 classifier fix the shim treated these as relative paths and
+    // prepended the workspace CWD, then forwarded the bogus path to the
+    // daemon which returned 0xC00000E5 (STATUS_NOT_SUPPORTED).  The fix
+    // gates the CWD-prepend branch on "we did NOT strip an NT-namespace
+    // prefix" — if we DID strip `\??\` / `\\?\`, only drive-letter
+    // remainders proceed; everything else returns None (pass through).
+    // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn canonicalize_passes_through_nt_named_device_MountPointManager() {
+        // Observed in the wild: bash's loader → ntdll opens
+        // `\??\MountPointManager` while resolving drive aliases.  The shim
+        // must NOT route this as `<workspace>/MountPointManager`.
+        assert!(
+            canonicalize_for_daemon(r"\??\MountPointManager").is_none(),
+            "NT named device under \\??\\ must pass through to the kernel"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn canonicalize_passes_through_nt_named_device_Nsi() {
+        // Network Status Information service — also observed during bash
+        // process startup on Windows.
+        assert!(
+            canonicalize_for_daemon(r"\??\Nsi").is_none(),
+            "NT named device \\??\\Nsi must pass through to the kernel"
+        );
+    }
+
+    #[test]
+    fn canonicalize_passes_through_unknown_bare_segment_after_qq() {
+        // The classifier rule is general: any bare segment after `\??\`
+        // that isn't `<drive-letter>:` is an NT-namespace object.  This
+        // pins the general policy, not just the names we've observed.
+        assert!(
+            canonicalize_for_daemon(r"\??\SomeUnknownDevice").is_none(),
+            "bare segment after \\??\\ must pass through (NT-namespace object)"
+        );
+        // Same rule applies to the Win32 long-path prefix `\\?\`.
+        assert!(
+            canonicalize_for_daemon(r"\\?\SomeUnknownDevice").is_none(),
+            "bare segment after \\\\?\\ must pass through (NT-namespace object)"
+        );
+    }
+
+    #[test]
+    fn canonicalize_passes_through_device_subtree() {
+        // `\??\Device\…` reaches the NT device tree — also not a
+        // filesystem path.  Even though `Device\HarddiskVolume3` could
+        // textually look like a directory (`Device` + subpath), it is
+        // never a workspace file.  Pass through.
+        assert!(
+            canonicalize_for_daemon(r"\??\Device\HarddiskVolume3").is_none(),
+            "\\??\\Device\\… subtree must pass through to the kernel"
+        );
+        assert!(
+            canonicalize_for_daemon(r"\??\Device\KsecDD").is_none(),
+            "\\??\\Device\\KsecDD must pass through to the kernel"
+        );
+    }
+
+    #[test]
+    fn canonicalize_passes_through_volume_guid_namespace() {
+        // `\??\Volume{GUID}\…` is the NT-form of a volume identifier —
+        // the same class as Device-tree paths.
+        assert!(
+            canonicalize_for_daemon(r"\??\Volume{12345678-1234-1234-1234-123456789abc}\foo")
+                .is_none(),
+            "\\??\\Volume{{GUID}} must pass through to the kernel"
+        );
+    }
+
+    #[test]
+    fn canonicalize_still_handles_drive_letter_paths() {
+        // The classifier change MUST NOT regress the drive-letter case:
+        // `\??\<letter>:\…` and `\\?\<letter>:\…` are filesystem paths
+        // that the daemon CAN service when in-workspace.  We assert
+        // canonicalize_for_daemon returns Some(...) here; whether
+        // workspace_absolute then maps it to the daemon is a separate
+        // concern handled by the workspace prefix check.
+        let nt_form = canonicalize_for_daemon(r"\??\D:\workspace\file.txt")
+            .expect("\\??\\D:\\… must canonicalize to a drive-letter path");
+        assert!(
+            nt_form.starts_with("D:\\") || nt_form.starts_with("d:\\"),
+            "expected drive-letter form, got: {nt_form}"
+        );
+        let w32_form = canonicalize_for_daemon(r"\\?\D:\workspace\file.txt")
+            .expect("\\\\?\\D:\\… must canonicalize to a drive-letter path");
+        assert!(
+            w32_form.starts_with("D:\\") || w32_form.starts_with("d:\\"),
+            "expected drive-letter form, got: {w32_form}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_passes_through_empty_after_strip() {
+        // `\??\` alone (no remainder) is meaningless — pass through.
+        assert!(canonicalize_for_daemon(r"\??\").is_none());
+        assert!(canonicalize_for_daemon(r"\\?\").is_none());
     }
 
     // ─────────────────────────────────────────────────────────────────────
