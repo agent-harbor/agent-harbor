@@ -204,10 +204,12 @@ Installers and package post-install hooks activate a new version as follows:
 4. Call `ah daemon activate-installed-version` with the finalized installed
    version directory, storage mode, runtime channel, and any package-manager
    pin.
-5. The activation command atomically updates the current pointer and asks an
-   active Agent Harbor daemon to run the hot-upgrade handoff. If no daemon is
-   active, activation succeeds and the next `ah` invocation starts the new
-   version.
+5. If a live Agent Harbor daemon is active, the activation command first asks
+   the new daemon binary to complete the hot-upgrade handoff. It publishes the
+   current pointer only after the successor daemon has taken over; if the
+   successor fails before takeover, the previous current pointer remains in
+   place. If no daemon is active, activation succeeds after publishing the
+   current pointer and the next `ah` invocation starts the new version.
 6. Leave older activation directories in place while runner manifests or daemon
    PID files reference them.
 

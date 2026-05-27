@@ -780,6 +780,22 @@ fn stage_activation_payload(store: &ActivationStore, version: &VersionId) -> Res
     Ok(staged.commit()?)
 }
 
+fn stage_activation_payload_with_daemon(
+    store: &ActivationStore,
+    version: &VersionId,
+    daemon_bin: &Path,
+) -> Result<PathBuf> {
+    let staged = store.stage_version(version.clone())?;
+    std::fs::create_dir_all(staged.path().join("bin"))?;
+    std::fs::create_dir_all(staged.path().join("share/agent-harbor/ah-lib"))?;
+    std::os::unix::fs::symlink(daemon_bin, staged.path().join("bin/ah"))?;
+    std::fs::write(
+        staged.path().join("share/agent-harbor/ah-lib/version"),
+        format!("{version}\n"),
+    )?;
+    Ok(staged.commit()?)
+}
+
 fn write_runner_live_reference(
     store: &ActivationStore,
     runner: &RunnerProc,
@@ -800,6 +816,47 @@ fn write_runner_live_reference(
     );
     store.write_live_reference(&reference)?;
     Ok(())
+}
+
+async fn run_public_activation_with_fault(
+    env: &M3Env,
+    installed_version_dir: &Path,
+    version: &VersionId,
+    fault: &str,
+    label: &str,
+) -> Result<std::process::Output> {
+    let mut cmd = env.command();
+    cmd.env("AH_DAEMON_UPGRADE_FAULT", fault)
+        .args([
+            "daemon",
+            "activate-installed-version",
+            "--storage-mode",
+            "managed",
+            "--version-id",
+            version.as_str(),
+            "--runtime-channel",
+            "native-linux",
+        ])
+        .arg("--installed-version-dir")
+        .arg(installed_version_dir)
+        .arg("--activation-store")
+        .arg(&env.activation_store)
+        .arg("--pid-file")
+        .arg(&env.pid_file)
+        .arg("--control-sock")
+        .arg(&env.control_sock)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = cmd.output().await.context("running public activation command")?;
+    std::fs::write(
+        env.evidence_dir.join(format!("{label}.stdout.log")),
+        &output.stdout,
+    )?;
+    std::fs::write(
+        env.evidence_dir.join(format!("{label}.stderr.log")),
+        &output.stderr,
+    )?;
+    Ok(output)
 }
 
 async fn run_m3_scenario(test_name: &str) -> Result<ScenarioEvidence> {
@@ -1163,6 +1220,147 @@ async fn e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption() -> Resu
             "post_failure_runner_recorded_by_old_daemon": true,
             "pre_failure_follower_survived": true,
             "validated_live_runner_references": store.live_references()?.len(),
+        }))?,
+    )?;
+
+    daemon_n.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption()
+-> Result<()> {
+    let env = M3Env::new(
+        "e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption",
+    )?;
+    std::fs::write(
+        env.evidence_dir.join("test-name.txt"),
+        "e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption",
+    )?;
+
+    let store = ActivationStore::open(&env.activation_store)?;
+    let version_n = VersionId::new("N")?;
+    let version_np1 = VersionId::new("N-plus-1-public")?;
+    let root_n = stage_activation_payload(&store, &version_n)?;
+    let root_np1 = stage_activation_payload_with_daemon(&store, &version_np1, &env.ah_bin)?;
+    store.activate_version(&version_n)?;
+
+    let rest_port = reserve_rest_port()?;
+    let rest_bridge_url = format!("http://127.0.0.1:{rest_port}");
+    let daemon_n = spawn_daemon(&env, "N", None, Some(rest_port), Some(&rest_bridge_url))?;
+    let pid_n = wait_for_pid(&env, "N", None).await?;
+
+    let runner =
+        spawn_runner_with_options(&env, "m6-public-rollback-live", "N", None, Some(&root_n))?;
+    let runner_pid = runner.pid;
+    let manifest = wait_for_manifest(&runner.manifest).await?;
+    assert_eq!(manifest["payload_root"], root_n.to_string_lossy().as_ref());
+    assert_eq!(
+        manifest["runtime_root_pin"]["status"], "pinned",
+        "public activation rollback regression requires a real live runner reference"
+    );
+    write_runner_live_reference(
+        &store,
+        &runner,
+        &version_n,
+        &root_n,
+        RUNNER_PROTOCOL_VERSION_CURRENT,
+    )?;
+    wait_for_events(&env, "m6-public-rollback-live", 1).await?;
+    let pre_failure_follower = FollowerProbe::connect(&runner.session_sock).await?;
+    pre_failure_follower.wait_contains("m6-public-rollback-live:pre").await?;
+    pre_failure_follower.wait_contains("m6-public-rollback-live:tick").await?;
+
+    let activation_output = run_public_activation_with_fault(
+        &env,
+        &root_np1,
+        &version_np1,
+        "before-adoption",
+        "public-activation-before-adoption",
+    )
+    .await?;
+    assert!(
+        !activation_output.status.success(),
+        "public activation with injected adoption failure unexpectedly succeeded; evidence: {}",
+        env.evidence_dir.display()
+    );
+    let activation_stderr = String::from_utf8_lossy(&activation_output.stderr);
+    assert!(
+        activation_stderr.contains("successor daemon pid")
+            && activation_stderr.contains("before taking over"),
+        "public activation failure should report successor takeover failure; stderr: {activation_stderr}; evidence: {}",
+        env.evidence_dir.display()
+    );
+
+    let pid_after = read_pid_file(&env.pid_file)?;
+    assert_eq!(
+        pid_after.pid,
+        pid_n.pid,
+        "failed public activation must leave daemon N as PID-file owner; evidence: {}",
+        env.evidence_dir.display()
+    );
+    assert_eq!(pid_after.version, "N");
+    assert_eq!(
+        store.current_version()?.as_ref(),
+        Some(&version_n),
+        "failed public activation must leave activation current on N; evidence: {}",
+        env.evidence_dir.display()
+    );
+    assert_eq!(
+        store.current_root()?.as_ref(),
+        Some(&root_n),
+        "failed public activation must not publish the N+1 installed-version root; evidence: {}",
+        env.evidence_dir.display()
+    );
+    assert!(
+        root_np1.exists(),
+        "failed public activation should leave N+1 payload available for retry; evidence: {}",
+        env.evidence_dir.display()
+    );
+    assert!(is_pid_alive(pid_n.pid), "daemon N must remain alive");
+    assert!(
+        is_pid_alive(runner_pid),
+        "live runner was killed by failed public activation"
+    );
+
+    let runner_after_failure = spawn_runner_with_options(
+        &env,
+        "m6-public-rollback-after-failure",
+        "N",
+        None,
+        Some(&root_n),
+    )?;
+    let manifest_after_failure = wait_for_manifest(&runner_after_failure.manifest).await?;
+    assert_eq!(
+        manifest_after_failure["payload_root"],
+        root_n.to_string_lossy().as_ref()
+    );
+    let after_failure_events = wait_for_events(&env, "m6-public-rollback-after-failure", 1).await?;
+    assert_contiguous_events(&after_failure_events, 1);
+
+    runner.stop().await?;
+    runner_after_failure.stop().await?;
+    let live_events = wait_for_events(&env, "m6-public-rollback-live", 2).await?;
+    let after_failure_events = wait_for_events(&env, "m6-public-rollback-after-failure", 2).await?;
+    assert_contiguous_events(&live_events, 2);
+    assert_contiguous_events(&after_failure_events, 2);
+    let pre_failure_follower_transcript = pre_failure_follower.finish().await?;
+    assert_transcript_markers("m6-public-rollback-live", &pre_failure_follower_transcript);
+
+    std::fs::write(
+        env.evidence_dir.join("public-activation-assertions.json"),
+        serde_json::to_vec_pretty(&json!({
+            "used_public_activate_installed_version": true,
+            "fault": "before-adoption",
+            "activation_status": activation_output.status.code(),
+            "old_daemon_pid": pid_n.pid,
+            "pid_after_failure": pid_after.pid,
+            "current_version_after_failure": store.current_version()?.map(|v| v.to_string()),
+            "current_root_after_failure": store.current_root()?.map(|root| root.display().to_string()),
+            "live_runner_pid_survived": runner_pid,
+            "post_failure_runner_recorded_by_old_daemon": true,
+            "pre_failure_follower_survived": true,
         }))?,
     )?;
 

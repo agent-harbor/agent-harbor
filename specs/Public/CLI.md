@@ -104,8 +104,11 @@ DESCRIPTION
 Activate a complete installed Agent Harbor version and make it current for new
 daemon/session processes. If the current daemon PID file names a live old
 daemon, the command starts the new version's daemon binary with the hot-upgrade
-handoff flags and passes through the advertised sockets from the PID file. If no
-daemon is running, activation succeeds after publishing the current version.
+handoff flags and passes through the advertised sockets from the PID file. The
+current pointer is published after the successor daemon has taken over the PID
+file; if the successor fails before takeover, activation fails and the previous
+current pointer remains in place. If no daemon is running, activation succeeds
+after publishing the current version.
 
 This command is intended for package activation hooks, Home Manager activation
 scripts, Homebrew post-install/upgrade hooks, app first-launch activation, and

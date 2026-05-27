@@ -18,7 +18,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use std::collections::BTreeMap;
 
@@ -36,6 +36,7 @@ pub use ah_daemon::pidfile::{
 const DEFAULT_REST_PORT: u16 = 3001;
 /// Maximum number of sequential ports to try before giving up.
 const MAX_REST_PORT_ATTEMPTS: u16 = 100;
+const ACTIVATION_SUCCESSOR_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Top-level `ah daemon` arguments.
 #[derive(Args, Debug, Clone)]
@@ -378,6 +379,48 @@ struct ActivationRequest {
     control_sock: Option<PathBuf>,
 }
 
+enum ActivationPublication {
+    ExternalImmutable {
+        runtime_channel: String,
+        installed_version_dir: PathBuf,
+        metadata: BTreeMap<String, String>,
+    },
+    Managed {
+        version: ah_activation_store::VersionId,
+    },
+}
+
+impl ActivationPublication {
+    fn publish(&self, store: &ah_activation_store::ActivationStore) -> Result<()> {
+        match self {
+            Self::ExternalImmutable {
+                runtime_channel,
+                installed_version_dir,
+                metadata,
+            } => {
+                store
+                    .activate_immutable_package_root(
+                        runtime_channel.clone(),
+                        installed_version_dir.clone(),
+                        metadata.clone(),
+                    )
+                    .with_context(|| {
+                        format!(
+                            "activating external immutable installed version {}",
+                            installed_version_dir.display()
+                        )
+                    })?;
+            }
+            Self::Managed { version } => {
+                store
+                    .activate_version(version)
+                    .with_context(|| format!("activating managed installed version {version}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl From<ActivateInstalledVersionArgs> for ActivationRequest {
     fn from(args: ActivateInstalledVersionArgs) -> Self {
         Self {
@@ -443,20 +486,13 @@ fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         metadata.insert("version_id".to_string(), version_id.clone());
     }
 
-    match args.storage_mode {
+    let publication = match args.storage_mode {
         InstalledVersionStorageMode::ExternalImmutable => {
-            store
-                .activate_immutable_package_root(
-                    args.runtime_channel.clone(),
-                    installed_version_dir.clone(),
-                    metadata,
-                )
-                .with_context(|| {
-                    format!(
-                        "activating external immutable installed version {}",
-                        installed_version_dir.display()
-                    )
-                })?;
+            ActivationPublication::ExternalImmutable {
+                runtime_channel: args.runtime_channel.clone(),
+                installed_version_dir: installed_version_dir.clone(),
+                metadata,
+            }
         }
         InstalledVersionStorageMode::Managed => {
             let version_id = args
@@ -472,16 +508,21 @@ fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
                     expected_dir.display()
                 );
             }
-            store
-                .activate_version(&version)
-                .with_context(|| format!("activating managed installed version {version}"))?;
+            if !expected_dir.is_dir() {
+                bail!(
+                    "managed installed version {version} is not staged at {}",
+                    expected_dir.display()
+                );
+            }
+            ActivationPublication::Managed { version }
         }
-    }
+    };
 
     let pid_file_path = resolve_pid_file_path(args.pid_file.as_deref());
     let Some(existing) = read_pid_file_opt(&pid_file_path)
         .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?
     else {
+        publication.publish(&store)?;
         info!(
             installed_version_dir = %installed_version_dir.display(),
             activation_store = %activation_store.display(),
@@ -491,6 +532,7 @@ fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
     };
 
     if !is_pid_alive(existing.pid) {
+        publication.publish(&store)?;
         info!(
             old_pid = existing.pid,
             installed_version_dir = %installed_version_dir.display(),
@@ -508,7 +550,14 @@ fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         pid_file_path: &pid_file_path,
         existing: &existing,
         control_sock_override: args.control_sock.as_deref(),
-    })
+    })?;
+    publication.publish(&store)?;
+    info!(
+        old_pid = existing.pid,
+        installed_version_dir = %installed_version_dir.display(),
+        "activated installed version after daemon handoff"
+    );
+    Ok(())
 }
 
 fn run_cleanup_installed_version(args: CleanupInstalledVersionArgs) -> Result<()> {
@@ -719,20 +768,78 @@ fn spawn_activation_successor(successor: ActivationSuccessor<'_>) -> Result<()> 
         cmd.arg("--no-rest");
     }
 
-    let child = cmd.spawn().with_context(|| {
+    let mut child = cmd.spawn().with_context(|| {
         format!(
             "spawning successor daemon from {} for old pid {}",
             successor.daemon_bin.display(),
             successor.existing.pid
         )
     })?;
+    let new_pid = child.id();
     info!(
         old_pid = successor.existing.pid,
-        new_pid = child.id(),
+        new_pid,
         runtime_root = %successor.runtime_root.display(),
         "spawned successor daemon"
     );
+    wait_for_activation_successor_ready(
+        &mut child,
+        successor.pid_file_path,
+        successor.existing.pid,
+        ACTIVATION_SUCCESSOR_READY_TIMEOUT,
+    )?;
     Ok(())
+}
+
+fn wait_for_activation_successor_ready(
+    child: &mut std::process::Child,
+    pid_file_path: &Path,
+    old_pid: u32,
+    timeout: Duration,
+) -> Result<DaemonPidFile> {
+    let successor_pid = child.id();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().with_context(|| {
+            format!("waiting for successor daemon pid {successor_pid} to take over")
+        })? {
+            bail!(
+                "successor daemon pid {successor_pid} exited with status {status} before taking over {}",
+                pid_file_path.display()
+            );
+        }
+
+        if let Some(current) = read_pid_file_opt(pid_file_path)
+            .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?
+        {
+            if current.pid == successor_pid {
+                if is_pid_alive(current.pid) {
+                    return Ok(current);
+                }
+                bail!(
+                    "successor daemon pid {successor_pid} wrote {} but is no longer alive",
+                    pid_file_path.display()
+                );
+            }
+            if current.pid != old_pid && is_pid_alive(current.pid) {
+                bail!(
+                    "daemon PID file {} was taken over by unexpected pid {}; expected successor pid {successor_pid}",
+                    pid_file_path.display(),
+                    current.pid
+                );
+            }
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            bail!(
+                "successor daemon pid {successor_pid} did not take over {} within {:?}",
+                pid_file_path.display(),
+                timeout
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(not(unix))]

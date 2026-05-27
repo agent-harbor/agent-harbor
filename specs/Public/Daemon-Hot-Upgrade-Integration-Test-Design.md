@@ -482,6 +482,16 @@ the M6 fault injection enabled, and asserts:
 - a runner started after the failed upgrade is accepted by daemon N and records
   contiguous status events.
 
+`e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption`
+is the Linux-local public activation regression for the same failure phase. It
+uses the real `ah daemon activate-installed-version --storage-mode managed`
+entry point against a live daemon and runner reference, injects
+`AH_DAEMON_UPGRADE_FAULT=before-adoption`, and verifies the activation command
+fails before publishing `current.json`. This closes the public-command rollback
+path for the current SIGTERM/rebind implementation without claiming the broader
+container, VM, package-manager, macOS, Windows, or future listener-FD rollback
+gates.
+
 `e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions` is the required
 cleanup scenario. It stages current N+1, a live old N, and an unrelated
 unreferenced version. Cleanup must remove only the unreferenced activation

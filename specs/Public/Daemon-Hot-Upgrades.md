@@ -923,13 +923,15 @@ Nix-specific orchestration around that generic command:
 The generic command is safe for activation hooks:
 
 - It first validates that the installed-version directory is usable, including a
-  daemon binary that can answer `--version`, before recording it as the current
-  installed version.
+  daemon binary that can answer `--version`, before attempting handoff or
+  recording it as the current installed version.
 - If no daemon PID file exists, or if the PID file is stale, it exits
   successfully after updating the current pointer.
 - If a live old daemon is present, it starts
   `${installedVersionDir}/bin/ah daemon serve --upgrade-from <pid-file>` and
-  passes the old advertised sockets from the PID file.
+  passes the old advertised sockets from the PID file. The command publishes
+  `current.json` only after the successor daemon has taken over the PID file; a
+  successor failure before takeover leaves the previous current pointer intact.
 - The successor daemon receives package-manager-neutral `AH_ACTIVATION_STORE`,
   `AH_RUNTIME_ROOT`, `AH_RUNTIME_ROOT_CHANNEL`, and optional
   `AH_RUNTIME_GC_ROOT` environment.
