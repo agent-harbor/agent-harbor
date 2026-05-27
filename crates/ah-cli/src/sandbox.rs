@@ -1651,10 +1651,7 @@ impl SandboxRunArgs {
             if provider_kind == SnapshotProviderKind::AgentFs
                 && fs_snapshots == FsSnapshotsType::AgentfsInterpose
             {
-                let daemon = match spawn_windows_interpose_daemon(
-                    &workspace_path,
-                    &cleanup_token,
-                ) {
+                let daemon = match spawn_windows_interpose_daemon(&workspace_path, &cleanup_token) {
                     Ok(d) => d,
                     Err(e) => {
                         prepared_workspace.cleanup(&workspace_path);
@@ -1677,10 +1674,8 @@ impl SandboxRunArgs {
                 // avoids surprises in logs and matches what
                 // `crates/agentfs/src/modes/interpose.rs:694` emits.
                 let workdir_str = workdir_abs.to_string_lossy().to_string();
-                let workdir_clean = workdir_str
-                    .strip_prefix(r"\\?\")
-                    .unwrap_or(&workdir_str)
-                    .to_string();
+                let workdir_clean =
+                    workdir_str.strip_prefix(r"\\?\").unwrap_or(&workdir_str).to_string();
 
                 // Insert (overriding any inherited values).
                 env_vars.retain(|(k, _)| {
@@ -4283,8 +4278,7 @@ fn wait_named_pipe(pipe_name: &str, timeout: std::time::Duration) -> bool {
         fn WaitNamedPipeW(lpNamedPipeName: *const u16, nTimeOut: u32) -> i32;
     }
 
-    let wide: Vec<u16> =
-        OsStr::new(pipe_name).encode_wide().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = OsStr::new(pipe_name).encode_wide().chain(std::iter::once(0)).collect();
     let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
     let ok = unsafe { WaitNamedPipeW(wide.as_ptr(), timeout_ms) };
     ok != 0

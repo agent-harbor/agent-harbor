@@ -5401,13 +5401,9 @@ impl FsCore {
 
         // 6. Compute the VFS-relative path and the absolute backstore path.
         let vfs_path = self.effective_vfs_path(path)?;
-        let backstore = self
-            .backstore
-            .as_ref()
-            .ok_or(FsError::Unsupported)?;
-        let upper_path = backstore
-            .root_path()
-            .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+        let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+        let upper_path =
+            backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
 
         // 7. If parent directories don't exist in the backstore, create them.
         if let Some(parent) = upper_path.parent() {
@@ -5452,8 +5448,7 @@ impl FsCore {
                             // initially empty; readdir merges upper +
                             // lower minus whiteouts at enumeration time.
                             if attrs.is_dir {
-                                std::fs::create_dir_all(&upper_path)
-                                    .map_err(FsError::Io)?;
+                                std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
                                 let _ = self.register_fd_copyup_node(
                                     &pid_struct,
                                     path,
@@ -5471,20 +5466,16 @@ impl FsCore {
                                 .lower_root
                                 .as_ref()
                                 .ok_or(FsError::InvalidArgument)?;
-                            let lower_path = lower_root
-                                .join(vfs_rel.strip_prefix("/").unwrap_or(vfs_rel));
+                            let lower_path =
+                                lower_root.join(vfs_rel.strip_prefix("/").unwrap_or(vfs_rel));
                             std::fs::copy(&lower_path, &upper_path).map_err(FsError::Io)?;
                             // Register the new upper node so subsequent
                             // resolve_path() calls see it as an upper entry
                             // rather than re-copying from lower.  We do this
                             // best-effort; the file is already materialized
                             // on disk either way.
-                            let _ = self.register_fd_copyup_node(
-                                &pid_struct,
-                                path,
-                                vfs_rel,
-                                &attrs,
-                            );
+                            let _ =
+                                self.register_fd_copyup_node(&pid_struct, path, vfs_rel, &attrs);
                             Ok(upper_path)
                         }
                         Err(_) => {

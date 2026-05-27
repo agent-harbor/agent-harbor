@@ -152,10 +152,7 @@ pub fn is_path_skipped_normalized(normalized: &str) -> bool {
     }
 
     // ── Basename-based skips (loader-target DLLs) ───────────────────
-    let basename = normalized
-        .rsplit_once('\\')
-        .map(|(_, last)| last)
-        .unwrap_or(normalized);
+    let basename = normalized.rsplit_once('\\').map(|(_, last)| last).unwrap_or(normalized);
     for dll in SKIP_DLL_BASENAMES {
         if basename == *dll {
             return true;
@@ -238,7 +235,9 @@ mod tests {
 
     #[test]
     fn skips_pipe_paths_dotted_form() {
-        assert!(is_path_skipped(os(r"\\.\pipe\agentfs-daemon-abc").as_os_str()));
+        assert!(is_path_skipped(
+            os(r"\\.\pipe\agentfs-daemon-abc").as_os_str()
+        ));
         assert!(is_path_skipped(os(r"\\.\PIPE\AgentFS-foo").as_os_str()));
     }
 
@@ -260,13 +259,19 @@ mod tests {
 
     #[test]
     fn skips_msys_runtime_dll() {
-        assert!(is_path_skipped(os(r"C:\msys64\usr\bin\msys-2.0.dll").as_os_str()));
-        assert!(is_path_skipped(os(r"C:\msys64\usr\bin\MSYS-2.0.dll").as_os_str()));
+        assert!(is_path_skipped(
+            os(r"C:\msys64\usr\bin\msys-2.0.dll").as_os_str()
+        ));
+        assert!(is_path_skipped(
+            os(r"C:\msys64\usr\bin\MSYS-2.0.dll").as_os_str()
+        ));
     }
 
     #[test]
     fn skips_cygwin_runtime_dll() {
-        assert!(is_path_skipped(os(r"C:\cygwin64\bin\cygwin1.dll").as_os_str()));
+        assert!(is_path_skipped(
+            os(r"C:\cygwin64\bin\cygwin1.dll").as_os_str()
+        ));
     }
 
     #[test]
@@ -274,14 +279,20 @@ mod tests {
         // A DLL whose name isn't on the runtime allow-list must NOT
         // be skipped — the user may legitimately want to mediate a
         // build artefact that happens to be a DLL.
-        assert!(!is_path_skipped(os(r"C:\workspace\my-build-output\widget.dll").as_os_str()));
+        assert!(!is_path_skipped(
+            os(r"C:\workspace\my-build-output\widget.dll").as_os_str()
+        ));
     }
 
     #[test]
     fn does_not_skip_regular_workspace_files() {
-        assert!(!is_path_skipped(os(r"C:\workspace\src\main.rs").as_os_str()));
+        assert!(!is_path_skipped(
+            os(r"C:\workspace\src\main.rs").as_os_str()
+        ));
         assert!(!is_path_skipped(os(r"C:\workspace\file.txt").as_os_str()));
-        assert!(!is_path_skipped(os(r"D:\my-project\Cargo.toml").as_os_str()));
+        assert!(!is_path_skipped(
+            os(r"D:\my-project\Cargo.toml").as_os_str()
+        ));
     }
 
     #[test]
@@ -298,6 +309,9 @@ mod tests {
 
     #[test]
     fn normalize_lowercases_and_uses_backslashes() {
-        assert_eq!(normalize_for_match(os(r"C:/Foo/Bar.txt").as_os_str()), r"c:\foo\bar.txt");
+        assert_eq!(
+            normalize_for_match(os(r"C:/Foo/Bar.txt").as_os_str()),
+            r"c:\foo\bar.txt"
+        );
     }
 }

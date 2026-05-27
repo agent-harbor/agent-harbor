@@ -221,10 +221,7 @@ fn nt_should_skip_path(raw: &str) -> bool {
     // `\??\pipe\foo` or `\Device\NamedPipe\foo` — both already on the
     // skip-list.  After stripping, basename matching still works for
     // DLL names regardless of namespace prefix.
-    let stripped = raw
-        .strip_prefix(r"\??\")
-        .or_else(|| raw.strip_prefix(r"\\?\"))
-        .unwrap_or(raw);
+    let stripped = raw.strip_prefix(r"\??\").or_else(|| raw.strip_prefix(r"\\?\")).unwrap_or(raw);
     let normalised = stripped.replace('/', "\\").to_lowercase();
     if is_path_skipped_normalized(&normalised) {
         return true;
@@ -243,10 +240,8 @@ pub(crate) fn nt_to_posix_flags(
     create_options: u32,
 ) -> u32 {
     // Derive an access mode.
-    let wants_read =
-        (desired_access & (GENERIC_READ | FILE_READ_DATA)) != 0 || desired_access == 0;
-    let wants_write =
-        (desired_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
+    let wants_read = (desired_access & (GENERIC_READ | FILE_READ_DATA)) != 0 || desired_access == 0;
+    let wants_write = (desired_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
     let access = match (wants_read, wants_write) {
         (true, true) => O_RDWR,
         (false, true) => O_WRONLY,
@@ -342,7 +337,13 @@ unsafe fn nt_fd_open_via_daemon(
     create_options: u32,
 ) -> NTSTATUS {
     if file_handle.is_null() {
-        log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(STATUS_INVALID_PARAMETER as u32));
+        log_hook_str(
+            api,
+            Some(raw_path),
+            Some(abs_path),
+            "FdOpen",
+            Outcome::Error(STATUS_INVALID_PARAMETER as u32),
+        );
         write_iosb(iosb, STATUS_INVALID_PARAMETER, 0);
         return STATUS_INVALID_PARAMETER;
     }
@@ -389,12 +390,24 @@ unsafe fn nt_fd_open_via_daemon(
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
             let status = daemon_error_to_ntstatus(resp);
-            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(status as u32));
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "FdOpen",
+                Outcome::Error(status as u32),
+            );
             write_iosb(iosb, status, 0);
             status
         }
         Some(Ok(_)) => {
-            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(STATUS_UNSUCCESSFUL as u32));
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "FdOpen",
+                Outcome::Error(STATUS_UNSUCCESSFUL as u32),
+            );
             write_iosb(iosb, STATUS_UNSUCCESSFUL, 0);
             STATUS_UNSUCCESSFUL
         }
@@ -402,7 +415,13 @@ unsafe fn nt_fd_open_via_daemon(
             // Daemon unreachable / transport failure. Per AgentFS.md
             // :127-134 we MUST NOT fall back to real ntdll — return an
             // error.
-            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32));
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "FdOpen",
+                Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32),
+            );
             write_iosb(iosb, STATUS_DAEMON_UNREACHABLE, 0);
             STATUS_DAEMON_UNREACHABLE
         }
@@ -549,15 +568,33 @@ unsafe fn nt_query_attrs_via_daemon(
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
             let status = daemon_error_to_ntstatus(resp);
-            log_hook_str(api, Some(raw_path), Some(abs_path), "Stat", Outcome::Error(status as u32));
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "Stat",
+                Outcome::Error(status as u32),
+            );
             (status, None)
         }
         Some(Ok(_)) => {
-            log_hook_str(api, Some(raw_path), Some(abs_path), "Stat", Outcome::Error(STATUS_UNSUCCESSFUL as u32));
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "Stat",
+                Outcome::Error(STATUS_UNSUCCESSFUL as u32),
+            );
             (STATUS_UNSUCCESSFUL, None)
         }
         Some(Err(_)) | None => {
-            log_hook_str(api, Some(raw_path), Some(abs_path), "Stat", Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32));
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "Stat",
+                Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32),
+            );
             (STATUS_DAEMON_UNREACHABLE, None)
         }
     }
@@ -1227,7 +1264,11 @@ pub(crate) unsafe fn write_one_entry(
     let header_size = dir_info_header_size(class)?;
     let name_bytes = entry.name_utf16.len() * 2;
     let raw_size = header_size + name_bytes;
-    let padded_size = if is_last { raw_size } else { align_up_8(raw_size) };
+    let padded_size = if is_last {
+        raw_size
+    } else {
+        align_up_8(raw_size)
+    };
 
     if offset.checked_add(raw_size)? > buf_len {
         // The entry's raw bytes (header + name) don't fit.  Padding
@@ -1383,7 +1424,14 @@ pub(crate) unsafe fn write_dir_entries_to_buffer(
                 let prev_raw = prev_header + prev_name_bytes;
                 let prev_offset = offset - align_up_8(prev_raw);
                 unsafe {
-                    let _ = write_one_entry(buf, buf_len, prev_offset, prev, class, /*is_last*/ true);
+                    let _ = write_one_entry(
+                        buf,
+                        buf_len,
+                        prev_offset,
+                        prev,
+                        class,
+                        /*is_last*/ true,
+                    );
                 }
                 break;
             }
@@ -1490,10 +1538,7 @@ fn matches_name_mask(name: &str, mask: &str) -> bool {
 /// caller is responsible for updating the HANDLE map entry's fd_id
 /// after a successful restart so subsequent DirReads use the new
 /// stream.
-unsafe fn restart_daemon_dir_stream(
-    old_fd_id: u64,
-    workspace_path: &str,
-) -> Result<u64, NTSTATUS> {
+unsafe fn restart_daemon_dir_stream(old_fd_id: u64, workspace_path: &str) -> Result<u64, NTSTATUS> {
     // Best-effort close of the previous stream — failure here is OK
     // because the daemon will reap it on connection close anyway.
     let _ = send_daemon_request(Request::dir_close(old_fd_id));
@@ -1650,16 +1695,16 @@ unsafe fn nt_query_directory_via_daemon(
     let buf = file_information as *mut u8;
     let buf_len = length as usize;
     let status = match unsafe {
-        write_dir_entries_to_buffer(buf, buf_len, &entries, file_information_class, return_single_entry)
+        write_dir_entries_to_buffer(
+            buf,
+            buf_len,
+            &entries,
+            file_information_class,
+            return_single_entry,
+        )
     } {
         Ok(bytes_written) => {
-            log_hook_str(
-                api,
-                None,
-                Some(&original_path),
-                "DirRead",
-                Outcome::Ok,
-            );
+            log_hook_str(api, None, Some(&original_path), "DirRead", Outcome::Ok);
             write_iosb(iosb, STATUS_SUCCESS, bytes_written);
             STATUS_SUCCESS
         }
@@ -1828,8 +1873,8 @@ mod tests {
     #[test]
     fn unicode_string_to_string_decodes_utf16() {
         let (us, _buf) = make_unicode_string(r"\??\C:\foo\bar.txt");
-        let out = unicode_string_to_string(&us as *const UNICODE_STRING)
-            .expect("should decode utf-16");
+        let out =
+            unicode_string_to_string(&us as *const UNICODE_STRING).expect("should decode utf-16");
         assert_eq!(out, r"\??\C:\foo\bar.txt");
     }
 
@@ -1990,9 +2035,7 @@ mod tests {
     fn extract_rename_target_returns_none_on_short_buf() {
         // A 1-byte buffer is shorter than the header — defensive.
         let buf = [0u8; 1];
-        let out = unsafe {
-            extract_rename_target(buf.as_ptr() as *const core::ffi::c_void, 1)
-        };
+        let out = unsafe { extract_rename_target(buf.as_ptr() as *const core::ffi::c_void, 1) };
         assert!(out.is_none());
     }
 
@@ -2058,30 +2101,25 @@ mod tests {
     /// Helper: extract the FileNameLength field from a freshly-written
     /// FILE_DIRECTORY_INFORMATION entry at the given buffer offset.
     fn name_len_at(buf: &[u8], offset: usize) -> u32 {
-        let h = unsafe {
-            &*(buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION_HEADER)
-        };
+        let h = unsafe { &*(buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION_HEADER) };
         h.FileNameLength
     }
 
     fn next_offset_at(buf: &[u8], offset: usize) -> u32 {
-        let h = unsafe {
-            &*(buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION_HEADER)
-        };
+        let h = unsafe { &*(buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION_HEADER) };
         h.NextEntryOffset
     }
 
     fn attrs_at(buf: &[u8], offset: usize) -> u32 {
-        let h = unsafe {
-            &*(buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION_HEADER)
-        };
+        let h = unsafe { &*(buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION_HEADER) };
         h.FileAttributes
     }
 
     fn name_at(buf: &[u8], offset: usize, name_len_bytes: u32) -> String {
         let name_off = offset + std::mem::size_of::<FILE_DIRECTORY_INFORMATION_HEADER>();
         let n = (name_len_bytes as usize) / 2;
-        let slice = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(name_off) as *const u16, n) };
+        let slice =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr().add(name_off) as *const u16, n) };
         String::from_utf16_lossy(slice)
     }
 
@@ -2103,7 +2141,11 @@ mod tests {
         .expect("write should succeed");
         assert!(n > 0, "should write some bytes");
         assert_eq!(name_len_at(&buf, 0), ("alpha.txt".len() * 2) as u32);
-        assert_eq!(next_offset_at(&buf, 0), 0, "single entry → NextEntryOffset 0");
+        assert_eq!(
+            next_offset_at(&buf, 0),
+            0,
+            "single entry → NextEntryOffset 0"
+        );
         assert_eq!(attrs_at(&buf, 0), FILE_ATTRIBUTE_NORMAL);
         assert_eq!(name_at(&buf, 0, name_len_at(&buf, 0)), "alpha.txt");
     }
@@ -2147,7 +2189,10 @@ mod tests {
     #[test]
     fn write_dir_entries_to_buffer_returns_buffer_overflow_when_too_small() {
         // Single entry, but buffer can't even hold the header.
-        let entries = vec![fake_entry("entry-with-a-much-longer-than-needed-name.txt", false)];
+        let entries = vec![fake_entry(
+            "entry-with-a-much-longer-than-needed-name.txt",
+            false,
+        )];
         // 8 bytes is far smaller than any FILE_DIRECTORY_INFORMATION_HEADER.
         let mut tiny = vec![0u8; 8];
         let err = unsafe {
@@ -2197,10 +2242,7 @@ mod tests {
     #[test]
     fn write_dir_entries_to_buffer_handles_directory_attribute() {
         // Mix of file and directory entries — attrs bit must reflect kind.
-        let entries = vec![
-            fake_entry("subdir", true),
-            fake_entry("file.txt", false),
-        ];
+        let entries = vec![fake_entry("subdir", true), fake_entry("file.txt", false)];
         let mut buf = vec![0u8; 1024];
         let _ = unsafe {
             write_dir_entries_to_buffer(
@@ -2257,10 +2299,7 @@ mod tests {
     fn write_dir_entries_to_buffer_supports_file_names_information() {
         // FILE_NAMES_INFORMATION has no FileAttributes field — just
         // NextEntryOffset, FileIndex, FileNameLength, then the name.
-        let entries = vec![
-            fake_entry("a.txt", false),
-            fake_entry("b.txt", false),
-        ];
+        let entries = vec![fake_entry("a.txt", false), fake_entry("b.txt", false)];
         let mut buf = vec![0u8; 256];
         let _ = unsafe {
             write_dir_entries_to_buffer(
@@ -2278,7 +2317,8 @@ mod tests {
         assert_eq!(h0.FileNameLength as usize, "a.txt".len() * 2);
         let name_off = std::mem::size_of::<FILE_NAMES_INFORMATION_HEADER>();
         let n = h0.FileNameLength as usize / 2;
-        let slice = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(name_off) as *const u16, n) };
+        let slice =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr().add(name_off) as *const u16, n) };
         assert_eq!(String::from_utf16_lossy(slice), "a.txt");
         // Chain must point at b.txt.
         assert_ne!(h0.NextEntryOffset, 0);

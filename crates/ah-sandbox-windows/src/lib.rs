@@ -210,13 +210,7 @@ pub fn run_in_job_object_with_dlls(
     env_vars: &[(String, String)],
     inject_dlls: &[&std::path::Path],
 ) -> Result<i32, String> {
-    run_in_job_object_with_dlls_and_safety_net(
-        command,
-        working_dir,
-        env_vars,
-        inject_dlls,
-        None,
-    )
+    run_in_job_object_with_dlls_and_safety_net(command, working_dir, env_vars, inject_dlls, None)
 }
 
 /// Like [`run_in_job_object_with_dlls`] but additionally installs a
@@ -242,6 +236,9 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
     if command.is_empty() {
         return Err("No command specified".to_string());
     }
+
+    #[cfg(not(windows))]
+    let _ = safety_net;
 
     #[cfg(windows)]
     {
@@ -416,19 +413,18 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
         // target.  If subst were primary, we'd be running WinFsp mode
         // (`--fs-snapshots agentfs` on Windows).
         if let Some(plan) = safety_net {
-            let directory = match device_map_per_process::sandbox_device_map_directory(
-                &plan.session_id,
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    unsafe {
-                        TerminateProcess(pi.hProcess, 1);
-                        CloseHandle(pi.hProcess);
-                        CloseHandle(pi.hThread);
+            let directory =
+                match device_map_per_process::sandbox_device_map_directory(&plan.session_id) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        unsafe {
+                            TerminateProcess(pi.hProcess, 1);
+                            CloseHandle(pi.hProcess);
+                            CloseHandle(pi.hThread);
+                        }
+                        return Err(format!("Safety-net directory name invalid: {e}"));
                     }
-                    return Err(format!("Safety-net directory name invalid: {e}"));
-                }
-            };
+                };
             let apply_plan = device_map_per_process::DeviceMapLaunchPlan {
                 editor_pid: pi.dwProcessId,
                 directory,

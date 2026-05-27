@@ -28,9 +28,7 @@ use std::time::{Duration, Instant};
 use agentfs_daemon::HandshakeMessage;
 use agentfs_daemon::handshake::{AllowlistInfo, HandshakeData, ProcessInfo, ShimInfo};
 use agentfs_daemon::named_pipe::SyncNamedPipeStream;
-use agentfs_proto::messages::{
-    FdOpenRequest, FdOpenWindowsResponse, Request, Response,
-};
+use agentfs_proto::messages::{FdOpenRequest, FdOpenWindowsResponse, Request, Response};
 use ssz::{Decode, Encode};
 
 /// Locate the production agentfs-daemon binary built by the test harness.
@@ -88,7 +86,8 @@ fn start_daemon(
     // a valid `\\.\pipe\<name>` form on Windows.
     let pid = std::process::id();
     let nonce = Instant::now().elapsed().as_nanos();
-    let socket_path = std::env::temp_dir().join(format!("agentfs-daemon-test-{}-{}.sock", pid, nonce));
+    let socket_path =
+        std::env::temp_dir().join(format!("agentfs-daemon-test-{}-{}.sock", pid, nonce));
 
     let mut cmd = Command::new(daemon_binary);
     cmd.arg(socket_path.to_string_lossy().as_ref())
@@ -204,10 +203,14 @@ fn send_fd_open(
     stream.flush().map_err(|e| format!("flush request: {}", e))?;
 
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).map_err(|e| format!("read response len: {}", e))?;
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("read response len: {}", e))?;
     let n = u32::from_le_bytes(len_buf) as usize;
     let mut resp_buf = vec![0u8; n];
-    stream.read_exact(&mut resp_buf).map_err(|e| format!("read response body: {}", e))?;
+    stream
+        .read_exact(&mut resp_buf)
+        .map_err(|e| format!("read response body: {}", e))?;
     Response::from_ssz_bytes(&resp_buf).map_err(|e| format!("decode response: {:?}", e))
 }
 
@@ -319,8 +322,8 @@ fn test_daemon_windows_fd_open_duplicates_handle_into_caller() {
                 "regular-file FdOpenWindows should set fd_id = 0 (it's a Directory-only field)"
             );
             // The HANDLE must be usable for ReadFile in our process.
-            let read_back = read_handle_to_end(handle)
-                .expect("ReadFile on duplicated HANDLE should succeed");
+            let read_back =
+                read_handle_to_end(handle).expect("ReadFile on duplicated HANDLE should succeed");
             assert_eq!(
                 read_back, test_content,
                 "ReadFile content from duplicated HANDLE should match the seeded lower-layer file"
@@ -401,7 +404,10 @@ fn test_daemon_windows_fd_open_eager_upperize_on_first_write() {
     let mut found_in_backstore = false;
     if let Ok(walker) = walk_dir(backstore.path()) {
         for path in walker {
-            if path.file_name().map(|n| n == std::ffi::OsStr::new("upperize.txt")).unwrap_or(false)
+            if path
+                .file_name()
+                .map(|n| n == std::ffi::OsStr::new("upperize.txt"))
+                .unwrap_or(false)
             {
                 let bytes = std::fs::read(&path).expect("read upperized file");
                 assert_eq!(
@@ -505,8 +511,7 @@ fn test_daemon_windows_fd_open_declines_when_path_blacklisted() {
     // into `Response::Error`).
     let outside = tempfile::tempdir().expect("create outside-workspace tempdir");
     let blacklist_target = outside.path().join("forbidden.txt");
-    std::fs::write(&blacklist_target, b"should never be readable")
-        .expect("seed outside file");
+    std::fs::write(&blacklist_target, b"should never be readable").expect("seed outside file");
 
     let response = send_fd_open(
         &mut stream,

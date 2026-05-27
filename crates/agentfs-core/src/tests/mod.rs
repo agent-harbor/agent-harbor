@@ -2598,8 +2598,7 @@ fn test_fd_open_windows_resolve_refuses_blacklisted_path() {
                 workspace_roots: vec![workspace_dir.path().to_path_buf()],
                 writable_carveouts: vec![],
                 blacklisted_paths: vec![secret_dir.path().to_path_buf()],
-                default_outside_policy:
-                    crate::config::OutsideWorkspacePolicy::ReadOnly,
+                default_outside_policy: crate::config::OutsideWorkspacePolicy::ReadOnly,
             },
         },
         backstore: BackstoreMode::HostFs {

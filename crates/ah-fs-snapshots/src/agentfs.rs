@@ -789,12 +789,9 @@ impl FsSnapshotProvider for AgentFsProvider {
             // Then delegate to `prepare_writable_workspace_with_socket`,
             // which on Windows opens the control file via the explicit
             // socket path rather than parent-walking the repo.
-            let control_path = std::env::var("AGENTFS_CONTROL_PATH")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| {
-                    ah_domain_types::get_default_mount_point()
-                        .join(".agentfs")
-                        .join("control")
+            let control_path =
+                std::env::var("AGENTFS_CONTROL_PATH").map(PathBuf::from).unwrap_or_else(|_| {
+                    ah_domain_types::get_default_mount_point().join(".agentfs").join("control")
                 });
             tracing::info!(
                 control_path = %control_path.display(),

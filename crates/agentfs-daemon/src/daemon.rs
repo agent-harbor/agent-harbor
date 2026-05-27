@@ -2551,10 +2551,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                             // alongside the shim-side hook code.
                             if matches!(response, Response::FdOpenWindows(_)) {
                                 let mut daemon_guard = daemon.lock().unwrap();
-                                *daemon_guard
-                                    .opened_files
-                                    .entry(path)
-                                    .or_insert(0) += 1;
+                                *daemon_guard.opened_files.entry(path).or_insert(0) += 1;
                             }
                             send_response(&mut stream, &response);
                         }
@@ -2575,8 +2572,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                     interpose_handle_counter += 1;
                                     let handle_token = interpose_handle_counter;
                                     interpose_handle_paths.insert(handle_token, path);
-                                    interpose_handle_flags
-                                        .insert(handle_token, fd_open_req.flags);
+                                    interpose_handle_flags.insert(handle_token, fd_open_req.flags);
 
                                     let response = Response::fd_open(handle_token);
 
@@ -4240,8 +4236,7 @@ pub(crate) fn windows_fd_open(
     daemon: &Arc<Mutex<AgentFsDaemon>>,
 ) -> Response {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FALSE, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FALSE, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
@@ -4266,7 +4261,10 @@ pub(crate) fn windows_fd_open(
         Ok(pid) => pid,
         Err(e) => {
             return Response::error(
-                format!("fd_open(windows): GetNamedPipeClientProcessId failed: {}", e),
+                format!(
+                    "fd_open(windows): GetNamedPipeClientProcessId failed: {}",
+                    e
+                ),
                 Some(posix_errno::EIO),
             );
         }
@@ -4293,10 +4291,7 @@ pub(crate) fn windows_fd_open(
                     format!("fd_open(windows): access denied for path '{}'", path_str),
                     13u32,
                 ),
-                FsError::NotFound => (
-                    format!("fd_open(windows): not found '{}'", path_str),
-                    2u32,
-                ),
+                FsError::NotFound => (format!("fd_open(windows): not found '{}'", path_str), 2u32),
                 FsError::ReadOnlyFilesystem => (
                     format!("fd_open(windows): read-only filesystem for '{}'", path_str),
                     30u32,
@@ -4359,11 +4354,7 @@ pub(crate) fn windows_fd_open(
     // Encode the backstore path as UTF-16 with a NUL terminator for CreateFileW.
     let wide: Vec<u16> = {
         use std::os::windows::ffi::OsStrExt;
-        backstore_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+        backstore_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
     };
 
     // M3.7: detect whether the resolved backstore path is a directory.
@@ -4376,11 +4367,13 @@ pub(crate) fn windows_fd_open(
     // filter — closing the M3.6-era pass-through gap where
     // `NtQueryDirectoryFile` on a daemon-proxied directory HANDLE saw
     // raw backstore entries.
-    let is_directory = std::fs::metadata(&backstore_path)
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
+    let is_directory = std::fs::metadata(&backstore_path).map(|m| m.is_dir()).unwrap_or(false);
     let create_flags = FILE_ATTRIBUTE_NORMAL
-        | if is_directory { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
+        | if is_directory {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
 
     // 4. Open a daemon-local HANDLE against the backstore file.
     let daemon_handle: HANDLE = unsafe {

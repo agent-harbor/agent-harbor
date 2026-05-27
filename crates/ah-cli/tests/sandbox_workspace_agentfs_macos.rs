@@ -127,7 +127,7 @@ fn run_sandbox(
 /// `sandbox_workspace_agentfs_windows.rs::assert_sandbox_does_not_leak`.
 fn assert_sandbox_does_not_leak(provider: &str) {
     let Some(socket_path) = resolve_agentfs_socket_path() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] AgentFS daemon socket not available — set \
              AH_FS_SNAPSHOTS_DAEMON_SOCKET or start the daemon at \
              the macOS default location \
@@ -149,8 +149,7 @@ fn assert_sandbox_does_not_leak(provider: &str) {
     );
     let bash_cmd = format!("touch '{marker}'");
 
-    let (rc, stdout, stderr) =
-        run_sandbox(&ah, ws_path, provider, &bash_cmd, &socket_path);
+    let (rc, stdout, stderr) = run_sandbox(&ah, ws_path, provider, &bash_cmd, &socket_path);
 
     assert_eq!(
         rc, 0,

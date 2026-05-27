@@ -138,7 +138,7 @@ fn run_sandbox(
 /// same shape and any future provider variant can drop in trivially.
 fn assert_sandbox_does_not_leak(provider: &str) {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
              or start `agentfs-winfsp-host Z:` before running this test."
         );
@@ -158,8 +158,7 @@ fn assert_sandbox_does_not_leak(provider: &str) {
     );
     let bash_cmd = format!("touch '{marker}'");
 
-    let (rc, stdout, stderr) =
-        run_sandbox(&ah, ws_path, provider, &bash_cmd, &control_path);
+    let (rc, stdout, stderr) = run_sandbox(&ah, ws_path, provider, &bash_cmd, &control_path);
 
     assert_eq!(
         rc, 0,
@@ -222,7 +221,7 @@ fn windows_sandbox_agentfs_auto_does_not_leak_writes() {
 /// NOT mutate the host file's bytes.
 fn assert_sandbox_does_not_modify_existing(provider: &str, write_via: WriteVia) {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
              or start `agentfs-winfsp-host Z:` before running this test."
         );
@@ -258,8 +257,7 @@ fn assert_sandbox_does_not_modify_existing(provider: &str, write_via: WriteVia) 
         WriteVia::ShellRedirect => format!("echo SANDBOX-OVERWRITE > '{target_name}'"),
     };
 
-    let (rc, stdout, stderr) =
-        run_sandbox(&ah, ws_path, provider, &bash_cmd, &control_path);
+    let (rc, stdout, stderr) = run_sandbox(&ah, ws_path, provider, &bash_cmd, &control_path);
 
     assert_eq!(
         rc, 0,
@@ -323,7 +321,7 @@ fn windows_sandbox_agentfs_interpose_ntcreatefile_does_not_modify_host() {
 #[test]
 fn windows_sandbox_agentfs_interpose_can_read_workspace_file() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
              or start `agentfs-winfsp-host Z:` before running this test."
         );
@@ -506,7 +504,7 @@ fn e2e_cli_level_coverage_exists_for_each_inject_helper_test() {
     if !e2e_tests_dir.exists() {
         // The e2e crate isn't present in this checkout (e.g. a slim
         // build); nothing to lint against.
-        eprintln!(
+        tracing::warn!(
             "[skip] e2e tests directory not found at {}",
             e2e_tests_dir.display()
         );
@@ -556,10 +554,8 @@ fn e2e_cli_level_coverage_exists_for_each_inject_helper_test() {
             // counts — we take the closest one.
             if let Some(fn_idx) = src[..idx].rfind("fn ") {
                 let after_fn = &src[fn_idx + 3..];
-                let name: String = after_fn
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
+                let name: String =
+                    after_fn.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                 if !name.is_empty() {
                     helper_fns_in_file.insert(name);
                 }
@@ -581,7 +577,9 @@ fn e2e_cli_level_coverage_exists_for_each_inject_helper_test() {
             // additional attributes like `#[serial]`, `#[ignore]`,
             // `#[should_panic]`).
             let attr_end = idx + "#[test]".len();
-            let Some(fn_off) = src[attr_end..].find("fn ") else { continue };
+            let Some(fn_off) = src[attr_end..].find("fn ") else {
+                continue;
+            };
             let ident_start = attr_end + fn_off + 3;
             let ident_len: usize = src[ident_start..]
                 .chars()
@@ -597,20 +595,17 @@ fn e2e_cli_level_coverage_exists_for_each_inject_helper_test() {
             // after the identifier through the matching `}`. If we
             // can't match (unlikely with sane source), fall back to
             // "from `{` to next `#[test]` or EOF" — still safe.
-            let Some(brace_rel) = src[ident_start + ident_len..].find('{') else { continue };
+            let Some(brace_rel) = src[ident_start + ident_len..].find('{') else {
+                continue;
+            };
             let body_start = ident_start + ident_len + brace_rel;
             let body_end = match_balanced_brace(&src, body_start).unwrap_or_else(|| {
-                src[body_start..]
-                    .find("#[test]")
-                    .map(|o| body_start + o)
-                    .unwrap_or(src.len())
+                src[body_start..].find("#[test]").map(|o| body_start + o).unwrap_or(src.len())
             });
             let body = &src[body_start..body_end];
 
             let uses_direct = body.contains("inject::launch_with_dll");
-            let uses_helper = helper_fns_in_file
-                .iter()
-                .any(|h| body.contains(&format!("{}(", h)));
+            let uses_helper = helper_fns_in_file.iter().any(|h| body.contains(&format!("{}(", h)));
 
             if uses_direct || uses_helper {
                 helper_tests.insert(name.to_string());
@@ -628,7 +623,8 @@ fn e2e_cli_level_coverage_exists_for_each_inject_helper_test() {
     }
 
     // Find any helper-based tests that aren't accounted for.
-    let unmapped: Vec<&String> = helper_tests.iter().filter(|n| !covered.contains(n.as_str())).collect();
+    let unmapped: Vec<&String> =
+        helper_tests.iter().filter(|n| !covered.contains(n.as_str())).collect();
     assert!(
         unmapped.is_empty(),
         "New helper-based test(s) found in \
@@ -805,7 +801,7 @@ fn e2e_windows_sandbox_interpose_safety_net_catches_hook_gap() {
     // used the test still finds an unused letter.  If every letter is
     // in use, skip — that's a host-config oddity, not a regression.
     let Some(unused_drive_letter) = find_unused_drive_letter() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] e2e_windows_sandbox_interpose_safety_net_catches_hook_gap: \
              no unused DOS drive letter on this host."
         );
@@ -834,7 +830,8 @@ fn e2e_windows_sandbox_interpose_safety_net_catches_hook_gap() {
         "if exist {drive_with_trailing}\\ (exit 7) else (exit 8)",
         drive_with_trailing = drive
     );
-    let cmd_exe = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+    let cmd_exe =
+        std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
     let command = vec![cmd_exe, "/c".to_string(), cmd_line];
     let cwd = std::env::temp_dir();
 
@@ -872,7 +869,7 @@ fn e2e_windows_sandbox_interpose_safety_net_catches_hook_gap() {
                 || err.contains("NtCreateDirectoryObject")
                 || err.contains("OpenProcess")
             {
-                eprintln!(
+                tracing::warn!(
                     "[skip] e2e_windows_sandbox_interpose_safety_net_catches_hook_gap: \
                      safety-net device map could not be installed on this \
                      host (likely missing privileges): {err}"
@@ -935,10 +932,8 @@ fn is_drive_letter_in_use(letter: char) -> bool {
     }
     const DRIVE_NO_ROOT_DIR: u32 = 1;
     let path = format!("{letter}:\\");
-    let wide: Vec<u16> = std::ffi::OsStr::new(&path)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> =
+        std::ffi::OsStr::new(&path).encode_wide().chain(std::iter::once(0)).collect();
     let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
     kind != DRIVE_NO_ROOT_DIR
 }
@@ -1046,7 +1041,7 @@ fn run_sandbox_with_log(
 #[test]
 fn e2e_windows_sandbox_interpose_hook_coverage_complete() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
              or start `agentfs-winfsp-host Z:` before running this test."
         );
@@ -1190,7 +1185,7 @@ fn e2e_windows_sandbox_interpose_hook_coverage_complete() {
 #[test]
 fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
              or start `agentfs-winfsp-host Z:` before running this test."
         );
@@ -1207,7 +1202,7 @@ fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !bash_check {
-        eprintln!(
+        tracing::warn!(
             "[skip] MSYS2 bash not available — install MSYS2 or git for \
              Windows and ensure `bash.exe` is on PATH before running this test."
         );
@@ -1222,8 +1217,13 @@ fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
     // bash's startup path, not anything bash does post-init.  If bash
     // reaches `echo hello` it has successfully loaded msys-2.0.dll
     // (and friends) through the loader's normal LoadLibrary path.
-    let (rc, stdout, stderr) =
-        run_sandbox(&ah, ws_path, "agentfs-interpose", "echo hello", &control_path);
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        "echo hello",
+        &control_path,
+    );
 
     assert_eq!(
         rc, 0,
@@ -1303,7 +1303,7 @@ fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
 #[test]
 fn e2e_windows_sandbox_interpose_handle_based_ops_routed() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
              or start `agentfs-winfsp-host Z:` before running this test."
         );
@@ -1405,7 +1405,7 @@ fn e2e_windows_sandbox_interpose_handle_based_ops_routed() {
 #[test]
 fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
              or start `agentfs-winfsp-host Z:` before running this test."
         );
@@ -1430,8 +1430,7 @@ fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
 
     // Seed a test file in the workspace; the helper will open it.
     let target_name = format!("gfp_probe_{pid}.txt");
-    std::fs::write(ws_path.join(&target_name), b"probe-content")
-        .expect("seed probe target file");
+    std::fs::write(ws_path.join(&target_name), b"probe-content").expect("seed probe target file");
 
     // The helper runs INSIDE the sandbox (so the shim is injected
     // into it).  We use the helper's Windows-side path because
@@ -1458,18 +1457,14 @@ fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
         .find_map(|l| l.strip_prefix("OPENED="))
         .map(str::to_string)
         .unwrap_or_else(|| {
-            panic!(
-                "probe did not emit an `OPENED=` line.\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            )
+            panic!("probe did not emit an `OPENED=` line.\nstdout:\n{stdout}\nstderr:\n{stderr}")
         });
     let resolved = stdout
         .lines()
         .find_map(|l| l.strip_prefix("RESOLVED="))
         .map(str::to_string)
         .unwrap_or_else(|| {
-            panic!(
-                "probe did not emit a `RESOLVED=` line.\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            )
+            panic!("probe did not emit a `RESOLVED=` line.\nstdout:\n{stdout}\nstderr:\n{stderr}")
         });
 
     // Strip extended-length / NT-namespace prefixes for comparison.
@@ -1522,8 +1517,7 @@ fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
     let opened_tail = opened_norm.rsplit('\\').next().unwrap_or(&opened_norm);
     let resolved_tail = resolved_norm.rsplit('\\').next().unwrap_or(&resolved_norm);
     assert_eq!(
-        opened_tail,
-        resolved_tail,
+        opened_tail, resolved_tail,
         "M3.6 GetFinalPathNameByHandleW: opened/resolved tail \
          components disagree.\nOPENED={opened}\nRESOLVED={resolved}",
     );
@@ -1566,7 +1560,7 @@ fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
 #[test]
 fn e2e_windows_sandbox_interpose_get_final_path_honors_all_flag_variants() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
              or start `agentfs-winfsp-host Z:` before running this test."
         );
@@ -1579,7 +1573,11 @@ fn e2e_windows_sandbox_interpose_get_final_path_honors_all_flag_variants() {
     let pid = std::process::id();
 
     let probe_path = PathBuf::from(env!("CARGO_BIN_EXE_get_final_path_probe"));
-    assert!(probe_path.exists(), "probe binary missing: {}", probe_path.display());
+    assert!(
+        probe_path.exists(),
+        "probe binary missing: {}",
+        probe_path.display()
+    );
 
     let target_name = format!("gfp_all_{pid}.txt");
     std::fs::write(ws_path.join(&target_name), b"probe-content").expect("seed target");
@@ -1727,7 +1725,7 @@ fn e2e_windows_sandbox_interpose_get_final_path_honors_all_flag_variants() {
 #[test]
 fn e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
              or start `agentfs-winfsp-host Z:` before running this test."
         );
@@ -1867,7 +1865,7 @@ fn e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts() {
 #[test]
 fn e2e_windows_sandbox_interpose_deferred_delete_on_close() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
+        tracing::warn!(
             "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
              or start `agentfs-winfsp-host Z:` before running this test."
         );

@@ -24,13 +24,11 @@ use std::sync::Mutex;
 
 use agentfs_proto::messages::{Request, Response};
 use once_cell::sync::Lazy;
-use windows_sys::Win32::Foundation::{
-    HANDLE, INVALID_HANDLE_VALUE, SetLastError,
-};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, SetLastError};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_SHARE_MODE, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
+    FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
+    WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 
 use super::error_map::{ERROR_GEN_FAILURE, posix_errno_to_win32};
@@ -202,18 +200,36 @@ unsafe fn fd_open_via_daemon(
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
             let code = daemon_error_to_win32(resp);
-            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(code));
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "FdOpen",
+                Outcome::Error(code),
+            );
             set_last_error(code);
             INVALID_HANDLE_VALUE
         }
         Some(Ok(_)) => {
-            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(ERROR_GEN_FAILURE));
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "FdOpen",
+                Outcome::Error(ERROR_GEN_FAILURE),
+            );
             // Unexpected response variant; treat as error.
             set_last_error(ERROR_GEN_FAILURE);
             INVALID_HANDLE_VALUE
         }
         Some(Err(_)) | None => {
-            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Error(ERROR_GEN_FAILURE));
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "FdOpen",
+                Outcome::Error(ERROR_GEN_FAILURE),
+            );
             // Daemon unreachable or transport failure. Per AgentFS.md:127-134,
             // NEVER fall back to the unhooked CreateFileW — fail the call.
             set_last_error(ERROR_GEN_FAILURE);
@@ -646,7 +662,11 @@ stackable_hooks::hook! {
 /// Shared rename implementation for `MoveFile{Ex,W,WithProgress}W`.
 /// `api` is the structured-log label for the calling hook
 /// (e.g. `"MoveFileExW"`).
-unsafe fn rename_via_daemon(api: &'static str, old_w: *const u16, new_w: *const u16) -> Option<i32> {
+unsafe fn rename_via_daemon(
+    api: &'static str,
+    old_w: *const u16,
+    new_w: *const u16,
+) -> Option<i32> {
     let old_path = wide_to_string(old_w)?;
     let new_path = wide_to_string(new_w)?;
     // If either side is on the skip-list, refuse to handle it here —
@@ -664,17 +684,35 @@ unsafe fn rename_via_daemon(api: &'static str, old_w: *const u16, new_w: *const 
     let request = Request::rename(old_abs, new_abs);
     Some(match send_daemon_request(request) {
         Some(Ok(Response::Rename(_))) => {
-            log_hook_str(api, Some(&raw_combined), Some(&resolved_combined), "Rename", Outcome::Ok);
+            log_hook_str(
+                api,
+                Some(&raw_combined),
+                Some(&resolved_combined),
+                "Rename",
+                Outcome::Ok,
+            );
             1
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
             let code = daemon_error_to_win32(resp);
-            log_hook_str(api, Some(&raw_combined), Some(&resolved_combined), "Rename", Outcome::Error(code));
+            log_hook_str(
+                api,
+                Some(&raw_combined),
+                Some(&resolved_combined),
+                "Rename",
+                Outcome::Error(code),
+            );
             set_last_error(code);
             0
         }
         Some(Ok(_)) | Some(Err(_)) | None => {
-            log_hook_str(api, Some(&raw_combined), Some(&resolved_combined), "Rename", Outcome::Error(ERROR_GEN_FAILURE));
+            log_hook_str(
+                api,
+                Some(&raw_combined),
+                Some(&resolved_combined),
+                "Rename",
+                Outcome::Error(ERROR_GEN_FAILURE),
+            );
             set_last_error(ERROR_GEN_FAILURE);
             0
         }
@@ -965,7 +1003,8 @@ unsafe fn dir_iter_read(daemon_handle: u64) -> Option<Vec<(String, u8)>> {
     let request = Request::dir_read(daemon_handle);
     match send_daemon_request(request) {
         Some(Ok(Response::DirRead(resp))) => {
-            let entries = resp.entries
+            let entries = resp
+                .entries
                 .into_iter()
                 .map(|e| (String::from_utf8_lossy(&e.name).to_string(), e.kind))
                 .collect();
@@ -1016,7 +1055,13 @@ unsafe fn find_first_via_daemon(
     let daemon_handle = match dir_iter_open(&abs_path) {
         Some(h) => h,
         None => {
-            log_hook_str(api, Some(&raw_path_for_log), Some(&log_path), "DirOpen", Outcome::Error(ERROR_GEN_FAILURE));
+            log_hook_str(
+                api,
+                Some(&raw_path_for_log),
+                Some(&log_path),
+                "DirOpen",
+                Outcome::Error(ERROR_GEN_FAILURE),
+            );
             return Some(INVALID_HANDLE_VALUE);
         }
     };
@@ -1024,20 +1069,38 @@ unsafe fn find_first_via_daemon(
     let entries = match dir_iter_read(daemon_handle) {
         Some(e) => e,
         None => {
-            log_hook_str(api, Some(&raw_path_for_log), Some(&log_path), "DirRead", Outcome::Error(ERROR_GEN_FAILURE));
+            log_hook_str(
+                api,
+                Some(&raw_path_for_log),
+                Some(&log_path),
+                "DirRead",
+                Outcome::Error(ERROR_GEN_FAILURE),
+            );
             dir_iter_close(daemon_handle);
             return Some(INVALID_HANDLE_VALUE);
         }
     };
 
     if entries.is_empty() {
-        log_hook_str(api, Some(&raw_path_for_log), Some(&log_path), "DirRead", Outcome::Error(ERROR_FILE_NOT_FOUND));
+        log_hook_str(
+            api,
+            Some(&raw_path_for_log),
+            Some(&log_path),
+            "DirRead",
+            Outcome::Error(ERROR_FILE_NOT_FOUND),
+        );
         dir_iter_close(daemon_handle);
         set_last_error(ERROR_FILE_NOT_FOUND);
         return Some(INVALID_HANDLE_VALUE);
     }
 
-    log_hook_str(api, Some(&raw_path_for_log), Some(&log_path), "DirOpen", Outcome::Ok);
+    log_hook_str(
+        api,
+        Some(&raw_path_for_log),
+        Some(&log_path),
+        "DirOpen",
+        Outcome::Ok,
+    );
 
     let (first_name, first_kind) = (&entries[0].0, entries[0].1);
     write_find_data(find_data, first_name, first_kind);
@@ -1049,10 +1112,7 @@ unsafe fn find_first_via_daemon(
         path: abs_path,
     });
     let raw = Box::into_raw(state);
-    DIR_ITERATORS
-        .lock()
-        .unwrap()
-        .insert(raw as u64, Box::from_raw(raw));
+    DIR_ITERATORS.lock().unwrap().insert(raw as u64, Box::from_raw(raw));
     let find_handle = raw as usize as HANDLE;
     // M3.6: also register in the global HANDLE map so the audit-level
     // visibility into "is this a daemon-proxied handle?" is uniform
@@ -1277,17 +1337,41 @@ pub(super) fn deferred_unlink_via_daemon(api: &'static str, original_path: &std:
     let request = Request::unlink(path.clone());
     match send_daemon_request(request) {
         Some(Ok(Response::Unlink(_))) => {
-            log_hook_str(api, None, Some(&path), "FileDispositionInfo[deferred-unlink]", Outcome::Ok);
+            log_hook_str(
+                api,
+                None,
+                Some(&path),
+                "FileDispositionInfo[deferred-unlink]",
+                Outcome::Ok,
+            );
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
             let code = daemon_error_to_win32(resp);
-            log_hook_str(api, None, Some(&path), "FileDispositionInfo[deferred-unlink]", Outcome::Error(code));
+            log_hook_str(
+                api,
+                None,
+                Some(&path),
+                "FileDispositionInfo[deferred-unlink]",
+                Outcome::Error(code),
+            );
         }
         Some(Ok(_)) => {
-            log_hook_str(api, None, Some(&path), "FileDispositionInfo[deferred-unlink]", Outcome::Error(ERROR_GEN_FAILURE));
+            log_hook_str(
+                api,
+                None,
+                Some(&path),
+                "FileDispositionInfo[deferred-unlink]",
+                Outcome::Error(ERROR_GEN_FAILURE),
+            );
         }
         Some(Err(_)) | None => {
-            log_hook_str(api, None, Some(&path), "FileDispositionInfo[deferred-unlink]", Outcome::Error(ERROR_GEN_FAILURE));
+            log_hook_str(
+                api,
+                None,
+                Some(&path),
+                "FileDispositionInfo[deferred-unlink]",
+                Outcome::Error(ERROR_GEN_FAILURE),
+            );
         }
     }
 }

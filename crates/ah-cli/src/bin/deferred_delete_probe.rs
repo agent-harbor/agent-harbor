@@ -41,33 +41,45 @@
 //!   `CLOSED_B`
 //!   `DONE`
 
-#![cfg(target_os = "windows")]
-
+#[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(target_os = "windows")]
 use std::path::PathBuf;
 
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, GetLastError, INVALID_HANDLE_VALUE, SetLastError,
-    DUPLICATE_SAME_ACCESS,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GetLastError, INVALID_HANDLE_VALUE,
+    SetLastError,
 };
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, SetFileInformationByHandle,
 };
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+#[cfg(not(target_os = "windows"))]
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(1)
+}
+
+#[cfg(target_os = "windows")]
 fn to_wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// `FILE_INFO_BY_HANDLE_CLASS::FileDispositionInfo` == 4.
+#[cfg(target_os = "windows")]
 const FILE_DISPOSITION_INFO: i32 = 4;
 
+#[cfg(target_os = "windows")]
 #[repr(C)]
 struct FileDispositionInfoStruct {
     delete_file: u8,
 }
 
+#[cfg(target_os = "windows")]
 fn read_one_byte(handle: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<usize> {
     let mut buf = [0u8; 1];
     let mut read = 0u32;
@@ -88,10 +100,11 @@ fn read_one_byte(handle: windows_sys::Win32::Foundation::HANDLE) -> std::io::Res
     Ok(read as usize)
 }
 
+#[cfg(target_os = "windows")]
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 2 {
-        eprintln!("usage: deferred_delete_probe <workspace_relative_path>");
+        tracing::error!("usage: deferred_delete_probe <workspace_relative_path>");
         return std::process::ExitCode::from(2);
     }
     let rel_path = &args[1];
@@ -99,7 +112,7 @@ fn main() -> std::process::ExitCode {
     let cwd = match std::env::current_dir() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("current_dir failed: {e}");
+            tracing::error!("current_dir failed: {e}");
             return std::process::ExitCode::from(3);
         }
     };
@@ -126,7 +139,7 @@ fn main() -> std::process::ExitCode {
         )
     };
     if handle_a == INVALID_HANDLE_VALUE {
-        eprintln!("CreateFileW failed: GLE={}", unsafe { GetLastError() });
+        tracing::error!("CreateFileW failed: GLE={}", unsafe { GetLastError() });
         return std::process::ExitCode::from(4);
     }
     println!("OPENED={absolute_str}");
@@ -146,7 +159,7 @@ fn main() -> std::process::ExitCode {
         )
     };
     if dup_ok == 0 || handle_b.is_null() {
-        eprintln!("DuplicateHandle failed: GLE={}", unsafe { GetLastError() });
+        tracing::error!("DuplicateHandle failed: GLE={}", unsafe { GetLastError() });
         unsafe { CloseHandle(handle_a) };
         return std::process::ExitCode::from(5);
     }
@@ -163,7 +176,7 @@ fn main() -> std::process::ExitCode {
         )
     };
     if mark_ok == 0 {
-        eprintln!(
+        tracing::error!(
             "SetFileInformationByHandle(FileDispositionInfo) failed: GLE={}",
             unsafe { GetLastError() }
         );
@@ -179,7 +192,7 @@ fn main() -> std::process::ExitCode {
     match read_one_byte(handle_b) {
         Ok(n) => println!("READ_B_BEFORE_CLOSE_A={n}"),
         Err(e) => {
-            eprintln!("ReadFile(B) before close A failed: {e}");
+            tracing::error!("ReadFile(B) before close A failed: {e}");
             unsafe {
                 CloseHandle(handle_b);
                 CloseHandle(handle_a);
@@ -192,7 +205,7 @@ fn main() -> std::process::ExitCode {
     // so the shim must NOT issue Request::Unlink yet.
     let close_a_ok = unsafe { CloseHandle(handle_a) };
     if close_a_ok == 0 {
-        eprintln!("CloseHandle(A) failed: GLE={}", unsafe { GetLastError() });
+        tracing::error!("CloseHandle(A) failed: GLE={}", unsafe { GetLastError() });
         unsafe { CloseHandle(handle_b) };
         return std::process::ExitCode::from(8);
     }
@@ -214,7 +227,7 @@ fn main() -> std::process::ExitCode {
     match read_one_byte(handle_b) {
         Ok(n) => println!("READ_B_AFTER_CLOSE_A={n}"),
         Err(e) => {
-            eprintln!("ReadFile(B) after close A failed: {e}");
+            tracing::error!("ReadFile(B) after close A failed: {e}");
             unsafe { CloseHandle(handle_b) };
             return std::process::ExitCode::from(9);
         }
@@ -224,7 +237,7 @@ fn main() -> std::process::ExitCode {
     // → the shim issues Request::Unlink BEFORE call_next!(CloseHandle).
     let close_b_ok = unsafe { CloseHandle(handle_b) };
     if close_b_ok == 0 {
-        eprintln!("CloseHandle(B) failed: GLE={}", unsafe { GetLastError() });
+        tracing::error!("CloseHandle(B) failed: GLE={}", unsafe { GetLastError() });
         return std::process::ExitCode::from(10);
     }
     println!("CLOSED_B");

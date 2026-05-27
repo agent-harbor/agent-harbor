@@ -72,7 +72,8 @@ const VOLUME_NAME_DOS: u32 = 0x0;
 const VOLUME_NAME_GUID: u32 = 0x1;
 const VOLUME_NAME_NT: u32 = 0x2;
 const VOLUME_NAME_NONE: u32 = 0x4;
-const VOLUME_NAME_MASK: u32 = VOLUME_NAME_DOS | VOLUME_NAME_GUID | VOLUME_NAME_NT | VOLUME_NAME_NONE;
+const VOLUME_NAME_MASK: u32 =
+    VOLUME_NAME_DOS | VOLUME_NAME_GUID | VOLUME_NAME_NT | VOLUME_NAME_NONE;
 
 #[allow(dead_code)] // used only for documentation parity in tests / docs;
 // the production code path tests for `FILE_NAME_OPENED` directly.
@@ -514,7 +515,10 @@ pub(crate) struct VolumeInfo {
 /// `GetFinalPathNameByHandleW` callers expect the backslash form.
 pub(crate) fn split_drive(path: &str) -> Option<(char, String)> {
     // Strip Win32 long-path prefix if present.
-    let stripped = path.strip_prefix(r"\\?\").or_else(|| path.strip_prefix(r"\??\")).unwrap_or(path);
+    let stripped = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix(r"\??\"))
+        .unwrap_or(path);
     let bytes = stripped.as_bytes();
     if bytes.len() < 2 {
         return None;
@@ -701,7 +705,8 @@ fn resolve_volume_info_uncached(drive_letter: char) -> Option<VolumeInfo> {
     // strip it so the formatter can re-attach the remainder).
     use std::os::windows::ffi::OsStringExt;
     let nul = guid_buf.iter().position(|&c| c == 0).unwrap_or(guid_buf.len());
-    let guid_form_raw = std::ffi::OsString::from_wide(&guid_buf[..nul]).to_string_lossy().into_owned();
+    let guid_form_raw =
+        std::ffi::OsString::from_wide(&guid_buf[..nul]).to_string_lossy().into_owned();
     let guid_form = guid_form_raw.trim_end_matches('\\').to_string();
 
     // ── NT-device form ───────────────────────────────────────────
@@ -712,16 +717,17 @@ fn resolve_volume_info_uncached(drive_letter: char) -> Option<VolumeInfo> {
         .chain(std::iter::once(0))
         .collect();
     let mut nt_buf = vec![0u16; 1024];
-    let written = unsafe {
-        QueryDosDeviceW(dos_name.as_ptr(), nt_buf.as_mut_ptr(), nt_buf.len() as u32)
-    };
+    let written =
+        unsafe { QueryDosDeviceW(dos_name.as_ptr(), nt_buf.as_mut_ptr(), nt_buf.len() as u32) };
     if written == 0 {
         return None;
     }
     // The return is a sequence of NUL-terminated strings; the first
     // one is the canonical device path.
     let first_nul = nt_buf.iter().position(|&c| c == 0).unwrap_or(nt_buf.len());
-    let nt_form = std::ffi::OsString::from_wide(&nt_buf[..first_nul]).to_string_lossy().into_owned();
+    let nt_form = std::ffi::OsString::from_wide(&nt_buf[..first_nul])
+        .to_string_lossy()
+        .into_owned();
 
     Some(VolumeInfo { guid_form, nt_form })
 }
@@ -1088,12 +1094,7 @@ mod tests {
     #[test]
     fn format_path_dos_opened() {
         // Opened-form keeps the `..` component.
-        let out = format_final_path(
-            r"D:\foo\..\bar",
-            VolumeForm::Dos,
-            NameForm::Opened,
-            None,
-        );
+        let out = format_final_path(r"D:\foo\..\bar", VolumeForm::Dos, NameForm::Opened, None);
         assert_eq!(out, Some(r"\\?\D:\foo\..\bar".to_string()));
     }
 
@@ -1110,12 +1111,7 @@ mod tests {
 
     #[test]
     fn format_path_none_opened() {
-        let out = format_final_path(
-            r"D:\foo\..\bar",
-            VolumeForm::None,
-            NameForm::Opened,
-            None,
-        );
+        let out = format_final_path(r"D:\foo\..\bar", VolumeForm::None, NameForm::Opened, None);
         assert_eq!(out, Some(r"\foo\..\bar".to_string()));
     }
 
@@ -1128,10 +1124,7 @@ mod tests {
             NameForm::Normalized,
             Some(&info),
         );
-        assert_eq!(
-            out,
-            Some(format!("{}\\bar", info.guid_form))
-        );
+        assert_eq!(out, Some(format!("{}\\bar", info.guid_form)));
     }
 
     #[test]
@@ -1143,10 +1136,7 @@ mod tests {
             NameForm::Opened,
             Some(&info),
         );
-        assert_eq!(
-            out,
-            Some(format!("{}\\foo\\..\\bar", info.guid_form))
-        );
+        assert_eq!(out, Some(format!("{}\\foo\\..\\bar", info.guid_form)));
     }
 
     #[test]
@@ -1158,10 +1148,7 @@ mod tests {
             NameForm::Normalized,
             Some(&info),
         );
-        assert_eq!(
-            out,
-            Some(format!("{}\\bar", info.nt_form))
-        );
+        assert_eq!(out, Some(format!("{}\\bar", info.nt_form)));
     }
 
     #[test]
@@ -1173,31 +1160,18 @@ mod tests {
             NameForm::Opened,
             Some(&info),
         );
-        assert_eq!(
-            out,
-            Some(format!("{}\\foo\\..\\bar", info.nt_form))
-        );
+        assert_eq!(out, Some(format!("{}\\foo\\..\\bar", info.nt_form)));
     }
 
     #[test]
     fn format_path_guid_returns_none_without_volume_info() {
-        let out = format_final_path(
-            r"D:\foo\bar",
-            VolumeForm::Guid,
-            NameForm::Normalized,
-            None,
-        );
+        let out = format_final_path(r"D:\foo\bar", VolumeForm::Guid, NameForm::Normalized, None);
         assert!(out.is_none(), "GUID form requires VolumeInfo");
     }
 
     #[test]
     fn format_path_nt_returns_none_without_volume_info() {
-        let out = format_final_path(
-            r"D:\foo\bar",
-            VolumeForm::Nt,
-            NameForm::Normalized,
-            None,
-        );
+        let out = format_final_path(r"D:\foo\bar", VolumeForm::Nt, NameForm::Normalized, None);
         assert!(out.is_none(), "NT form requires VolumeInfo");
     }
 
@@ -1205,12 +1179,7 @@ mod tests {
     fn format_path_normalises_forward_slashes_in_opened_form() {
         // The shim may receive paths with forward slashes (MSYS callers).
         // Opened-form must still produce backslash output.
-        let out = format_final_path(
-            "D:/foo/bar",
-            VolumeForm::Dos,
-            NameForm::Opened,
-            None,
-        );
+        let out = format_final_path("D:/foo/bar", VolumeForm::Dos, NameForm::Opened, None);
         assert_eq!(out, Some(r"\\?\D:\foo\bar".to_string()));
     }
 

@@ -234,8 +234,20 @@ mod tests {
         // function is callable with arbitrary arguments and returns
         // without panicking.
         LOG_ENABLED.store(false, Ordering::Release);
-        log_hook("test_api", Some(OsStr::new("foo")), Some(OsStr::new("bar")), "Stat", Outcome::Ok);
-        log_hook_str("test_api", Some("foo"), Some("bar"), "Stat", Outcome::Error(5));
+        log_hook(
+            "test_api",
+            Some(OsStr::new("foo")),
+            Some(OsStr::new("bar")),
+            "Stat",
+            Outcome::Ok,
+        );
+        log_hook_str(
+            "test_api",
+            Some("foo"),
+            Some("bar"),
+            "Stat",
+            Outcome::Error(5),
+        );
     }
 
     #[test]

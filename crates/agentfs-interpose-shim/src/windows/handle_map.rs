@@ -230,20 +230,15 @@ impl HandleMap {
     /// kinds, since the daemon never reuses an fd_id for a different
     /// open), this falls back to incrementing the existing row's
     /// refcount — the same behaviour as `register_existing`.
-    pub fn register(
-        &self,
-        handle: HANDLE,
-        original_path: OsString,
-        kind: HandleKind,
-        fd_id: u64,
-    ) {
+    pub fn register(&self, handle: HANDLE, original_path: OsString, kind: HandleKind, fd_id: u64) {
         let key = handle as usize;
 
         // Step 1: install / replace the by_handle entry.  If the
         // HANDLE was previously mapped to a DIFFERENT fd_id,
         // decrement that fd_id's refcount so we don't leak a row.
         let prior_fd_id = {
-            let mut by_handle = self.by_handle.write().expect("HandleMap by_handle RwLock poisoned");
+            let mut by_handle =
+                self.by_handle.write().expect("HandleMap by_handle RwLock poisoned");
             by_handle.insert(key, fd_id)
         };
         if let Some(prev) = prior_fd_id {
@@ -310,7 +305,8 @@ impl HandleMap {
         // returned from DuplicateHandle, but defensive), drop the
         // prior fd_id's refcount.
         let prior = {
-            let mut by_handle = self.by_handle.write().expect("HandleMap by_handle RwLock poisoned");
+            let mut by_handle =
+                self.by_handle.write().expect("HandleMap by_handle RwLock poisoned");
             by_handle.insert(handle as usize, fd_id)
         };
         if let Some(prev) = prior {
@@ -376,7 +372,8 @@ impl HandleMap {
         // there, this is a non-daemon handle and the close-site hook
         // should just call_next!.
         let fd_id = {
-            let mut by_handle = self.by_handle.write().expect("HandleMap by_handle RwLock poisoned");
+            let mut by_handle =
+                self.by_handle.write().expect("HandleMap by_handle RwLock poisoned");
             match by_handle.remove(&key) {
                 Some(id) => id,
                 None => return None,
@@ -464,7 +461,8 @@ impl HandleMap {
     pub fn update_fd_id(&self, handle: HANDLE, new_fd_id: u64) -> bool {
         let key = handle as usize;
         let old_fd_id = {
-            let mut by_handle = self.by_handle.write().expect("HandleMap by_handle RwLock poisoned");
+            let mut by_handle =
+                self.by_handle.write().expect("HandleMap by_handle RwLock poisoned");
             match by_handle.insert(key, new_fd_id) {
                 Some(id) => id,
                 None => {
@@ -490,7 +488,11 @@ impl HandleMap {
         };
         let (path, kind, pending_delete) = {
             let mut state = old_arc.lock().expect("FdState mutex poisoned");
-            let snapshot = (state.original_path.clone(), state.kind, state.pending_delete);
+            let snapshot = (
+                state.original_path.clone(),
+                state.kind,
+                state.pending_delete,
+            );
             state.refcount = state.refcount.saturating_sub(1);
             snapshot
         };
@@ -566,7 +568,9 @@ impl HandleMap {
     #[cfg(test)]
     pub fn refcount_of(&self, fd_id: u64) -> Option<usize> {
         let by_fd_id = self.by_fd_id.read().expect("HandleMap by_fd_id RwLock poisoned");
-        by_fd_id.get(&fd_id).map(|arc| arc.lock().expect("FdState mutex poisoned").refcount)
+        by_fd_id
+            .get(&fd_id)
+            .map(|arc| arc.lock().expect("FdState mutex poisoned").refcount)
     }
 }
 
@@ -620,12 +624,7 @@ mod tests {
     fn unregister_returns_prior_entry() {
         let map = HandleMap::new();
         let h = fake_handle(0xABCD);
-        map.register(
-            h,
-            OsString::from("C:/ws/x"),
-            HandleKind::Directory,
-            42,
-        );
+        map.register(h, OsString::from("C:/ws/x"), HandleKind::Directory, 42);
         let removed = map.unregister(h).expect("unregister should return entry");
         assert_eq!(removed.original_path, OsString::from("C:/ws/x"));
         assert_eq!(removed.kind, HandleKind::Directory);
@@ -818,8 +817,14 @@ mod tests {
         assert!(map.update_path(h_a, OsString::from("/new")));
         assert_eq!(map.refcount_of(13), Some(2));
         // Both HANDLEs see the new path (per-fd_id state).
-        assert_eq!(map.lookup(h_a).unwrap().original_path, OsString::from("/new"));
-        assert_eq!(map.lookup(h_b).unwrap().original_path, OsString::from("/new"));
+        assert_eq!(
+            map.lookup(h_a).unwrap().original_path,
+            OsString::from("/new")
+        );
+        assert_eq!(
+            map.lookup(h_b).unwrap().original_path,
+            OsString::from("/new")
+        );
     }
 
     #[test]
@@ -852,7 +857,10 @@ mod tests {
         assert_eq!(map.fd_id_count(), count);
         for i in 0..count {
             let removed = map.unregister(fake_handle(0x1_0000 + i));
-            assert!(removed.is_some(), "registered handle should unregister cleanly");
+            assert!(
+                removed.is_some(),
+                "registered handle should unregister cleanly"
+            );
             assert!(removed.unwrap().was_last);
         }
         assert_eq!(map.len(), 0, "all registered handles should drain");

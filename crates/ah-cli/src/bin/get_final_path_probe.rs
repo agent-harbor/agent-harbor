@@ -7,21 +7,14 @@
 //! `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` can pin
 //! the `GetFinalPathNameByHandleW` rewrite end-to-end.
 //!
-//! Behavior:
-//!   `get_final_path_probe.exe <workspace_relative_path> [<flag_set>]`
+//! Usage: `get_final_path_probe.exe <workspace_relative_path> [<flag_set>]`.
 //!
 //! `<flag_set>` selects the `dwFlags` value the helper passes to
-//! `GetFinalPathNameByHandleW`.  Accepted values:
-//!   * `dos-normalized`      (default) `VOLUME_NAME_DOS  | FILE_NAME_NORMALIZED`
-//!   * `dos-opened`                    `VOLUME_NAME_DOS  | FILE_NAME_OPENED`
-//!   * `guid-normalized`               `VOLUME_NAME_GUID | FILE_NAME_NORMALIZED`
-//!   * `guid-opened`                   `VOLUME_NAME_GUID | FILE_NAME_OPENED`
-//!   * `nt-normalized`                 `VOLUME_NAME_NT   | FILE_NAME_NORMALIZED`
-//!   * `nt-opened`                     `VOLUME_NAME_NT   | FILE_NAME_OPENED`
-//!   * `none-normalized`               `VOLUME_NAME_NONE | FILE_NAME_NORMALIZED`
-//!   * `none-opened`                   `VOLUME_NAME_NONE | FILE_NAME_OPENED`
-//!   * `all`                           prints one `RESOLVED_<form>=…` line
-//!                                     per combination
+//! `GetFinalPathNameByHandleW`. Accepted values are `dos-normalized`
+//! (default), `dos-opened`, `guid-normalized`, `guid-opened`,
+//! `nt-normalized`, `nt-opened`, `none-normalized`, `none-opened`, and
+//! `all`. The `all` mode prints one `RESOLVED_<form>=...` line per
+//! combination.
 //!
 //! Process flow:
 //!   1. `CreateFileW(path)` — under the shim this routes through the
@@ -31,43 +24,53 @@
 //!      rewrite hook intercepts this and MUST return the original
 //!      workspace-side path (the argument that was passed to step 1),
 //!      NOT the daemon's backing-store path.
-//!   3. Prints to stdout:
-//!        `OPENED=<absolute path that was passed to CreateFileW>`
-//!        For single-form modes:
-//!          `RESOLVED=<path returned by GetFinalPathNameByHandleW>`
-//!        For `all` mode:
-//!          `RESOLVED_DOS_NORMALIZED=…`
-//!          `RESOLVED_DOS_OPENED=…`
-//!          `RESOLVED_GUID_NORMALIZED=…`
-//!          `RESOLVED_GUID_OPENED=…`
-//!          `RESOLVED_NT_NORMALIZED=…`
-//!          `RESOLVED_NT_OPENED=…`
-//!          `RESOLVED_NONE_NORMALIZED=…`
-//!          `RESOLVED_NONE_OPENED=…`
+//!   3. Prints `OPENED=<absolute path that was passed to CreateFileW>`.
+//!      Single-form modes also print `RESOLVED=<path returned by
+//!      GetFinalPathNameByHandleW>`. `all` mode prints:
+//!
+//!      ```text
+//!      RESOLVED_DOS_NORMALIZED=...
+//!      RESOLVED_DOS_OPENED=...
+//!      RESOLVED_GUID_NORMALIZED=...
+//!      RESOLVED_GUID_OPENED=...
+//!      RESOLVED_NT_NORMALIZED=...
+//!      RESOLVED_NT_OPENED=...
+//!      RESOLVED_NONE_NORMALIZED=...
+//!      RESOLVED_NONE_OPENED=...
+//!      ```
 //!   4. Returns 0 on success; non-zero on any Win32 failure.
 //!
 //! The test parses those lines and asserts each form is shaped correctly
 //! AND refers to the workspace-side location (no `AgentFS` or
 //! `branch\upper` markers leaking through).
 
-#![cfg(target_os = "windows")]
-
+#[cfg(target_os = "windows")]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+#[cfg(target_os = "windows")]
 use std::path::PathBuf;
 
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_DOS,
     VOLUME_NAME_GUID, VOLUME_NAME_NONE, VOLUME_NAME_NT,
 };
 
+#[cfg(not(target_os = "windows"))]
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(1)
+}
+
+#[cfg(target_os = "windows")]
 fn to_wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// All eight (volume, name) combinations, in the canonical order used
 /// by the `all` mode + the integration test asserter.
+#[cfg(target_os = "windows")]
 const COMBINATIONS: &[(&str, u32, u32)] = &[
     ("DOS_NORMALIZED", VOLUME_NAME_DOS, FILE_NAME_NORMALIZED),
     ("DOS_OPENED", VOLUME_NAME_DOS, FILE_NAME_OPENED),
@@ -81,6 +84,7 @@ const COMBINATIONS: &[(&str, u32, u32)] = &[
 
 /// Resolve a CLI flag-set selector to a `(label, dwFlags)` pair.
 /// Returns `None` if the selector is unknown.
+#[cfg(target_os = "windows")]
 fn resolve_flag_set(selector: &str) -> Option<(&'static str, u32)> {
     let want = selector.to_ascii_uppercase().replace('-', "_");
     COMBINATIONS
@@ -93,7 +97,11 @@ fn resolve_flag_set(selector: &str) -> Option<(&'static str, u32)> {
 /// returning the resolved path or an error message describing the
 /// failure (so callers can log per-form failures rather than aborting
 /// the whole probe).
-fn final_path(handle: windows_sys::Win32::Foundation::HANDLE, flags: u32) -> Result<String, String> {
+#[cfg(target_os = "windows")]
+fn final_path(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    flags: u32,
+) -> Result<String, String> {
     // Two-phase call: first with NULL buffer to learn the required
     // size; then with a heap buffer.  This ALSO pins the shim's
     // "buffer too small → return required-size-INCLUDING-NUL"
@@ -104,21 +112,24 @@ fn final_path(handle: windows_sys::Win32::Foundation::HANDLE, flags: u32) -> Res
         return Err(format!("probe-size GLE={err}"));
     }
     let mut buf: Vec<u16> = vec![0u16; needed as usize];
-    let written = unsafe {
-        GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags)
-    };
+    let written =
+        unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags) };
     if written == 0 || (written as usize) > buf.len() {
         let err = unsafe { GetLastError() };
-        return Err(format!("real-call written={written} buf_len={} GLE={err}", buf.len()));
+        return Err(format!(
+            "real-call written={written} buf_len={} GLE={err}",
+            buf.len()
+        ));
     }
     let resolved = std::ffi::OsString::from_wide(&buf[..written as usize]);
     Ok(resolved.to_string_lossy().to_string())
 }
 
+#[cfg(target_os = "windows")]
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 || args.len() > 3 {
-        eprintln!(
+        tracing::error!(
             "usage: get_final_path_probe <workspace_relative_path> [<flag_set>]\n\
              flag_set ∈ {{ dos-normalized (default), dos-opened, guid-normalized,\n\
                           guid-opened, nt-normalized, nt-opened, none-normalized,\n\
@@ -136,7 +147,7 @@ fn main() -> std::process::ExitCode {
     let cwd = match std::env::current_dir() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("current_dir failed: {e}");
+            tracing::error!("current_dir failed: {e}");
             return std::process::ExitCode::from(3);
         }
     };
@@ -163,7 +174,7 @@ fn main() -> std::process::ExitCode {
     };
     if handle == INVALID_HANDLE_VALUE {
         let err = unsafe { GetLastError() };
-        eprintln!("CreateFileW({absolute_str:?}) failed: GLE={err}");
+        tracing::error!("CreateFileW({absolute_str:?}) failed: GLE={err}");
         return std::process::ExitCode::from(4);
     }
 
@@ -200,7 +211,7 @@ fn main() -> std::process::ExitCode {
         let (_label, dw_flags) = match resolve_flag_set(mode) {
             Some(pair) => pair,
             None => {
-                eprintln!("unknown flag_set: {mode}");
+                tracing::error!("unknown flag_set: {mode}");
                 unsafe { CloseHandle(handle) };
                 return std::process::ExitCode::from(7);
             }
@@ -211,7 +222,7 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("GetFinalPathNameByHandleW failed: {e}");
+                tracing::error!("GetFinalPathNameByHandleW failed: {e}");
                 std::process::ExitCode::from(6)
             }
         }
