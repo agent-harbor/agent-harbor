@@ -563,6 +563,10 @@ test-native-linux-package-prepared-matrix:
 test-prepared-guest-leases:
     @./tests/prepared-guest-leases/run-prepared-guest-lease-test.sh
 
+# Run the Docker-only prepared guest lifecycle proof over prepared base images.
+test-prepared-docker-guest-lifecycle:
+    @./tests/prepared-docker-guests/run-prepared-docker-guest-lifecycle-test.sh
+
 # Run the Linux-only portable tarball side-by-side activation proof.
 test-portable-linux-tarball-upgrade:
     @./tests/portable-linux-upgrade/run-portable-tarball-upgrade-test.sh

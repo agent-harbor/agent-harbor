@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof, mocked-LLM real adapter tests, AppImage, Incus/VM restore recipes, prepared VM pool integration, macOS, Windows, rollback fault injection, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, the Linux portable tarball side-by-side activation proof, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, and prepared-guest lease helper are implemented.
+  :next_steps: M2 Darwin runtime proof, mocked-LLM real adapter tests, AppImage, Incus/VM restore recipes, prepared VM pool integration, macOS, Windows, rollback fault injection, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, the Linux portable tarball side-by-side activation proof, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, prepared-guest lease helper, and Docker prepared-guest lifecycle proof are implemented.
   :last_updated: 2026-05-27
   :current_milestone: M3 (Linux-verifiable slice in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, the Linux portable tarball path has a Docker-backed side-by-side activation proof, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, and the prepared-guest lease helper has a local process-safety/quarantine integration test.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, the Linux portable tarball path has a Docker-backed side-by-side activation proof, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, the prepared-guest lease helper has a local process-safety/quarantine integration test, and a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases.
   :END:
 
 * Introduction
@@ -805,6 +805,7 @@
 *** Deliverables
     - [X] Build a focused Linux-native Docker package-upgrade matrix runner over the implemented DEB/RPM/APK/Pacman package-manager proofs.
     - [X] Build Docker prepared-base-image recipes and a prepared-image wrapper for the Linux-native package-upgrade matrix.
+    - [X] Build a Docker-only prepared guest lifecycle proof that leases prepared base images, starts disposable containers from them, validates prerequisites, cleans up containers, and archives leases.
     - [ ] Build the full host-side package-upgrade harness that starts from maintained Docker, Incus, VM, or disposable-host base artifacts.
     - [ ] Build guest-side drivers for Linux containers, NixOS system tests, macOS, and Windows package install/upgrade flows.
     - [X] Build a process-safe prepared guest lease helper that queues when all matching prepared environments are busy.
@@ -851,6 +852,10 @@
       description: Verifies concurrent tests cannot use the same mutable prepared guest and wait for another matching guest or a released lease.
       status: completed
       evidence: `just test-prepared-guest-leases` writes evidence under `target/test-logs/prepared-guest-leases/<run-id>/`, including the test pool, active lease snapshots, heartbeat snapshots, worker timing events, archived lease records, quarantine records, retry logs, and `assertions.json`.
+    - test_name: docker_prepared_guest_lifecycle_starts_from_base_artifact_and_cleans_up
+      description: Runs `just test-prepared-docker-guest-lifecycle`, prepares and validates Docker base images for DEB/RPM/APK/Pacman guests, builds a Docker prepared guest pool, leases each package family with `with-prepared-guest-lease.sh`, starts a fresh disposable Docker container from the leased base image, validates package-manager and common prerequisites, removes the container before lease release, and verifies archived lease records plus host-side cleanup evidence.
+      status: completed
+      evidence: `just test-prepared-docker-guest-lifecycle` writes evidence under `target/test-logs/prepared-docker-guest-lifecycle/<run-id>/`, including prepared-image metadata, the generated Docker guest pool, selected lease labels, Docker image/container inspect output, package-manager prerequisite logs, cleanup evidence, lease archives, and `assertions.json`. This is Docker-only and does not claim Incus snapshots, VM snapshots, macOS/Windows disposable hosts, package-upgrade driver integration, real-adapter mocked-LLM sessions, AppImage, rollback, or full release gates.
     - test_name: prepared_guest_runs_start_from_base_artifact_and_cleanup
       description: Verifies each package test starts from the maintained Docker image, Incus snapshot, VM snapshot, or host profile and cleans it up before releasing the lease.
       status: pending
@@ -926,6 +931,24 @@
     operator-visible by design because a stale heartbeat can coexist with a
     still-running guest or cleanup process.
 
+    The fourth implemented M6 slice proves the Docker prepared guest lifecycle
+    around the prepared base images and lease helper. `just
+    test-prepared-docker-guest-lifecycle` prepares and validates the Docker
+    base images, converts the generated `images.json` metadata into a
+    DEB/RPM/APK/Pacman prepared guest pool, leases each package family through
+    `with-prepared-guest-lease.sh`, creates a fresh disposable Docker container
+    from the leased image tag, checks the family package manager and common
+    prerequisites, removes the container, and then verifies from host-side
+    evidence that the container came from the expected base artifact, no
+    container remains, and the lease was archived.
+
+    The Docker lifecycle proof partially satisfies
+    `prepared_guest_runs_start_from_base_artifact_and_cleanup` for Docker only.
+    It still does not add Incus clone/restore behavior, VM snapshot restore,
+    macOS or Windows disposable hosts, package-upgrade driver integration,
+    real-adapter mocked-LLM sessions, AppImage flows, rollback fault injection,
+    or full release-gate enforcement.
+
     The harness has a host controller, a prepared-guest lease manager, base
     artifact recipes, and a guest driver. The host controller builds package
     artifacts for N and N+1, starts clean Docker or Incus guests from maintained
@@ -978,6 +1001,8 @@
     - tests/prepared-guest-leases/Prepared-Guest-Lease-Test-Design.md - Focused lease helper design and non-goals.
     - tests/prepared-guest-leases/with-prepared-guest-lease.sh - Generic process-safe prepared guest lease helper.
     - tests/prepared-guest-leases/run-prepared-guest-lease-test.sh - Linux integration test for queueing, metadata, heartbeat, and quarantine behavior.
+    - tests/prepared-docker-guests/Prepared-Docker-Guest-Lifecycle-Test-Design.md - Docker-only prepared guest lifecycle proof design and non-goals.
+    - tests/prepared-docker-guests/run-prepared-docker-guest-lifecycle-test.sh - Docker prepared guest lifecycle integration test using prepared base images and the lease helper.
     - nix/vm-recipes/default.nix - Existing Linux, macOS, and Windows VM recipes.
     - tests/unified-e2e - Unified E2E harness inspiration and reusable patterns.
     - tests/e2e-tests/acp-client-runs-scenario - Existing real-process scenario harness.
@@ -990,6 +1015,7 @@
     - [X] Add the Linux-native Docker package matrix runner and Just target.
     - [X] Add Docker prepared-base-image recipes, validation, and a prepared-image matrix wrapper for the Linux-native package proofs.
     - [X] Define and test prepared guest lease storage, heartbeat, blocking wait, and quarantine behavior.
+    - [X] Add a Docker-only prepared guest lifecycle proof that starts disposable containers from leased prepared base images and verifies cleanup before lease release.
     - [ ] Define Incus image prerequisites, VM pool labels, base artifact ids, and host capability detection beyond Docker.
     - [ ] Integrate the lease helper with the full host-side package-upgrade harness, cleanup/restore executors, and operator stale-lease maintenance runbooks.
     - [ ] Define base image/snapshot rebuild and validation recipes for Incus, VM, and disposable-host prepared guest platforms.

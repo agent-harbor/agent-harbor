@@ -659,6 +659,66 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+
+    let m6_verifications = parse_verification_entries(m6);
+    let docker_lifecycle = m6_verifications
+        .get("docker_prepared_guest_lifecycle_starts_from_base_artifact_and_cleans_up")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Docker prepared guest lifecycle proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        docker_lifecycle.status,
+        "completed",
+        "Docker prepared guest lifecycle proof must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-prepared-docker-guest-lifecycle`",
+        "with-prepared-guest-lease.sh",
+        "fresh disposable Docker container",
+        "removes the container before lease release",
+        "host-side cleanup evidence",
+    ] {
+        assert!(
+            docker_lifecycle.description.contains(term),
+            "Docker prepared guest lifecycle proof must mention `{term}`; description={:?}; {}",
+            docker_lifecycle.description,
+            log.failure_hint()
+        );
+    }
+
+    let broad_prepared_guest_gate = m6_verifications
+        .get("prepared_guest_runs_start_from_base_artifact_and_cleanup")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must keep the broad prepared guest base-artifact gate; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        broad_prepared_guest_gate.status,
+        "pending",
+        "The broad prepared guest lifecycle release gate must remain pending until Incus, VM, and disposable-host coverage are implemented; {}",
+        log.failure_hint()
+    );
+    assert_all_present(
+        "M6 Docker prepared guest lifecycle non-goals",
+        m6,
+        &[
+            "This is Docker-only and does not claim Incus snapshots",
+            "VM snapshots",
+            "macOS/Windows disposable hosts",
+            "package-upgrade driver integration",
+            "real-adapter mocked-LLM sessions",
+            "AppImage",
+            "rollback",
+            "full release gates",
+        ],
+        &log,
+    );
 }
 
 struct MatrixRequirement {
