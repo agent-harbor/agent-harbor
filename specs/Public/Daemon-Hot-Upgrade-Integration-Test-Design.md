@@ -492,6 +492,25 @@ path for the current SIGTERM/rebind implementation without claiming the broader
 container, VM, package-manager, macOS, Windows, or future listener-FD rollback
 gates.
 
+`e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure`
+is the Linux-local public activation regression for the next failure phase. It
+stages both N and N+1 as managed activation-store roots whose `bin/ah` entries
+can start real daemon subprocesses. The activation command captures the
+previous current runtime before it starts N+1. A hidden command-side fault hook,
+`AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`, fires only
+after the N+1 daemon has taken over the PID file and before the command
+publishes the N+1 current pointer. On that fault, or on a real publication
+error after N+1 takeover, the command must start
+`${previous_current.root}/bin/ah daemon serve --daemon-child --upgrade-from
+<pid-file>` using the current PID-file state so daemon N drains N+1 and retakes
+the advertised sockets. The command returns a clear failure that says whether
+the daemon rollback succeeded. The activation-store current pointer remains on
+N, existing long-running runners remain alive and pinned to N, their follower
+transcripts continue, and a runner started after the failed activation is
+accepted by daemon N and uses root N. This proof is Linux-local public
+activation coverage only; package-manager, container, VM, macOS, Windows, and
+future listener-FD rollback gates remain separate.
+
 `e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions` is the required
 cleanup scenario. It stages current N+1, a live old N, and an unrelated
 unreferenced version. Cleanup must remove only the unreferenced activation
@@ -524,8 +543,10 @@ The hot-upgrade suite must assert all of the following:
   services outside the explicit final-removal path.
 - Cleanup refuses every live referenced payload root and prints the blocker.
 - Rollback leaves daemon N active and leaves the current pointer on N when
-  pre-drain adoption validation fails before commit. Listener-FD handoff
-  rollback is future work because the current executable path is SIGTERM/rebind.
+  pre-drain adoption validation fails before commit, and when the public
+  activation command fails after successor takeover but before current-pointer
+  publication. Listener-FD handoff rollback is future work because the current
+  executable path is SIGTERM/rebind.
 
 ## Implementation Notes
 

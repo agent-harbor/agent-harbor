@@ -37,6 +37,8 @@ const DEFAULT_REST_PORT: u16 = 3001;
 /// Maximum number of sequential ports to try before giving up.
 const MAX_REST_PORT_ATTEMPTS: u16 = 100;
 const ACTIVATION_SUCCESSOR_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const ACTIVATION_FAULT_AFTER_SUCCESSOR_BEFORE_PUBLICATION: &str =
+    "after-successor-before-publication";
 
 /// Top-level `ah daemon` arguments.
 #[derive(Args, Debug, Clone)]
@@ -468,6 +470,12 @@ fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
 
     let store = ah_activation_store::ActivationStore::open(&activation_store)
         .with_context(|| format!("opening activation store {}", activation_store.display()))?;
+    let previous_current_runtime = store.current_runtime().with_context(|| {
+        format!(
+            "reading current runtime from {}",
+            activation_store.display()
+        )
+    })?;
     let mut metadata = BTreeMap::new();
     metadata.insert("runtime_channel".to_string(), args.runtime_channel.clone());
     metadata.insert(
@@ -551,7 +559,56 @@ fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
         existing: &existing,
         control_sock_override: args.control_sock.as_deref(),
     })?;
-    publication.publish(&store)?;
+    let activation_fault_triggered = should_fail_activation_after_successor_before_publication();
+    let publish_result = if activation_fault_triggered {
+        Err(anyhow::anyhow!(
+            "activation fault injection: failing after successor daemon takeover before current pointer publication"
+        ))
+    } else {
+        publication.publish(&store)
+    };
+    if let Err(error) = publish_result {
+        let current_restore = if activation_fault_triggered {
+            Ok("current pointer was not changed before the activation fault".to_string())
+        } else {
+            restore_previous_current_runtime(previous_current_runtime.as_ref(), &store)
+                .map(|()| "previous current pointer restore succeeded".to_string())
+                .map_err(|restore_error| {
+                    anyhow::anyhow!("previous current pointer restore failed: {restore_error}")
+                })
+        };
+        let rollback = rollback_to_previous_daemon_generation(
+            previous_current_runtime.as_ref(),
+            &activation_store,
+            &pid_file_path,
+        );
+        match (current_restore, rollback) {
+            (Ok(current_restore), Ok(rollback_pid)) => {
+                bail!(
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback succeeded with pid {} and version {}",
+                    rollback_pid.pid,
+                    rollback_pid.version
+                );
+            }
+            (Ok(current_restore), Err(rollback_error)) => {
+                bail!(
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore}; daemon rollback failed: {rollback_error}"
+                );
+            }
+            (Err(current_restore_error), Ok(rollback_pid)) => {
+                bail!(
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback succeeded with pid {} and version {}",
+                    rollback_pid.pid,
+                    rollback_pid.version
+                );
+            }
+            (Err(current_restore_error), Err(rollback_error)) => {
+                bail!(
+                    "activation failed after successor daemon takeover before publishing current pointer: {error}; {current_restore_error}; daemon rollback failed: {rollback_error}"
+                );
+            }
+        }
+    }
     info!(
         old_pid = existing.pid,
         installed_version_dir = %installed_version_dir.display(),
@@ -722,7 +779,7 @@ struct ActivationSuccessor<'a> {
     control_sock_override: Option<&'a Path>,
 }
 
-fn spawn_activation_successor(successor: ActivationSuccessor<'_>) -> Result<()> {
+fn spawn_activation_successor(successor: ActivationSuccessor<'_>) -> Result<DaemonPidFile> {
     let control_sock = successor
         .control_sock_override
         .map(Path::to_path_buf)
@@ -787,8 +844,110 @@ fn spawn_activation_successor(successor: ActivationSuccessor<'_>) -> Result<()> 
         successor.pid_file_path,
         successor.existing.pid,
         ACTIVATION_SUCCESSOR_READY_TIMEOUT,
+    )
+}
+
+fn should_fail_activation_after_successor_before_publication() -> bool {
+    matches!(
+        std::env::var("AH_DAEMON_ACTIVATION_FAULT").ok().as_deref(),
+        Some(ACTIVATION_FAULT_AFTER_SUCCESSOR_BEFORE_PUBLICATION)
+    )
+}
+
+fn rollback_to_previous_daemon_generation(
+    previous_current: Option<&ah_activation_store::CurrentRuntime>,
+    activation_store: &Path,
+    pid_file_path: &Path,
+) -> Result<DaemonPidFile> {
+    let previous_current = previous_current
+        .context("cannot restore previous daemon generation because no previous current runtime was captured")?;
+    let daemon_bin = previous_current.root.join("bin/ah");
+    validate_daemon_binary_runs(&daemon_bin)
+        .with_context(|| format!("validating previous daemon binary {}", daemon_bin.display()))?;
+    let current = read_pid_file_opt(pid_file_path)
+        .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?
+        .context("cannot restore previous daemon generation because the daemon PID file is missing after successor takeover")?;
+    if !is_pid_alive(current.pid) {
+        bail!(
+            "cannot restore previous daemon generation because current daemon pid {} from {} is not alive",
+            current.pid,
+            pid_file_path.display()
+        );
+    }
+
+    spawn_activation_successor(ActivationSuccessor {
+        runtime_root: &previous_current.root,
+        daemon_bin: &daemon_bin,
+        activation_store,
+        runtime_channel: previous_runtime_channel(previous_current),
+        runtime_gc_root: previous_runtime_gc_root(previous_current).as_deref(),
+        pid_file_path,
+        existing: &current,
+        control_sock_override: None,
+    })
+    .with_context(|| {
+        format!(
+            "restoring previous daemon generation from {}",
+            previous_current.root.display()
+        )
+    })
+}
+
+fn restore_previous_current_runtime(
+    previous_current: Option<&ah_activation_store::CurrentRuntime>,
+    store: &ah_activation_store::ActivationStore,
+) -> Result<()> {
+    let previous_current = previous_current.context(
+        "cannot restore previous current pointer because no previous current runtime was captured",
     )?;
+    match &previous_current.source {
+        ah_activation_store::RuntimeRootSource::ActivationStoreVersion { version } => store
+            .activate_version(version)
+            .with_context(|| format!("restoring managed current version {version}"))?,
+        ah_activation_store::RuntimeRootSource::ImmutablePackageRoot { channel } => {
+            store
+                .activate_immutable_package_root(
+                    channel.clone(),
+                    previous_current.root.clone(),
+                    previous_current.metadata.clone(),
+                )
+                .with_context(|| {
+                    format!(
+                        "restoring immutable current root {}",
+                        previous_current.root.display()
+                    )
+                })?;
+        }
+        ah_activation_store::RuntimeRootSource::NixStorePath
+        | ah_activation_store::RuntimeRootSource::ExternalDependency => {
+            bail!(
+                "cannot restore legacy current runtime source {:?} at {}",
+                previous_current.source,
+                previous_current.root.display()
+            );
+        }
+    }
     Ok(())
+}
+
+fn previous_runtime_channel(current: &ah_activation_store::CurrentRuntime) -> &str {
+    if let Some(channel) = current.metadata.get("runtime_channel") {
+        return channel;
+    }
+    match &current.source {
+        ah_activation_store::RuntimeRootSource::ImmutablePackageRoot { channel } => channel,
+        ah_activation_store::RuntimeRootSource::ActivationStoreVersion { .. } => "activation-store",
+        ah_activation_store::RuntimeRootSource::NixStorePath => "nix",
+        ah_activation_store::RuntimeRootSource::ExternalDependency => "external",
+    }
+}
+
+fn previous_runtime_gc_root(current: &ah_activation_store::CurrentRuntime) -> Option<PathBuf> {
+    current
+        .metadata
+        .get("runtime_gc_root")
+        .or_else(|| current.metadata.get("runtime_pin"))
+        .map(PathBuf::from)
 }
 
 fn wait_for_activation_successor_ready(

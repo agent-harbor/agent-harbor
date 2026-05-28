@@ -514,6 +514,34 @@ impl FollowerProbe {
         }
     }
 
+    async fn transcript_len(&self) -> usize {
+        self.transcript.lock().await.len()
+    }
+
+    async fn wait_transcript_len_greater_than(
+        &self,
+        previous_len: usize,
+        label: &str,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            {
+                let transcript = self.transcript.lock().await;
+                if transcript.len() > previous_len {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                let transcript = self.transcript.lock().await.clone();
+                bail!(
+                    "timed out waiting for follower transcript to advance after {label}; previous_len={previous_len}; transcript: {transcript:?}"
+                );
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(remaining, self.notify.notified()).await;
+        }
+    }
+
     async fn finish(self) -> Result<String> {
         self.handle.await.context("follower reader task panicked")?
     }
@@ -825,8 +853,27 @@ async fn run_public_activation_with_fault(
     fault: &str,
     label: &str,
 ) -> Result<std::process::Output> {
+    run_public_activation_with_fault_env(
+        env,
+        installed_version_dir,
+        version,
+        "AH_DAEMON_UPGRADE_FAULT",
+        fault,
+        label,
+    )
+    .await
+}
+
+async fn run_public_activation_with_fault_env(
+    env: &M3Env,
+    installed_version_dir: &Path,
+    version: &VersionId,
+    fault_env: &str,
+    fault: &str,
+    label: &str,
+) -> Result<std::process::Output> {
     let mut cmd = env.command();
-    cmd.env("AH_DAEMON_UPGRADE_FAULT", fault)
+    cmd.env(fault_env, fault)
         .args([
             "daemon",
             "activate-installed-version",
@@ -1365,6 +1412,166 @@ async fn e2e_public_activate_installed_version_rollback_keeps_old_current_on_fai
     )?;
 
     daemon_n.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure()
+-> Result<()> {
+    let test_name = "e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure";
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+
+    let store = ActivationStore::open(&env.activation_store)?;
+    let version_n = VersionId::new("N")?;
+    let version_np1 = VersionId::new("N-plus-1-post-takeover")?;
+    let root_n = stage_activation_payload_with_daemon(&store, &version_n, &env.ah_bin)?;
+    let root_np1 = stage_activation_payload_with_daemon(&store, &version_np1, &env.ah_bin)?;
+    store.activate_version(&version_n)?;
+
+    let rest_port = reserve_rest_port()?;
+    let rest_bridge_url = format!("http://127.0.0.1:{rest_port}");
+    let mut daemon_n = spawn_daemon(&env, "N", None, Some(rest_port), Some(&rest_bridge_url))?;
+    let pid_n = wait_for_pid(&env, "N", None).await?;
+
+    let runner = spawn_runner_with_options(
+        &env,
+        "m6-public-post-takeover-live",
+        "N",
+        None,
+        Some(&root_n),
+    )?;
+    let runner_pid = runner.pid;
+    let manifest = wait_for_manifest(&runner.manifest).await?;
+    assert_eq!(manifest["payload_root"], root_n.to_string_lossy().as_ref());
+    assert_eq!(
+        manifest["runtime_root_pin"]["status"], "pinned",
+        "post-takeover rollback regression requires a real live runner reference"
+    );
+    write_runner_live_reference(
+        &store,
+        &runner,
+        &version_n,
+        &root_n,
+        RUNNER_PROTOCOL_VERSION_CURRENT,
+    )?;
+    wait_for_events(&env, "m6-public-post-takeover-live", 1).await?;
+    let pre_failure_follower = FollowerProbe::connect(&runner.session_sock).await?;
+    pre_failure_follower.wait_contains("m6-public-post-takeover-live:pre").await?;
+    pre_failure_follower.wait_contains("m6-public-post-takeover-live:tick").await?;
+    let follower_len_before_activation = pre_failure_follower.transcript_len().await;
+
+    let activation_output = run_public_activation_with_fault_env(
+        &env,
+        &root_np1,
+        &version_np1,
+        "AH_DAEMON_ACTIVATION_FAULT",
+        "after-successor-before-publication",
+        "public-activation-post-takeover-publication-fault",
+    )
+    .await?;
+    assert!(
+        !activation_output.status.success(),
+        "public activation with post-takeover publication fault unexpectedly succeeded; evidence: {}",
+        env.evidence_dir.display()
+    );
+    let activation_stderr = String::from_utf8_lossy(&activation_output.stderr);
+    assert!(
+        activation_stderr.contains("after successor daemon takeover")
+            && activation_stderr.contains("daemon rollback succeeded"),
+        "public activation failure should report post-takeover failure and rollback result; stderr: {activation_stderr}; evidence: {}",
+        env.evidence_dir.display()
+    );
+
+    daemon_n.wait_for_exit().await?;
+    let pid_after = wait_for_pid(&env, "N", Some(pid_n.pid)).await?;
+    assert_ne!(
+        pid_after.pid,
+        pid_n.pid,
+        "post-takeover rollback should restore daemon generation N with a new process; evidence: {}",
+        env.evidence_dir.display()
+    );
+    assert_eq!(pid_after.version, "N");
+    assert!(
+        is_pid_alive(pid_after.pid),
+        "restored daemon N must be alive after rollback"
+    );
+    assert_eq!(
+        store.current_version()?.as_ref(),
+        Some(&version_n),
+        "failed post-takeover activation must leave current_version on N; evidence: {}",
+        env.evidence_dir.display()
+    );
+    assert_eq!(
+        store.current_root()?.as_ref(),
+        Some(&root_n),
+        "failed post-takeover activation must leave current_root on root N; evidence: {}",
+        env.evidence_dir.display()
+    );
+    assert!(
+        root_np1.exists(),
+        "failed post-takeover activation should leave N+1 payload available for retry; evidence: {}",
+        env.evidence_dir.display()
+    );
+    assert!(
+        is_pid_alive(runner_pid),
+        "live runner was killed by post-takeover rollback"
+    );
+    pre_failure_follower
+        .wait_transcript_len_greater_than(follower_len_before_activation, "post-takeover rollback")
+        .await?;
+
+    let runner_after_failure = spawn_runner_with_options(
+        &env,
+        "m6-public-post-takeover-after-failure",
+        "N",
+        None,
+        Some(&root_n),
+    )?;
+    let manifest_after_failure = wait_for_manifest(&runner_after_failure.manifest).await?;
+    assert_eq!(
+        manifest_after_failure["payload_root"],
+        root_n.to_string_lossy().as_ref()
+    );
+    let after_failure_events =
+        wait_for_events(&env, "m6-public-post-takeover-after-failure", 1).await?;
+    assert_contiguous_events(&after_failure_events, 1);
+
+    runner.stop().await?;
+    runner_after_failure.stop().await?;
+    let live_events = wait_for_events(&env, "m6-public-post-takeover-live", 2).await?;
+    let after_failure_events =
+        wait_for_events(&env, "m6-public-post-takeover-after-failure", 2).await?;
+    assert_contiguous_events(&live_events, 2);
+    assert_contiguous_events(&after_failure_events, 2);
+    let pre_failure_follower_transcript = pre_failure_follower.finish().await?;
+    assert_transcript_markers(
+        "m6-public-post-takeover-live",
+        &pre_failure_follower_transcript,
+    );
+
+    std::fs::write(
+        env.evidence_dir.join("public-activation-post-takeover-assertions.json"),
+        serde_json::to_vec_pretty(&json!({
+            "used_public_activate_installed_version": true,
+            "activation_fault": "after-successor-before-publication",
+            "activation_status": activation_output.status.code(),
+            "old_daemon_pid": pid_n.pid,
+            "restored_daemon_pid": pid_after.pid,
+            "restored_daemon_version": pid_after.version,
+            "current_version_after_failure": store.current_version()?.map(|v| v.to_string()),
+            "current_root_after_failure": store.current_root()?.map(|root| root.display().to_string()),
+            "live_runner_pid_survived": runner_pid,
+            "follower_transcript_advanced_after_rollback": true,
+            "post_failure_runner_recorded_by_restored_daemon": true,
+            "root_n_has_daemon_symlink": root_n.join("bin/ah").exists(),
+            "root_np1_has_daemon_symlink": root_np1.join("bin/ah").exists(),
+        }))?,
+    )?;
+
+    let restored_daemon_pid = pid_after.pid;
+    let _ = unsafe { libc::kill(restored_daemon_pid as libc::pid_t, libc::SIGTERM) };
     Ok(())
 }
 
