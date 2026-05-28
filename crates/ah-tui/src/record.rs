@@ -383,6 +383,37 @@ fn llm_request_events_from_capture_artifacts(out_dir: &Path) -> Result<Vec<Sessi
     Ok(events)
 }
 
+fn available_llm_request_events_from_capture_artifacts(
+    out_dir: &Path,
+) -> Result<Vec<SessionEvent>> {
+    let captures_path = out_dir.join("captures.ndjson");
+    let captures = fs::read_to_string(&captures_path)
+        .with_context(|| format!("read request-capture log {}", captures_path.display()))?;
+    let plaintext_dir = out_dir.join("plaintext");
+    let mut events = Vec::new();
+
+    for (idx, line) in captures.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let capture: RequestCaptureRecord = serde_json::from_str(line)
+            .with_context(|| format!("parse request-capture record {}", idx + 1))?;
+        let seq = format!("{:04}", idx + 1);
+        let Ok(request_body) = fs::read(plaintext_dir.join(format!("{seq}.request.body"))) else {
+            continue;
+        };
+        let Ok(response_body) = fs::read(plaintext_dir.join(format!("{seq}.response.body"))) else {
+            continue;
+        };
+        events.push(session_event_from_llm_api_call(
+            llm_api_call_data_from_capture(&capture, &request_body, &response_body),
+        ));
+    }
+
+    Ok(events)
+}
+
 fn llm_api_call_data_from_capture(
     capture: &RequestCaptureRecord,
     request_body: &[u8],
@@ -511,8 +542,43 @@ fn json_contains_key(value: &serde_json::Value, needle: &str) -> bool {
 fn should_recover_request_capture_artifacts(
     transparent_request_capture_active: bool,
     llm_request_events_written: usize,
+    out_dir: Option<&Path>,
 ) -> bool {
-    transparent_request_capture_active && llm_request_events_written == 0
+    llm_request_events_written == 0
+        && (transparent_request_capture_active
+            || out_dir.is_some_and(|path| path.join("captures.ndjson").is_file()))
+}
+
+fn resolve_request_capture_out_dir(
+    env_out_dir: Option<PathBuf>,
+    recording_path: Option<&Path>,
+) -> Option<PathBuf> {
+    env_out_dir.or_else(|| {
+        recording_path
+            .and_then(Path::parent)
+            .map(|parent| parent.join("request-capture"))
+    })
+}
+
+async fn wait_for_request_capture_artifact_events(
+    out_dir: &Path,
+    timeout_duration: Duration,
+) -> Result<Vec<SessionEvent>> {
+    let deadline = std::time::Instant::now() + timeout_duration;
+
+    loop {
+        match available_llm_request_events_from_capture_artifacts(out_dir) {
+            Ok(events) if !events.is_empty() => return Ok(events),
+            Ok(_) if std::time::Instant::now() >= deadline => {
+                return llm_request_events_from_capture_artifacts(out_dir);
+            }
+            Ok(_) => {}
+            Err(error) if std::time::Instant::now() >= deadline => return Err(error),
+            Err(_) => {}
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn json_u64(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
@@ -867,7 +933,8 @@ mod request_capture_record_tests {
         std::fs::create_dir(&plaintext_dir).expect("plaintext dir");
         std::fs::write(
             out_dir.join("captures.ndjson"),
-            r#"{"origin_host":"generativelanguage.googleapis.com","path":"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"}"#,
+            r#"{"origin_host":"generativelanguage.googleapis.com","path":"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"}
+{"origin_host":"generativelanguage.googleapis.com","path":"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"}"#,
         )
         .expect("captures");
         std::fs::write(
@@ -899,9 +966,79 @@ mod request_capture_record_tests {
 
     #[test]
     fn request_capture_artifact_recovery_depends_on_llm_event_count_only() {
-        assert!(should_recover_request_capture_artifacts(true, 0));
-        assert!(!should_recover_request_capture_artifacts(true, 1));
-        assert!(!should_recover_request_capture_artifacts(false, 0));
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp.path().join("captures.ndjson"), "").expect("captures");
+
+        assert!(should_recover_request_capture_artifacts(true, 0, None));
+        assert!(!should_recover_request_capture_artifacts(true, 1, None));
+        assert!(!should_recover_request_capture_artifacts(false, 0, None));
+        assert!(should_recover_request_capture_artifacts(
+            false,
+            0,
+            Some(temp.path())
+        ));
+    }
+
+    #[test]
+    fn request_capture_out_dir_falls_back_to_recording_parent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let recording_path = temp.path().join("recording.ahr");
+        let fallback = temp.path().join("request-capture");
+        let explicit = temp.path().join("explicit-capture");
+
+        assert_eq!(
+            resolve_request_capture_out_dir(None, Some(&recording_path)),
+            Some(fallback)
+        );
+        assert_eq!(
+            resolve_request_capture_out_dir(Some(explicit.clone()), Some(&recording_path)),
+            Some(explicit)
+        );
+    }
+
+    #[tokio::test]
+    async fn request_capture_artifact_recovery_waits_for_plaintext_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let out_dir = temp.path().to_path_buf();
+        let plaintext_dir = out_dir.join("plaintext");
+        std::fs::create_dir(&plaintext_dir).expect("plaintext dir");
+        std::fs::write(
+            out_dir.join("captures.ndjson"),
+            r#"{"origin_host":"generativelanguage.googleapis.com","path":"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"}"#,
+        )
+        .expect("captures");
+        std::fs::write(
+            plaintext_dir.join("0001.request.body"),
+            r#"{"contents":[{"role":"user","parts":[{"text":"write"}]}]}"#,
+        )
+        .expect("request body");
+
+        let plaintext_dir_for_writer = plaintext_dir.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            std::fs::write(
+                plaintext_dir_for_writer.join("0001.response.body"),
+                r#"data: {"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":50,"totalTokenCount":150}}
+"#,
+            )
+            .expect("response body");
+        });
+
+        // The second capture is intentionally incomplete. Recovery must not
+        // discard an already complete request just because a later capture is
+        // still flushing under full-suite load.
+        let events =
+            wait_for_request_capture_artifact_events(&out_dir, Duration::from_secs(1)).await;
+        writer.await.expect("artifact writer");
+
+        let events = events.expect("recover events after delayed plaintext");
+        assert_eq!(events.len(), 1);
+        let SessionEvent::LlmRequest(event) = &events[0] else {
+            panic!("expected LlmRequest");
+        };
+        assert_eq!(event.model, b"gemini-2.5-flash");
+        assert_eq!(event.message_count, 1);
+        assert!(event.usage.is_some());
     }
 
     #[test]
@@ -5401,12 +5538,18 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             "Drained queued LLM request events after recorded process exit"
         );
     }
+    let request_capture_out_dir = resolve_request_capture_out_dir(
+        env::var_os("AH_REQUEST_CAPTURE_OUT_DIR").map(PathBuf::from),
+        out_file.as_deref(),
+    );
     if should_recover_request_capture_artifacts(
         transparent_request_capture_active,
         llm_request_events_written,
+        request_capture_out_dir.as_deref(),
     ) {
-        if let Some(out_dir) = env::var_os("AH_REQUEST_CAPTURE_OUT_DIR").map(PathBuf::from) {
-            match llm_request_events_from_capture_artifacts(&out_dir) {
+        if let Some(out_dir) = request_capture_out_dir {
+            match wait_for_request_capture_artifact_events(&out_dir, Duration::from_secs(10)).await
+            {
                 Ok(events) => {
                     let mut reconstructed = 0usize;
                     for event in events {
