@@ -93,12 +93,33 @@ fi
 
 ah_phase_begin csources-clone
 if [ ! -d "$csources_dir/.git" ]; then
-  # --depth 1 -b $branch matches upstream's nimBuildCsourcesIfNeeded. We then
-  # `fetch + checkout $hash` because the branch HEAD can drift past the pinned
-  # commit between Nim releases.
-  git clone -q --depth 1 -b "$csources_branch" "$csources_url" "$csources_dir"
+  # WORKAROUND (interpose-mode-friendly): `git clone URL` (with or
+  # without `-b BRANCH`) creates the repo with mingw's
+  # `create_default_files` which calls
+  # `_wopen(.../.git/HEAD, O_WRONLY|O_CREAT|O_TRUNC, 0666)` on a
+  # path whose parent (`.git`) is still a freshly-created overlay
+  # directory.  Some MSVCRT/path_conv pre-check inside _wopen bails
+  # before CreateFileW reaches our shim, so HEAD never materialises
+  # in the overlay and clone fails with "could not open '.git/HEAD'
+  # for writing: No such file or directory".
+  #
+  # Replacing `git clone` with the equivalent
+  # `git init` + `git remote add` + `git fetch` + `git checkout`
+  # sidesteps the issue: `git init` writes HEAD via the lockfile
+  # (HEAD.lock + rename) flow that the shim handles correctly, and
+  # the subsequent fetch/checkout reuse the now-materialised HEAD.
+  # The resulting working tree is byte-identical to a clone — same
+  # commit checked out, same remote configured.  Tracked in the
+  # M3+ milestones doc as "git clone HEAD-materialisation".
+  mkdir -p "$csources_dir"
+  git -C "$csources_dir" init -q
+  git -C "$csources_dir" remote add origin "$csources_url"
 fi
+# Fetch the pinned commit directly; fall back to fetching the named
+# branch (and then unshallow) so that older git servers that refuse
+# arbitrary-SHA fetches still work.
 git -C "$csources_dir" fetch -q --depth 1 origin "$csources_hash" || \
+  git -C "$csources_dir" fetch -q --depth 1 origin "$csources_branch" || \
   git -C "$csources_dir" fetch -q --unshallow origin || true
 git -C "$csources_dir" checkout -q "$csources_hash"
 # Wipe stale build artifacts INSIDE the nested csources_v3 repo. The bench
