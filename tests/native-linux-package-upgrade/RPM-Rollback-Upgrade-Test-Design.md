@@ -21,7 +21,7 @@ initial transaction use the normal Fedora package manager path.
 
 ## RPM Fault Semantics
 
-The faulted upgrade runs:
+The default faulted upgrade runs:
 
 ```text
 env AH_DAEMON_UPGRADE_FAULT=before-adoption dnf install ...
@@ -31,6 +31,21 @@ The nFPM RPM postinstall script inherits that environment and invokes
 `ah daemon activate-installed-version`. The activation command starts the
 successor daemon and fails during pre-drain runner adoption validation before
 publishing the N+1 current pointer.
+
+The post-takeover publication-failure proof reuses the same packages and guest
+driver with `AH_RPM_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication`.
+In that mode, the faulted upgrade runs:
+
+```text
+env AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication dnf install ...
+```
+
+The activation command fails after successor daemon takeover but before current
+metadata publication. The rollback requirement is different from the
+before-adoption path: current metadata must remain on N, the old runner must
+remain live, and the daemon must be restored to N from a new live root-N process
+whose `/proc/<pid>/exe` is under the N installed-version root. The dnf/rpm logs
+must include both the post-takeover failure and daemon rollback success.
 
 RPM/dnf scriptlet failures are not treated like DEB half-configured packages.
 There is no `dpkg --audit` equivalent state for this proof to expect. In the
@@ -73,6 +88,11 @@ The proof records and verifies:
 - After the fault, current metadata still points at N, the daemon PID remains
   the old N daemon, the old N runner is still live, and a new
   `/usr/bin/ah agent record` runner still resolves to N.
+- In post-takeover mode, after the fault current metadata still points at N,
+  the old N runner is still live, the daemon version is N, the daemon PID is a
+  new live process different from the original N daemon, the restored daemon
+  executable is under the N installed-version root, and fault logs mention
+  successor takeover failure plus daemon rollback success.
 - `rpm -Uvh --replacepkgs` without the fault completes postinstall repair,
   advances current metadata to N+1, and hands the daemon to an N+1 process.
 - Old N runners survive the repair; new runners launched after repair use N+1.
@@ -85,14 +105,16 @@ Every run writes a unique directory:
 
 ```text
 target/test-logs/native-linux-rpm-rollback-upgrade/<run-id>/
+target/test-logs/native-linux-rpm-post-takeover-rollback-upgrade/<run-id>/
 ```
 
 The evidence includes package build logs, expanded nFPM configs, dnf/rpm logs,
-the faulted dnf exit status, package query evidence before install, after
-install, after fault, and after repair, activation-store current metadata
-snapshots, daemon PID snapshots, runner manifests, `/proc/<pid>/exe` captures,
-live-reference snapshots, cleanup refusal/success logs, package query output,
-and `assertions.json` naming the rollback facts.
+the selected fault mode in `versions.txt`, the faulted dnf exit status, package
+query evidence before install, after install, after fault, and after repair,
+activation-store current metadata snapshots, daemon PID snapshots, runner
+manifests, `/proc/<pid>/exe` captures, live-reference snapshots, cleanup
+refusal/success logs, package query output, post-takeover rollback error-line
+extracts when applicable, and `assertions.json` naming the rollback facts.
 
 ## Non-Goals
 
@@ -100,5 +122,6 @@ This proof is intentionally limited to RPM packages installed with dnf and
 repaired with rpm inside a Docker Linux guest. It does not claim DEB/apt, APK,
 Pacman, AI-tools split-package rollback, AppImage, portable tarball rollback,
 Incus or VM restore behavior, macOS, Windows, real-adapter package-manager
-sessions, post-takeover publication failure injection, or full release-gate
+sessions, RPM/dnf AI-tools post-takeover publication failure injection, APK or
+Pacman post-takeover publication failure injection, or full release-gate
 coverage.

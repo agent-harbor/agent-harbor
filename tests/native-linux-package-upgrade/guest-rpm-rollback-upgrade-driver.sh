@@ -6,6 +6,7 @@ set -euo pipefail
 
 VERSION_N=${AH_RPM_ROLLBACK_UPGRADE_VERSION_N:-0.0.100}
 VERSION_N_PLUS_ONE=${AH_RPM_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-0.0.101}
+FAULT_MODE=${AH_RPM_ROLLBACK_UPGRADE_FAULT_MODE:-before-adoption}
 
 EVIDENCE_DIR=/evidence
 PACKAGES_DIR=/packages
@@ -51,6 +52,7 @@ post_failure_runner_launcher_pid=
 new_runner_launcher_pid=
 daemon_pid_before=
 daemon_pid_after=
+daemon_pid_after_fault=
 faulted_dnf_status=
 rpm_recorded_n_plus_one_after_fault=false
 
@@ -103,6 +105,7 @@ cleanup() {
     [ -n "$daemon_pid" ] && kill "$daemon_pid" 2>/dev/null
   fi
   [ -n "${daemon_pid_before:-}" ] && kill "$daemon_pid_before" 2>/dev/null
+  [ -n "${daemon_pid_after_fault:-}" ] && kill "$daemon_pid_after_fault" 2>/dev/null
   [ -n "${daemon_pid_after:-}" ] && kill "$daemon_pid_after" 2>/dev/null
   copy_evidence_snapshot final
 }
@@ -225,6 +228,29 @@ assert_daemon_still_old_after_failed_upgrade() {
   assert_proc_exe_under_version "$pid" "$VERSION_N" daemon-after-failed-upgrade
 }
 
+assert_daemon_rolled_back_after_post_takeover_fault() {
+  local pid pid_version original_pid_state
+  pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
+  pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+  if kill -0 "$daemon_pid_before" 2>/dev/null; then
+    original_pid_state=live-or-unreaped
+  else
+    original_pid_state=not-live
+  fi
+
+  printf 'original_n_pid=%s\nrestored_pid=%s\nrestored_version=%s\noriginal_n_pid_state=%s\n' \
+    "$daemon_pid_before" "$pid" "$pid_version" "$original_pid_state" \
+    >"$EVIDENCE_DIR/daemon-after-post-takeover-fault.txt"
+  [ -n "$pid" ] || fail "post-takeover fault left daemon pid file without a pid"
+  [ "$pid" != "$daemon_pid_before" ] ||
+    fail "post-takeover fault did not restore daemon N from a new process"
+  [ "$pid_version" = "$VERSION_N" ] ||
+    fail "post-takeover fault restored daemon version $pid_version, expected $VERSION_N"
+  kill -0 "$pid" 2>/dev/null ||
+    fail "restored daemon pid $pid is not live after post-takeover fault"
+  assert_proc_exe_under_version "$pid" "$VERSION_N" daemon-after-post-takeover-fault
+}
+
 assert_live_reference_for_runner() {
   local version=$1
   local session_id=$2
@@ -259,12 +285,30 @@ assert_scriptlet_failure_evidence() {
     "$EVIDENCE_DIR/after-fault-command-dnf.log" \
     "$EVIDENCE_DIR/after-fault-command-dnf.rpm.log" \
     "$EVIDENCE_DIR/after-fault-command-hawkey.log"; do
-    if [ -f "$file" ] &&
-      grep -E 'before-adoption|fault injection|scriptlet|POSTIN|%post|exit status|Error in post|Non-fatal POSTIN' "$file" >>"$output"; then
-      found=1
+    if [ -f "$file" ]; then
+      case "$FAULT_MODE" in
+      before-adoption)
+        if grep -E 'before-adoption|fault injection|scriptlet|POSTIN|%post|exit status|Error in post|Non-fatal POSTIN' "$file" >>"$output"; then
+          found=1
+        fi
+        ;;
+      after-successor-before-publication)
+        if grep -E 'after successor daemon takeover|after-successor-before-publication|activation fault injection|scriptlet|POSTIN|%post|exit status|Error in post|Non-fatal POSTIN|daemon rollback succeeded' "$file" >>"$output"; then
+          found=1
+        fi
+        ;;
+      esac
     fi
   done
   [ "$found" -eq 1 ] || fail "faulted dnf upgrade did not expose scriptlet or activation fault evidence"
+  case "$FAULT_MODE" in
+  after-successor-before-publication)
+    grep -q 'after successor daemon takeover' "$output" ||
+      fail "post-takeover fault evidence did not mention successor takeover"
+    grep -q 'daemon rollback succeeded' "$output" ||
+      fail "post-takeover fault evidence did not mention daemon rollback success"
+    ;;
+  esac
 }
 
 dnf_install_version() {
@@ -280,15 +324,33 @@ dnf_install_version() {
 
 dnf_upgrade_with_fault() {
   set +e
-  env \
-    AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
-    AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
-    AH_DAEMON_UPGRADE_FAULT=before-adoption \
-    dnf install -y \
-    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
-    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm \
-    >"$EVIDENCE_DIR/dnf-upgrade-fault.stdout.log" \
-    2>"$EVIDENCE_DIR/dnf-upgrade-fault.stderr.log"
+  case "$FAULT_MODE" in
+  before-adoption)
+    env \
+      AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
+      AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
+      AH_DAEMON_UPGRADE_FAULT=before-adoption \
+      dnf install -y \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm \
+      >"$EVIDENCE_DIR/dnf-upgrade-fault.stdout.log" \
+      2>"$EVIDENCE_DIR/dnf-upgrade-fault.stderr.log"
+    ;;
+  after-successor-before-publication)
+    env \
+      AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
+      AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
+      AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication \
+      dnf install -y \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm \
+      >"$EVIDENCE_DIR/dnf-upgrade-fault.stdout.log" \
+      2>"$EVIDENCE_DIR/dnf-upgrade-fault.stderr.log"
+    ;;
+  *)
+    fail "unsupported RPM rollback fault mode: $FAULT_MODE"
+    ;;
+  esac
   faulted_dnf_status=$?
   set -e
   printf '%s\n' "$faulted_dnf_status" >"$EVIDENCE_DIR/dnf-upgrade-fault.status"
@@ -399,7 +461,15 @@ cleanup_old_version_expect_success() {
     fail "cleanup success output did not report removed version $VERSION_N"
 }
 
-printf 'version_n=%s\nversion_n_plus_one=%s\n' "$VERSION_N" "$VERSION_N_PLUS_ONE" >"$EVIDENCE_DIR/versions.txt"
+case "$FAULT_MODE" in
+before-adoption | after-successor-before-publication) ;;
+*)
+  fail "unsupported RPM rollback fault mode: $FAULT_MODE"
+  ;;
+esac
+
+printf 'version_n=%s\nversion_n_plus_one=%s\nfault_mode=%s\n' \
+  "$VERSION_N" "$VERSION_N_PLUS_ONE" "$FAULT_MODE" >"$EVIDENCE_DIR/versions.txt"
 
 run_logged dnf-prereqs dnf install -y jq procps-ng ca-certificates
 copy_evidence_snapshot before-install
@@ -430,7 +500,16 @@ assert_live_reference_for_runner "$VERSION_N" old-rpm-rollback-session
 dnf_upgrade_with_fault
 copy_evidence_snapshot after-failed-upgrade
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
-assert_daemon_still_old_after_failed_upgrade
+case "$FAULT_MODE" in
+before-adoption)
+  assert_daemon_still_old_after_failed_upgrade
+  daemon_pid_after_fault=$daemon_pid_before
+  ;;
+after-successor-before-publication)
+  assert_daemon_rolled_back_after_post_takeover_fault
+  daemon_pid_after_fault=$(jq -r '.pid // empty' "$PID_FILE")
+  ;;
+esac
 kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid died during failed dnf upgrade"
 assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-runner-after-failed-upgrade
 assert_live_reference_for_runner "$VERSION_N" old-rpm-rollback-session
@@ -447,8 +526,8 @@ rpm_repair_after_fault
 assert_rpm_installed_version agent-harbor-fs "$VERSION_N_PLUS_ONE"
 assert_rpm_installed_version agent-harbor-cli "$VERSION_N_PLUS_ONE"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
-daemon_pid_after=$(wait_for_daemon_version "$VERSION_N_PLUS_ONE" "$daemon_pid_before")
-[ "$daemon_pid_after" != "$daemon_pid_before" ] || fail "daemon PID did not advance after rpm repair"
+daemon_pid_after=$(wait_for_daemon_version "$VERSION_N_PLUS_ONE" "$daemon_pid_after_fault")
+[ "$daemon_pid_after" != "$daemon_pid_after_fault" ] || fail "daemon PID did not advance after rpm repair"
 assert_proc_exe_under_version "$daemon_pid_after" "$VERSION_N_PLUS_ONE" daemon-after-repair
 copy_evidence_snapshot after-repair
 
@@ -487,13 +566,17 @@ cat >"$EVIDENCE_DIR/assertions.json" <<EOF
   "rpm_rollback_upgrade_used_rpm_replacepkgs_for_repair": true,
   "version_n": "$VERSION_N",
   "version_n_plus_one": "$VERSION_N_PLUS_ONE",
-  "fault": "before-adoption",
+  "fault": "$FAULT_MODE",
+  "fault_mode": "$FAULT_MODE",
   "faulted_dnf_status": $faulted_dnf_status,
   "rpm_recorded_n_plus_one_after_fault": $rpm_recorded_n_plus_one_after_fault,
   "scriptlet_failure_evidence_recorded": true,
   "current_metadata_stayed_on_n_after_fault": true,
-  "daemon_pid_after_fault": $daemon_pid_before,
-  "daemon_pid_unchanged_after_fault": true,
+  "daemon_pid_after_fault": $daemon_pid_after_fault,
+  "daemon_version_n_after_fault": true,
+  "daemon_pid_unchanged_after_fault": $([ "$FAULT_MODE" = before-adoption ] && printf true || printf false),
+  "post_takeover_fault_restored_daemon_from_new_n_process": $([ "$FAULT_MODE" = after-successor-before-publication ] && printf true || printf false),
+  "post_takeover_fault_logs_reported_takeover_and_rollback_success": $([ "$FAULT_MODE" = after-successor-before-publication ] && printf true || printf false),
   "old_runner_survived_faulted_dnf_upgrade": true,
   "post_failure_runner_payload_root": "$ACTIVATION_STORE/versions/$VERSION_N",
   "rpm_replacepkgs_repair_succeeded": true,

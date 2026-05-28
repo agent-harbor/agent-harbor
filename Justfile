@@ -545,6 +545,12 @@ test-native-linux-rpm-upgrade:
 test-native-linux-rpm-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-rpm-rollback-upgrade-test.sh
 
+# Run the Docker-backed RPM/dnf post-takeover publication-failure rollback proof.
+test-native-linux-rpm-post-takeover-rollback-upgrade:
+    AH_RPM_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication \
+    AH_RPM_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=native-linux-rpm-post-takeover-rollback-upgrade \
+    ./tests/native-linux-package-upgrade/run-rpm-rollback-upgrade-test.sh
+
 # Run the Docker-backed RPM/dnf package-manager upgrade proof for native AI tools.
 test-native-linux-rpm-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-rpm-ai-tools-upgrade-test.sh
