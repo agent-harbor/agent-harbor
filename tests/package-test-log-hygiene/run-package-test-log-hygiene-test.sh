@@ -93,6 +93,7 @@ SOURCE_SCRIPTS = [
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-rollback-matrix.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-prepared-matrix.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-prepared-rollback-matrix.sh"),
+    SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-prepared-matrix-evidence-export-test.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-evidence-gate.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-rollback-evidence-gate.sh"),
     SourceScript("tests/native-linux-package-upgrade/prepare-linux-native-package-base-images.sh"),
@@ -153,6 +154,12 @@ REAL_TARGETS = [
             "release-docker-in-place.log",
         ],
         "json_checks": [{"path": "self-test-summary.json", "status_key": "status", "status_value": "passed"}],
+    },
+    {
+        "target": "test-native-linux-package-prepared-matrix-evidence-export",
+        "success_line": "native_linux_package_prepared_matrix_evidence_export_test passed",
+        "expected_files": ["assertions.json"],
+        "json_checks": [{"path": "assertions.json", "status_key": "status", "status_value": "passed"}],
     },
 ]
 
@@ -584,7 +591,7 @@ PY
   trap - EXIT
   printf 'package_test_log_hygiene passed\n'
   printf 'evidence: %s\n' "$EVIDENCE_DIR"
-  printf 'real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test\n'
+  printf 'real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test,test-native-linux-package-prepared-matrix-evidence-export\n'
 }
 
 main "$@"

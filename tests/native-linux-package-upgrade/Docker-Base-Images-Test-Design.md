@@ -82,6 +82,16 @@ The existing matrix runner records the effective image variables in its
 has eight passing entries and that every effective image variable matches the
 generated prepared-image env file.
 
+The wrapper-level fixture seam is intentionally gated. The command override
+environment variables for prepare, validate, and nested matrix producers are
+honored only when the matching explicit self-test flag is set
+(`AH_NATIVE_PACKAGE_PREPARED_MATRIX_SELF_TEST=1` or
+`AH_NATIVE_PACKAGE_PREPARED_ROLLBACK_MATRIX_SELF_TEST=1`). Normal wrapper runs
+ignore leaked override variables and select the real prepare, validate, and
+matrix scripts. `--print-command-plan` is a side-effect-free introspection mode
+used by the fixture-backed self-test to prove that selection without starting
+Docker or package workloads.
+
 ## Out Of Scope
 
 This is only the Linux/Docker prepared-image slice of M6. The following work

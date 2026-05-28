@@ -603,6 +603,10 @@ test-native-linux-package-rollback-matrix:
 test-native-linux-package-prepared-rollback-matrix:
     @./tests/native-linux-package-upgrade/run-linux-native-package-prepared-rollback-matrix.sh
 
+# Run the fast fixture-backed evidence-export self-test for prepared matrix wrappers.
+test-native-linux-package-prepared-matrix-evidence-export:
+    @./tests/native-linux-package-upgrade/run-linux-native-package-prepared-matrix-evidence-export-test.sh
+
 # Run the Docker/Linux rollback evidence-bundle gate over fresh prepared package rollback matrix evidence.
 test-native-linux-package-rollback-evidence-gate:
     @./tests/native-linux-package-upgrade/run-linux-native-package-rollback-evidence-gate.sh

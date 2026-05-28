@@ -47,6 +47,10 @@ For every scoped harness entrypoint, the gate validates the script with
   test-only override that falls back to that shape.
 - A failure trap or equivalent `on_exit` path is installed.
 - Failure output prints an `evidence:` line.
+- Prepared matrix wrapper failures also print `failed_step:` and
+  `failed_log: <path> (<bytes> bytes)` so host output identifies whether the
+  failure happened while preparing base images, validating them, or running the
+  nested matrix.
 - Failure output reports log paths with byte sizes using `find ... -printf` or
   explicit `wc -c` size reporting.
 - Successful output is compact: a pass/prepared line plus an `evidence:` line,
@@ -78,12 +82,13 @@ stdout or stderr.
 
 ## Real Lightweight Targets
 
-The gate also runs two real lightweight targets and validates their observed
+The gate also runs real lightweight targets and validates their observed
 output and artifacts:
 
 - `just test-linux-package-activation-gate-self-test`
 - `just test-prepared-guest-lease-maintenance`
 - `just test-package-activation-release-gate-self-test`
+- `just test-native-linux-package-prepared-matrix-evidence-export`
 
 For each target, the gate captures stdout/stderr into its own logs, parses the
 reported `evidence:` directory, checks output line and byte limits, and verifies
@@ -92,6 +97,18 @@ the expected machine-readable evidence file exists and reports `passed`.
 These targets are deliberately lightweight. The gate must not run the native
 package matrix, rollback matrix, Docker base-image builders, AppImage bundler,
 Incus lifecycle proof, or slow evidence-bundle producers.
+
+The prepared-matrix evidence-export self-test uses explicit wrapper self-test
+environment variables to replace only the prepare, validate, and matrix
+producer commands with local fixture commands. Those command overrides are
+ignored unless the matching wrapper self-test flag is set. The self-test also
+uses the wrappers' side-effect-free `--print-command-plan` mode with bogus
+leaked override variables and no self-test flag to prove normal execution still
+selects the real Docker base-image and package-matrix scripts. It then runs
+both prepared upgrade and prepared rollback wrappers, verifies successful
+summary JSON includes nested prepare, validation, and matrix evidence
+directories, and verifies failing runs report the failed step and failed log
+without dumping fixture log contents inline.
 
 ## Evidence
 
@@ -108,7 +125,7 @@ On success, host output stays compact:
 ```text
 package_test_log_hygiene passed
 evidence: target/test-logs/package-test-log-hygiene/<run-id>
-real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test
+real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test,test-native-linux-package-prepared-matrix-evidence-export
 ```
 
 On failure, the gate prints the evidence directory plus file paths and byte
