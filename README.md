@@ -89,6 +89,12 @@ nix profile install github:blocksense-network/agent-harbor
 > [!NOTE]
 > Make sure you've enabled [flake support](https://wiki.nixos.org/wiki/Flakes#Setup)
 
+For Home Manager installs, the smooth-upgrade path is the normal Nix flow:
+update your flake input with `nix flake update` or update your source checkout
+input, then run `home-manager switch`. See
+[Installing and Upgrading](./docs/Installing-And-Upgrading.md) for the
+installed-version activation model and package-specific upgrade notes.
+
 #### Docker
 
 Agent Harbor is available as a Docker image for server deployments and CI/CD pipelines. The image supports both amd64 and arm64 architectures.
@@ -208,6 +214,7 @@ See [Cloud Coding CLI Documentation](./docs/Cloud-Coding-CLI.md) for complete gu
 ## Documentation
 
 - **[User Documentation](https://blocksense.network/agent-harbor)**: Comprehensive guides on every feature of Agent Harbor.
+- **[Installing and Upgrading](./docs/Installing-And-Upgrading.md)**: User-facing install and upgrade notes for installed-version activation, including the Nix/Home Manager smooth-upgrade workflow.
 - **[Project Specifications](./specs)**: Agent Harbor follows a rigorous **spec-driven development** process. You can read the engineering specifications for every component (AgentFS, Protocol designs, etc.) in the `specs/` directory.
 
 ## Supported Agents and TUI environments

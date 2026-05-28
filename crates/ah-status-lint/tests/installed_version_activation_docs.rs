@@ -2031,7 +2031,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "- [X] Document operator-visible upgrade events and failure handling.",
             "- [X] Document cleanup and forced-uninstall behavior for every package family.",
             "- [X] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.",
-            "- [ ] Update user-facing installation and upgrade docs.",
+            "- [X] Update user-facing installation and upgrade docs.",
             "- [ ] Run the full repository validation suite.",
         ],
         &log,
@@ -2070,6 +2070,42 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "M7 focused status-lint proof must mention `{term}`; description={:?}; evidence={:?}; {}",
             status_lint.description,
             status_lint.evidence,
+            log.failure_hint()
+        );
+    }
+    let user_docs = m7_verifications
+        .get("verify_user_install_upgrade_docs_describe_installed_version_model")
+        .unwrap_or_else(|| {
+            panic!(
+                "M7 must track the user-facing install/upgrade documentation proof; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        user_docs.status,
+        "completed",
+        "M7 user-facing install/upgrade documentation proof must be completed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "README.md",
+        "docs/Installing-And-Upgrading.md",
+        "installed-version activation model",
+        "Nix/Home Manager smooth-upgrade workflow",
+        "native Linux",
+        "AppImage",
+        "portable tarball",
+        "Homebrew/macOS/Windows",
+        "Docker rolling replacement",
+        "cleanup/forced uninstall",
+        "`just test-rust-package ah-status-lint --test installed_version_activation_docs`",
+    ] {
+        assert!(
+            user_docs.description.contains(term)
+                || user_docs.evidence.as_ref().is_some_and(|evidence| evidence.contains(term)),
+            "M7 user docs proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            user_docs.description,
+            user_docs.evidence,
             log.failure_hint()
         );
     }
@@ -2144,6 +2180,105 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             log.failure_hint()
         );
     }
+}
+
+#[test]
+fn verify_user_install_upgrade_docs_describe_installed_version_model() {
+    let log = TestLog::new("verify_user_install_upgrade_docs_describe_installed_version_model");
+    let readme = read_repo("README.md", &log);
+    let guide = read_repo("docs/Installing-And-Upgrading.md", &log);
+
+    assert_all_present(
+        "README.md install/upgrade pointers",
+        &readme,
+        &[
+            "[Installing and Upgrading](./docs/Installing-And-Upgrading.md)",
+            "smooth-upgrade path is the normal Nix flow",
+            "nix flake update",
+            "source checkout input",
+            "home-manager switch",
+            "installed-version activation model",
+        ],
+        &log,
+    );
+
+    assert_all_present(
+        "Installing and Upgrading guide installed-version model",
+        &guide,
+        &[
+            "Agent Harbor upgrades select a new installed version for new daemon starts and new sessions.",
+            "Existing `ah agent record` runners keep using the installed version they started with until they exit.",
+            "activation store current pointer",
+            "stable launcher target",
+            "Cleanup is a separate operation and waits until live references drain",
+            "Package hooks use the package-manager-neutral command `ah daemon activate-installed-version`",
+        ],
+        &log,
+    );
+    assert_all_present(
+        "Installing and Upgrading guide Nix/Home Manager workflow",
+        &guide,
+        &[
+            "nix flake update",
+            "home-manager switch",
+            "source checkout input",
+            "Package hooks run generic `ah daemon activate-installed-version`.",
+            "Daemon and runner GC roots/pins are package/module responsibilities.",
+            "There is no special `ah daemon nix-*` command.",
+            "Nix store paths are external immutable installed versions.",
+        ],
+        &log,
+    );
+    assert_all_present(
+        "Installing and Upgrading guide native Linux workflow",
+        &guide,
+        &[
+            "ordinary package-manager upgrade path",
+            "`apt upgrade`",
+            "`dnf upgrade`",
+            "`apk upgrade`",
+            "`pacman -Syu`",
+            "activation hooks run `ah daemon activate-installed-version`",
+            "Cleanup of old managed versions is deferred until live references drain.",
+        ],
+        &log,
+    );
+    assert_all_present(
+        "Installing and Upgrading guide portable/AppImage workflow",
+        &guide,
+        &[
+            "AppImage and portable tarball installs need side-by-side roots plus a stable launcher/current pointer",
+            "Overwriting a live extracted directory or AppImage path voids the uninterrupted upgrade guarantee.",
+        ],
+        &log,
+    );
+    assert_all_present(
+        "Installing and Upgrading guide remaining package families",
+        &guide,
+        &[
+            "Homebrew, macOS app or cask installs, and Windows NSIS/MSI installs",
+            "side-by-side/stable launcher behavior",
+            "Package-family release evidence is required before claiming production smooth upgrade",
+            "Docker uses rolling replacement only.",
+            "does not provide an in-place daemon hot upgrade inside a running Docker container",
+        ],
+        &log,
+    );
+    assert_all_present(
+        "Installing and Upgrading guide cleanup and troubleshooting",
+        &guide,
+        &[
+            "Normal cleanup refuses live references.",
+            "Forced destructive uninstall is explicit.",
+            "It may terminate daemons, sessions, mounts, helpers, or packaged tools",
+            "Activation store/current pointer",
+            "Live references",
+            "Upgrade events",
+            "`ah daemon cleanup-installed-version`",
+            "Do not delete old roots just because a package-manager upgrade completed.",
+        ],
+        &log,
+    );
 }
 
 struct MatrixRequirement {

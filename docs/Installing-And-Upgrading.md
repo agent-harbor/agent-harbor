@@ -1,0 +1,124 @@
+# Installing and Upgrading Agent Harbor
+
+This guide explains how Agent Harbor installs and upgrades without interrupting
+running work, and where the guarantee does and does not apply.
+
+## Installed-Version Activation Model
+
+Agent Harbor upgrades select a new installed version for new daemon starts and
+new sessions. Existing `ah agent record` runners keep using the installed
+version they started with until they exit.
+
+In practice, an upgrade changes the activation store current pointer or the
+stable launcher target. It does not rewrite files that an already-running
+daemon, runner, mount helper, or packaged tool is executing. Cleanup is a
+separate operation and waits until live references drain.
+
+Package hooks use the package-manager-neutral command
+`ah daemon activate-installed-version` after the new installed-version
+directory is complete. That command validates the new version, performs daemon
+handoff when a daemon is live, and publishes the new current pointer for future
+invocations.
+
+## Nix and Home Manager
+
+For a flake-based Home Manager setup, upgrade through the normal Nix workflow:
+
+```bash
+nix flake update
+home-manager switch
+```
+
+If your configuration follows a source checkout input instead of a registry or
+GitHub input, update that checkout or input revision first, then run
+`home-manager switch`.
+
+The Home Manager activation script and Nix package wrapper perform the
+Nix-specific work around the generic activation command:
+
+- Package hooks run generic `ah daemon activate-installed-version`.
+- Daemon and runner GC roots/pins are package/module responsibilities.
+- There is no special `ah daemon nix-*` command.
+
+Nix store paths are external immutable installed versions. New shells and new
+sessions use the version selected by the profile or activation store. Existing
+`ah agent record` runners continue from their old Nix store path until they
+exit, with wrapper-created pins keeping that path available when possible.
+
+## Native Linux Packages
+
+Native Linux packages use the ordinary package-manager upgrade path, such as
+`apt upgrade`, `dnf upgrade`, `apk upgrade`, or `pacman -Syu`.
+
+The package-manager upgrade installs the new package files, then activation
+hooks run `ah daemon activate-installed-version`. Old runners continue from
+the installed version they already opened. New daemons and new sessions use the
+activated version. Cleanup of old managed versions is deferred until live
+references drain.
+
+## AppImage and Portable Tarball
+
+AppImage and portable tarball installs need side-by-side roots plus a stable
+launcher/current pointer:
+
+- Extract or place each version in its own directory.
+- Point the stable launcher/current pointer at the new version during upgrade.
+- Leave old roots in place while old daemon or runner processes reference them.
+
+Overwriting a live extracted directory or AppImage path voids the uninterrupted
+upgrade guarantee. Use a new side-by-side root for each version instead.
+
+## Homebrew, macOS, and Windows
+
+The intended model for Homebrew, macOS app or cask installs, and Windows
+NSIS/MSI installs is the same side-by-side/stable launcher behavior:
+
+- Stage each version into a versioned payload location.
+- Keep stable launchers or service definitions pointing at the current version.
+- Leave older payloads available while live references point at them.
+
+Package-family release evidence is required before claiming production smooth
+upgrade for Homebrew, macOS, or Windows channels. Until those package-family
+gates are green, treat this section as the intended behavior, not a completed
+production guarantee for those channels.
+
+## Docker
+
+Docker uses rolling replacement only. Start a new container from the new image,
+move traffic or clients to it, and stop the old container when its work is
+done.
+
+Agent Harbor does not provide an in-place daemon hot upgrade inside a running
+Docker container.
+
+## Cleanup and Forced Uninstall
+
+Normal cleanup refuses live references. It may remove old managed versions only
+when they are non-current and no live daemon, runner, mount helper, mapped
+shim, voice runtime, or package-owned reference still points at them.
+
+Final package uninstall removes package-owned launchers, services, metadata,
+and files according to that package manager's normal rules, while preserving
+referenced Agent Harbor activation payloads when needed.
+
+Forced destructive uninstall is explicit. It may terminate daemons, sessions,
+mounts, helpers, or packaged tools, and it may remove activation metadata or
+payloads that normal cleanup would keep. Use forced uninstall only when ending
+running Agent Harbor work is acceptable.
+
+## Troubleshooting Upgrades
+
+When an upgrade does not behave as expected, inspect the concepts rather than
+trying package-family-specific daemon commands:
+
+- Activation store/current pointer: which version new invocations should use.
+- Live references: which daemon, runner, mount, shim, or voice processes still
+  keep an old version alive.
+- Upgrade events: whether activation requested, handoff, commit, rollback, or
+  failure events were emitted.
+- `ah daemon cleanup-installed-version`: whether cleanup reports live blockers
+  or says an external immutable root belongs to the package manager.
+
+Do not delete old roots just because a package-manager upgrade completed. First
+confirm that the old installed version is not current and has no live
+references.

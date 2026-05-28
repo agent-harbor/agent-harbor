@@ -1651,7 +1651,7 @@
     - [X] Document operator-visible upgrade events and failure handling.
     - [X] Document cleanup and forced-uninstall behavior for every package family.
     - [X] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.
-    - [ ] Update user-facing installation and upgrade docs.
+    - [X] Update user-facing installation and upgrade docs.
     - [ ] Run the full repository validation suite.
 
 *** Verification
@@ -1662,6 +1662,10 @@
     - test_name: package_activation_release_gate_self_test_fails_closed_for_missing_family_coverage
       description: Verifies the top-level package activation release-gate policy checker and fixture-backed self-test exist, require Nix Home Manager, NixOS system package, agent-harbor/nixpkgs fork, Debian, RPM, APK, Pacman, Linux portable tarball/AppImage, Homebrew, macOS app bundle/DMG or cask, Windows NSIS, Windows MSI, and Docker rolling-replacement package families, and fail closed for missing, malformed, failing, non-release, local-simulator-only, stale, wrong-family, wrong-producer, Linux-only, and Docker in-place-hot-upgrade evidence. This is fixture evidence only and does not claim the production release gate is satisfied.
       evidence: `just test-package-activation-release-gate-self-test` passed on 2026-05-28 with machine-readable summary `target/test-logs/package-activation-release-gate/<run-id>/self-test-summary.json`. The checker writes `target/test-logs/package-activation-release-gate/<run-id>/gate-summary.json` for release-mode runs and consumes evidence summaries; it does not produce real macOS, Windows, VM, or disposable-host activation evidence.
+      status: completed
+    - test_name: verify_user_install_upgrade_docs_describe_installed_version_model
+      description: Verifies README.md links the new docs/Installing-And-Upgrading.md guide and that the guide explains the installed-version activation model, Nix/Home Manager smooth-upgrade workflow, native Linux, AppImage, portable tarball, Homebrew/macOS/Windows release-evidence limits, Docker rolling replacement, and cleanup/forced uninstall behavior.
+      evidence: `just test-rust-package ah-status-lint --test installed_version_activation_docs` passed on 2026-05-28 for this focused status-lint documentation slice.
       status: completed
     - test_name: verify_all_package_activation_gates_green
       description: Verifies every release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, and cleanup coverage.
