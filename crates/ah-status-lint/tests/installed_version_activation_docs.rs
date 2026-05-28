@@ -740,6 +740,45 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
     );
 
     let m6 = org_milestone_section(&milestones, "M6").expect("M6 must exist");
+    let justfile = read_repo("Justfile", &log);
+    assert_all_present(
+        "Linux package-activation gate Just targets",
+        &justfile,
+        &[
+            "test-linux-package-activation-gate *args:",
+            "run-linux-package-activation-gate.sh {{args}}",
+            "test-linux-package-activation-gate-self-test:",
+            "run-linux-package-activation-gate.sh --self-test",
+        ],
+        &log,
+    );
+    let linux_package_activation_gate_design = read_repo(
+        "tests/package-activation-gate/Linux-Package-Activation-Gate-Test-Design.md",
+        &log,
+    );
+    assert_all_present(
+        "Linux package-activation gate design",
+        &linux_package_activation_gate_design,
+        &[
+            "release mode: fail closed unless every completed Linux coverage item has",
+            "developer mode: record host capabilities and validate supplied evidence where",
+            "`release_coverage=true`",
+            "`release_coverage=false`",
+            "`--run-producers`",
+            "native upgrade: `evidence-gate-summary.json`",
+            "native rollback: `rollback-evidence-gate-summary.json`",
+            "portable/AppImage: `portable-linux-evidence-gate-summary.json` with schema",
+            "prepared capabilities: `prepared-guest-capabilities-summary.json`",
+            "Docker lifecycle: `assertions.json`",
+            "Incus lifecycle: `assertions.json`",
+            "Incus snapshot recipe: `prepare-record.json`",
+            "Incus package-manager upgrade or rollback workloads",
+            "VM restore executors and VM package workloads",
+            "macOS or Windows package upgrade workloads",
+            "full cross-platform release-gate orchestration",
+        ],
+        &log,
+    );
     assert_all_present(
         "M6 package-upgrade release-gate narrative",
         m6,
@@ -924,6 +963,57 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "Incus prepared snapshot recipe must mention `{term}`; description={:?}; evidence={:?}; {}",
             incus_snapshot_recipe.description,
             incus_snapshot_recipe.evidence,
+            log.failure_hint()
+        );
+    }
+
+    let linux_package_activation_gate = m6_verifications
+        .get("linux_package_activation_coverage_gate_enforces_completed_linux_slices")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Linux package-activation coverage gate separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        linux_package_activation_gate.status,
+        "completed",
+        "Linux package-activation coverage gate must be completed after its target and self-test were added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-linux-package-activation-gate`",
+        "`tests/package-activation-gate/Linux-Package-Activation-Gate-Test-Design.md`",
+        "Docker/Linux package upgrade evidence gate",
+        "Docker/Linux package rollback evidence gate",
+        "Linux portable/AppImage evidence gate",
+        "prepared guest capability contract",
+        "Docker prepared guest lifecycle proof",
+        "Incus prepared guest lifecycle proof",
+        "Incus prepared snapshot recipe",
+        "`--mode release`",
+        "fails closed unless every required Linux item is present, fresh, structurally valid, and passing",
+        "`--mode developer`",
+        "`host-capabilities.json`",
+        "`release_coverage=false`",
+        "`--run-producers`",
+        "`just test-linux-package-activation-gate-self-test`",
+        "missing, failing, stale, malformed, unavailable, and wrong-producer evidence",
+        "`target/test-logs/linux-package-activation-gate/<run-id>/gate-summary.json`",
+        "does not claim full M6/M7 completion",
+        "Incus package-manager workloads",
+        "VM/macOS/Windows package workloads",
+        "full cross-platform release-gate orchestration",
+    ] {
+        assert!(
+            linux_package_activation_gate.description.contains(term)
+                || linux_package_activation_gate
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Linux package-activation coverage gate must mention `{term}`; description={:?}; evidence={:?}; {}",
+            linux_package_activation_gate.description,
+            linux_package_activation_gate.evidence,
             log.failure_hint()
         );
     }
@@ -1344,6 +1434,29 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "The broad package evidence bundle gate must remain pending until decoded sessions and non-Docker platforms are implemented; {}",
         log.failure_hint()
     );
+    for term in [
+        "`just test-linux-package-activation-gate`",
+        "release-mode fail-closed validation",
+        "developer-mode capability-aware non-release summaries",
+        "Decoded real third-party adapter session events with mocked LLM",
+        "Incus package-manager workloads",
+        "VM package workloads",
+        "macOS",
+        "Windows",
+        "full release gates remain outstanding",
+    ] {
+        assert!(
+            broad_evidence_gate.description.contains(term)
+                || broad_evidence_gate
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Broad package evidence gate must mention `{term}` after the Linux coverage policy gate was added; description={:?}; evidence={:?}; {}",
+            broad_evidence_gate.description,
+            broad_evidence_gate.evidence,
+            log.failure_hint()
+        );
+    }
     assert_all_present(
         "M6 Docker prepared guest lifecycle and evidence-gate non-goals",
         m6,
@@ -1365,6 +1478,10 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "unavailable backends are recorded with explicit reasons",
             "The Linux portable/AppImage slice is covered by `just test-portable-linux-evidence-gate`",
             "does not claim AppImage auto-update, Incus restore, VM snapshot restore, macOS, Windows, real adapter AppImage sessions, non-Docker portable gates",
+            "The completed Linux-slice coverage policy is covered by `just test-linux-package-activation-gate`",
+            "release-mode fail-closed validation and developer-mode capability-aware non-release summaries",
+            "Incus package-manager workloads",
+            "VM package workloads",
             "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage auto-update, broader package-manager/container/VM rollback coverage, or full release gates",
         ],
         &log,

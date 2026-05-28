@@ -635,6 +635,14 @@ test-portable-linux-tarball-upgrade:
 test-portable-linux-evidence-gate:
     @./tests/portable-linux-upgrade/run-portable-linux-evidence-gate.sh
 
+# Validate completed Linux package-activation coverage evidence in release or developer mode.
+test-linux-package-activation-gate *args:
+    @./tests/package-activation-gate/run-linux-package-activation-gate.sh {{args}}
+
+# Run fast fixture-backed policy tests for the Linux package-activation gate.
+test-linux-package-activation-gate-self-test:
+    @./tests/package-activation-gate/run-linux-package-activation-gate.sh --self-test
+
 # Run the Linux-only AppImage side-by-side activation proof.
 test-appimage-linux-upgrade:
     @./tests/appimage-linux-upgrade/run-appimage-upgrade-test.sh
