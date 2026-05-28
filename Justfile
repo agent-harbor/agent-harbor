@@ -735,6 +735,10 @@ test-appimage-linux-upgrade:
 test-appimage-linux-rollback-upgrade:
     @./tests/appimage-linux-upgrade/run-appimage-rollback-upgrade-test.sh
 
+# Run the Linux-only AppImage post-takeover publication-failure rollback proof.
+test-appimage-linux-post-takeover-rollback-upgrade:
+    @./tests/appimage-linux-upgrade/run-appimage-post-takeover-rollback-upgrade-test.sh
+
 # Download and validate local voice model caches.
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}

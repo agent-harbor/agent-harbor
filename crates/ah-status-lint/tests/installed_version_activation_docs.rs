@@ -722,6 +722,44 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             log.failure_hint()
         );
     }
+    let appimage_post_takeover_rollback = m3_verifications
+        .get("appimage_linux_post_takeover_rollback_upgrade_restores_previous_daemon")
+        .unwrap_or_else(|| {
+            panic!(
+                "M3 must track the Linux AppImage post-takeover rollback proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        appimage_post_takeover_rollback.status,
+        "completed",
+        "Linux AppImage post-takeover rollback proof must be completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-appimage-linux-post-takeover-rollback-upgrade`",
+        "`AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`",
+        "successor daemon takeover",
+        "daemon rollback success",
+        "current metadata remains on N",
+        "restored to N from a new live process",
+        "post-failure runner",
+        "old and post-failure runners remain rooted at N",
+        "new runners use N+1",
+        "not-managed cleanup",
+    ] {
+        assert!(
+            appimage_post_takeover_rollback.description.contains(term)
+                || appimage_post_takeover_rollback
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "AppImage post-takeover rollback proof must mention `{term}` in description or evidence; description={:?}; evidence={:?}; {}",
+            appimage_post_takeover_rollback.description,
+            appimage_post_takeover_rollback.evidence,
+            log.failure_hint()
+        );
+    }
     assert!(
         !m3.contains("- [ ] Extend native activation coverage to AppImage"),
         "M3 must no longer list AppImage side-by-side activation as an outstanding Linux activation gap; {}",
@@ -1329,12 +1367,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
     );
     for term in [
         "`just test-portable-linux-evidence-gate`",
-        "fresh portable tarball, AppImage upgrade, and AppImage rollback evidence",
+        "fresh portable tarball, AppImage upgrade, AppImage rollback, and AppImage post-takeover rollback evidence",
         "`nix bundle --bundler .#toAppImageNS .#agent-harbor`",
         "`AH_APPIMAGE_PATH`",
-        "reuses that exact artifact",
+        "reuses that exact artifact for both rollback proofs",
         "fails closed if that artifact cannot be parsed",
-        "rollback fault evidence",
+        "before-adoption rollback fault evidence",
+        "post-takeover rollback fault evidence",
+        "appimage_post_takeover_rollback",
         "not-managed cleanup",
         "`portable-linux-evidence-gate-summary.json`",
         "does not claim AppImage auto-update",

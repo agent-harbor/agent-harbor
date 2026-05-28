@@ -119,5 +119,7 @@ This proof is intentionally limited to AppImage external immutable activation
 inside a Docker Linux guest. It does not claim Electron AppImage auto-update,
 desktop integration behavior, direct overwrite of a live AppImage, mutation of
 an extracted AppImage root, Incus or VM restore behavior, macOS, Windows,
-package-manager rollback, real third-party adapter sessions, post-takeover
-publication failure injection, or full release-gate coverage.
+package-manager rollback, real third-party adapter sessions, or full
+release-gate coverage. Post-takeover publication failure injection is covered
+by `AppImage-Linux-Post-Takeover-Rollback-Test-Design.md` and the separate
+`test-appimage-linux-post-takeover-rollback-upgrade` target.

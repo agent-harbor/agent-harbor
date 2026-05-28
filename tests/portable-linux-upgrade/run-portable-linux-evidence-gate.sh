@@ -14,6 +14,7 @@ HOST_LOG="$EVIDENCE_DIR/host.log"
 PORTABLE_LOG="$EVIDENCE_DIR/portable-tarball-proof.log"
 APPIMAGE_UPGRADE_LOG="$EVIDENCE_DIR/appimage-upgrade-proof.log"
 APPIMAGE_ROLLBACK_LOG="$EVIDENCE_DIR/appimage-rollback-proof.log"
+APPIMAGE_POST_TAKEOVER_ROLLBACK_LOG="$EVIDENCE_DIR/appimage-post-takeover-rollback-proof.log"
 SUMMARY_JSON="$EVIDENCE_DIR/portable-linux-evidence-gate-summary.json"
 
 mkdir -p "$EVIDENCE_DIR"
@@ -22,9 +23,11 @@ mkdir -p "$EVIDENCE_DIR"
 PORTABLE_DIR=${AH_PORTABLE_LINUX_EVIDENCE_GATE_TARBALL_DIR:-}
 APPIMAGE_UPGRADE_DIR=${AH_PORTABLE_LINUX_EVIDENCE_GATE_APPIMAGE_UPGRADE_DIR:-}
 APPIMAGE_ROLLBACK_DIR=${AH_PORTABLE_LINUX_EVIDENCE_GATE_APPIMAGE_ROLLBACK_DIR:-}
+APPIMAGE_POST_TAKEOVER_ROLLBACK_DIR=${AH_PORTABLE_LINUX_EVIDENCE_GATE_APPIMAGE_POST_TAKEOVER_ROLLBACK_DIR:-}
 PORTABLE_SOURCE=auto
 APPIMAGE_UPGRADE_SOURCE=auto
 APPIMAGE_ROLLBACK_SOURCE=auto
+APPIMAGE_POST_TAKEOVER_ROLLBACK_SOURCE=auto
 REUSED_APPIMAGE_PATH=
 FAILED_LOG=
 
@@ -63,21 +66,24 @@ Without input directories, runs fresh Linux Docker-backed portable proofs:
   - portable tarball upgrade
   - AppImage upgrade
   - AppImage rollback upgrade
+  - AppImage post-takeover rollback upgrade
 
 The fresh path unsets AH_APPIMAGE_PATH for the AppImage upgrade proof so that it
-builds a real AppImage with the repo-pinned Nix bundler. The rollback proof then
-reuses that real AppImage through AH_APPIMAGE_PATH.
+builds a real AppImage with the repo-pinned Nix bundler. The rollback proofs then
+reuse that real AppImage through AH_APPIMAGE_PATH.
 
 Options:
-  --portable-tarball-evidence-dir DIR   Validate an existing portable tarball proof.
-  --appimage-upgrade-evidence-dir DIR   Validate an existing AppImage upgrade proof.
-  --appimage-rollback-evidence-dir DIR  Validate an existing AppImage rollback proof.
-  -h, --help                            Show this help text.
+  --portable-tarball-evidence-dir DIR                   Validate an existing portable tarball proof.
+  --appimage-upgrade-evidence-dir DIR                   Validate an existing AppImage upgrade proof.
+  --appimage-rollback-evidence-dir DIR                  Validate an existing AppImage rollback proof.
+  --appimage-post-takeover-rollback-evidence-dir DIR    Validate an existing AppImage post-takeover rollback proof.
+  -h, --help                                            Show this help text.
 
 Environment equivalents:
   AH_PORTABLE_LINUX_EVIDENCE_GATE_TARBALL_DIR
   AH_PORTABLE_LINUX_EVIDENCE_GATE_APPIMAGE_UPGRADE_DIR
   AH_PORTABLE_LINUX_EVIDENCE_GATE_APPIMAGE_ROLLBACK_DIR
+  AH_PORTABLE_LINUX_EVIDENCE_GATE_APPIMAGE_POST_TAKEOVER_ROLLBACK_DIR
 EOF
 }
 
@@ -111,6 +117,15 @@ parse_args() {
       APPIMAGE_ROLLBACK_SOURCE=existing
       shift 2
       ;;
+    --appimage-post-takeover-rollback-evidence-dir)
+      [ "$#" -ge 2 ] || {
+        usage >&2
+        exit 2
+      }
+      APPIMAGE_POST_TAKEOVER_ROLLBACK_DIR=$2
+      APPIMAGE_POST_TAKEOVER_ROLLBACK_SOURCE=existing
+      shift 2
+      ;;
     -h | --help)
       usage
       exit 0
@@ -130,6 +145,9 @@ parse_args() {
   fi
   if [ "$APPIMAGE_ROLLBACK_SOURCE" = auto ] && [ -n "$APPIMAGE_ROLLBACK_DIR" ]; then
     APPIMAGE_ROLLBACK_SOURCE=existing
+  fi
+  if [ "$APPIMAGE_POST_TAKEOVER_ROLLBACK_SOURCE" = auto ] && [ -n "$APPIMAGE_POST_TAKEOVER_ROLLBACK_DIR" ]; then
+    APPIMAGE_POST_TAKEOVER_ROLLBACK_SOURCE=existing
   fi
 }
 
@@ -200,6 +218,32 @@ run_appimage_rollback_proof() {
   log "AppImage rollback evidence dir: $APPIMAGE_ROLLBACK_DIR"
 }
 
+run_appimage_post_takeover_rollback_proof() {
+  log "running fresh AppImage post-takeover rollback proof"
+  FAILED_LOG="$APPIMAGE_POST_TAKEOVER_ROLLBACK_LOG"
+  REUSED_APPIMAGE_PATH=$(parse_appimage_path "$APPIMAGE_UPGRADE_DIR" || true)
+  if [ -z "$REUSED_APPIMAGE_PATH" ] || [ ! -x "$REUSED_APPIMAGE_PATH" ]; then
+    {
+      printf 'AppImage upgrade proof did not produce an executable appimage= artifact for post-takeover rollback reuse\n'
+      printf 'upgrade_evidence=%s\n' "$APPIMAGE_UPGRADE_DIR"
+      printf 'parsed_appimage=%s\n' "$REUSED_APPIMAGE_PATH"
+    } >>"$APPIMAGE_POST_TAKEOVER_ROLLBACK_LOG"
+    exit 1
+  fi
+  log "reusing AppImage from upgrade proof for post-takeover rollback: $REUSED_APPIMAGE_PATH"
+  env AH_APPIMAGE_PATH="$REUSED_APPIMAGE_PATH" \
+    "$APPIMAGE_SCRIPT_DIR/run-appimage-post-takeover-rollback-upgrade-test.sh" \
+    >"$APPIMAGE_POST_TAKEOVER_ROLLBACK_LOG" 2>&1
+
+  APPIMAGE_POST_TAKEOVER_ROLLBACK_DIR=$(parse_line_value "evidence: " "$APPIMAGE_POST_TAKEOVER_ROLLBACK_LOG")
+  APPIMAGE_POST_TAKEOVER_ROLLBACK_SOURCE=fresh
+  if [ -z "$APPIMAGE_POST_TAKEOVER_ROLLBACK_DIR" ]; then
+    printf 'AppImage post-takeover rollback proof did not print an evidence line\n' >>"$APPIMAGE_POST_TAKEOVER_ROLLBACK_LOG"
+    exit 1
+  fi
+  log "AppImage post-takeover rollback evidence dir: $APPIMAGE_POST_TAKEOVER_ROLLBACK_DIR"
+}
+
 validate_evidence() {
   log "validating portable/AppImage nested proof evidence"
   FAILED_LOG="$HOST_LOG"
@@ -213,6 +257,8 @@ validate_evidence() {
     "$APPIMAGE_UPGRADE_SOURCE" \
     "$APPIMAGE_ROLLBACK_DIR" \
     "$APPIMAGE_ROLLBACK_SOURCE" \
+    "$APPIMAGE_POST_TAKEOVER_ROLLBACK_DIR" \
+    "$APPIMAGE_POST_TAKEOVER_ROLLBACK_SOURCE" \
     "$REUSED_APPIMAGE_PATH" <<'PY'
 import json
 import os
@@ -229,7 +275,9 @@ appimage_upgrade_dir = Path(sys.argv[6]).resolve()
 appimage_upgrade_source = sys.argv[7]
 appimage_rollback_dir = Path(sys.argv[8]).resolve()
 appimage_rollback_source = sys.argv[9]
-reused_appimage_path = sys.argv[10]
+appimage_post_takeover_rollback_dir = Path(sys.argv[10]).resolve()
+appimage_post_takeover_rollback_source = sys.argv[11]
+reused_appimage_path = sys.argv[12]
 
 
 class ProofValidator:
@@ -639,10 +687,105 @@ def validate_appimage_rollback() -> ProofValidator:
     return validator
 
 
+def validate_appimage_post_takeover_rollback() -> ProofValidator:
+    validator = ProofValidator(
+        "appimage_post_takeover_rollback",
+        appimage_post_takeover_rollback_dir,
+        appimage_post_takeover_rollback_source,
+    )
+    version_n, version_n_plus_one, old_root, new_root = check_appimage_common(
+        validator,
+        fresh_default_build_required=False,
+        expected_appimage_override=reused_appimage_path if appimage_post_takeover_rollback_source == "fresh" else "",
+        old_root_key="post_failure_runner_payload_root",
+    )
+    validator.require_file("activate-n-plus-one-fault.status", nonempty=True)
+    validator.require_file("activate-n-plus-one-fault.expected-error-lines.log", nonempty=True)
+    validator.require_file("activate-n-plus-one-fault.stdout.log")
+    validator.require_file("activate-n-plus-one-fault.stderr.log")
+    validator.require_file("activate-n-plus-one-repair.stdout.log")
+    validator.require_file("activate-n-plus-one-repair.stderr.log")
+    validator.require_file("current-after-failed-activation.json", nonempty=True)
+    validator.require_file("current-after-repair.json", nonempty=True)
+    validator.require_file("daemon-after-failed-activation.pid.json", nonempty=True)
+    validator.require_file("daemon-after-post-takeover-fault.txt", nonempty=True)
+    validator.require_file("daemon-after-post-takeover-fault.proc-exe.txt", nonempty=True)
+    validator.require_file("daemon-after-post-takeover-fault.env.txt", nonempty=True)
+    validator.require_file("daemon-after-repair.pid.json", nonempty=True)
+    validator.require_dir_with_json("live-references-after-failed-activation")
+    validator.require_dir_with_json("live-references-after-repair")
+    validator.require_dir_with_json("live-references-final-pass")
+    validator.require_file("old.ahr", nonempty=True)
+    validator.require_file("post-failure.ahr", nonempty=True)
+    validator.require_file("new.ahr", nonempty=True)
+
+    validator.assertion_equals("fault", "after-successor-before-publication")
+    validator.assertion_equals("fault_mode", "after-successor-before-publication")
+    validator.assertion_nonzero_int("faulted_activation_status")
+    validator.assertion_is_true("faulted_activation_failed_after_successor_takeover")
+    validator.assertion_is_true("daemon_rollback_success_log")
+    validator.assertion_is_true("post_takeover_fault_logs_reported_takeover_and_rollback_success")
+    validator.assertion_is_true("current_metadata_stayed_on_n_after_fault")
+    validator.assertion_is_true("daemon_version_n_after_fault")
+    validator.assertion_is_true("post_takeover_fault_restored_daemon_from_new_n_process")
+    validator.assertion_is_true("daemon_pid_changed_after_fault")
+    validator.assertion_is_true("old_runner_survived_fault")
+    validator.assertion_is_true("post_failure_runner_on_n")
+    validator.assertion_equals("post_failure_runner_payload_root", old_root)
+    validator.assertion_is_true("repair_activation_succeeded")
+    validator.assertion_is_true("repair_to_n_plus_one")
+    validator.assertion_is_true("current_metadata_advanced_to_n_plus_one_after_repair")
+    validator.assertion_is_true("daemon_handoff_observed_after_repair")
+    validator.assertion_is_true("old_n_runners_survived_repair")
+    validator.assertion_ints_differ("daemon_pid_before", "daemon_pid_after_fault")
+    validator.assertion_ints_differ("daemon_pid_after_fault", "daemon_pid_after")
+
+    expected_lines = validator.read_text("activate-n-plus-one-fault.expected-error-lines.log", nonempty=True)
+    validator.check("post_takeover_fault_log_mentions_successor_takeover", "after successor daemon takeover" in expected_lines, "activate-n-plus-one-fault.expected-error-lines.log")
+    validator.check("post_takeover_fault_log_mentions_daemon_rollback_success", "daemon rollback succeeded" in expected_lines, "activate-n-plus-one-fault.expected-error-lines.log")
+    fault_status_text = validator.read_text("activate-n-plus-one-fault.status", nonempty=True).strip()
+    try:
+        fault_status = int(fault_status_text)
+    except ValueError:
+        fault_status = 0
+    validator.check("fault_status_file_nonzero", fault_status != 0, fault_status_text)
+    validator.check_current_root("current-after-failed-activation.json", old_root, "appimage")
+    validator.check_current_root("current-after-repair.json", new_root, "appimage")
+    daemon_after_fault = validator.read_json("daemon-after-failed-activation.pid.json")
+    daemon_after_repair = validator.read_json("daemon-after-repair.pid.json")
+    validator.check("daemon_after_fault_version_is_n", version_n in str(daemon_after_fault.get("version", "")), repr(daemon_after_fault.get("version")))
+    validator.check("daemon_after_repair_version_is_n_plus_one", version_n_plus_one in str(daemon_after_repair.get("version", "")), repr(daemon_after_repair.get("version")))
+    validator.check(
+        "daemon_after_fault_pid_equals_assertion",
+        daemon_after_fault.get("pid") == validator.assertions.get("daemon_pid_after_fault"),
+        f"pid={daemon_after_fault.get('pid')!r} assertion={validator.assertions.get('daemon_pid_after_fault')!r}",
+    )
+    validator.check(
+        "daemon_after_repair_pid_equals_assertion",
+        daemon_after_repair.get("pid") == validator.assertions.get("daemon_pid_after"),
+        f"pid={daemon_after_repair.get('pid')!r} assertion={validator.assertions.get('daemon_pid_after')!r}",
+    )
+
+    validator.check_manifest_root("old-runner.manifest.json", old_root, "old-appimage-post-takeover-rollback-session")
+    validator.check_manifest_root("post-failure-runner.manifest.json", old_root, "post-failure-appimage-post-takeover-rollback-session")
+    validator.check_manifest_root("new-runner.manifest.json", new_root, "new-appimage-post-takeover-rollback-session")
+    validator.check_env_root("old-runner-after-failed-activation.env.txt", old_root, "appimage")
+    validator.check_env_root("post-failure-runner-before-repair.env.txt", old_root, "appimage")
+    validator.check_env_root("old-runner-after-repair.env.txt", old_root, "appimage")
+    validator.check_env_root("post-failure-runner-after-repair.env.txt", old_root, "appimage")
+    validator.check_env_root("new-runner-after-repair.env.txt", new_root, "appimage")
+    validator.check_env_root("daemon-after-post-takeover-fault.env.txt", old_root, "appimage")
+    validator.check_env_root("daemon-after-repair.env.txt", new_root, "appimage")
+    validator.check_cleanup_evidence(plural=True)
+    validator.check("appimage_post_takeover_rollback_versions_recorded", bool(version_n and version_n_plus_one), "versions from assertions")
+    return validator
+
+
 validators = [
     validate_portable_tarball(),
     validate_appimage_upgrade(),
     validate_appimage_rollback(),
+    validate_appimage_post_takeover_rollback(),
 ]
 
 summary = {
@@ -688,10 +831,14 @@ main() {
   if [ -z "$APPIMAGE_ROLLBACK_DIR" ]; then
     run_appimage_rollback_proof
   fi
+  if [ -z "$APPIMAGE_POST_TAKEOVER_ROLLBACK_DIR" ]; then
+    run_appimage_post_takeover_rollback_proof
+  fi
 
   log "portable_source=$PORTABLE_SOURCE portable_dir=$PORTABLE_DIR"
   log "appimage_upgrade_source=$APPIMAGE_UPGRADE_SOURCE appimage_upgrade_dir=$APPIMAGE_UPGRADE_DIR"
   log "appimage_rollback_source=$APPIMAGE_ROLLBACK_SOURCE appimage_rollback_dir=$APPIMAGE_ROLLBACK_DIR"
+  log "appimage_post_takeover_rollback_source=$APPIMAGE_POST_TAKEOVER_ROLLBACK_SOURCE appimage_post_takeover_rollback_dir=$APPIMAGE_POST_TAKEOVER_ROLLBACK_DIR"
   validate_evidence
 
   trap - EXIT

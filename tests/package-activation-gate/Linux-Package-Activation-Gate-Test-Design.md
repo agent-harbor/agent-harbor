@@ -141,7 +141,7 @@ The gate validates real JSON summaries rather than matching strings in logs:
   failures, `post-takeover-rollback-matrix-summary.json`, and proof evidence
   directories;
 - portable/AppImage: `portable-linux-evidence-gate-summary.json` with schema
-  `agent-harbor.portable-linux-evidence-gate.v1`, three expected proof names,
+  `agent-harbor.portable-linux-evidence-gate.v1`, four expected proof names,
   all statuses passed;
 - prepared capabilities: `prepared-guest-capabilities-summary.json`, passing
   contract assertions, unavailable backends carrying explicit reasons, and

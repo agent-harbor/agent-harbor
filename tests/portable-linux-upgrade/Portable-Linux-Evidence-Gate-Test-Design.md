@@ -9,7 +9,7 @@ cspell:words AppImage appdir prereqs
 
 ## Current State
 
-Agent Harbor has three Linux-only Docker-backed portable activation proofs:
+Agent Harbor has four Linux-only Docker-backed portable activation proofs:
 
 - `tests/portable-linux-upgrade/run-portable-tarball-upgrade-test.sh` builds
   real portable Linux binaries with the repo Nix flake, assembles N and N+1
@@ -27,6 +27,13 @@ Agent Harbor has three Linux-only Docker-backed portable activation proofs:
   current pointer and daemon remain on N after the failed attempt, then clears
   the fault and proves a repair activation advances to N+1 without killing
   old N runners.
+- `tests/appimage-linux-upgrade/run-appimage-post-takeover-rollback-upgrade-test.sh`
+  builds a real AppImage by default, injects
+  `AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication` after N+1
+  successor daemon takeover, proves activation fails with daemon rollback
+  success evidence, verifies `current` metadata remains on N and the restored
+  daemon is a new N process, then repairs to N+1 without killing old N
+  runners.
 
 Those proofs are strong integration tests, but they are separate entry points.
 M6 also needs evidence-bundle gates that run or consume lower-level proofs and
@@ -37,23 +44,24 @@ only process exit status.
 
 `tests/portable-linux-upgrade/run-portable-linux-evidence-gate.sh` is a
 Linux-only evidence-bundle gate for the existing portable tarball and AppImage
-proofs. By default it runs all three lower-level proofs fresh:
+proofs. By default it runs all four lower-level proofs fresh:
 
 1. `run-portable-tarball-upgrade-test.sh`
 2. `run-appimage-upgrade-test.sh`
 3. `run-appimage-rollback-upgrade-test.sh`
+4. `run-appimage-post-takeover-rollback-upgrade-test.sh`
 
 The default AppImage upgrade proof runs with `AH_APPIMAGE_PATH` unset so it
 must build a real AppImage with the repo-pinned Nix bundler. After that proof
 passes, the gate parses the built AppImage path from the upgrade evidence and
-passes it to the rollback proof as `AH_APPIMAGE_PATH`; the rollback proof
-therefore reuses the same real artifact instead of rebuilding it. If the
+passes it to both rollback proofs as `AH_APPIMAGE_PATH`; the rollback proofs
+therefore reuse the same real artifact instead of rebuilding it. If the
 upgrade evidence does not name an executable AppImage, the gate fails closed
-instead of letting the rollback proof build a replacement artifact. This keeps
+instead of letting a rollback proof build a replacement artifact. This keeps
 the default path production-like while avoiding two AppImage bundle builds.
 
 For local triage, the gate can be pointed at existing evidence directories for
-any of the three nested proofs. This mode is explicitly diagnostic; the Just
+any of the four nested proofs. This mode is explicitly diagnostic; the Just
 target runs the fresh default path.
 
 ## Evidence Contract
@@ -113,6 +121,22 @@ AppImage rollback validation requires:
 - fault injection through `AH_DAEMON_UPGRADE_FAULT=before-adoption`
 - nonzero faulted activation status
 - current metadata and daemon PID/version remain on N after the fault
+- old and post-failure runners remain rooted at N
+- repair activation advances current metadata and daemon PID/version to N+1
+- old N runners survive repair
+- new runner after repair is rooted at N+1
+- cleanup refusal and `not-managed` cleanup without deleting user-owned roots
+
+AppImage post-takeover rollback validation requires:
+
+- rollback reuse of the exact AppImage artifact built by the upgrade proof in
+  the fresh default path
+- fault injection through
+  `AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`
+- nonzero faulted activation status
+- fault logs mention successor daemon takeover and daemon rollback success
+- current metadata remains on N after the fault
+- restored daemon is a new live N process, not the pre-fault daemon PID
 - old and post-failure runners remain rooted at N
 - repair activation advances current metadata and daemon PID/version to N+1
 - old N runners survive repair
