@@ -785,6 +785,51 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let prepared_guest_capabilities = m6_verifications
+        .get("prepared_guest_capability_inventory_contract_detects_backends_and_validates_pool")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the prepared guest capability/inventory contract separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        prepared_guest_capabilities.status,
+        "completed",
+        "Prepared guest capability/inventory contract must be completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-prepared-guest-capabilities`",
+        "`target/test-logs/prepared-guest-capabilities/<run-id>/`",
+        "`docker`",
+        "`incus`",
+        "`qemu-system-x86_64`",
+        "`/dev/kvm`",
+        "`ssh`",
+        "Windows remoting commands",
+        "Docker, Incus image/snapshot, QEMU/libvirt VM snapshot, macOS SSH host profile, and Windows SSH/WinRM host profile records",
+        "exact-match selectors",
+        "quarantined records",
+        "duplicate mutable resources",
+        "runnable claim without host capability evidence",
+        "Unavailable backends are recorded with explicit reasons",
+        "does not run Incus restores, VM restores, macOS/Windows package upgrades, or full M6 release gates",
+        "`prepared-guest-capabilities-summary.json`",
+    ] {
+        assert!(
+            prepared_guest_capabilities.description.contains(term)
+                || prepared_guest_capabilities
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Prepared guest capability/inventory contract must mention `{term}`; description={:?}; evidence={:?}; {}",
+            prepared_guest_capabilities.description,
+            prepared_guest_capabilities.evidence,
+            log.failure_hint()
+        );
+    }
+
     let docker_evidence_gate = m6_verifications
         .get("linux_native_docker_package_upgrade_evidence_bundle_gate_inspects_nested_proofs")
         .unwrap_or_else(|| {
@@ -1183,6 +1228,9 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "full release gates",
             "broader package-manager/container/VM rollback coverage",
             "Decoded real third-party adapter session events with mocked LLM",
+            "The prepared guest capability/inventory slice is covered by `just test-prepared-guest-capabilities`",
+            "does not run Incus restores, VM restores, macOS/Windows package upgrades, or full M6 release gates",
+            "unavailable backends are recorded with explicit reasons",
             "The Linux portable/AppImage slice is covered by `just test-portable-linux-evidence-gate`",
             "does not claim AppImage auto-update, Incus restore, VM snapshot restore, macOS, Windows, real adapter AppImage sessions, non-Docker portable gates",
             "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage auto-update, broader package-manager/container/VM rollback coverage, or full release gates",

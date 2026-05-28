@@ -611,6 +611,10 @@ test-native-linux-package-rollback-evidence-gate:
 test-prepared-guest-leases:
     @./tests/prepared-guest-leases/run-prepared-guest-lease-test.sh
 
+# Run the prepared guest capability/inventory contract validator.
+test-prepared-guest-capabilities:
+    @./tests/prepared-guest-capabilities/run-prepared-guest-capabilities-test.sh
+
 # Run the Docker-only prepared guest lifecycle proof over prepared base images.
 test-prepared-docker-guest-lifecycle:
     @./tests/prepared-docker-guests/run-prepared-docker-guest-lifecycle-test.sh
