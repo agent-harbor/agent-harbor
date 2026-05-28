@@ -1689,6 +1689,345 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
     );
 }
 
+#[test]
+fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
+    let log = TestLog::new("verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint");
+    let hot_upgrades = read_repo("specs/Public/Daemon-Hot-Upgrades.md", &log);
+    let packaging = read_repo("specs/Public/Packaging.md", &log);
+    let milestones = read_repo(
+        "specs/Public/Installed-Version-Activation.milestones.org",
+        &log,
+    );
+
+    let observability = markdown_section(&hot_upgrades, "## Observability")
+        .expect("Daemon-Hot-Upgrades.md must have Observability section");
+    assert_all_present(
+        "Daemon-Hot-Upgrades.md Observability section",
+        &observability,
+        &[
+            "operator-visible upgrade events",
+            "`upgrade_id`",
+            "`old_generation`",
+            "`new_generation`",
+            "`installed_version_id`",
+            "`runtime_channel`",
+            "`listener_name`",
+            "`session_id`",
+            "`runner_pid`",
+            "`runner_version_id`",
+            "Common failure outcomes",
+            "Listener handoff failure before commit",
+            "Successor validation or startup failure",
+            "Client drain timeout after commit",
+            "Old generation exit failure",
+            "The old daemon remains current",
+            "Do not remove the old payload until its live reference is gone",
+        ],
+        &log,
+    );
+
+    let event_table = parse_first_table(&observability);
+    assert_table_headers(
+        "Daemon-Hot-Upgrades.md operator event semantics",
+        &event_table,
+        &["Event", "Meaning", "Operator action"],
+        &log,
+    );
+    let events_by_name = table_by_first_column(&event_table);
+    let required_events = [
+        EventRequirement {
+            event: "`daemon.upgrade.requested`",
+            terms: &["activation hook", "`upgrade_id`"],
+        },
+        EventRequirement {
+            event: "`daemon.upgrade.negotiated`",
+            terms: &["peer validation", "protocol-version negotiation"],
+        },
+        EventRequirement {
+            event: "`daemon.upgrade.listener_handoff_started`",
+            terms: &["control, REST, ACP, recorder", "reconnects are expected"],
+        },
+        EventRequirement {
+            event: "`daemon.upgrade.listener_handoff_failed`",
+            terms: &["listener", "Retry activation"],
+        },
+        EventRequirement {
+            event: "`daemon.upgrade.session_adopted`",
+            terms: &["adopted a live runner", "No action"],
+        },
+        EventRequirement {
+            event: "`daemon.upgrade.session_unreachable`",
+            terms: &["runner PID", "stale references"],
+        },
+        EventRequirement {
+            event: "`daemon.upgrade.client_drain_started`",
+            terms: &["REST, SSE, WebSocket, or ACP", "reconnect"],
+        },
+        EventRequirement {
+            event: "`daemon.upgrade.committed`",
+            terms: &["serving generation", "Old payloads stay on disk"],
+        },
+        EventRequirement {
+            event: "`daemon.upgrade.rolled_back`",
+            terms: &["previous generation remains current", "`rollback_reason`"],
+        },
+        EventRequirement {
+            event: "`daemon.upgrade.old_generation_exited`",
+            terms: &["previous daemon", "No action"],
+        },
+    ];
+    assert_eq!(
+        events_by_name.len(),
+        required_events.len(),
+        "Observability event table must contain only the required upgrade events; rows={:?}; {}",
+        events_by_name.keys().collect::<Vec<_>>(),
+        log.failure_hint()
+    );
+    for requirement in required_events {
+        assert_row_mentions(&events_by_name, requirement.event, requirement.terms, &log);
+    }
+
+    let failure_table = parse_table_after_marker(&observability, "Common failure outcomes", &log);
+    assert_table_headers(
+        "Daemon-Hot-Upgrades.md common failure outcomes",
+        &failure_table,
+        &["Outcome", "Events", "Result for operators"],
+        &log,
+    );
+    let failures_by_outcome = table_by_first_column(&failure_table);
+    for (outcome, terms) in [
+        (
+            "Success",
+            &[
+                "`daemon.upgrade.committed`",
+                "Old runner payloads remain until cleanup proves they are unused",
+            ][..],
+        ),
+        (
+            "Success with unreachable stale runner",
+            &[
+                "`daemon.upgrade.session_unreachable`",
+                "cleanup must keep that installed version",
+            ],
+        ),
+        (
+            "Listener handoff failure before commit",
+            &[
+                "`daemon.upgrade.listener_handoff_failed`",
+                "`daemon.upgrade.rolled_back`",
+                "old daemon remains current",
+            ],
+        ),
+        (
+            "Successor validation or startup failure",
+            &["Activation fails without publishing the new current pointer"],
+        ),
+        (
+            "Client drain timeout after commit",
+            &["Long-lived clients should reconnect"],
+        ),
+        (
+            "Old generation exit failure",
+            &["Do not remove the old payload until its live reference is gone"],
+        ),
+    ] {
+        assert_row_mentions(&failures_by_outcome, outcome, terms, &log);
+    }
+
+    let cleanup = markdown_section(
+        &packaging,
+        "### Cleanup, Final Uninstall, and Forced Destructive Uninstall",
+    )
+    .expect("Packaging.md must have cleanup/final-uninstall/forced-uninstall section");
+    assert_all_present(
+        "Packaging.md cleanup policy section",
+        &cleanup,
+        &[
+            "no normal package operation deletes an installed version while a live daemon, runner, mount host, mapped shim, voice runtime, or external reference points at it",
+            "Normal cleanup is retention maintenance",
+            "Final uninstall is the ordinary package-manager removal path",
+            "Forced destructive uninstall is an explicit operator action",
+            "data-loss wording",
+            "must not silently remove arbitrary user workspaces",
+        ],
+        &log,
+    );
+    let cleanup_table = parse_first_table(&cleanup);
+    assert_table_headers(
+        "Packaging.md cleanup policy table",
+        &cleanup_table,
+        &[
+            "Channel",
+            "Normal cleanup and probes",
+            "Final uninstall",
+            "Forced destructive uninstall",
+        ],
+        &log,
+    );
+    let cleanup_by_channel = table_by_first_column(&cleanup_table);
+    let cleanup_requirements = [
+        CleanupRequirement {
+            channel: "Nix profile/home-manager",
+            normal_terms: &["external immutable", "`/nix/store`", "GC roots"],
+            final_terms: &["Home Manager/profile activation wiring", "pinned"],
+            forced_terms: &["Stop the user service", "normal Nix garbage collection"],
+        },
+        CleanupRequirement {
+            channel: "Linux native packages",
+            normal_terms: &["`/var/lib/agent-harbor/versions/<version>/`", "non-current"],
+            final_terms: &["`/usr/bin/ah` launcher", "service metadata"],
+            forced_terms: &[
+                "unmount AgentFS mounts",
+                "purge Agent Harbor package/service files",
+            ],
+        },
+        CleanupRequirement {
+            channel: "Linux AppImage",
+            normal_terms: &[
+                "external immutable cleanup",
+                "unreferenced managed extraction roots",
+            ],
+            final_terms: &["stable launchers", "user-owned AppImage artifacts"],
+            forced_terms: &[
+                "AH-created AppImage roots",
+                "operator explicitly includes them",
+            ],
+        },
+        CleanupRequirement {
+            channel: "Portable tarball",
+            normal_terms: &["Probe side-by-side extracted tarball roots", "never delete"],
+            final_terms: &["stable launchers", "leave extracted tarball directories"],
+            forced_terms: &[
+                "delete extracted tarball roots only when the operator explicitly supplies those paths",
+            ],
+        },
+        CleanupRequirement {
+            channel: "macOS DMG/cask",
+            normal_terms: &[
+                "user activation-store versions",
+                "privileged helper versions",
+            ],
+            final_terms: &[
+                "LaunchAgent",
+                "LaunchDaemon",
+                "app drag-to-trash alone is not final uninstall",
+            ],
+            forced_terms: &[
+                "Boot out LaunchAgent/LaunchDaemon jobs",
+                "administrator confirmation",
+            ],
+        },
+        CleanupRequirement {
+            channel: "Homebrew formula",
+            normal_terms: &["old Cellar kegs", "pinned by a live runner"],
+            final_terms: &["formula/cask wrappers", "pinned kegs"],
+            forced_terms: &["Stop Homebrew services", "`brew cleanup`"],
+        },
+        CleanupRequirement {
+            channel: "Windows NSIS/MSI",
+            normal_terms: &[
+                "`%ProgramData%\\Agent Harbor\\versions\\<version>\\`",
+                "`%LOCALAPPDATA%\\Agent Harbor\\versions\\<version>\\`",
+            ],
+            final_terms: &["stable `ah.exe` launchers", "installer registry entries"],
+            forced_terms: &["unmount WinFsp mounts", "`MoveFileEx` delayed deletion"],
+        },
+        CleanupRequirement {
+            channel: "Docker image",
+            normal_terms: &[
+                "outside the in-place hot-upgrade contract",
+                "live containers",
+            ],
+            final_terms: &["orchestrator's final removal policy"],
+            forced_terms: &[
+                "Force-remove running containers",
+                "bind mounts are not removed unless separately named",
+            ],
+        },
+    ];
+    assert_eq!(
+        cleanup_by_channel.len(),
+        cleanup_requirements.len(),
+        "Cleanup policy table must cover exactly the canonical package families; rows={:?}; {}",
+        cleanup_by_channel.keys().collect::<Vec<_>>(),
+        log.failure_hint()
+    );
+    for requirement in cleanup_requirements {
+        assert_cleanup_requirement(&cleanup_by_channel, requirement, &log);
+    }
+
+    let m7 = org_milestone_section(&milestones, "M7").expect("M7 must exist");
+    assert_all_present(
+        "M7 documentation deliverables",
+        m7,
+        &[
+            ":status: planned",
+            "- [X] Document operator-visible upgrade events and failure handling.",
+            "- [X] Document cleanup and forced-uninstall behavior for every package family.",
+            "- [ ] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.",
+            "- [ ] Update user-facing installation and upgrade docs.",
+            "- [ ] Run the full repository validation suite.",
+        ],
+        &log,
+    );
+    let m7_verifications = parse_verification_entries(m7);
+    let status_lint = m7_verifications
+        .get("verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint")
+        .unwrap_or_else(|| {
+            panic!(
+                "M7 must track the focused status-lint documentation proof; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        status_lint.status,
+        "completed",
+        "M7 focused status-lint documentation proof must be completed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "operator-visible upgrade event semantics",
+        "Nix/Home Manager",
+        "native Linux packages",
+        "Linux AppImage",
+        "portable tarball",
+        "macOS DMG/cask",
+        "Homebrew formula",
+        "Windows NSIS/MSI",
+        "Docker image",
+        "M7 remains planned",
+        "`just test-rust-package ah-status-lint --test installed_version_activation_docs`",
+    ] {
+        assert!(
+            status_lint.description.contains(term)
+                || status_lint.evidence.as_ref().is_some_and(|evidence| evidence.contains(term)),
+            "M7 focused status-lint proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            status_lint.description,
+            status_lint.evidence,
+            log.failure_hint()
+        );
+    }
+    for pending_gate in [
+        "verify_all_package_activation_gates_green",
+        "just test-rust",
+        "just lint-rust",
+        "prek run",
+    ] {
+        let entry = m7_verifications.get(pending_gate).unwrap_or_else(|| {
+            panic!(
+                "M7 must keep broad pending verification `{pending_gate}`; {}",
+                log.failure_hint()
+            )
+        });
+        assert_eq!(
+            entry.status,
+            "pending",
+            "M7 verification `{pending_gate}` must remain pending; {}",
+            log.failure_hint()
+        );
+    }
+}
+
 struct MatrixRequirement {
     area: &'static str,
     current_terms: &'static [&'static str],
@@ -1701,6 +2040,18 @@ struct ReleaseGateRequirement {
     milestone: &'static str,
     test_name: &'static str,
     description_terms: &'static [&'static str],
+}
+
+struct EventRequirement {
+    event: &'static str,
+    terms: &'static [&'static str],
+}
+
+struct CleanupRequirement {
+    channel: &'static str,
+    normal_terms: &'static [&'static str],
+    final_terms: &'static [&'static str],
+    forced_terms: &'static [&'static str],
 }
 
 #[derive(Debug)]
@@ -1751,6 +2102,52 @@ fn assert_matrix_requirement(
             row[3].contains(term),
             "matrix row `{}` Required gap owner must mention `{term}`; row={row:?}; {}",
             requirement.area,
+            log.failure_hint()
+        );
+    }
+}
+
+fn assert_cleanup_requirement(
+    table_by_first_column: &BTreeMap<String, Vec<String>>,
+    requirement: CleanupRequirement,
+    log: &TestLog,
+) {
+    let row = table_by_first_column.get(requirement.channel).unwrap_or_else(|| {
+        panic!(
+            "cleanup policy table missing `{}`; rows={:?}; {}",
+            requirement.channel,
+            table_by_first_column.keys().collect::<Vec<_>>(),
+            log.failure_hint()
+        )
+    });
+    assert_eq!(
+        row.len(),
+        4,
+        "cleanup row `{}` must have four columns; row={row:?}; {}",
+        requirement.channel,
+        log.failure_hint()
+    );
+    for term in requirement.normal_terms {
+        assert!(
+            row[1].contains(term),
+            "cleanup row `{}` Normal cleanup must mention `{term}`; row={row:?}; {}",
+            requirement.channel,
+            log.failure_hint()
+        );
+    }
+    for term in requirement.final_terms {
+        assert!(
+            row[2].contains(term),
+            "cleanup row `{}` Final uninstall must mention `{term}`; row={row:?}; {}",
+            requirement.channel,
+            log.failure_hint()
+        );
+    }
+    for term in requirement.forced_terms {
+        assert!(
+            row[3].contains(term),
+            "cleanup row `{}` Forced uninstall must mention `{term}`; row={row:?}; {}",
+            requirement.channel,
             log.failure_hint()
         );
     }
@@ -1852,6 +2249,13 @@ fn markdown_table_after(content: &str, heading: &str, log: &TestLog) -> Vec<Vec<
 }
 
 fn org_table_after(content: &str, marker: &str, log: &TestLog) -> Vec<Vec<String>> {
+    let start = content
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing marker `{marker}`; {}", log.failure_hint()));
+    parse_first_table(&content[start..])
+}
+
+fn parse_table_after_marker(content: &str, marker: &str, log: &TestLog) -> Vec<Vec<String>> {
     let start = content
         .find(marker)
         .unwrap_or_else(|| panic!("missing marker `{marker}`; {}", log.failure_hint()));

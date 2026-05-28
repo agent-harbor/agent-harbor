@@ -1648,13 +1648,17 @@
    rollback, observability, docs, and full-suite validation.
 
 *** Deliverables
-    - [ ] Document operator-visible upgrade events and failure handling.
-    - [ ] Document cleanup and forced-uninstall behavior for every package family.
+    - [X] Document operator-visible upgrade events and failure handling.
+    - [X] Document cleanup and forced-uninstall behavior for every package family.
     - [ ] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.
     - [ ] Update user-facing installation and upgrade docs.
     - [ ] Run the full repository validation suite.
 
 *** Verification
+    - test_name: verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint
+      description: Verifies Daemon-Hot-Upgrades.md documents operator-visible upgrade event semantics and common failure outcomes, Packaging.md documents cleanup/final-uninstall/forced-destructive-uninstall policy for Nix/Home Manager, native Linux packages, Linux AppImage, portable tarball, macOS DMG/cask, Homebrew formula, Windows NSIS/MSI, and Docker image, and M7 remains planned with broad release-gate/full-validation items pending.
+      evidence: `just test-rust-package ah-status-lint --test installed_version_activation_docs` passed on 2026-05-28 for this focused documentation status-lint slice.
+      status: completed
     - test_name: verify_all_package_activation_gates_green
       description: Verifies every release package family has passing container-backed or VM-backed activation, upgrade, and cleanup coverage.
       status: pending

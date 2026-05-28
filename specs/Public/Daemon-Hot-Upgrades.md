@@ -1066,18 +1066,41 @@ the protocol must work correctly without it.
 
 ## Observability
 
-Emit structured events for:
+Daemon upgrades emit operator-visible upgrade events with stable names.
+Operators can use these events to distinguish a normal handoff, a retryable
+activation failure, and a case that needs manual cleanup of an old generation.
 
-- `daemon.upgrade.requested`
-- `daemon.upgrade.negotiated`
-- `daemon.upgrade.listener_handoff_started`
-- `daemon.upgrade.listener_handoff_failed`
-- `daemon.upgrade.session_adopted`
-- `daemon.upgrade.session_unreachable`
-- `daemon.upgrade.client_drain_started`
-- `daemon.upgrade.committed`
-- `daemon.upgrade.rolled_back`
-- `daemon.upgrade.old_generation_exited`
+Every upgrade event includes `upgrade_id`, `old_generation`,
+`new_generation`, `installed_version_id`, `runtime_channel`, `pid`, and
+`result` when the result is known. Events that refer to a listener include
+`listener_name` and `transport`. Events that refer to a session include
+`session_id`, `runner_pid` when known, `runner_version_id`, and the last
+durable sequence number observed by the daemon.
+
+| Event                                     | Meaning                                                                                                                                            | Operator action                                                                                                                                                                    |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `daemon.upgrade.requested`                | An activation hook or CLI requested a daemon handoff from the currently published installed version to a successor version.                        | No action by itself. Use the `upgrade_id` to follow later events.                                                                                                                  |
+| `daemon.upgrade.negotiated`               | The old and new daemon completed peer validation, protocol-version negotiation, and generation checks.                                             | No action unless a later event rolls back.                                                                                                                                         |
+| `daemon.upgrade.listener_handoff_started` | The old daemon started transferring or coordinating ownership of control, REST, ACP, recorder, or runner-adoption listeners.                       | Short client reconnects are expected.                                                                                                                                              |
+| `daemon.upgrade.listener_handoff_failed`  | A listener could not be transferred or rebound by the successor. The event identifies the listener and whether the old daemon is still serving it. | Check the listener path or port, filesystem permissions, stale sockets, and service-manager socket state. Retry activation after fixing the listener conflict.                     |
+| `daemon.upgrade.session_adopted`          | The successor daemon adopted a live runner and rebuilt the session control/subscription state from durable runner metadata.                        | No action. The session should remain visible.                                                                                                                                      |
+| `daemon.upgrade.session_unreachable`      | A runner listed in live-reference metadata could not be contacted before the adoption deadline.                                                    | Inspect the runner PID and manifest. If the runner is still active, keep the old payload and retry adoption; if it is dead, run normal cleanup after stale references are cleared. |
+| `daemon.upgrade.client_drain_started`     | The old daemon told clients with non-transferable REST, SSE, WebSocket, or ACP connections to reconnect to the successor generation.               | Client reconnect warnings are expected during the drain window. Investigate only if reconnects continue after commit.                                                              |
+| `daemon.upgrade.committed`                | The successor daemon became the serving generation and the activation current pointer now targets the successor installed version.                 | No action. Old payloads stay on disk until live references drain.                                                                                                                  |
+| `daemon.upgrade.rolled_back`              | The successor failed before commit, or validation rejected the handoff. The previous generation remains current and should continue serving.       | Review `rollback_reason`, keep the old installed version, and retry activation only after correcting the reported cause.                                                           |
+| `daemon.upgrade.old_generation_exited`    | The previous daemon drained adoptable sessions and exited after commit, or exited after a rollback decision left it no longer needed.              | No action unless old-generation live references remain unexpectedly.                                                                                                               |
+
+Common failure outcomes are reported with the event stream and with activation
+command stderr:
+
+| Outcome                                 | Events                                                                                                                                                                  | Result for operators                                                                                                                                                            |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Success                                 | `daemon.upgrade.requested`, `daemon.upgrade.negotiated`, zero or more listener/session/drain events, `daemon.upgrade.committed`, `daemon.upgrade.old_generation_exited` | New sessions use the successor installed version. Old runner payloads remain until cleanup proves they are unused.                                                              |
+| Success with unreachable stale runner   | One or more `daemon.upgrade.session_unreachable` events followed by `daemon.upgrade.committed`                                                                          | The daemon upgrade can complete if the unreachable runner is not required for serving, but cleanup must keep that installed version until the stale live reference is resolved. |
+| Listener handoff failure before commit  | `daemon.upgrade.listener_handoff_failed`, then `daemon.upgrade.rolled_back`                                                                                             | The old daemon remains current. New clients continue using the old generation. The package hook must not delete the old installed version.                                      |
+| Successor validation or startup failure | `daemon.upgrade.requested`, then `daemon.upgrade.rolled_back` with a validation or spawn reason                                                                         | Activation fails without publishing the new current pointer. Operators should inspect package payload integrity, executable bits, code signing, and `ah --version` output.      |
+| Client drain timeout after commit       | `daemon.upgrade.client_drain_started`, `daemon.upgrade.committed`, and timeout diagnostics before `daemon.upgrade.old_generation_exited`                                | Long-lived clients should reconnect. If they do not, operators may restart clients after confirming runner processes are healthy.                                               |
+| Old generation exit failure             | `daemon.upgrade.committed` without `daemon.upgrade.old_generation_exited` before the timeout                                                                            | The successor is serving, but old daemon cleanup may need manual inspection. Do not remove the old payload until its live reference is gone.                                    |
 
 Expose metrics:
 
