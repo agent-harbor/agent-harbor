@@ -34,7 +34,8 @@ use std::process::{Child, Command, Stdio};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ah_fs_snapshots_daemon::client::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
-    AgentfsHostFsBackstore, AgentfsRamDiskBackstore, DaemonClient,
+    AgentfsHostFsBackstore, AgentfsRamDiskBackstore, DaemonClient, get_default_mount_point,
+    get_default_socket_path,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use uuid::Uuid;
@@ -192,12 +193,13 @@ impl Drop for FuseDaemonGuard {
 impl FuseHarness {
     pub fn new() -> Result<Self> {
         let env_socket_override = std::env::var_os(ENV_SOCKET_PATH).is_some();
+        let harness_id = Uuid::new_v4();
         let socket_path = std::env::var_os(ENV_SOCKET_PATH)
             .map(PathBuf::from)
-            .unwrap_or_else(test_fuse_socket_path);
+            .unwrap_or_else(|| default_test_socket_path(&harness_id));
         let mount_point = std::env::var_os(ENV_MOUNT_POINT)
             .map(PathBuf::from)
-            .unwrap_or_else(default_mount_point);
+            .unwrap_or_else(|| default_test_mount_point(&harness_id));
         let repo_root = std::env::var_os(ENV_REPO_PARENT)
             .map(PathBuf::from)
             .unwrap_or_else(|| mount_point.join("fs-snapshots"));
@@ -570,20 +572,32 @@ impl FuseHarness {
 
 /// Returns a test-owned mount point for AgentFS FUSE.
 ///
-/// Production defaults live in `XDG_RUNTIME_DIR` on Linux, but that tmpfs is
-/// shared with desktop services and can be full for reasons unrelated to the
-/// test. The harness keeps its mount points under `target/` unless the caller
-/// explicitly sets `AGENTFS_FUSE_MOUNT_POINT`.
+/// The production default mount point is worktree-scoped, which is useful for
+/// a live user daemon but still collides when multiple test processes run the
+/// same worktree concurrently or when a stale path remains from an interrupted
+/// run. The harness therefore creates a unique child under the production
+/// parent unless `AGENTFS_FUSE_MOUNT_POINT` explicitly asks to reuse a path.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn default_mount_point() -> PathBuf {
-    test_agentfs_base_dir()
-        .join("mounts")
-        .join(format!("agentfs-fuse-{}", Uuid::new_v4()))
+fn default_test_mount_point(harness_id: &Uuid) -> PathBuf {
+    let production_default = PathBuf::from(get_default_mount_point());
+    production_default
+        .parent()
+        .map(|parent| parent.join(format!("agentfs-test-{harness_id}")))
+        .unwrap_or_else(|| production_default.with_file_name(format!("agentfs-test-{harness_id}")))
 }
 
+/// Returns a test-owned daemon socket path unless the caller explicitly set
+/// `AH_FS_SNAPSHOTS_DAEMON_SOCKET`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn test_fuse_socket_path() -> PathBuf {
-    PathBuf::from("/tmp").join(format!("ah-afs-fuse-{}.sock", Uuid::new_v4()))
+fn default_test_socket_path(harness_id: &Uuid) -> PathBuf {
+    let production_default = PathBuf::from(get_default_socket_path());
+    production_default
+        .parent()
+        .and_then(Path::parent)
+        .map(|parent| parent.join(format!("test-{harness_id}/daemon.sock")))
+        .unwrap_or_else(|| {
+            production_default.with_file_name(format!("daemon-test-{harness_id}.sock"))
+        })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

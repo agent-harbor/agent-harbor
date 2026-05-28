@@ -1131,6 +1131,7 @@ enum ShimTraceValidation {
     DirectChildCommand,
     TerminalMarker,
     ToolResult,
+    CodexTransparentMainToolResults,
 }
 
 #[derive(Clone, Copy)]
@@ -4612,7 +4613,16 @@ fn claude_print_transparent_config() -> AgentTestConfig {
 }
 
 fn codex_transparent_config() -> AgentTestConfig {
-    transparent_config(codex_config(), "codex_transparent")
+    let mut config = transparent_config(codex_config(), "codex_transparent");
+    // Codex 0.130 starts spawned-session work after the main-agent format
+    // check but does not emit a parent ToolResult snapshot for the `task`
+    // request before doing so. Keep this transparent-capture test focused on
+    // the exact main-session ToolResult snapshots that are production-visible
+    // in the AHR/trace today, while validating the unsupported spawned-session
+    // boundary explicitly in the trace.
+    config.expected_min_snapshots = 6;
+    config.shim_trace_validation = Some(ShimTraceValidation::CodexTransparentMainToolResults);
+    config
 }
 
 fn cursor_transparent_config() -> AgentTestConfig {
@@ -4693,6 +4703,7 @@ fn validate_shim_trace_log(
     )?;
 
     let mut expected_modify_count = 0usize;
+    let mut expected_modify_ids = Vec::<String>::new();
     let mut accepted = Vec::<AcceptedShimSnapshot>::new();
     let mut direct_start_pids = std::collections::HashSet::<u32>::new();
     let mut accepted_file_write_count = 0usize;
@@ -4702,7 +4713,7 @@ fn validate_shim_trace_log(
     let mut accepted_by_pid = std::collections::HashSet::<u32>::new();
     let mut pending_tool_result_ids = std::collections::HashSet::<String>::new();
     let mut expected_tool_result_ids = Vec::<String>::new();
-    let mut accepted_tool_result_ids = std::collections::HashSet::<String>::new();
+    let mut accepted_tool_result_ids = Vec::<String>::new();
 
     for line in content.lines() {
         if let Some(caps) = expected_re.captures(line) {
@@ -4715,6 +4726,7 @@ fn validate_shim_trace_log(
                 "expected-event pending counter must be positive in {line:?}"
             );
             pending_expected_events += 1;
+            expected_modify_ids.push(expected_id.clone());
             pending_tool_result_ids.insert(expected_id);
             anyhow::ensure!(
                 logged_pending == pending_expected_events,
@@ -4793,7 +4805,7 @@ fn validate_shim_trace_log(
                 pending_tool_result_ids.remove(&tool_result_id),
                 "accepted tool-result snapshot id did not match a pending expected event: {line:?}"
             );
-            accepted_tool_result_ids.insert(tool_result_id);
+            accepted_tool_result_ids.push(tool_result_id);
             pending_expected_events -= 1;
             anyhow::ensure!(
                 pending_remaining == pending_expected_events,
@@ -4942,6 +4954,80 @@ fn validate_shim_trace_log(
                 diagnostic()
             );
         }
+        ShimTraceValidation::CodexTransparentMainToolResults => {
+            const EXPECTED_ACCEPTED: &[&str] = &[
+                "codex-read-config",
+                "codex-read-lib",
+                "codex-write-validate",
+                "codex-write-lib",
+                "codex-run-clippy",
+                "codex-check-format",
+            ];
+            const EXPECTED_PENDING: &[&str] = &[
+                "codex-task-tests",
+                "codex-sub-read-validate",
+                "codex-sub-write-tests",
+                "codex-sub-run-tests",
+            ];
+            let expected_accepted =
+                EXPECTED_ACCEPTED.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
+            anyhow::ensure!(
+                accepted_tool_result_ids == expected_accepted,
+                "Codex transparent trace accepted ToolResult ids did not match the supported main-session sequence: {:?}\n{}",
+                accepted_tool_result_ids,
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_tool_result_count == expected_min_snapshots,
+                "Codex transparent trace expected exactly {expected_min_snapshots} accepted main-session ToolResult snapshots, observed {accepted_tool_result_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted.is_empty(),
+                "Codex transparent validation expects no direct-child command snapshots, observed {}\n{}",
+                accepted.len(),
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_file_write_count == 0,
+                "Codex transparent validation expects no FILE_WRITE snapshots, observed {accepted_file_write_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_terminal_marker_count == 0,
+                "Codex transparent validation expects no terminal-marker snapshots, observed {accepted_terminal_marker_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                observed_snapshot_count >= accepted_tool_result_count,
+                "status-bar snapshot count {observed_snapshot_count} is lower than accepted Codex ToolResult snapshots {accepted_tool_result_count}\n{}",
+                diagnostic()
+            );
+            let expected_ids = EXPECTED_ACCEPTED
+                .iter()
+                .chain(EXPECTED_PENDING.iter())
+                .map(|id| (*id).to_string())
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                expected_modify_ids == expected_ids,
+                "Codex transparent trace expected-event ids changed: {:?}\n{}",
+                expected_modify_ids,
+                diagnostic()
+            );
+            let pending = pending_tool_result_ids
+                .iter()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>();
+            let expected_pending = EXPECTED_PENDING
+                .iter()
+                .map(|id| (*id).to_string())
+                .collect::<std::collections::HashSet<_>>();
+            anyhow::ensure!(
+                pending == expected_pending,
+                "Codex transparent trace pending ids should be the spawned-session boundary only; pending={pending:?}\n{}",
+                diagnostic()
+            );
+        }
     }
 
     let mut keys = std::collections::HashSet::<String>::new();
@@ -4975,7 +5061,13 @@ fn validate_shim_trace_log(
     // ToolResult validation is intentionally prefix-bounded by
     // expected_min_snapshots; later scenario events may already be announced
     // before the long-running transcript reaches their ToolResult updates.
-    if !matches!(validation, ShimTraceValidation::ToolResult) || expected_min_snapshots == 0 {
+    // CodexTransparentMainToolResults is also bounded; spawned-session events
+    // remain pending past the exact six accepted main-session ToolResults.
+    let skip_pending_assertion = matches!(
+        validation,
+        ShimTraceValidation::CodexTransparentMainToolResults
+    ) || (matches!(validation, ShimTraceValidation::ToolResult) && expected_min_snapshots > 0);
+    if !skip_pending_assertion {
         anyhow::ensure!(
             pending_expected_events == 0,
             "accepted snapshots did not consume all modifying expected events; remaining={pending_expected_events}\n{}",
@@ -5048,6 +5140,72 @@ fn validates_goose_shim_trace_log_direct_child_ordering() -> anyhow::Result<()> 
     )?;
 
     validate_shim_trace_log(&fixture.path, 3, 3, ShimTraceValidation::DirectChildCommand)
+}
+
+#[test]
+fn validates_codex_transparent_main_session_trace_boundary() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = trace_log_size(&self.path);
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture = TraceFixture::new("validates_codex_transparent_main_session_trace_boundary")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=exec_command id=codex-read-config may_modify_fs=true pending=1
+[expected #002] TOOL_RESULT tool=exec_command id=codex-read-config ACCEPTED(pending_remaining=0)
+[expected #003] EXPECTED tool=exec_command id=codex-read-lib may_modify_fs=true pending=1
+[expected #004] TOOL_RESULT tool=exec_command id=codex-read-lib ACCEPTED(pending_remaining=0)
+[expected #005] EXPECTED tool=exec_command id=codex-write-validate may_modify_fs=true pending=1
+[expected #006] TOOL_RESULT tool=exec_command id=codex-write-validate ACCEPTED(pending_remaining=0)
+[expected #007] EXPECTED tool=exec_command id=codex-write-lib may_modify_fs=true pending=1
+[expected #008] TOOL_RESULT tool=exec_command id=codex-write-lib ACCEPTED(pending_remaining=0)
+[expected #009] EXPECTED tool=exec_command id=codex-run-clippy may_modify_fs=true pending=1
+[expected #010] TOOL_RESULT tool=exec_command id=codex-run-clippy ACCEPTED(pending_remaining=0)
+[expected #011] EXPECTED tool=exec_command id=codex-check-format may_modify_fs=true pending=1
+[expected #012] TOOL_RESULT tool=exec_command id=codex-check-format ACCEPTED(pending_remaining=0)
+[expected #013] EXPECTED tool=spawn_agent id=codex-task-tests may_modify_fs=true pending=1
+[expected #014] EXPECTED tool=exec_command id=codex-sub-read-validate may_modify_fs=true pending=2
+[expected #015] EXPECTED tool=exec_command id=codex-sub-write-tests may_modify_fs=true pending=3
+[expected #016] EXPECTED tool=exec_command id=codex-sub-run-tests may_modify_fs=true pending=4
+",
+    )?;
+
+    validate_shim_trace_log(
+        &fixture.path,
+        6,
+        6,
+        ShimTraceValidation::CodexTransparentMainToolResults,
+    )
 }
 
 #[test]
