@@ -623,6 +623,10 @@ test-native-linux-package-evidence-gate:
 test-native-linux-package-rollback-matrix:
     @./tests/native-linux-package-upgrade/run-linux-native-package-rollback-matrix.sh
 
+# Run the Linux-only Docker post-takeover rollback matrix over native package proofs.
+test-native-linux-package-post-takeover-rollback-matrix:
+    @./tests/native-linux-package-upgrade/run-linux-native-package-post-takeover-rollback-matrix.sh
+
 # Run the native Linux rollback matrix against prepared Docker base images.
 test-native-linux-package-prepared-rollback-matrix:
     @./tests/native-linux-package-upgrade/run-linux-native-package-prepared-rollback-matrix.sh
@@ -638,6 +642,14 @@ test-native-linux-package-raw-matrix-evidence-export:
 # Run the Docker/Linux rollback evidence-bundle gate over fresh prepared package rollback matrix evidence.
 test-native-linux-package-rollback-evidence-gate:
     @./tests/native-linux-package-upgrade/run-linux-native-package-rollback-evidence-gate.sh
+
+# Run the fast fixture-backed post-takeover rollback evidence gate self-test.
+test-native-linux-package-post-takeover-rollback-evidence-gate-self-test:
+    @./tests/native-linux-package-upgrade/run-linux-native-package-post-takeover-rollback-evidence-gate-self-test.sh
+
+# Run the Docker/Linux post-takeover rollback evidence gate over fresh package-manager proof evidence.
+test-native-linux-package-post-takeover-rollback-evidence-gate:
+    @./tests/native-linux-package-upgrade/run-linux-native-package-post-takeover-rollback-evidence-gate.sh
 
 # Run the process-safe prepared guest lease helper integration test.
 test-prepared-guest-leases:

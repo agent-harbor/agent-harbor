@@ -91,12 +91,15 @@ SOURCE_SCRIPTS = [
     SourceScript("tests/native-linux-package-upgrade/run-pacman-ai-tools-rollback-upgrade-test.sh", "tests/native-linux-package-upgrade/guest-pacman-ai-tools-rollback-upgrade-driver.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-matrix.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-rollback-matrix.sh"),
+    SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-post-takeover-rollback-matrix.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-prepared-matrix.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-prepared-rollback-matrix.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-prepared-matrix-evidence-export-test.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-raw-matrix-evidence-export-test.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-evidence-gate.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-rollback-evidence-gate.sh"),
+    SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-post-takeover-rollback-evidence-gate.sh"),
+    SourceScript("tests/native-linux-package-upgrade/run-linux-native-package-post-takeover-rollback-evidence-gate-self-test.sh"),
     SourceScript("tests/native-linux-package-upgrade/prepare-linux-native-package-base-images.sh"),
     SourceScript("tests/native-linux-package-upgrade/validate-linux-native-package-base-images.sh"),
     SourceScript("tests/portable-linux-upgrade/run-portable-tarball-upgrade-test.sh", "tests/portable-linux-upgrade/guest-portable-tarball-upgrade-driver.sh"),
@@ -168,11 +171,18 @@ REAL_TARGETS = [
         "expected_files": ["assertions.json"],
         "json_checks": [{"path": "assertions.json", "status_key": "status", "status_value": "passed"}],
     },
+    {
+        "target": "test-native-linux-package-post-takeover-rollback-evidence-gate-self-test",
+        "success_line": "native_linux_package_post_takeover_rollback_evidence_gate_self_test passed",
+        "expected_files": ["assertions.json"],
+        "json_checks": [{"path": "assertions.json", "status_key": "status", "status_value": "passed"}],
+    },
 ]
 
 SLOW_TARGETS_NOT_RUN = [
     "test-native-linux-package-upgrade-matrix",
     "test-native-linux-package-rollback-matrix",
+    "test-native-linux-package-post-takeover-rollback-matrix",
     "test-native-linux-deb-post-takeover-rollback-upgrade",
     "test-native-linux-rpm-post-takeover-rollback-upgrade",
     "test-native-linux-apk-post-takeover-rollback-upgrade",
@@ -182,6 +192,7 @@ SLOW_TARGETS_NOT_RUN = [
     "test-native-linux-package-prepared-rollback-matrix",
     "test-native-linux-package-evidence-gate",
     "test-native-linux-package-rollback-evidence-gate",
+    "test-native-linux-package-post-takeover-rollback-evidence-gate",
     "test-portable-linux-evidence-gate",
     "test-appimage-linux-upgrade",
     "test-appimage-linux-rollback-upgrade",
@@ -602,7 +613,7 @@ PY
   trap - EXIT
   printf 'package_test_log_hygiene passed\n'
   printf 'evidence: %s\n' "$EVIDENCE_DIR"
-  printf 'real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test,test-native-linux-package-prepared-matrix-evidence-export,test-native-linux-package-raw-matrix-evidence-export\n'
+  printf 'real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test,test-native-linux-package-prepared-matrix-evidence-export,test-native-linux-package-raw-matrix-evidence-export,test-native-linux-package-post-takeover-rollback-evidence-gate-self-test\n'
 }
 
 main "$@"
