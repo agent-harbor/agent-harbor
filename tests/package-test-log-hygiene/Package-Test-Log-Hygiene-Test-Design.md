@@ -90,6 +90,7 @@ output and artifacts:
 - `just test-package-activation-release-gate-self-test`
 - `just test-native-linux-package-prepared-matrix-evidence-export`
 - `just test-native-linux-package-raw-matrix-evidence-export`
+- `just test-native-linux-package-post-takeover-rollback-evidence-gate-self-test`
 
 For each target, the gate captures stdout/stderr into its own logs, parses the
 reported `evidence:` directory, checks output line and byte limits, and verifies
@@ -136,7 +137,7 @@ On success, host output stays compact:
 ```text
 package_test_log_hygiene passed
 evidence: target/test-logs/package-test-log-hygiene/<run-id>
-real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test,test-native-linux-package-prepared-matrix-evidence-export,test-native-linux-package-raw-matrix-evidence-export
+real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test,test-native-linux-package-prepared-matrix-evidence-export,test-native-linux-package-raw-matrix-evidence-export,test-native-linux-package-post-takeover-rollback-evidence-gate-self-test
 ```
 
 On failure, the gate prints the evidence directory plus file paths and byte

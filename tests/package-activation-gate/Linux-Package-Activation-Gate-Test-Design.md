@@ -24,6 +24,7 @@ The completed Linux coverage items are:
 
 - Docker/Linux native package upgrade evidence gate;
 - Docker/Linux native package rollback evidence gate;
+- Docker/Linux native package post-takeover rollback evidence gate;
 - Linux portable tarball/AppImage evidence gate;
 - prepared guest capability/inventory contract;
 - Docker prepared guest lifecycle proof;
@@ -81,6 +82,7 @@ The gate accepts evidence directories through arguments:
 ```text
 --native-upgrade-evidence-dir DIR
 --native-rollback-evidence-dir DIR
+--native-post-takeover-rollback-evidence-dir DIR
 --portable-evidence-dir DIR
 --prepared-capabilities-evidence-dir DIR
 --prepared-docker-evidence-dir DIR
@@ -93,12 +95,19 @@ The equivalent environment variables are:
 ```text
 AH_LINUX_PACKAGE_ACTIVATION_GATE_NATIVE_UPGRADE_DIR
 AH_LINUX_PACKAGE_ACTIVATION_GATE_NATIVE_ROLLBACK_DIR
+AH_LINUX_PACKAGE_ACTIVATION_GATE_NATIVE_POST_TAKEOVER_ROLLBACK_DIR
 AH_LINUX_PACKAGE_ACTIVATION_GATE_PORTABLE_DIR
 AH_LINUX_PACKAGE_ACTIVATION_GATE_PREPARED_CAPABILITIES_DIR
 AH_LINUX_PACKAGE_ACTIVATION_GATE_PREPARED_DOCKER_DIR
 AH_LINUX_PACKAGE_ACTIVATION_GATE_PREPARED_INCUS_LIFECYCLE_DIR
 AH_LINUX_PACKAGE_ACTIVATION_GATE_PREPARED_INCUS_SNAPSHOT_DIR
 ```
+
+The post-takeover rollback item is intentionally separate from the rollback
+item: `--native-post-takeover-rollback-evidence-dir DIR` or
+`AH_LINUX_PACKAGE_ACTIVATION_GATE_NATIVE_POST_TAKEOVER_ROLLBACK_DIR` must point
+at evidence produced by
+`tests/native-linux-package-upgrade/run-linux-native-package-post-takeover-rollback-evidence-gate.sh`.
 
 The default freshness window is 72 hours and can be overridden with
 `--max-age-hours` or `AH_LINUX_PACKAGE_ACTIVATION_GATE_MAX_AGE_HOURS`.
@@ -126,6 +135,11 @@ The gate validates real JSON summaries rather than matching strings in logs:
   targets, all proof statuses passed, no gate failures;
 - native rollback: `rollback-evidence-gate-summary.json`, eight expected
   rollback proof targets, all proof statuses passed, no gate failures;
+- native post-takeover rollback:
+  `post-takeover-rollback-evidence-gate-summary.json`, eight expected
+  post-takeover rollback proof targets, all proof statuses passed, no gate
+  failures, `post-takeover-rollback-matrix-summary.json`, and proof evidence
+  directories;
 - portable/AppImage: `portable-linux-evidence-gate-summary.json` with schema
   `agent-harbor.portable-linux-evidence-gate.v1`, three expected proof names,
   all statuses passed;
@@ -158,7 +172,11 @@ The self-test invokes the real gate against fixture directories and proves:
 - developer mode records unavailable host capabilities and does not claim
   release coverage;
 - producer-specific proof sets are enforced, so rollback evidence cannot be
-  replaced by upgrade evidence;
+  replaced by upgrade evidence and upgrade/rollback evidence cannot be
+  substituted for post-takeover rollback evidence;
+- the post-takeover rollback item is exercised through both CLI and environment
+  input and fails closed for missing, failing, malformed, stale, and
+  wrong-producer evidence;
 - schema checks are enforced where a producer exposes a schema.
 
 ## Non-goals

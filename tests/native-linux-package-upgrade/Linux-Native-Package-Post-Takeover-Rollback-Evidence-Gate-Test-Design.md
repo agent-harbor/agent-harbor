@@ -9,9 +9,10 @@ cspell:words replacepkgs subtests
 
 ## Scope
 
-This gate is a Linux-only, Docker-backed evidence-bundle check for the four
-native package-manager post-takeover publication-failure rollback proofs:
-DEB/apt, RPM/dnf, APK/apk, and Pacman.
+This gate is a Linux-only, Docker-backed evidence-bundle check for all eight
+completed native package-manager post-takeover publication-failure rollback
+proofs: DEB/apt, RPM/dnf, APK/apk, and Pacman for both the core
+`agent-harbor-fs`/CLI packages and the `agent-harbor-ai-tools` split package.
 
 The default `just test-native-linux-package-post-takeover-rollback-evidence-gate`
 path runs a fresh raw post-takeover rollback matrix and then inspects the
@@ -21,9 +22,9 @@ directory with `--post-takeover-rollback-matrix-evidence-dir DIR` or
 `AH_NATIVE_LINUX_PACKAGE_POST_TAKEOVER_ROLLBACK_EVIDENCE_INPUT_DIR`.
 
 This is Linux/Docker package-manager post-takeover rollback evidence only. It
-does not claim AI-tools post-takeover rollback, Incus, VM, macOS, Windows,
-AppImage auto-update, real-adapter package-manager sessions, non-Docker
-coverage, or full M6/M7 release-gate policy.
+does not claim Incus, VM, macOS, Windows, AppImage auto-update,
+real-adapter package-manager sessions, non-Docker coverage, or full M6/M7
+release-gate policy.
 
 ## Matrix Contract
 
@@ -34,6 +35,10 @@ these existing targets, sequentially under a repo-local `flock` lock:
 - `test-native-linux-rpm-post-takeover-rollback-upgrade`
 - `test-native-linux-apk-post-takeover-rollback-upgrade`
 - `test-native-linux-pacman-post-takeover-rollback-upgrade`
+- `test-native-linux-deb-ai-tools-post-takeover-rollback-upgrade`
+- `test-native-linux-rpm-ai-tools-post-takeover-rollback-upgrade`
+- `test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade`
+- `test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade`
 
 Each matrix run writes:
 
@@ -41,8 +46,9 @@ Each matrix run writes:
 target/test-logs/native-linux-package-post-takeover-rollback-matrix/<run-id>/
 ```
 
-with host environment metadata, Docker metadata, one full log per nested proof,
-incremental `records.jsonl`, and
+with host environment metadata, Docker metadata, effective distro/image
+variables for the core and AI-tools package-manager proofs, one full log per
+nested proof, incremental `records.jsonl`, and
 `post-takeover-rollback-matrix-summary.json`. Each summary record contains the
 target name, status, exit status, subtest log path, and parsed nested evidence
 directory.
@@ -71,11 +77,11 @@ target/test-logs/native-linux-package-post-takeover-rollback-evidence-gate/<run-
 with `host.log`, the fresh matrix log when run by default, and
 `post-takeover-rollback-evidence-gate-summary.json`. The summary records the
 input matrix directory, the matrix summary, gate-level failures, and one proof
-validation result per package family.
+validation result per core or AI-tools package-family target.
 
 ## Required Nested Evidence
 
-For all four proofs, the gate validates:
+For all eight proofs, the gate validates:
 
 - Host/container/build logs, including `host.log`, `docker.log`,
   `build-portable-binaries.log`, package build logs, nFPM manifests, and
@@ -106,14 +112,23 @@ For all four proofs, the gate validates:
   `current_metadata_stayed_on_n_after_fault`, repair success, old-runner
   survival, and package-manager-specific transaction assertions.
 
+For the four `agent-harbor-ai-tools` proofs, the gate additionally requires
+`agent-harbor-ai-tools` package build logs and nFPM manifests, old,
+post-failure, and new AI-tool runner manifests, AI-tool runner
+`/proc/<pid>/exe` captures, `codex` ready files, `codex` command-line captures,
+direct `codex` launcher stdout/stderr evidence, deterministic shell fixture
+payload assertions, direct `codex` payload-root assertions, old `codex`
+survival assertions, and `n_plus_one_activation_root_contains_ai_tools`.
+
 ## Fixture Self-Test
 
 `just test-native-linux-package-post-takeover-rollback-evidence-gate-self-test`
 does not run Docker. It creates fixture matrix/proof evidence and proves:
 
-- The gate accepts a complete four-proof fixture.
+- The gate accepts a complete eight-proof fixture.
 - The gate fails closed for missing proof evidence.
-- The gate fails closed for wrong post-takeover proof evidence.
+- The gate fails closed for wrong core and AI-tools post-takeover proof
+  evidence.
 - The raw matrix self-test override is ignored without the exact self-test flag.
 - The raw matrix self-test override exports failed target/evidence/log context
   compactly when a fixture target fails.

@@ -34,6 +34,10 @@ TARGETS=(
   test-native-linux-rpm-post-takeover-rollback-upgrade
   test-native-linux-apk-post-takeover-rollback-upgrade
   test-native-linux-pacman-post-takeover-rollback-upgrade
+  test-native-linux-deb-ai-tools-post-takeover-rollback-upgrade
+  test-native-linux-rpm-ai-tools-post-takeover-rollback-upgrade
+  test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade
+  test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade
 )
 
 print_command_plan() {
@@ -125,6 +129,10 @@ image_vars = [
     ("test-native-linux-rpm-post-takeover-rollback-upgrade", "AH_RPM_ROLLBACK_UPGRADE_DISTRO", "fedora:40"),
     ("test-native-linux-apk-post-takeover-rollback-upgrade", "AH_APK_ROLLBACK_UPGRADE_DISTRO", "alpine:3.20"),
     ("test-native-linux-pacman-post-takeover-rollback-upgrade", "AH_PACMAN_ROLLBACK_UPGRADE_DISTRO", "archlinux:latest"),
+    ("test-native-linux-deb-ai-tools-post-takeover-rollback-upgrade", "AH_DEB_AI_TOOLS_ROLLBACK_UPGRADE_DISTRO", "ubuntu:24.04"),
+    ("test-native-linux-rpm-ai-tools-post-takeover-rollback-upgrade", "AH_RPM_AI_TOOLS_ROLLBACK_UPGRADE_DISTRO", "fedora:40"),
+    ("test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade", "AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_DISTRO", "alpine:3.20"),
+    ("test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade", "AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_DISTRO", "archlinux:latest"),
 ]
 payload = {
     "run_id": run_id,

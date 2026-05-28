@@ -126,6 +126,10 @@ EXPECTED_TARGETS = [
     "test-native-linux-rpm-post-takeover-rollback-upgrade",
     "test-native-linux-apk-post-takeover-rollback-upgrade",
     "test-native-linux-pacman-post-takeover-rollback-upgrade",
+    "test-native-linux-deb-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-rpm-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade",
 ]
 
 
@@ -142,6 +146,7 @@ class ProofSpec:
     fault_status_key: str
     repair_current_assertion: str
     daemon_handoff_assertion: str
+    ai_tools: bool = False
 
 
 SPECS = {
@@ -197,6 +202,62 @@ SPECS = {
         repair_current_assertion="current_metadata_advanced_to_n_plus_one_after_repair",
         daemon_handoff_assertion="daemon_handoff_observed_after_repair",
     ),
+    "test-native-linux-deb-ai-tools-post-takeover-rollback-upgrade": ProofSpec(
+        target="test-native-linux-deb-ai-tools-post-takeover-rollback-upgrade",
+        family="deb",
+        fault_tool="apt",
+        package_manager_fault_assertion="deb_ai_tools_rollback_upgrade_used_apt_for_faulted_attempt",
+        repair_assertion="deb_ai_tools_rollback_upgrade_used_dpkg_configure_for_repair",
+        repair_success_assertion="dpkg_configure_retry_succeeded",
+        old_survival_assertion="old_ai_tool_runner_survived_faulted_apt_upgrade",
+        old_set_survival_assertion="old_n_ai_tool_runners_survived_retry",
+        fault_status_key="faulted_apt_status",
+        repair_current_assertion="current_metadata_advanced_to_n_plus_one_after_retry",
+        daemon_handoff_assertion="daemon_handoff_observed_after_retry",
+        ai_tools=True,
+    ),
+    "test-native-linux-rpm-ai-tools-post-takeover-rollback-upgrade": ProofSpec(
+        target="test-native-linux-rpm-ai-tools-post-takeover-rollback-upgrade",
+        family="rpm",
+        fault_tool="dnf",
+        package_manager_fault_assertion="rpm_ai_tools_rollback_upgrade_used_dnf_for_faulted_attempt",
+        repair_assertion="rpm_ai_tools_rollback_upgrade_used_rpm_replacepkgs_for_repair",
+        repair_success_assertion="rpm_replacepkgs_repair_succeeded",
+        old_survival_assertion="old_ai_tool_runner_survived_faulted_dnf_upgrade",
+        old_set_survival_assertion="old_n_ai_tool_runners_survived_repair",
+        fault_status_key="faulted_dnf_status",
+        repair_current_assertion="current_metadata_advanced_to_n_plus_one_after_repair",
+        daemon_handoff_assertion="daemon_handoff_observed_after_repair",
+        ai_tools=True,
+    ),
+    "test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade": ProofSpec(
+        target="test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade",
+        family="apk",
+        fault_tool="apk",
+        package_manager_fault_assertion="apk_ai_tools_rollback_upgrade_used_apk_add_for_faulted_attempt",
+        repair_assertion="apk_ai_tools_rollback_upgrade_used_apk_fix_reinstall_for_repair",
+        repair_success_assertion="apk_fix_reinstall_repair_succeeded",
+        old_survival_assertion="old_ai_tool_runner_survived_faulted_apk_upgrade",
+        old_set_survival_assertion="old_n_ai_tool_runners_survived_repair",
+        fault_status_key="faulted_apk_status",
+        repair_current_assertion="current_metadata_advanced_to_n_plus_one_after_repair",
+        daemon_handoff_assertion="daemon_handoff_observed_after_repair",
+        ai_tools=True,
+    ),
+    "test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade": ProofSpec(
+        target="test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade",
+        family="pacman",
+        fault_tool="pacman",
+        package_manager_fault_assertion="pacman_ai_tools_rollback_upgrade_used_pacman_u_for_faulted_attempt",
+        repair_assertion="pacman_ai_tools_rollback_upgrade_used_pacman_u_reinstall_for_repair",
+        repair_success_assertion="pacman_reinstall_repair_succeeded",
+        old_survival_assertion="old_ai_tool_runner_survived_faulted_pacman_upgrade",
+        old_set_survival_assertion="old_n_ai_tool_runners_survived_repair",
+        fault_status_key="faulted_pacman_status",
+        repair_current_assertion="current_metadata_advanced_to_n_plus_one_after_repair",
+        daemon_handoff_assertion="daemon_handoff_observed_after_repair",
+        ai_tools=True,
+    ),
 }
 
 
@@ -236,6 +297,28 @@ class ProofValidator:
         if not ok:
             self.failures.append(f"{relative} is empty" if present else f"missing file {relative}")
         return path
+
+    def require_any_file(self, label: str, relatives: list[str], *, nonempty: bool = False) -> Path | None:
+        matches = [
+            self.evidence_dir / relative
+            for relative in relatives
+            if (self.evidence_dir / relative).is_file()
+            and (not nonempty or (self.evidence_dir / relative).stat().st_size > 0)
+        ]
+        self.artifacts.append(
+            {
+                "path": label,
+                "kind": "any-file",
+                "required": True,
+                "candidates": relatives,
+                "matches": [self.rel(match) for match in matches],
+                "status": "passed" if matches else "failed",
+            }
+        )
+        if not matches:
+            self.failures.append(f"missing one of {label}: {', '.join(relatives)}")
+            return None
+        return matches[0]
 
     def require_log_pair(self, label: str) -> None:
         self.require_file(f"{label}.stdout.log")
@@ -286,6 +369,13 @@ class ProofValidator:
         if text:
             self.check(f"{relative} contains {needle}", needle in text)
 
+    def require_any_text_contains(self, label: str, relatives: list[str], needle: str) -> None:
+        path = self.require_any_file(label, relatives, nonempty=True)
+        if path is None:
+            return
+        text = path.read_text(encoding="utf-8", errors="replace")
+        self.check(f"{self.rel(path)} contains {needle}", needle in text)
+
     def assert_true(self, key: str) -> None:
         self.check(f"{key} is true", self.assertions.get(key) is True, self.assertions.get(key))
 
@@ -319,11 +409,17 @@ class ProofValidator:
         self.validate_package_build_artifacts()
         self.validate_package_manager_artifacts()
         self.validate_activation_and_daemon_artifacts(old_root, new_root)
-        self.validate_runner_artifacts(old_root, new_root)
+        if self.spec.ai_tools:
+            self.validate_ai_tools_artifacts(old_root, new_root)
+        else:
+            self.validate_runner_artifacts(old_root, new_root)
         return self.result()
 
     def validate_package_build_artifacts(self) -> None:
-        for package in ["agent-harbor-fs", "agent-harbor-cli"]:
+        packages = ["agent-harbor-fs", "agent-harbor-cli"]
+        if self.spec.ai_tools:
+            packages.append("agent-harbor-ai-tools")
+        for package in packages:
             for version in [self.version_n, self.version_n_plus_one]:
                 if version:
                     self.require_file(f"build-{package}-{version}.log", nonempty=True)
@@ -333,6 +429,11 @@ class ProofValidator:
             self.require_file("agent-harbor-cli-n-plus-one.INSTALL", nonempty=True)
             self.require_file("agent-harbor-cli-n.pkg-files.txt", nonempty=True)
             self.require_file("agent-harbor-cli-n-plus-one.pkg-files.txt", nonempty=True)
+            if self.spec.ai_tools:
+                self.require_file("agent-harbor-ai-tools-n.INSTALL", nonempty=True)
+                self.require_file("agent-harbor-ai-tools-n-plus-one.INSTALL", nonempty=True)
+                self.require_file("agent-harbor-ai-tools-n.pkg-files.txt", nonempty=True)
+                self.require_file("agent-harbor-ai-tools-n-plus-one.pkg-files.txt", nonempty=True)
 
     def validate_package_manager_artifacts(self) -> None:
         self.assert_true(self.spec.package_manager_fault_assertion)
@@ -366,9 +467,13 @@ class ProofValidator:
                 self.require_log_pair(f"dnf-install-{self.version_n}")
             self.require_log_pair("dnf-upgrade-fault")
             self.require_file("dnf-upgrade-fault.status", nonempty=True)
-            self.require_file("rpm-upgrade-fault.expected-error-lines.log", nonempty=True)
-            self.require_text_contains("rpm-upgrade-fault.expected-error-lines.log", "after successor daemon takeover")
-            self.require_text_contains("rpm-upgrade-fault.expected-error-lines.log", "daemon rollback succeeded")
+            rpm_error_lines = (
+                ["rpm-ai-tools-upgrade-fault.expected-error-lines.log"]
+                if self.spec.ai_tools
+                else ["rpm-upgrade-fault.expected-error-lines.log"]
+            )
+            self.require_any_text_contains("RPM post-takeover expected-error lines", rpm_error_lines, "after successor daemon takeover")
+            self.require_any_text_contains("RPM post-takeover expected-error lines", rpm_error_lines, "daemon rollback succeeded")
             self.require_log_pair("rpm-replacepkgs-after-fault")
             self.require_file("rpm-fault-transaction-result.txt", nonempty=True)
             self.require_file("rpm-recorded-n-plus-one-after-fault.txt", nonempty=True)
@@ -410,9 +515,13 @@ class ProofValidator:
                 self.require_log_pair(f"pacman-install-{self.version_n}")
             self.require_log_pair("pacman-upgrade-fault")
             self.require_file("pacman-upgrade-fault.status", nonempty=True)
-            self.require_file("pacman-upgrade-fault.expected-error-lines.log", nonempty=True)
-            self.require_text_contains("pacman-upgrade-fault.expected-error-lines.log", "after successor daemon takeover")
-            self.require_text_contains("pacman-upgrade-fault.expected-error-lines.log", "daemon rollback succeeded")
+            pacman_error_lines = (
+                ["pacman-ai-tools-upgrade-fault.expected-error-lines.log"]
+                if self.spec.ai_tools
+                else ["pacman-upgrade-fault.expected-error-lines.log"]
+            )
+            self.require_any_text_contains("Pacman post-takeover expected-error lines", pacman_error_lines, "after successor daemon takeover")
+            self.require_any_text_contains("Pacman post-takeover expected-error lines", pacman_error_lines, "daemon rollback succeeded")
             self.require_log_pair("pacman-reinstall-after-fault")
             self.require_file("pacman-fault-transaction-result.txt", nonempty=True)
             self.require_file("pacman-recorded-n-plus-one-after-fault.txt", nonempty=True)
@@ -423,6 +532,8 @@ class ProofValidator:
             self.require_log_pair("pacman-query-after-repair")
             self.require_log_pair("pacman-files-after-failed-upgrade")
             self.require_log_pair("pacman-files-after-repair")
+            self.check("faulted pacman status records observed Pacman status 0", fault_status == 0, fault_status)
+            self.assert_true("pacman_scriptlet_preserved_ah_daemon_upgrade_fault")
             self.assert_true("pacman_scriptlet_preserved_ah_daemon_activation_fault")
             self.assert_true("pacman_scriptlet_environment_probe_recorded")
             self.assert_true("pacman_recorded_n_plus_one_after_fault")
@@ -446,7 +557,10 @@ class ProofValidator:
         self.require_dir_with_json("live-references-after-repair")
         self.require_dir_with_json("live-references-final-pass")
 
-        self.require_text_contains("daemon-before-upgrade.proc-exe.txt", old_root)
+        if self.spec.ai_tools:
+            self.require_text_contains("daemon-before-failed-upgrade.proc-exe.txt", old_root)
+        else:
+            self.require_text_contains("daemon-before-upgrade.proc-exe.txt", old_root)
         self.require_text_contains("daemon-after-post-takeover-fault.proc-exe.txt", old_root)
         self.require_text_contains("daemon-after-repair.proc-exe.txt", new_root)
         self.require_file("daemon-after-post-takeover-fault.txt", nonempty=True)
@@ -470,7 +584,7 @@ class ProofValidator:
         self.assert_true("post_takeover_fault_restored_daemon_from_new_n_process")
         self.assert_true("post_takeover_fault_logs_reported_takeover_and_rollback_success")
         self.assert_true(self.spec.daemon_handoff_assertion)
-        self.assert_true("cleanup_refused_live_old_runners")
+        self.assert_true("cleanup_refused_live_old_ai_tool_runners" if self.spec.ai_tools else "cleanup_refused_live_old_runners")
         self.assert_true("cleanup_removed_old_after_runners_exit")
 
     def validate_runner_artifacts(self, old_root: str, new_root: str) -> None:
@@ -497,11 +611,61 @@ class ProofValidator:
         self.check("post_failure_runner_payload_root assertion is version N", self.assertions.get("post_failure_runner_payload_root") == old_root, self.assertions.get("post_failure_runner_payload_root"))
         self.check("new_runner_payload_root assertion is version N+1", self.assertions.get("new_runner_payload_root") == new_root, self.assertions.get("new_runner_payload_root"))
 
+    def validate_ai_tools_artifacts(self, old_root: str, new_root: str) -> None:
+        self.require_file("old-ai-tool-runner.ahr", nonempty=True)
+        self.require_file("post-failure-ai-tool-runner.ahr", nonempty=True)
+        self.require_file("new-ai-tool-runner.ahr", nonempty=True)
+        self.require_log_pair("old-ai-tool-runner")
+        self.require_log_pair("post-failure-ai-tool-runner")
+        self.require_log_pair("new-ai-tool-runner")
+        old_manifest = self.load_json("old-ai-tool-runner.manifest.json")
+        post_failure_manifest = self.load_json("post-failure-ai-tool-runner.manifest.json")
+        new_manifest = self.load_json("new-ai-tool-runner.manifest.json")
+
+        self.require_text_contains("old-ai-tool-runner-before-failed-upgrade.proc-exe.txt", old_root)
+        self.require_text_contains("old-ai-tool-runner-after-failed-upgrade.proc-exe.txt", old_root)
+        self.require_text_contains("old-ai-tool-runner-after-repair.proc-exe.txt", old_root)
+        self.require_text_contains("post-failure-ai-tool-runner-before-repair.proc-exe.txt", old_root)
+        self.require_text_contains("post-failure-ai-tool-runner-after-repair.proc-exe.txt", old_root)
+        self.require_text_contains("new-ai-tool-runner-after-repair.proc-exe.txt", new_root)
+
+        self.require_text_contains("old-codex.ready", f"version={self.version_n}")
+        self.require_text_contains("old-codex.ready", f"runtime_root={old_root}")
+        self.require_text_contains("post-failure-codex.ready", f"version={self.version_n}")
+        self.require_text_contains("post-failure-codex.ready", f"runtime_root={old_root}")
+        self.require_text_contains("new-codex.ready", f"version={self.version_n_plus_one}")
+        self.require_text_contains("new-codex.ready", f"runtime_root={new_root}")
+        self.require_text_contains("old-codex-before-failed-upgrade.cmdline.txt", f"{old_root}/bin/codex")
+        self.require_text_contains("old-codex-after-failed-upgrade.cmdline.txt", f"{old_root}/bin/codex")
+        self.require_text_contains("old-codex-after-repair.cmdline.txt", f"{old_root}/bin/codex")
+        self.require_text_contains("post-failure-codex-before-repair.cmdline.txt", f"{old_root}/bin/codex")
+        self.require_text_contains("post-failure-codex-after-repair.cmdline.txt", f"{old_root}/bin/codex")
+        self.require_text_contains("new-codex-after-repair.cmdline.txt", f"{new_root}/bin/codex")
+        self.require_log_pair("codex-direct-n")
+        self.require_log_pair("codex-direct-after-failed-upgrade")
+        self.require_log_pair("codex-direct-after-repair")
+        self.require_text_contains("codex-direct-n.stdout.log", f"runtime_root={old_root}")
+        self.require_text_contains("codex-direct-after-failed-upgrade.stdout.log", f"runtime_root={old_root}")
+        self.require_text_contains("codex-direct-after-repair.stdout.log", f"runtime_root={new_root}")
+
+        self.check("old AI-tool runner manifest payload root is version N", old_manifest.get("payload_root") == old_root, old_manifest)
+        self.check("post-failure AI-tool runner manifest payload root is version N", post_failure_manifest.get("payload_root") == old_root, post_failure_manifest)
+        self.check("new AI-tool runner manifest payload root is version N+1", new_manifest.get("payload_root") == new_root, new_manifest)
+        self.assert_true(self.spec.old_survival_assertion)
+        self.assert_true(f"old_codex_survived_faulted_{self.spec.fault_tool}_upgrade")
+        self.assert_true(self.spec.old_set_survival_assertion)
+        self.assert_true("n_plus_one_activation_root_contains_ai_tools")
+        self.assert_true("ai_tool_payloads_are_deterministic_shell_fixtures")
+        self.check("post_failure_runner_payload_root assertion is version N", self.assertions.get("post_failure_runner_payload_root") == old_root, self.assertions.get("post_failure_runner_payload_root"))
+        self.check("new_runner_payload_root assertion is version N+1", self.assertions.get("new_runner_payload_root") == new_root, self.assertions.get("new_runner_payload_root"))
+        self.check("post_failure_direct_codex_payload_root assertion is version N", self.assertions.get("post_failure_direct_codex_payload_root") == old_root, self.assertions.get("post_failure_direct_codex_payload_root"))
+        self.check("new_direct_codex_payload_root assertion is version N+1", self.assertions.get("new_direct_codex_payload_root") == new_root, self.assertions.get("new_direct_codex_payload_root"))
+
     def result(self) -> dict[str, Any]:
         return {
             "target": self.spec.target,
             "family": self.spec.family,
-            "proof_kind": "package-manager-post-takeover-rollback",
+            "proof_kind": "package-manager-post-takeover-rollback-ai-tools" if self.spec.ai_tools else "package-manager-post-takeover-rollback-core",
             "evidence_dir": str(self.evidence_dir),
             "status": "passed" if not self.failures else "failed",
             "failures": self.failures,
@@ -530,8 +694,8 @@ def validate_matrix_summary(path: Path) -> tuple[dict[str, Any], list[str]]:
     targets = [record.get("target") for record in records if isinstance(record, dict)]
     if sorted(targets) != sorted(EXPECTED_TARGETS):
         failures.append(f"post-takeover rollback matrix target set mismatch: expected {sorted(EXPECTED_TARGETS)}, got {sorted(targets)}")
-    if len(records) != 4:
-        failures.append(f"expected 4 post-takeover rollback matrix results, found {len(records)}")
+    if len(records) != 8:
+        failures.append(f"expected 8 post-takeover rollback matrix results, found {len(records)}")
     for record in records:
         if not isinstance(record, dict):
             failures.append(f"matrix result is not an object: {record!r}")

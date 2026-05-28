@@ -785,6 +785,10 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "`--run-producers`",
             "native upgrade: `evidence-gate-summary.json`",
             "native rollback: `rollback-evidence-gate-summary.json`",
+            "native post-takeover rollback:",
+            "`post-takeover-rollback-evidence-gate-summary.json`",
+            "`--native-post-takeover-rollback-evidence-dir DIR`",
+            "AH_LINUX_PACKAGE_ACTIVATION_GATE_NATIVE_POST_TAKEOVER_ROLLBACK_DIR",
             "portable/AppImage: `portable-linux-evidence-gate-summary.json` with schema",
             "prepared capabilities: `prepared-guest-capabilities-summary.json`",
             "Docker lifecycle: `assertions.json`",
@@ -820,6 +824,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "does not dump full log contents inline",
             "`just test-linux-package-activation-gate-self-test`",
             "`just test-prepared-guest-lease-maintenance`",
+            "`just test-native-linux-package-post-takeover-rollback-evidence-gate-self-test`",
             "must not run the native package matrix",
         ],
         &log,
@@ -1110,6 +1115,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`tests/package-activation-gate/Linux-Package-Activation-Gate-Test-Design.md`",
         "Docker/Linux package upgrade evidence gate",
         "Docker/Linux package rollback evidence gate",
+        "Docker/Linux package-manager post-takeover rollback evidence gate",
         "Linux portable/AppImage evidence gate",
         "prepared guest capability contract",
         "Docker prepared guest lifecycle proof",
@@ -1121,6 +1127,11 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`host-capabilities.json`",
         "`release_coverage=false`",
         "`--run-producers`",
+        "`post-takeover-rollback-evidence-gate-summary.json`",
+        "`--native-post-takeover-rollback-evidence-dir`",
+        "AH_LINUX_PACKAGE_ACTIVATION_GATE_NATIVE_POST_TAKEOVER_ROLLBACK_DIR",
+        "all eight post-takeover targets",
+        "rejects upgrade/rollback evidence substituted for post-takeover rollback evidence",
         "`just test-linux-package-activation-gate-self-test`",
         "missing, failing, stale, malformed, unavailable, and wrong-producer evidence",
         "`target/test-logs/linux-package-activation-gate/<run-id>/gate-summary.json`",
@@ -1249,6 +1260,58 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             log.failure_hint()
         );
     }
+
+    let docker_post_takeover_rollback_evidence_gate = m6_verifications
+        .get("linux_native_docker_package_post_takeover_rollback_evidence_gate_inspects_nested_proofs")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Docker/Linux post-takeover rollback evidence gate separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        docker_post_takeover_rollback_evidence_gate.status,
+        "completed",
+        "Docker/Linux post-takeover rollback evidence gate must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-native-linux-package-post-takeover-rollback-evidence-gate`",
+        "fresh post-takeover rollback matrix evidence",
+        "all eight Docker/Linux core plus `agent-harbor-ai-tools` package-manager post-takeover rollback proof evidence directories",
+        "AI-tools `codex` readiness/cmdline/direct-launcher evidence",
+        "`post-takeover-rollback-evidence-gate-summary.json`",
+        "`just test-native-linux-package-post-takeover-rollback-evidence-gate-self-test`",
+        "wrong core and AI-tools proof evidence",
+        "does not claim Incus/VM/macOS/Windows",
+    ] {
+        assert!(
+            docker_post_takeover_rollback_evidence_gate.description.contains(term)
+                || docker_post_takeover_rollback_evidence_gate
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Docker/Linux post-takeover rollback evidence gate must mention `{term}`; description={:?}; evidence={:?}; {}",
+            docker_post_takeover_rollback_evidence_gate.description,
+            docker_post_takeover_rollback_evidence_gate.evidence,
+            log.failure_hint()
+        );
+    }
+    assert!(
+        !m6.contains("requires all four Docker/Linux package-manager post-takeover rollback proof evidence directories"),
+        "M6 must not regress the post-takeover evidence gate back to four required proofs; {}",
+        log.failure_hint()
+    );
+    assert!(
+        !docker_post_takeover_rollback_evidence_gate
+            .description
+            .contains("does not claim AI-tools post-takeover rollback")
+            && !docker_post_takeover_rollback_evidence_gate.evidence.as_ref().is_some_and(
+                |evidence| evidence.contains("does not claim AI-tools post-takeover rollback")
+            ),
+        "M6 post-takeover evidence gate must not say it omits AI-tools proofs; {}",
+        log.failure_hint()
+    );
 
     let portable_appimage_evidence_gate = m6_verifications
         .get("linux_portable_appimage_evidence_bundle_gate_inspects_nested_proofs")
@@ -1786,6 +1849,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`just test-linux-package-activation-gate`",
         "release-mode fail-closed validation",
         "developer-mode capability-aware non-release summaries",
+        "`just test-native-linux-package-post-takeover-rollback-evidence-gate`",
+        "eight nested DEB/RPM/APK/Pacman core and AI-tools publication-failure rollback proof evidence directories",
         "Decoded real third-party adapter session events with mocked LLM",
         "Incus package-manager workloads",
         "VM package workloads",

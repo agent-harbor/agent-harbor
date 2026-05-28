@@ -69,7 +69,16 @@ ROLLBACK_TARGETS = [
     "test-native-linux-apk-ai-tools-rollback-upgrade",
     "test-native-linux-pacman-ai-tools-rollback-upgrade",
 ]
-
+POST_TAKEOVER_ROLLBACK_TARGETS = [
+    "test-native-linux-deb-post-takeover-rollback-upgrade",
+    "test-native-linux-rpm-post-takeover-rollback-upgrade",
+    "test-native-linux-apk-post-takeover-rollback-upgrade",
+    "test-native-linux-pacman-post-takeover-rollback-upgrade",
+    "test-native-linux-deb-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-rpm-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade",
+]
 
 def now_run_id() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-selftest"
@@ -98,6 +107,8 @@ def base_args(fixtures: dict[str, Path]) -> list[str]:
         str(fixtures["native_upgrade"]),
         "--native-rollback-evidence-dir",
         str(fixtures["native_rollback"]),
+        "--native-post-takeover-rollback-evidence-dir",
+        str(fixtures["native_post_takeover_rollback"]),
         "--portable-evidence-dir",
         str(fixtures["portable"]),
         "--prepared-capabilities-evidence-dir",
@@ -177,11 +188,44 @@ def make_native_summary(directory: Path, run_id: str, targets: list[str], summar
     )
 
 
+def make_post_takeover_summary(directory: Path, run_id: str) -> None:
+    nested = directory / "nested"
+    proofs = []
+    matrix_results = []
+    for target in POST_TAKEOVER_ROLLBACK_TARGETS:
+        proof_dir = nested / target
+        proof_dir.mkdir(parents=True, exist_ok=True)
+        proof = {
+            "target": target,
+            "status": "passed",
+            "evidence_dir": str(proof_dir),
+            "failures": [],
+            "required_artifacts": [],
+            "assertion_checks": [],
+        }
+        proofs.append(proof)
+        matrix_results.append({"target": target, "status": "passed", "evidence_dir": str(proof_dir)})
+    write_json(directory / "post-takeover-rollback-matrix-summary.json", {"run_id": run_id, "evidence_dir": str(directory), "results": matrix_results})
+    write_json(
+        directory / "post-takeover-rollback-evidence-gate-summary.json",
+        {
+            "run_id": run_id,
+            "status": "passed",
+            "gate_failures": [],
+            "gate_evidence_dir": str(directory),
+            "matrix_evidence_dir": str(directory),
+            "matrix_summary": str(directory / "post-takeover-rollback-matrix-summary.json"),
+            "proofs": proofs,
+        },
+    )
+
+
 def make_good_fixtures(root: Path) -> dict[str, Path]:
     run_id = now_run_id()
     paths = {
         "native_upgrade": root / "native-upgrade" / run_id,
         "native_rollback": root / "native-rollback" / run_id,
+        "native_post_takeover_rollback": root / "native-post-takeover-rollback" / run_id,
         "portable": root / "portable" / run_id,
         "prepared_capabilities": root / "prepared-capabilities" / run_id,
         "prepared_docker": root / "prepared-docker" / run_id,
@@ -207,6 +251,7 @@ def make_good_fixtures(root: Path) -> dict[str, Path]:
         "rollback-matrix-summary.json",
         "prepared-rollback-matrix-summary.json",
     )
+    make_post_takeover_summary(paths["native_post_takeover_rollback"], run_id)
 
     write_json(
         paths["portable"] / "portable-linux-evidence-gate-summary.json",
@@ -382,6 +427,7 @@ def clone_fixtures(source: dict[str, Path], destination: Path) -> dict[str, Path
     return {
         "native_upgrade": copied_root / "native-upgrade" / run_id,
         "native_rollback": copied_root / "native-rollback" / run_id,
+        "native_post_takeover_rollback": copied_root / "native-post-takeover-rollback" / run_id,
         "portable": copied_root / "portable" / run_id,
         "prepared_capabilities": copied_root / "prepared-capabilities" / run_id,
         "prepared_docker": copied_root / "prepared-docker" / run_id,
@@ -412,6 +458,17 @@ try:
     del missing_args[portable_index : portable_index + 2]
     run_gate("release-missing", ["--mode", "release", *missing_args], expect_success=False)
 
+    missing_post_takeover_args = base_args(good)
+    post_takeover_index = missing_post_takeover_args.index("--native-post-takeover-rollback-evidence-dir")
+    del missing_post_takeover_args[post_takeover_index : post_takeover_index + 2]
+    run_gate("release-missing-post-takeover", ["--mode", "release", *missing_post_takeover_args], expect_success=False)
+    run_gate(
+        "release-env-post-takeover",
+        ["--mode", "release", *missing_post_takeover_args],
+        expect_success=True,
+        env_extra={"AH_LINUX_PACKAGE_ACTIVATION_GATE_NATIVE_POST_TAKEOVER_ROLLBACK_DIR": str(good["native_post_takeover_rollback"])},
+    )
+
     failing = clone_fixtures(good, cases_dir / "failing")
     docker_assertions = failing["prepared_docker"] / "assertions.json"
     payload = read_json(docker_assertions)
@@ -420,9 +477,21 @@ try:
     write_json(docker_assertions, payload)
     run_gate("release-failing", ["--mode", "release", *base_args(failing)], expect_success=False)
 
+    failing_post_takeover = clone_fixtures(good, cases_dir / "failing-post-takeover")
+    post_takeover_summary = failing_post_takeover["native_post_takeover_rollback"] / "post-takeover-rollback-evidence-gate-summary.json"
+    payload = read_json(post_takeover_summary)
+    payload["proofs"][4]["status"] = "failed"
+    payload["proofs"][4]["failures"] = ["fixture post-takeover proof failure"]
+    write_json(post_takeover_summary, payload)
+    run_gate("release-failing-post-takeover", ["--mode", "release", *base_args(failing_post_takeover)], expect_success=False)
+
     malformed = clone_fixtures(good, cases_dir / "malformed")
     (malformed["portable"] / "portable-linux-evidence-gate-summary.json").write_text("{not-json\n", encoding="utf-8")
     run_gate("release-malformed", ["--mode", "release", *base_args(malformed)], expect_success=False)
+
+    malformed_post_takeover = clone_fixtures(good, cases_dir / "malformed-post-takeover")
+    (malformed_post_takeover["native_post_takeover_rollback"] / "post-takeover-rollback-evidence-gate-summary.json").write_text("{not-json\n", encoding="utf-8")
+    run_gate("release-malformed-post-takeover", ["--mode", "release", *base_args(malformed_post_takeover)], expect_success=False)
 
     stale = clone_fixtures(good, cases_dir / "stale")
     native_summary = stale["native_upgrade"] / "evidence-gate-summary.json"
@@ -430,6 +499,13 @@ try:
     payload["run_id"] = "19700101T000000Z-selftest"
     write_json(native_summary, payload)
     run_gate("release-stale", ["--mode", "release", *base_args(stale), "--max-age-hours", "1"], expect_success=False)
+
+    stale_post_takeover = clone_fixtures(good, cases_dir / "stale-post-takeover")
+    post_takeover_summary = stale_post_takeover["native_post_takeover_rollback"] / "post-takeover-rollback-evidence-gate-summary.json"
+    payload = read_json(post_takeover_summary)
+    payload["run_id"] = "19700101T000000Z-selftest"
+    write_json(post_takeover_summary, payload)
+    run_gate("release-stale-post-takeover", ["--mode", "release", *base_args(stale_post_takeover), "--max-age-hours", "1"], expect_success=False)
 
     unavailable = clone_fixtures(good, cases_dir / "unavailable")
     portable_summary = unavailable["portable"] / "portable-linux-evidence-gate-summary.json"
@@ -445,6 +521,14 @@ try:
         proof["target"] = target
     write_json(rollback_summary, payload)
     run_gate("release-wrong-producer", ["--mode", "release", *base_args(wrong_producer)], expect_success=False)
+
+    wrong_post_takeover = clone_fixtures(good, cases_dir / "wrong-post-takeover-producer")
+    post_takeover_summary = wrong_post_takeover["native_post_takeover_rollback"] / "post-takeover-rollback-evidence-gate-summary.json"
+    payload = read_json(post_takeover_summary)
+    for proof, target in zip(payload["proofs"], ROLLBACK_TARGETS, strict=True):
+        proof["target"] = target
+    write_json(post_takeover_summary, payload)
+    run_gate("release-wrong-post-takeover-producer", ["--mode", "release", *base_args(wrong_post_takeover)], expect_success=False)
 
     capability_fixture = self_test_dir / "developer-capabilities.json"
     write_json(
@@ -534,6 +618,16 @@ ROLLBACK_TARGETS = [
     "test-native-linux-rpm-ai-tools-rollback-upgrade",
     "test-native-linux-apk-ai-tools-rollback-upgrade",
     "test-native-linux-pacman-ai-tools-rollback-upgrade",
+]
+POST_TAKEOVER_ROLLBACK_TARGETS = [
+    "test-native-linux-deb-post-takeover-rollback-upgrade",
+    "test-native-linux-rpm-post-takeover-rollback-upgrade",
+    "test-native-linux-apk-post-takeover-rollback-upgrade",
+    "test-native-linux-pacman-post-takeover-rollback-upgrade",
+    "test-native-linux-deb-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-rpm-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade",
 ]
 PORTABLE_PROOFS = [
     "portable_tarball_upgrade",
@@ -638,6 +732,16 @@ ITEMS = [
         ["tests/native-linux-package-upgrade/run-linux-native-package-rollback-evidence-gate.sh"],
         ["linux", "docker"],
         "native_rollback",
+    ),
+    ItemSpec(
+        "native_package_post_takeover_rollback_evidence_gate",
+        "post-takeover-rollback-evidence-gate-summary.json",
+        "native_post_takeover_rollback_evidence_dir",
+        "AH_LINUX_PACKAGE_ACTIVATION_GATE_NATIVE_POST_TAKEOVER_ROLLBACK_DIR",
+        "tests/native-linux-package-upgrade/run-linux-native-package-post-takeover-rollback-evidence-gate.sh",
+        ["tests/native-linux-package-upgrade/run-linux-native-package-post-takeover-rollback-evidence-gate.sh"],
+        ["linux", "docker"],
+        "native_post_takeover_rollback",
     ),
     ItemSpec(
         "portable_appimage_evidence_gate",
@@ -829,6 +933,47 @@ def check_native_gate(evidence_path: Path, *, rollback: bool) -> tuple[list[dict
     return checks, failures, [payload], {"summary_path": str(evidence_path / summary_name), "proof_count": len(proofs)}
 
 
+def check_post_takeover_rollback_gate(evidence_path: Path) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]], dict[str, Any]]:
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+    summary_name = "post-takeover-rollback-evidence-gate-summary.json"
+    payload = require_object(load_json(evidence_path / summary_name), summary_name)
+    check_summary_status(payload, failures, checks)
+    gate_failures = payload.get("gate_failures")
+    add_check(checks, failures, "gate_failures_empty", gate_failures == [], gate_failures)
+    add_check(
+        checks,
+        failures,
+        "summary_file_matches_post_takeover_producer",
+        (evidence_path / summary_name).name == summary_name,
+        str(evidence_path / summary_name),
+    )
+    matrix_summary = str(payload.get("matrix_summary") or "")
+    add_check(
+        checks,
+        failures,
+        "matrix_summary_matches_post_takeover_producer",
+        matrix_summary.endswith("post-takeover-rollback-matrix-summary.json"),
+        matrix_summary,
+    )
+    proofs = payload.get("proofs")
+    add_check(checks, failures, "proofs_is_list", isinstance(proofs, list), type(proofs).__name__)
+    if not isinstance(proofs, list):
+        proofs = []
+    targets = [proof.get("target") for proof in proofs if isinstance(proof, dict)]
+    add_check(checks, failures, "expected_target_set", sorted(targets) == sorted(POST_TAKEOVER_ROLLBACK_TARGETS), targets)
+    add_check(checks, failures, "expected_proof_count", len(proofs) == len(POST_TAKEOVER_ROLLBACK_TARGETS), len(proofs))
+    for target in POST_TAKEOVER_ROLLBACK_TARGETS:
+        proof = next((item for item in proofs if isinstance(item, dict) and item.get("target") == target), None)
+        add_check(checks, failures, f"{target}_proof_present", proof is not None, target)
+        if not isinstance(proof, dict):
+            continue
+        add_check(checks, failures, f"{target}_status_passed", proof.get("status") == "passed", proof.get("status"))
+        proof_dir = Path(str(proof.get("evidence_dir") or ""))
+        add_check(checks, failures, f"{target}_evidence_dir_exists", proof_dir.is_dir(), str(proof_dir))
+    return checks, failures, [payload], {"summary_path": str(evidence_path / summary_name), "proof_count": len(proofs)}
+
+
 def check_portable_gate(evidence_path: Path) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]], dict[str, Any]]:
     checks: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -990,6 +1135,7 @@ def validate_item_evidence(item: ItemSpec, evidence_path: Path, max_age_hours: f
     validators = {
         "native_upgrade": lambda path: check_native_gate(path, rollback=False),
         "native_rollback": lambda path: check_native_gate(path, rollback=True),
+        "native_post_takeover_rollback": check_post_takeover_rollback_gate,
         "portable": check_portable_gate,
         "prepared_capabilities": check_prepared_capabilities,
         "prepared_docker": check_prepared_docker,

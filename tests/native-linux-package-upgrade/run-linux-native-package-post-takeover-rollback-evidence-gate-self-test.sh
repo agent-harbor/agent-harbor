@@ -68,13 +68,22 @@ TARGETS = [
     "test-native-linux-rpm-post-takeover-rollback-upgrade",
     "test-native-linux-apk-post-takeover-rollback-upgrade",
     "test-native-linux-pacman-post-takeover-rollback-upgrade",
+    "test-native-linux-deb-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-rpm-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade",
+    "test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade",
 ]
 FAMILY_BY_TARGET = {
     TARGETS[0]: "deb",
     TARGETS[1]: "rpm",
     TARGETS[2]: "apk",
     TARGETS[3]: "pacman",
+    TARGETS[4]: "deb",
+    TARGETS[5]: "rpm",
+    TARGETS[6]: "apk",
+    TARGETS[7]: "pacman",
 }
+AI_TOOLS_TARGETS = set(TARGETS[4:])
 SENTINEL = "POST-TAKEOVER-ROLLBACK-MATRIX-INLINE-DUMP-SENTINEL"
 SUMMARY_NAME = "post-takeover-rollback-matrix-summary.json"
 VERSION_N = "0.0.100"
@@ -128,7 +137,7 @@ def current_json(root: str) -> dict[str, Any]:
     return {"root": root, "source": {"activation_store_version": {"version": version}}}
 
 
-def base_assertions(family: str) -> dict[str, Any]:
+def base_assertions(family: str, ai_tools: bool = False) -> dict[str, Any]:
     package_assertions = {
         "deb": {
             "deb_rollback_upgrade_used_apt_for_faulted_attempt": True,
@@ -186,6 +195,68 @@ def base_assertions(family: str) -> dict[str, Any]:
             "old_n_runners_survived_repair": True,
         },
     }[family]
+    if ai_tools:
+        package_assertions = {
+            "deb": {
+                "deb_ai_tools_rollback_upgrade_used_apt_for_faulted_attempt": True,
+                "deb_ai_tools_rollback_upgrade_used_dpkg_configure_for_repair": True,
+                "faulted_apt_status": 1,
+                "dpkg_configure_retry_succeeded": True,
+                "current_metadata_advanced_to_n_plus_one_after_retry": True,
+                "daemon_handoff_observed_after_retry": True,
+                "old_codex_survived_faulted_apt_upgrade": True,
+                "old_ai_tool_runner_survived_faulted_apt_upgrade": True,
+                "old_n_ai_tool_runners_survived_retry": True,
+            },
+            "rpm": {
+                "rpm_ai_tools_rollback_upgrade_used_dnf_for_faulted_attempt": True,
+                "rpm_ai_tools_rollback_upgrade_used_rpm_replacepkgs_for_repair": True,
+                "faulted_dnf_status": 1,
+                "rpm_recorded_n_plus_one_after_fault": True,
+                "scriptlet_failure_evidence_recorded": True,
+                "rpm_replacepkgs_repair_succeeded": True,
+                "current_metadata_advanced_to_n_plus_one_after_repair": True,
+                "daemon_handoff_observed_after_repair": True,
+                "old_codex_survived_faulted_dnf_upgrade": True,
+                "old_ai_tool_runner_survived_faulted_dnf_upgrade": True,
+                "old_n_ai_tool_runners_survived_repair": True,
+            },
+            "apk": {
+                "apk_ai_tools_rollback_upgrade_used_apk_add_for_faulted_attempt": True,
+                "apk_ai_tools_rollback_upgrade_used_apk_fix_reinstall_for_repair": True,
+                "faulted_apk_status": 1,
+                "apk_scriptlet_preserved_ah_daemon_upgrade_fault": False,
+                "apk_scriptlet_preserved_ah_daemon_activation_fault": False,
+                "apk_scriptlet_environment_probe_recorded": True,
+                "fault_injection_route": "activation-store-current-directory-publication-failure",
+                "apk_recorded_n_plus_one_after_fault": True,
+                "scriptlet_failure_evidence_recorded": True,
+                "current_pointer_directory_fault_created": True,
+                "current_pointer_directory_fault_cleared_before_repair": True,
+                "apk_fix_reinstall_repair_succeeded": True,
+                "current_metadata_advanced_to_n_plus_one_after_repair": True,
+                "daemon_handoff_observed_after_repair": True,
+                "old_codex_survived_faulted_apk_upgrade": True,
+                "old_ai_tool_runner_survived_faulted_apk_upgrade": True,
+                "old_n_ai_tool_runners_survived_repair": True,
+            },
+            "pacman": {
+                "pacman_ai_tools_rollback_upgrade_used_pacman_u_for_faulted_attempt": True,
+                "pacman_ai_tools_rollback_upgrade_used_pacman_u_reinstall_for_repair": True,
+                "pacman_scriptlet_preserved_ah_daemon_upgrade_fault": True,
+                "pacman_scriptlet_preserved_ah_daemon_activation_fault": True,
+                "pacman_scriptlet_environment_probe_recorded": True,
+                "faulted_pacman_status": 0,
+                "pacman_recorded_n_plus_one_after_fault": True,
+                "scriptlet_failure_evidence_recorded": True,
+                "pacman_reinstall_repair_succeeded": True,
+                "current_metadata_advanced_to_n_plus_one_after_repair": True,
+                "daemon_handoff_observed_after_repair": True,
+                "old_codex_survived_faulted_pacman_upgrade": True,
+                "old_ai_tool_runner_survived_faulted_pacman_upgrade": True,
+                "old_n_ai_tool_runners_survived_repair": True,
+            },
+        }[family]
     common = {
         "version_n": VERSION_N,
         "version_n_plus_one": VERSION_N_PLUS_ONE,
@@ -201,20 +272,34 @@ def base_assertions(family: str) -> dict[str, Any]:
         "post_takeover_fault_logs_reported_takeover_and_rollback_success": True,
         "post_failure_runner_payload_root": OLD_ROOT,
         "new_runner_payload_root": NEW_ROOT,
-        "cleanup_refused_live_old_runners": True,
         "cleanup_removed_old_after_runners_exit": True,
     }
+    if ai_tools:
+        common.update(
+            {
+                "ai_tool_payloads_are_deterministic_shell_fixtures": True,
+                "n_plus_one_activation_root_contains_ai_tools": True,
+                "post_failure_direct_codex_payload_root": OLD_ROOT,
+                "new_direct_codex_payload_root": NEW_ROOT,
+                "cleanup_refused_live_old_ai_tool_runners": True,
+            }
+        )
+    else:
+        common["cleanup_refused_live_old_runners"] = True
     common.update(package_assertions)
     return common
 
 
-def write_common_proof(root: Path, family: str) -> None:
+def write_common_proof(root: Path, family: str, ai_tools: bool = False) -> None:
     for rel in ["host.log", "docker.log", "packages.txt", "build-portable-binaries.log", "cleanup-refusal.status"]:
         write_text(root / rel, f"{rel}\n")
     write_text(root / "versions.txt", f"version_n={VERSION_N}\nversion_n_plus_one={VERSION_N_PLUS_ONE}\nfault_mode=after-successor-before-publication\n")
     for label in ["cleanup-refusal", "cleanup-success"]:
         log_pair(root, label)
-    for package in ["agent-harbor-fs", "agent-harbor-cli"]:
+    packages = ["agent-harbor-fs", "agent-harbor-cli"]
+    if ai_tools:
+        packages.append("agent-harbor-ai-tools")
+    for package in packages:
         for version in [VERSION_N, VERSION_N_PLUS_ONE]:
             write_text(root / f"build-{package}-{version}.log", f"build {package} {version}\n")
             write_text(root / f"{package}-{version}.nfpm.yaml", f"name: {package}\nversion: {version}\n")
@@ -228,28 +313,64 @@ def write_common_proof(root: Path, family: str) -> None:
         write_text(root / f"activation-store-{label}.tree", f"{current_root}\n/var/lib/agent-harbor/live-references/example.json\n")
     for label in ["after-failed-upgrade", "after-repair", "final-pass"]:
         write_json(root / f"live-references-{label}" / "runner.json", {"kind": "runner", "runtime_root": {"root": OLD_ROOT if label == "after-failed-upgrade" else NEW_ROOT}})
-    write_text(root / "daemon-before-upgrade.proc-exe.txt", f"{OLD_ROOT}/bin/ah\n")
+    write_text(root / ("daemon-before-failed-upgrade.proc-exe.txt" if ai_tools else "daemon-before-upgrade.proc-exe.txt"), f"{OLD_ROOT}/bin/ah\n")
     write_text(root / "daemon-after-post-takeover-fault.proc-exe.txt", f"{OLD_ROOT}/bin/ah\n")
     write_text(root / "daemon-after-repair.proc-exe.txt", f"{NEW_ROOT}/bin/ah\n")
     write_text(root / "daemon-after-post-takeover-fault.txt", "original_n_pid=101\nrestored_pid=202\nrestored_version=0.0.100\n")
     write_json(root / "daemon-after-failed-upgrade.pid.json", {"pid": 202, "version": VERSION_N})
     write_json(root / "daemon-after-repair.pid.json", {"pid": 303, "version": VERSION_N_PLUS_ONE})
     write_json(root / "daemon-final-pass.pid.json", {"pid": 303, "version": VERSION_N_PLUS_ONE})
-    for label in ["old", "post-failure", "new"]:
-        write_text(root / f"{label}.ahr", f"{label} output\n")
-        log_pair(root, f"{label}-runner")
-    write_json(root / "old-runner.manifest.json", {"payload_root": OLD_ROOT})
-    write_json(root / "post-failure-runner.manifest.json", {"payload_root": OLD_ROOT})
-    write_json(root / "new-runner.manifest.json", {"payload_root": NEW_ROOT})
-    for label in [
-        "old-runner-before-failed-upgrade",
-        "old-runner-after-failed-upgrade",
-        "old-runner-after-repair",
-        "post-failure-runner-before-repair",
-        "post-failure-runner-after-repair",
-    ]:
-        write_text(root / f"{label}.proc-exe.txt", f"{OLD_ROOT}/bin/ah\n")
-    write_text(root / "new-runner-after-repair.proc-exe.txt", f"{NEW_ROOT}/bin/ah\n")
+    if ai_tools:
+        for label in ["old", "post-failure", "new"]:
+            write_text(root / f"{label}-ai-tool-runner.ahr", f"{label} output\n")
+            log_pair(root, f"{label}-ai-tool-runner")
+        write_json(root / "old-ai-tool-runner.manifest.json", {"payload_root": OLD_ROOT})
+        write_json(root / "post-failure-ai-tool-runner.manifest.json", {"payload_root": OLD_ROOT})
+        write_json(root / "new-ai-tool-runner.manifest.json", {"payload_root": NEW_ROOT})
+        for label in [
+            "old-ai-tool-runner-before-failed-upgrade",
+            "old-ai-tool-runner-after-failed-upgrade",
+            "old-ai-tool-runner-after-repair",
+            "post-failure-ai-tool-runner-before-repair",
+            "post-failure-ai-tool-runner-after-repair",
+        ]:
+            write_text(root / f"{label}.proc-exe.txt", f"{OLD_ROOT}/bin/ah\n")
+        write_text(root / "new-ai-tool-runner-after-repair.proc-exe.txt", f"{NEW_ROOT}/bin/ah\n")
+        write_text(root / "old-codex.ready", f"tool=codex\nversion={VERSION_N}\nruntime_root={OLD_ROOT}\n")
+        write_text(root / "post-failure-codex.ready", f"tool=codex\nversion={VERSION_N}\nruntime_root={OLD_ROOT}\n")
+        write_text(root / "new-codex.ready", f"tool=codex\nversion={VERSION_N_PLUS_ONE}\nruntime_root={NEW_ROOT}\n")
+        for label in [
+            "old-codex-before-failed-upgrade",
+            "old-codex-after-failed-upgrade",
+            "old-codex-after-repair",
+            "post-failure-codex-before-repair",
+            "post-failure-codex-after-repair",
+        ]:
+            write_text(root / f"{label}.cmdline.txt", f"{OLD_ROOT}/bin/codex\n")
+        write_text(root / "new-codex-after-repair.cmdline.txt", f"{NEW_ROOT}/bin/codex\n")
+        for label, runtime_root in [
+            ("codex-direct-n", OLD_ROOT),
+            ("codex-direct-after-failed-upgrade", OLD_ROOT),
+            ("codex-direct-after-repair", NEW_ROOT),
+        ]:
+            write_text(root / f"{label}.stdout.log", f"tool=codex\nruntime_root={runtime_root}\n")
+            write_text(root / f"{label}.stderr.log", "")
+    else:
+        for label in ["old", "post-failure", "new"]:
+            write_text(root / f"{label}.ahr", f"{label} output\n")
+            log_pair(root, f"{label}-runner")
+        write_json(root / "old-runner.manifest.json", {"payload_root": OLD_ROOT})
+        write_json(root / "post-failure-runner.manifest.json", {"payload_root": OLD_ROOT})
+        write_json(root / "new-runner.manifest.json", {"payload_root": NEW_ROOT})
+        for label in [
+            "old-runner-before-failed-upgrade",
+            "old-runner-after-failed-upgrade",
+            "old-runner-after-repair",
+            "post-failure-runner-before-repair",
+            "post-failure-runner-after-repair",
+        ]:
+            write_text(root / f"{label}.proc-exe.txt", f"{OLD_ROOT}/bin/ah\n")
+        write_text(root / "new-runner-after-repair.proc-exe.txt", f"{NEW_ROOT}/bin/ah\n")
     if family == "pacman":
         for rel in [
             "agent-harbor-cli-n.INSTALL",
@@ -258,11 +379,19 @@ def write_common_proof(root: Path, family: str) -> None:
             "agent-harbor-cli-n-plus-one.pkg-files.txt",
         ]:
             write_text(root / rel, f"{rel}\n")
-    write_json(root / "assertions.json", base_assertions(family))
+        if ai_tools:
+            for rel in [
+                "agent-harbor-ai-tools-n.INSTALL",
+                "agent-harbor-ai-tools-n-plus-one.INSTALL",
+                "agent-harbor-ai-tools-n.pkg-files.txt",
+                "agent-harbor-ai-tools-n-plus-one.pkg-files.txt",
+            ]:
+                write_text(root / rel, f"{rel}\n")
+    write_json(root / "assertions.json", base_assertions(family, ai_tools))
 
 
-def write_family_proof(root: Path, family: str) -> None:
-    write_common_proof(root, family)
+def write_family_proof(root: Path, family: str, ai_tools: bool = False) -> None:
+    write_common_proof(root, family, ai_tools)
     if family == "deb":
         for label in [
             "apt-update",
@@ -290,7 +419,8 @@ def write_family_proof(root: Path, family: str) -> None:
         ]:
             log_pair(root, label)
         write_text(root / "dnf-upgrade-fault.status", "1\n")
-        write_text(root / "rpm-upgrade-fault.expected-error-lines.log", "after successor daemon takeover\ndaemon rollback succeeded\n")
+        rpm_error_lines = "rpm-ai-tools-upgrade-fault.expected-error-lines.log" if ai_tools else "rpm-upgrade-fault.expected-error-lines.log"
+        write_text(root / rpm_error_lines, "after successor daemon takeover\ndaemon rollback succeeded\n")
         write_text(root / "rpm-fault-transaction-result.txt", "scriptlet failure\n")
         write_text(root / "rpm-recorded-n-plus-one-after-fault.txt", "true\n")
     elif family == "apk":
@@ -326,7 +456,8 @@ def write_family_proof(root: Path, family: str) -> None:
         ]:
             log_pair(root, label)
         write_text(root / "pacman-upgrade-fault.status", "0\n")
-        write_text(root / "pacman-upgrade-fault.expected-error-lines.log", "after successor daemon takeover\ndaemon rollback succeeded\n")
+        pacman_error_lines = "pacman-ai-tools-upgrade-fault.expected-error-lines.log" if ai_tools else "pacman-upgrade-fault.expected-error-lines.log"
+        write_text(root / pacman_error_lines, "after successor daemon takeover\ndaemon rollback succeeded\n")
         write_text(root / "pacman-fault-transaction-result.txt", "scriptlet failure\n")
         write_text(root / "pacman-recorded-n-plus-one-after-fault.txt", "true\n")
         write_text(root / "pacman-scriptlet-env-probe-install.env", "PATH=/usr/bin\n")
@@ -344,7 +475,7 @@ def make_matrix_fixture(name: str, targets: list[str] | None = None) -> Path:
     for target in selected:
         family = FAMILY_BY_TARGET[target]
         proof_dir = matrix_dir / "proofs" / target
-        write_family_proof(proof_dir, family)
+        write_family_proof(proof_dir, family, target in AI_TOOLS_TARGETS)
         log_path = matrix_dir / "subtests" / f"{target}.log"
         write_text(log_path, f"target={target}\nevidence: {proof_dir}\n")
         records.append({"target": target, "status": "passed", "exit_status": 0, "log_path": str(log_path), "evidence_dir": str(proof_dir)})
@@ -492,10 +623,16 @@ wrong_assertions = wrong_matrix / "proofs" / TARGETS[0] / "assertions.json"
 wrong_payload = read_json(wrong_assertions)
 wrong_payload["post_takeover_fault_restored_daemon_from_new_n_process"] = False
 write_json(wrong_assertions, wrong_payload)
+wrong_ai_matrix = make_matrix_fixture("wrong-ai-matrix")
+wrong_ai_assertions = wrong_ai_matrix / "proofs" / TARGETS[4] / "assertions.json"
+wrong_ai_payload = read_json(wrong_ai_assertions)
+wrong_ai_payload["n_plus_one_activation_root_contains_ai_tools"] = False
+write_json(wrong_ai_assertions, wrong_ai_payload)
 
 run_gate_case("gate-good", good_matrix, 0)
 run_gate_case("gate-missing-proof", missing_matrix, 1)
 run_gate_case("gate-wrong-proof", wrong_matrix, 1)
+run_gate_case("gate-wrong-ai-proof", wrong_ai_matrix, 1)
 run_command_plan_case()
 run_matrix_failure_case()
 
@@ -507,6 +644,7 @@ payload = {
         "gate_accepts_complete_fixture": any(case["case"] == "gate-good" and case["status"] == 0 for case in case_records),
         "gate_fails_missing_fixture": any(case["case"] == "gate-missing-proof" and case["status"] != 0 for case in case_records),
         "gate_fails_wrong_fixture": any(case["case"] == "gate-wrong-proof" and case["status"] != 0 for case in case_records),
+        "gate_fails_wrong_ai_tools_fixture": any(case["case"] == "gate-wrong-ai-proof" and case["status"] != 0 for case in case_records),
         "matrix_command_override_ignored_without_self_test": any(case["case"] == "matrix-command-plan" and case["status"] == 0 for case in case_records),
         "matrix_failure_exports_compact_failed_evidence": any(case["case"] == "matrix-failing" and case["status"] == 47 for case in case_records),
     },
