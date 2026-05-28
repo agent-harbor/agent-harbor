@@ -523,6 +523,12 @@ test-native-linux-deb-upgrade:
 test-native-linux-deb-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-rollback-upgrade-test.sh
 
+# Run the Docker-backed DEB/apt post-takeover publication-failure rollback proof.
+test-native-linux-deb-post-takeover-rollback-upgrade:
+    AH_DEB_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication \
+    AH_DEB_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=native-linux-deb-post-takeover-rollback-upgrade \
+    ./tests/native-linux-package-upgrade/run-deb-rollback-upgrade-test.sh
+
 # Run the Docker-backed DEB package-manager upgrade proof for native AI tools.
 test-native-linux-deb-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-ai-tools-upgrade-test.sh

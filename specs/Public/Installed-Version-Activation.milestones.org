@@ -934,6 +934,10 @@
       description: Builds real `agent-harbor-fs` and `agent-harbor-cli` DEB packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable Nix binaries; installs N with apt in an Ubuntu or Debian Docker guest; starts a real packaged daemon and a long-running packaged `ah agent record` runner from N; injects `AH_DAEMON_UPGRADE_FAULT=before-adoption` into an apt N+1 upgrade and requires the package-manager attempt to fail or leave configuration incomplete; verifies current metadata, daemon PID, the old runner, and a new post-failure `/usr/bin/ah` runner all remain on N; clears the fault and repairs through `dpkg --configure -a`; verifies current metadata advances to N+1, daemon handoff occurs, old N runners remain live, new runners use N+1, and cleanup refuses N until old runners exit.
       status: completed
       evidence: `just test-native-linux-deb-rollback-upgrade` added on 2026-05-27. The target writes evidence under `target/test-logs/native-linux-deb-rollback-upgrade/<run-id>/`, including package build logs, apt/dpkg logs, faulted apt status, `dpkg --audit` output before and after repair, current metadata snapshots before failure, after failure, and after repair, daemon PID evidence, runner manifests, `/proc/<pid>/exe` captures, live-reference snapshots, cleanup refusal/success logs, and `assertions.json`. This is DEB/apt only and does not claim RPM/dnf, APK, Pacman, AI-tools rollback, AppImage rollback, Incus/VM, macOS, Windows, real-adapter package-manager sessions, or full release-gate coverage.
+    - test_name: container_native_linux_deb_post_takeover_rollback_upgrade_restores_previous_daemon
+      description: Builds real `agent-harbor-fs` and `agent-harbor-cli` DEB packages at versions N and N+1 with production nFPM manifests, scripts, launchers, and portable Nix binaries; installs N with apt in an Ubuntu or Debian Docker guest; starts a real packaged daemon and a long-running packaged `ah agent record` runner from N; injects `AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication` into an apt N+1 upgrade and requires the package-manager attempt to fail or leave configuration incomplete after successor daemon takeover but before current metadata publication; verifies current metadata remains on N, the old runner remains live, activation logs mention post-takeover failure and daemon rollback success, and the daemon is restored to N from a new live process whose executable is under the N installed-version root; clears the fault and repairs through `dpkg --configure -a` and `apt-get install -f`; verifies current metadata advances to N+1, daemon handoff occurs, old N runners remain live, new runners use N+1, and cleanup refuses N until old runners exit.
+      status: completed
+      evidence: `just test-native-linux-deb-post-takeover-rollback-upgrade` added on 2026-05-28. The target writes evidence under `target/test-logs/native-linux-deb-post-takeover-rollback-upgrade/<run-id>/`, including package build logs, apt/dpkg logs, fault mode in `versions.txt`, faulted apt status, post-takeover activation error lines, `dpkg --audit` output before and after repair, current metadata snapshots before failure, after failure, and after repair, daemon PID evidence, `/proc/<pid>/exe` captures for the restored N daemon and N+1 daemon after repair, runner manifests, live-reference snapshots, cleanup refusal/success logs, and `assertions.json`. This is DEB/apt package-manager post-takeover publication-failure rollback only and does not claim RPM/dnf, APK/apk, Pacman, AI-tools rollback, AppImage rollback, Incus/VM, macOS, Windows, real-adapter package-manager sessions, broader package-manager/container/VM rollback coverage, or full release-gate coverage.
     - test_name: container_native_linux_deb_ai_tools_rollback_upgrade_preserves_installed_version
       description: Builds real `agent-harbor-fs`, `agent-harbor-cli`, and `agent-harbor-ai-tools` DEB packages at versions N and N+1 with production nFPM manifests, scripts, launchers, real portable core Nix binaries, and deterministic shell payload fixtures for `codex`, `codex-acp`, and `claude-code-acp`; installs N with apt in an Ubuntu or Debian Docker guest; starts a real packaged daemon and a long-running packaged `ah agent record` runner whose child is `/usr/bin/codex --hold ...` from N; injects `AH_DAEMON_UPGRADE_FAULT=before-adoption` into an apt N+1 upgrade and requires the package-manager attempt to fail or leave configuration incomplete; records actual dpkg configure ordering across `agent-harbor-fs`, `agent-harbor-cli`, and `agent-harbor-ai-tools`; verifies current metadata, daemon PID, the old codex child, the old runner, a new post-failure `/usr/bin/codex` invocation, and a new post-failure AI-tool runner all remain on N; clears the fault and repairs through `dpkg --configure -a`; verifies current metadata advances to N+1, daemon handoff occurs, N+1 contains all AI tools, old N AI-tool runners remain live, new `codex` launches and runners use N+1, and cleanup refuses N until old AI-tool runners exit.
       status: completed
@@ -1254,7 +1258,8 @@
     and broader package-manager/container/VM rollback coverage remain
     outstanding before M6 and M7 release gates can be marked complete. The
     post-takeover publication failure injection is complete only for
-    Linux-local public activation, not for package-manager, container, VM, or
+    Linux-local public activation and the DEB/apt Docker package-manager proof,
+    not for RPM/dnf, APK/apk, Pacman, AI-tools package-manager, Incus, VM, or
     non-Linux coverage.
 
     The eighth implemented M6 slice is the Linux-local mocked-LLM real ACP
@@ -1292,8 +1297,35 @@
     This rollback proof is deliberately DEB/apt-only. It does not claim
     RPM/dnf, APK, Pacman, AI-tools rollback, AppImage rollback, Incus or VM restore
     behavior, macOS, Windows, real-adapter package-manager sessions,
-    package-manager post-takeover publication failure injection, broader
-    package-manager/container/VM rollback coverage, or full release gates.
+    package-manager post-takeover publication failure injection outside
+    DEB/apt, broader package-manager/container/VM rollback coverage, or full
+    release gates.
+
+    A focused follow-on DEB/apt package-manager slice adds the
+    post-takeover publication-failure rollback proof. `just
+    test-native-linux-deb-post-takeover-rollback-upgrade` reuses the DEB
+    package-manager rollback harness with
+    `AH_DEB_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication`,
+    builds real N and N+1 DEB packages, installs N with apt in Docker, and
+    attempts the N+1 apt upgrade with
+    `AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication` inherited
+    by the package maintainer script. The fault fires after the N+1 successor
+    daemon takes over but before current metadata publication. The proof
+    requires the apt attempt to fail or leave package configuration incomplete,
+    verifies current metadata remains on N, verifies the old runner survives,
+    verifies the daemon is restored to version N from a new live process whose
+    executable is under N, and requires activation error logs to mention both
+    the post-takeover failure and daemon rollback success. It then clears the
+    fault and repairs through `dpkg --configure -a` and `apt-get install -f`,
+    verifies current metadata advances to N+1, daemon handoff occurs, old N
+    runners remain live, new runners use N+1, and cleanup refuses N until old
+    runners exit.
+
+    This post-takeover rollback proof is deliberately DEB/apt-only. It does
+    not claim RPM/dnf, APK/apk, Pacman, AI-tools rollback, AppImage rollback,
+    Incus or VM restore behavior, macOS, Windows, real-adapter package-manager
+    sessions, broader package-manager/container/VM rollback coverage, or full
+    release gates.
 
     The tenth implemented M6 slice is the RPM/dnf package-manager rollback
     fault-injection proof. `just test-native-linux-rpm-rollback-upgrade` builds
