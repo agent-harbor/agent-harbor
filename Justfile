@@ -567,6 +567,12 @@ test-native-linux-apk-upgrade:
 test-native-linux-apk-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-apk-rollback-upgrade-test.sh
 
+# Run the Docker-backed APK/apk post-takeover publication-failure rollback proof.
+test-native-linux-apk-post-takeover-rollback-upgrade:
+    AH_APK_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication \
+    AH_APK_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=native-linux-apk-post-takeover-rollback-upgrade \
+    ./tests/native-linux-package-upgrade/run-apk-rollback-upgrade-test.sh
+
 # Run the Docker-backed APK package-manager upgrade proof for native AI tools.
 test-native-linux-apk-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-apk-ai-tools-upgrade-test.sh
