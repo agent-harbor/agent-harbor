@@ -761,6 +761,15 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    assert_all_present(
+        "Package/prepared log hygiene Just target",
+        &justfile,
+        &[
+            "test-package-test-log-hygiene:",
+            "run-package-test-log-hygiene-test.sh",
+        ],
+        &log,
+    );
     let linux_package_activation_gate_design = read_repo(
         "tests/package-activation-gate/Linux-Package-Activation-Gate-Test-Design.md",
         &log,
@@ -785,6 +794,33 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "VM restore executors and VM package workloads",
             "macOS or Windows package upgrade workloads",
             "full cross-platform release-gate orchestration",
+        ],
+        &log,
+    );
+    let package_test_log_hygiene_design = read_repo(
+        "tests/package-test-log-hygiene/Package-Test-Log-Hygiene-Test-Design.md",
+        &log,
+    );
+    assert_all_present(
+        "Package/prepared log hygiene design",
+        &package_test_log_hygiene_design,
+        &[
+            "source-contract check covers",
+            "completed Linux-verifiable slices",
+            "`target/test-logs/<test-name>/<run-id>`",
+            "The `<test-name>` evidence namespace is not reused",
+            "failure trap or equivalent `on_exit` path",
+            "Failure output prints an `evidence:` line",
+            "Failure output reports log paths with byte sizes",
+            "Successful output is compact",
+            "Machine-readable evidence is produced",
+            "structured source contract",
+            "Passing output is short and includes the evidence path",
+            "Failing output includes the evidence path and log file sizes",
+            "does not dump full log contents inline",
+            "`just test-linux-package-activation-gate-self-test`",
+            "`just test-prepared-guest-lease-maintenance`",
+            "must not run the native package matrix",
         ],
         &log,
     );
@@ -1102,6 +1138,54 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "Linux package-activation coverage gate must mention `{term}`; description={:?}; evidence={:?}; {}",
             linux_package_activation_gate.description,
             linux_package_activation_gate.evidence,
+            log.failure_hint()
+        );
+    }
+
+    let package_log_hygiene = m6_verifications
+        .get("package_prepared_log_hygiene_gate_enforces_per_test_evidence_and_concise_failures")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the package/prepared log-hygiene gate separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        package_log_hygiene.status,
+        "completed",
+        "Package/prepared log-hygiene gate must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-package-test-log-hygiene`",
+        "`tests/package-test-log-hygiene/Package-Test-Log-Hygiene-Test-Design.md`",
+        "source contracts and runtime behavior",
+        "without running slow native package matrices",
+        "`target/test-logs/<test-name>/<run-id>`",
+        "failure traps or equivalent `on_exit` paths",
+        "failure `evidence:` lines",
+        "log path byte-size summaries",
+        "compact success output",
+        "machine-readable summary/assertion JSON",
+        "controlled passing/failing runtime fixtures",
+        "`just test-linux-package-activation-gate-self-test`",
+        "`just test-prepared-guest-lease-maintenance`",
+        "source-contracts.json",
+        "`assertions.json`",
+        "does not claim the full host-side package harness",
+        "Incus package-manager workloads",
+        "VM/macOS/Windows package workloads",
+        "full M6/M7 release gates",
+    ] {
+        assert!(
+            package_log_hygiene.description.contains(term)
+                || package_log_hygiene
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Package/prepared log-hygiene gate must mention `{term}`; description={:?}; evidence={:?}; {}",
+            package_log_hygiene.description,
+            package_log_hygiene.evidence,
             log.failure_hint()
         );
     }
@@ -1553,6 +1637,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "- [ ] Integrate the lease helper with the full host-side package-upgrade harness and backend cleanup/restore executors.",
             "- [X] Add the Linux-verifiable operator stale-lease maintenance runbook proof with evidence-gated stale/quarantine clearing.",
             "- [X] Add separate fast local package contract tests and slow container/VM release-gate tests.",
+            "- [X] Add per-test log files and concise failure summaries for completed Linux-verifiable package/prepared harness slices.",
+            "- [ ] Export per-guest evidence directories and compact host-side failure summaries from the full host-side package-upgrade harness.",
             "- [X] Gate developer convenience runs by host capability while keeping release-gate container/VM jobs mandatory.",
         ],
         &log,
@@ -1582,9 +1668,19 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "release-mode fail-closed validation and developer-mode capability-aware non-release summaries",
             "Incus package-manager workloads",
             "VM package workloads",
+            "The log-hygiene gate satisfies the per-test log file and concise",
+            "slow native package matrices",
+            "Docker base-image builders",
+            "AppImage bundler",
+            "QEMU/libvirt VM restore executors",
             "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage auto-update, broader package-manager/container/VM rollback coverage, or full release gates",
         ],
         &log,
+    );
+    assert!(
+        !m6.contains("- [ ] Add per-test log files and concise failure summaries."),
+        "M6 must not leave the package/prepared log-hygiene slice listed as unchecked after the gate was added; {}",
+        log.failure_hint()
     );
     assert!(
         !m6.contains("- [ ] Implement actual Incus image/snapshot restore and cleanup executors."),

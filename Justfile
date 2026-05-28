@@ -647,6 +647,10 @@ test-linux-package-activation-gate *args:
 test-linux-package-activation-gate-self-test:
     @./tests/package-activation-gate/run-linux-package-activation-gate.sh --self-test
 
+# Run the Linux-verifiable package/prepared harness log hygiene gate.
+test-package-test-log-hygiene:
+    @./tests/package-test-log-hygiene/run-package-test-log-hygiene-test.sh
+
 # Run the Linux-only AppImage side-by-side activation proof.
 test-appimage-linux-upgrade:
     @./tests/appimage-linux-upgrade/run-appimage-upgrade-test.sh

@@ -1,0 +1,126 @@
+# Package Test Log Hygiene Test Design
+
+## Goal
+
+Add a Linux-verifiable gate for the completed uninterrupted-upgrade package
+and prepared-guest test harness slices that prevents verbose inline logs from
+returning to host output. The gate closes the M6 checklist item for per-test
+log files and concise failure summaries without claiming the full host-side
+package harness, Incus package workloads, VM restore executors, macOS,
+Windows, AppImage auto-update, or full release gates.
+
+The gate is intentionally about evidence hygiene, not package behavior. It
+does not rerun slow package matrices, Docker base-image builds, AppImage
+bundling, Incus lifecycle tests, or package-manager upgrade workloads.
+
+## Scope
+
+The source-contract check covers the Just-facing package/prepared test
+entrypoints that represent completed Linux-verifiable slices:
+
+- Native Linux package upgrade, rollback, matrix, prepared-matrix, base-image,
+  and evidence-gate entrypoints under `tests/native-linux-package-upgrade/`.
+- Portable tarball and portable/AppImage evidence-gate entrypoints under
+  `tests/portable-linux-upgrade/`.
+- AppImage upgrade and rollback entrypoints under
+  `tests/appimage-linux-upgrade/`.
+- Prepared guest lease, lease-maintenance, capability, Docker lifecycle, Incus
+  lifecycle, and Incus snapshot recipe entrypoints.
+- The Linux package-activation coverage gate.
+
+Helper CLIs such as `with-prepared-guest-lease.sh` and
+`prepared-guest-lease-maintenance.sh` are not standalone per-test harnesses;
+they are exercised through their Just-facing tests and are expected to write
+action-level machine-readable evidence inside the caller's evidence directory.
+
+## Source Contract
+
+For every scoped harness entrypoint, the gate validates the script with
+`bash -n` and then extracts a structured source contract:
+
+- A unique evidence directory is rooted at
+  `target/test-logs/<test-name>/<run-id>`.
+- The `<test-name>` evidence namespace is not reused by another scoped
+  entrypoint.
+- The run id is generated from UTC time plus the current PID, or is an explicit
+  test-only override that falls back to that shape.
+- A failure trap or equivalent `on_exit` path is installed.
+- Failure output prints an `evidence:` line.
+- Failure output reports log paths with byte sizes using `find ... -printf` or
+  explicit `wc -c` size reporting.
+- Successful output is compact: a pass/prepared line plus an `evidence:` line,
+  with optional summary/env-file pointers instead of log contents.
+- Machine-readable evidence is produced by the entrypoint or its paired guest
+  driver: `assertions.json`, `*-summary.json`, `images.json`,
+  `prepare-record.json`, `validation-summary.json`, or action JSON/JSONL files
+  as appropriate for that slice.
+
+This is stricter than checking for a few literal strings. The validator records
+one contract object per script, verifies path/run-id shape, classifies success
+and failure reporting, checks paired guest drivers where host scripts delegate
+assertion JSON to a guest, and writes a JSON summary of the source analysis.
+
+## Runtime Fixture Contract
+
+The gate creates controlled passing and failing fixture harnesses in its own
+temporary evidence directory and validates observed behavior:
+
+- Passing output is short and includes the evidence path.
+- Failing output includes the evidence path and log file sizes.
+- Failing output does not dump full log contents inline.
+- The evidence directory contains full logs and both JSON assertion and summary
+  files.
+
+The fixture intentionally writes a high-entropy large log line that would make
+an inline dump obvious. The gate fails if that marker appears in captured
+stdout or stderr.
+
+## Real Lightweight Targets
+
+The gate also runs two real lightweight targets and validates their observed
+output and artifacts:
+
+- `just test-linux-package-activation-gate-self-test`
+- `just test-prepared-guest-lease-maintenance`
+
+For each target, the gate captures stdout/stderr into its own logs, parses the
+reported `evidence:` directory, checks output line and byte limits, and verifies
+the expected machine-readable evidence file exists and reports `passed`.
+
+These targets are deliberately lightweight. The gate must not run the native
+package matrix, rollback matrix, Docker base-image builders, AppImage bundler,
+Incus lifecycle proof, or slow evidence-bundle producers.
+
+## Evidence
+
+`just test-package-test-log-hygiene` writes:
+
+- `host.log` with gate progress.
+- `source-contracts.json` with one record per scoped harness entrypoint.
+- Fixture stdout/stderr logs and fixture evidence directories.
+- Real-target stdout/stderr logs.
+- `assertions.json` summarizing fixture, source, and real-target checks.
+
+On success, host output stays compact:
+
+```text
+package_test_log_hygiene passed
+evidence: target/test-logs/package-test-log-hygiene/<run-id>
+real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance
+```
+
+On failure, the gate prints the evidence directory plus file paths and byte
+sizes. Full logs remain in evidence files.
+
+## Non-Goals
+
+This gate does not claim:
+
+- Full host-side package-upgrade harness completion.
+- Incus package-manager upgrade or rollback workloads.
+- QEMU/libvirt VM package workloads or restore executors.
+- macOS or Windows package workloads.
+- AppImage auto-update behavior.
+- Non-Docker portable/AppImage platform coverage.
+- Broader package-manager/container/VM rollback fault-injection coverage.
+- Full M6 or M7 release-gate orchestration.

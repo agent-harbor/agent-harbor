@@ -1471,5 +1471,6 @@ if failures:
 log("prepared guest capability inventory contract passed")
 PY
 
+trap - EXIT
 printf 'prepared_guest_capabilities passed\n'
 printf 'evidence: %s\n' "$EVIDENCE_DIR"
