@@ -14,10 +14,48 @@ use axum::{
 use http_body_util::BodyExt;
 use serde_json::json;
 use sqlx::Row;
-use std::sync::Arc;
+use std::{
+    fs::{File, metadata},
+    io::Write,
+    path::PathBuf,
+    sync::Arc,
+};
 use tower::ServiceExt; // for `oneshot` and `ready`
 
 const TEST_ADMIN_TOKEN: &str = "test-admin-token";
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ah-admin-api-{name}-{}.log", uuid::Uuid::new_v4()));
+        let file = File::create(&path).expect("create test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let bytes = metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "test log available at {} ({} bytes)",
+                self.path.display(),
+                bytes
+            );
+        }
+    }
+}
 
 /// Helper to create a test app with in-memory database.
 async fn create_test_app() -> (Router, Database) {
@@ -82,6 +120,153 @@ async fn seed_test_api_key(db: &Database, tenant_id: &str) -> String {
 async fn assert_admin_request_rejected(app: &Router, request: Request<Body>) {
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+async fn json_response(
+    app: &Router,
+    request: Request<Body>,
+    log: &mut TestLog,
+) -> serde_json::Value {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body_text = String::from_utf8_lossy(&body);
+    log.record(format!("response status={status} body={body_text}"));
+    assert!(
+        status.is_success(),
+        "expected success, got {status}: {body_text}"
+    );
+    serde_json::from_slice(&body).unwrap()
+}
+
+// =============================================================================
+// Test: Admin Sensitive Operations Audit Trail
+// =============================================================================
+
+/// Test that sensitive admin mutations create redacted audit entries.
+///
+/// Verifies:
+/// - Tenant, quota, API-key creation, API-key revocation, and tenant deletion
+///   are visible through the audit-log API.
+/// - Audit entries include a stable actor token identifier.
+/// - The admin bearer token, one-time plaintext API key, and stored Argon2 hash
+///   are not exposed in audit-log responses.
+#[tokio::test]
+async fn test_admin_sensitive_operations_emit_redacted_audit_events() {
+    let mut log = TestLog::new("sensitive-operation-audit");
+    let (app, _db) = create_test_app().await;
+
+    let create_tenant_req = admin_request()
+        .method("POST")
+        .uri("/admin/tenants")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "name": "Sensitive Audit Tenant",
+                "slug": "sensitive-audit-tenant"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let tenant = json_response(&app, create_tenant_req, &mut log).await;
+    let tenant_id = tenant["id"].as_str().unwrap();
+
+    let quota_req = admin_request()
+        .method("PUT")
+        .uri(format!("/admin/tenants/{tenant_id}/quotas"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "max_requests_per_day": 42,
+                "max_storage_bytes": 4096
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let _ = json_response(&app, quota_req, &mut log).await;
+
+    let create_key_req = admin_request()
+        .method("POST")
+        .uri(format!("/admin/tenants/{tenant_id}/api-keys"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "description": "regression key"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let key_response = json_response(&app, create_key_req, &mut log).await;
+    let key_id = key_response["id"].as_str().unwrap();
+    let plaintext_key = key_response["key"].as_str().unwrap();
+
+    let revoke_key_req = admin_request()
+        .method("DELETE")
+        .uri(format!("/admin/tenants/{tenant_id}/api-keys/{key_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let revoke_response = app.clone().oneshot(revoke_key_req).await.unwrap();
+    log.record(format!("revoke status={}", revoke_response.status()));
+    assert_eq!(revoke_response.status(), StatusCode::NO_CONTENT);
+
+    let delete_tenant_req = admin_request()
+        .method("DELETE")
+        .uri(format!("/admin/tenants/{tenant_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let delete_response = app.clone().oneshot(delete_tenant_req).await.unwrap();
+    log.record(format!("delete status={}", delete_response.status()));
+    assert_eq!(delete_response.status(), StatusCode::NO_CONTENT);
+
+    let audit_req = admin_request()
+        .method("GET")
+        .uri(format!(
+            "/admin/audit-logs?tenant_id={tenant_id}&event_type=api_access&limit=20&offset=0"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let audit_response = json_response(&app, audit_req, &mut log).await;
+    let serialized_audit = serde_json::to_string(&audit_response).unwrap();
+
+    assert!(
+        !serialized_audit.contains(TEST_ADMIN_TOKEN),
+        "audit response must not expose the admin bearer token"
+    );
+    assert!(
+        !serialized_audit.contains(plaintext_key),
+        "audit response must not expose the one-time plaintext API key"
+    );
+    assert!(
+        !serialized_audit.contains("$argon2id$") && !serialized_audit.contains("key_hash"),
+        "audit response must not expose stored API-key hashes"
+    );
+
+    let entries = audit_response["entries"].as_array().unwrap();
+    let operations = entries
+        .iter()
+        .filter_map(|entry| entry["operation"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    for operation in [
+        "create_tenant",
+        "update_quotas",
+        "create_api_key",
+        "revoke_api_key",
+        "delete_tenant",
+    ] {
+        assert!(
+            operations.contains(operation),
+            "missing audit event for {operation}; entries={entries:?}"
+        );
+    }
+
+    for entry in entries {
+        let actor_token_id = entry["details"]["actor_token_id"].as_str().unwrap_or_default();
+        assert!(
+            actor_token_id.starts_with("admin-token:"),
+            "audit event must identify the admin actor by token fingerprint: {entry:?}"
+        );
+        assert_ne!(actor_token_id, TEST_ADMIN_TOKEN);
+    }
 }
 
 // =============================================================================

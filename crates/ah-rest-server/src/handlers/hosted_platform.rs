@@ -186,18 +186,18 @@ pub async fn hosted_webui_access_middleware(
         return next.run(req).await;
     }
 
-    let Some(host) = request_host(req.headers()) else {
-        return next.run(req).await;
-    };
-    let Some(host_kind) = hosted_app_host_kind(&host) else {
-        return next.run(req).await;
-    };
-
     let path = req.uri().path().to_string();
     let is_admin_path = is_admin_hosted_webui_path(&path);
     if !is_admin_path && is_public_hosted_webui_path(&path) {
         return next.run(req).await;
     }
+
+    let Some(host) = request_host(req.headers()) else {
+        return unrecognized_host_response(req.method(), req.headers(), &path);
+    };
+    let Some(host_kind) = hosted_app_host_kind(&host) else {
+        return unrecognized_host_response(req.method(), req.headers(), &path);
+    };
 
     if path.starts_with("/api/v1/") {
         return json_unauthorized("Missing hosted browser session cookie");
@@ -915,6 +915,22 @@ fn json_forbidden(message: &str) -> Response {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .expect("valid forbidden response")
+}
+
+fn unrecognized_host_response(method: &Method, headers: &HeaderMap, path: &str) -> Response {
+    if path.starts_with("/api/v1/") || !is_browser_navigation(method, headers) {
+        return json_unauthorized("Hosted app host is not configured");
+    }
+
+    let body = json!({
+        "error": "not_found",
+        "message": "hosted browser entrypoint is not configured for this host",
+    });
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("valid not-found response")
 }
 
 fn redirect_response(location: String) -> Response {

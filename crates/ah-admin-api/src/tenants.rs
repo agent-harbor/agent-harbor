@@ -6,13 +6,17 @@
 //! This module provides REST API endpoints for managing tenants in the
 //! multi-tenant system. All operations require admin role authentication.
 
-use crate::models::{
-    CreateTenantRequest, ErrorResponse, PaginationQuery, TenantListResponse, TenantResponse,
-    TenantStatus, UpdateTenantRequest,
+use crate::{
+    audit::record_admin_audit_event,
+    auth::AdminActor,
+    models::{
+        CreateTenantRequest, ErrorResponse, PaginationQuery, TenantListResponse, TenantResponse,
+        TenantStatus, UpdateTenantRequest,
+    },
 };
 use ah_local_db::{Database, TenantId};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -221,6 +225,7 @@ pub async fn get_tenant(
 )]
 pub async fn create_tenant(
     State(state): State<Arc<AdminApiState>>,
+    Extension(actor): Extension<AdminActor>,
     Json(request): Json<CreateTenantRequest>,
 ) -> Result<Response, AdminApiError> {
     // Validate request
@@ -266,6 +271,16 @@ pub async fn create_tenant(
 
     info!("Created tenant {} ({})", tenant_id, request.slug);
 
+    record_admin_audit_event(
+        &state,
+        &tenant_id,
+        &actor,
+        "create_tenant",
+        format!("admin:tenant:{}", tenant_id),
+        serde_json::json!({}),
+    )
+    .await?;
+
     // Return created tenant
     let tenant = TenantResponse {
         id: tenant_id,
@@ -306,6 +321,7 @@ pub async fn create_tenant(
 )]
 pub async fn update_tenant(
     State(state): State<Arc<AdminApiState>>,
+    Extension(actor): Extension<AdminActor>,
     Path(id): Path<String>,
     Json(request): Json<UpdateTenantRequest>,
 ) -> Result<Json<TenantResponse>, AdminApiError> {
@@ -330,20 +346,24 @@ pub async fn update_tenant(
     // Build UPDATE query dynamically based on provided fields
     let mut updates = Vec::new();
     let mut query_params: Vec<String> = Vec::new();
+    let mut audit_fields = Vec::new();
 
     if let Some(name) = &request.name {
         updates.push("name = ?");
         query_params.push(name.clone());
+        audit_fields.push("name");
     }
 
     if let Some(status) = &request.status {
         updates.push("status = ?");
         query_params.push(status.to_string());
+        audit_fields.push("status");
     }
 
     if let Some(settings) = &request.settings {
         updates.push("settings = ?");
         query_params.push(serde_json::to_string(settings)?);
+        audit_fields.push("settings");
     }
 
     if updates.is_empty() {
@@ -365,6 +385,16 @@ pub async fn update_tenant(
     query.execute(state.db.pool()).await?;
 
     info!("Updated tenant {}", id);
+
+    record_admin_audit_event(
+        &state,
+        &id,
+        &actor,
+        "update_tenant",
+        format!("admin:tenant:{}", id),
+        serde_json::json!({ "updated_fields": audit_fields }),
+    )
+    .await?;
 
     // Fetch and return updated tenant
     let row = sqlx::query(
@@ -418,6 +448,7 @@ pub async fn update_tenant(
 )]
 pub async fn delete_tenant(
     State(state): State<Arc<AdminApiState>>,
+    Extension(actor): Extension<AdminActor>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AdminApiError> {
     // Validate UUID format
@@ -450,6 +481,16 @@ pub async fn delete_tenant(
         .await?;
 
     info!("Soft-deleted tenant {}", id);
+
+    record_admin_audit_event(
+        &state,
+        &id,
+        &actor,
+        "delete_tenant",
+        format!("admin:tenant:{}", id),
+        serde_json::json!({}),
+    )
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

@@ -988,6 +988,23 @@ impl DatabaseSessionStore {
         Ok(TenantContext::new(tenant_id))
     }
 
+    async fn tenant_context_for_session_record(
+        &self,
+        session_id: &str,
+        session: Option<&InternalSession>,
+    ) -> anyhow::Result<TenantContext> {
+        if let Some(tenant_id) = session.and_then(|session| session.session.tenant_id.as_deref()) {
+            return Self::tenant_context(tenant_id);
+        }
+
+        let tenant_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
+
+        match tenant_id {
+            Some(tenant_id) => Self::tenant_context(&tenant_id),
+            None => Ok(TenantContext::default()),
+        }
+    }
+
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
         let (event_kind, tool_id) = classify_event_for_timing(&event);
         tracing::debug!(
@@ -1401,6 +1418,8 @@ impl SessionStore for DatabaseSessionStore {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()> {
+        let tenant = self.tenant_context_for_session_record(session_id, Some(session)).await?;
+
         // Update the in-memory cache
         let previous_status = {
             let mut sessions = self.sessions.write().await;
@@ -1411,7 +1430,6 @@ impl SessionStore for DatabaseSessionStore {
 
         let record = Self::internal_session_to_record(session);
         {
-            let tenant = ah_local_db::TenantContext::default();
             let session_store = DbSessionStore::new(self.db.pool(), &tenant);
             let mut record = record;
             if let Some(existing) = session_store.get(session_id).await? {
@@ -1472,7 +1490,18 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
-        let tenant = ah_local_db::TenantContext::default();
+        let removed_session = self.sessions.write().await.remove(session_id);
+        self.broadcasters.write().await.remove(session_id);
+        self.events.write().await.remove(session_id);
+        self.observed_timelines.write().await.remove(session_id);
+        self.parent_registry
+            .write()
+            .await
+            .retain(|child_id, parent_id| child_id != session_id && parent_id != session_id);
+
+        let tenant = self
+            .tenant_context_for_session_record(session_id, removed_session.as_ref())
+            .await?;
         let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         session_store.delete(session_id).await?;
         Ok(())
@@ -1705,7 +1734,46 @@ mod tests {
     use super::*;
     use ah_core::EventStoragePolicy;
     use ah_local_db::Database;
-    use std::path::Path;
+    use std::{
+        fs::{File, metadata},
+        io::Write,
+        path::{Path, PathBuf},
+    };
+
+    struct TestLog {
+        path: PathBuf,
+        file: File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> anyhow::Result<Self> {
+            let path = std::env::temp_dir().join(format!(
+                "ah-rest-models-{name}-{}.log",
+                uuid::Uuid::new_v4()
+            ));
+            let file = File::create(&path)?;
+            Ok(Self { path, file })
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) -> anyhow::Result<()> {
+            writeln!(self.file, "{}", message.as_ref())?;
+            Ok(())
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let bytes = metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    bytes
+                );
+            }
+        }
+    }
 
     fn test_request(parent_session_id: Option<String>) -> CreateTaskRequest {
         CreateTaskRequest {
@@ -1802,6 +1870,45 @@ mod tests {
                 SessionStatus::Running,
                 SessionStatus::Completed
             ]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_delete_session_removes_cached_tenant_session() -> anyhow::Result<()> {
+        let mut log = TestLog::new("delete-session-removes-cached-tenant-session")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let tenant_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+
+        let mut request = test_request(None);
+        request.tenant_id = Some(tenant_id.to_string());
+        let session_id = store.create_session(&request).await?.pop().expect("session id");
+        log.record(format!("created tenant session {session_id}"))?;
+
+        let cached = store.get_session(&session_id).await?.expect("session should be cached");
+        assert_eq!(cached.session.tenant_id.as_deref(), Some(tenant_id));
+
+        let tenant_ctx = TenantContext::new(TenantId::new(tenant_id)?);
+        let db_session_store = DbSessionStore::new(db.pool(), &tenant_ctx);
+        let mut record = DatabaseSessionStore::internal_session_to_record(&cached);
+        record.workspace_path = Some(cached.session.workspace.mount_path.clone());
+        db_session_store.insert(&record).await?;
+        assert!(
+            store.get_session_for_tenant(&session_id, tenant_id, false).await?.is_some(),
+            "tenant should be able to read the session before deletion"
+        );
+
+        store.delete_session(&session_id).await?;
+
+        assert!(
+            store.get_session_for_tenant(&session_id, tenant_id, false).await?.is_none(),
+            "deleted tenant session must not remain reachable from the in-memory cache"
+        );
+        assert!(
+            db_session_store.get(&session_id).await?.is_none(),
+            "deleted tenant session must not remain in tenant-scoped DB rows"
         );
 
         Ok(())

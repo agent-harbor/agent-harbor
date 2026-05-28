@@ -7,15 +7,19 @@
 //! tenant API keys. Keys are generated with 256-bit entropy and hashed
 //! using Argon2 before storage for security.
 
-use crate::models::{ApiKeyListResponse, CreateApiKeyRequest, CreateApiKeyResponse};
 use crate::tenants::{AdminApiError, AdminApiState};
+use crate::{
+    audit::record_admin_audit_event,
+    auth::AdminActor,
+    models::{ApiKeyListResponse, CreateApiKeyRequest, CreateApiKeyResponse},
+};
 use ah_local_db::TenantId;
 use argon2::{
     Argon2,
     password_hash::{PasswordHasher, SaltString, rand_core::OsRng},
 };
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
@@ -173,6 +177,7 @@ pub async fn list_api_keys(
 )]
 pub async fn create_api_key(
     State(state): State<Arc<AdminApiState>>,
+    Extension(actor): Extension<AdminActor>,
     Path(id): Path<String>,
     Json(request): Json<CreateApiKeyRequest>,
 ) -> Result<impl IntoResponse, AdminApiError> {
@@ -230,6 +235,16 @@ pub async fn create_api_key(
 
     info!("Created API key {} for tenant {}", key_id, id);
 
+    record_admin_audit_event(
+        &state,
+        &id,
+        &actor,
+        "create_api_key",
+        format!("admin:tenant:{}:api_key:{}", id, key_id),
+        serde_json::json!({ "api_key_id": key_id.clone() }),
+    )
+    .await?;
+
     // Return the plaintext key (ONLY time it's shown!)
     let response = CreateApiKeyResponse {
         id: key_id,
@@ -267,6 +282,7 @@ pub async fn create_api_key(
 )]
 pub async fn revoke_api_key(
     State(state): State<Arc<AdminApiState>>,
+    Extension(actor): Extension<AdminActor>,
     Path((id, key_id)): Path<(String, String)>,
 ) -> Result<StatusCode, AdminApiError> {
     // Validate UUID format
@@ -306,6 +322,16 @@ pub async fn revoke_api_key(
         .await?;
 
     info!("Revoked API key {} for tenant {}", key_id, id);
+
+    record_admin_audit_event(
+        &state,
+        &id,
+        &actor,
+        "revoke_api_key",
+        format!("admin:tenant:{}:api_key:{}", id, key_id),
+        serde_json::json!({ "api_key_id": key_id }),
+    )
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

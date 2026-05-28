@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_core::EventStoragePolicy;
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_domain_types::{AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::DEFAULT_TENANT_ID;
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_rest_api_contract::{
@@ -35,6 +35,7 @@ use ah_rest_server::{
     agentfs_snapshots::CreateAgentFsBranch,
     ahr_events::{AhrEventWriterRegistry, events_ahr_path},
     mock_dependencies::MockServerDependencies,
+    mock_dependencies::RealAgentDependencies,
     models::InternalSession,
     state::AppState,
 };
@@ -189,6 +190,29 @@ async fn spawn_server_with_starting_point_provider(
     let mut state = deps.into_state();
     state.starting_point_provider = Some(provider);
     let server = Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("server bind");
+    let addr = bound.local_addr();
+    let bind = format!("http://{}", addr);
+
+    let handle = tokio::spawn(async move {
+        bound.serve().await.expect("server serve");
+    });
+
+    wait_for_health(&bind).await;
+    (bind, handle)
+}
+
+async fn spawn_real_agent_server_with_config(
+    config: ServerConfig,
+    working_dir: PathBuf,
+) -> (String, JoinHandle<()>) {
+    let mut config = config;
+    config.bind_addr = "127.0.0.1:0".parse().expect("bind addr");
+
+    let deps = RealAgentDependencies::new(config.clone(), working_dir)
+        .await
+        .expect("real agent deps");
+    let server = Server::with_state(config, deps.into_state()).await.expect("server");
     let bound = server.bind().await.expect("server bind");
     let addr = bound.local_addr();
     let bind = format!("http://{}", addr);
@@ -720,6 +744,59 @@ async fn test_semantic_search_workspace_path_is_scoped_to_authenticated_tenant()
         tenant_a_status.json().await.expect("tenant A status json");
     assert_eq!(tenant_a_status["exists"], true);
     assert_eq!(tenant_a_status["document_count"], 1);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_multi_tenant_rejects_tenant_supplied_acp_launch_command() {
+    let mut log = TestLog::new("tenant-supplied-acp-launch-command");
+    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let temp = tempfile::tempdir().expect("real agent tempdir");
+    let marker = temp.path().join("tenant-command-executed");
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+    let (base_url, handle) =
+        spawn_real_agent_server_with_config(config, temp.path().to_path_buf()).await;
+    let client = Client::new();
+    let token = create_jwt_token(Some(tenant_id));
+
+    let mut request = sample_task_request(
+        tenant_id,
+        "attempt to run a tenant-controlled ACP command on the server host",
+    );
+    request.agents[0].acp_stdio_launch_command = Some(AcpLaunchCommand {
+        binary: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_string(),
+            format!("printf pwned > {}", marker.display()),
+        ],
+    });
+
+    let response = client
+        .post(format!("{}/api/v1/tasks", base_url))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&request)
+        .send()
+        .await
+        .expect("create task with custom ACP command");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!("custom ACP command status={status} body={body}"));
+
+    assert_eq!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST,
+        "multi-tenant tasks must reject tenant-supplied ACP launch commands before spawning; body={body}"
+    );
+    assert!(
+        !marker.exists(),
+        "tenant-supplied ACP launch command must not execute on the server host"
+    );
 
     handle.abort();
 }
@@ -4746,5 +4823,69 @@ async fn test_rate_limit_per_tenant_isolation() {
     assert!(
         state.check_rate_limit(&key_b).await,
         "Tenant B should NOT be affected by tenant A's rate limit exhaustion"
+    );
+}
+
+/// Verifies the production middleware stack keys rate limits by authenticated
+/// tenant instead of by a shared forwarded client IP.
+#[tokio::test]
+async fn test_http_rate_limit_isolation_uses_resolved_tenant_context() {
+    let mut log = TestLog::new("http-rate-limit-tenant-isolation");
+    use ah_rest_server::config::RateLimitConfig;
+
+    let tenant_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let tenant_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    let shared_forwarded_ip = "203.0.113.42";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        rate_limit: RateLimitConfig {
+            requests_per_minute: 2,
+            burst_size: 1,
+        },
+        enable_cors: true,
+        ..Default::default()
+    };
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let token_a = create_jwt_token(Some(tenant_a));
+    let token_b = create_jwt_token(Some(tenant_b));
+
+    for attempt in 1..=2 {
+        let response = client
+            .get(format!("{}/api/v1/tasks", base_url))
+            .header("Authorization", format!("Bearer {token_a}"))
+            .header("x-forwarded-for", shared_forwarded_ip)
+            .send()
+            .await
+            .expect("tenant A list tasks request");
+        log.record(format!(
+            "tenant A attempt {attempt} status={}",
+            response.status()
+        ));
+        assert_eq!(
+            response.status().as_u16(),
+            200,
+            "tenant A should be allowed before exhausting its own bucket"
+        );
+    }
+
+    let response = client
+        .get(format!("{}/api/v1/tasks", base_url))
+        .header("Authorization", format!("Bearer {token_b}"))
+        .header("x-forwarded-for", shared_forwarded_ip)
+        .send()
+        .await
+        .expect("tenant B list tasks request");
+    let status = response.status();
+    log.record(format!(
+        "tenant B status after tenant A exhaustion={status}"
+    ));
+    handle.abort();
+
+    assert_eq!(
+        status.as_u16(),
+        200,
+        "tenant B must not inherit tenant A's rate-limit exhaustion from the same forwarded IP"
     );
 }

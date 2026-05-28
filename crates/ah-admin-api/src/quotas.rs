@@ -6,11 +6,15 @@
 //! This module provides endpoints for managing tenant resource quotas.
 //! Quotas control limits like max requests per day, storage, concurrent sessions, etc.
 
-use crate::models::{QuotasRequest, QuotasResponse};
 use crate::tenants::{AdminApiError, AdminApiState};
+use crate::{
+    audit::record_admin_audit_event,
+    auth::AdminActor,
+    models::{QuotasRequest, QuotasResponse},
+};
 use ah_local_db::TenantId;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
 };
 use sqlx::Row;
@@ -108,6 +112,7 @@ pub async fn get_quotas(
 )]
 pub async fn update_quotas(
     State(state): State<Arc<AdminApiState>>,
+    Extension(actor): Extension<AdminActor>,
     Path(id): Path<String>,
     Json(request): Json<QuotasRequest>,
 ) -> Result<Json<QuotasResponse>, AdminApiError> {
@@ -133,11 +138,13 @@ pub async fn update_quotas(
         settings_str.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
 
     // Update quota fields
+    let mut audit_fields = Vec::new();
     if let Some(max_requests) = request.max_requests_per_day {
         settings.insert(
             "max_requests_per_day".to_string(),
             serde_json::Value::Number(max_requests.into()),
         );
+        audit_fields.push("max_requests_per_day");
     }
 
     if let Some(max_storage) = request.max_storage_bytes {
@@ -145,6 +152,7 @@ pub async fn update_quotas(
             "max_storage_bytes".to_string(),
             serde_json::Value::Number(max_storage.into()),
         );
+        audit_fields.push("max_storage_bytes");
     }
 
     if let Some(max_sessions) = request.max_concurrent_sessions {
@@ -152,6 +160,7 @@ pub async fn update_quotas(
             "max_concurrent_sessions".to_string(),
             serde_json::Value::Number(max_sessions.into()),
         );
+        audit_fields.push("max_concurrent_sessions");
     }
 
     if let Some(max_execs) = request.max_executors {
@@ -159,6 +168,7 @@ pub async fn update_quotas(
             "max_executors".to_string(),
             serde_json::Value::Number(max_execs.into()),
         );
+        audit_fields.push("max_executors");
     }
 
     let settings_json = serde_json::to_string(&settings)?;
@@ -173,6 +183,16 @@ pub async fn update_quotas(
         .await?;
 
     info!("Updated quotas for tenant {}", id);
+
+    record_admin_audit_event(
+        &state,
+        &id,
+        &actor,
+        "update_quotas",
+        format!("admin:tenant:{}:quotas", id),
+        serde_json::json!({ "updated_fields": audit_fields }),
+    )
+    .await?;
 
     // Return updated quotas
     let quotas = QuotasResponse {

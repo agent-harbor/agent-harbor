@@ -507,6 +507,50 @@ async fn hosted_current_user_requires_session_and_reports_non_admin_role() {
 
 #[tokio::test]
 #[serial(hosted_env)]
+async fn hosted_unrecognized_host_cannot_fetch_protected_webui_shell() {
+    let mut log = TestLog::new("hosted-unrecognized-host-webui-boundary");
+    let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;
+    let client = Client::builder().redirect(Policy::none()).build().expect("redirectless client");
+
+    for path in ["/admin", "/portal"] {
+        let response = client
+            .get(format!("{base_url}{path}"))
+            .header(header::HOST, "attacker.example.test")
+            .header(header::ACCEPT, "text/html")
+            .send()
+            .await
+            .unwrap_or_else(|err| panic!("unrecognized host request {path}: {err}"));
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = response
+            .text()
+            .await
+            .unwrap_or_else(|err| panic!("unrecognized host body {path}: {err}"));
+        log.record(format!(
+            "unrecognized host path {path} status: {status}, content-type: {content_type}, body: {body}"
+        ));
+
+        assert!(
+            matches!(status, StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND)
+                || status.is_redirection(),
+            "unrecognized hosted app host must not receive protected shell for {path}, got {status} with body {body}"
+        );
+        assert!(
+            !body.contains("hosted app shell"),
+            "unrecognized hosted app host must not receive protected WebUI shell for {path}"
+        );
+    }
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(hosted_env)]
 async fn hosted_non_admin_session_cannot_fetch_admin_webui_shell() {
     let mut log = TestLog::new("hosted-non-admin-admin-webui-boundary");
     let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;

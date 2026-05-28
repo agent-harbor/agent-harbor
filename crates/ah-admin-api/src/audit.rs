@@ -7,8 +7,12 @@
 //! and pagination. Audit logs track security-relevant events like filesystem
 //! access decisions, API calls, and administrative actions.
 
+use crate::auth::AdminActor;
 use crate::models::{AuditLogEntry, AuditLogQuery, AuditLogResponse};
 use crate::tenants::{AdminApiError, AdminApiState};
+use ah_local_db::{
+    AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, TenantContext, TenantId,
+};
 use axum::{
     Json,
     extract::{Query, State},
@@ -17,6 +21,58 @@ use sqlx::Row;
 use std::sync::Arc;
 use tracing::info;
 use validator::Validate;
+
+/// Persist a redacted audit event for a sensitive admin API operation.
+///
+/// The details object intentionally records a stable admin token fingerprint
+/// rather than the bearer token itself. Callers should pass only identifiers and
+/// field names needed for traceability, not secrets, hashes, descriptions, or
+/// customer-provided free-form values.
+pub async fn record_admin_audit_event(
+    state: &AdminApiState,
+    tenant_id: &str,
+    actor: &AdminActor,
+    operation: &str,
+    resource_path: String,
+    extra_details: serde_json::Value,
+) -> Result<(), AdminApiError> {
+    let tenant_ctx = TenantContext::new(TenantId::new(tenant_id)?);
+    let store = AuditEventStore::new(state.db.pool(), &tenant_ctx);
+
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "actor_token_id".to_string(),
+        serde_json::Value::String(actor.token_id().to_string()),
+    );
+    details.insert(
+        "operation".to_string(),
+        serde_json::Value::String(operation.to_string()),
+    );
+    details.insert(
+        "tenant_id".to_string(),
+        serde_json::Value::String(tenant_id.to_string()),
+    );
+
+    if let serde_json::Value::Object(extra) = extra_details {
+        details.extend(extra);
+    }
+
+    store
+        .create(&CreateAuditEventParams {
+            session_id: None,
+            timestamp: chrono::Utc::now().timestamp(),
+            event_type: AuditEventType::ApiAccess,
+            path: resource_path,
+            operation: FsOperation::Other(operation.to_string()),
+            pid: 0,
+            allowed: true,
+            reason: None,
+            details: Some(serde_json::Value::Object(details)),
+        })
+        .await?;
+
+    Ok(())
+}
 
 /// Query audit logs with filtering.
 ///

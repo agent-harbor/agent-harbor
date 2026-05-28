@@ -218,9 +218,11 @@ pub async fn create_task(
         tracing::debug!("Request body does NOT contain acpStdioLaunchCommand");
     }
     let request: CreateTaskRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
-        tracing::error!(error = %e, body = %body_str.chars().take(500).collect::<String>(), "Failed to deserialize CreateTaskRequest");
+        tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
         ServerError::BadRequest(format!("Invalid request body: {e}"))
     })?;
+    reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
+
     // Debug: log agent details for E2E test debugging
     for (i, agent) in request.agents.iter().enumerate() {
         tracing::debug!(
@@ -228,8 +230,6 @@ pub async fn create_task(
             software = ?agent.agent.software,
             model = %agent.model,
             has_acp_cmd = agent.acp_stdio_launch_command.is_some(),
-            acp_cmd = ?agent.acp_stdio_launch_command,
-            agent_json = %serde_json::to_string(agent).unwrap_or_default(),
             "Task request agent config"
         );
     }
@@ -856,6 +856,25 @@ pub async fn create_task(
         executive_summary: None,
         elapsed_ms: None,
     }))
+}
+
+fn reject_tenant_supplied_acp_launch_commands(
+    request: &CreateTaskRequest,
+    deployment_mode: DeploymentMode,
+) -> ServerResult<()> {
+    if !matches!(deployment_mode, DeploymentMode::MultiTenant) {
+        return Ok(());
+    }
+
+    if request.agents.iter().any(|agent| agent.acp_stdio_launch_command.is_some()) {
+        tracing::warn!("Rejected tenant-supplied ACP stdio launch command in multi-tenant mode");
+        return Err(ServerError::BadRequest(
+            "Tenant-supplied ACP stdio launch commands are not allowed in multi-tenant mode"
+                .to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 /// Create a new long-horizon task - STUB

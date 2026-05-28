@@ -720,6 +720,26 @@ impl<'a> SessionStore<'a> {
         Self { pool, tenant }
     }
 
+    /// Look up the tenant that owns a session ID without returning session data.
+    ///
+    /// This is intended for already-authorized lifecycle cleanup paths that need
+    /// to evict or delete an opaque session handle after the tenant-scoped
+    /// authorization check has happened at the API boundary.
+    pub async fn tenant_id_for_session(
+        pool: &AnyPool,
+        session_id: &str,
+    ) -> crate::Result<Option<String>> {
+        let tenant_id = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT tenant_id FROM sessions WHERE id = ?
+            "#,
+        )
+        .bind(session_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(tenant_id)
+    }
+
     /// Insert a new session record.
     ///
     /// The session is automatically assigned to the tenant from the TenantContext.

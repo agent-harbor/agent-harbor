@@ -61,6 +61,7 @@ regex = "1.10"
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 
 # SQL database
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "postgres"] }

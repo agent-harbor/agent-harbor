@@ -15,14 +15,32 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use sha2::{Digest, Sha256};
 
 /// Environment variable containing comma-separated admin bearer tokens.
 pub const ADMIN_BEARER_TOKENS_ENV: &str = "ADMIN_API_BEARER_TOKENS";
 
 /// Configured admin bearer tokens.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct AdminAuthConfig {
     bearer_tokens: Vec<String>,
+}
+
+/// Authenticated admin actor attached to requests after bearer-token validation.
+///
+/// The ID is a stable fingerprint of the accepted bearer token. It lets audit
+/// logs identify which configured credential performed an action without
+/// storing or returning the credential itself.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminActor {
+    token_id: String,
+}
+
+impl AdminActor {
+    /// Stable non-secret identifier for the accepted admin bearer token.
+    pub fn token_id(&self) -> &str {
+        &self.token_id
+    }
 }
 
 impl AdminAuthConfig {
@@ -75,26 +93,27 @@ impl AdminAuthConfig {
         }
     }
 
-    fn validates_authorization_header(&self, value: Option<&HeaderValue>) -> bool {
-        let Some(value) = value else {
-            return false;
-        };
+    fn actor_for_authorization_header(&self, value: Option<&HeaderValue>) -> Option<AdminActor> {
+        let value = value?;
 
         let Ok(value) = value.to_str() else {
-            return false;
+            return None;
         };
 
-        let Some(provided_token) = value.strip_prefix("Bearer ") else {
-            return false;
-        };
+        let provided_token = value.strip_prefix("Bearer ")?;
 
         if provided_token.is_empty() {
-            return false;
+            return None;
         }
 
-        self.bearer_tokens.iter().any(|expected_token| {
-            constant_time_compare(expected_token.as_bytes(), provided_token.as_bytes())
-        })
+        self.bearer_tokens
+            .iter()
+            .find(|expected_token| {
+                constant_time_compare(expected_token.as_bytes(), provided_token.as_bytes())
+            })
+            .map(|expected_token| AdminActor {
+                token_id: admin_token_id(expected_token),
+            })
     }
 }
 
@@ -111,10 +130,13 @@ pub enum AdminAuthConfigError {
 /// Axum middleware that rejects requests without valid admin bearer auth.
 pub async fn require_admin_auth(
     State(config): State<AdminAuthConfig>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
-    if config.validates_authorization_header(req.headers().get(header::AUTHORIZATION)) {
+    if let Some(actor) =
+        config.actor_for_authorization_header(req.headers().get(header::AUTHORIZATION))
+    {
+        req.extensions_mut().insert(actor);
         next.run(req).await
     } else {
         unauthorized_response()
@@ -129,6 +151,12 @@ fn unauthorized_response() -> Response {
     });
 
     (StatusCode::UNAUTHORIZED, body).into_response()
+}
+
+fn admin_token_id(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    let encoded = hex::encode(digest);
+    format!("admin-token:{}", &encoded[..16])
 }
 
 /// Constant-time comparison of two byte slices.
@@ -167,23 +195,31 @@ mod tests {
     fn bearer_token_validation_requires_exact_match() {
         let config = AdminAuthConfig::new(["admin-token"]).unwrap();
 
+        let actor = config
+            .actor_for_authorization_header(Some(&HeaderValue::from_static("Bearer admin-token")))
+            .expect("valid bearer token returns admin actor");
+        assert!(actor.token_id().starts_with("admin-token:"));
+        assert_eq!(actor.token_id(), admin_token_id("admin-token"));
+        assert!(config.actor_for_authorization_header(None).is_none());
         assert!(
-            config.validates_authorization_header(Some(&HeaderValue::from_static(
-                "Bearer admin-token"
-            )))
-        );
-        assert!(!config.validates_authorization_header(None));
-        assert!(
-            !config.validates_authorization_header(Some(&HeaderValue::from_static(
-                "Bearer wrong-token"
-            )))
+            config
+                .actor_for_authorization_header(Some(&HeaderValue::from_static(
+                    "Bearer wrong-token"
+                )))
+                .is_none()
         );
         assert!(
-            !config.validates_authorization_header(Some(&HeaderValue::from_static(
-                "Basic admin-token"
-            )))
+            config
+                .actor_for_authorization_header(Some(&HeaderValue::from_static(
+                    "Basic admin-token"
+                )))
+                .is_none()
         );
-        assert!(!config.validates_authorization_header(Some(&HeaderValue::from_static("Bearer"))));
+        assert!(
+            config
+                .actor_for_authorization_header(Some(&HeaderValue::from_static("Bearer")))
+                .is_none()
+        );
     }
 
     #[test]
@@ -191,10 +227,20 @@ mod tests {
         let config = AdminAuthConfig::deny_all();
 
         assert!(
-            !config.validates_authorization_header(Some(&HeaderValue::from_static(
-                "Bearer admin-token"
-            )))
+            config
+                .actor_for_authorization_header(Some(&HeaderValue::from_static(
+                    "Bearer admin-token"
+                )))
+                .is_none()
         );
+    }
+
+    #[test]
+    fn token_fingerprint_is_stable_and_does_not_expose_secret() {
+        let token_id = admin_token_id("admin-token");
+        assert!(token_id.starts_with("admin-token:"));
+        assert_eq!(token_id.len(), "admin-token:".len() + 16);
+        assert_ne!(token_id, "admin-token");
     }
 
     #[test]

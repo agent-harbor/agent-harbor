@@ -114,21 +114,16 @@ impl Server {
         };
 
         // Build middleware stack
-        // NOTE: Tenant middleware must run AFTER authentication layers and request ID.
-        // The order is: request ID -> tracing -> compression -> rate limiting -> CORS -> tenant
+        // NOTE: Tenant middleware must run before rate limiting so authenticated
+        // multi-tenant requests are bucketed by TenantContext instead of by a
+        // shared proxy/client IP. CORS remains before tenant resolution so
+        // browser preflights are handled before auth requirements.
+        // The order is: request ID -> tracing -> compression -> CORS -> tenant -> rate limiting -> SDK auth.
         let middleware_stack = ServiceBuilder::new()
             .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
             .layer(PropagateRequestIdLayer::x_request_id())
             .layer(TraceLayer::new_for_http())
             .layer(CompressionLayer::new())
-            .layer(from_fn({
-                let rate_limit_state =
-                    std::sync::Arc::new(RateLimitState::new(config.rate_limit.clone()));
-                move |req, next| {
-                    let state = std::sync::Arc::clone(&rate_limit_state);
-                    rate_limit_middleware(state, req, next)
-                }
-            }))
             .layer({
                 if config.enable_cors {
                     CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)
@@ -157,6 +152,14 @@ impl Server {
                 create_tenant_layer(tenant_config),
                 tenant_middleware,
             ))
+            .layer(from_fn({
+                let rate_limit_state =
+                    std::sync::Arc::new(RateLimitState::new(config.rate_limit.clone()));
+                move |req, next| {
+                    let state = std::sync::Arc::clone(&rate_limit_state);
+                    rate_limit_middleware(state, req, next)
+                }
+            }))
             // SDK auth middleware: when an AhSdkToken is present, validate its
             // task scope and reject any endpoint outside the SDK allowlist.
             .layer(axum::middleware::from_fn_with_state(
