@@ -1650,9 +1650,10 @@
 *** Deliverables
     - [X] Document operator-visible upgrade events and failure handling.
     - [X] Document cleanup and forced-uninstall behavior for every package family.
-    - [X] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.
+    - [X] Add fixture-backed release-gate policy checks that fail when a package family lacks passing container-backed, VM-backed, or disposable-host-backed activation evidence.
     - [X] Update user-facing installation and upgrade docs.
-    - [X] Run the full repository validation suite.
+    - [X] Run the full repository validation suite for the reviewed change set.
+    - [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed evidence for every release package family.
 
 *** Verification
     - test_name: verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint
@@ -1670,6 +1671,10 @@
     - test_name: verify_all_package_activation_gates_green
       description: Verifies every release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, and cleanup coverage.
       status: pending
+    - test_name: verify_installed_version_milestones_do_not_overclaim_completion
+      description: Verifies only M0 and M1 are completed, completed milestones have no unchecked tasks or pending verification entries, M2/M3/M6 remain in progress, M4/M5/M7 remain planned, and M7 keeps the production package-family activation gate pending until real release evidence is present.
+      evidence: `just test-rust-package ah-status-lint --test installed_version_activation_docs` passed on 2026-05-28 for this focused milestone status-consistency audit.
+      status: completed
     - test_name: just test-rust
       description: Runs the complete Rust test suite in the configured Nix dev shell.
       evidence: Review commit `347fad1957487499f87cd65aaef4a4ea0bf2dded` passed `just test-rust` on 2026-05-28 with nextest reporting 13470 passed, 67 skipped, and 2 leaky tests while exiting successfully. This is repository validation evidence only; it does not claim the pending package-family activation release gate, macOS, Windows, VM, disposable-host, or full cross-platform package coverage is complete.
@@ -1704,4 +1709,5 @@
     - [X] Run `just test-rust`.
     - [X] Run `just lint-rust`.
     - [X] Run `prek run`.
-    - [ ] Ensure every completed milestone has verified passing tests and correct status.
+    - [X] Audit completed milestone/status consistency for this 2026-05-28 Linux-verifiable documentation slice.
+    - [ ] Keep future completed milestones limited to slices with verified passing tests and no unchecked outstanding work.

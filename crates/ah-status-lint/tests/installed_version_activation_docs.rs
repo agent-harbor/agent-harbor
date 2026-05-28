@@ -2030,9 +2030,10 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             ":status: planned",
             "- [X] Document operator-visible upgrade events and failure handling.",
             "- [X] Document cleanup and forced-uninstall behavior for every package family.",
-            "- [X] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.",
+            "- [X] Add fixture-backed release-gate policy checks that fail when a package family lacks passing container-backed, VM-backed, or disposable-host-backed activation evidence.",
             "- [X] Update user-facing installation and upgrade docs.",
-            "- [X] Run the full repository validation suite.",
+            "- [X] Run the full repository validation suite for the reviewed change set.",
+            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed evidence for every release package family.",
         ],
         &log,
     );
@@ -2195,6 +2196,117 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
                 log.failure_hint()
             );
         }
+    }
+}
+
+#[test]
+fn verify_installed_version_milestones_do_not_overclaim_completion() {
+    let log = TestLog::new("verify_installed_version_milestones_do_not_overclaim_completion");
+    let milestones = read_repo(
+        "specs/Public/Installed-Version-Activation.milestones.org",
+        &log,
+    );
+
+    let expected_statuses = [
+        ("M0", "completed"),
+        ("M1", "completed"),
+        ("M2", "in_progress"),
+        ("M3", "in_progress"),
+        ("M4", "planned"),
+        ("M5", "planned"),
+        ("M6", "in_progress"),
+        ("M7", "planned"),
+    ];
+    for (milestone_id, expected_status) in expected_statuses {
+        let section = org_milestone_section(&milestones, milestone_id)
+            .unwrap_or_else(|| panic!("{milestone_id} must exist; {}", log.failure_hint()));
+        let status = milestone_status(section)
+            .unwrap_or_else(|| panic!("{milestone_id} must have :status:; {}", log.failure_hint()));
+        assert_eq!(
+            status,
+            expected_status,
+            "{milestone_id} status must not overclaim completion; {}",
+            log.failure_hint()
+        );
+
+        if status == "completed" {
+            assert!(
+                !section.contains("- [ ]"),
+                "{milestone_id} is completed but still has unchecked tasks or deliverables; {}",
+                log.failure_hint()
+            );
+            let incomplete_verifications: Vec<_> = parse_verification_entries(section)
+                .into_iter()
+                .filter(|(_, entry)| matches!(entry.status.as_str(), "" | "pending" | "failing"))
+                .map(|(name, entry)| format!("{name}:{}", entry.status))
+                .collect();
+            assert!(
+                incomplete_verifications.is_empty(),
+                "{milestone_id} is completed but has incomplete verification entries: {incomplete_verifications:?}; {}",
+                log.failure_hint()
+            );
+        }
+    }
+
+    let m7 = org_milestone_section(&milestones, "M7").expect("M7 must exist");
+    assert_all_present(
+        "M7 planned production gate split",
+        m7,
+        &[
+            ":status: planned",
+            "- [ ] Satisfy the production package-family activation release gate with passing container-backed, VM-backed, or disposable-host-backed evidence for every release package family.",
+            "- [ ] Keep `verify_all_package_activation_gates_green` pending until every release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, and cleanup evidence.",
+            "- [X] Audit completed milestone/status consistency for this 2026-05-28 Linux-verifiable documentation slice.",
+            "- [ ] Keep future completed milestones limited to slices with verified passing tests and no unchecked outstanding work.",
+        ],
+        &log,
+    );
+
+    let m7_verifications = parse_verification_entries(m7);
+    let release_gate = m7_verifications
+        .get("verify_all_package_activation_gates_green")
+        .unwrap_or_else(|| {
+            panic!(
+                "M7 must keep verify_all_package_activation_gates_green; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        release_gate.status,
+        "pending",
+        "M7 production package-family activation gate must remain pending until real release evidence is present; {}",
+        log.failure_hint()
+    );
+    let status_audit = m7_verifications
+        .get("verify_installed_version_milestones_do_not_overclaim_completion")
+        .unwrap_or_else(|| {
+            panic!(
+                "M7 must track this focused milestone status-consistency audit; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        status_audit.status,
+        "completed",
+        "The focused milestone status-consistency audit must be recorded as completed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "only M0 and M1 are completed",
+        "completed milestones have no unchecked tasks or pending verification entries",
+        "M2/M3/M6 remain in progress",
+        "M4/M5/M7 remain planned",
+        "M7 keeps the production package-family activation gate pending",
+        "`just test-rust-package ah-status-lint --test installed_version_activation_docs`",
+    ] {
+        assert!(
+            status_audit.description.contains(term)
+                || status_audit.evidence.as_ref().is_some_and(|evidence| evidence.contains(term)),
+            "M7 status-consistency audit must mention `{term}`; description={:?}; evidence={:?}; {}",
+            status_audit.description,
+            status_audit.evidence,
+            log.failure_hint()
+        );
     }
 }
 
@@ -2604,6 +2716,10 @@ fn org_milestone_section<'a>(content: &'a str, milestone_id: &str) -> Option<&'a
     let tail = &content[start..];
     let end = tail.find("\n** M").filter(|idx| *idx > 0).unwrap_or(tail.len());
     Some(&tail[..end])
+}
+
+fn milestone_status(section: &str) -> Option<&str> {
+    section.lines().find_map(|line| line.trim().strip_prefix(":status: "))
 }
 
 fn parse_verification_entries(section: &str) -> BTreeMap<&str, VerificationEntry> {
