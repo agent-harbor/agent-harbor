@@ -6,10 +6,10 @@
 //! `ah review` — Run automated review agents.
 //!
 //! Review execution uses the same foreground launcher path as `ah codex`,
-//! `ah claude`, and the other direct agent commands. Each reviewer is launched
-//! sequentially as a recorded `ah <agent>` session so progress is visible through
-//! the normal Agent Harbor recording/daemon path while fixes land in the current
-//! working copy.
+//! `ah claude`, and the other direct agent commands. In-place reviews run in
+//! the current checkout by default. Reviews that use an isolated workspace first
+//! prepare a workspace, then launch the reviewer with `--working-copy in-place`
+//! inside that prepared workspace so cleanup is explicit and auditable.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -65,6 +65,8 @@ pub enum ReviewCommand {
     Changes(ReviewChangesArgs),
     /// Review the current tracked codebase without assuming a diff.
     Codebase(ReviewCodebaseArgs),
+    /// Clean up reviewer workspaces recorded in a review run manifest.
+    Cleanup(ReviewCleanupArgs),
 }
 
 /// Review a git diff, commit, branch, or revision range.
@@ -95,6 +97,18 @@ pub struct ReviewCodebaseArgs {
 
     #[command(flatten)]
     pub common: ReviewCommonArgs,
+}
+
+/// Clean up reviewer workspaces recorded by a previous review run.
+#[derive(Args, Clone, Debug)]
+pub struct ReviewCleanupArgs {
+    /// Review run directory containing `parallel-reviewers.json`.
+    #[arg(value_name = "RUN_DIR")]
+    pub run_dir: PathBuf,
+
+    /// Print cleanup actions without running them.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Flags shared by `ah review changes` and `ah review codebase`.
@@ -221,21 +235,20 @@ pub struct ReviewCommonArgs {
     #[arg(long)]
     pub web: bool,
 
-    /// Run reviewers in parallel.
+    /// Maximum number of reviewer sessions to run concurrently.
     ///
-    /// Parallel review requires isolated workspaces and a multiplexer so each
-    /// reviewer can run in its own pane without editing the current checkout.
-    #[arg(long)]
-    pub parallel: bool,
+    /// Defaults to all reviewers when `--working-copy` selects isolation, and
+    /// to 1 for in-place review. Values above the reviewer count are capped.
+    #[arg(long, short = 'j', value_name = "N")]
+    pub jobs: Option<usize>,
 
-    /// Multiplexer to use for parallel review panes.
+    /// Multiplexer to use for concurrent review panes.
     #[arg(long, value_enum)]
     pub multiplexer: Option<crate::tui::TerminalMultiplexer>,
 
     /// Working copy mode for reviewer execution.
     ///
-    /// Defaults to in-place for sequential review and isolated for parallel
-    /// review. Parallel review rejects in-place mode.
+    /// Defaults to in-place.
     #[arg(long = "working-copy", value_enum)]
     pub working_copy: Option<WorkingCopyMode>,
 
@@ -251,6 +264,13 @@ pub struct ReviewCommonArgs {
     #[arg(long = "prompt-dir")]
     pub prompt_dir: Option<PathBuf>,
 
+    /// Leave prepared reviewer workspaces and temporary review branches behind.
+    ///
+    /// By default, workspaces prepared by `ah review` are cleaned after reviewer
+    /// completion. Use this for debugging a failed reviewer workspace.
+    #[arg(long = "keep-workspaces")]
+    pub keep_workspaces: bool,
+
     /// Print generated reviewer prompts to stdout.
     #[arg(long = "print-prompts")]
     pub print_prompts: bool,
@@ -262,8 +282,13 @@ pub struct ReviewCommonArgs {
 
 impl ReviewArgs {
     pub async fn run(self, ah_lib: &AhLib) -> anyhow::Result<()> {
-        let invocation = ReviewInvocation::from(self.command);
-        invocation.run(ah_lib).await
+        match self.command {
+            ReviewCommand::Cleanup(args) => cleanup_review_run(args).await,
+            command => {
+                let invocation = ReviewInvocation::from(command);
+                invocation.run(ah_lib).await
+            }
+        }
     }
 }
 
@@ -273,6 +298,15 @@ struct ReviewInvocation {
     target: Option<String>,
     paths: Vec<PathBuf>,
     common: ReviewCommonArgs,
+}
+
+struct PreparedReviewPlanRequest<'a> {
+    ah_lib: &'a AhLib,
+    subject: &'a ReviewSubject,
+    reviewers: &'a [String],
+    run_dir: &'a Path,
+    repo_root: &'a Path,
+    working_copy: WorkingCopyMode,
 }
 
 impl ReviewInvocation {
@@ -286,7 +320,7 @@ impl ReviewInvocation {
 
         let reviewers = resolve_reviewers(&self.common);
         validate_reviewers(&reviewers)?;
-        let working_copy = resolve_review_working_copy(&self.common)?;
+        let execution = resolve_review_execution(&self.common, reviewers.len())?;
         let run_dir = review_run_dir(&self.common, &repo_root);
         fs::create_dir_all(&run_dir)
             .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
@@ -294,27 +328,18 @@ impl ReviewInvocation {
         println!("Review scope: {}", subject.scope_label());
         println!("Review target:\n{}\n", subject.summary);
         println!(
-            "Running {} reviewer(s) {} via ah {}: {}",
+            "Running {} reviewer(s) with concurrency {} via ah {}: {}",
             reviewers.len(),
-            if self.common.parallel {
-                "in parallel"
-            } else {
-                "sequentially"
-            },
+            execution.concurrent_sessions,
             launcher_for_agent(self.common.agent)?.subcommand,
             reviewers.join(", ")
         );
         println!("Review artifacts: {}", run_dir.display());
 
-        if self.common.parallel && !self.common.dry_run {
+        if execution.uses_prepared_workspaces() && !self.common.dry_run {
             return self
-                .run_parallel_reviewers(
-                    ah_lib,
-                    &subject,
-                    &reviewers,
-                    &run_dir,
-                    &repo_root,
-                    working_copy,
+                .run_prepared_reviewers(
+                    ah_lib, &subject, &reviewers, &run_dir, &repo_root, execution,
                 )
                 .await;
         }
@@ -340,8 +365,30 @@ impl ReviewInvocation {
         if self.common.dry_run {
             println!("\n--- Dry Run ---");
             for run in &reviewer_runs {
-                let args =
-                    build_launcher_args(&self.common, &run.prompt_file, &repo_root, working_copy)?;
+                let dry_run_working_copy = if execution.uses_prepared_workspaces() {
+                    WorkingCopyMode::InPlace
+                } else {
+                    execution.working_copy
+                };
+                let dry_run_repo_root = if execution.uses_prepared_workspaces() {
+                    Path::new("<prepared-workspace>")
+                } else {
+                    &repo_root
+                };
+                if execution.uses_prepared_workspaces() {
+                    println!(
+                        "{} workspace: ah agent workspace prepare --json --cwd {} --working-copy {}",
+                        run.reviewer,
+                        repo_root.display(),
+                        execution.working_copy.as_str()
+                    );
+                }
+                let args = build_launcher_args(
+                    &self.common,
+                    &run.prompt_file,
+                    dry_run_repo_root,
+                    dry_run_working_copy,
+                )?;
                 println!("{}: {}", run.reviewer, format_command_for_display(&args));
                 println!("  prompt: {}", run.prompt_file.display());
                 println!("  report: {}", run.output_file.display());
@@ -350,7 +397,7 @@ impl ReviewInvocation {
         }
 
         for run in reviewer_runs {
-            self.run_single_reviewer(&run, &repo_root, working_copy).await?;
+            self.run_single_reviewer(&run, &repo_root, execution.working_copy).await?;
         }
 
         println!("All review agents completed with pass verdicts.");
@@ -455,36 +502,155 @@ impl ReviewInvocation {
         Ok(())
     }
 
-    async fn run_parallel_reviewers(
+    async fn run_prepared_reviewers(
         &self,
         ah_lib: &AhLib,
         subject: &ReviewSubject,
         reviewers: &[String],
         run_dir: &Path,
         repo_root: &Path,
-        working_copy: WorkingCopyMode,
+        execution: ReviewExecution,
     ) -> anyhow::Result<()> {
-        if matches!(working_copy, WorkingCopyMode::InPlace) {
-            anyhow::bail!(
-                "--parallel requires an isolated working copy; use --working-copy isolated, cow-overlay, or worktree"
-            );
-        }
-        let multiplexer = self.common.multiplexer.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("--parallel requires --multiplexer <auto|tmux|zellij|screen|ah>")
-        })?;
-
         let mut plans = Vec::new();
+        let build_result = self
+            .build_prepared_review_plans(
+                PreparedReviewPlanRequest {
+                    ah_lib,
+                    subject,
+                    reviewers,
+                    run_dir,
+                    repo_root,
+                    working_copy: execution.working_copy,
+                },
+                &mut plans,
+            )
+            .await;
+        if let Err(error) = build_result {
+            if let Err(cleanup_error) = cleanup_review_workspaces(
+                &review_cleanup_targets_from_plans(&plans),
+                repo_root,
+                self.common.keep_workspaces,
+                false,
+            )
+            .await
+            {
+                tracing::warn!(
+                    "failed to clean partially prepared review workspaces after build error: {cleanup_error:#}"
+                );
+            }
+            return Err(error);
+        }
+
+        let setup_result = (|| -> anyhow::Result<()> {
+            write_parallel_manifest(run_dir, &plans)?;
+            if self.common.print_prompts {
+                for plan in &plans {
+                    let prompt = fs::read_to_string(&plan.prompt_file).with_context(|| {
+                        format!("failed to read prompt {}", plan.prompt_file.display())
+                    })?;
+                    println!("\n--- BEGIN {} PROMPT ---\n", plan.reviewer);
+                    println!("{prompt}");
+                    println!("\n--- END {} PROMPT ---\n", plan.reviewer);
+                }
+            }
+            Ok(())
+        })();
+
+        let run_result = if let Err(error) = setup_result {
+            Err(error)
+        } else if execution.concurrent_sessions <= 1 {
+            run_prepared_reviewers_directly(&plans).await
+        } else {
+            let mux = build_review_multiplexer(self.common.multiplexer.as_ref())?;
+            let mut result = Ok(());
+            for chunk in plans.chunks(execution.concurrent_sessions) {
+                if let Err(error) =
+                    launch_parallel_review_panes(mux.as_ref(), run_dir, repo_root, chunk)
+                {
+                    result = Err(error);
+                    break;
+                }
+                if let Err(error) = wait_for_parallel_reviewers(chunk).await {
+                    result = Err(error);
+                    break;
+                }
+            }
+            result
+        };
+        let archive_result = archive_review_reports(&plans);
+        let cleanup_result = cleanup_review_workspaces(
+            &review_cleanup_targets_from_plans(&plans),
+            repo_root,
+            self.common.keep_workspaces,
+            false,
+        )
+        .await;
+
+        let mut final_error = run_result.err();
+        if let Err(error) = archive_result {
+            if final_error.is_none() {
+                final_error = Some(error);
+            } else {
+                tracing::warn!("failed to archive review reports after review failure: {error:#}");
+            }
+        }
+        if let Err(error) = cleanup_result {
+            if final_error.is_none() {
+                final_error = Some(error);
+            } else {
+                tracing::warn!(
+                    "failed to clean reviewer workspaces after review failure: {error:#}"
+                );
+            }
+        }
+        if let Some(error) = final_error {
+            return Err(error);
+        }
+
+        println!("All prepared review agents completed with pass verdicts.");
+        Ok(())
+    }
+
+    async fn build_prepared_review_plans(
+        &self,
+        request: PreparedReviewPlanRequest<'_>,
+        plans: &mut Vec<ParallelReviewerRun>,
+    ) -> anyhow::Result<()> {
+        let PreparedReviewPlanRequest {
+            ah_lib,
+            subject,
+            reviewers,
+            run_dir,
+            repo_root,
+            working_copy,
+        } = request;
         let run_id = run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("review");
+        let archive_prompt_dir = run_dir.join("prompts");
+        let archive_report_dir = run_dir.join("reports");
+        fs::create_dir_all(&archive_prompt_dir).with_context(|| {
+            format!(
+                "failed to create review prompt archive {}",
+                archive_prompt_dir.display()
+            )
+        })?;
+        fs::create_dir_all(&archive_report_dir).with_context(|| {
+            format!(
+                "failed to create review report archive {}",
+                archive_report_dir.display()
+            )
+        })?;
 
         for reviewer in reviewers {
             let workspace =
-                prepare_parallel_review_workspace(&self.common, repo_root, reviewer, working_copy)
-                    .await?;
-            let workspace_run_dir =
-                workspace.exec_path.join("target").join("ah-review").join(run_id);
+                prepare_review_workspace(&self.common, repo_root, reviewer, working_copy).await?;
+            let workspace_run_dir = if matches!(working_copy, WorkingCopyMode::InPlace) {
+                run_dir.to_path_buf()
+            } else {
+                workspace.exec_path.join("target").join("ah-review").join(run_id)
+            };
             fs::create_dir_all(workspace_run_dir.join("prompts")).with_context(|| {
                 format!(
-                    "failed to create parallel review dir {}",
+                    "failed to create review dir {}",
                     workspace_run_dir.display()
                 )
             })?;
@@ -503,6 +669,18 @@ impl ReviewInvocation {
             fs::write(&prompt_file, &prompt.body)
                 .with_context(|| format!("failed to write prompt {}", prompt_file.display()))?;
 
+            let archived_prompt_file = archive_prompt_dir.join(format!("{reviewer}.prompt.md"));
+            if archived_prompt_file != prompt_file {
+                fs::write(&archived_prompt_file, &prompt.body).with_context(|| {
+                    format!(
+                        "failed to archive prompt {}",
+                        archived_prompt_file.display()
+                    )
+                })?;
+            }
+
+            let archived_output_file =
+                archive_report_dir.join(format!("ah-review-{reviewer}.json"));
             let status_file = run_dir.join(format!("ah-review-{reviewer}.status"));
             let args = build_launcher_args(
                 &self.common,
@@ -510,35 +688,21 @@ impl ReviewInvocation {
                 &workspace.exec_path,
                 WorkingCopyMode::InPlace,
             )?;
-            let command = build_review_shell_command(&args, &workspace.exec_path, &status_file)?;
+            let command =
+                build_review_shell_command(&args, &workspace.exec_path, &status_file, repo_root)?;
             plans.push(ParallelReviewerRun {
                 reviewer: reviewer.clone(),
                 workspace,
                 prompt_file,
+                archived_prompt_file,
                 output_file,
+                archived_output_file,
                 status_file,
+                args,
                 command,
             });
         }
 
-        write_parallel_manifest(run_dir, &plans)?;
-
-        if self.common.print_prompts {
-            for plan in &plans {
-                let prompt = fs::read_to_string(&plan.prompt_file).with_context(|| {
-                    format!("failed to read prompt {}", plan.prompt_file.display())
-                })?;
-                println!("\n--- BEGIN {} PROMPT ---\n", plan.reviewer);
-                println!("{prompt}");
-                println!("\n--- END {} PROMPT ---\n", plan.reviewer);
-            }
-        }
-
-        let mux = build_review_multiplexer(multiplexer)?;
-        launch_parallel_review_panes(mux.as_ref(), run_dir, repo_root, &plans)?;
-        wait_for_parallel_reviewers(&plans).await?;
-
-        println!("All parallel review agents completed with pass verdicts.");
         Ok(())
     }
 }
@@ -558,6 +722,7 @@ impl From<ReviewCommand> for ReviewInvocation {
                 paths: args.paths,
                 common: args.common,
             },
+            ReviewCommand::Cleanup(_) => unreachable!("cleanup is handled before ReviewInvocation"),
         }
     }
 }
@@ -808,18 +973,40 @@ fn validate_reviewers(reviewers: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn resolve_review_working_copy(common: &ReviewCommonArgs) -> anyhow::Result<WorkingCopyMode> {
-    let working_copy = common.working_copy.unwrap_or(if common.parallel {
-        WorkingCopyMode::Isolated
-    } else {
-        WorkingCopyMode::InPlace
-    });
-    if common.parallel && matches!(working_copy, WorkingCopyMode::InPlace) && !common.dry_run {
-        anyhow::bail!(
-            "--parallel requires an isolated working copy; use --working-copy isolated, cow-overlay, or worktree"
-        );
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReviewExecution {
+    working_copy: WorkingCopyMode,
+    concurrent_sessions: usize,
+}
+
+impl ReviewExecution {
+    fn uses_prepared_workspaces(&self) -> bool {
+        self.concurrent_sessions > 1 || !matches!(self.working_copy, WorkingCopyMode::InPlace)
     }
-    Ok(working_copy)
+}
+
+fn resolve_review_execution(
+    common: &ReviewCommonArgs,
+    reviewer_count: usize,
+) -> anyhow::Result<ReviewExecution> {
+    let working_copy = common.working_copy.unwrap_or(WorkingCopyMode::InPlace);
+
+    let reviewer_count = reviewer_count.max(1);
+    let concurrent_sessions = if let Some(jobs) = common.jobs {
+        if jobs == 0 {
+            anyhow::bail!("--jobs must be at least 1");
+        }
+        jobs.min(reviewer_count)
+    } else if !matches!(working_copy, WorkingCopyMode::InPlace) {
+        reviewer_count
+    } else {
+        1
+    };
+
+    Ok(ReviewExecution {
+        working_copy,
+        concurrent_sessions,
+    })
 }
 
 fn build_launcher_args(
@@ -976,12 +1163,22 @@ fn display_arg(arg: &str) -> String {
     }
 }
 
-async fn prepare_parallel_review_workspace(
+async fn prepare_review_workspace(
     common: &ReviewCommonArgs,
     repo_root: &Path,
     reviewer: &str,
     working_copy: WorkingCopyMode,
 ) -> anyhow::Result<PreparedReviewWorkspace> {
+    if matches!(working_copy, WorkingCopyMode::InPlace) {
+        return Ok(PreparedReviewWorkspace {
+            exec_path: repo_root.to_path_buf(),
+            cleanup_token: None,
+            working_copy: WorkingCopyMode::InPlace.as_str().to_string(),
+            provider: "none".to_string(),
+            task_branch: None,
+        });
+    }
+
     let task_id = format!(
         "ah-review-{}-{}",
         reviewer,
@@ -1025,9 +1222,11 @@ async fn prepare_parallel_review_workspace(
 }
 
 fn build_review_multiplexer(
-    multiplexer: &crate::tui::TerminalMultiplexer,
+    multiplexer: Option<&crate::tui::TerminalMultiplexer>,
 ) -> anyhow::Result<Box<dyn Multiplexer + Send + Sync>> {
-    let mux_type = if let Some(mux_type) = multiplexer.to_core_type() {
+    let mux_type = if let Some(mux_type) =
+        multiplexer.and_then(crate::tui::TerminalMultiplexer::to_core_type)
+    {
         mux_type
     } else {
         let terminal_envs = ah_mux::detection::detect_terminal_environments();
@@ -1169,20 +1368,223 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
     }
 }
 
+async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
+    let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
+    for plan in plans {
+        println!("\n--- {} reviewer ---", plan.reviewer);
+        println!("{}", format_command_for_display(&plan.args));
+
+        let status = Command::new(&executable)
+            .args(&plan.args)
+            .current_dir(&plan.workspace.exec_path)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .await
+            .with_context(|| format!("failed to launch {} reviewer", plan.reviewer))?;
+        let status_code = status.code().unwrap_or(1);
+        fs::write(&plan.status_file, format!("{status_code}\n")).with_context(|| {
+            format!("failed to write status file {}", plan.status_file.display())
+        })?;
+
+        if !status.success() {
+            anyhow::bail!(
+                "{} reviewer exited with status {}",
+                plan.reviewer,
+                status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
+            );
+        }
+
+        let report = read_review_report(&plan.output_file).with_context(|| {
+            format!(
+                "{} reviewer did not produce a valid report at {}",
+                plan.reviewer,
+                plan.output_file.display()
+            )
+        })?;
+        println!(
+            "{} reviewer verdict: {} ({})",
+            plan.reviewer,
+            report.verdict.as_deref().unwrap_or("missing"),
+            plan.output_file.display()
+        );
+        if !report.is_passing() {
+            anyhow::bail!(
+                "{} reviewer failed: {} blocking issue(s), report {}",
+                plan.reviewer,
+                report.blocking_issues.len(),
+                plan.output_file.display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn archive_review_reports(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
+    for plan in plans {
+        if plan.output_file == plan.archived_output_file || !plan.output_file.exists() {
+            continue;
+        }
+        if let Some(parent) = plan.archived_output_file.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create report archive dir {}", parent.display())
+            })?;
+        }
+        fs::copy(&plan.output_file, &plan.archived_output_file).with_context(|| {
+            format!(
+                "failed to archive review report {} to {}",
+                plan.output_file.display(),
+                plan.archived_output_file.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewWorkspaceCleanupTarget {
+    reviewer: String,
+    #[serde(alias = "workspace")]
+    exec_path: PathBuf,
+    cleanup_token: Option<String>,
+    provider: Option<String>,
+    task_branch: Option<String>,
+}
+
+fn review_cleanup_targets_from_plans(
+    plans: &[ParallelReviewerRun],
+) -> Vec<ReviewWorkspaceCleanupTarget> {
+    plans
+        .iter()
+        .map(|plan| ReviewWorkspaceCleanupTarget {
+            reviewer: plan.reviewer.clone(),
+            exec_path: plan.workspace.exec_path.clone(),
+            cleanup_token: plan.workspace.cleanup_token.clone(),
+            provider: Some(plan.workspace.provider.clone()),
+            task_branch: plan.workspace.task_branch.clone(),
+        })
+        .collect()
+}
+
+async fn cleanup_review_run(args: ReviewCleanupArgs) -> anyhow::Result<()> {
+    let repo_root = git_repo_root()?;
+    let manifest_path = args.run_dir.join("parallel-reviewers.json");
+    let content = fs::read_to_string(&manifest_path)
+        .with_context(|| format!("failed to read review manifest {}", manifest_path.display()))?;
+    let targets: Vec<ReviewWorkspaceCleanupTarget> =
+        serde_json::from_str(&content).with_context(|| {
+            format!(
+                "failed to parse review manifest {}",
+                manifest_path.display()
+            )
+        })?;
+
+    cleanup_review_workspaces(&targets, &repo_root, false, args.dry_run).await
+}
+
+async fn cleanup_review_workspaces(
+    targets: &[ReviewWorkspaceCleanupTarget],
+    repo_root: &Path,
+    keep_workspaces: bool,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    if keep_workspaces {
+        println!("Keeping reviewer workspaces because --keep-workspaces is set.");
+        return Ok(());
+    }
+
+    let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
+    let mut failures = Vec::new();
+    for target in targets {
+        if let Some(token) = target.cleanup_token.as_deref().filter(|token| !token.is_empty()) {
+            if dry_run {
+                println!(
+                    "Would clean {} workspace: ah agent workspace cleanup --cleanup-token {} --exec-path {}",
+                    target.reviewer,
+                    display_arg(token),
+                    target.exec_path.display()
+                );
+            } else {
+                let output = Command::new(&executable)
+                    .args([
+                        "agent",
+                        "workspace",
+                        "cleanup",
+                        "--cleanup-token",
+                        token,
+                        "--exec-path",
+                    ])
+                    .arg(&target.exec_path)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .await
+                    .with_context(|| {
+                        format!("failed to run workspace cleanup for {}", target.reviewer)
+                    })?;
+                if !output.status.success() {
+                    failures.push(format!(
+                        "{} workspace cleanup failed: {}",
+                        target.reviewer,
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                }
+            }
+        }
+
+        if target.provider.as_deref() == Some("git") {
+            if let Some(branch) =
+                target.task_branch.as_deref().filter(|branch| branch.starts_with("ah-review-"))
+            {
+                if dry_run {
+                    println!("Would delete temporary review branch: {branch}");
+                } else {
+                    let output = Command::new("git")
+                        .arg("-C")
+                        .arg(repo_root)
+                        .args(["branch", "-D", branch])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::piped())
+                        .output()
+                        .await
+                        .with_context(|| format!("failed to delete review branch {branch}"))?;
+                    if !output.status.success() {
+                        failures.push(format!(
+                            "failed to delete review branch {branch}: {}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{}", failures.join("\n"));
+    }
+}
+
 fn build_review_shell_command(
     args: &[String],
     cwd: &Path,
     status_file: &Path,
+    return_cwd: &Path,
 ) -> anyhow::Result<String> {
     let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
     let command = format_executable_command(&executable, args);
     let status_tmp = status_file.with_extension("status.tmp");
     let script = format!(
-        "cd {cwd}\n{command}\nstatus=$?\nprintf '%s\\n' \"$status\" > {status_tmp}\nmv {status_tmp} {status_file}\necho 'ah review finished with status' \"$status\"\nexec ${{SHELL:-sh}}",
+        "cd {cwd}\n{command}\nstatus=$?\nprintf '%s\\n' \"$status\" > {status_tmp}\nmv {status_tmp} {status_file}\ncd {return_cwd}\necho 'ah review finished with status' \"$status\"\nexec ${{SHELL:-sh}}",
         cwd = shell_escape(&cwd.display().to_string()),
         command = command,
         status_tmp = shell_escape(&status_tmp.display().to_string()),
         status_file = shell_escape(&status_file.display().to_string()),
+        return_cwd = shell_escape(&return_cwd.display().to_string()),
     );
     Ok(format!("sh -lc {}", shell_escape(&script)))
 }
@@ -1215,7 +1617,9 @@ fn write_parallel_manifest(run_dir: &Path, plans: &[ParallelReviewerRun]) -> any
                 "provider": plan.workspace.provider,
                 "taskBranch": plan.workspace.task_branch,
                 "promptFile": plan.prompt_file,
+                "promptArchiveFile": plan.archived_prompt_file,
                 "reportFile": plan.output_file,
+                "reportArchiveFile": plan.archived_output_file,
                 "statusFile": plan.status_file,
             })
         })
@@ -1502,8 +1906,11 @@ struct ParallelReviewerRun {
     reviewer: String,
     workspace: PreparedReviewWorkspace,
     prompt_file: PathBuf,
+    archived_prompt_file: PathBuf,
     output_file: PathBuf,
+    archived_output_file: PathBuf,
     status_file: PathBuf,
+    args: Vec<String>,
     command: String,
 }
 
@@ -1566,12 +1973,13 @@ mod tests {
             no_sandbox: false,
             allow_network: None,
             web: false,
-            parallel: false,
+            jobs: None,
             multiplexer: None,
             working_copy: None,
             fs_snapshots: crate::tui::FsSnapshotsType::Auto,
             output_dir: None,
             prompt_dir: None,
+            keep_workspaces: false,
             print_prompts: false,
             dry_run: false,
         }
@@ -1704,25 +2112,55 @@ mod tests {
     }
 
     #[test]
-    fn parallel_review_defaults_to_isolated_working_copy() {
-        let mut args = common_args();
-        args.parallel = true;
+    fn default_review_execution_runs_in_place_sequentially() {
+        let args = common_args();
 
         assert_eq!(
-            resolve_review_working_copy(&args).expect("working copy"),
-            WorkingCopyMode::Isolated
+            resolve_review_execution(&args, 6).expect("execution"),
+            ReviewExecution {
+                working_copy: WorkingCopyMode::InPlace,
+                concurrent_sessions: 1
+            }
         );
     }
 
     #[test]
-    fn parallel_review_rejects_in_place_working_copy() {
+    fn isolated_review_defaults_to_all_reviewers_without_parallel_flag() {
         let mut args = common_args();
-        args.parallel = true;
-        args.working_copy = Some(WorkingCopyMode::InPlace);
+        args.working_copy = Some(WorkingCopyMode::Isolated);
 
-        let error = resolve_review_working_copy(&args).expect_err("in-place rejected");
+        assert_eq!(
+            resolve_review_execution(&args, 4).expect("execution"),
+            ReviewExecution {
+                working_copy: WorkingCopyMode::Isolated,
+                concurrent_sessions: 4
+            }
+        );
+    }
+
+    #[test]
+    fn jobs_override_can_run_in_place_concurrently() {
+        let mut args = common_args();
+        args.working_copy = Some(WorkingCopyMode::InPlace);
+        args.jobs = Some(3);
+
+        assert_eq!(
+            resolve_review_execution(&args, 8).expect("execution"),
+            ReviewExecution {
+                working_copy: WorkingCopyMode::InPlace,
+                concurrent_sessions: 3
+            }
+        );
+    }
+
+    #[test]
+    fn jobs_zero_is_rejected() {
+        let mut args = common_args();
+        args.jobs = Some(0);
+
+        let error = resolve_review_execution(&args, 2).expect_err("jobs rejected");
         assert!(
-            error.to_string().contains("--parallel requires an isolated working copy"),
+            error.to_string().contains("--jobs must be at least 1"),
             "{error:?}"
         );
     }
@@ -1786,6 +2224,51 @@ mod tests {
         let run_dir = review_run_dir(&args, Path::new("/workspace/repo"));
 
         assert_eq!(run_dir, PathBuf::from("/tmp/ah-review/run-123"));
+    }
+
+    #[test]
+    fn parallel_manifest_records_cleanup_and_archive_paths() {
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let workspace_path = run_dir.path().join("workspace");
+        let plan = ParallelReviewerRun {
+            reviewer: "security".to_string(),
+            workspace: PreparedReviewWorkspace {
+                exec_path: workspace_path.clone(),
+                cleanup_token: Some("git:/tmp/workspace".to_string()),
+                working_copy: "worktree".to_string(),
+                provider: "git".to_string(),
+                task_branch: Some("ah-review-security-12345678".to_string()),
+            },
+            prompt_file: workspace_path.join("target/ah-review/run/prompts/security.prompt.md"),
+            archived_prompt_file: run_dir.path().join("prompts/security.prompt.md"),
+            output_file: workspace_path.join("target/ah-review/run/ah-review-security.json"),
+            archived_output_file: run_dir.path().join("reports/ah-review-security.json"),
+            status_file: run_dir.path().join("ah-review-security.status"),
+            args: vec!["claude".to_string()],
+            command: "true".to_string(),
+        };
+
+        write_parallel_manifest(run_dir.path(), &[plan]).expect("write manifest");
+
+        let manifest_path = run_dir.path().join("parallel-reviewers.json");
+        let manifest = fs::read_to_string(&manifest_path).expect("manifest");
+        assert!(manifest.contains("cleanupToken"));
+        assert!(manifest.contains("promptArchiveFile"));
+        assert!(manifest.contains("reportArchiveFile"));
+
+        let targets: Vec<ReviewWorkspaceCleanupTarget> =
+            serde_json::from_str(&manifest).expect("cleanup targets");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].exec_path, workspace_path);
+        assert_eq!(
+            targets[0].cleanup_token.as_deref(),
+            Some("git:/tmp/workspace")
+        );
+        assert_eq!(targets[0].provider.as_deref(), Some("git"));
+        assert_eq!(
+            targets[0].task_branch.as_deref(),
+            Some("ah-review-security-12345678")
+        );
     }
 
     #[test]

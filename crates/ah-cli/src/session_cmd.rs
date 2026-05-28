@@ -1,9 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::PathBuf;
+use std::time::Duration;
 
+use ah_rest_api_contract::SessionLogsResponse;
 use ah_rest_api_contract::{
     CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, FilterQuery, ListSessionFilesQuery,
     ListSessionFsSnapshotsQuery, SessionBranchFromMomentRequest, SessionBranchRequest,
@@ -11,6 +14,7 @@ use ah_rest_api_contract::{
     SessionSummarizeRequest,
 };
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 
 use crate::config::Config;
@@ -127,13 +131,15 @@ pub struct SessionIdArgs {
     pub session_id: String,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct SessionLogsArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
     pub session_id: String,
     #[arg(long)]
     pub tail: Option<u32>,
+    #[arg(short = 'f', long)]
+    pub follow: bool,
 }
 
 #[derive(Args)]
@@ -373,21 +379,11 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
-            let target = args.rest.client(config)?;
-            let query = args.tail.map(|tail| ah_rest_api_contract::LogQuery {
-                tail: Some(tail),
-                level: None,
-                since: None,
-            });
-            let response =
-                target.rest_client().get_session_logs(&args.session_id, query.as_ref()).await?;
-            if json {
-                print_json(&response)
+            if args.follow {
+                follow_session_logs(config, json, args).await
             } else {
-                for entry in response.items {
-                    write_stdout_line(entry.message)?;
-                }
-                Ok(())
+                let response = fetch_session_logs(config, &args, args.tail, None).await?;
+                print_session_logs_response(json, response)
             }
         }
         SessionCommands::Prompt(args) => {
@@ -730,6 +726,66 @@ pub async fn handle_session_command(
             tracing::info!("planned: local AHR resume is not implemented");
             Ok(())
         }
+    }
+}
+
+async fn fetch_session_logs(
+    config: &Config,
+    args: &SessionLogsArgs,
+    tail: Option<u32>,
+    since: Option<DateTime<Utc>>,
+) -> Result<SessionLogsResponse> {
+    let target = args.rest.client(config)?;
+    let query = if tail.is_some() || since.is_some() {
+        Some(ah_rest_api_contract::LogQuery {
+            tail,
+            level: None,
+            since,
+        })
+    } else {
+        None
+    };
+    target
+        .rest_client()
+        .get_session_logs(&args.session_id, query.as_ref())
+        .await
+        .map_err(Into::into)
+}
+
+fn print_session_logs_response(json: bool, response: SessionLogsResponse) -> Result<()> {
+    if json {
+        print_json(&response)
+    } else {
+        for entry in response.items {
+            write_stdout_line(entry.message)?;
+        }
+        Ok(())
+    }
+}
+
+async fn follow_session_logs(config: &Config, json: bool, args: SessionLogsArgs) -> Result<()> {
+    if json {
+        bail!("--json cannot be combined with ah session logs --follow");
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut since = None;
+    loop {
+        let response =
+            fetch_session_logs(config, &args, args.tail.filter(|_| since.is_none()), since).await?;
+        for entry in response.items {
+            let key = format!(
+                "{}|{}|{}",
+                entry.ts.to_rfc3339(),
+                entry.level,
+                entry.message
+            );
+            since = Some(since.map_or(entry.ts, |current| current.max(entry.ts)));
+            if seen.insert(key) {
+                write_stdout_line(entry.message)?;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 

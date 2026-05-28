@@ -204,13 +204,14 @@ fn test_cli_parsing_review_changes_range() {
 
 /// Tests review accepts the focused security suite and isolated multiplexer launch flags.
 #[test]
-fn test_cli_parsing_review_security_suite_parallel_multiplexer() {
+fn test_cli_parsing_review_security_suite_jobs_multiplexer() {
     let args = vec![
         "ah",
         "review",
         "codebase",
         "--security-suite",
-        "--parallel",
+        "--jobs",
+        "4",
         "--multiplexer",
         "tmux",
         "--working-copy",
@@ -227,7 +228,7 @@ fn test_cli_parsing_review_security_suite_parallel_multiplexer() {
         panic!("expected codebase review command");
     };
     assert!(args.common.security_suite);
-    assert!(args.common.parallel);
+    assert_eq!(args.common.jobs, Some(4));
     assert_eq!(
         args.common.multiplexer,
         Some(ah_cli::tui::TerminalMultiplexer::Tmux)
@@ -237,6 +238,56 @@ fn test_cli_parsing_review_security_suite_parallel_multiplexer() {
         Some("isolated")
     );
     assert_eq!(args.common.fs_snapshots, ah_cli::tui::FsSnapshotsType::Git);
+}
+
+/// Tests review cleanup accepts a previous run directory.
+#[test]
+fn test_cli_parsing_review_cleanup() {
+    let args = vec![
+        "ah",
+        "review",
+        "cleanup",
+        "target/ah-review/run-123",
+        "--dry-run",
+    ];
+
+    let cli = Cli::try_parse_from(args).unwrap();
+    let Commands::Review(review_args) = cli.command else {
+        panic!("expected review command");
+    };
+    let ah_cli::review::ReviewCommand::Cleanup(args) = review_args.command else {
+        panic!("expected cleanup review command");
+    };
+    assert_eq!(
+        args.run_dir,
+        std::path::PathBuf::from("target/ah-review/run-123")
+    );
+    assert!(args.dry_run);
+}
+
+/// Tests session log follow is exposed by the CLI.
+#[test]
+fn test_cli_parsing_session_logs_follow() {
+    let args = vec![
+        "ah",
+        "session",
+        "logs",
+        "session-123",
+        "--tail",
+        "50",
+        "--follow",
+    ];
+
+    let cli = Cli::try_parse_from(args).unwrap();
+    let Commands::Session { subcommand } = cli.command else {
+        panic!("expected session command");
+    };
+    let ah_cli::session_cmd::SessionCommands::Logs(args) = subcommand else {
+        panic!("expected session logs command");
+    };
+    assert_eq!(args.session_id, "session-123");
+    assert_eq!(args.tail, Some(50));
+    assert!(args.follow);
 }
 
 /// Tests review accepts the general focused security reviewer flags.

@@ -193,7 +193,7 @@ remote commands.
 ```text
 ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
-ah session logs <SESSION_ID> [--tail <N>] [--remote-server <URL>]
+ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
 ah session prompt <SESSION_ID> --message <TEXT> [--remote-server <URL>]
 ah session prompt <SESSION_ID> --message-file <FILE> [--remote-server <URL>]
 ```
@@ -915,8 +915,8 @@ DESCRIPTION
   Stream or tail session logs.
 
 OPTIONS
-  -f           Follow log output
-  --tail <N>   Show last N lines
+  -f, --follow   Follow log output
+  --tail <N>     Show last N lines
 ```
 
 #### ah session pause
@@ -4501,9 +4501,10 @@ ah review <COMMAND> [OPTIONS]
 
 DESCRIPTION
   Review code changes or the current tracked codebase using automated review
-  agents. Reviewers run sequentially by default so they may confirm issues with
-  tests and apply focused fixes in the working copy. Parallel review requires
-  isolated workspaces and a multiplexer.
+  agents. In-place reviews run sequentially by default so reviewers see fixes
+  from earlier reviewers in the same working copy. Reviews that use workspace
+  isolation run all selected reviewers concurrently by default, because each
+  reviewer receives a separately prepared workspace.
 
 COMMANDS
   changes [COMMIT|BRANCH|RANGE]
@@ -4514,6 +4515,12 @@ COMMANDS
   codebase
       Review the current tracked codebase without assuming a diff. Use --path
       and --focus to narrow the inspected subsystem or process.
+
+  cleanup <RUN_DIR>
+      Clean up reviewer workspaces recorded in <RUN_DIR>/parallel-reviewers.json.
+      This is normally automatic after a review run reaches its cleanup phase.
+      Use it for interrupted or killed review runs, or after a run kept
+      workspaces for debugging with --keep-workspaces.
 
 OPTIONS
   --reviewers <LIST>      Comma-separated reviewer types to run (default: all
@@ -4560,13 +4567,24 @@ OPTIONS
   --no-sandbox            Disable the launcher sandbox for review agents
   --allow-network <BOOL>  Allow or deny network access in the launcher sandbox
   --web                   Enable web search for agents that support it
-  --parallel              Run reviewers concurrently. Requires isolated
-                           workspaces and --multiplexer for non-dry-run use.
-  --multiplexer <TYPE>    Multiplexer for parallel panes: auto, tmux, zellij,
-                           screen, or ah.
+  -j, --jobs <N>          Maximum reviewer sessions to run concurrently.
+                           Defaults to all selected reviewers when workspace
+                           isolation is used, and to 1 for in-place review.
+                           Values above the reviewer count are capped. Values
+                           above 1 with --working-copy in-place intentionally
+                           launch multiple reviewers in the same checkout.
+  --multiplexer <TYPE>    Multiplexer for concurrent panes: auto, tmux, zellij,
+                           screen, or ah. When omitted for concurrent review,
+                           ah auto-detects the active multiplexer environment
+                           and falls back to tmux.
   --working-copy <MODE>   Reviewer working copy mode. Defaults to in-place for
-                           sequential review and isolated for parallel review.
+                           normal review.
   --fs-snapshots <TYPE>   Snapshot provider for isolated reviewer workspaces.
+  --keep-workspaces       Leave prepared reviewer workspaces and temporary
+                           review branches behind for debugging. By default,
+                           ah review cleans prepared workspaces after reports
+                           are archived. Use `ah review cleanup <RUN_DIR>` to
+                           remove them later.
   --output-dir <DIR>      Directory for review prompts and JSON outputs
   --prompt-dir <DIR>      Directory for generated reviewer prompts
   --print-prompts         Print generated reviewer prompts before execution
@@ -4586,19 +4604,31 @@ EXAMPLES
   # Run the focused security reviewer suite
   ah review codebase --security-suite
 
+  # Run the focused security reviewer suite concurrently in isolated workspaces
+  ah review codebase \
+    --security-suite \
+    --working-copy isolated \
+    --multiplexer tmux \
+    --focus "Authorization-sensitive APIs"
+
   # Review a focused authorization-sensitive subsystem
   ah review codebase \
     --security \
     --path services/api \
     --focus "Authorization-sensitive APIs: authentication, object ownership, and cross-account isolation"
 
-  # Run focused security reviewers concurrently in isolated tmux panes
+  # Cap a concurrent isolated review to 3 active reviewer panes
   ah review codebase \
     --security-suite \
-    --parallel \
-    --multiplexer tmux \
     --working-copy isolated \
-    --focus "Authorization-sensitive APIs"
+    --jobs 3 \
+    --multiplexer tmux
+
+  # Deliberately run two reviewers in the same checkout
+  ah review codebase --security-suite --working-copy in-place --jobs 2
+
+  # Clean up workspaces from an interrupted review run
+  ah review cleanup target/ah-review/<RUN_ID>
 
   # Inspect generated prompts and launcher commands without running agents
   ah review codebase --security --focus "process execution boundaries" --dry-run --print-prompts

@@ -1008,7 +1008,13 @@ The long-horizon execution loop is driven by a simple state machine that launche
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  STEP 1: Launch Implementation Agent (via REST API or `ah acp`)         │
+│  STEP 1: Prepare Workspace, Then Launch Implementation Agent            │
+│                                                                         │
+│  Workspace preparation is a separate operation from agent start. The    │
+│  orchestrator first prepares or selects the workspace (`ah agent         │
+│  workspace prepare`, REST workspace APIs, or an equivalent provider      │
+│  call), records cleanup metadata, and then starts the agent in that      │
+│  prepared workspace via REST, ACP, or a direct foreground launcher.      │
 │                                                                         │
 │  Prompt: "Read the milestone file at <path> and implement the next           │
 │           milestone. Update deliverable checkboxes as you complete      │
@@ -1021,7 +1027,7 @@ The long-horizon execution loop is driven by a simple state machine that launche
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  STEP 2: Launch Coordinator Review Agent (via REST API or `ah acp`)     │
+│  STEP 2: Prepare Workspace, Then Launch Coordinator Review Agent        │
 │                                                                         │
 │  The coordinator examines the implementation agent's changes and logs   │
 │  to determine:                                                          │
@@ -1035,23 +1041,32 @@ The long-horizon execution loop is driven by a simple state machine that launche
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  STEP 3: Launch Review Agents (via REST API or `ah acp`)                │
+│  STEP 3: Prepare Workspaces, Then Launch Review Agents                  │
 │                                                                         │
 │  Execution modes:                                                       │
 │    • SEQUENTIAL: Each reviewer runs in the main workspace, seeing       │
-│      fixes from previous reviewers. Simpler but slower.                 │
+│      fixes from previous reviewers. This is the default when no          │
+│      workspace isolation is requested.                                  │
 │                                                                         │
-│    • PARALLEL: Requires AgentFS workspace branching. Each reviewer      │
-│      gets an isolated copy-on-write workspace via:                      │
-│        FsSnapshotProvider::branch_from_snapshot()                       │
-│      Fixes are merged after all reviewers complete.                     │
+│    • CONCURRENT ISOLATED: When workspace isolation is requested, the    │
+│      coordinator prepares one workspace per reviewer and runs all        │
+│      reviewers concurrently by default. Providers that support cheap     │
+│      branching may create a shared base snapshot first and branch each   │
+│      reviewer from it via FsSnapshotProvider::branch_from_snapshot();    │
+│      other providers may call the workspace-preparation path once per    │
+│      reviewer. Cleanup tokens are retained and cleaned after reports     │
+│      are archived.                                                      │
+│                                                                         │
+│    • CONCURRENT IN-PLACE: A user may explicitly request more than one    │
+│      reviewer session in the same checkout. This is not the default      │
+│      because reviewers can race on files and tests.                     │
 │                                                                         │
 │  Each reviewer outputs JSON per the Shared Review Harness schema.       │
 └─────────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  STEP 4: Launch Manager Agent (via REST API or `ah acp`)                │
+│  STEP 4: Prepare Workspace, Then Launch Manager Agent                   │
 │                                                                         │
 │  The supervisor:                                                        │
 │    1. Merges fixes from review agents (resolving conflicts)             │
@@ -1104,14 +1119,26 @@ The loop driver uses the [Agent Control Protocol (ACP)](ACP.md) for all agent in
 
 3. **Unified Infrastructure**: The same `ah acp` command and ACP client infrastructure handles all agent types (implementation, review, supervisor), simplifying the loop driver implementation.
 
-### Workspace Isolation for Parallel Reviews
+### Workspace Isolation for Concurrent Reviews
 
-When `[code_review] parallel = true`, reviewers need isolated workspaces so they can make changes without interfering with each other. The loop driver handles this by:
+When review concurrency is greater than one and a workspace-isolated working
+copy mode is selected, reviewers need separate prepared workspaces so they can
+confirm findings and make fixes without interfering with each other. The loop
+driver handles this as two distinct phases:
 
-1. **Creating a base snapshot** before launching reviewers (calling internal snapshot functions)
-2. **Launching reviewer sessions via ACP** - using `_ah/branch_create` to spawn sessions that branch from the snapshot
+1. **Prepare workspaces**: create a base snapshot when the provider supports
+   cheap branching, then prepare one reviewer workspace from that snapshot. When
+   a provider does not expose shared base-snapshot branching, call the normal
+   workspace preparation path once per reviewer. Record each `exec_path` and
+   cleanup token.
+2. **Start reviewer sessions**: launch the configured agent transport inside
+   each prepared workspace. The launch transport may be REST, ACP, or a direct
+   foreground launcher, but it does not own workspace creation.
 
-Since the loop driver is part of the same binary, it calls internal functions directly rather than spawning external processes.
+In-place review defaults to one active reviewer session. A user may explicitly
+set concurrency above one for in-place review, but the orchestrator must treat
+that as a deliberate shared-checkout mode because reviewers can race on files
+and tests.
 
 **v1 (Sequential)**: Uses existing `AcpAgentSession` infrastructure:
 
@@ -1133,7 +1160,8 @@ for reviewer in selected_reviewers {
 }
 ```
 
-**Future (Parallel with branching)**: Uses ACP extension methods once implemented:
+**Concurrent isolated review with branching**: Uses ACP or REST workspace
+branching when available:
 
 ```rust
 // Create base snapshot (internal function call)
@@ -1159,9 +1187,16 @@ for reviewer in selected_reviewers {
 }
 ```
 
-The `_ah/branch_create` method (documented in [ACP.extensions.md](../ACP.extensions.md)) handles workspace branching and session creation. Each reviewer works in their own branch, and their changes are merged after completion.
+The `_ah/branch_create` method (documented in [ACP.extensions.md](../ACP.extensions.md))
+combines branch creation and session creation for ACP-based flows. Newer
+orchestrators should keep the conceptual split explicit: prepare or branch the
+workspace first, then start the agent in the returned `exec_path`. Each reviewer
+works in their own branch or prepared workspace, and their changes are merged
+after completion.
 
-Without CoW filesystem support (AgentFS, ZFS, Btrfs), reviews fall back to sequential execution in the shared workspace.
+Without workspace isolation support, reviews default to sequential execution in
+the shared workspace. Operators can still override concurrency for in-place
+review, but that mode is intentionally not the default.
 
 ## Human Feedback Integration
 
@@ -1829,30 +1864,48 @@ Produce a JSON object in `/tmp/supervisor_decision.json`.
 
 After the Coordinator (Step 2) determines which reviewers are needed, the loop driver launches those review agents. Each agent focuses on a specific quality aspect. Crucially, following the **"Fix, Don't Just Complain"** philosophy, reviewers are expected to **confirm findings** (e.g., by creating a reproduction test case) and **implement fixes** directly in their workspace. They report back with the specific improvements made.
 
-### Sequential vs Parallel Execution
+### Review Concurrency
 
 The loop driver supports two execution modes for review agents:
 
-**Sequential Mode** (`[code_review] parallel = false`):
+**Sequential in-place mode** (default when no workspace isolation is selected):
 
 - Reviewers run one at a time in the main workspace
 - Each reviewer sees fixes applied by previous reviewers
 - Simpler to implement, no workspace isolation required
 - Slower overall execution time
 
-**Parallel Mode** (`[code_review] parallel = true`):
+**Concurrent isolated mode** (default when workspace isolation is selected):
 
-- Requires [FS Snapshot](FS-Snapshots/FS-Snapshots-Overview.md) support (AgentFS, ZFS, or Btrfs)
-- Each reviewer gets an isolated copy-on-write workspace branch
-- Reviewers run concurrently, reducing wall-clock time
-- Fixes must be merged after all reviewers complete (potential conflicts)
-- Falls back to sequential if CoW filesystem unavailable
+- Uses [FS Snapshot](FS-Snapshots/FS-Snapshots-Overview.md) support such as
+  AgentFS, ZFS, Btrfs, or git worktrees
+- Each reviewer gets an isolated prepared workspace
+- All selected reviewers run concurrently by default, capped by the configured
+  job count when one is provided
+- Fixes must be merged after all reviewers complete, with potential conflicts
+- Workspaces and temporary branches are cleaned after reports and patches are
+  archived unless the run is explicitly kept for debugging
+
+**Concurrent in-place mode** (explicit operator override):
+
+- Multiple reviewers run in the same checkout
+- Useful for read-only audits or controlled experiments
+- Not the default because reviewers can race on files, generated artifacts, and
+  test state
 
 ### Execution & Verification Loop
 
-The system "drives" the code review agents via the **Agent Control Protocol (ACP)**. This ensures reliable, structured output that can be mechanically aggregated.
+The system drives code review agents through the configured launch transport,
+typically REST or ACP for orchestrated sessions and direct foreground launchers
+for local `ah review` runs. Workspace preparation happens before launch; the
+review agent receives an already selected working directory. Structured output
+is still mandatory so results can be mechanically aggregated.
 
-1. **Launch**: The system acts as an ACP client, starting a new session with the reviewing agent. It sends the [Shared Review Harness](Code-Review-Agents/Shared-Review-Harness.md) prompt, injecting a target path for the output file (e.g., `${output_file} = /tmp/ah_review_result.json`).
+1. **Prepare and Launch**: The system prepares or selects the reviewer workspace,
+   starts a new session with the reviewing agent, and sends the
+   [Shared Review Harness](Code-Review-Agents/Shared-Review-Harness.md) prompt,
+   injecting a target path for the output file, for example
+   `/tmp/ah_review_result.json`.
 2. **Verification Loop**:
    - **On Turn End**: The system waits for the agent to signal completion (or pause for input).
    - **Check Output**: The system inspects `${output_file}` in the agent's workspace.
@@ -2218,8 +2271,13 @@ enabled = true
 # Review agents to launch
 agents = ["goal_verification", "security_review", "code_quality", "performance_review", "idiom_review"]
 
-# Run review agents in parallel
-parallel = true
+# Workspace mode for review agents. In-place reviews default to one active
+# reviewer. Isolated reviews default to all reviewers concurrently.
+working_copy = "isolated"
+
+# Maximum concurrent reviewer sessions. "auto" means all selected reviewers when
+# working_copy is isolated, and 1 when working_copy is in-place.
+jobs = "auto"
 
 # Timeout for individual review agent
 review_timeout = "10m"
@@ -2332,7 +2390,8 @@ ah long-horizon run specs/Public/MVP.milestones.org
 # Or with explicit configuration
 ah long-horizon run specs/Public/MVP.milestones.org \
   --impl-agent claude-code \
-  --review-mode parallel \
+  --review-working-copy isolated \
+  --review-jobs auto \
   --max-retries 3
 ```
 
@@ -2340,7 +2399,8 @@ The `ah long-horizon run` command:
 
 1. Parses the milestone file to determine the current milestone
 2. Starts the execution loop (Steps 1-4 as described above)
-3. Launches agents via `ah acp` sessions
+3. Prepares workspaces, then launches agents via the configured transport
+   (the v1 POC uses `ah acp` sessions)
 4. Continues until all milestones complete, human intervention is requested, or a fatal error occurs
 
 ### Version 1 Limitations
@@ -2349,7 +2409,9 @@ The initial Rust loop driver POC (v1) has the following limitations:
 
 - **No Start-Up Agent**: Tasks go directly to implementation without strategy selection.
 - **No Research Agent**: The coordinator will detect abandonment but cannot invoke external research. Instead, it will flag the situation for human intervention.
-- **Sequential Reviews Only**: Parallel review execution requires AgentFS integration.
+- **Limited review fan-out**: Workspace-isolated concurrent reviews require an
+  available isolation provider; otherwise the POC defaults to one in-place
+  reviewer unless the operator explicitly overrides the job count.
 - **Single Implementation Agent**: Multi-agent collaboration on parallel sub-tasks is not supported.
 - **No Human Feedback API**: Only synchronous NOTIFY_MANAGEMENT is available.
 - **Direct ACP Only**: Must use local ACP sessions; no REST API integration.
@@ -2376,13 +2438,15 @@ See [Long-Horizon-Loop-Driver.milestones.org](Long-Horizon-Loop-Driver.milestone
 ## Security Considerations
 
 - **Research agent isolation**: External research queries are sanitized to avoid leaking sensitive code.
-- **Review agent sandboxing**: Review agents work in their own AgentFS branch (an isolated writable workspace).
+- **Review agent sandboxing**: Concurrent review agents should work in separate
+  isolated writable workspaces when an isolation provider is available. Cleanup
+  tokens must be retained and consumed when a session reaches a terminal state.
 - **Credential protection**: Research browser profiles use isolated credential stores.
 - **Audit logging**: All supervisor decisions and interventions are logged for compliance.
 
 ## Performance Considerations
 
-- **Parallel reviews**: Review agents run concurrently to minimize milestone boundary latency.
+- **Concurrent reviews**: Isolated review agents run concurrently to minimize milestone boundary latency.
 - **Incremental verification**: Only run changed test suites when possible.
 - **Research caching**: Cache external research results to avoid redundant queries.
 - **FsSnapshot efficiency**: Use CoW providers (ZFS/Btrfs/AgentFS) for fast session forking.
