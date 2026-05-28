@@ -537,6 +537,12 @@ test-native-linux-deb-ai-tools-upgrade:
 test-native-linux-deb-ai-tools-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-ai-tools-rollback-upgrade-test.sh
 
+# Run the Docker-backed DEB/apt AI-tools post-takeover publication-failure rollback proof.
+test-native-linux-deb-ai-tools-post-takeover-rollback-upgrade:
+    AH_DEB_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication \
+    AH_DEB_AI_TOOLS_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=native-linux-deb-ai-tools-post-takeover-rollback-upgrade \
+    ./tests/native-linux-package-upgrade/run-deb-ai-tools-rollback-upgrade-test.sh
+
 # Run the Docker-backed RPM/dnf package-manager upgrade proof for M3.
 test-native-linux-rpm-upgrade:
     ./tests/native-linux-package-upgrade/run-rpm-upgrade-test.sh

@@ -67,23 +67,43 @@ proof does not claim real third-party Codex or Claude adapter behavior. Real
 adapter protocol behavior with a mocked LLM remains covered by the separate
 Linux-local mocked-LLM proof, not by this package-manager rollback slice.
 
-## Fault And Repair Semantics
+## Fault Modes And Repair Semantics
 
-The faulted N+1 upgrade runs:
+The host harness accepts
+`AH_DEB_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE` with two supported values:
 
-```text
-env AH_DAEMON_UPGRADE_FAULT=before-adoption apt-get install ...
-```
+- `before-adoption` is the default and preserves the original rollback proof.
+  The faulted N+1 upgrade runs:
 
-The shared nFPM postinstall hook inherits that environment from apt/dpkg and
-invokes `ah daemon activate-installed-version` when the staged managed root
-contains executable `bin/ah`. The activation command starts the successor
-daemon and fails during pre-drain runner adoption validation before publishing
-the N+1 current pointer.
+  ```text
+  env AH_DAEMON_UPGRADE_FAULT=before-adoption apt-get install ...
+  ```
 
-The proof records the real DEB result: apt may exit nonzero and dpkg should
-report incomplete configuration. The test requires either a failing apt status
-or nonempty `dpkg --audit` output, plus package-manager error evidence. Repair
+  The activation command starts the successor daemon and fails during
+  pre-drain runner adoption validation before publishing the N+1 current
+  pointer. The proof requires the daemon PID/version to remain the original N
+  daemon after the failed package-manager attempt.
+
+- `after-successor-before-publication` is the post-takeover publication-failure
+  proof. The faulted N+1 upgrade runs:
+
+  ```text
+  env AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication apt-get install ...
+  ```
+
+  The activation command lets the successor daemon take over, then fails before
+  publishing current metadata. The proof requires apt/dpkg log evidence for the
+  post-takeover fault, including successor takeover and daemon rollback
+  success, and verifies the PID file names a new live N daemon process rather
+  than the original N daemon.
+
+In both modes, the shared nFPM postinstall hook inherits the relevant
+environment from apt/dpkg and invokes `ah daemon activate-installed-version`
+when the staged managed root contains executable `bin/ah`.
+
+The proof records the real DEB result: apt may exit nonzero and dpkg may report
+incomplete configuration. The test requires either a failing apt status or
+nonempty `dpkg --audit` output, plus package-manager error evidence. Repair
 clears the fault and runs `dpkg --configure -a`, followed by `apt-get install
 -f` if needed, so the package manager retries the same production maintainer
 scripts against the N+1 package source.
@@ -98,11 +118,16 @@ The proof verifies:
 - A long-running packaged `ah agent record` runner starts from N with child
   `/usr/bin/codex --hold ...`, and both runner and shell fixture resolve under
   the N activation root.
-- The faulted apt N+1 upgrade fails or leaves incomplete dpkg configuration,
+- The faulted apt N+1 upgrade fails or leaves incomplete dpkg configuration
   with error evidence from apt/dpkg.
-- After the fault, current metadata remains N, the old daemon PID/version
-  remains N, the old codex child and runner stay alive under N, and new
-  post-failure direct and recorded `codex` launches still use N.
+- In `before-adoption` mode, current metadata remains N, the old daemon
+  PID/version remains N, the old codex child and runner stay alive under N, and
+  new post-failure direct and recorded `codex` launches still use N.
+- In `after-successor-before-publication` mode, current metadata remains N,
+  apt/dpkg evidence reports successor daemon takeover and rollback success, the
+  daemon is restored to N from a new process, the old codex child and old
+  `ah agent record` runner stay alive under N, and new post-failure direct and
+  recorded `codex` launches still use N.
 - Repair with `dpkg --configure -a` advances current metadata to N+1, hands the
   daemon to an N+1 process, and leaves N+1 `codex`, `codex-acp`, and
   `claude-code-acp` present in the managed root.
@@ -117,20 +142,23 @@ Every run writes a unique directory:
 
 ```text
 target/test-logs/native-linux-deb-ai-tools-rollback-upgrade/<run-id>/
+target/test-logs/native-linux-deb-ai-tools-post-takeover-rollback-upgrade/<run-id>/
 ```
 
 The evidence includes package build logs, expanded nFPM configs, apt/dpkg logs,
-dpkg configure-order extracts, `dpkg --audit` output before and after repair,
-package query evidence, current metadata snapshots, daemon PID snapshots,
-AI-tool metadata outputs, runner manifests, `/proc/<pid>/exe` captures for
-daemon and runner processes, shell cmdline captures for AI-tool fixtures,
-live-reference snapshots, cleanup refusal/success logs, and `assertions.json`.
+fault mode in `versions.txt`, dpkg configure-order extracts, `dpkg --audit`
+output before and after repair, package query evidence, current metadata
+snapshots, daemon PID snapshots, post-takeover activation error lines when that
+mode is selected, AI-tool metadata outputs, runner manifests, `/proc/<pid>/exe`
+captures for daemon and runner processes, shell cmdline captures for AI-tool
+fixtures, live-reference snapshots, cleanup refusal/success logs, and
+`assertions.json`.
 
 ## Non-Goals
 
 This proof is deliberately DEB/apt-only and uses deterministic AI-tool shell
 fixtures. It does not claim other package managers' AI-tools rollback
 semantics, AppImage, Incus or VM restore behavior, macOS, Windows, real
-third-party adapter package-manager sessions, post-takeover publication failure
-injection, broader package-manager/container/VM rollback coverage, or full
-release gates.
+third-party adapter package-manager sessions, broader package-manager/container
+or VM rollback coverage, release-gate coverage for AI-tools post-takeover
+publication failure, or full release gates.
