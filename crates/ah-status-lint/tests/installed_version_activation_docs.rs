@@ -872,6 +872,62 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let incus_snapshot_recipe = m6_verifications
+        .get("incus_prepared_snapshot_recipe_rebuilds_and_validates_local_cached_snapshot")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Incus prepared snapshot recipe separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        incus_snapshot_recipe.status,
+        "completed",
+        "Incus prepared snapshot recipe must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-prepared-incus-snapshot-recipe`",
+        "fails closed when `incus`, the daemon, or a local cached Incus container image is unavailable",
+        "rejects remote image references",
+        "local cached NixOS container image",
+        "unique `ah-prepared-incus-*` resources",
+        "`user.agent-harbor.*` metadata",
+        "source image fingerprint",
+        "recipe fingerprint/hash",
+        "generated time",
+        "base artifact id",
+        "evidence dir",
+        "`incus-snapshot:<project>/<instance>@<snapshot>`",
+        "`incus-instance:<instance>`",
+        "`prepare-record.json`",
+        "`env.sh`",
+        "with-prepared-guest-lease.sh",
+        "copies the snapshot to a disposable clone",
+        "prepared marker",
+        "deletes the clone before lease release",
+        "deletes the generated base by default",
+        "never touches existing `agent-harbor-local-*` containers",
+        "`validation-summary.json`",
+        "`assertions.json`",
+        "does not add Incus package-manager workloads",
+        "VM snapshot recipes",
+        "disposable macOS/Windows host recipes",
+        "full M6 release gates",
+    ] {
+        assert!(
+            incus_snapshot_recipe.description.contains(term)
+                || incus_snapshot_recipe
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Incus prepared snapshot recipe must mention `{term}`; description={:?}; evidence={:?}; {}",
+            incus_snapshot_recipe.description,
+            incus_snapshot_recipe.evidence,
+            log.failure_hint()
+        );
+    }
+
     let docker_evidence_gate = m6_verifications
         .get("linux_native_docker_package_upgrade_evidence_bundle_gate_inspects_nested_proofs")
         .unwrap_or_else(|| {
@@ -1240,6 +1296,40 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "The broad prepared guest lifecycle release gate must remain pending until package-upgrade, VM, and disposable-host coverage are implemented; {}",
         log.failure_hint()
     );
+    let broad_base_recipe_gate = m6_verifications
+        .get("prepared_guest_base_recipe_validates_agent_harbor_dev_prereqs")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must keep the broad prepared guest base-recipe gate; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        broad_base_recipe_gate.status,
+        "pending",
+        "The broad prepared guest base-recipe gate must remain pending until Incus package-workload, VM, and disposable-host recipes are implemented; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-native-linux-package-base-images`",
+        "`just test-prepared-incus-snapshot-recipe`",
+        "Incus package-workload images",
+        "VM base-snapshot recipes",
+        "macOS/Windows disposable-host profiles",
+        "package-manager workload prerequisites outside Docker are not implemented",
+    ] {
+        assert!(
+            broad_base_recipe_gate.description.contains(term)
+                || broad_base_recipe_gate
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Prepared guest base-recipe gate must mention `{term}`; description={:?}; evidence={:?}; {}",
+            broad_base_recipe_gate.description,
+            broad_base_recipe_gate.evidence,
+            log.failure_hint()
+        );
+    }
     let broad_evidence_gate = m6_verifications
         .get("package_upgrade_evidence_bundle_contains_required_artifacts")
         .unwrap_or_else(|| {
