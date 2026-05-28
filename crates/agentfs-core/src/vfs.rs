@@ -8930,27 +8930,6 @@ impl FsCore {
     fn sanitize_mode_change(&self, pid: &PID, node: &Node, requested: u32) -> FsResult<u32> {
         let mut mode = requested & 0o7777;
 
-        // Directories MUST keep execute (search) bits set, otherwise the
-        // directory becomes unlistable / un-traversable.  Win32 file-API
-        // callers (notably MSYS2 / Cygwin git) translate `chmod 0644` for
-        // a regular file's permissions to chmod on the file's parent
-        // directory on certain edge cases — and on Windows the underlying
-        // ACL semantics make the request meaningless anyway.  Preserve
-        // the directory's prior X bits by OR-ing the existing X bits
-        // back in.  This matches typical POSIX behaviour where directories
-        // retain their search bits across most chmod operations.
-        if matches!(node.kind, NodeKind::Directory { .. }) {
-            let existing_x = node.mode & 0o0111;
-            if existing_x != 0 {
-                mode |= existing_x;
-            } else {
-                // First-time chmod on a newly-registered directory without
-                // X bits; grant the standard 0o755 fallback so subsequent
-                // listdir / opendir succeed.
-                mode |= 0o0111;
-            }
-        }
-
         if !self.config.security.enforce_posix_permissions {
             return Ok(mode);
         }
@@ -10250,9 +10229,21 @@ fn synthesize_new_file_attrs() -> crate::types::Attributes {
         is_symlink: false,
         special_kind: None,
         nlink: 1,
-        mode_user: FileMode { read: true, write: true, exec: false },
-        mode_group: FileMode { read: true, write: false, exec: false },
-        mode_other: FileMode { read: true, write: false, exec: false },
+        mode_user: FileMode {
+            read: true,
+            write: true,
+            exec: false,
+        },
+        mode_group: FileMode {
+            read: true,
+            write: false,
+            exec: false,
+        },
+        mode_other: FileMode {
+            read: true,
+            write: false,
+            exec: false,
+        },
         mode_bits: 0o644,
     }
 }
@@ -10471,6 +10462,23 @@ mod tests {
         // Verify permissions changed
         let stat_data = fs.getattr(&pid, "/test.txt".as_ref()).expect("getattr should succeed");
         assert_eq!(stat_data.mode() & 0o777, 0o755);
+    }
+
+    /// Tests chmod preserves requested directory search bits exactly.
+    #[test]
+    fn test_chmod_directory_can_remove_search_permissions() {
+        let fs = create_test_fs_with_security(crate::config::SecurityPolicy {
+            enforce_posix_permissions: true,
+            root_bypass_permissions: false,
+            ..Default::default()
+        });
+        let root = fs.register_process(3000, 3000, 0, 0);
+
+        fs.mkdir(&root, "/dir".as_ref(), 0o755).expect("mkdir dir");
+        fs.set_mode(&root, "/dir".as_ref(), 0o644).expect("chmod dir");
+
+        let stat_data = fs.getattr(&root, "/dir".as_ref()).expect("getattr dir");
+        assert_eq!(stat_data.mode() & 0o777, 0o644);
     }
 
     /// Tests set_owner changes uid/gid correctly.

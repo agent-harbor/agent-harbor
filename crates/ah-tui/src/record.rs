@@ -350,6 +350,171 @@ where
     drained
 }
 
+#[derive(serde::Deserialize)]
+struct RequestCaptureRecord {
+    origin_host: String,
+    path: String,
+}
+
+fn llm_request_events_from_capture_artifacts(out_dir: &Path) -> Result<Vec<SessionEvent>> {
+    let captures_path = out_dir.join("captures.ndjson");
+    let captures = fs::read_to_string(&captures_path)
+        .with_context(|| format!("read request-capture log {}", captures_path.display()))?;
+    let plaintext_dir = out_dir.join("plaintext");
+    let mut events = Vec::new();
+
+    for (idx, line) in captures.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let capture: RequestCaptureRecord = serde_json::from_str(line)
+            .with_context(|| format!("parse request-capture record {}", idx + 1))?;
+        let seq = format!("{:04}", idx + 1);
+        let request_body = fs::read(plaintext_dir.join(format!("{seq}.request.body")))
+            .with_context(|| format!("read request body for capture {seq}"))?;
+        let response_body = fs::read(plaintext_dir.join(format!("{seq}.response.body")))
+            .with_context(|| format!("read response body for capture {seq}"))?;
+        events.push(session_event_from_llm_api_call(
+            llm_api_call_data_from_capture(&capture, &request_body, &response_body),
+        ));
+    }
+
+    Ok(events)
+}
+
+fn llm_api_call_data_from_capture(
+    capture: &RequestCaptureRecord,
+    request_body: &[u8],
+    response_body: &[u8],
+) -> ah_core::expected_events_client::LlmApiCallData {
+    let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
+    let response_json_values = response_json_values(response_body);
+    let usage = response_json_values.iter().find_map(response_usage_object).cloned();
+    let model = request_json
+        .as_ref()
+        .and_then(|value| value.get("model"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .or_else(|| model_from_request_path(&capture.path))
+        .unwrap_or_default();
+    let message_count = request_json.as_ref().and_then(message_count_from_request).unwrap_or(0);
+    let has_tool_calls = response_json_values.iter().any(response_has_tool_calls);
+
+    ah_core::expected_events_client::LlmApiCallData {
+        session_id: capture.origin_host.as_bytes().to_vec(),
+        model: model.into_bytes(),
+        message_count,
+        has_tool_calls,
+        input_tokens: usage
+            .as_ref()
+            .and_then(|usage| {
+                json_u64(
+                    usage,
+                    &["input_tokens", "prompt_tokens", "promptTokenCount"],
+                )
+            })
+            .unwrap_or(0),
+        output_tokens: usage
+            .as_ref()
+            .and_then(|usage| {
+                json_u64(
+                    usage,
+                    &["output_tokens", "completion_tokens", "candidatesTokenCount"],
+                )
+            })
+            .unwrap_or(0),
+        raw_usage_json: usage.and_then(|usage| serde_json::to_vec(&usage).ok()).unwrap_or_default(),
+        response_summary: response_json_values
+            .iter()
+            .find_map(response_text_summary)
+            .unwrap_or_default()
+            .into_bytes(),
+        received_at_ns: ah_recorder::now_ns(),
+    }
+}
+
+fn response_json_values(response_body: &[u8]) -> Vec<serde_json::Value> {
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(response_body) {
+        return vec![value];
+    }
+    let Ok(text) = std::str::from_utf8(response_body) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| line.trim_start().strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|data| !data.is_empty() && *data != "[DONE]")
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .collect()
+}
+
+fn response_usage_object(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    value
+        .get("usage")
+        .or_else(|| value.get("usageMetadata"))
+        .or_else(|| value.get("message").and_then(|message| message.get("usage")))
+        .or_else(|| value.get("response").and_then(|response| response.get("usage")))
+}
+
+fn model_from_request_path(path: &str) -> Option<String> {
+    let path = path.split('?').next().unwrap_or(path);
+    let (_, model_method) = path.split_once("/models/")?;
+    let model = model_method.split(':').next().unwrap_or(model_method);
+    (!model.is_empty()).then(|| model.to_string())
+}
+
+fn message_count_from_request(value: &serde_json::Value) -> Option<u32> {
+    value
+        .get("messages")
+        .or_else(|| value.get("contents"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.len() as u32)
+        .or_else(|| {
+            value.get("input").and_then(|input| {
+                input
+                    .as_array()
+                    .map(|items| items.len() as u32)
+                    .or_else(|| input.as_str().filter(|text| !text.trim().is_empty()).map(|_| 1))
+            })
+        })
+}
+
+fn response_has_tool_calls(value: &serde_json::Value) -> bool {
+    json_contains_key(value, "functionCall")
+        || json_contains_key(value, "tool_calls")
+        || json_contains_key(value, "tool_use")
+}
+
+fn response_text_summary(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .or_else(|| match value {
+            serde_json::Value::Array(items) => items.iter().find_map(response_text_summary),
+            serde_json::Value::Object(map) => map.values().find_map(response_text_summary),
+            _ => None,
+        })
+}
+
+fn json_contains_key(value: &serde_json::Value, needle: &str) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(|item| json_contains_key(item, needle)),
+        serde_json::Value::Object(map) => {
+            map.contains_key(needle) || map.values().any(|item| json_contains_key(item, needle))
+        }
+        _ => false,
+    }
+}
+
+fn should_recover_request_capture_artifacts(
+    transparent_request_capture_active: bool,
+    llm_request_events_written: usize,
+) -> bool {
+    transparent_request_capture_active && llm_request_events_written == 0
+}
+
 fn json_u64(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|key| value.get(*key).and_then(serde_json::Value::as_u64))
 }
@@ -692,6 +857,51 @@ mod request_capture_record_tests {
         assert_eq!(agent_event_idx, 8);
         let captured = captured.lock().expect("captured events lock");
         assert_eq!(captured.as_slice(), &[(7, expected)]);
+    }
+
+    #[test]
+    fn request_capture_artifact_recovery_builds_gemini_llm_events() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let out_dir = temp.path();
+        let plaintext_dir = out_dir.join("plaintext");
+        std::fs::create_dir(&plaintext_dir).expect("plaintext dir");
+        std::fs::write(
+            out_dir.join("captures.ndjson"),
+            r#"{"origin_host":"generativelanguage.googleapis.com","path":"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"}"#,
+        )
+        .expect("captures");
+        std::fs::write(
+            plaintext_dir.join("0001.request.body"),
+            r#"{"contents":[{"role":"user","parts":[{"text":"write"}]}]}"#,
+        )
+        .expect("request body");
+        std::fs::write(
+            plaintext_dir.join("0001.response.body"),
+            r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"id":"gemini-write-test","name":"write_file","args":{"file_path":"test.txt"}}}],"role":"model"}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":50,"totalTokenCount":150}}
+"#,
+        )
+        .expect("response body");
+
+        let events = llm_request_events_from_capture_artifacts(out_dir).expect("recover events");
+
+        assert_eq!(events.len(), 1);
+        let SessionEvent::LlmRequest(event) = &events[0] else {
+            panic!("expected LlmRequest");
+        };
+        assert_eq!(event.model, b"gemini-2.5-flash");
+        assert_eq!(event.message_count, 1);
+        assert!(event.has_tool_calls);
+        let usage = event.usage.as_ref().expect("token usage");
+        assert_eq!(usage.input_tokens, Some(100));
+        assert_eq!(usage.output_tokens, Some(50));
+        assert_eq!(usage.total_tokens, Some(150));
+    }
+
+    #[test]
+    fn request_capture_artifact_recovery_depends_on_llm_event_count_only() {
+        assert!(should_recover_request_capture_artifacts(true, 0));
+        assert!(!should_recover_request_capture_artifacts(true, 1));
+        assert!(!should_recover_request_capture_artifacts(false, 0));
     }
 
     #[test]
@@ -4017,6 +4227,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
+    let mut llm_request_events_written: usize = 0;
     loop {
         trace!("Main loop tick start");
 
@@ -4599,6 +4810,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         warn!(%error, "Failed to write LLM request event to AHR");
                     } else {
                         agent_event_idx = agent_event_idx.saturating_add(1);
+                        llm_request_events_written = llm_request_events_written.saturating_add(1);
                     }
                 }
             }
@@ -5181,11 +5393,56 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         },
     )
     .await;
+    llm_request_events_written =
+        llm_request_events_written.saturating_add(drained_llm_request_events);
     if drained_llm_request_events > 0 {
         debug!(
             count = drained_llm_request_events,
             "Drained queued LLM request events after recorded process exit"
         );
+    }
+    if should_recover_request_capture_artifacts(
+        transparent_request_capture_active,
+        llm_request_events_written,
+    ) {
+        if let Some(out_dir) = env::var_os("AH_REQUEST_CAPTURE_OUT_DIR").map(PathBuf::from) {
+            match llm_request_events_from_capture_artifacts(&out_dir) {
+                Ok(events) => {
+                    let mut reconstructed = 0usize;
+                    for event in events {
+                        if let Err(error) = write_session_event_record(
+                            &session,
+                            &event,
+                            agent_event_idx,
+                            EVENT_TAG_AGENT_MESSAGE,
+                        ) {
+                            warn!(
+                                %error,
+                                out_dir = %out_dir.display(),
+                                "Failed to write reconstructed LLM request event to AHR"
+                            );
+                        } else {
+                            agent_event_idx = agent_event_idx.saturating_add(1);
+                            reconstructed += 1;
+                        }
+                    }
+                    if reconstructed > 0 {
+                        warn!(
+                            count = reconstructed,
+                            out_dir = %out_dir.display(),
+                            "Recovered LLM request events from request-capture artifacts after notification drain produced none"
+                        );
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        out_dir = %out_dir.display(),
+                        "Failed to recover LLM request events from request-capture artifacts"
+                    );
+                }
+            }
+        }
     }
 
     let drain_timeout_ms = tool_result_snapshot_delay_ms.saturating_add(100).max(100);

@@ -240,8 +240,10 @@ mod fuse_impl {
             backstore,
             overlay,
             security: agentfs_core::config::SecurityPolicy {
+                enforce_posix_permissions: true,
                 default_uid: current_uid,
                 default_gid: current_gid,
+                root_bypass_permissions: false,
                 ..Default::default()
             },
             ..Default::default()

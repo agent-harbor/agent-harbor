@@ -4062,31 +4062,6 @@ impl fuser::Filesystem for AgentFsFuse {
         let old_name_bytes = name.as_bytes();
         let new_name_bytes = newname.as_bytes();
 
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/fuse-debug.log")
-            {
-                let _ = writeln!(
-                    f,
-                    "[FUSE rename] parent={} name={:?} (bytes: {:?}) -> newparent={} newname={:?}",
-                    parent,
-                    name,
-                    name.as_bytes(),
-                    newparent,
-                    newname
-                );
-                let _ = writeln!(
-                    f,
-                    "[FUSE rename] old_path={:?} new_path={:?}",
-                    String::from_utf8_lossy(&old_path),
-                    String::from_utf8_lossy(&new_path)
-                );
-            }
-        }
-
         match self.branch_rename(&client_pid, old_path_obj, new_path_obj) {
             Ok(()) => {
                 self.purge_by_canonical_path(&new_path, Some(newparent), Some(new_name_bytes));
@@ -4097,23 +4072,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 self.invalidate_entry(newparent, new_name_bytes);
                 reply.ok();
             }
-            Err(FsError::NotFound) => {
-                {
-                    use std::io::Write;
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("/tmp/fuse-debug.log")
-                    {
-                        let _ = writeln!(
-                            f,
-                            "[FUSE rename] FAILED with NotFound for old_path={:?}",
-                            String::from_utf8_lossy(&old_path)
-                        );
-                    }
-                }
-                reply.error(ENOENT);
-            }
+            Err(FsError::NotFound) => reply.error(ENOENT),
             Err(FsError::AlreadyExists) => reply.error(EEXIST),
             Err(FsError::AccessDenied) => reply.error(EACCES),
             Err(FsError::NotADirectory) => reply.error(ENOTDIR),
@@ -4236,42 +4195,9 @@ impl fuser::Filesystem for AgentFsFuse {
         let new_path_obj = self.path_from_bytes(&new_path);
         let client_pid = self.get_client_pid(req);
 
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/fuse-debug.log")
-            {
-                let _ = writeln!(
-                    f,
-                    "[FUSE link] ino={} old_path_bytes={:?} new_path={:?} newname={:?}",
-                    ino,
-                    String::from_utf8_lossy(old_path_bytes),
-                    String::from_utf8_lossy(&new_path),
-                    newname
-                );
-            }
-        }
-
         match self.branch_link(&client_pid, old_path, new_path_obj) {
             Ok(()) => match self.branch_getattr(&client_pid, new_path_obj) {
                 Ok(attr) => {
-                    {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open("/tmp/fuse-debug.log")
-                        {
-                            let _ = writeln!(
-                                f,
-                                "[FUSE link] SUCCESS - calling record_hardlink_path({:?}, ino={})",
-                                String::from_utf8_lossy(&new_path),
-                                ino
-                            );
-                        }
-                    }
                     // Use record_hardlink_path instead of record_path_for_node to avoid
                     // overwriting the inode → path mapping. This is critical for macFUSE
                     // compatibility: see macFUSE issues #409 and #466.

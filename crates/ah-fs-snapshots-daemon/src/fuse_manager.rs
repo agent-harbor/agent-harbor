@@ -662,8 +662,10 @@ fn build_fs_config(
     // the adapter's environment as a kill switch for ad-hoc opt-outs.
     config.backstore = backstore_from_request(&request.backstore, tmpfs_root)?;
     // Set default ownership to the requesting user so files are accessible
+    config.security.enforce_posix_permissions = true;
     config.security.default_uid = request.uid;
     config.security.default_gid = request.gid;
+    config.security.root_bypass_permissions = false;
     Ok(config)
 }
 
