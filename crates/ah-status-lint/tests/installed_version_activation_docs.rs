@@ -752,6 +752,15 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    assert_all_present(
+        "Prepared guest lease maintenance Just target",
+        &justfile,
+        &[
+            "test-prepared-guest-lease-maintenance:",
+            "run-prepared-guest-lease-maintenance-test.sh",
+        ],
+        &log,
+    );
     let linux_package_activation_gate_design = read_repo(
         "tests/package-activation-gate/Linux-Package-Activation-Gate-Test-Design.md",
         &log,
@@ -779,6 +788,35 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    let lease_maintenance_design = read_repo(
+        "tests/prepared-guest-leases/Prepared-Guest-Lease-Maintenance-Test-Design.md",
+        &log,
+    );
+    assert_all_present(
+        "Prepared guest lease maintenance design",
+        &lease_maintenance_design,
+        &[
+            "operator maintenance proof",
+            "same pool and state directories used by",
+            "`with-prepared-guest-lease.sh`",
+            "active lease files whose helper lock is currently held",
+            "stale active lease files whose helper lock is not held",
+            "quarantined resources",
+            "Inventory mode is fail-closed",
+            "`guest_id`",
+            "`resource_id`",
+            "`base_artifact_id`",
+            "`action`",
+            "`status: \"passed\"`",
+            "`evidence_dir`",
+            "If the lock is held by a live helper or cleanup process",
+            "Clearing is archival, not deletion",
+            "`target/test-logs/prepared-guest-lease-maintenance/<run-id>/`",
+            "does not implement",
+            "full M6/M7 release gates",
+        ],
+        &log,
+    );
     assert_all_present(
         "M6 package-upgrade release-gate narrative",
         m6,
@@ -795,6 +833,56 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
     );
 
     let m6_verifications = parse_verification_entries(m6);
+    let lease_maintenance = m6_verifications
+        .get("prepared_guest_lease_maintenance_requires_matching_restore_evidence")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the prepared guest lease maintenance proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        lease_maintenance.status,
+        "completed",
+        "Prepared guest lease maintenance proof must be completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-prepared-guest-lease-maintenance`",
+        "active leases",
+        "stale active lease files without held locks",
+        "quarantined resources",
+        "archives",
+        "pool records",
+        "fails closed by default",
+        "refuses stale clearing while the helper lock is held",
+        "`guest_id`",
+        "`resource_id`",
+        "`base_artifact_id`",
+        "`action`",
+        "`status=passed`",
+        "`evidence_dir`",
+        "per-action JSONL logs",
+        "machine-readable summaries",
+        "stale/quarantine archive records with embedded evidence",
+        "successful reacquisition after matching evidence",
+        "operator/control-plane maintenance proof only",
+        "does not implement real Docker, Incus, VM, macOS, Windows, package-upgrade, or cleanup/restore executors",
+        "does not claim full M6 release gates",
+    ] {
+        assert!(
+            lease_maintenance.description.contains(term)
+                || lease_maintenance
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Prepared guest lease maintenance proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            lease_maintenance.description,
+            lease_maintenance.evidence,
+            log.failure_hint()
+        );
+    }
+
     let docker_lifecycle = m6_verifications
         .get("docker_prepared_guest_lifecycle_starts_from_base_artifact_and_cleans_up")
         .unwrap_or_else(|| {
@@ -1457,6 +1545,18 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             log.failure_hint()
         );
     }
+    assert_all_present(
+        "M6 remaining broad host-side package harness gaps",
+        m6,
+        &[
+            "- [ ] Build the full host-side package-upgrade harness that starts from maintained Docker, Incus, VM, or disposable-host base artifacts.",
+            "- [ ] Integrate the lease helper with the full host-side package-upgrade harness and backend cleanup/restore executors.",
+            "- [X] Add the Linux-verifiable operator stale-lease maintenance runbook proof with evidence-gated stale/quarantine clearing.",
+            "- [X] Add separate fast local package contract tests and slow container/VM release-gate tests.",
+            "- [X] Gate developer convenience runs by host capability while keeping release-gate container/VM jobs mandatory.",
+        ],
+        &log,
+    );
     assert_all_present(
         "M6 Docker prepared guest lifecycle and evidence-gate non-goals",
         m6,

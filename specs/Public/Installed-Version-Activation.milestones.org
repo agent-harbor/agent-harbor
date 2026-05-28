@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof, VM restore executors, Incus package-upgrade workloads, prepared VM pool integration, AppImage auto-update, non-Docker portable/AppImage platform coverage, macOS, Windows, non-Docker package-manager/container/VM rollback coverage, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, Linux-local mocked-LLM real ACP adapter activation proof, the Linux portable tarball side-by-side activation proof, the Linux AppImage side-by-side activation proof, the Linux AppImage rollback fault-injection proof, the Linux portable/AppImage evidence-bundle gate, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, Incus prepared snapshot recipe, Docker/Linux package-upgrade evidence-bundle gate, Docker/Linux package-rollback evidence-bundle gate, Linux package-activation coverage gate, prepared-guest lease helper, prepared guest capability/inventory contract, Docker prepared-guest lifecycle proof, Incus prepared-guest lifecycle proof, Linux-local public activation rollback fault-injection proof, DEB/apt, RPM/dnf, APK/apk, and Pacman package-manager rollback fault-injection proofs, and the DEB/apt, RPM/dnf, APK/apk, plus Pacman AI-tools package-manager rollback fault-injection proofs are implemented.
+  :next_steps: M2 Darwin runtime proof, VM restore executors, Incus package-upgrade workloads, prepared VM pool integration, AppImage auto-update, non-Docker portable/AppImage platform coverage, macOS, Windows, non-Docker package-manager/container/VM rollback coverage, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, Linux-local mocked-LLM real ACP adapter activation proof, the Linux portable tarball side-by-side activation proof, the Linux AppImage side-by-side activation proof, the Linux AppImage rollback fault-injection proof, the Linux portable/AppImage evidence-bundle gate, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, Incus prepared snapshot recipe, Docker/Linux package-upgrade evidence-bundle gate, Docker/Linux package-rollback evidence-bundle gate, Linux package-activation coverage gate, prepared-guest lease helper, prepared-guest operator stale-lease maintenance runbook proof, prepared guest capability/inventory contract, Docker prepared-guest lifecycle proof, Incus prepared-guest lifecycle proof, Linux-local public activation rollback fault-injection proof, DEB/apt, RPM/dnf, APK/apk, and Pacman package-manager rollback fault-injection proofs, and the DEB/apt, RPM/dnf, APK/apk, plus Pacman AI-tools package-manager rollback fault-injection proofs are implemented.
   :last_updated: 2026-05-28
   :current_milestone: M6 (Linux-verifiable slices in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, a Linux-local mocked-LLM proof now runs real OpenCode, Codex, and Claude ACP adapters through production stable launcher semantics across an N to N+1 activation, the Linux portable tarball path has a Docker-backed side-by-side activation proof, the Linux AppImage path has Docker-backed side-by-side activation and rollback fault-injection proofs using the repo-pinned Nix AppImage bundler, a Linux portable/AppImage evidence-bundle gate validates the portable tarball, AppImage upgrade, and AppImage rollback Docker proof evidence, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, Docker/Linux package-upgrade and package-rollback evidence gates validate the nested prepared-matrix proof artifacts, a Linux package-activation coverage gate now separates developer convenience capability-aware checks from release-mode fail-closed coverage for the completed Linux slices, the prepared-guest lease helper has a local process-safety/quarantine integration test, a prepared guest capability/inventory contract now probes Docker, Incus, QEMU/KVM/libvirt, SSH, and Windows remoting host capabilities and validates cross-backend prepared guest records while recording unavailable backends honestly, a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases, a Linux Incus lifecycle proof now leases a real local cached Incus image/snapshot artifact, restores the base snapshot, clones a disposable instance, validates guest commands, cleans it up, and archives the lease, an Incus prepared snapshot recipe now rebuilds and validates a local cached NixOS container snapshot with Agent Harbor metadata, marker evidence, lease-backed disposable clone validation, and default cleanup, the public activation CLI now has a Linux-local rollback proof for successor adoption failure, DEB/apt, RPM/dnf, and Pacman have Docker-backed package-manager rollback proofs for `AH_DAEMON_UPGRADE_FAULT=before-adoption`, APK/apk has a Docker-backed package-manager rollback proof using a stale runner live-reference fault because apk strips `AH_DAEMON_UPGRADE_FAULT` from maintainer scripts, and DEB/apt, RPM/dnf, APK/apk, plus Pacman have Docker-backed AI-tools rollback proofs using deterministic AI-tool payload fixtures.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, a Linux-local mocked-LLM proof now runs real OpenCode, Codex, and Claude ACP adapters through production stable launcher semantics across an N to N+1 activation, the Linux portable tarball path has a Docker-backed side-by-side activation proof, the Linux AppImage path has Docker-backed side-by-side activation and rollback fault-injection proofs using the repo-pinned Nix AppImage bundler, a Linux portable/AppImage evidence-bundle gate validates the portable tarball, AppImage upgrade, and AppImage rollback Docker proof evidence, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, Docker/Linux package-upgrade and package-rollback evidence gates validate the nested prepared-matrix proof artifacts, a Linux package-activation coverage gate now separates developer convenience capability-aware checks from release-mode fail-closed coverage for the completed Linux slices, the prepared-guest lease helper has a local process-safety/quarantine integration test plus an evidence-gated operator stale-lease maintenance proof, a prepared guest capability/inventory contract now probes Docker, Incus, QEMU/KVM/libvirt, SSH, and Windows remoting host capabilities and validates cross-backend prepared guest records while recording unavailable backends honestly, a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases, a Linux Incus lifecycle proof now leases a real local cached Incus image/snapshot artifact, restores the base snapshot, clones a disposable instance, validates guest commands, cleans it up, and archives the lease, an Incus prepared snapshot recipe now rebuilds and validates a local cached NixOS container snapshot with Agent Harbor metadata, marker evidence, lease-backed disposable clone validation, and default cleanup, the public activation CLI now has a Linux-local rollback proof for successor adoption failure, DEB/apt, RPM/dnf, and Pacman have Docker-backed package-manager rollback proofs for `AH_DAEMON_UPGRADE_FAULT=before-adoption`, APK/apk has a Docker-backed package-manager rollback proof using a stale runner live-reference fault because apk strips `AH_DAEMON_UPGRADE_FAULT` from maintainer scripts, and DEB/apt, RPM/dnf, APK/apk, plus Pacman have Docker-backed AI-tools rollback proofs using deterministic AI-tool payload fixtures.
   :END:
 
 * Introduction
@@ -867,6 +867,7 @@
     - [X] Build a Linux portable/AppImage evidence-bundle gate over the Docker-backed portable tarball, AppImage upgrade, and AppImage rollback proofs.
     - [X] Build a Linux-verifiable prepared guest capability/inventory detector and validator for Docker, Incus image/snapshot, QEMU/libvirt VM snapshot, macOS SSH host, and Windows SSH/WinRM host profile records.
     - [X] Build a Linux package-activation coverage gate that separates developer convenience capability-aware checks from release-mode fail-closed evidence coverage.
+    - [X] Build a Linux-verifiable operator stale-lease maintenance runbook proof that inventories lease state and clears stale or quarantined resources only with matching cleanup/restore evidence.
     - [ ] Build the full host-side package-upgrade harness that starts from maintained Docker, Incus, VM, or disposable-host base artifacts.
     - [ ] Build guest-side drivers for Linux containers, NixOS system tests, macOS, and Windows package install/upgrade flows.
     - [X] Build a process-safe prepared guest lease helper that queues when all matching prepared environments are busy.
@@ -965,6 +966,10 @@
       description: Verifies concurrent tests cannot use the same mutable prepared guest and wait for another matching guest or a released lease.
       status: completed
       evidence: `just test-prepared-guest-leases` writes evidence under `target/test-logs/prepared-guest-leases/<run-id>/`, including the test pool, active lease snapshots, heartbeat snapshots, worker timing events, archived lease records, quarantine records, retry logs, and `assertions.json`.
+    - test_name: prepared_guest_lease_maintenance_requires_matching_restore_evidence
+      description: Runs `just test-prepared-guest-lease-maintenance`, inventories active leases, stale active lease files without held locks, quarantined resources, archives, and pool records, fails closed by default for stale or quarantined resources, refuses stale clearing while the helper lock is held, and clears stale lease or quarantine records only when matching structured cleanup/restore evidence names `guest_id`, `resource_id`, `base_artifact_id`, `action`, `status=passed`, and `evidence_dir`.
+      status: completed
+      evidence: `just test-prepared-guest-lease-maintenance` writes evidence under `target/test-logs/prepared-guest-lease-maintenance/<run-id>/`, including maintenance inventory JSON, per-action JSONL logs, machine-readable summaries, stale/quarantine archive records with embedded evidence, blocked reacquisition attempts, successful reacquisition after matching evidence, and `assertions.json`. This is an operator/control-plane maintenance proof only and does not implement real Docker, Incus, VM, macOS, Windows, package-upgrade, or cleanup/restore executors, and does not claim full M6 release gates.
     - test_name: prepared_guest_capability_inventory_contract_detects_backends_and_validates_pool
       description: Runs `just test-prepared-guest-capabilities`, creates unique evidence under `target/test-logs/prepared-guest-capabilities/<run-id>/`, probes real host capabilities for `docker`, `incus`, `qemu-system-x86_64`, `/dev/kvm`, `ssh`, configured SSH host profiles, configured WinRM endpoints, and Windows remoting commands, then validates Docker, Incus image/snapshot, QEMU/libvirt VM snapshot, macOS SSH host profile, and Windows SSH/WinRM host profile records. The validator checks required fields, base artifact id schemes, exact-match selectors, quarantined records, duplicate mutable resources including duplicate mutable resource IDs hidden behind different selectors, and runnable claim without host capability evidence or backend capability failure cases. Unavailable backends are recorded with explicit reasons; this does not run Incus restores, VM restores, macOS/Windows package upgrades, or full M6 release gates.
       status: completed
@@ -1062,6 +1067,32 @@
     automatic stale-lease stealing. Stale lease maintenance remains
     operator-visible by design because a stale heartbeat can coexist with a
     still-running guest or cleanup process.
+
+    The operator stale-lease maintenance runbook slice is covered by `just
+    test-prepared-guest-lease-maintenance`. It adds
+    `tests/prepared-guest-leases/prepared-guest-lease-maintenance.sh`, which
+    scans the same pool and state directories as the helper, emits JSON
+    inventory for active held leases, stale active lease files without held
+    locks, quarantined resources, lease and quarantine archives, and pool
+    records, and exits nonzero by default when stale or quarantined resources
+    remain. Clear actions are explicit and evidence-gated:
+    `--clear-stale <guest-id> --restore-evidence <json>` and
+    `--clear-quarantine <guest-id> --restore-evidence <json>` require
+    structured JSON with matching `guest_id`, `resource_id`,
+    `base_artifact_id`, `action`, `status=passed`, and `evidence_dir`.
+    Cleared stale lease records are archived under `lease-archive`, cleared
+    quarantine records are archived under `quarantine-archive`, and every
+    action writes JSONL logs plus a machine-readable summary under the run's
+    evidence directory. The proof also verifies that a stale-looking lease file
+    is not cleared while the helper lock is held by a live process.
+
+    This maintenance proof is still only an operator/control-plane slice. It
+    does not implement Docker container cleanup, Incus package-workload
+    restores, VM snapshot restores, macOS or Windows disposable-host reset
+    automation, package-upgrade driver integration, or full M6 release gates.
+    Backend cleanup/restore executors must produce the structured evidence that
+    this maintenance command validates before a resource is returned to the
+    lease pool.
 
     The prepared guest capability/inventory slice is covered by `just
     test-prepared-guest-capabilities`. It creates a cross-backend inventory
@@ -1525,6 +1556,9 @@
     - tests/prepared-guest-leases/Prepared-Guest-Lease-Test-Design.md - Focused lease helper design and non-goals.
     - tests/prepared-guest-leases/with-prepared-guest-lease.sh - Generic process-safe prepared guest lease helper.
     - tests/prepared-guest-leases/run-prepared-guest-lease-test.sh - Linux integration test for queueing, metadata, heartbeat, and quarantine behavior.
+    - tests/prepared-guest-leases/Prepared-Guest-Lease-Maintenance-Test-Design.md - Operator stale-lease maintenance design and non-goals.
+    - tests/prepared-guest-leases/prepared-guest-lease-maintenance.sh - Evidence-gated inventory and clear command for stale active leases and quarantine records.
+    - tests/prepared-guest-leases/run-prepared-guest-lease-maintenance-test.sh - Linux integration test for maintenance inventory, fail-closed evidence validation, archival, and reacquisition behavior.
     - tests/prepared-guest-capabilities/Prepared-Guest-Capability-Inventory-Test-Design.md - Cross-backend prepared guest capability/inventory contract design and limits.
     - tests/prepared-guest-capabilities/run-prepared-guest-capabilities-test.sh - Host-side detector and validator for prepared guest inventory records and selectors.
     - tests/prepared-docker-guests/Prepared-Docker-Guest-Lifecycle-Test-Design.md - Docker-only prepared guest lifecycle proof design and non-goals.
@@ -1562,14 +1596,15 @@
     - [X] Define the cross-backend prepared guest capability/inventory contract for Docker, Incus image/snapshot, QEMU/libvirt VM snapshot, macOS SSH host, and Windows SSH/WinRM host records.
     - [X] Add an Incus image/snapshot restore and cleanup lifecycle proof.
     - [X] Add an Incus prepared snapshot rebuild and validation recipe for the local cached NixOS container image.
+    - [X] Add the Linux-verifiable operator stale-lease maintenance runbook proof with evidence-gated stale/quarantine clearing.
     - [ ] Implement actual QEMU/libvirt VM snapshot restore and cleanup executors.
     - [ ] Implement macOS and Windows disposable host profile restore/cleanup runbooks or automation.
-    - [ ] Integrate the lease helper with the full host-side package-upgrade harness, cleanup/restore executors, and operator stale-lease maintenance runbooks.
+    - [ ] Integrate the lease helper with the full host-side package-upgrade harness and backend cleanup/restore executors.
     - [ ] Define base image/snapshot rebuild and validation recipes for VM and disposable-host platforms, plus Incus package-workload images beyond the local cached NixOS snapshot recipe.
     - [ ] Add broader package-manager/container/VM rollback fault-injection coverage for failed activation and successor-daemon failures.
-    - [ ] Add separate fast local package contract tests and slow container/VM release-gate tests.
+    - [X] Add separate fast local package contract tests and slow container/VM release-gate tests.
     - [ ] Add per-test log files and concise failure summaries.
-    - [ ] Gate developer convenience runs by host capability while keeping release-gate container/VM jobs mandatory.
+    - [X] Gate developer convenience runs by host capability while keeping release-gate container/VM jobs mandatory.
 
 ** M7: Production Gate, Documentation, and Cleanup Policy
    :PROPERTIES:

@@ -611,6 +611,10 @@ test-native-linux-package-rollback-evidence-gate:
 test-prepared-guest-leases:
     @./tests/prepared-guest-leases/run-prepared-guest-lease-test.sh
 
+# Run the evidence-gated prepared guest lease maintenance integration test.
+test-prepared-guest-lease-maintenance:
+    @./tests/prepared-guest-leases/run-prepared-guest-lease-maintenance-test.sh
+
 # Run the prepared guest capability/inventory contract validator.
 test-prepared-guest-capabilities:
     @./tests/prepared-guest-capabilities/run-prepared-guest-capabilities-test.sh
