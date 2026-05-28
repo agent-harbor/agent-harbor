@@ -1265,10 +1265,10 @@
     prepared-guest integration, Incus, VM snapshots, macOS, Windows, AppImage auto-update,
     and broader package-manager/container/VM rollback coverage remain
     outstanding before M6 and M7 release gates can be marked complete. The
-    post-takeover publication failure injection is complete only for
-    Linux-local public activation and the DEB/apt plus RPM/dnf Docker
-    package-manager proofs, not for APK/apk, Pacman, AI-tools package-manager,
-    Incus, VM, or non-Linux coverage.
+    post-takeover publication failure injection is complete for Linux-local
+    public activation and the DEB/apt, RPM/dnf, and Pacman Docker
+    package-manager proofs, not for APK/apk, AI-tools package-manager, Incus,
+    VM, non-Linux/non-Docker coverage, or broader release-gate scope.
 
     The eighth implemented M6 slice is the Linux-local mocked-LLM real ACP
     adapter activation proof. It uses the ACP scenario harness rather than a
@@ -1429,11 +1429,28 @@
     occurs, old N runners stay live, new runners use N+1, and cleanup refuses
     N until old runners exit.
 
-    This rollback proof is deliberately Pacman/Arch-only. It does not claim
-    DEB/apt, RPM/dnf, APK/apk, AI-tools rollback, AppImage rollback, Incus or VM restore
-    behavior, macOS, Windows, real-adapter package-manager sessions,
-    package-manager post-takeover publication failure injection, broader
-    package-manager/container/VM rollback coverage, or full release gates.
+    The before-adoption target is deliberately Pacman/Arch-only and, by
+    itself, covers only `AH_DAEMON_UPGRADE_FAULT=before-adoption`. A focused
+    follow-on Pacman/Arch package-manager slice adds the post-takeover
+    publication-failure rollback proof. `just
+    test-native-linux-pacman-post-takeover-rollback-upgrade` reuses the Arch
+    package-manager rollback harness with
+    `AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`, records
+    that Pacman preserves that activation fault into `post_upgrade`, injects
+    the failure after N+1 successor takeover and before public current-pointer
+    publication, verifies current metadata remains on N, the old runner stays
+    live, activation logs mention post-takeover failure and daemon rollback
+    success, and the daemon is restored to N from a new live process under the
+    N installed-version root. It then clears the fault and repairs through
+    `pacman -U --noconfirm` on the same N+1 package files, verifies current
+    metadata advances to N+1, daemon handoff occurs, old N runners remain
+    live, new runners use N+1, and cleanup refuses N until old runners exit.
+
+    These Pacman rollback proofs do not claim DEB/apt, RPM/dnf, APK/apk,
+    AI-tools post-takeover rollback, AppImage rollback, Incus or VM restore
+    behavior, macOS, Windows, real-adapter package-manager sessions, broader
+    package-manager/container/VM rollback coverage, release-gate coverage for
+    post-takeover publication failure injection, or full release gates.
 
     The thirteenth implemented M6 slice is the DEB/apt `agent-harbor-ai-tools`
     rollback fault-injection proof. `just
@@ -1538,9 +1555,9 @@
     Docker/Linux native package rollback proofs only. It still does not add
     Incus restore behavior, VM snapshot restore, macOS or Windows rollback
     evidence, AppImage auto-update, decoded real-adapter sessions
-    with a mocked LLM server, package-manager post-takeover publication failure
-    injection, or final release-gate policy enforcement across every package
-    family.
+    with a mocked LLM server, release-gate coverage for package-manager
+    post-takeover publication failure injection, or final release-gate policy
+    enforcement across every package family.
 
     The seventeenth implemented M6 slice is the Linux portable/AppImage evidence
     bundle gate. `just test-portable-linux-evidence-gate` runs the portable
