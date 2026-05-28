@@ -68,19 +68,19 @@ echo "csources: url=$csources_url branch=$csources_branch hash=$csources_hash di
 # `gcc` but honors $CC. We force gcc explicitly so the run is comparable
 # across configs — silently switching to clang would change the numbers.
 case "$(uname -s 2>/dev/null || echo Windows)" in
-  MINGW* | MSYS* | CYGWIN* | Windows*)
-    is_windows=1
-    # `cmd /c <name>` does NOT look in cwd unless the name carries a path
-    # prefix — even though interactive `cmd.exe` does. Without `.\` the
-    # batch file is silently "not recognized" with non-zero exit. The
-    # double-slash is the Git Bash idiom that prevents MSYS from
-    # mangling `/c` into a Windows path.
-    csources_build_cmd='cmd //c ".\\build.bat"'
-    ;;
-  *)
-    is_windows=0
-    csources_build_cmd="sh build.sh"
-    ;;
+MINGW* | MSYS* | CYGWIN* | Windows*)
+  is_windows=1
+  # `cmd /c <name>` does NOT look in cwd unless the name carries a path
+  # prefix — even though interactive `cmd.exe` does. Without `.\` the
+  # batch file is silently "not recognized" with non-zero exit. The
+  # double-slash is the Git Bash idiom that prevents MSYS from
+  # mangling `/c` into a Windows path.
+  csources_build_cmd='cmd //c ".\\build.bat"'
+  ;;
+*)
+  is_windows=0
+  csources_build_cmd="sh build.sh"
+  ;;
 esac
 
 if ! command -v gcc >/dev/null 2>&1; then
@@ -190,7 +190,7 @@ ah_phase_end
 # uses a regular identifier under tests/ (which Nim's bench-target rules
 # don't touch).
 
-echo 'echo "OK ", NimVersion' > bench_smoke.nim
+echo 'echo "OK ", NimVersion' >bench_smoke.nim
 if [ "$is_windows" = "1" ]; then
   bin/nim.exe c -r --hints:off --skipUserCfg --skipParentCfg bench_smoke.nim
 else
