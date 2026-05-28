@@ -6,6 +6,7 @@ set -euo pipefail
 
 VERSION_N=${AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_VERSION_N:-0.0.240}
 VERSION_N_PLUS_ONE=${AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-0.0.241}
+FAULT_MODE=${AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE:-stale-runner-live-reference}
 
 EVIDENCE_DIR=/evidence
 PACKAGES_DIR=/packages
@@ -62,6 +63,7 @@ post_failure_runner_launcher_pid=
 new_runner_launcher_pid=
 daemon_pid_before=
 daemon_pid_after=
+daemon_pid_after_fault=
 faulted_apk_status=
 apk_recorded_n_plus_one_after_fault=false
 stale_runner_pid=
@@ -113,6 +115,7 @@ cleanup() {
     [ -n "$daemon_pid" ] && kill "$daemon_pid" 2>/dev/null
   fi
   [ -n "${daemon_pid_before:-}" ] && kill "$daemon_pid_before" 2>/dev/null
+  [ -n "${daemon_pid_after_fault:-}" ] && kill "$daemon_pid_after_fault" 2>/dev/null
   [ -n "${daemon_pid_after:-}" ] && kill "$daemon_pid_after" 2>/dev/null
   copy_evidence_snapshot final
 }
@@ -263,6 +266,29 @@ assert_daemon_still_old_after_failed_upgrade() {
   assert_proc_exe_under_version "$pid" "$VERSION_N" daemon-after-failed-upgrade
 }
 
+assert_daemon_rolled_back_after_post_takeover_fault() {
+  local pid pid_version original_pid_state
+  pid=$(jq -r '.pid // empty' "$PID_FILE" 2>/dev/null || true)
+  pid_version=$(jq -r '.version // empty' "$PID_FILE" 2>/dev/null || true)
+  if kill -0 "$daemon_pid_before" 2>/dev/null; then
+    original_pid_state=live-or-unreaped
+  else
+    original_pid_state=not-live
+  fi
+
+  printf 'original_n_pid=%s\nrestored_pid=%s\nrestored_version=%s\noriginal_n_pid_state=%s\n' \
+    "$daemon_pid_before" "$pid" "$pid_version" "$original_pid_state" \
+    >"$EVIDENCE_DIR/daemon-after-post-takeover-fault.txt"
+  [ -n "$pid" ] || fail "post-takeover fault left daemon pid file without a pid"
+  [ "$pid" != "$daemon_pid_before" ] ||
+    fail "post-takeover fault did not restore daemon N from a new process"
+  [ "$pid_version" = "$VERSION_N" ] ||
+    fail "post-takeover fault restored daemon version $pid_version, expected $VERSION_N"
+  kill -0 "$pid" 2>/dev/null ||
+    fail "restored daemon pid $pid is not live after post-takeover fault"
+  assert_proc_exe_under_version "$pid" "$VERSION_N" daemon-after-post-takeover-fault
+}
+
 assert_live_reference_for_runner() {
   local version=$1
   local session_id=$2
@@ -309,6 +335,29 @@ clear_stale_runner_fault() {
   cp "$stale_reference_path" "$EVIDENCE_DIR/stale-runner-live-reference-cleared.json"
   rm -f "$stale_reference_path"
   printf '%s\n' "$stale_reference_path" >"$EVIDENCE_DIR/stale-runner-live-reference-cleared.path"
+}
+
+induce_current_pointer_directory_fault() {
+  local current_pointer="$ACTIVATION_STORE/current"
+
+  wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
+  if [ -e "$current_pointer" ] || [ -L "$current_pointer" ]; then
+    readlink "$current_pointer" >"$EVIDENCE_DIR/current-pointer-before-publication-fault.txt" 2>/dev/null || true
+    rm -f "$current_pointer"
+  fi
+  mkdir "$current_pointer"
+  printf '%s\n' "$current_pointer" >"$EVIDENCE_DIR/current-pointer-directory-fault.path"
+  cp "$ACTIVATION_STORE/current.json" "$EVIDENCE_DIR/current-json-before-publication-fault.json"
+  [ -d "$current_pointer" ] || fail "failed to create current pointer directory fault"
+}
+
+clear_current_pointer_directory_fault() {
+  local current_pointer="$ACTIVATION_STORE/current"
+
+  [ -d "$current_pointer" ] || fail "current pointer directory fault was not present before repair"
+  rmdir "$current_pointer"
+  printf '%s\n' "$current_pointer" >"$EVIDENCE_DIR/current-pointer-directory-fault-cleared.path"
+  wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
 }
 
 assert_ai_tools_present() {
@@ -380,7 +429,9 @@ assert_apk_installed_version() {
 
 run_apk_environment_probe() {
   set +e
-  env AH_DAEMON_UPGRADE_FAULT=before-adoption \
+  env \
+    AH_DAEMON_UPGRADE_FAULT=before-adoption \
+    AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication \
     apk add --allow-untrusted "$PACKAGES_DIR"/probe/ah-apk-env-probe_*.apk \
     >"$EVIDENCE_DIR/apk-env-probe.stdout.log" \
     2>"$EVIDENCE_DIR/apk-env-probe.stderr.log"
@@ -392,8 +443,13 @@ run_apk_environment_probe() {
   cp /apk-scriptlet-env-probe.fault "$EVIDENCE_DIR/apk-scriptlet-env-probe.fault"
   grep -qx 'AH_DAEMON_UPGRADE_FAULT=unset' "$EVIDENCE_DIR/apk-scriptlet-env-probe.fault" ||
     fail "apk preserved AH_DAEMON_UPGRADE_FAULT unexpectedly; inspect apk-scriptlet-env-probe.*"
+  grep -qx 'AH_DAEMON_ACTIVATION_FAULT=unset' "$EVIDENCE_DIR/apk-scriptlet-env-probe.fault" ||
+    fail "apk preserved AH_DAEMON_ACTIVATION_FAULT unexpectedly; inspect apk-scriptlet-env-probe.*"
   if grep -q '^AH_DAEMON_UPGRADE_FAULT=' "$EVIDENCE_DIR/apk-scriptlet-env-probe.env"; then
     fail "apk scriptlet environment unexpectedly contained AH_DAEMON_UPGRADE_FAULT"
+  fi
+  if grep -q '^AH_DAEMON_ACTIVATION_FAULT=' "$EVIDENCE_DIR/apk-scriptlet-env-probe.env"; then
+    fail "apk scriptlet environment unexpectedly contained AH_DAEMON_ACTIVATION_FAULT"
   fi
 }
 
@@ -405,12 +461,32 @@ assert_scriptlet_failure_evidence() {
   for file in \
     "$EVIDENCE_DIR/apk-upgrade-fault.stdout.log" \
     "$EVIDENCE_DIR/apk-upgrade-fault.stderr.log"; do
-    if [ -f "$file" ] &&
-      grep -E 'post-upgrade|script exited with error|successor daemon pid|exited with status|ERROR: agent-harbor-(cli|ai-tools)' "$file" >>"$output"; then
-      found=1
+    if [ -f "$file" ]; then
+      case "$FAULT_MODE" in
+      stale-runner-live-reference)
+        if grep -E 'post-upgrade|script exited with error|successor daemon pid|exited with status|ERROR: agent-harbor-(cli|ai-tools)' "$file" >>"$output"; then
+          found=1
+        fi
+        ;;
+      after-successor-before-publication)
+        if grep -E 'after successor daemon takeover|before publishing current pointer|commit symlink|Is a directory|script exited with error|successor daemon pid|exited with status|ERROR: agent-harbor-(cli|ai-tools)|daemon rollback succeeded' "$file" >>"$output"; then
+          found=1
+        fi
+        ;;
+      esac
     fi
   done
-  [ "$found" -eq 1 ] || fail "faulted apk upgrade did not expose scriptlet failure evidence"
+  [ "$found" -eq 1 ] || fail "faulted apk upgrade did not expose scriptlet or activation rollback failure evidence"
+  case "$FAULT_MODE" in
+  after-successor-before-publication)
+    grep -q 'after successor daemon takeover' "$output" ||
+      fail "post-takeover fault evidence did not mention successor takeover"
+    grep -Eq 'before publishing current pointer|commit symlink|Is a directory' "$output" ||
+      fail "post-takeover fault evidence did not mention current-pointer publication failure"
+    grep -q 'daemon rollback succeeded' "$output" ||
+      fail "post-takeover fault evidence did not mention daemon rollback success"
+    ;;
+  esac
 }
 
 apk_install_version() {
@@ -425,20 +501,42 @@ apk_install_version() {
     "$PACKAGES_DIR/$version"/agent-harbor-ai-tools_*.apk
 }
 
-apk_upgrade_with_stale_runner_expect_failure() {
-  set +e
-  env \
-    AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
-    AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
-    AH_DAEMON_UPGRADE_FAULT=before-adoption \
-    apk add --allow-untrusted \
-    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs_*.apk \
-    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli_*.apk \
-    "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools_*.apk \
-    >"$EVIDENCE_DIR/apk-upgrade-fault.stdout.log" \
-    2>"$EVIDENCE_DIR/apk-upgrade-fault.stderr.log"
-  faulted_apk_status=$?
-  set -e
+apk_upgrade_with_fault_expect_failure() {
+  case "$FAULT_MODE" in
+  stale-runner-live-reference)
+    set +e
+    env \
+      AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
+      AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
+      AH_DAEMON_UPGRADE_FAULT=before-adoption \
+      apk add --allow-untrusted \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs_*.apk \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli_*.apk \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools_*.apk \
+      >"$EVIDENCE_DIR/apk-upgrade-fault.stdout.log" \
+      2>"$EVIDENCE_DIR/apk-upgrade-fault.stderr.log"
+    faulted_apk_status=$?
+    set -e
+    ;;
+  after-successor-before-publication)
+    induce_current_pointer_directory_fault
+    set +e
+    env \
+      AH_NFPM_DAEMON_PID_FILE="$PID_FILE" \
+      AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
+      apk add --allow-untrusted \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs_*.apk \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli_*.apk \
+      "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-ai-tools_*.apk \
+      >"$EVIDENCE_DIR/apk-upgrade-fault.stdout.log" \
+      2>"$EVIDENCE_DIR/apk-upgrade-fault.stderr.log"
+    faulted_apk_status=$?
+    set -e
+    ;;
+  *)
+    fail "unsupported APK AI-tools rollback fault mode: $FAULT_MODE"
+    ;;
+  esac
   printf '%s\n' "$faulted_apk_status" >"$EVIDENCE_DIR/apk-upgrade-fault.status"
   [ "$faulted_apk_status" -ne 0 ] || fail "faulted apk upgrade unexpectedly succeeded"
   assert_scriptlet_failure_evidence
@@ -592,7 +690,15 @@ cleanup_old_version_expect_success() {
     fail "cleanup success output did not report removed version $VERSION_N"
 }
 
-printf 'version_n=%s\nversion_n_plus_one=%s\n' "$VERSION_N" "$VERSION_N_PLUS_ONE" >"$EVIDENCE_DIR/versions.txt"
+case "$FAULT_MODE" in
+stale-runner-live-reference | after-successor-before-publication) ;;
+*)
+  fail "unsupported APK AI-tools rollback fault mode: $FAULT_MODE"
+  ;;
+esac
+
+printf 'version_n=%s\nversion_n_plus_one=%s\nfault_mode=%s\n' \
+  "$VERSION_N" "$VERSION_N_PLUS_ONE" "$FAULT_MODE" >"$EVIDENCE_DIR/versions.txt"
 
 run_logged apk-prereqs apk add --quiet jq procps ca-certificates fuse3 tmux
 run_apk_environment_probe
@@ -629,19 +735,32 @@ kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid is
 assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-ai-tool-runner-before-failed-upgrade
 assert_live_reference_for_runner "$VERSION_N" old-apk-ai-tools-rollback-session
 
-create_stale_runner_reference
+if [ "$FAULT_MODE" = stale-runner-live-reference ]; then
+  create_stale_runner_reference
+fi
 
-apk_upgrade_with_stale_runner_expect_failure
+apk_upgrade_with_fault_expect_failure
 copy_evidence_snapshot after-failed-upgrade
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N"
-assert_daemon_still_old_after_failed_upgrade
+case "$FAULT_MODE" in
+stale-runner-live-reference)
+  assert_daemon_still_old_after_failed_upgrade
+  daemon_pid_after_fault=$daemon_pid_before
+  ;;
+after-successor-before-publication)
+  assert_daemon_rolled_back_after_post_takeover_fault
+  daemon_pid_after_fault=$(jq -r '.pid // empty' "$PID_FILE")
+  ;;
+esac
 kill -0 "$old_tool_pid" 2>/dev/null || fail "old codex pid $old_tool_pid died during faulted apk upgrade"
 assert_tool_metadata "$OLD_READY" "$VERSION_N" codex
 assert_shell_tool_cmdline_under_version "$old_tool_pid" "$VERSION_N" codex old-codex-after-failed-upgrade
 kill -0 "$old_runner_pid" 2>/dev/null || fail "old runner pid $old_runner_pid died during faulted apk upgrade"
 assert_proc_exe_under_version "$old_runner_pid" "$VERSION_N" old-ai-tool-runner-after-failed-upgrade
 assert_live_reference_for_runner "$VERSION_N" old-apk-ai-tools-rollback-session
-assert_stale_runner_reference "$VERSION_N" stale-apk-ai-tools-rollback-session "$stale_runner_pid"
+if [ "$FAULT_MODE" = stale-runner-live-reference ]; then
+  assert_stale_runner_reference "$VERSION_N" stale-apk-ai-tools-rollback-session "$stale_runner_pid"
+fi
 
 run_logged codex-direct-after-failed-upgrade /usr/bin/codex
 assert_tool_metadata "$EVIDENCE_DIR/codex-direct-after-failed-upgrade.stdout.log" "$VERSION_N" codex
@@ -660,15 +779,22 @@ assert_proc_exe_under_version "$post_failure_runner_pid" "$VERSION_N" post-failu
 assert_live_reference_for_runner "$VERSION_N" post-failure-apk-ai-tools-rollback-session
 copy_evidence_snapshot before-repair
 
-clear_stale_runner_fault
+case "$FAULT_MODE" in
+stale-runner-live-reference)
+  clear_stale_runner_fault
+  ;;
+after-successor-before-publication)
+  clear_current_pointer_directory_fault
+  ;;
+esac
 apk_repair_after_fault
 assert_apk_installed_version agent-harbor-fs "$VERSION_N_PLUS_ONE"
 assert_apk_installed_version agent-harbor-cli "$VERSION_N_PLUS_ONE"
 assert_apk_installed_version agent-harbor-ai-tools "$VERSION_N_PLUS_ONE"
 wait_for_json_root "$ACTIVATION_STORE/current.json" "$VERSION_N_PLUS_ONE"
 assert_ai_tools_present "$VERSION_N_PLUS_ONE"
-daemon_pid_after=$(wait_for_daemon_version "$VERSION_N_PLUS_ONE" "$daemon_pid_before")
-[ "$daemon_pid_after" != "$daemon_pid_before" ] || fail "daemon PID did not advance after apk repair"
+daemon_pid_after=$(wait_for_daemon_version "$VERSION_N_PLUS_ONE" "$daemon_pid_after_fault")
+[ "$daemon_pid_after" != "$daemon_pid_after_fault" ] || fail "daemon PID did not advance after apk repair"
 assert_proc_exe_under_version "$daemon_pid_after" "$VERSION_N_PLUS_ONE" daemon-after-repair
 copy_evidence_snapshot after-repair
 
@@ -724,19 +850,28 @@ cat >"$EVIDENCE_DIR/assertions.json" <<EOF
   "apk_ai_tools_rollback_upgrade_used_apk_fix_reinstall_for_repair": true,
   "version_n": "$VERSION_N",
   "version_n_plus_one": "$VERSION_N_PLUS_ONE",
+  "fault": "$FAULT_MODE",
+  "fault_mode": "$FAULT_MODE",
   "apk_scriptlet_preserved_ah_daemon_upgrade_fault": false,
+  "apk_scriptlet_preserved_ah_daemon_activation_fault": false,
   "apk_scriptlet_environment_probe_recorded": true,
-  "fault_injection_route": "stale-runner-live-reference",
+  "fault_injection_route": "$([ "$FAULT_MODE" = stale-runner-live-reference ] && printf stale-runner-live-reference || printf activation-store-current-directory-publication-failure)",
   "faulted_apk_status": $faulted_apk_status,
   "apk_recorded_n_plus_one_after_fault": $apk_recorded_n_plus_one_after_fault,
   "scriptlet_failure_evidence_recorded": true,
-  "stale_runner_pid": $stale_runner_pid,
-  "stale_runner_live_reference_created": true,
-  "stale_runner_live_reference_cleared_before_repair": true,
+  "stale_runner_pid": ${stale_runner_pid:-0},
+  "stale_runner_live_reference_created": $([ "$FAULT_MODE" = stale-runner-live-reference ] && printf true || printf false),
+  "stale_runner_live_reference_cleared_before_repair": $([ "$FAULT_MODE" = stale-runner-live-reference ] && printf true || printf false),
+  "current_pointer_directory_fault_created": $([ "$FAULT_MODE" = after-successor-before-publication ] && printf true || printf false),
+  "current_pointer_directory_fault_cleared_before_repair": $([ "$FAULT_MODE" = after-successor-before-publication ] && printf true || printf false),
   "ai_tool_payloads_are_deterministic_shell_fixtures": true,
   "current_metadata_stayed_on_n_after_fault": true,
-  "daemon_pid_after_fault": $daemon_pid_before,
-  "daemon_pid_unchanged_after_fault": true,
+  "daemon_pid_after_fault": $daemon_pid_after_fault,
+  "daemon_pid_unchanged_after_fault": $([ "$FAULT_MODE" = stale-runner-live-reference ] && printf true || printf false),
+  "daemon_version_n_after_fault": true,
+  "post_takeover_fault_restored_daemon_from_new_n_process": $([ "$FAULT_MODE" = after-successor-before-publication ] && printf true || printf false),
+  "post_takeover_fault_logs_reported_takeover_and_rollback_success": $([ "$FAULT_MODE" = after-successor-before-publication ] && printf true || printf false),
+  "post_takeover_publication_failure_evidence_recorded": $([ "$FAULT_MODE" = after-successor-before-publication ] && printf true || printf false),
   "old_codex_survived_faulted_apk_upgrade": true,
   "old_ai_tool_runner_survived_faulted_apk_upgrade": true,
   "post_failure_direct_codex_payload_root": "$ACTIVATION_STORE/versions/$VERSION_N",

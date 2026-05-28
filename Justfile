@@ -593,6 +593,12 @@ test-native-linux-apk-ai-tools-upgrade:
 test-native-linux-apk-ai-tools-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-apk-ai-tools-rollback-upgrade-test.sh
 
+# Run the Docker-backed APK/apk AI-tools post-takeover publication-failure rollback proof.
+test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade:
+    AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication \
+    AH_APK_AI_TOOLS_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=native-linux-apk-ai-tools-post-takeover-rollback-upgrade \
+    ./tests/native-linux-package-upgrade/run-apk-ai-tools-rollback-upgrade-test.sh
+
 # Run the Docker-backed Pacman package-manager upgrade proof for M3.
 test-native-linux-pacman-upgrade:
     ./tests/native-linux-package-upgrade/run-pacman-upgrade-test.sh

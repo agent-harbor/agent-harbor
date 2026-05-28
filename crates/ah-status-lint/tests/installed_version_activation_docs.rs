@@ -1400,7 +1400,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "M6 AI-tools post-takeover remaining package-manager scope",
         m6,
         &[
-            "APK/apk and Pacman/Arch AI-tools package-manager post-takeover publication-failure rollback proofs",
+            "Pacman/Arch AI-tools package-manager post-takeover publication-failure rollback proof",
             "real-adapter package-manager sessions",
             "full M6 release gates",
         ],
@@ -1570,6 +1570,47 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             apk_ai_tools_rollback.description.contains(term),
             "APK/apk AI-tools rollback proof must mention `{term}`; description={:?}; {}",
             apk_ai_tools_rollback.description,
+            log.failure_hint()
+        );
+    }
+
+    let apk_ai_tools_post_takeover = m6_verifications
+        .get("container_native_linux_apk_ai_tools_post_takeover_rollback_upgrade_restores_previous_daemon")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the APK/apk AI-tools post-takeover rollback proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        apk_ai_tools_post_takeover.status,
+        "completed",
+        "APK/apk AI-tools post-takeover rollback proof must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`agent-harbor-ai-tools`",
+        "deterministic shell payload fixtures",
+        "`AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`",
+        "apk strips both",
+        "activation-store `current` pointer path",
+        "successor daemon takeover",
+        "daemon rollback success",
+        "restored to N from a new live process",
+        "post-failure direct and recorded `codex` launches still use N",
+        "`apk fix --reinstall`",
+        "new direct and recorded `codex` launches use N+1",
+        "cleanup refuses N until old AI-tool runners exit",
+    ] {
+        assert!(
+            apk_ai_tools_post_takeover.description.contains(term)
+                || apk_ai_tools_post_takeover
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "APK/apk AI-tools post-takeover rollback proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            apk_ai_tools_post_takeover.description,
+            apk_ai_tools_post_takeover.evidence,
             log.failure_hint()
         );
     }
