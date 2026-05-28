@@ -565,6 +565,12 @@ test-native-linux-rpm-ai-tools-upgrade:
 test-native-linux-rpm-ai-tools-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-rpm-ai-tools-rollback-upgrade-test.sh
 
+# Run the Docker-backed RPM/dnf AI-tools post-takeover publication-failure rollback proof.
+test-native-linux-rpm-ai-tools-post-takeover-rollback-upgrade:
+    AH_RPM_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication \
+    AH_RPM_AI_TOOLS_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=native-linux-rpm-ai-tools-post-takeover-rollback-upgrade \
+    ./tests/native-linux-package-upgrade/run-rpm-ai-tools-rollback-upgrade-test.sh
+
 # Run the Docker-backed APK package-manager upgrade proof for M3.
 test-native-linux-apk-upgrade:
     ./tests/native-linux-package-upgrade/run-apk-upgrade-test.sh

@@ -1400,7 +1400,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "M6 AI-tools post-takeover remaining package-manager scope",
         m6,
         &[
-            "RPM/dnf, APK/apk, and Pacman/Arch AI-tools package-manager post-takeover publication-failure rollback proofs",
+            "APK/apk and Pacman/Arch AI-tools package-manager post-takeover publication-failure rollback proofs",
             "real-adapter package-manager sessions",
             "full M6 release gates",
         ],
@@ -1467,6 +1467,46 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             rpm_ai_tools_rollback.description.contains(term),
             "RPM/dnf AI-tools rollback proof must mention `{term}`; description={:?}; {}",
             rpm_ai_tools_rollback.description,
+            log.failure_hint()
+        );
+    }
+
+    let rpm_ai_tools_post_takeover = m6_verifications
+        .get("container_native_linux_rpm_ai_tools_post_takeover_rollback_upgrade_restores_previous_daemon")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the RPM/dnf AI-tools post-takeover rollback proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        rpm_ai_tools_post_takeover.status,
+        "completed",
+        "RPM/dnf AI-tools post-takeover rollback proof must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`agent-harbor-ai-tools`",
+        "deterministic shell payload fixtures",
+        "`AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`",
+        "whether dnf exits nonzero or rpm metadata records N+1",
+        "successor daemon takeover",
+        "daemon rollback success",
+        "restored to N from a new live process",
+        "post-failure direct and recorded `codex` launches still use N",
+        "`rpm -Uvh --replacepkgs`",
+        "new direct and recorded `codex` launches use N+1",
+        "cleanup refuses N until old AI-tool runners exit",
+    ] {
+        assert!(
+            rpm_ai_tools_post_takeover.description.contains(term)
+                || rpm_ai_tools_post_takeover
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "RPM/dnf AI-tools post-takeover rollback proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            rpm_ai_tools_post_takeover.description,
+            rpm_ai_tools_post_takeover.evidence,
             log.failure_hint()
         );
     }

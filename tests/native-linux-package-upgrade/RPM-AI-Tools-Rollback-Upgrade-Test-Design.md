@@ -20,22 +20,43 @@ The guest runs in a Fedora-family Docker container. Installs, the faulted
 upgrade, package queries, and repair are performed with real `dnf` and `rpm`.
 No production package script is replaced by the test.
 
+The harness has two fault modes:
+
+- `before-adoption` is the default target,
+  `just test-native-linux-rpm-ai-tools-rollback-upgrade`, and writes under
+  `target/test-logs/native-linux-rpm-ai-tools-rollback-upgrade/<run-id>/`.
+- `after-successor-before-publication` is the post-takeover publication-failure
+  target, `just test-native-linux-rpm-ai-tools-post-takeover-rollback-upgrade`,
+  and writes under
+  `target/test-logs/native-linux-rpm-ai-tools-post-takeover-rollback-upgrade/<run-id>/`.
+
 ## Observed RPM Semantics
 
-The N+1 faulted upgrade runs:
+The before-adoption N+1 faulted upgrade runs:
 
 ```text
 env AH_DAEMON_UPGRADE_FAULT=before-adoption dnf install -y ...
 ```
 
+The post-takeover N+1 faulted upgrade runs:
+
+```text
+env AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication dnf install -y ...
+```
+
 RPM scriptlet failures are not equivalent to DEB configuration failures. In the
 observed Fedora/dnf path, a failing `%post` can still leave `dnf` exiting 0 and
-the RPM database recording the N+1 package versions. Therefore the proof does
-not rely on the package-manager exit status alone. It requires scriptlet or
-activation fault evidence from the dnf/rpm logs, records whether `dnf` exited
-nonzero, records whether RPM metadata already shows N+1, and asserts the
-activation boundary instead: `current.json`, the current daemon, old AI-tool
-processes, and post-fault launches must remain on N until repair.
+the RPM database recording the N+1 package versions. Therefore neither fault
+mode relies on the package-manager exit status alone. The proof requires
+scriptlet or activation fault evidence from the dnf/rpm logs, records whether
+`dnf` exited nonzero, records whether RPM metadata already shows N+1, and
+asserts the activation boundary instead: `current.json`, the serving daemon,
+old AI-tool processes, and post-fault launches must remain on N until repair.
+
+In post-takeover mode the required evidence must mention successor daemon
+takeover and daemon rollback success. The daemon PID after the failed upgrade
+must be a new live N daemon process, not the original N process, and its
+`/proc/<pid>/exe` path must be under the N managed installed-version root.
 
 Repair clears the fault and reruns the same N+1 RPM payloads with:
 
@@ -56,10 +77,16 @@ The proof verifies:
 - A long-running packaged `ah agent record` runner starts from N with child
   `/usr/bin/codex --hold ...`; both the runner and shell fixture resolve under
   the N activation root.
-- The N+1 upgrade exposes RPM scriptlet or activation fault evidence even if
-  `dnf` exits 0 and RPM metadata records N+1.
-- After the fault, current metadata remains N, the old daemon PID/version
-  remains N, the old codex child and runner stay alive under N, and new
+- In before-adoption mode, the N+1 upgrade exposes RPM scriptlet or activation
+  fault evidence even if `dnf` exits 0 and RPM metadata records N+1. After the
+  fault, current metadata remains N, the old daemon PID/version remains N, the
+  old codex child and runner stay alive under N, and new post-failure direct
+  and recorded `codex` launches still use N.
+- In post-takeover mode, the N+1 upgrade exposes activation evidence for
+  `AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`, successor
+  daemon takeover, and daemon rollback success. After the fault, current
+  metadata remains N, the daemon is restored to N from a new live process, the
+  old codex child and old `ah agent record` runner stay alive under N, and new
   post-failure direct and recorded `codex` launches still use N.
 - Repair with `rpm -Uvh --replacepkgs` advances current metadata to N+1, hands
   the daemon to an N+1 process, and leaves N+1 `codex`, `codex-acp`, and
@@ -75,6 +102,7 @@ Every run writes a unique directory:
 
 ```text
 target/test-logs/native-linux-rpm-ai-tools-rollback-upgrade/<run-id>/
+target/test-logs/native-linux-rpm-ai-tools-post-takeover-rollback-upgrade/<run-id>/
 ```
 
 The evidence includes package build logs, expanded nFPM configs, dnf/rpm logs,
@@ -85,11 +113,17 @@ manifests, `/proc/<pid>/exe` captures for daemon and runner processes, shell
 cmdline captures for AI-tool fixtures, live-reference snapshots, cleanup
 refusal/success logs, repair reinstall logs, and `assertions.json`.
 
+Post-takeover runs additionally include `fault_mode=after-successor-before-publication`
+in `versions.txt`, post-takeover activation error lines, and
+`daemon-after-post-takeover-fault.*` evidence proving the restored N daemon PID
+is a new live process under the N managed root.
+
 ## Non-Goals
 
 This proof is deliberately RPM/dnf-only and uses deterministic AI-tool shell
 fixtures. It does not claim other package managers' AI-tools rollback
 semantics, AppImage, Incus or VM prepared snapshot execution, macOS, Windows,
 decoded real third-party adapter package-manager sessions with a mocked LLM,
-post-takeover publication failure injection, broader package-manager/container/VM
-rollback coverage, or full M6/M7 release gates.
+APK/apk or Pacman/Arch AI-tools post-takeover publication-failure rollback,
+broader package-manager/container/VM rollback coverage, or full M6/M7 release
+gates.
