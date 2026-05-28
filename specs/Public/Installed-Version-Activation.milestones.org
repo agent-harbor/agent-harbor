@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 Darwin runtime proof, Incus/VM restore recipes, prepared VM pool integration, AppImage auto-update, macOS, Windows, non-Docker package-manager/container/VM rollback coverage, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, Linux-local mocked-LLM real ACP adapter activation proof, the Linux portable tarball side-by-side activation proof, the Linux AppImage side-by-side activation proof, the Linux AppImage rollback fault-injection proof, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, Docker/Linux package-upgrade evidence-bundle gate, Docker/Linux package-rollback evidence-bundle gate, prepared-guest lease helper, Docker prepared-guest lifecycle proof, Linux-local public activation rollback fault-injection proof, DEB/apt, RPM/dnf, APK/apk, and Pacman package-manager rollback fault-injection proofs, and the DEB/apt, RPM/dnf, APK/apk, plus Pacman AI-tools package-manager rollback fault-injection proofs are implemented.
+  :next_steps: M2 Darwin runtime proof, Incus/VM restore recipes, prepared VM pool integration, AppImage auto-update, non-Docker portable/AppImage platform coverage, macOS, Windows, non-Docker package-manager/container/VM rollback coverage, and full M6 release gates remain outstanding; the local Linux nFPM hook/launcher slice, core DEB/RPM/APK/Pacman upgrade proofs, DEB/RPM/APK/Pacman AI-tools activation proofs, Linux-local mocked-LLM real ACP adapter activation proof, the Linux portable tarball side-by-side activation proof, the Linux AppImage side-by-side activation proof, the Linux AppImage rollback fault-injection proof, the Linux portable/AppImage evidence-bundle gate, the Linux-native Docker package-upgrade matrix gate, Docker prepared-base-image wrapper, Docker/Linux package-upgrade evidence-bundle gate, Docker/Linux package-rollback evidence-bundle gate, prepared-guest lease helper, Docker prepared-guest lifecycle proof, Linux-local public activation rollback fault-injection proof, DEB/apt, RPM/dnf, APK/apk, and Pacman package-manager rollback fault-injection proofs, and the DEB/apt, RPM/dnf, APK/apk, plus Pacman AI-tools package-manager rollback fault-injection proofs are implemented.
   :last_updated: 2026-05-28
   :current_milestone: M6 (Linux-verifiable slices in progress)
-  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, a Linux-local mocked-LLM proof now runs real OpenCode, Codex, and Claude ACP adapters through production stable launcher semantics across an N to N+1 activation, the Linux portable tarball path has a Docker-backed side-by-side activation proof, the Linux AppImage path has Docker-backed side-by-side activation and rollback fault-injection proofs using the repo-pinned Nix AppImage bundler, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, Docker/Linux package-upgrade and package-rollback evidence gates validate the nested prepared-matrix proof artifacts, the prepared-guest lease helper has a local process-safety/quarantine integration test, a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases, the public activation CLI now has a Linux-local rollback proof for successor adoption failure, DEB/apt, RPM/dnf, and Pacman have Docker-backed package-manager rollback proofs for `AH_DAEMON_UPGRADE_FAULT=before-adoption`, APK/apk has a Docker-backed package-manager rollback proof using a stale runner live-reference fault because apk strips `AH_DAEMON_UPGRADE_FAULT` from maintainer scripts, and DEB/apt, RPM/dnf, APK/apk, plus Pacman have Docker-backed AI-tools rollback proofs using deterministic AI-tool payload fixtures.
+  :executive_summary: Specs define installed-version activation; Linux Nix switch proofs and local dotfiles validation pass, the nix-darwin runtime proof harness is implemented but not yet executed, local native Linux nFPM postinstall/launcher/removal contracts pass against real package scripts, DEB/RPM/APK/Pacman core upgrades have Docker-backed package-manager proofs, agent-harbor-ai-tools has Docker-backed DEB, RPM, APK, and Pacman proofs using real nFPM packages plus deterministic AI-tool payload fixtures, a Linux-local mocked-LLM proof now runs real OpenCode, Codex, and Claude ACP adapters through production stable launcher semantics across an N to N+1 activation, the Linux portable tarball path has a Docker-backed side-by-side activation proof, the Linux AppImage path has Docker-backed side-by-side activation and rollback fault-injection proofs using the repo-pinned Nix AppImage bundler, a Linux portable/AppImage evidence-bundle gate validates the portable tarball, AppImage upgrade, and AppImage rollback Docker proof evidence, a Linux-only Docker matrix gate now runs the native package proofs sequentially, Docker prepared-base-image wrappers feed that matrix, Docker/Linux package-upgrade and package-rollback evidence gates validate the nested prepared-matrix proof artifacts, the prepared-guest lease helper has a local process-safety/quarantine integration test, a Docker-only lifecycle proof leases prepared base images, starts disposable containers, validates prerequisites, cleans them up, and archives leases, the public activation CLI now has a Linux-local rollback proof for successor adoption failure, DEB/apt, RPM/dnf, and Pacman have Docker-backed package-manager rollback proofs for `AH_DAEMON_UPGRADE_FAULT=before-adoption`, APK/apk has a Docker-backed package-manager rollback proof using a stale runner live-reference fault because apk strips `AH_DAEMON_UPGRADE_FAULT` from maintainer scripts, and DEB/apt, RPM/dnf, APK/apk, plus Pacman have Docker-backed AI-tools rollback proofs using deterministic AI-tool payload fixtures.
   :END:
 
 * Introduction
@@ -864,6 +864,7 @@
     - [X] Build an RPM/dnf `agent-harbor-ai-tools` package-manager rollback fault-injection proof for installed-version activation.
     - [X] Build an APK/apk `agent-harbor-ai-tools` package-manager rollback fault-injection proof for installed-version activation.
     - [X] Build a Docker/Linux rollback evidence-bundle gate that runs the prepared native rollback matrix and inspects the nested rollback proof directories.
+    - [X] Build a Linux portable/AppImage evidence-bundle gate over the Docker-backed portable tarball, AppImage upgrade, and AppImage rollback proofs.
     - [ ] Build the full host-side package-upgrade harness that starts from maintained Docker, Incus, VM, or disposable-host base artifacts.
     - [ ] Build guest-side drivers for Linux containers, NixOS system tests, macOS, and Windows package install/upgrade flows.
     - [X] Build a process-safe prepared guest lease helper that queues when all matching prepared environments are busy.
@@ -881,7 +882,7 @@
       status: completed
       evidence: `just test-native-linux-package-upgrade-matrix` writes evidence under `target/test-logs/native-linux-package-upgrade-matrix/<run-id>/`, including Docker metadata, effective Ubuntu/Fedora/Alpine/Arch image variables, one full stdout/stderr log per package proof, parsed subtest evidence directories, and `matrix-summary.json`.
     - test_name: linux_native_docker_package_upgrade_matrix_keeps_m6_scope_bounded
-      description: Documents that the Linux Docker matrix is only an implemented M6 slice and leaves Incus, prepared VM lease pools, macOS, Windows, real-adapter mocked-LLM sessions, AppImage auto-update, broader portable release gates, broader package-manager/container/VM rollback coverage, and full release gates outstanding.
+      description: Documents that the Linux Docker matrix is only an implemented M6 slice and leaves Incus, prepared VM lease pools, macOS, Windows, real-adapter mocked-LLM sessions, AppImage auto-update, non-Docker portable/AppImage platform coverage, broader package-manager/container/VM rollback coverage, and full release gates outstanding.
       status: completed
     - test_name: linux_native_docker_base_images_are_prepared_and_validated_separately
       description: Runs `just test-native-linux-package-base-images`, building maintained Agent Harbor Docker images for DEB/RPM/APK/Pacman guests, validating image labels/fingerprints and package-manager prerequisites, and writing an env file that maps all eight package matrix image variables to the prepared image tags.
@@ -899,6 +900,10 @@
       description: Runs `just test-native-linux-package-rollback-evidence-gate`, creates fresh prepared rollback matrix evidence by default, parses the nested rollback matrix summary, requires all eight Docker/Linux rollback proof evidence directories, and validates package-family-aware fault logs, repair logs, runner/process captures, AI-tool cmdline captures, activation-store snapshots, cleanup evidence, and `assertions.json`.
       status: completed
       evidence: `just test-native-linux-package-rollback-evidence-gate` writes evidence under `target/test-logs/native-linux-package-rollback-evidence-gate/<run-id>/`, including the prepared rollback matrix log when run fresh and `rollback-evidence-gate-summary.json` with per-proof required artifacts and pass/fail assertion checks. The prepared wrapper writes `prepared-rollback-matrix-summary.json` and proves the rollback matrix used the generated Agent Harbor Docker base image tags. This is Docker/Linux package-rollback evidence only and does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage auto-update, post-takeover publication failure injection, non-Docker rollback coverage, or full release gates.
+    - test_name: linux_portable_appimage_evidence_bundle_gate_inspects_nested_proofs
+      description: Runs `just test-portable-linux-evidence-gate`, creates fresh portable tarball, AppImage upgrade, and AppImage rollback evidence by default, validates each nested proof directory instead of trusting exit status, requires the AppImage upgrade proof to build a real AppImage through `nix bundle --bundler .#toAppImageNS .#agent-harbor`, reuses that exact artifact for the rollback proof through `AH_APPIMAGE_PATH`, fails closed if that artifact cannot be parsed, and checks side-by-side roots, stable launchers, runner pinning, daemon handoff, rollback fault evidence, repair activation, cleanup refusal, not-managed cleanup, and `assertions.json`.
+      status: completed
+      evidence: `just test-portable-linux-evidence-gate` writes evidence under `target/test-logs/portable-linux-evidence-gate/<run-id>/`, including one compact log per nested proof when run fresh and `portable-linux-evidence-gate-summary.json` with per-proof required artifacts and pass/fail assertion checks. This is Linux Docker portable tarball/AppImage evidence only and does not claim AppImage auto-update, Incus restore, VM snapshot restore, macOS, Windows, real adapter AppImage sessions, non-Docker portable gates, non-Docker package-manager/container/VM rollback coverage, or full release gates.
     - test_name: e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption
       description: Runs the real `ah daemon activate-installed-version --storage-mode managed` command against a live old daemon and live runner reference, injects `AH_DAEMON_UPGRADE_FAULT=before-adoption` into the successor daemon, and verifies the command fails before publishing the N+1 current pointer while daemon N and the live runner remain usable.
       status: completed
@@ -971,7 +976,7 @@
     - test_name: package_upgrade_evidence_bundle_contains_required_artifacts
       description: Verifies each guest run exports process paths, runner manifests, service-manager logs, package-manager logs, current pointer history, and decoded session events.
       status: pending
-      evidence: The Docker/Linux native package upgrade slice is covered by `just test-native-linux-package-evidence-gate`, which validates the prepared matrix's eight nested DEB/RPM/APK/Pacman core and AI-tools proof evidence directories. The Docker/Linux native package rollback slice is covered by `just test-native-linux-package-rollback-evidence-gate`, which validates the prepared rollback matrix's eight nested DEB/RPM/APK/Pacman core and AI-tools rollback proof evidence directories. Decoded real third-party adapter session events with mocked LLM, Incus, VM, macOS, Windows, AppImage auto-update, non-Docker package-manager/container/VM rollback coverage, and full release gates remain outstanding.
+      evidence: The Docker/Linux native package upgrade slice is covered by `just test-native-linux-package-evidence-gate`, which validates the prepared matrix's eight nested DEB/RPM/APK/Pacman core and AI-tools proof evidence directories. The Docker/Linux native package rollback slice is covered by `just test-native-linux-package-rollback-evidence-gate`, which validates the prepared rollback matrix's eight nested DEB/RPM/APK/Pacman core and AI-tools rollback proof evidence directories. The Linux portable/AppImage slice is covered by `just test-portable-linux-evidence-gate`, which validates the portable tarball, AppImage upgrade, and AppImage rollback Docker proof evidence directories. Decoded real third-party adapter session events with mocked LLM, Incus, VM, macOS, Windows, AppImage auto-update, non-Docker portable/AppImage platform coverage, non-Docker package-manager/container/VM rollback coverage, and full release gates remain outstanding.
 
 *** Implementation Details
     The existing hot-upgrade campaign already introduced strong integration
@@ -992,7 +997,7 @@
     This Linux Docker matrix is deliberately not the full M6 package matrix.
     It does not add Incus base snapshots, prepared VM lease pools, macOS,
     Windows, real third-party adapter sessions with a mocked LLM server,
-    AppImage auto-update, broader portable release gates, broader
+    AppImage auto-update, non-Docker portable/AppImage platform coverage, broader
     package-manager/container/VM rollback coverage, or release-gate policy
     enforcement. Those remain outstanding before M6 can be marked complete.
 
@@ -1012,7 +1017,7 @@
     harness requested by M6. It does not add Incus snapshots, VM lease pools,
     restore-to-base-snapshot behavior, macOS or Windows
     prepared hosts, real-adapter mocked-LLM sessions, AppImage auto-update,
-    broader portable release gates, broader package-manager/container/VM
+    non-Docker portable/AppImage platform coverage, broader package-manager/container/VM
     rollback coverage, or full release-gate enforcement. Those remain
     outstanding and are tracked below.
 
@@ -1322,6 +1327,30 @@
     with a mocked LLM server, post-takeover publication failure injection, or
     final release-gate policy enforcement across every package family.
 
+    The sixteenth implemented M6 slice is the Linux portable/AppImage evidence
+    bundle gate. `just test-portable-linux-evidence-gate` runs the portable
+    tarball proof, the AppImage side-by-side activation proof, and the
+    AppImage rollback fault-injection proof fresh by default. The gate unsets
+    `AH_APPIMAGE_PATH` for the AppImage upgrade proof so the first AppImage
+    proof builds a real artifact with `nix bundle --bundler .#toAppImageNS
+    .#agent-harbor`; it then parses that artifact from the upgrade evidence
+    and passes it to the rollback proof through `AH_APPIMAGE_PATH` to avoid a
+    second bundle build. If the upgrade proof does not expose an executable
+    AppImage path, the gate fails closed instead of letting the rollback proof
+    build a replacement artifact. The validator requires each nested evidence
+    directory to contain core logs, runner manifests, cleanup logs, and
+    `assertions.json`, then checks side-by-side roots, stable launcher
+    semantics, runner pinning, daemon handoff, rollback fault status,
+    repair activation, cleanup refusal, and not-managed cleanup.
+
+    The portable/AppImage evidence-bundle gate partially satisfies
+    `package_upgrade_evidence_bundle_contains_required_artifacts` for Linux
+    Docker portable tarball and AppImage proofs only. It still does not claim
+    AppImage auto-update, Incus restore behavior, VM snapshot restore, macOS,
+    Windows, real adapter AppImage sessions, non-Docker portable gates,
+    non-Docker package-manager/container/VM rollback coverage, or final
+    release-gate policy enforcement.
+
     The harness has a host controller, a prepared-guest lease manager, base
     artifact recipes, and a guest driver. The host controller builds package
     artifacts for N and N+1, starts clean Docker or Incus guests from maintained
@@ -1400,6 +1429,8 @@
     - tests/native-linux-package-upgrade/guest-rpm-ai-tools-rollback-upgrade-driver.sh - Fedora-family guest driver for dnf/RPM AI-tools fault injection, rpm repair, AI-tool process pinning, and rollback evidence.
     - tests/native-linux-package-upgrade/guest-apk-ai-tools-rollback-upgrade-driver.sh - Alpine guest driver for stale live-reference AI-tools fault injection, apk fix repair, AI-tool process pinning, and rollback evidence.
     - tests/native-linux-package-upgrade/guest-pacman-ai-tools-rollback-upgrade-driver.sh - Arch guest driver for Pacman AI-tools fault injection, Pacman reinstall repair, AI-tool process pinning, and rollback evidence.
+    - tests/portable-linux-upgrade/Portable-Linux-Evidence-Gate-Test-Design.md - Linux-only portable/AppImage evidence-bundle gate design and remaining M6 scope.
+    - tests/portable-linux-upgrade/run-portable-linux-evidence-gate.sh - Evidence-bundle validator over fresh or existing portable tarball, AppImage upgrade, and AppImage rollback proof evidence.
     - tests/prepared-guest-leases/Prepared-Guest-Lease-Test-Design.md - Focused lease helper design and non-goals.
     - tests/prepared-guest-leases/with-prepared-guest-lease.sh - Generic process-safe prepared guest lease helper.
     - tests/prepared-guest-leases/run-prepared-guest-lease-test.sh - Linux integration test for queueing, metadata, heartbeat, and quarantine behavior.
@@ -1429,6 +1460,7 @@
     - [X] Add an APK/apk AI-tools package-manager rollback fault-injection proof for installed-version activation.
     - [X] Add a Pacman/Arch AI-tools package-manager rollback fault-injection proof for installed-version activation.
     - [X] Add a Docker/Linux rollback evidence-bundle gate over fresh prepared rollback matrix evidence.
+    - [X] Add a Linux portable/AppImage evidence-bundle gate over fresh portable tarball, AppImage upgrade, and AppImage rollback evidence.
     - [ ] Define Incus image prerequisites, VM pool labels, base artifact ids, and host capability detection beyond Docker.
     - [ ] Integrate the lease helper with the full host-side package-upgrade harness, cleanup/restore executors, and operator stale-lease maintenance runbooks.
     - [ ] Define base image/snapshot rebuild and validation recipes for Incus, VM, and disposable-host prepared guest platforms.

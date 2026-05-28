@@ -845,6 +845,46 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let portable_appimage_evidence_gate = m6_verifications
+        .get("linux_portable_appimage_evidence_bundle_gate_inspects_nested_proofs")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Linux portable/AppImage evidence-bundle gate separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        portable_appimage_evidence_gate.status,
+        "completed",
+        "Linux portable/AppImage evidence-bundle gate must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-portable-linux-evidence-gate`",
+        "fresh portable tarball, AppImage upgrade, and AppImage rollback evidence",
+        "`nix bundle --bundler .#toAppImageNS .#agent-harbor`",
+        "`AH_APPIMAGE_PATH`",
+        "reuses that exact artifact",
+        "fails closed if that artifact cannot be parsed",
+        "rollback fault evidence",
+        "not-managed cleanup",
+        "`portable-linux-evidence-gate-summary.json`",
+        "does not claim AppImage auto-update",
+        "non-Docker portable gates",
+    ] {
+        assert!(
+            portable_appimage_evidence_gate.description.contains(term)
+                || portable_appimage_evidence_gate
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Linux portable/AppImage evidence-bundle gate must mention `{term}`; description={:?}; evidence={:?}; {}",
+            portable_appimage_evidence_gate.description,
+            portable_appimage_evidence_gate.evidence,
+            log.failure_hint()
+        );
+    }
+
     let deb_rollback = m6_verifications
         .get("container_native_linux_deb_rollback_upgrade_preserves_old_generation")
         .unwrap_or_else(|| {
@@ -1137,10 +1177,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "package-upgrade driver integration",
             "real-adapter mocked-LLM sessions",
             "AppImage auto-update",
+            "non-Docker portable/AppImage platform coverage",
+            "Linux Docker portable tarball/AppImage evidence only",
             "rollback",
             "full release gates",
             "broader package-manager/container/VM rollback coverage",
             "Decoded real third-party adapter session events with mocked LLM",
+            "The Linux portable/AppImage slice is covered by `just test-portable-linux-evidence-gate`",
+            "does not claim AppImage auto-update, Incus restore, VM snapshot restore, macOS, Windows, real adapter AppImage sessions, non-Docker portable gates",
             "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage auto-update, broader package-manager/container/VM rollback coverage, or full release gates",
         ],
         &log,

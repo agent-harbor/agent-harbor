@@ -619,6 +619,10 @@ test-prepared-docker-guest-lifecycle:
 test-portable-linux-tarball-upgrade:
     @./tests/portable-linux-upgrade/run-portable-tarball-upgrade-test.sh
 
+# Run the Linux-only portable/AppImage evidence-bundle gate over fresh Docker proofs.
+test-portable-linux-evidence-gate:
+    @./tests/portable-linux-upgrade/run-portable-linux-evidence-gate.sh
+
 # Run the Linux-only AppImage side-by-side activation proof.
 test-appimage-linux-upgrade:
     @./tests/appimage-linux-upgrade/run-appimage-upgrade-test.sh
