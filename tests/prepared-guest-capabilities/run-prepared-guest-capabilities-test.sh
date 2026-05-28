@@ -178,6 +178,62 @@ def unavailable_probe_record(key: str, reason: str) -> dict[str, Any]:
     }
 
 
+def probe_incus_daemon() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    candidates = [
+        (
+            "incus_project_list",
+            "incus-project-list",
+            ["incus", "project", "list", "--format=json"],
+        ),
+        (
+            "incus_info_json",
+            "incus-info-json",
+            ["incus", "info", "--format", "json"],
+        ),
+        (
+            "incus_info_plain",
+            "incus-info-plain",
+            ["incus", "info"],
+        ),
+    ]
+    attempts: dict[str, dict[str, Any]] = {}
+    failure_reasons: list[str] = []
+    for command_key, probe_key, command in candidates:
+        record = probe_command(probe_key, command)
+        attempts[command_key] = record
+        if record["success"]:
+            return (
+                {
+                    "success": True,
+                    "selected_command": command,
+                    "selected_command_key": command_key,
+                    "selected_probe_key": probe_key,
+                    "stdout_log": record["stdout_log"],
+                    "stderr_log": record["stderr_log"],
+                    "attempted_command_keys": list(attempts),
+                    "failure_reasons": failure_reasons,
+                },
+                attempts,
+            )
+        failure_reasons.append(f"{probe_key}: {record.get('reason', 'failed')}")
+        if not record["present"]:
+            break
+
+    return (
+        {
+            "success": False,
+            "selected_command": None,
+            "selected_command_key": None,
+            "selected_probe_key": None,
+            "stdout_log": None,
+            "stderr_log": None,
+            "attempted_command_keys": list(attempts),
+            "failure_reasons": failure_reasons,
+        },
+        attempts,
+    )
+
+
 def probe_tcp_endpoint(key: str, endpoint: str, default_port: int, timeout: int = 5) -> dict[str, Any]:
     stdout_path = probe_dir / f"{key}.stdout.log"
     stderr_path = probe_dir / f"{key}.stderr.log"
@@ -258,7 +314,6 @@ def collect_capabilities() -> dict[str, Any]:
             "docker-info", ["docker", "info", "--format", "{{json .ServerVersion}}"]
         ),
         "incus_version": probe_command("incus-version", ["incus", "version"]),
-        "incus_info": probe_command("incus-info", ["incus", "info", "--format", "json"]),
         "qemu_version": probe_command("qemu-version", ["qemu-system-x86_64", "--version"]),
         "virsh_version": probe_command("virsh-version", ["virsh", "--version"]),
         "virsh_list": probe_command(
@@ -275,6 +330,8 @@ def collect_capabilities() -> dict[str, Any]:
         "winrs_help": probe_command("winrs-help", ["winrs", "/?"]),
         "evil_winrm_help": probe_command("evil-winrm-help", ["evil-winrm", "--help"]),
     }
+    incus_daemon_probe, incus_daemon_commands = probe_incus_daemon()
+    commands.update(incus_daemon_commands)
     kvm = kvm_probe()
 
     docker_reasons = []
@@ -287,9 +344,15 @@ def collect_capabilities() -> dict[str, Any]:
     incus_reasons = []
     if not commands["incus_version"]["present"]:
         incus_reasons.append("incus command not found")
-    elif not commands["incus_info"]["success"]:
-        incus_reasons.append("incus info did not succeed")
+    elif not incus_daemon_probe["success"]:
+        details = "; ".join(incus_daemon_probe["failure_reasons"])
+        incus_reasons.append(f"Incus daemon probe did not succeed: {details}")
     incus_available = not incus_reasons
+    incus_evidence_refs = []
+    if commands["incus_version"]["success"]:
+        incus_evidence_refs.append("probes/incus-version.stdout.log")
+    if incus_daemon_probe["success"]:
+        incus_evidence_refs.append(incus_daemon_probe["stdout_log"])
 
     qemu_reasons = []
     if not commands["qemu_version"]["present"]:
@@ -409,6 +472,9 @@ def collect_capabilities() -> dict[str, Any]:
             "windows_ssh_host": windows_ssh_probe,
             "windows_winrm_endpoint": winrm_endpoint_probe,
         },
+        "backend_probe_selection": {
+            "incus": incus_daemon_probe,
+        },
         "backends": {
             "docker": backend_status(
                 docker_available,
@@ -418,7 +484,19 @@ def collect_capabilities() -> dict[str, Any]:
             "incus": backend_status(
                 incus_available,
                 incus_reasons,
-                ["probes/incus-version.stdout.log", "probes/incus-info.stdout.log"],
+                incus_evidence_refs
+                if incus_available
+                else [
+                    "probes/incus-version.stdout.log",
+                    *[
+                        commands[key]["stdout_log"]
+                        for key in incus_daemon_probe["attempted_command_keys"]
+                    ],
+                    *[
+                        commands[key]["stderr_log"]
+                        for key in incus_daemon_probe["attempted_command_keys"]
+                    ],
+                ],
             ),
             "qemu-vm": backend_status(
                 qemu_available,
@@ -1282,12 +1360,21 @@ assertions = {
             "docker_version",
             "docker_info",
             "incus_version",
-            "incus_info",
             "qemu_version",
             "ssh_version",
         ]
     )
+    and bool(capabilities["backend_probe_selection"]["incus"]["attempted_command_keys"])
     and "/dev/kvm" in capabilities["devices"],
+    "incus_available_uses_successful_daemon_probe": (
+        not capabilities["backends"]["incus"]["available"]
+        or (
+            capabilities["backend_probe_selection"]["incus"]["success"] is True
+            and capabilities["backend_probe_selection"]["incus"]["stdout_log"]
+            in capabilities["backends"]["incus"]["evidence_refs"]
+            and (evidence_dir / capabilities["backend_probe_selection"]["incus"]["stdout_log"]).exists()
+        )
+    ),
     "unavailable_backends_recorded_with_reasons": all(
         status["available"] or bool(status["reasons"])
         for status in capabilities["backends"].values()

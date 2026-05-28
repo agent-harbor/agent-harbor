@@ -31,7 +31,9 @@ target/test-logs/prepared-guest-capabilities/<run-id>/
 The host detector probes real local tools where possible:
 
 - Docker: `docker --version` and `docker info`.
-- Incus: `incus version` and `incus info`.
+- Incus: `incus version` and the first successful daemon reachability probe
+  from `incus project list --format=json`, `incus info --format json`, or
+  plain `incus info`.
 - QEMU/libvirt VM support: `qemu-system-x86_64`, `/dev/kvm`, `virsh`, and
   `ssh`.
 - Remote host transports: `ssh` for macOS and Windows SSH profiles, plus
