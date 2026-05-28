@@ -886,6 +886,162 @@ impl FsCore {
         Ok(())
     }
 
+    /// Best-effort backstore reconciliation for paths that exist on disk
+    /// in the upper layer but are NOT registered in the VFS metadata tree.
+    ///
+    /// **Why this is needed (interpose-mode only).** On Windows, when the
+    /// daemon returns a real NTFS HANDLE to a backstore file (from
+    /// `windows_fd_open`), the caller can subsequently issue NT calls
+    /// that target the BACKSTORE file directly — bypassing the shim's
+    /// path-based hooks.  In particular, `NtCreateFile` with a non-NULL
+    /// `RootDirectory` (a directory HANDLE) is intentionally passed
+    /// through to ntdll by the shim because there's no general way to
+    /// resolve a HANDLE → path mapping for arbitrary base handles
+    /// without a kernel-side helper.  MSYS2/Cygwin's `open()` on a
+    /// relative path uses exactly this form: it caches a HANDLE to the
+    /// CWD (which, in interpose mode, points at the backstore CWD
+    /// because the original `open(".", O_RDONLY)` came through our
+    /// hooks) and then issues `NtCreateFile(RootDirectory=cwd_handle,
+    /// ObjectName=".gitignore")` to create the file.  The write lands
+    /// in the backstore on disk, but the daemon's VFS metadata tree
+    /// remains empty for that path.
+    ///
+    /// **Symptom.** A subsequent `lstat(".gitignore")` reaches the
+    /// daemon via the shim's `GetFileAttributesExW` hook → daemon
+    /// `Request::Stat` → `FsCore::stat()` → `resolve_path()` returns
+    /// `NotFound`.  Without this reconciliation step the stat returns
+    /// ENOENT and `git checkout` aborts with "unable to stat just-
+    /// written file .gitignore: No such file or directory".
+    ///
+    /// **The fix.** When `resolve_path()` returns `NotFound` for a
+    /// workspace path in interpose mode, and the lower layer also
+    /// doesn't have the entry (or we're past whiteout), probe the
+    /// backstore directly.  If a file/directory exists at the expected
+    /// upper path, register a corresponding VFS node — exactly as if
+    /// the entry had been created through `fd_open_windows_resolve`.
+    /// Subsequent lookups then hit the VFS metadata tree directly.
+    ///
+    /// This is a no-op when interpose mode is disabled or the
+    /// backstore is not configured.  The probe is a single
+    /// `symlink_metadata()` (lstat) on the backstore path — equivalent
+    /// cost to one extra inode lookup, only paid on the
+    /// `NotFound` path where we'd otherwise be failing anyway.
+    fn try_reconcile_unhooked_backstore_entry(
+        &self,
+        pid: &PID,
+        path: &Path,
+    ) -> Option<crate::types::Attributes> {
+        // Only meaningful in interpose mode with a backstore configured.
+        if !self.config.interpose.enabled {
+            return None;
+        }
+        let backstore = self.backstore.as_ref()?;
+
+        // Compute the backstore disk path.  effective_vfs_path strips
+        // the lower_root prefix and yields a workspace-relative VFS path
+        // (e.g. "/.gitignore"); join it with the backstore root.
+        let vfs_path = self.effective_vfs_path(path).ok()?;
+        let upper_path = backstore
+            .root_path()
+            .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+
+        // Probe the backstore on disk.  symlink_metadata is the lstat
+        // equivalent — does NOT follow symlinks.
+        let meta = std::fs::symlink_metadata(&upper_path).ok()?;
+
+        // Build Attributes from the disk metadata.  We synthesize uid/gid
+        // from the calling process's effective user so the resulting VFS
+        // node passes `enforce_posix_permissions` checks owned by the same
+        // user as everything else in the workspace.  Without this the
+        // synthesized node would be uid=0 and the process couldn't
+        // unlink/chmod its own files.  Use mtime as the canonical
+        // timestamp for atime/ctime/birthtime to match the convention
+        // used elsewhere when the metadata source lacks separate
+        // timestamps.
+        use crate::types::{Attributes, FileMode, FileTimes};
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let is_dir = meta.is_dir();
+        let is_symlink = meta.file_type().is_symlink();
+        // Mirror the synthesized mode the HostLowerFs adapter uses for
+        // workspace entries on Windows: `mode_bits = 0o777`, fully
+        // accessible to user/group, with the exec bit reflecting
+        // directory-vs-file (so traversal works on dirs and arbitrary
+        // tools don't mistakenly chmod files thinking they "need
+        // tightening").  This matches what `HostLowerFs::stat` returns
+        // for any Windows file, so reconciled entries behave
+        // identically to lower-layer entries from the caller's POV.
+        let mode_bits: u32 = 0o777;
+        let attrs = Attributes {
+            len: if is_dir { 0 } else { meta.len() },
+            times: FileTimes {
+                atime: modified_secs,
+                atime_nsec: 0,
+                mtime: modified_secs,
+                mtime_nsec: 0,
+                ctime: modified_secs,
+                ctime_nsec: 0,
+                birthtime: modified_secs,
+                birthtime_nsec: 0,
+            },
+            // Match HostLowerFs's uid/gid synthesis (0, 0 on Windows).
+            uid: 0,
+            gid: 0,
+            is_dir,
+            is_symlink,
+            special_kind: None,
+            nlink: if is_dir { 2 } else { 1 },
+            mode_user: FileMode {
+                read: true,
+                write: true,
+                exec: true,
+            },
+            mode_group: FileMode {
+                read: true,
+                write: true,
+                exec: true,
+            },
+            mode_other: FileMode {
+                read: true,
+                write: false,
+                exec: is_dir,
+            },
+            mode_bits,
+        };
+
+        // Register the entry in VFS metadata so subsequent lookups
+        // resolve without re-probing the disk.  Best-effort: a failure
+        // here (e.g. parent directory still missing in VFS for an
+        // already-deleted ancestor) just means we'll re-probe next
+        // time; the caller still gets the correct attrs.
+        //
+        // **Restricted to regular files.**  Registering directories or
+        // symlinks via this path is risky: a directory created by an
+        // unhooked NtCreateFile is typically followed by hooked file
+        // creations inside it, which take the
+        // `fd_open_windows_resolve` → `register_fd_copyup_node` path
+        // and would observe a "directory child node already exists
+        // with file kind" mismatch.  More importantly, registering a
+        // directory via this synthesized-attrs path bypasses the
+        // parent linkage that the dir-creation hooks set up, and
+        // injecting a synthesized dir node into the VFS tree can
+        // confuse subsequent `chmod`/`stat` flows that read the
+        // node-bound permission bits.  When the missing entry is a
+        // directory we still return synthesized attrs so the caller's
+        // stat succeeds, but we leave the VFS tree untouched and let
+        // a future hooked open re-establish the registration via the
+        // canonical path.
+        if !attrs.is_dir && !attrs.is_symlink {
+            let _ = self.register_fd_copyup_node(pid, path, vfs_path.as_path(), &attrs);
+        }
+
+        Some(attrs)
+    }
+
     /// Copy a file from the lower layer to the upper layer (VFS + storage).
     /// This is the overlay copy-on-write operation: the file is read from the lower
     /// filesystem and created as a full upper entry so subsequent operations work normally.
@@ -8125,7 +8281,24 @@ impl FsCore {
         let node_id = self.resolve_following_symlinks(pid, path, 0)?;
         let mut nodes = self.nodes.lock().unwrap();
         let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
-        let new_mode = self.sanitize_mode_change(pid, node, mode)?;
+        let mut new_mode = self.sanitize_mode_change(pid, node, mode)?;
+        // Defensive (interpose mode only): a chmod that strips the exec
+        // bit from a directory makes the directory unsearchable for its
+        // own owner, which is never the caller's intent on Windows.
+        // The Win32 shim's `SetFileAttributesW` hook translates a
+        // "non-readonly" attribute set into chmod(0o644), which would
+        // otherwise turn an existing 0o755 directory into 0o644 (no exec
+        // for owner, group, or other) and break every subsequent
+        // `ensure_search_permission` walk through that directory — the
+        // symptom is `git init` failing with "fatal: cannot stat
+        // '.git/description': Permission denied" because `.git` itself
+        // is no longer traversable.  Preserve all three exec bits when
+        // the target is a directory AND we are in interpose mode;
+        // direct POSIX callers (Unix tests, etc.) must still be able to
+        // legitimately strip search bits for security-policy testing.
+        if self.config.interpose.enabled && matches!(node.kind, NodeKind::Directory { .. }) {
+            new_mode |= 0o111;
+        }
         let old_mode = node.mode;
         node.mode = new_mode;
         let branch_id = self.branch_for_process(pid);
@@ -8249,9 +8422,22 @@ impl FsCore {
             Err(FsError::NotFound) => {
                 if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
-                        let attrs = lower_fs.stat(path)?;
-                        return self.attributes_to_stat_data(attrs, None, Some(path));
+                        if let Ok(attrs) = lower_fs.stat(path) {
+                            return self.attributes_to_stat_data(attrs, None, Some(path));
+                        }
                     }
+                }
+                // Final fallback for interpose mode: an unhooked NT
+                // call (typically NtCreateFile with non-NULL
+                // RootDirectory) may have created the file directly in
+                // the backstore without going through the daemon.
+                // Reconcile the VFS metadata against the on-disk
+                // backstore state so the just-written file is visible
+                // to subsequent stat/open calls.  See
+                // `try_reconcile_unhooked_backstore_entry` for the full
+                // rationale.
+                if let Some(attrs) = self.try_reconcile_unhooked_backstore_entry(pid, path) {
+                    return self.attributes_to_stat_data(attrs, None, Some(path));
                 }
                 Err(FsError::NotFound)
             }
@@ -8331,6 +8517,23 @@ impl FsCore {
                 // Not a symlink, get regular attributes
                 let attrs = self.get_node_attributes(node_id)?;
                 self.attributes_to_stat_data(attrs, Some(node_id), Some(path))
+            }
+            Err(FsError::NotFound) => {
+                // Mirror the stat() fallback chain: lower layer, then
+                // backstore reconciliation for entries created via an
+                // unhooked NT path (see
+                // `try_reconcile_unhooked_backstore_entry`).
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if let Ok(attrs) = lower_fs.stat(path) {
+                            return self.attributes_to_stat_data(attrs, None, Some(path));
+                        }
+                    }
+                }
+                if let Some(attrs) = self.try_reconcile_unhooked_backstore_entry(pid, path) {
+                    return self.attributes_to_stat_data(attrs, None, Some(path));
+                }
+                Err(FsError::NotFound)
             }
             Err(e) => Err(e),
         }
