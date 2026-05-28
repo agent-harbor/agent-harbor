@@ -12,9 +12,11 @@ cspell:words AppImage Homebrew NixOS nixpkgs
 This gate is the top-level package activation release policy layer. It does not
 produce activation evidence and does not replace the package-family test
 harnesses. It consumes machine-readable evidence summaries from those
-producers and fails closed unless every release package family/channel has
-fresh passing activation coverage backed by a container, VM, or disposable
-host.
+producers and fails closed unless every standard non-Docker release package
+family/channel has fresh passing activation, upgrade, rollback,
+post-takeover publication-failure rollback, and cleanup coverage backed by a
+container, VM, or disposable host, while Docker has fresh passing
+rolling-replacement boundary coverage.
 
 The checker exists so release orchestration can reject incomplete evidence
 bundles before any operator-facing claim is made. Local self-tests are
@@ -64,15 +66,19 @@ For non-Docker families, each summary must include:
 - `mode: "release"` and `release_coverage: true`;
 - fresh `generated_at` timestamp within the configured max age;
 - `environment.kind` of `container`, `vm`, or `disposable-host`;
-- `coverage.activation`, `coverage.upgrade`, and `coverage.cleanup` all set to
-  `passed`.
+- `coverage.activation`, `coverage.upgrade`, `coverage.rollback`,
+  `coverage.post_takeover_rollback`, and `coverage.cleanup` all set to
+  `passed`. The `post_takeover_rollback` key is the stable summary key for
+  post-takeover publication-failure rollback coverage.
 
 Docker summaries use the same identity, producer, freshness, release, and
 backing-environment checks, then validate
 `boundary.type: "rolling-replacement"`, `boundary.status: "passed"`,
 `boundary.in_place_hot_upgrade: false`, `boundary.documented_boundary: true`,
 `boundary.new_container_healthy: true`, `boundary.old_container_drained: true`,
-and `coverage.cleanup: "passed"`.
+and `coverage.cleanup: "passed"`. Docker rolling-replacement evidence remains
+boundary-only and is not required to provide in-place package rollback or
+post-takeover package rollback coverage.
 
 ## Fail-Closed Rules
 
@@ -84,6 +90,8 @@ Release mode fails for:
 - non-release or developer-mode evidence;
 - local-simulator-only evidence;
 - stale evidence;
+- missing or failing standard coverage for activation, upgrade, rollback,
+  post-takeover publication-failure rollback, or cleanup;
 - summaries whose family/channel identity does not match a required family;
 - summaries from the wrong producer;
 - duplicate evidence for the same required family/channel;
@@ -125,8 +133,12 @@ fixtures. It proves:
 - a Linux-only evidence bundle is insufficient for full release coverage;
 - malformed, failing, stale, and non-release evidence fails;
 - wrong family or producer evidence cannot satisfy another family;
+- missing or failing rollback coverage fails for standard non-Docker families;
+- missing or failing post-takeover publication-failure rollback coverage fails
+  for standard non-Docker families;
 - Docker is accepted only with rolling-replacement boundary proof and rejects
-  in-place hot-upgrade claims.
+  in-place hot-upgrade claims. Docker summaries do not need the standard
+  in-place package rollback coverage keys.
 
 These self-tests are Linux-verifiable and fast because they use fixtures. They
 are policy tests for the release-gate checker, not production evidence that any

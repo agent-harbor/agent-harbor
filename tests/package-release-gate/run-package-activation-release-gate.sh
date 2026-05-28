@@ -113,7 +113,13 @@ def base_summary(family: str, channel: str, producer: str, environment_kind: str
         "release_coverage": True,
         "generated_at": now(),
         "environment": {"kind": environment_kind, "lifecycle": "disposable"},
-        "coverage": {"activation": "passed", "upgrade": "passed", "cleanup": "passed"},
+        "coverage": {
+            "activation": "passed",
+            "upgrade": "passed",
+            "rollback": "passed",
+            "post_takeover_rollback": "passed",
+            "cleanup": "passed",
+        },
     }
     if family == "docker-rolling-replacement":
         summary["coverage"] = {"cleanup": "passed"}
@@ -176,9 +182,19 @@ def run_gate(label: str, bundle: Path, expect_success: bool) -> dict[str, Any]:
 results: list[dict[str, Any]] = []
 
 
-def case(label: str, summaries: list[dict[str, Any]], expect_success: bool) -> None:
+def case(
+    label: str,
+    summaries: list[dict[str, Any]],
+    expect_success: bool,
+    expected_failure_terms: list[str] | None = None,
+) -> None:
     bundle = write_bundle(cases_dir / label, summaries)
     summary = run_gate(label, bundle, expect_success)
+    if expected_failure_terms:
+        failures_text = "\n".join(str(item) for item in summary.get("failures", []))
+        for term in expected_failure_terms:
+            if term not in failures_text:
+                raise AssertionError(f"{label}: expected failure term {term!r}; failures={failures_text}")
     results.append(
         {
             "case": label,
@@ -234,6 +250,32 @@ case("release-wrong-family", wrong_identity, False)
 wrong_producer = good_summaries()
 wrong_producer[9]["producer"] = "homebrew-activation-gate"
 case("release-wrong-producer", wrong_producer, False)
+
+missing_rollback = good_summaries()
+del missing_rollback[3]["coverage"]["rollback"]
+case("release-missing-rollback-coverage", missing_rollback, False, ["coverage.rollback must be passed"])
+
+failing_rollback = good_summaries()
+failing_rollback[4]["coverage"]["rollback"] = "failed"
+case("release-failing-rollback-coverage", failing_rollback, False, ["coverage.rollback must be passed"])
+
+missing_post_takeover_rollback = good_summaries()
+del missing_post_takeover_rollback[5]["coverage"]["post_takeover_rollback"]
+case(
+    "release-missing-post-takeover-rollback-coverage",
+    missing_post_takeover_rollback,
+    False,
+    ["coverage.post_takeover_rollback must be passed"],
+)
+
+failing_post_takeover_rollback = good_summaries()
+failing_post_takeover_rollback[6]["coverage"]["post_takeover_rollback"] = "failed"
+case(
+    "release-failing-post-takeover-rollback-coverage",
+    failing_post_takeover_rollback,
+    False,
+    ["coverage.post_takeover_rollback must be passed"],
+)
 
 docker_in_place = good_summaries()
 docker = docker_in_place[-1]
@@ -395,7 +437,7 @@ def validate_standard_coverage(payload: dict[str, Any]) -> list[str]:
     if not isinstance(coverage, dict):
         return [f"{source}: coverage must be an object"]
     failures = []
-    for key in ["activation", "upgrade", "cleanup"]:
+    for key in ["activation", "upgrade", "rollback", "post_takeover_rollback", "cleanup"]:
         if coverage.get(key) != "passed":
             failures.append(f"{source}: coverage.{key} must be passed")
     return failures

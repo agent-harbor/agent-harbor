@@ -95,6 +95,9 @@ output and artifacts:
 For each target, the gate captures stdout/stderr into its own logs, parses the
 reported `evidence:` directory, checks output line and byte limits, and verifies
 the expected machine-readable evidence file exists and reports `passed`.
+For the package activation release-gate self-test, this includes the standard
+coverage fail-closed logs for missing/failing rollback and missing/failing
+post-takeover publication-failure rollback evidence.
 
 These targets are deliberately lightweight. The gate must not run the native
 package matrix, rollback matrix, package-manager post-takeover rollback
