@@ -112,24 +112,35 @@ if [ ! -d "$csources_dir/.git" ]; then
   # commit checked out, same remote configured.  Tracked in the
   # M3+ milestones doc as "git clone HEAD-materialisation".
   mkdir -p "$csources_dir"
-  git -C "$csources_dir" init -q
-  git -C "$csources_dir" remote add origin "$csources_url"
+  (
+    cd "$csources_dir" || exit 1
+    git init -q
+    git remote add origin "$csources_url"
+  )
 fi
 
 # Fetch the pinned commit directly; fall back to fetching the named
 # branch (and then unshallow) so that older git servers that refuse
-# arbitrary-SHA fetches still work.
-git -C "$csources_dir" fetch -q --depth 1 origin "$csources_hash" ||
-  git -C "$csources_dir" fetch -q --depth 1 origin "$csources_branch" ||
-  git -C "$csources_dir" fetch -q --unshallow origin || true
-git -C "$csources_dir" checkout -q "$csources_hash"
-# Wipe stale build artifacts INSIDE the nested csources_v3 repo. The bench
-# harness's between-cell reset does `git clean -fdx` at the outer
-# nim-bootstrap level, which SKIPS nested git repositories (csources_v3 is
-# one). Without this, a previous interrupted run's .o files corrupt the
-# csources build (build.bat sees existing .o files and the link step picks
-# up a mix of stale + fresh objects → silent ABI mismatches → bad nim.exe).
-git -C "$csources_dir" clean -fdx
+# arbitrary-SHA fetches still work.  Use `cd` rather than `git -C` —
+# the interpose shim's path resolution is more reliable in a fixed
+# CWD context.
+(
+  cd "$csources_dir" || exit 1
+  git fetch -q --depth 1 origin "$csources_hash" ||
+    git fetch -q --depth 1 origin "$csources_branch" ||
+    git fetch -q --unshallow origin || true
+)
+# Use `cd` rather than `git -C` (see note above re shim path resolution).
+(
+  cd "$csources_dir" || exit 1
+  git checkout -q "$csources_hash"
+  # Wipe stale build artifacts INSIDE the nested csources_v3 repo. The
+  # bench harness's between-cell reset does `git clean -fdx` at the
+  # outer nim-bootstrap level, which SKIPS nested git repositories
+  # (csources_v3 is one). Without this, a previous interrupted run's
+  # .o files corrupt the csources build.
+  git clean -fdx
+)
 ah_phase_end
 
 # --- Phase 2: csources build (stage0 nim.exe) -----------------------------
