@@ -13,7 +13,6 @@ use serial_test::serial;
 use std::{
     fs::{File, metadata},
     io::Write,
-    net::TcpListener,
     path::PathBuf,
     time::Duration,
 };
@@ -120,12 +119,8 @@ async fn spawn_hosted_server_with_options(
     local_identity_fixtures_enabled: bool,
     enable_webui: bool,
 ) -> (String, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
-    drop(listener);
-
     let config = ServerConfig {
-        bind_addr: addr,
+        bind_addr: "127.0.0.1:0".parse().expect("dynamic loopback bind addr"),
         deployment_mode: DeploymentMode::MultiTenant,
         jwt_secret: Some(TEST_JWT_SECRET.to_string()),
         jwt_issuers: Some(vec!["agent-harbor-local-session".to_string()]),
@@ -141,9 +136,11 @@ async fn spawn_hosted_server_with_options(
     };
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let server = Server::with_state(config, deps.into_state()).await.expect("server");
+    let bound = server.bind().await.expect("bind server");
+    let addr = bound.local_addr();
     let base_url = format!("http://{}", addr);
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound.serve().await.expect("server run");
     });
     wait_for_health(&base_url).await;
     (base_url, handle)

@@ -61,8 +61,10 @@ fn init_git_repo(dir: &Path) -> String {
     run_git(dir, &["commit", "-m", "initial commit"]);
 
     let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
         .args(["rev-parse", "HEAD"])
-        .current_dir(dir)
+        .current_dir("/")
         .output()
         .expect("git rev-parse");
     String::from_utf8(output.stdout).unwrap().trim().to_string()
@@ -71,8 +73,10 @@ fn init_git_repo(dir: &Path) -> String {
 /// Run a git command in the given directory, panicking on failure.
 fn run_git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
         .args(args)
-        .current_dir(dir)
+        .current_dir("/")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
