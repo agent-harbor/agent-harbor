@@ -25,7 +25,7 @@ use crate::handlers::tasks::validate_workspace_path;
 use crate::models::InternalSession;
 use crate::state::AppState;
 use ah_core::task_manager_wire::TaskManagerMessage;
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_local_db::{
     FsSnapshotRecord, FsSnapshotStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
     TaskStore, TenantContext,
@@ -464,7 +464,36 @@ async fn legacy_session_material_exists(
 }
 
 fn legacy_internal_session(tenant_ctx: &TenantContext, session_id: &str) -> InternalSession {
+    legacy_internal_session_from_events(tenant_ctx, session_id, &[])
+}
+
+fn legacy_internal_session_from_events(
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    events: &[SessionEvent],
+) -> InternalSession {
     let now = Utc::now();
+    let started_at = events.iter().filter_map(session_event_datetime).min().or(Some(now));
+    let status = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Status(status) => Some(status.status.clone()),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or(SessionStatus::Completed);
+    let ended_at = if matches!(
+        status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    ) {
+        events.iter().filter_map(session_event_datetime).max().or(started_at)
+    } else {
+        None
+    };
+
     InternalSession {
         session: Session {
             id: session_id.to_string(),
@@ -494,9 +523,9 @@ fn legacy_internal_session(tenant_ctx: &TenantContext, session_id: &str) -> Inte
             },
             sandbox: None,
             llm_provider: None,
-            status: SessionStatus::Completed,
-            started_at: Some(now),
-            ended_at: Some(now),
+            status,
+            started_at,
+            ended_at,
             parent_session_ids: Vec::new(),
             continues_from: None,
             forked_from: None,
@@ -509,11 +538,24 @@ fn legacy_internal_session(tenant_ctx: &TenantContext, session_id: &str) -> Inte
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
         },
-        created_at: now,
-        updated_at: now,
+        created_at: started_at.unwrap_or(now),
+        updated_at: ended_at.unwrap_or(now),
         logs: Vec::new(),
-        events: Vec::new(),
+        events: events.to_vec(),
         observed_timeline: None,
+    }
+}
+
+fn session_event_datetime(event: &SessionEvent) -> Option<DateTime<Utc>> {
+    event_timestamp_to_datetime(event.timestamp())
+}
+
+fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
+    let timestamp = timestamp as i64;
+    if timestamp < 10_000_000_000 {
+        DateTime::<Utc>::from_timestamp(timestamp, 0)
+    } else {
+        DateTime::<Utc>::from_timestamp_millis(timestamp)
     }
 }
 
@@ -1240,8 +1282,13 @@ pub async fn list_sessions(
         )
         .await?;
 
-    // Sessions are already filtered by the session store
-    let filtered_sessions = sessions;
+    // Sessions are already filtered by the session store. In single-user local
+    // mode, also surface daemon-recorded foreground sessions that only have
+    // durable events. This keeps direct launcher sessions inspectable while
+    // preserving tenant-scoped hosted deployments.
+    let mut filtered_sessions = sessions;
+    append_legacy_recording_sessions(&state, &tenant_ctx, &filters, &mut filtered_sessions);
+    filtered_sessions.sort_by(|left, right| right.started_at.cmp(&left.started_at));
 
     let total = filtered_sessions.len() as u32;
 
@@ -1250,6 +1297,67 @@ pub async fn list_sessions(
         next_page: None, // TODO: Implement pagination
         total: Some(total),
     }))
+}
+
+fn append_legacy_recording_sessions(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    filters: &FilterQuery,
+    sessions: &mut Vec<Session>,
+) {
+    if !allow_unscoped_sessions(state) {
+        return;
+    }
+    if filters.project_id.is_some() || filters.task_id.is_some() || filters.agent.is_some() {
+        return;
+    }
+    let tenant_id = tenant_id_string(tenant_ctx);
+    if filters
+        .tenant_id
+        .as_deref()
+        .is_some_and(|filter_tenant| filter_tenant != tenant_id)
+    {
+        return;
+    }
+
+    let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
+        return;
+    };
+    let mut existing_ids =
+        sessions.iter().map(|session| session.id.clone()).collect::<HashSet<_>>();
+    let Ok(entries) = std::fs::read_dir(recordings_dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(session_id) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if existing_ids.contains(session_id) {
+            continue;
+        }
+        let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+        let Ok(events) = ahr_events::reconstruct_session_events(&events_path) else {
+            continue;
+        };
+        if events.is_empty() {
+            continue;
+        }
+        let legacy = legacy_internal_session_from_events(tenant_ctx, session_id, &events).session;
+        if filters
+            .status
+            .as_deref()
+            .is_some_and(|status| !status.eq_ignore_ascii_case(&legacy.status.to_string()))
+        {
+            continue;
+        }
+        existing_ids.insert(session_id.to_string());
+        sessions.push(legacy);
+    }
 }
 
 /// Get a specific session
@@ -2598,14 +2706,136 @@ pub async fn get_session_logs(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-    Query(_query): Query<LogQuery>,
+    Query(query): Query<LogQuery>,
 ) -> ServerResult<Json<SessionLogsResponse>> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    // Placeholder implementation - return empty logs
+
+    let mut logs = state.session_store.get_session_logs(&session_id, &query).await?;
+    if logs.is_empty() {
+        logs = load_conversation_export_events(&state, &session_id)
+            .await
+            .into_iter()
+            .filter_map(session_event_log_entry)
+            .collect();
+    }
+    apply_log_query(&mut logs, &query);
+
     Ok(Json(SessionLogsResponse {
-        items: vec![],
+        items: logs,
         next_page: None,
     }))
+}
+
+fn session_event_log_entry(event: SessionEvent) -> Option<LogEntry> {
+    let SessionEvent::Log(event) = event else {
+        return None;
+    };
+    Some(LogEntry {
+        level: session_log_level_to_domain(event.level),
+        message: String::from_utf8_lossy(&event.message).to_string(),
+        ts: event_timestamp_to_datetime(event.timestamp).unwrap_or_else(Utc::now),
+    })
+}
+
+fn session_log_level_to_domain(level: SessionLogLevel) -> LogLevel {
+    match level {
+        SessionLogLevel::Debug => LogLevel::Debug,
+        SessionLogLevel::Info => LogLevel::Info,
+        SessionLogLevel::Warn => LogLevel::Warn,
+        SessionLogLevel::Error => LogLevel::Error,
+    }
+}
+
+fn apply_log_query(logs: &mut Vec<LogEntry>, query: &LogQuery) {
+    if let Some(level) = query.level.as_ref() {
+        logs.retain(|entry| &entry.level == level);
+    }
+    if let Some(since) = query.since {
+        logs.retain(|entry| entry.ts >= since);
+    }
+    if let Some(tail) = query.tail {
+        let tail = tail as usize;
+        if logs.len() > tail {
+            logs.drain(0..logs.len() - tail);
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_logs_tests {
+    use super::*;
+
+    #[test]
+    fn session_event_log_entry_preserves_message_level_and_timestamp() {
+        let entry = session_event_log_entry(SessionEvent::log(
+            SessionLogLevel::Warn,
+            "rate limit exceeded".to_string(),
+            None,
+            1_700_000_000_123,
+        ))
+        .expect("log event converts to log entry");
+
+        assert_eq!(entry.level, LogLevel::Warn);
+        assert_eq!(entry.message, "rate limit exceeded");
+        assert_eq!(entry.ts.timestamp_millis(), 1_700_000_000_123);
+    }
+
+    #[test]
+    fn apply_log_query_filters_level_since_and_tail() {
+        let base = DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap();
+        let mut logs = vec![
+            LogEntry {
+                level: LogLevel::Info,
+                message: "old info".to_string(),
+                ts: base,
+            },
+            LogEntry {
+                level: LogLevel::Warn,
+                message: "new warn".to_string(),
+                ts: base + chrono::Duration::seconds(1),
+            },
+            LogEntry {
+                level: LogLevel::Warn,
+                message: "latest warn".to_string(),
+                ts: base + chrono::Duration::seconds(2),
+            },
+        ];
+
+        apply_log_query(
+            &mut logs,
+            &LogQuery {
+                tail: Some(1),
+                level: Some(LogLevel::Warn),
+                since: Some(base + chrono::Duration::milliseconds(500)),
+            },
+        );
+
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].message, "latest warn");
+    }
+
+    #[test]
+    fn legacy_session_metadata_reflects_latest_status_event() {
+        let tenant = TenantContext::default();
+        let session = legacy_internal_session_from_events(
+            &tenant,
+            "foreground-session",
+            &[
+                SessionEvent::status(SessionStatus::Running, 1_700_000_000_000),
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "still running".to_string(),
+                    None,
+                    1_700_000_001_000,
+                ),
+            ],
+        )
+        .session;
+
+        assert_eq!(session.status, SessionStatus::Running);
+        assert!(session.started_at.is_some());
+        assert!(session.ended_at.is_none());
+    }
 }
 
 type SessionSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;

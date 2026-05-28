@@ -307,6 +307,49 @@ fn write_session_event_record(
     )))
 }
 
+async fn drain_post_exit_llm_request_events<F>(
+    transparent_request_capture_active: bool,
+    listener_task: Option<tokio::task::JoinHandle<()>>,
+    llm_request_event_rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    agent_event_idx: &mut u32,
+    listener_timeout: Duration,
+    mut write_event: F,
+) -> usize
+where
+    F: FnMut(&SessionEvent, u32) -> Result<()>,
+{
+    if transparent_request_capture_active {
+        if let Some(mut task) = listener_task {
+            tokio::select! {
+                result = &mut task => {
+                    if let Err(error) = result {
+                        warn!(%error, "Transparent request-capture listener task failed during post-exit drain");
+                    }
+                }
+                _ = tokio::time::sleep(listener_timeout) => {
+                    warn!(
+                        timeout_ms = listener_timeout.as_millis(),
+                        "Timed out waiting for transparent request-capture listener to finish; aborting listener"
+                    );
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
+        }
+    }
+
+    let mut drained = 0usize;
+    while let Ok(event) = llm_request_event_rx.try_recv() {
+        if let Err(error) = write_event(&event, *agent_event_idx) {
+            warn!(%error, "Failed to write queued LLM request event to AHR");
+        } else {
+            *agent_event_idx = agent_event_idx.saturating_add(1);
+            drained += 1;
+        }
+    }
+    drained
+}
+
 fn json_u64(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|key| value.get(*key).and_then(serde_json::Value::as_u64))
 }
@@ -609,6 +652,46 @@ mod request_capture_record_tests {
         assert_eq!(full["event_fusion"], "full");
         assert_eq!(disabled["llm_request_capture"], false);
         assert_eq!(disabled["event_fusion"], "session-files-only");
+    }
+
+    #[tokio::test]
+    async fn post_exit_drain_persists_transparent_llm_events_from_listener() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let event = session_event_from_llm_api_call(llm_call(serde_json::json!({
+            "promptTokenCount": 11,
+            "candidatesTokenCount": 12,
+            "totalTokenCount": 23
+        })));
+        let expected = event.clone();
+        let listener = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            tx.send(event).expect("queued LLM request event");
+        });
+
+        let captured = Arc::new(Mutex::new(Vec::<(u32, SessionEvent)>::new()));
+        let captured_for_writer = captured.clone();
+        let mut agent_event_idx = 7;
+
+        let drained = drain_post_exit_llm_request_events(
+            true,
+            Some(listener),
+            &mut rx,
+            &mut agent_event_idx,
+            Duration::from_secs(1),
+            move |event, event_idx| {
+                captured_for_writer
+                    .lock()
+                    .expect("captured events lock")
+                    .push((event_idx, event.clone()));
+                Ok(())
+            },
+        )
+        .await;
+
+        assert_eq!(drained, 1);
+        assert_eq!(agent_event_idx, 8);
+        let captured = captured.lock().expect("captured events lock");
+        assert_eq!(captured.as_slice(), &[(7, expected)]);
     }
 
     #[test]
@@ -1018,17 +1101,39 @@ pub struct BranchPointsArgs {
 /// daemon's `events.ahr` (M13b). Mirrors the M13a pattern: discovery via the
 /// standard PID file + control_sock; the legacy `task_manager_socket` arg is
 /// retained at the call site for non-event PTY framing.
+fn daemon_spawn_args_for_recording() -> (
+    Vec<std::ffi::OsString>,
+    Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah"));
+    let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    (
+        vec![
+            exe.into(),
+            "--log-file".into(),
+            log_file.into(),
+            "daemon".into(),
+            "serve".into(),
+            "--daemon-child".into(),
+        ],
+        std::env::vars_os().collect(),
+    )
+}
+
 fn open_daemon_session_client(session_id: &str) -> ah_daemon::recorder::DaemonSessionClient {
     let pid_file_path = ah_daemon::paths::default_pid_file_path();
     let control_sock_path = ah_daemon::paths::default_control_socket_path();
-    let spawn_args: Vec<std::ffi::OsString> =
-        vec![std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah")).into()];
+    let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
     ah_daemon::recorder::DaemonSessionClient::open(
         session_id.to_string(),
         pid_file_path,
         control_sock_path,
         spawn_args,
-        Vec::new(),
+        spawn_env,
     )
 }
 
@@ -3017,6 +3122,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         Arc::new(Mutex::new(VecDeque::new()));
     let (llm_request_event_tx, mut llm_request_event_rx) =
         mpsc::unbounded_channel::<SessionEvent>();
+    let mut notification_listener_task: Option<tokio::task::JoinHandle<()>> = None;
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
@@ -3027,7 +3133,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let llm_request_event_tx = llm_request_event_tx.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
-        tokio::spawn(async move {
+        notification_listener_task = Some(tokio::spawn(async move {
             // Retry connection with backoff — the proxy may not be ready yet
             let mut client = None;
             for attempt in 0..20 {
@@ -3277,7 +3383,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                 }
             }
-        });
+        }));
     }
 
     // Give IPC server time to start accepting connections and give the
@@ -3859,6 +3965,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Main event loop - process events sequentially through unified pipeline
     let mut exited = false;
+    let mut process_exit_code: Option<u32> = None;
     // Tracks whether the agent was interrupted by a previous ESC (Ctrl+C sent).
     // Next ESC while armed (or after agent exited) kills + exits + switches to dashboard.
     // Reset on any non-ESC key so the user can interact normally after one interrupt.
@@ -4502,6 +4609,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         info!(?code, "Process exited");
 
                         let exit_code = code.unwrap_or(u32::MAX);
+                        process_exit_code = Some(exit_code);
 
                         // Always notify the task manager of the child exit status. This is more
                         // robust than relying on higher-level Status SessionEvents alone because it
@@ -5059,9 +5167,27 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     }
 
     // The child PTY can exit in the same scheduling window as the expected
-    // event listener accepts a protocol ToolResult snapshot. Drain the queued
-    // requests before finalizing so accepted snapshots are not lost from the
-    // durable AHR stream.
+    // event listener accepts LLM request events or protocol ToolResult
+    // snapshots. Drain the queued work before finalizing so accepted semantic
+    // events are not lost from the durable AHR stream.
+    let drained_llm_request_events = drain_post_exit_llm_request_events(
+        transparent_request_capture_active,
+        notification_listener_task,
+        &mut llm_request_event_rx,
+        &mut agent_event_idx,
+        Duration::from_secs(2),
+        |event, event_idx| {
+            write_session_event_record(&session, event, event_idx, EVENT_TAG_AGENT_MESSAGE)
+        },
+    )
+    .await;
+    if drained_llm_request_events > 0 {
+        debug!(
+            count = drained_llm_request_events,
+            "Drained queued LLM request events after recorded process exit"
+        );
+    }
+
     let drain_timeout_ms = tool_result_snapshot_delay_ms.saturating_add(100).max(100);
     let drain_deadline = std::time::Instant::now() + Duration::from_millis(drain_timeout_ms);
     loop {
@@ -5234,11 +5360,62 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let _ = client.close().await;
     }
 
+    validate_recorded_process_exit(exited, esc_exit_requested, process_exit_code)
+}
+
+fn validate_recorded_process_exit(
+    exited: bool,
+    esc_exit_requested: bool,
+    process_exit_code: Option<u32>,
+) -> Result<()> {
+    if esc_exit_requested {
+        return Ok(());
+    }
     if !exited {
         anyhow::bail!("Process did not exit cleanly");
     }
+    match process_exit_code {
+        Some(0) => Ok(()),
+        Some(code) => anyhow::bail!("Process exited with non-zero status: {code}"),
+        None => anyhow::bail!("Process exited without a status code"),
+    }
+}
 
-    Ok(())
+#[cfg(test)]
+mod recorded_process_exit_tests {
+    use super::validate_recorded_process_exit;
+
+    #[test]
+    fn zero_exit_status_is_success() {
+        validate_recorded_process_exit(true, false, Some(0)).expect("zero exit succeeds");
+    }
+
+    #[test]
+    fn nonzero_exit_status_is_failure() {
+        let error =
+            validate_recorded_process_exit(true, false, Some(42)).expect_err("nonzero exit fails");
+
+        assert!(
+            error.to_string().contains("non-zero status: 42"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn missing_exit_event_is_failure() {
+        let error =
+            validate_recorded_process_exit(false, false, None).expect_err("missing exit fails");
+
+        assert!(
+            error.to_string().contains("did not exit cleanly"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn esc_requested_exit_preserves_user_abort_behavior() {
+        validate_recorded_process_exit(true, true, None).expect("user-requested exit succeeds");
+    }
 }
 
 /// Execute the branch-points command
@@ -6965,7 +7142,7 @@ mod daemon_session_client_migration_tests {
     //! daemon's `events.ahr`. Reverting the migration breaks this test
     //! because the legacy code path bypasses the daemon entirely.
 
-    use super::send_sse_event;
+    use super::{daemon_spawn_args_for_recording, send_sse_event};
     use ah_daemon::client::EnsureDaemonOptions;
     use ah_daemon::pidfile::{DaemonPidFile, write_pid_file_atomic};
     use ah_daemon::recorder::{DaemonSessionClient, RecordingAggregator};
@@ -6974,6 +7151,26 @@ mod daemon_session_client_migration_tests {
     use chrono::Utc;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    #[test]
+    fn daemon_spawn_args_launch_unified_daemon_child() {
+        let (spawn_args, _spawn_env) = daemon_spawn_args_for_recording();
+        let args = spawn_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+
+        assert!(
+            args.windows(3).any(|window| window[0] == "daemon"
+                && window[1] == "serve"
+                && window[2] == "--daemon-child"),
+            "daemon session client must spawn the unified daemon, got {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|window| window[0] == "--log-file" && !window[1].is_empty()),
+            "daemon child spawn args should include a log file"
+        );
+    }
 
     struct InProcDaemon {
         _tmp: tempfile::TempDir,

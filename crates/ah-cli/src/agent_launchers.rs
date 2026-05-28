@@ -48,6 +48,7 @@ use std::{
 
 use clap::Args;
 
+use ah_core::task_manager_wire::task_manager_socket_path;
 use ah_domain_types::AgentSoftware;
 
 use crate::common_agent_flags::CommonAgentFlags;
@@ -145,6 +146,17 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
     keys.iter()
         .filter_map(|key| std::env::var(key).ok().map(|value| format!("{key}={value}")))
         .collect()
+}
+
+fn recording_task_manager_socket(monitoring_enabled: bool) -> Option<String> {
+    if !monitoring_enabled {
+        return None;
+    }
+
+    std::env::var("AH_TASK_MANAGER_SOCKET")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .or_else(|| Some(task_manager_socket_path().to_string_lossy().to_string()))
 }
 
 pub(crate) fn request_capture_default_routes(agent: AgentSoftware) -> Vec<String> {
@@ -663,7 +675,7 @@ macro_rules! define_agent_launcher {
                     agent_activity_ui: false,
                     hooks_available,
                     no_monitoring: !monitoring_enabled,
-                    task_manager_socket: None,
+                    task_manager_socket: recording_task_manager_socket(monitoring_enabled),
                     passthrough: false,
                     cmd: None,
                     session_socket: None,
@@ -886,6 +898,36 @@ mod tests {
             recording_backend_for(true, false, Some("prompt\\r")),
             RecordingBackend::FullRecorder
         );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn recording_task_manager_socket_uses_existing_dashboard_socket() {
+        let _socket = EnvGuard::set("AH_TASK_MANAGER_SOCKET", "/tmp/ah-dashboard.sock");
+
+        assert_eq!(
+            recording_task_manager_socket(true),
+            Some("/tmp/ah-dashboard.sock".to_string())
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn recording_task_manager_socket_defaults_to_daemon_socket() {
+        let _socket = EnvGuard::unset("AH_TASK_MANAGER_SOCKET");
+
+        assert_eq!(
+            recording_task_manager_socket(true),
+            Some(task_manager_socket_path().to_string_lossy().to_string())
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_monitoring_disables_daemon_session_reporting() {
+        let _socket = EnvGuard::set("AH_TASK_MANAGER_SOCKET", "/tmp/ah-dashboard.sock");
+
+        assert_eq!(recording_task_manager_socket(false), None);
     }
 
     #[test]

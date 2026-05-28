@@ -967,6 +967,9 @@ impl AgentExecutor for CodexAgent {
         // Add the prompt as argument if provided
         if let Some(prompt) = &config.prompt {
             if !prompt.is_empty() {
+                if prompt.starts_with('-') {
+                    cmd.arg("--");
+                }
                 cmd.arg(prompt);
             }
         }
@@ -1610,6 +1613,40 @@ mod tests {
         assert!(
             !args.iter().any(|arg| arg == "exec"),
             "interactive Codex launch must not use codex exec: {args:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_separates_dash_prefixed_prompt_from_options() {
+        use tempfile::TempDir;
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let prompt = "---\ntitle: Review Prompt\n---\nRun the review.";
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("test-key")
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt(prompt);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        let prompt_idx = args
+            .iter()
+            .position(|arg| arg == prompt)
+            .expect("prompt should be passed as a single argument");
+        assert_eq!(
+            args.get(prompt_idx.wrapping_sub(1)).map(String::as_str),
+            Some("--"),
+            "dash-prefixed prompts must be separated from Codex options: {args:?}"
         );
     }
 

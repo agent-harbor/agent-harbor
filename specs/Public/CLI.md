@@ -874,7 +874,10 @@ OPTIONS
 
 SESSION IDENTIFIERS:
 
-- Default SESSION_ID is the most recently launched session when omitted.
+- REST-backed session commands require an explicit `SESSION_ID`; use
+  `ah session list --status running` to discover recent running sessions.
+- In single-user local daemon mode, `ah session list` also includes
+  foreground launcher sessions that have durable daemon event recordings.
 - Primary form: `<branch_name>` (branch name on the target repo).
 - If the same branch exists in multiple repos, we use `<repo>/<branch_name>` as the session ID where `<repo>` is the VCS root directory name.
 - If still ambiguous (multiple sessions with same `<repo>/<branch_name>`), numeric suffix: `<repo>/<branch_name>.<N>` (N starts at 1).
@@ -1012,11 +1015,15 @@ BEHAVIOR:
 - Shows snapshot metadata including size, creation time, and usability for branching
 - Provides detailed information for snapshot management and cleanup
 
-Defaults: When `<SESSION_ID>` is omitted from `logs`, `attach`, `pause`, `resume`, `cancel`, `files`, `diff`, and `snapshots`, the CLI targets the most recently launched session.
+Defaults: REST-backed `logs`, `pause`, `resume`, `cancel`, `files`, `diff`,
+and `snapshots` require an explicit `<SESSION_ID>`. Discover recent sessions
+with `ah session list --status running`; attach/run remain local multiplexer
+ideas unless implemented by a specific launcher.
 
 Behavior:
 
-- Local mode reads session records from the state database; `logs -f` tails the agent log.
+- Local daemon mode reads session records and durable event recordings from the
+  daemon state; `logs --tail <N>` returns reconstructed session log events.
 
 Remote sessions:
 

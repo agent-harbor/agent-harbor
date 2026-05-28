@@ -939,12 +939,14 @@ fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
 }
 
 fn review_run_dir(common: &ReviewCommonArgs, repo_root: &Path) -> PathBuf {
-    common.output_dir.clone().unwrap_or_else(|| {
-        repo_root
+    match &common.output_dir {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(path) => repo_root.join(path),
+        None => repo_root
             .join("target")
             .join("ah-review")
-            .join(uuid::Uuid::new_v4().to_string())
-    })
+            .join(uuid::Uuid::new_v4().to_string()),
+    }
 }
 
 fn read_review_report(path: &Path) -> anyhow::Result<ReviewReport> {
@@ -1761,6 +1763,29 @@ mod tests {
         let run_dir = review_run_dir(&args, Path::new("/workspace/repo"));
 
         assert!(run_dir.starts_with("/workspace/repo/target/ah-review"));
+    }
+
+    #[test]
+    fn relative_review_output_dir_resolves_under_repo_root() {
+        let mut args = common_args();
+        args.output_dir = Some(PathBuf::from("target/ah-review/run-123"));
+
+        let run_dir = review_run_dir(&args, Path::new("/workspace/repo"));
+
+        assert_eq!(
+            run_dir,
+            PathBuf::from("/workspace/repo/target/ah-review/run-123")
+        );
+    }
+
+    #[test]
+    fn absolute_review_output_dir_is_preserved() {
+        let mut args = common_args();
+        args.output_dir = Some(PathBuf::from("/tmp/ah-review/run-123"));
+
+        let run_dir = review_run_dir(&args, Path::new("/workspace/repo"));
+
+        assert_eq!(run_dir, PathBuf::from("/tmp/ah-review/run-123"));
     }
 
     #[test]
