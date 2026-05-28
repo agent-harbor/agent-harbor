@@ -1,5 +1,7 @@
 # Threading Model
 
+<!-- cspell:words filterset interruptible -->
+
 This document defines the project-wide convention for spawning OS threads and
 Tokio tasks in the `agent-harbor` Rust codebase. Every callsite of
 `std::thread::spawn`, `tokio::spawn`, `Handle::spawn`, `task::spawn_blocking`,
@@ -148,7 +150,7 @@ which the project uses as the enforcement signal for unowned background work.
 
 Owner stores a `JoinHandle`; `Drop` blocks until the worker finishes (bounded
 per Rule 3). The worker is gone before the test function returns, so nextest
-sees no leak. This is the default and preferred strategy for *bounded-finite*
+sees no leak. This is the default and preferred strategy for _bounded-finite_
 workers like the workspace-terms indexer above. **No LEAK marker.**
 
 ### 2. `aborted on Drop via <field>` / `cooperative cancellation via <token>`
@@ -211,12 +213,12 @@ Using it requires:
 
 ## Picking a strategy
 
-| Situation | Strategy |
-|---|---|
-| `Drop` joining the worker is acceptably fast | **1 — joined on Drop** |
-| Worker may take long but is interruptible | **2 — aborted / cooperative cancellation** |
-| Small one-shot work, wiring a handle is disproportionate | **3 — `bounded_finite` with `leak-timeout` margin** |
-| True daemon, fast shutdown matters more than graceful drain | **4 — `os_at_exit`, accept LEAK marker** |
+| Situation                                                   | Strategy                                            |
+| ----------------------------------------------------------- | --------------------------------------------------- |
+| `Drop` joining the worker is acceptably fast                | **1 — joined on Drop**                              |
+| Worker may take long but is interruptible                   | **2 — aborted / cooperative cancellation**          |
+| Small one-shot work, wiring a handle is disproportionate    | **3 — `bounded_finite` with `leak-timeout` margin** |
+| True daemon, fast shutdown matters more than graceful drain | **4 — `os_at_exit`, accept LEAK marker**            |
 
 ## Enforcement
 

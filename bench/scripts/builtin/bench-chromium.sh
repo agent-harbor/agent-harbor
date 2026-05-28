@@ -47,8 +47,8 @@ echo "Chromium build benchmark in: $repo_root"
 
 # Detect Windows so we can pick the right shell wrappers for depot_tools.
 case "$(uname -s 2>/dev/null || echo Windows)" in
-  MINGW* | MSYS* | CYGWIN* | Windows*) is_windows=1 ;;
-  *)                                    is_windows=0 ;;
+MINGW* | MSYS* | CYGWIN* | Windows*) is_windows=1 ;;
+*) is_windows=0 ;;
 esac
 
 target="${AH_BENCH_CHROMIUM_TARGET:-base_unittests}"
@@ -107,18 +107,19 @@ ah_phase_end
 # a single argument to cmd.exe.
 if [ "$is_windows" = "1" ]; then
   _depot_run() {
-    local bat="$1"; shift
+    local bat="$1"
+    shift
     cmd //c "\"$(cygpath -w "$depot_tools_dir/$bat")\" $*"
   }
-  GCLIENT()    { _depot_run gclient.bat    "$@"; }
-  FETCH()      { _depot_run fetch.bat      "$@"; }
-  GN()         { _depot_run gn.bat         "$@"; }
-  AUTONINJA()  { _depot_run autoninja.bat  "$@"; }
+  GCLIENT() { _depot_run gclient.bat "$@"; }
+  FETCH() { _depot_run fetch.bat "$@"; }
+  GN() { _depot_run gn.bat "$@"; }
+  AUTONINJA() { _depot_run autoninja.bat "$@"; }
 else
-  GCLIENT()    { "$depot_tools_dir/gclient"    "$@"; }
-  FETCH()      { "$depot_tools_dir/fetch"      "$@"; }
-  GN()         { "$depot_tools_dir/gn"         "$@"; }
-  AUTONINJA()  { "$depot_tools_dir/autoninja"  "$@"; }
+  GCLIENT() { "$depot_tools_dir/gclient" "$@"; }
+  FETCH() { "$depot_tools_dir/fetch" "$@"; }
+  GN() { "$depot_tools_dir/gn" "$@"; }
+  AUTONINJA() { "$depot_tools_dir/autoninja" "$@"; }
 fi
 
 # --- Phase 2: fetch (chromium sources) ------------------------------------
@@ -188,8 +189,8 @@ ah_phase_end
 # --- Sanity probe ---------------------------------------------------------
 
 case "$(uname -s 2>/dev/null || echo Windows)" in
-  MINGW* | MSYS* | CYGWIN* | Windows*) target_exe="$src_dir/out/Release/${target}.exe" ;;
-  *)                                    target_exe="$src_dir/out/Release/${target}"     ;;
+MINGW* | MSYS* | CYGWIN* | Windows*) target_exe="$src_dir/out/Release/${target}.exe" ;;
+*) target_exe="$src_dir/out/Release/${target}" ;;
 esac
 
 if [ -e "$target_exe" ]; then

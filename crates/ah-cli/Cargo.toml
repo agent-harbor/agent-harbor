@@ -52,6 +52,42 @@ path = "src/bin/nt_query_dir_probe.rs"
 name = "deferred_delete_probe"
 path = "src/bin/deferred_delete_probe.rs"
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+agentfs = { workspace = true }
+ah-fs-snapshots-daemon = { workspace = true }
+ah-macos-launcher = { workspace = true }
+ah-sandbox-macos = { workspace = true }
+signal-hook = "0.3"
+
+# Multiplexer support
+
+# Agent recording dependencies
+
+# Platform-specific dependencies
+[target.'cfg(unix)'.dependencies]
+# Used by `ah system check-fuse-passthrough` to decompress
+# `/proc/config.gz` while looking for `CONFIG_FUSE_PASSTHROUGH`.
+flate2 = "1"
+libc = "0.2"
+nix = { workspace = true, features = ["fs", "ioctl"] }
+
+[target.'cfg(windows)'.dependencies]
+ah-sandbox-windows = { workspace = true }
+winapi = { version = "0.3", features = [
+  "handleapi",
+  "fileapi",
+  "winioctl",
+  "errhandlingapi",
+] }
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+] }
+
 # Windows-only test helper used by
 # `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
 #  e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink`
@@ -247,39 +283,3 @@ tonic-prost = "0.14"
 tower = "0.5"
 tui-testing = { workspace = true }
 x509-parser = "0.16"
-
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-
-[target.'cfg(target_os = "macos")'.dependencies]
-agentfs = { workspace = true }
-ah-fs-snapshots-daemon = { workspace = true }
-ah-macos-launcher = { workspace = true }
-ah-sandbox-macos = { workspace = true }
-signal-hook = "0.3"
-
-# Multiplexer support
-
-# Agent recording dependencies
-
-# Platform-specific dependencies
-[target.'cfg(unix)'.dependencies]
-# Used by `ah system check-fuse-passthrough` to decompress
-# `/proc/config.gz` while looking for `CONFIG_FUSE_PASSTHROUGH`.
-flate2 = "1"
-libc = "0.2"
-nix = { workspace = true, features = ["fs", "ioctl"] }
-
-[target.'cfg(windows)'.dependencies]
-ah-sandbox-windows = { workspace = true }
-winapi = { version = "0.3", features = [
-  "handleapi",
-  "fileapi",
-  "winioctl",
-  "errhandlingapi",
-] }
-windows-sys = { version = "0.60", features = [
-  "Win32_Foundation",
-  "Win32_Security",
-  "Win32_Storage_FileSystem",
-  "Win32_System_IO",
-] }

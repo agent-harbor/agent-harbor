@@ -107,7 +107,7 @@ ah_phase_end() {
   now=$(_ah_bench_now_ns)
   name="$_ah_bench_phase_name"
   # Compute elapsed ms in shell (avoid float arithmetic).
-  elapsed_ms=$(( (now - _ah_bench_phase_start_ns) / 1000000 ))
+  elapsed_ms=$(((now - _ah_bench_phase_start_ns) / 1000000))
   elapsed_s=$(python3 -c "print(f'{${elapsed_ms}/1000:.3f}')" 2>/dev/null || echo "$elapsed_ms ms")
   printf 'AH_BENCH_PHASE_END=%s elapsed=%s elapsed_ms=%s\n' "$name" "$elapsed_s" "$elapsed_ms"
 

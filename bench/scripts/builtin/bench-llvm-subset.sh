@@ -55,20 +55,20 @@ done
 # $blocksense-dev-deps/llvm/.../bin/clang.exe, plus MSVC via Ensure-MsvcSdkEnvironment.
 # On Linux/macOS we use whatever's on PATH (typically system clang or gcc).
 case "$(uname -s 2>/dev/null || echo Windows)" in
-  MINGW* | MSYS* | CYGWIN* | Windows*)
-    # On Windows, prefer clang-cl (drop-in MSVC-compatible driver) since
-    # clang.exe alone uses GNU-style CLI which CMake then has to be told
-    # to use a different ABI. clang-cl + MSVC linker matches what most
-    # Windows LLVM CI configurations use.
-    if command -v clang-cl >/dev/null 2>&1; then
-      LLVM_BENCH_CC_FLAGS=(-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl)
-    else
-      LLVM_BENCH_CC_FLAGS=()
-    fi
-    ;;
-  *)
+MINGW* | MSYS* | CYGWIN* | Windows*)
+  # On Windows, prefer clang-cl (drop-in MSVC-compatible driver) since
+  # clang.exe alone uses GNU-style CLI which CMake then has to be told
+  # to use a different ABI. clang-cl + MSVC linker matches what most
+  # Windows LLVM CI configurations use.
+  if command -v clang-cl >/dev/null 2>&1; then
+    LLVM_BENCH_CC_FLAGS=(-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl)
+  else
     LLVM_BENCH_CC_FLAGS=()
-    ;;
+  fi
+  ;;
+*)
+  LLVM_BENCH_CC_FLAGS=()
+  ;;
 esac
 
 # Linker: lld is dramatically faster than the bfd/Apple linker for LLVM
@@ -136,8 +136,8 @@ ah_phase_end
 # --- Sanity probe: does the freshly built clang actually run? -------------
 
 case "$(uname -s 2>/dev/null || echo Windows)" in
-  MINGW* | MSYS* | CYGWIN* | Windows*) clang_bin="build/bin/clang.exe" ;;
-  *)                                    clang_bin="build/bin/clang"     ;;
+MINGW* | MSYS* | CYGWIN* | Windows*) clang_bin="build/bin/clang.exe" ;;
+*) clang_bin="build/bin/clang" ;;
 esac
 
 if [ -x "$clang_bin" ]; then

@@ -267,7 +267,9 @@
             try {
               const r = await fetch(window.BENCH_DATA_URL, { cache: 'no-store' });
               if (r.ok) return await r.json();
-              console.warn('BENCH_DATA_URL fetch failed (' + r.status + '), falling back to inline data');
+              console.warn(
+                'BENCH_DATA_URL fetch failed (' + r.status + '), falling back to inline data',
+              );
             } catch (e) {
               console.warn('BENCH_DATA_URL fetch threw, falling back to inline data:', e);
             }
@@ -346,7 +348,10 @@
           const seen = new Set();
           const out = [];
           for (const name of KNOWN_CONFIG_ORDER) {
-            if (name in configs) { out.push(name); seen.add(name); }
+            if (name in configs) {
+              out.push(name);
+              seen.add(name);
+            }
           }
           // Sort the unknown keys so the legend stays stable across reloads.
           // For run-script keys the natural lex order is also the semantic
@@ -419,7 +424,8 @@
             const disk = cfg.disk_usage_bytes;
 
             const tail = configName.split('/').pop();
-            const isVanilla = tail === 'vanilla' || tail === 'vanilla-worktree' || tail === 'agent-vanilla';
+            const isVanilla =
+              tail === 'vanilla' || tail === 'vanilla-worktree' || tail === 'agent-vanilla';
             const isInPlace = tail === 'in-place';
             let ratioStr = '--',
               ratioClass = 'ratio-baseline';
@@ -451,8 +457,12 @@
             // Build the per-phase cells. We always render the legacy 5
             // known columns (for backward compat with existing reports)
             // and then append script-defined phase columns after them.
-            const legacyCells = PHASE_ORDER.map(p => `<td class="num">${fmtMs(phases[p])}</td>`).join('');
-            const extraCells = projectPhaseExtras.map(p => `<td class="num" title="${p}">${fmtMs(phases[p])}</td>`).join('');
+            const legacyCells = PHASE_ORDER.map(
+              p => `<td class="num">${fmtMs(phases[p])}</td>`,
+            ).join('');
+            const extraCells = projectPhaseExtras
+              .map(p => `<td class="num" title="${p}">${fmtMs(phases[p])}</td>`)
+              .join('');
 
             const rowClass = isVanilla ? 'vanilla-row' : isInPlace ? 'inplace-row' : '';
             rows += `<tr class="${rowClass}">
@@ -485,16 +495,17 @@
               // not script-instrumented phases. Only the extras column
               // group carries the cumulative bytes.
               let prev = 0;
-              const extraDiskCells = projectPhaseExtras.map(p => {
-                const cum = phaseDisk[p];
-                if (cum == null) return `<td></td>`;
-                const delta = cum - prev;
-                prev = cum;
-                const deltaStr = delta > 0
-                  ? `<span class="phase-disk-delta">+${fmtBytes(delta)}</span>`
-                  : '';
-                return `<td class="num phase-disk-cell" title="${p}: cumulative ${fmtBytes(cum)}, delta ${fmtBytes(delta)}">${fmtBytes(cum)}${deltaStr}</td>`;
-              }).join('');
+              const extraDiskCells = projectPhaseExtras
+                .map(p => {
+                  const cum = phaseDisk[p];
+                  if (cum == null) return `<td></td>`;
+                  const delta = cum - prev;
+                  prev = cum;
+                  const deltaStr =
+                    delta > 0 ? `<span class="phase-disk-delta">+${fmtBytes(delta)}</span>` : '';
+                  return `<td class="num phase-disk-cell" title="${p}: cumulative ${fmtBytes(cum)}, delta ${fmtBytes(delta)}">${fmtBytes(cum)}${deltaStr}</td>`;
+                })
+                .join('');
               rows += `<tr class="phase-disk-row">
         <td class="phase-disk-label">↳ disk (cum · +Δ)</td>
         <td></td>
@@ -508,7 +519,9 @@
           }
 
           // Header includes any script-defined phase columns dynamically.
-          const extraHeader = projectPhaseExtras.map(p => `<th class="num" title="${p}">${p}</th>`).join('');
+          const extraHeader = projectPhaseExtras
+            .map(p => `<th class="num" title="${p}">${p}</th>`)
+            .join('');
           container.innerHTML += `<div class="project">
       <div class="project-header"><span class="project-name">${projectName}</span></div>
       <table><thead><tr>

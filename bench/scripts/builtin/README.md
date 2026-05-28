@@ -5,16 +5,18 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Built-in compilation benchmarks
 
+<!-- cspell:words csources runhooks unsnapshottable -->
+
 Three benchmarks for measuring Agent Harbor's overhead on a long-running
 compilation workload (rather than the agent-driven scenarios under
 `bench/scenarios/`). They are driven by `python3 bench/ah_bench.py
 --run-script` over a 3-way matrix:
 
-| Axis              | Values                                                                |
-| ----------------- | --------------------------------------------------------------------- |
-| `--sandbox`       | `no` (vanilla worktree) · `yes` (AH sandbox)                          |
-| `--fs`            | `disable` (sandbox, no FS overlay) · `agentfs` (CoW overlay; WinFSP on Windows, FUSE on Linux/macOS) |
-| `--snapshot-modes`| `none` (no per-phase `ah agent fs snapshot`) · `taken` (snapshot after each phase) |
+| Axis               | Values                                                                                               |
+| ------------------ | ---------------------------------------------------------------------------------------------------- |
+| `--sandbox`        | `no` (vanilla worktree) · `yes` (AH sandbox)                                                         |
+| `--fs`             | `disable` (sandbox, no FS overlay) · `agentfs` (CoW overlay; WinFSP on Windows, FUSE on Linux/macOS) |
+| `--snapshot-modes` | `none` (no per-phase `ah agent fs snapshot`) · `taken` (snapshot after each phase)                   |
 
 The full matrix runs each cell of `{sandbox} × {fs} × {snapshot-modes}` —
 with `snapshot-modes=taken` skipped for any cell that can't snapshot
@@ -22,12 +24,12 @@ with `snapshot-modes=taken` skipped for any cell that can't snapshot
 
 ## Scripts
 
-| File | Recipe | Phases |
-| --- | --- | --- |
-| `bench-nim-bootstrap.sh` | `just bench-nim` | csources-clone → csources-build → koch-compile → koch-boot → koch-tools |
-| `bench-llvm-subset.sh` | `just bench-llvm-subset` | cmake-configure → build-llvm-support → build-llc → build-clang-driver |
-| `bench-chromium.sh` | `just bench-chromium` | depot-tools-bootstrap → fetch → runhooks → gn-gen → build |
-| `lib-ah-snapshot.sh` | (sourced) | `ah_phase_begin` / `ah_phase_end` / `ah_snapshot` |
+| File                     | Recipe                   | Phases                                                                  |
+| ------------------------ | ------------------------ | ----------------------------------------------------------------------- |
+| `bench-nim-bootstrap.sh` | `just bench-nim`         | csources-clone → csources-build → koch-compile → koch-boot → koch-tools |
+| `bench-llvm-subset.sh`   | `just bench-llvm-subset` | cmake-configure → build-llvm-support → build-llc → build-clang-driver   |
+| `bench-chromium.sh`      | `just bench-chromium`    | depot-tools-bootstrap → fetch → runhooks → gn-gen → build               |
+| `lib-ah-snapshot.sh`     | (sourced)                | `ah_phase_begin` / `ah_phase_end` / `ah_snapshot`                       |
 
 Each script emits `AH_BENCH_PHASE_START=<name>` and
 `AH_BENCH_PHASE_END=<name> elapsed=<seconds>` markers on stdout; the
@@ -66,11 +68,11 @@ All three benchmarks need `bash`, `git`, and `python3`. Additionally:
 
 Approximate wall-clock for a single cold cell on modern hardware:
 
-| Benchmark        | Cold per cell |
-| ---------------- | ------------- |
-| `bench-nim`      | 5–15 minutes  |
+| Benchmark           | Cold per cell |
+| ------------------- | ------------- |
+| `bench-nim`         | 5–15 minutes  |
 | `bench-llvm-subset` | 10–30 minutes |
-| `bench-chromium` | 30–90 minutes |
+| `bench-chromium`    | 30–90 minutes |
 
 The full matrix multiplies by 6 (3 configs × 2 snapshot modes minus the
 unsnapshottable cells). `bench-builtin` runs all three back-to-back.

@@ -1,5 +1,7 @@
 # Agent Harbor Benchmarks
 
+<!-- cspell:words csources llvmorg runhooks -->
+
 ## Overview
 
 This document specifies the Agent Harbor end-to-end benchmark suite.
@@ -308,7 +310,7 @@ particular:
 1. **Per-phase CoW overlay overhead.** A multi-step build (clone → configure
    → compile → link → test-tools) produces an ever-growing working set;
    measuring the same phases under vanilla, AH-sandbox-only, and AH-sandbox
-   + AgentFS makes the CoW write-amplification (or savings) explicit.
+   - AgentFS makes the CoW write-amplification (or savings) explicit.
 2. **AgentFS snapshot overhead.** Each script takes an optional AgentFS
    snapshot after every phase. Running the matrix with
    `--snapshot-modes none,taken` measures the per-phase snapshot cost
@@ -316,11 +318,11 @@ particular:
 
 ### Scripts
 
-| Recipe              | Project                                   | Phases                                                                                 |
-| ------------------- | ----------------------------------------- | -------------------------------------------------------------------------------------- |
-| `just bench-nim`    | `nim-lang/Nim` @ v2.2.10                  | csources-clone, csources-build, koch-compile, koch-boot, koch-tools                    |
-| `just bench-llvm-subset` | `llvm/llvm-project` @ llvmorg-21.1.7 | cmake-configure, build-llvm-support, build-llc, build-clang-driver                     |
-| `just bench-chromium` | `chromium/tools/depot_tools` (anchor)   | depot-tools-bootstrap, fetch (`--no-history`), runhooks, gn-gen, build (one target)    |
+| Recipe                   | Project                               | Phases                                                                              |
+| ------------------------ | ------------------------------------- | ----------------------------------------------------------------------------------- |
+| `just bench-nim`         | `nim-lang/Nim` @ v2.2.10              | csources-clone, csources-build, koch-compile, koch-boot, koch-tools                 |
+| `just bench-llvm-subset` | `llvm/llvm-project` @ llvmorg-21.1.7  | cmake-configure, build-llvm-support, build-llc, build-clang-driver                  |
+| `just bench-chromium`    | `chromium/tools/depot_tools` (anchor) | depot-tools-bootstrap, fetch (`--no-history`), runhooks, gn-gen, build (one target) |
 
 Each script lives under `bench/scripts/builtin/` and sources
 `lib-ah-snapshot.sh` for the `ah_phase_begin` / `ah_phase_end` / `ah_snapshot`
@@ -365,11 +367,11 @@ upperization runs lazily on first write (see
 The benchmarks assume the standard project shell prerequisites (`bash`,
 `git`, `python3`) plus:
 
-| Benchmark        | Extra tools                                                              |
-| ---------------- | ------------------------------------------------------------------------ |
-| `bench-nim`      | `gcc` (MinGW on Windows — pinned via `DIY_MINGW_GCC_VERSION`)             |
-| `bench-llvm-subset` | `cmake` (from VS Build Tools on Windows), `ninja` (pinned via `DIY_NINJA_VERSION`), `clang-cl` or `clang` |
-| `bench-chromium` | `depot_tools` (pinned via `DIY_DEPOT_TOOLS_COMMIT`), Visual Studio Build Tools with the Windows SDK, ~100 GB of free disk |
+| Benchmark           | Extra tools                                                                                                               |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `bench-nim`         | `gcc` (MinGW on Windows — pinned via `DIY_MINGW_GCC_VERSION`)                                                             |
+| `bench-llvm-subset` | `cmake` (from VS Build Tools on Windows), `ninja` (pinned via `DIY_NINJA_VERSION`), `clang-cl` or `clang`                 |
+| `bench-chromium`    | `depot_tools` (pinned via `DIY_DEPOT_TOOLS_COMMIT`), Visual Studio Build Tools with the Windows SDK, ~100 GB of free disk |
 
 The Windows DIY dev env (`scripts/windows-devenv/windows-diy-sync.ps1`)
 installs the MinGW gcc + Ninja + depot_tools toolchain alongside the

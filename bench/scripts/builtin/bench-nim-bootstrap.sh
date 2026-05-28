@@ -115,11 +115,12 @@ if [ ! -d "$csources_dir/.git" ]; then
   git -C "$csources_dir" init -q
   git -C "$csources_dir" remote add origin "$csources_url"
 fi
+
 # Fetch the pinned commit directly; fall back to fetching the named
 # branch (and then unshallow) so that older git servers that refuse
 # arbitrary-SHA fetches still work.
-git -C "$csources_dir" fetch -q --depth 1 origin "$csources_hash" || \
-  git -C "$csources_dir" fetch -q --depth 1 origin "$csources_branch" || \
+git -C "$csources_dir" fetch -q --depth 1 origin "$csources_hash" ||
+  git -C "$csources_dir" fetch -q --depth 1 origin "$csources_branch" ||
   git -C "$csources_dir" fetch -q --unshallow origin || true
 git -C "$csources_dir" checkout -q "$csources_hash"
 # Wipe stale build artifacts INSIDE the nested csources_v3 repo. The bench
