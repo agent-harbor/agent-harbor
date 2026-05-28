@@ -830,6 +830,48 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let incus_lifecycle = m6_verifications
+        .get("incus_prepared_guest_lifecycle_restores_snapshot_and_cleans_up")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Incus prepared guest lifecycle proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        incus_lifecycle.status,
+        "completed",
+        "Incus prepared guest lifecycle proof must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-prepared-incus-guest-lifecycle`",
+        "fails closed when `incus` or the daemon is unavailable",
+        "cached local Incus container image without downloading remote images by default",
+        "base_artifact_id=incus-snapshot:<project>/<instance>@<snapshot>",
+        "resource_id=incus-instance:<instance>",
+        "with-prepared-guest-lease.sh",
+        "restores the base snapshot and verifies the mutation is gone",
+        "copies the snapshot to a disposable clone",
+        "deletes the clone before worker exit",
+        "lease archive and no active leases remain",
+        "never touches existing `agent-harbor-local-*` containers",
+        "`assertions.json`",
+        "This is Incus lifecycle only and does not run package-manager upgrade workloads",
+    ] {
+        assert!(
+            incus_lifecycle.description.contains(term)
+                || incus_lifecycle
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Incus prepared guest lifecycle proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            incus_lifecycle.description,
+            incus_lifecycle.evidence,
+            log.failure_hint()
+        );
+    }
+
     let docker_evidence_gate = m6_verifications
         .get("linux_native_docker_package_upgrade_evidence_bundle_gate_inspects_nested_proofs")
         .unwrap_or_else(|| {
@@ -1195,7 +1237,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
     assert_eq!(
         broad_prepared_guest_gate.status,
         "pending",
-        "The broad prepared guest lifecycle release gate must remain pending until Incus, VM, and disposable-host coverage are implemented; {}",
+        "The broad prepared guest lifecycle release gate must remain pending until package-upgrade, VM, and disposable-host coverage are implemented; {}",
         log.failure_hint()
     );
     let broad_evidence_gate = m6_verifications
@@ -1236,6 +1278,11 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage auto-update, broader package-manager/container/VM rollback coverage, or full release gates",
         ],
         &log,
+    );
+    assert!(
+        !m6.contains("- [ ] Implement actual Incus image/snapshot restore and cleanup executors."),
+        "M6 must not leave the Incus image/snapshot lifecycle proof listed as an unchecked outstanding task after the proof was added; {}",
+        log.failure_hint()
     );
 }
 

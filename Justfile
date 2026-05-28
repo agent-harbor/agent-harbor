@@ -619,6 +619,10 @@ test-prepared-guest-capabilities:
 test-prepared-docker-guest-lifecycle:
     @./tests/prepared-docker-guests/run-prepared-docker-guest-lifecycle-test.sh
 
+# Run the Linux-only Incus prepared guest lifecycle proof over a local cached image.
+test-prepared-incus-guest-lifecycle:
+    @./tests/prepared-incus-guests/run-prepared-incus-guest-lifecycle-test.sh
+
 # Run the Linux-only portable tarball side-by-side activation proof.
 test-portable-linux-tarball-upgrade:
     @./tests/portable-linux-upgrade/run-portable-tarball-upgrade-test.sh
