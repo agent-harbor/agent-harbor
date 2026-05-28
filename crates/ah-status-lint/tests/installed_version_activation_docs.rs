@@ -686,20 +686,56 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             log.failure_hint()
         );
     }
+    let appimage_rollback = m3_verifications
+        .get("appimage_linux_rollback_upgrade_preserves_old_generation")
+        .unwrap_or_else(|| {
+            panic!(
+                "M3 must track the Linux AppImage rollback fault-injection proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        appimage_rollback.status,
+        "completed",
+        "Linux AppImage rollback fault-injection proof must be completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-appimage-linux-rollback-upgrade`",
+        "`AH_DAEMON_UPGRADE_FAULT=before-adoption`",
+        "current metadata remains on N",
+        "daemon PID/version remain on N",
+        "post-failure runner",
+        "old and post-failure runners remain rooted at N",
+        "new runners use N+1",
+        "not-managed cleanup",
+    ] {
+        assert!(
+            appimage_rollback.description.contains(term)
+                || appimage_rollback
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "AppImage rollback proof must mention `{term}` in description or evidence; description={:?}; evidence={:?}; {}",
+            appimage_rollback.description,
+            appimage_rollback.evidence,
+            log.failure_hint()
+        );
+    }
     assert!(
         !m3.contains("- [ ] Extend native activation coverage to AppImage"),
         "M3 must no longer list AppImage side-by-side activation as an outstanding Linux activation gap; {}",
         log.failure_hint()
     );
+    assert!(
+        !m3.contains("AppImage rollback fault injection, macOS"),
+        "M3 must no longer list AppImage rollback fault injection as an outstanding gap after the rollback proof was added; {}",
+        log.failure_hint()
+    );
     assert_all_present(
         "M3 AppImage remaining non-goals",
         m3,
-        &[
-            "AppImage auto-update",
-            "AppImage rollback fault injection",
-            "macOS, Windows",
-            "full M6",
-        ],
+        &["AppImage auto-update", "macOS, Windows", "full M6"],
         &log,
     );
 
@@ -1100,12 +1136,12 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "macOS/Windows disposable hosts",
             "package-upgrade driver integration",
             "real-adapter mocked-LLM sessions",
-            "AppImage rollback and auto-update",
+            "AppImage auto-update",
             "rollback",
             "full release gates",
             "broader package-manager/container/VM rollback coverage",
             "Decoded real third-party adapter session events with mocked LLM",
-            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage rollback or auto-update, broader package-manager/container/VM rollback coverage, or full release gates",
+            "does not claim decoded real third-party adapter sessions with mocked LLM, Incus, VM, macOS, Windows, AppImage auto-update, broader package-manager/container/VM rollback coverage, or full release gates",
         ],
         &log,
     );
@@ -1128,6 +1164,7 @@ struct ReleaseGateRequirement {
 #[derive(Debug)]
 struct VerificationEntry {
     description: String,
+    evidence: Option<String>,
     status: String,
 }
 
@@ -1364,6 +1401,7 @@ fn parse_verification_entries(section: &str) -> BTreeMap<&str, VerificationEntry
                 name,
                 VerificationEntry {
                     description: String::new(),
+                    evidence: None,
                     status: String::new(),
                 },
             );
@@ -1376,6 +1414,9 @@ fn parse_verification_entries(section: &str) -> BTreeMap<&str, VerificationEntry
         if let Some(description) = trimmed.strip_prefix("description: ") {
             entries.get_mut(name).expect("verification entry exists").description =
                 description.to_string();
+        } else if let Some(evidence) = trimmed.strip_prefix("evidence: ") {
+            entries.get_mut(name).expect("verification entry exists").evidence =
+                Some(evidence.to_string());
         } else if let Some(status) = trimmed.strip_prefix("status: ") {
             entries.get_mut(name).expect("verification entry exists").status = status.to_string();
         }

@@ -623,6 +623,10 @@ test-portable-linux-tarball-upgrade:
 test-appimage-linux-upgrade:
     @./tests/appimage-linux-upgrade/run-appimage-upgrade-test.sh
 
+# Run the Linux-only AppImage rollback fault-injection proof.
+test-appimage-linux-rollback-upgrade:
+    @./tests/appimage-linux-upgrade/run-appimage-rollback-upgrade-test.sh
+
 # Download and validate local voice model caches.
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
