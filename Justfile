@@ -583,6 +583,12 @@ test-native-linux-pacman-upgrade:
 test-native-linux-pacman-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-pacman-rollback-upgrade-test.sh
 
+# Run the Docker-backed Pacman/Arch post-takeover publication-failure rollback proof.
+test-native-linux-pacman-post-takeover-rollback-upgrade:
+    AH_PACMAN_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication \
+    AH_PACMAN_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=native-linux-pacman-post-takeover-rollback-upgrade \
+    ./tests/native-linux-package-upgrade/run-pacman-rollback-upgrade-test.sh
+
 # Run the Docker-backed Pacman package-manager upgrade proof for native AI tools.
 test-native-linux-pacman-ai-tools-upgrade:
     ./tests/native-linux-package-upgrade/run-pacman-ai-tools-upgrade-test.sh

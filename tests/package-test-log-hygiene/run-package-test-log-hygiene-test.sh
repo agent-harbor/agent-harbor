@@ -175,6 +175,7 @@ SLOW_TARGETS_NOT_RUN = [
     "test-native-linux-package-rollback-matrix",
     "test-native-linux-deb-post-takeover-rollback-upgrade",
     "test-native-linux-rpm-post-takeover-rollback-upgrade",
+    "test-native-linux-pacman-post-takeover-rollback-upgrade",
     "test-native-linux-package-base-images",
     "test-native-linux-package-prepared-matrix",
     "test-native-linux-package-prepared-rollback-matrix",
