@@ -1400,7 +1400,6 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "M6 AI-tools post-takeover remaining package-manager scope",
         m6,
         &[
-            "Pacman/Arch AI-tools package-manager post-takeover publication-failure rollback proof",
             "real-adapter package-manager sessions",
             "full M6 release gates",
         ],
@@ -1679,6 +1678,48 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let pacman_ai_tools_post_takeover = m6_verifications
+        .get("container_native_linux_pacman_ai_tools_post_takeover_rollback_upgrade_restores_previous_daemon")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Pacman/Arch AI-tools post-takeover rollback proof separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        pacman_ai_tools_post_takeover.status,
+        "completed",
+        "Pacman/Arch AI-tools post-takeover rollback proof must be marked completed after its target was added; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`agent-harbor-ai-tools`",
+        "deterministic shell payload fixtures",
+        "`AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`",
+        "Pacman preserves both",
+        "`post_upgrade`",
+        "successor daemon takeover",
+        "daemon rollback success",
+        "restored to N from a new live process",
+        "post-failure direct and recorded `codex` launches still use N",
+        "`pacman -U --noconfirm`",
+        "whether the package database records N+1",
+        "new direct and recorded `codex` launches use N+1",
+        "cleanup refuses N until old AI-tool runners exit",
+    ] {
+        assert!(
+            pacman_ai_tools_post_takeover.description.contains(term)
+                || pacman_ai_tools_post_takeover
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Pacman/Arch AI-tools post-takeover rollback proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            pacman_ai_tools_post_takeover.description,
+            pacman_ai_tools_post_takeover.evidence,
+            log.failure_hint()
+        );
+    }
+
     let broad_prepared_guest_gate = m6_verifications
         .get("prepared_guest_runs_start_from_base_artifact_and_cleanup")
         .unwrap_or_else(|| {
@@ -1820,6 +1861,11 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
     assert!(
         !m6.contains("- [ ] Implement actual Incus image/snapshot restore and cleanup executors."),
         "M6 must not leave the Incus image/snapshot lifecycle proof listed as an unchecked outstanding task after the proof was added; {}",
+        log.failure_hint()
+    );
+    assert!(
+        !m6.contains("- [ ] Add a Pacman/Arch AI-tools package-manager post-takeover publication-failure rollback proof."),
+        "M6 must not leave the Pacman/Arch AI-tools post-takeover rollback proof listed as unchecked after the proof was added; {}",
         log.failure_hint()
     );
 }

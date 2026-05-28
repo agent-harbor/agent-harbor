@@ -190,6 +190,7 @@ SLOW_TARGETS_NOT_RUN = [
     "test-native-linux-apk-post-takeover-rollback-upgrade",
     "test-native-linux-apk-ai-tools-post-takeover-rollback-upgrade",
     "test-native-linux-pacman-post-takeover-rollback-upgrade",
+    "test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade",
     "test-native-linux-package-base-images",
     "test-native-linux-package-prepared-matrix",
     "test-native-linux-package-prepared-rollback-matrix",

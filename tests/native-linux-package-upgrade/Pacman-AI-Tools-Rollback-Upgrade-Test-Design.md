@@ -22,29 +22,50 @@ faulted N+1 upgrade, package queries, and repair all use real
 `pacman -U --noconfirm`; the test does not invoke package scripts directly or
 replace production package hooks.
 
+## Targets And Fault Modes
+
+`just test-native-linux-pacman-ai-tools-rollback-upgrade` keeps the original
+before-adoption proof. The host harness defaults
+`AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE` to `before-adoption` and
+writes evidence under:
+
+```text
+target/test-logs/native-linux-pacman-ai-tools-rollback-upgrade/<run-id>/
+```
+
+`just test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade` reuses
+the same package build and guest driver with
+`AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication`
+and writes evidence under:
+
+```text
+target/test-logs/native-linux-pacman-ai-tools-post-takeover-rollback-upgrade/<run-id>/
+```
+
 ## Pacman Scriptlet Environment
 
 Pacman has package-manager-specific scriptlet semantics, so this proof keeps
 the Pacman environment probe from the core Pacman rollback proof. Before Agent
 Harbor is installed, the guest installs and upgrades a tiny generated Arch
 probe package. The probe's `post_upgrade()` writes the complete environment to
-`pacman-scriptlet-env-probe-upgrade.env` and records the fault variable in
+`pacman-scriptlet-env-probe-upgrade.env` and records the fault variables in
 `pacman-scriptlet-env-probe-upgrade.fault`.
 
 The Agent Harbor fault path is allowed only after the probe proves that:
 
 ```text
 AH_DAEMON_UPGRADE_FAULT=before-adoption
+AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication
 ```
 
-reaches Pacman's generated `.INSTALL` `post_upgrade()` function. If a future
-Pacman/libalpm build stops preserving that environment variable, the test fails
-early with the probe files in the evidence directory instead of silently
+reach Pacman's generated `.INSTALL` `post_upgrade()` function. If a future
+Pacman/libalpm build stops preserving either environment variable, the test
+fails early with the probe files in the evidence directory instead of silently
 switching to a different fault model.
 
 ## Fault Model
 
-The faulted upgrade runs:
+In `before-adoption` mode, the faulted upgrade runs:
 
 ```text
 env AH_DAEMON_UPGRADE_FAULT=before-adoption pacman -U --noconfirm \
@@ -67,6 +88,21 @@ daemon and then fails before adoption because
 boundary is that N+1 is not published as current and the N daemon plus N
 AI-tool processes remain usable.
 
+In `after-successor-before-publication` mode, the faulted upgrade runs:
+
+```text
+env AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication pacman -U --noconfirm \
+  agent-harbor-fs-N+1.pkg.tar.zst \
+  agent-harbor-cli-N+1.pkg.tar.zst \
+  agent-harbor-ai-tools-N+1.pkg.tar.zst
+```
+
+That mode injects the failure after N+1 successor daemon takeover but before
+current metadata publication. The required rollback boundary is that
+`current.json` remains on N, activation logs mention successor takeover and
+daemon rollback success, and the daemon is restored to N from a new live N
+process while old N AI-tool processes remain usable.
+
 ## Pacman Failure Semantics
 
 The proof records Pacman's observed behavior rather than assuming DEB, RPM, or
@@ -81,7 +117,10 @@ After the faulted transaction, the test requires:
   output, and local database snapshots are recorded.
 - Scriptlet or activation fault evidence is present in Pacman output or logs.
 - `current.json` still points to N.
-- The daemon PID file still names the old N daemon PID and version.
+- In `before-adoption` mode, the daemon PID file still names the old N daemon
+  PID and version.
+- In `after-successor-before-publication` mode, the daemon PID file names a
+  new live N daemon process restored after successor takeover rollback.
 - The old N `codex --hold` child and old N `ah agent record` runner remain
   live under the N activation root.
 - A new direct `/usr/bin/codex` launch after the fault still resolves to N.
@@ -90,8 +129,8 @@ After the faulted transaction, the test requires:
 
 ## Repair Path
 
-Repair clears the fault by omitting `AH_DAEMON_UPGRADE_FAULT` and reinstalling
-the same N+1 package files with Pacman:
+Repair clears the active fault by omitting the fault environment variable and
+reinstalling the same N+1 package files with Pacman:
 
 ```text
 pacman -U --noconfirm \
@@ -116,15 +155,23 @@ The proof verifies:
   installed-version activation wiring.
 - Pacman preserves `AH_DAEMON_UPGRADE_FAULT=before-adoption` into
   `post_upgrade()`.
+- Pacman preserves
+  `AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication` into
+  `post_upgrade()`.
 - A real packaged daemon starts from N.
 - A long-running packaged `ah agent record` runner starts from N with child
   `/usr/bin/codex --hold ...`; both the runner and shell fixture resolve under
   the N activation root.
 - The N+1 upgrade exposes Pacman scriptlet or activation fault evidence even
   if Pacman exits 0 and package metadata records N+1.
-- After the fault, current metadata remains N, the old daemon PID/version
-  remains N, the old codex child and runner stay alive under N, and new
-  post-failure direct and recorded `codex` launches still use N.
+- After a before-adoption fault, current metadata remains N, the old daemon
+  PID/version remains N, the old codex child and runner stay alive under N,
+  and new post-failure direct and recorded `codex` launches still use N.
+- After a post-takeover fault, current metadata remains N, Pacman output or
+  logs record successor takeover and daemon rollback success, the daemon is
+  restored to N from a new live process, the old codex child and runner stay
+  alive under N, and new post-failure direct and recorded `codex` launches
+  still use N.
 - Reinstalling the same N+1 package files through Pacman advances current
   metadata to N+1, hands the daemon to an N+1 process, and leaves N+1 AI tools
   present in the managed root.
@@ -139,6 +186,7 @@ Every run writes a unique directory:
 
 ```text
 target/test-logs/native-linux-pacman-ai-tools-rollback-upgrade/<run-id>/
+target/test-logs/native-linux-pacman-ai-tools-post-takeover-rollback-upgrade/<run-id>/
 ```
 
 The evidence includes package build logs, expanded nFPM configs, generated
@@ -148,13 +196,15 @@ local database snapshots before install, after fault, and after repair,
 current metadata snapshots, daemon PID/version evidence, AI-tool metadata
 outputs, runner manifests, `/proc/<pid>/exe` captures, shell cmdline captures,
 live-reference snapshots, cleanup refusal/success logs, repair reinstall logs,
-and `assertions.json`.
+and `assertions.json`. Post-takeover runs additionally include
+`fault_mode=after-successor-before-publication` in `versions.txt` and
+machine-readable assertions for restored daemon rollback and log evidence.
 
 ## Non-Goals
 
 This proof is deliberately Pacman/Arch-only and uses deterministic AI-tool
 shell fixtures. It does not claim AppImage, Incus/VM prepared snapshot
 execution, macOS, Windows, decoded real third-party adapter package-manager
-sessions with a mocked LLM, post-takeover publication failure injection,
-broader package-manager/container/VM rollback coverage, or full M6/M7 release
+sessions with a mocked LLM, broader package-manager/container/VM rollback
+coverage, AI-tools post-takeover release-gate coverage, or full M6/M7 release
 gates.

@@ -10,14 +10,32 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 VERSION_N=${AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_VERSION_N:-0.0.240}
 VERSION_N_PLUS_ONE=${AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-0.0.241}
 DISTRO=${AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_DISTRO:-archlinux:latest}
+FAULT_MODE=${AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE:-before-adoption}
+DEFAULT_EVIDENCE_NAMESPACE=native-linux-pacman-ai-tools-rollback-upgrade
+EVIDENCE_NAMESPACE=${AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE:-$DEFAULT_EVIDENCE_NAMESPACE}
 
 run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-EVIDENCE_DIR="$REPO_ROOT/target/test-logs/native-linux-pacman-ai-tools-rollback-upgrade/$run_id"
+# source-contract: target/test-logs/native-linux-pacman-ai-tools-rollback-upgrade/$run_id
+EVIDENCE_DIR="$REPO_ROOT/target/test-logs/$EVIDENCE_NAMESPACE/$run_id"
 mkdir -p "$EVIDENCE_DIR"
 
 HOST_LOG="$EVIDENCE_DIR/host.log"
 PORTABLE_LOG="$EVIDENCE_DIR/build-portable-binaries.log"
 DOCKER_LOG="$EVIDENCE_DIR/docker.log"
+
+proof_label() {
+  case "$FAULT_MODE" in
+  before-adoption)
+    printf 'container_native_linux_pacman_ai_tools_rollback_upgrade_preserves_installed_version\n'
+    ;;
+  after-successor-before-publication)
+    printf 'container_native_linux_pacman_ai_tools_post_takeover_rollback_upgrade_restores_previous_daemon\n'
+    ;;
+  *)
+    printf 'container_native_linux_pacman_ai_tools_rollback_upgrade_unknown_fault_mode\n'
+    ;;
+  esac
+}
 
 failure_report() {
   local status=$?
@@ -25,7 +43,7 @@ failure_report() {
     return
   fi
 
-  printf 'container_native_linux_pacman_ai_tools_rollback_upgrade_preserves_installed_version failed\n' >&2
+  printf '%s failed\n' "$(proof_label)" >&2
   printf 'evidence: %s\n' "$EVIDENCE_DIR" >&2
   find "$EVIDENCE_DIR" -type f -printf 'log: %p (%s bytes)\n' 2>/dev/null | sort >&2 || true
 }
@@ -111,6 +129,7 @@ build_pacman_env_probe_package() {
 set -eu
 env | sort >/pacman-scriptlet-env-probe-install.env
 printf '%s\n' "AH_DAEMON_UPGRADE_FAULT=${AH_DAEMON_UPGRADE_FAULT-unset}" \
+  "AH_DAEMON_ACTIVATION_FAULT=${AH_DAEMON_ACTIVATION_FAULT-unset}" \
   >/pacman-scriptlet-env-probe-install.fault
 EOF
   chmod +x "$probe_root/scripts/postinstall.sh"
@@ -120,6 +139,7 @@ EOF
 set -eu
 env | sort >/pacman-scriptlet-env-probe-upgrade.env
 printf '%s\n' "AH_DAEMON_UPGRADE_FAULT=${AH_DAEMON_UPGRADE_FAULT-unset}" \
+  "AH_DAEMON_ACTIVATION_FAULT=${AH_DAEMON_ACTIVATION_FAULT-unset}" \
   >/pacman-scriptlet-env-probe-upgrade.fault
 EOF
   chmod +x "$probe_root/scripts/postupgrade.sh"
@@ -232,12 +252,22 @@ create_ai_tools_payloads() {
 }
 
 main() {
+  case "$FAULT_MODE" in
+  before-adoption | after-successor-before-publication) ;;
+  *)
+    printf 'unsupported Pacman AI-tools rollback fault mode: %s\n' "$FAULT_MODE" >&2
+    exit 1
+    ;;
+  esac
+
   : >"$HOST_LOG"
   log "repo_root=$REPO_ROOT"
   log "evidence_dir=$EVIDENCE_DIR"
+  log "evidence_namespace=$EVIDENCE_NAMESPACE"
   log "distro=$DISTRO"
   log "version_n=$VERSION_N"
   log "version_n_plus_one=$VERSION_N_PLUS_ONE"
+  log "fault_mode=$FAULT_MODE"
 
   need docker
   need nfpm
@@ -283,12 +313,13 @@ main() {
     --volume "$EVIDENCE_DIR:/evidence" \
     --env "AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_VERSION_N=$VERSION_N" \
     --env "AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE=$VERSION_N_PLUS_ONE" \
+    --env "AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE=$FAULT_MODE" \
     "$DISTRO" \
     /guest-driver.sh \
     >"$DOCKER_LOG" 2>&1
 
   trap - EXIT
-  printf 'container_native_linux_pacman_ai_tools_rollback_upgrade_preserves_installed_version passed\n'
+  printf '%s passed\n' "$(proof_label)"
   printf 'evidence: %s\n' "$EVIDENCE_DIR"
 }
 

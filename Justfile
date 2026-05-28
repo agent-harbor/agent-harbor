@@ -621,6 +621,12 @@ test-native-linux-pacman-ai-tools-upgrade:
 test-native-linux-pacman-ai-tools-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-pacman-ai-tools-rollback-upgrade-test.sh
 
+# Run the Docker-backed Pacman/Arch AI-tools post-takeover publication-failure rollback proof.
+test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade:
+    AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication \
+    AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=native-linux-pacman-ai-tools-post-takeover-rollback-upgrade \
+    ./tests/native-linux-package-upgrade/run-pacman-ai-tools-rollback-upgrade-test.sh
+
 # Run the Linux-only Docker package-upgrade matrix over native package proofs.
 test-native-linux-package-upgrade-matrix:
     @./tests/native-linux-package-upgrade/run-linux-native-package-matrix.sh

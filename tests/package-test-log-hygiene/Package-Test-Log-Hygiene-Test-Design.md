@@ -97,8 +97,9 @@ the expected machine-readable evidence file exists and reports `passed`.
 
 These targets are deliberately lightweight. The gate must not run the native
 package matrix, rollback matrix, package-manager post-takeover rollback
-proofs, Docker base-image builders, AppImage bundler, Incus lifecycle proof, or
-slow evidence-bundle producers.
+proofs, AI-tools package-manager post-takeover rollback proofs, Docker
+base-image builders, AppImage bundler, Incus lifecycle proof, or slow
+evidence-bundle producers.
 
 The prepared-matrix evidence-export self-test uses explicit wrapper self-test
 environment variables to replace only the prepare, validate, and matrix
