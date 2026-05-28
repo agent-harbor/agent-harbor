@@ -89,6 +89,7 @@ output and artifacts:
 - `just test-prepared-guest-lease-maintenance`
 - `just test-package-activation-release-gate-self-test`
 - `just test-native-linux-package-prepared-matrix-evidence-export`
+- `just test-native-linux-package-raw-matrix-evidence-export`
 
 For each target, the gate captures stdout/stderr into its own logs, parses the
 reported `evidence:` directory, checks output line and byte limits, and verifies
@@ -110,6 +111,14 @@ summary JSON includes nested prepare, validation, and matrix evidence
 directories, and verifies failing runs report the failed step and failed log
 without dumping fixture log contents inline.
 
+The raw-matrix evidence-export self-test uses explicit matrix self-test
+environment variables to replace only the per-target `just <target>` command
+with a local fixture command. Those overrides are ignored unless the matching
+raw matrix self-test flag is set. The self-test uses side-effect-free
+`--print-command-plan` checks to prove leaked overrides are ignored during
+normal command selection, then verifies both raw upgrade and raw rollback
+matrix summaries and compact failed-target evidence output.
+
 ## Evidence
 
 `just test-package-test-log-hygiene` writes:
@@ -125,7 +134,7 @@ On success, host output stays compact:
 ```text
 package_test_log_hygiene passed
 evidence: target/test-logs/package-test-log-hygiene/<run-id>
-real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test,test-native-linux-package-prepared-matrix-evidence-export
+real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test,test-native-linux-package-prepared-matrix-evidence-export,test-native-linux-package-raw-matrix-evidence-export
 ```
 
 On failure, the gate prints the evidence directory plus file paths and byte

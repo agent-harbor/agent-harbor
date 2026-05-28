@@ -17,12 +17,53 @@ RECORDS_JSONL="$EVIDENCE_DIR/records.jsonl"
 SUMMARY_JSON="$EVIDENCE_DIR/rollback-matrix-summary.json"
 ENVIRONMENT_JSON="$EVIDENCE_DIR/environment.json"
 
-mkdir -p "$SUBTEST_DIR" "$LOCK_DIR"
-: >"$MATRIX_LOG"
-: >"$RECORDS_JSONL"
+DEFAULT_TARGET_CMD="just"
+SELF_TEST_MODE=${AH_NATIVE_PACKAGE_ROLLBACK_MATRIX_SELF_TEST:-}
+if [ "$SELF_TEST_MODE" = "1" ]; then
+  TARGET_CMD=${AH_NATIVE_PACKAGE_ROLLBACK_MATRIX_TARGET_CMD:-}
+else
+  TARGET_CMD="$DEFAULT_TARGET_CMD"
+fi
 
 FAILED_TARGET=""
 FAILED_LOG=""
+FAILED_EVIDENCE=""
+
+TARGETS=(
+  test-native-linux-deb-rollback-upgrade
+  test-native-linux-rpm-rollback-upgrade
+  test-native-linux-apk-rollback-upgrade
+  test-native-linux-pacman-rollback-upgrade
+  test-native-linux-deb-ai-tools-rollback-upgrade
+  test-native-linux-rpm-ai-tools-rollback-upgrade
+  test-native-linux-apk-ai-tools-rollback-upgrade
+  test-native-linux-pacman-ai-tools-rollback-upgrade
+)
+
+print_command_plan() {
+  python3 - "$SELF_TEST_MODE" "$TARGET_CMD" "$DEFAULT_TARGET_CMD" "${TARGETS[@]}" <<'PY'
+import json
+import sys
+
+self_test_mode, target_command, default_target_command, *targets = sys.argv[1:]
+payload = {
+    "self_test_mode": self_test_mode == "1",
+    "target_command": target_command,
+    "default_target_command": default_target_command,
+    "targets": targets,
+}
+print(json.dumps(payload, indent=2, sort_keys=True))
+PY
+}
+
+if [ "${1:-}" = "--print-command-plan" ]; then
+  print_command_plan
+  exit 0
+fi
+if [ "$#" -ne 0 ]; then
+  printf 'usage: %s [--print-command-plan]\n' "$0" >&2
+  exit 2
+fi
 
 failure_report() {
   local status=$?
@@ -34,6 +75,9 @@ failure_report() {
   printf 'evidence: %s\n' "$EVIDENCE_DIR" >&2
   if [ -n "$FAILED_TARGET" ]; then
     printf 'failed_target: %s\n' "$FAILED_TARGET" >&2
+  fi
+  if [ -n "$FAILED_EVIDENCE" ]; then
+    printf 'failed_evidence: %s\n' "$FAILED_EVIDENCE" >&2
   fi
   if [ -n "$FAILED_LOG" ] && [ -f "$FAILED_LOG" ]; then
     printf 'failed_log: %s (%s bytes)\n' "$FAILED_LOG" "$(wc -c <"$FAILED_LOG")" >&2
@@ -59,14 +103,19 @@ write_environment_metadata() {
     printf 'repo_root=%s\n' "$REPO_ROOT"
     printf 'evidence_dir=%s\n' "$EVIDENCE_DIR"
     printf 'uname=%s\n' "$(uname -a)"
-    printf 'just=%s\n' "$(command -v just)"
-    printf 'docker=%s\n' "$(command -v docker)"
-    printf 'python3=%s\n' "$(command -v python3)"
-    printf 'flock=%s\n' "$(command -v flock)"
+    printf 'just=%s\n' "$(command -v just || true)"
+    printf 'docker=%s\n' "$(command -v docker || true)"
+    printf 'python3=%s\n' "$(command -v python3 || true)"
+    printf 'flock=%s\n' "$(command -v flock || true)"
   } >"$EVIDENCE_DIR/host-environment.txt"
 
-  docker version >"$EVIDENCE_DIR/docker-version.txt" 2>&1
-  docker info >"$EVIDENCE_DIR/docker-info.txt" 2>&1
+  if [ "$SELF_TEST_MODE" = "1" ]; then
+    printf 'self-test mode skipped docker version collection\n' >"$EVIDENCE_DIR/docker-version.txt"
+    printf 'self-test mode skipped docker info collection\n' >"$EVIDENCE_DIR/docker-info.txt"
+  else
+    docker version >"$EVIDENCE_DIR/docker-version.txt" 2>&1
+    docker info >"$EVIDENCE_DIR/docker-info.txt" 2>&1
+  fi
 
   python3 - "$ENVIRONMENT_JSON" "$run_id" "$REPO_ROOT" "$EVIDENCE_DIR" <<'PY'
 import json
@@ -169,10 +218,10 @@ run_target() {
   {
     printf 'target=%s\n' "$target"
     printf 'started_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    printf 'command=just %s\n\n' "$target"
+    printf 'command=%s %s\n\n' "$TARGET_CMD" "$target"
   } >"$log_path"
 
-  if (cd "$REPO_ROOT" && just "$target") >>"$log_path" 2>&1; then
+  if (cd "$REPO_ROOT" && "$TARGET_CMD" "$target") >>"$log_path" 2>&1; then
     status=0
   else
     status=$?
@@ -187,6 +236,7 @@ run_target() {
   if [ "$status" -ne 0 ]; then
     FAILED_TARGET="$target"
     FAILED_LOG="$log_path"
+    FAILED_EVIDENCE="$evidence_dir"
     append_record "$target" "failed" "$log_path" "$evidence_dir" "$status"
     write_summary
     log "failed $target status=$status"
@@ -196,6 +246,7 @@ run_target() {
   if [ -z "$evidence_dir" ]; then
     FAILED_TARGET="$target"
     FAILED_LOG="$log_path"
+    FAILED_EVIDENCE=""
     printf 'missing required evidence line in successful subtest log\n' >>"$log_path"
     append_record "$target" "failed" "$log_path" "" 1
     write_summary
@@ -208,13 +259,31 @@ run_target() {
   log "passed $target evidence=$evidence_dir"
 }
 
+require_self_test_overrides() {
+  if [ -z "${AH_NATIVE_PACKAGE_ROLLBACK_MATRIX_TARGET_CMD:-}" ]; then
+    log "self-test mode requires AH_NATIVE_PACKAGE_ROLLBACK_MATRIX_TARGET_CMD"
+    exit 2
+  fi
+}
+
 main() {
+  mkdir -p "$SUBTEST_DIR" "$LOCK_DIR"
+  : >"$MATRIX_LOG"
+  : >"$RECORDS_JSONL"
+
+  trap failure_report EXIT
   log "rollback matrix evidence dir: $EVIDENCE_DIR"
 
   need flock
-  need just
-  need docker
   need python3
+
+  if [ "$SELF_TEST_MODE" = "1" ]; then
+    require_self_test_overrides
+    log "using explicit rollback matrix self-test target command override"
+  else
+    need just
+    need docker
+  fi
 
   exec 9>"$LOCK_FILE"
   log "waiting for lock $LOCK_FILE"
@@ -224,19 +293,8 @@ main() {
   write_environment_metadata
   write_summary
 
-  local targets=(
-    test-native-linux-deb-rollback-upgrade
-    test-native-linux-rpm-rollback-upgrade
-    test-native-linux-apk-rollback-upgrade
-    test-native-linux-pacman-rollback-upgrade
-    test-native-linux-deb-ai-tools-rollback-upgrade
-    test-native-linux-rpm-ai-tools-rollback-upgrade
-    test-native-linux-apk-ai-tools-rollback-upgrade
-    test-native-linux-pacman-ai-tools-rollback-upgrade
-  )
-
   local target
-  for target in "${targets[@]}"; do
+  for target in "${TARGETS[@]}"; do
     run_target "$target"
   done
 
