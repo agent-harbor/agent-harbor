@@ -2032,7 +2032,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "- [X] Document cleanup and forced-uninstall behavior for every package family.",
             "- [X] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.",
             "- [X] Update user-facing installation and upgrade docs.",
-            "- [ ] Run the full repository validation suite.",
+            "- [X] Run the full repository validation suite.",
         ],
         &log,
     );
@@ -2161,24 +2161,40 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             log.failure_hint()
         );
     }
-    for pending_gate in [
-        "verify_all_package_activation_gates_green",
-        "just test-rust",
-        "just lint-rust",
-        "prek run",
-    ] {
-        let entry = m7_verifications.get(pending_gate).unwrap_or_else(|| {
+    let pending_gate = "verify_all_package_activation_gates_green";
+    let entry = m7_verifications.get(pending_gate).unwrap_or_else(|| {
+        panic!(
+            "M7 must keep broad pending verification `{pending_gate}`; {}",
+            log.failure_hint()
+        )
+    });
+    assert_eq!(
+        entry.status,
+        "pending",
+        "M7 verification `{pending_gate}` must remain pending; {}",
+        log.failure_hint()
+    );
+    for completed_gate in ["just test-rust", "just lint-rust", "prek run"] {
+        let entry = m7_verifications.get(completed_gate).unwrap_or_else(|| {
             panic!(
-                "M7 must keep broad pending verification `{pending_gate}`; {}",
+                "M7 must track completed repository validation `{completed_gate}`; {}",
                 log.failure_hint()
             )
         });
         assert_eq!(
             entry.status,
-            "pending",
-            "M7 verification `{pending_gate}` must remain pending; {}",
+            "completed",
+            "M7 repository validation `{completed_gate}` must be completed; {}",
             log.failure_hint()
         );
+        for term in ["347fad1957487499f87cd65aaef4a4ea0bf2dded", "2026-05-28"] {
+            assert!(
+                entry.evidence.as_ref().is_some_and(|evidence| evidence.contains(term)),
+                "M7 repository validation `{completed_gate}` evidence must mention `{term}`; evidence={:?}; {}",
+                entry.evidence,
+                log.failure_hint()
+            );
+        }
     }
 }
 
