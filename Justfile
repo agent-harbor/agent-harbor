@@ -647,6 +647,14 @@ test-linux-package-activation-gate *args:
 test-linux-package-activation-gate-self-test:
     @./tests/package-activation-gate/run-linux-package-activation-gate.sh --self-test
 
+# Validate top-level package activation release-gate evidence summaries.
+test-package-activation-release-gate *args:
+    @./tests/package-release-gate/run-package-activation-release-gate.sh {{args}}
+
+# Run fast fixture-backed policy tests for the package activation release gate.
+test-package-activation-release-gate-self-test:
+    @./tests/package-release-gate/run-package-activation-release-gate.sh --self-test
+
 # Run the Linux-verifiable package/prepared harness log hygiene gate.
 test-package-test-log-hygiene:
     @./tests/package-test-log-hygiene/run-package-test-log-hygiene-test.sh

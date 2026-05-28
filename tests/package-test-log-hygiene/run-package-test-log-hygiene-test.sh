@@ -109,6 +109,7 @@ SOURCE_SCRIPTS = [
     SourceScript("tests/prepared-incus-guests/prepare-prepared-incus-snapshot.sh"),
     SourceScript("tests/prepared-incus-guests/validate-prepared-incus-snapshot.sh"),
     SourceScript("tests/package-activation-gate/run-linux-package-activation-gate.sh"),
+    SourceScript("tests/package-release-gate/run-package-activation-release-gate.sh"),
 ]
 
 REAL_TARGETS = [
@@ -134,6 +135,25 @@ REAL_TARGETS = [
         "expected_files": ["assertions.json"],
         "json_checks": [{"path": "assertions.json", "status_key": "status", "status_value": "passed"}],
     },
+    {
+        "target": "test-package-activation-release-gate-self-test",
+        "success_line": "package_activation_release_gate_self_test passed",
+        "expected_files": [
+            "self-test-summary.json",
+            "release-complete.log",
+            "release-missing-family.log",
+            "release-linux-only.log",
+            "release-malformed.log",
+            "release-failing.log",
+            "release-stale.log",
+            "release-non-release.log",
+            "release-local-simulator.log",
+            "release-wrong-family.log",
+            "release-wrong-producer.log",
+            "release-docker-in-place.log",
+        ],
+        "json_checks": [{"path": "self-test-summary.json", "status_key": "status", "status_value": "passed"}],
+    },
 ]
 
 SLOW_TARGETS_NOT_RUN = [
@@ -150,6 +170,7 @@ SLOW_TARGETS_NOT_RUN = [
     "test-prepared-docker-guest-lifecycle",
     "test-prepared-incus-guest-lifecycle",
     "test-prepared-incus-snapshot-recipe",
+    "test-package-activation-release-gate",
 ]
 
 MACHINE_JSON_PATTERNS = [
@@ -499,6 +520,10 @@ def validate_real_target_output(target: dict[str, Any]) -> None:
         fixture_jsons = list((parsed_evidence / "cases" / "good").glob("**/*.json"))
         require(len(fixture_jsons) >= 8, f"{name}: expected fixture JSON evidence, found {len(fixture_jsons)}")
 
+    if name == "test-package-activation-release-gate-self-test":
+        fixture_jsons = list((parsed_evidence / "cases" / "release-complete").glob("**/*.json"))
+        require(len(fixture_jsons) >= 13, f"{name}: expected full release fixture JSON evidence, found {len(fixture_jsons)}")
+
     for check in target.get("json_checks", []):
         payload = read_json(parsed_evidence / check["path"])
         require(
@@ -559,7 +584,7 @@ PY
   trap - EXIT
   printf 'package_test_log_hygiene passed\n'
   printf 'evidence: %s\n' "$EVIDENCE_DIR"
-  printf 'real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance\n'
+  printf 'real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test\n'
 }
 
 main "$@"

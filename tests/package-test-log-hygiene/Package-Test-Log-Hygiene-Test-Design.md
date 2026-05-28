@@ -27,6 +27,7 @@ entrypoints that represent completed Linux-verifiable slices:
 - Prepared guest lease, lease-maintenance, capability, Docker lifecycle, Incus
   lifecycle, and Incus snapshot recipe entrypoints.
 - The Linux package-activation coverage gate.
+- The top-level package activation release-gate policy checker.
 
 Helper CLIs such as `with-prepared-guest-lease.sh` and
 `prepared-guest-lease-maintenance.sh` are not standalone per-test harnesses;
@@ -82,6 +83,7 @@ output and artifacts:
 
 - `just test-linux-package-activation-gate-self-test`
 - `just test-prepared-guest-lease-maintenance`
+- `just test-package-activation-release-gate-self-test`
 
 For each target, the gate captures stdout/stderr into its own logs, parses the
 reported `evidence:` directory, checks output line and byte limits, and verifies
@@ -106,7 +108,7 @@ On success, host output stays compact:
 ```text
 package_test_log_hygiene passed
 evidence: target/test-logs/package-test-log-hygiene/<run-id>
-real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance
+real_targets: test-linux-package-activation-gate-self-test,test-prepared-guest-lease-maintenance,test-package-activation-release-gate-self-test
 ```
 
 On failure, the gate prints the evidence directory plus file paths and byte

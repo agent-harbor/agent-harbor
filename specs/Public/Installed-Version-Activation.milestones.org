@@ -1650,7 +1650,7 @@
 *** Deliverables
     - [X] Document operator-visible upgrade events and failure handling.
     - [X] Document cleanup and forced-uninstall behavior for every package family.
-    - [ ] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.
+    - [X] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.
     - [ ] Update user-facing installation and upgrade docs.
     - [ ] Run the full repository validation suite.
 
@@ -1659,8 +1659,12 @@
       description: Verifies Daemon-Hot-Upgrades.md documents operator-visible upgrade event semantics and common failure outcomes, Packaging.md documents cleanup/final-uninstall/forced-destructive-uninstall policy for Nix/Home Manager, native Linux packages, Linux AppImage, portable tarball, macOS DMG/cask, Homebrew formula, Windows NSIS/MSI, and Docker image, and M7 remains planned with broad release-gate/full-validation items pending.
       evidence: `just test-rust-package ah-status-lint --test installed_version_activation_docs` passed on 2026-05-28 for this focused documentation status-lint slice.
       status: completed
+    - test_name: package_activation_release_gate_self_test_fails_closed_for_missing_family_coverage
+      description: Verifies the top-level package activation release-gate policy checker and fixture-backed self-test exist, require Nix Home Manager, NixOS system package, agent-harbor/nixpkgs fork, Debian, RPM, APK, Pacman, Linux portable tarball/AppImage, Homebrew, macOS app bundle/DMG or cask, Windows NSIS, Windows MSI, and Docker rolling-replacement package families, and fail closed for missing, malformed, failing, non-release, local-simulator-only, stale, wrong-family, wrong-producer, Linux-only, and Docker in-place-hot-upgrade evidence. This is fixture evidence only and does not claim the production release gate is satisfied.
+      evidence: `just test-package-activation-release-gate-self-test` passed on 2026-05-28 with machine-readable summary `target/test-logs/package-activation-release-gate/<run-id>/self-test-summary.json`. The checker writes `target/test-logs/package-activation-release-gate/<run-id>/gate-summary.json` for release-mode runs and consumes evidence summaries; it does not produce real macOS, Windows, VM, or disposable-host activation evidence.
+      status: completed
     - test_name: verify_all_package_activation_gates_green
-      description: Verifies every release package family has passing container-backed or VM-backed activation, upgrade, and cleanup coverage.
+      description: Verifies every release package family has passing container-backed, VM-backed, or disposable-host-backed activation, upgrade, and cleanup coverage.
       status: pending
     - test_name: just test-rust
       description: Runs the complete Rust test suite in the configured Nix dev shell.
@@ -1684,6 +1688,8 @@
     - .config/nextest.toml - Full-suite scheduling and resource controls.
     - specs/Public/Packaging.md - User-visible package upgrade policy.
     - specs/Public/Daemon-Hot-Upgrades.md - User-visible daemon handoff behavior.
+    - tests/package-release-gate/Package-Activation-Release-Gate-Test-Design.md - Top-level package activation release-gate policy checker design and limits.
+    - tests/package-release-gate/run-package-activation-release-gate.sh - Fixture-tested release policy checker that consumes evidence summaries and fails closed for missing package-family coverage.
     - docs - Installation and upgrade documentation targets.
 
 *** Outstanding Tasks

@@ -1957,6 +1957,72 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
     }
 
     let m7 = org_milestone_section(&milestones, "M7").expect("M7 must exist");
+    let justfile = read_repo("Justfile", &log);
+    assert_all_present(
+        "Package activation release gate Just targets",
+        &justfile,
+        &[
+            "test-package-activation-release-gate *args:",
+            "run-package-activation-release-gate.sh {{args}}",
+            "test-package-activation-release-gate-self-test:",
+            "run-package-activation-release-gate.sh --self-test",
+        ],
+        &log,
+    );
+    let package_activation_release_gate_design = read_repo(
+        "tests/package-release-gate/Package-Activation-Release-Gate-Test-Design.md",
+        &log,
+    );
+    assert_all_present(
+        "Package activation release gate design",
+        &package_activation_release_gate_design,
+        &[
+            "top-level package activation release policy layer",
+            "does not produce activation evidence",
+            "fixture-backed policy tests only",
+            "do not satisfy the full production release gate",
+            "Nix Home Manager",
+            "NixOS system package",
+            "`agent-harbor/nixpkgs` fork",
+            "Debian native Linux",
+            "RPM native Linux",
+            "APK native Linux",
+            "Pacman native Linux",
+            "Linux portable tarball/AppImage",
+            "Homebrew",
+            "macOS app bundle, DMG, or cask",
+            "Windows NSIS",
+            "Windows MSI",
+            "Docker rolling replacement",
+            "container, VM, or disposable",
+            "local-simulator-only evidence",
+            "wrong family or producer evidence",
+            "in-place hot-upgrade claims",
+            "must not be cited as real macOS, Windows, VM, or package-manager evidence",
+        ],
+        &log,
+    );
+    let package_activation_release_gate_script = read_repo(
+        "tests/package-release-gate/run-package-activation-release-gate.sh",
+        &log,
+    );
+    assert_all_present(
+        "Package activation release gate script",
+        &package_activation_release_gate_script,
+        &[
+            "agent-harbor.package-activation-release-gate.v1",
+            "agent-harbor.package-activation-evidence.v1",
+            "target/test-logs/package-activation-release-gate/$run_id",
+            "package_activation_release_gate_self_test passed",
+            "release-linux-only",
+            "release-local-simulator",
+            "release-wrong-family",
+            "release-wrong-producer",
+            "release-docker-in-place",
+            "Docker boundary proof must be an object",
+        ],
+        &log,
+    );
     assert_all_present(
         "M7 documentation deliverables",
         m7,
@@ -1964,7 +2030,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             ":status: planned",
             "- [X] Document operator-visible upgrade events and failure handling.",
             "- [X] Document cleanup and forced-uninstall behavior for every package family.",
-            "- [ ] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.",
+            "- [X] Add release-gate checks that fail when a package family lacks passing container-backed or VM-backed activation coverage.",
             "- [ ] Update user-facing installation and upgrade docs.",
             "- [ ] Run the full repository validation suite.",
         ],
@@ -2004,6 +2070,58 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "M7 focused status-lint proof must mention `{term}`; description={:?}; evidence={:?}; {}",
             status_lint.description,
             status_lint.evidence,
+            log.failure_hint()
+        );
+    }
+    let release_gate = m7_verifications
+        .get("package_activation_release_gate_self_test_fails_closed_for_missing_family_coverage")
+        .unwrap_or_else(|| {
+            panic!(
+                "M7 must track the package activation release-gate self-test proof; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        release_gate.status,
+        "completed",
+        "M7 package activation release-gate self-test proof must be completed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "top-level package activation release-gate policy checker",
+        "Nix Home Manager",
+        "NixOS system package",
+        "agent-harbor/nixpkgs fork",
+        "Debian",
+        "RPM",
+        "APK",
+        "Pacman",
+        "Linux portable tarball/AppImage",
+        "Homebrew",
+        "macOS app bundle/DMG or cask",
+        "Windows NSIS",
+        "Windows MSI",
+        "Docker rolling-replacement",
+        "missing",
+        "malformed",
+        "failing",
+        "non-release",
+        "local-simulator-only",
+        "stale",
+        "wrong-family",
+        "wrong-producer",
+        "Linux-only",
+        "Docker in-place-hot-upgrade",
+        "`just test-package-activation-release-gate-self-test`",
+        "`target/test-logs/package-activation-release-gate/<run-id>/self-test-summary.json`",
+        "does not produce real macOS, Windows, VM, or disposable-host activation evidence",
+    ] {
+        assert!(
+            release_gate.description.contains(term)
+                || release_gate.evidence.as_ref().is_some_and(|evidence| evidence.contains(term)),
+            "M7 package activation release-gate proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            release_gate.description,
+            release_gate.evidence,
             log.failure_hint()
         );
     }
