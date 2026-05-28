@@ -21788,6 +21788,19 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                 println!(
                     "Test 5: SKIPPED (unlink through no-exec dir succeeded - transport limitation)"
                 );
+                let fd = libc::open(
+                    c_through_file.as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                    0o644,
+                );
+                if fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Setup FAILED: recreate file after Test 5 transport skip: {err}");
+                    libc::chmod(c_noexec.as_ptr(), 0o755);
+                    std::process::exit(1);
+                }
+                libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+                libc::close(fd);
             } else {
                 let errno = get_errno();
                 if errno == libc::EACCES {
@@ -21866,6 +21879,20 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                 println!(
                     "Test 8a: SKIPPED (rename src through no-exec dir succeeded - transport limitation)"
                 );
+                let fd = libc::open(
+                    c_through_file.as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                    0o644,
+                );
+                if fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Setup FAILED: recreate file after Test 8a transport skip: {err}");
+                    libc::chmod(c_noexec.as_ptr(), 0o755);
+                    std::process::exit(1);
+                }
+                libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+                libc::close(fd);
+                libc::unlink(c_outside_dst.as_ptr());
             } else {
                 let errno = get_errno();
                 if errno == libc::EACCES {

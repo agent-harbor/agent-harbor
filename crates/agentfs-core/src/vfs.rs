@@ -745,6 +745,56 @@ impl FsCore {
         }
     }
 
+    fn backstore_path_for_workspace_path(&self, path: &Path) -> Option<PathBuf> {
+        let backstore = self.backstore.as_ref()?;
+        let vfs_path = self.effective_vfs_path(path).ok()?;
+        Some(backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path)))
+    }
+
+    fn remove_backstore_file_for_path(&self, path: &Path) -> bool {
+        let Some(upper_path) = self.backstore_path_for_workspace_path(path) else {
+            return false;
+        };
+        match std::fs::remove_file(&upper_path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    upper_path = %upper_path.display(),
+                    %error,
+                    "failed to remove backstore file during unlink"
+                );
+                false
+            }
+        }
+    }
+
+    fn remove_backstore_dir_for_path(&self, path: &Path) -> bool {
+        let Some(upper_path) = self.backstore_path_for_workspace_path(path) else {
+            return false;
+        };
+        match std::fs::remove_dir(&upper_path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    upper_path = %upper_path.display(),
+                    %error,
+                    "failed to remove backstore directory during rmdir"
+                );
+                false
+            }
+        }
+    }
+
+    fn record_interpose_backstore_tombstone(&self, pid: &PID, path: &Path) {
+        if self.config.interpose.enabled && self.backstore.is_some() {
+            self.record_whiteout(pid, path);
+        }
+    }
+
     /// Register a VFS node for a file that was copied up in the fd_open path.
     ///
     /// The fd_open path copies files from lower to backstore on disk but doesn't
@@ -935,15 +985,15 @@ impl FsCore {
         if !self.config.interpose.enabled {
             return None;
         }
-        let backstore = self.backstore.as_ref()?;
+        if self.is_whiteout(pid, path) {
+            return None;
+        }
 
         // Compute the backstore disk path.  effective_vfs_path strips
         // the lower_root prefix and yields a workspace-relative VFS path
         // (e.g. "/.gitignore"); join it with the backstore root.
         let vfs_path = self.effective_vfs_path(path).ok()?;
-        let upper_path = backstore
-            .root_path()
-            .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+        let upper_path = self.backstore_path_for_workspace_path(path)?;
 
         // Probe the backstore on disk.  symlink_metadata is the lstat
         // equivalent — does NOT follow symlinks.
@@ -6704,6 +6754,8 @@ impl FsCore {
                 self.check_dir_permissions(pid, parent_id, Some(&node))?;
 
                 self.unlink_child_from_parent(parent_id, &name);
+                self.remove_backstore_dir_for_path(path);
+                self.record_interpose_backstore_tombstone(pid, path);
 
                 // Remove the directory node itself to avoid leaking nodes
                 {
@@ -7930,6 +7982,8 @@ impl FsCore {
                 }
 
                 self.unlink_child_from_parent(parent_id, &name);
+                self.remove_backstore_file_for_path(path);
+                self.record_interpose_backstore_tombstone(pid, path);
 
                 // If the file also exists in the lower layer, record a whiteout
                 // so that stat/readdir don't fall back and "resurrect" the lower entry.
