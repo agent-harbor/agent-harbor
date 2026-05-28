@@ -1012,22 +1012,30 @@ fn strip_search_wildcard(path: &str) -> String {
     path.to_string()
 }
 
-unsafe fn dir_iter_open(abs_path: &str) -> Option<u64> {
+/// Open a daemon-side dir iterator.  On failure returns the Win32 error
+/// code the caller should `SetLastError` to — but does NOT call
+/// `SetLastError` itself.  This lets the caller log AFTER the daemon
+/// round-trip without `eprintln!` (or other Win32 calls in
+/// `log_hook_str`) clobbering the last-error before the hook returns
+/// to the application.  MSYS2 git's `opendir()` reads `GetLastError()`
+/// at exactly that point and reports `ENOENT` only when last-error is
+/// `ERROR_FILE_NOT_FOUND` (2) — any other code (e.g. the implicit 0
+/// left behind by `WriteFile` inside `eprintln!`) becomes "Bad file
+/// descriptor", which is what was masking the actual "directory does
+/// not exist" outcome for `.git/objects/<NN>` shard probes after
+/// `git fetch` finished index-pack.
+unsafe fn dir_iter_open(abs_path: &str) -> Result<u64, u32> {
     let request = Request::dir_open(abs_path.to_string());
     match send_daemon_request(request) {
-        Some(Ok(Response::DirOpen(resp))) => Some(resp.handle),
-        Some(Ok(ref resp @ Response::Error(_))) => {
-            set_last_error(daemon_error_to_win32(resp));
-            None
-        }
-        _ => {
-            set_last_error(ERROR_GEN_FAILURE);
-            None
-        }
+        Some(Ok(Response::DirOpen(resp))) => Ok(resp.handle),
+        Some(Ok(ref resp @ Response::Error(_))) => Err(daemon_error_to_win32(resp)),
+        _ => Err(ERROR_GEN_FAILURE),
     }
 }
 
-unsafe fn dir_iter_read(daemon_handle: u64) -> Option<Vec<(String, u8)>> {
+/// Read one batch of dir entries.  Same set-error-from-caller contract
+/// as `dir_iter_open`.
+unsafe fn dir_iter_read(daemon_handle: u64) -> Result<Vec<(String, u8)>, u32> {
     let request = Request::dir_read(daemon_handle);
     match send_daemon_request(request) {
         Some(Ok(Response::DirRead(resp))) => {
@@ -1036,16 +1044,10 @@ unsafe fn dir_iter_read(daemon_handle: u64) -> Option<Vec<(String, u8)>> {
                 .into_iter()
                 .map(|e| (String::from_utf8_lossy(&e.name).to_string(), e.kind))
                 .collect();
-            Some(entries)
+            Ok(entries)
         }
-        Some(Ok(ref resp @ Response::Error(_))) => {
-            set_last_error(daemon_error_to_win32(resp));
-            None
-        }
-        _ => {
-            set_last_error(ERROR_GEN_FAILURE);
-            None
-        }
+        Some(Ok(ref resp @ Response::Error(_))) => Err(daemon_error_to_win32(resp)),
+        _ => Err(ERROR_GEN_FAILURE),
     }
 }
 
@@ -1081,30 +1083,36 @@ unsafe fn find_first_via_daemon(
     let raw_path_for_log = path.clone();
     let log_path = abs_path.clone();
     let daemon_handle = match dir_iter_open(&abs_path) {
-        Some(h) => h,
-        None => {
+        Ok(h) => h,
+        Err(code) => {
+            // Log BEFORE the SetLastError because `log_hook_str` calls
+            // `eprintln!` which invokes WriteFile and clobbers the
+            // process-wide last-error.  See the comment on
+            // `dir_iter_open` for the MSYS2-git-opendir bug this avoids.
             log_hook_str(
                 api,
                 Some(&raw_path_for_log),
                 Some(&log_path),
                 "DirOpen",
-                Outcome::Error(ERROR_GEN_FAILURE),
+                Outcome::Error(code),
             );
+            set_last_error(code);
             return Some(INVALID_HANDLE_VALUE);
         }
     };
 
     let entries = match dir_iter_read(daemon_handle) {
-        Some(e) => e,
-        None => {
+        Ok(e) => e,
+        Err(code) => {
             log_hook_str(
                 api,
                 Some(&raw_path_for_log),
                 Some(&log_path),
                 "DirRead",
-                Outcome::Error(ERROR_GEN_FAILURE),
+                Outcome::Error(code),
             );
             dir_iter_close(daemon_handle);
+            set_last_error(code);
             return Some(INVALID_HANDLE_VALUE);
         }
     };
@@ -1208,7 +1216,7 @@ stackable_hooks::hook! {
             // future versions may stream — be prepared for that.)
             let extra = unsafe { dir_iter_read(state.daemon_handle) };
             match extra {
-                Some(e) if !e.is_empty() => {
+                Ok(e) if !e.is_empty() => {
                     state.pending = e;
                     state.index = 0;
                 }
