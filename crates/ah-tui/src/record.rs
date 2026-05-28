@@ -543,10 +543,49 @@ fn should_recover_request_capture_artifacts(
     transparent_request_capture_active: bool,
     llm_request_events_written: usize,
     out_dir: Option<&Path>,
+    explicit_out_dir: bool,
 ) -> bool {
     llm_request_events_written == 0
         && (transparent_request_capture_active
-            || out_dir.is_some_and(|path| path.join("captures.ndjson").is_file()))
+            || explicit_out_dir
+            || out_dir.is_some_and(|path| path.join("captures.ndjson").is_file() || path.is_dir()))
+}
+
+fn request_capture_enabled_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on" | "required"
+    )
+}
+
+fn env_var_value<'a>(env_vars: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env_vars.iter().find_map(|(env_key, value)| {
+        (env_key == key && !value.trim().is_empty()).then_some(value.as_str())
+    })
+}
+
+fn request_capture_enabled_from_env_vars(env_vars: &[(String, String)]) -> bool {
+    env_var_value(env_vars, "AH_REQUEST_CAPTURE")
+        .map(request_capture_enabled_value)
+        .unwrap_or(false)
+}
+
+fn transparent_request_capture_active_from_env(env_vars: &[(String, String)]) -> bool {
+    env::var("AH_REQUEST_CAPTURE")
+        .ok()
+        .map(|value| request_capture_enabled_value(&value))
+        .unwrap_or(false)
+        || request_capture_enabled_from_env_vars(env_vars)
+}
+
+fn request_capture_out_dir_from_env_vars(env_vars: &[(String, String)]) -> Option<PathBuf> {
+    env_var_value(env_vars, "AH_REQUEST_CAPTURE_OUT_DIR").map(PathBuf::from)
+}
+
+fn request_capture_out_dir_from_env(env_vars: &[(String, String)]) -> Option<PathBuf> {
+    env::var_os("AH_REQUEST_CAPTURE_OUT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| request_capture_out_dir_from_env_vars(env_vars))
 }
 
 fn resolve_request_capture_out_dir(
@@ -933,8 +972,7 @@ mod request_capture_record_tests {
         std::fs::create_dir(&plaintext_dir).expect("plaintext dir");
         std::fs::write(
             out_dir.join("captures.ndjson"),
-            r#"{"origin_host":"generativelanguage.googleapis.com","path":"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"}
-{"origin_host":"generativelanguage.googleapis.com","path":"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"}"#,
+            r#"{"origin_host":"generativelanguage.googleapis.com","path":"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"}"#,
         )
         .expect("captures");
         std::fs::write(
@@ -965,18 +1003,66 @@ mod request_capture_record_tests {
     }
 
     #[test]
-    fn request_capture_artifact_recovery_depends_on_llm_event_count_only() {
+    fn request_capture_artifact_recovery_waits_for_pending_capture_artifacts() {
         let temp = tempfile::tempdir().expect("tempdir");
         std::fs::write(temp.path().join("captures.ndjson"), "").expect("captures");
+        let pending_out_dir = temp.path().join("pending-request-capture");
+        std::fs::create_dir(&pending_out_dir).expect("pending capture dir");
+        let absent_out_dir = temp.path().join("absent-request-capture");
 
-        assert!(should_recover_request_capture_artifacts(true, 0, None));
-        assert!(!should_recover_request_capture_artifacts(true, 1, None));
-        assert!(!should_recover_request_capture_artifacts(false, 0, None));
+        assert!(should_recover_request_capture_artifacts(
+            true, 0, None, false
+        ));
+        assert!(!should_recover_request_capture_artifacts(
+            true, 1, None, true
+        ));
+        assert!(!should_recover_request_capture_artifacts(
+            false, 0, None, false
+        ));
         assert!(should_recover_request_capture_artifacts(
             false,
             0,
-            Some(temp.path())
+            Some(temp.path()),
+            false
         ));
+        assert!(should_recover_request_capture_artifacts(
+            false,
+            0,
+            Some(&pending_out_dir),
+            false
+        ));
+        assert!(should_recover_request_capture_artifacts(
+            false,
+            0,
+            Some(&absent_out_dir),
+            true
+        ));
+        assert!(!should_recover_request_capture_artifacts(
+            false,
+            0,
+            Some(&absent_out_dir),
+            false
+        ));
+    }
+
+    #[test]
+    fn transparent_request_capture_active_reads_recorded_child_environment() {
+        assert!(request_capture_enabled_value("required"));
+        assert!(request_capture_enabled_from_env_vars(&[(
+            "AH_REQUEST_CAPTURE".to_string(),
+            "1".to_string()
+        )]));
+        assert!(!request_capture_enabled_from_env_vars(&[(
+            "AH_REQUEST_CAPTURE".to_string(),
+            "0".to_string()
+        )]));
+        assert_eq!(
+            request_capture_out_dir_from_env_vars(&[(
+                "AH_REQUEST_CAPTURE_OUT_DIR".to_string(),
+                "/tmp/ah-request-capture-test".to_string()
+            )]),
+            Some(PathBuf::from("/tmp/ah-request-capture-test"))
+        );
     }
 
     #[test]
@@ -1004,7 +1090,8 @@ mod request_capture_record_tests {
         std::fs::create_dir(&plaintext_dir).expect("plaintext dir");
         std::fs::write(
             out_dir.join("captures.ndjson"),
-            r#"{"origin_host":"generativelanguage.googleapis.com","path":"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"}"#,
+            r#"{"origin_host":"generativelanguage.googleapis.com","path":"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"}
+{"origin_host":"generativelanguage.googleapis.com","path":"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"}"#,
         )
         .expect("captures");
         std::fs::write(
@@ -3224,15 +3311,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // (hooks / protocol tool_result / terminal markers). In that mode the
     // shim runs but does not trigger snapshots; the agent-side mechanism
     // remains authoritative.
-    let transparent_request_capture_active = env::var("AH_REQUEST_CAPTURE")
-        .ok()
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on" | "required"
-            )
-        })
-        .unwrap_or(false);
+    let transparent_request_capture_active =
+        transparent_request_capture_active_from_env(&pty_config.env_vars);
     let inject_command_trace_shim = !args.no_monitoring
         && (transparent_request_capture_active
             || (!args.hooks_available
@@ -5538,14 +5618,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             "Drained queued LLM request events after recorded process exit"
         );
     }
-    let request_capture_out_dir = resolve_request_capture_out_dir(
-        env::var_os("AH_REQUEST_CAPTURE_OUT_DIR").map(PathBuf::from),
-        out_file.as_deref(),
-    );
+    let explicit_request_capture_out_dir = request_capture_out_dir_from_env(&pty_config.env_vars);
+    let has_explicit_request_capture_out_dir = explicit_request_capture_out_dir.is_some();
+    let request_capture_out_dir =
+        resolve_request_capture_out_dir(explicit_request_capture_out_dir, out_file.as_deref());
     if should_recover_request_capture_artifacts(
         transparent_request_capture_active,
         llm_request_events_written,
         request_capture_out_dir.as_deref(),
+        has_explicit_request_capture_out_dir,
     ) {
         if let Some(out_dir) = request_capture_out_dir {
             match wait_for_request_capture_artifact_events(&out_dir, Duration::from_secs(10)).await
