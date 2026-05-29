@@ -228,6 +228,21 @@ impl WorkspacePrepareArgs {
             );
         }
         if let Some(message) = diagnostic {
+            // Surface the diagnostic to stderr directly so the user sees it
+            // regardless of how the CLI's tracing layer is configured. Some
+            // command paths suppress warn-level output unless the user opts
+            // in via `--log-level warn`, but the spec at
+            // `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md:123-131`
+            // promises an unconditional diagnostic when the orchestrator
+            // falls back to a non-CoW provider. This is the "CLI user
+            // interface output" escape hatch in
+            // `specs/Public/Logging-Guidelines.md` § "Exceptions and Escape
+            // Hatches" — the diagnostic is the primary user-facing report
+            // of the fallback, not internal log noise.
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("warning: {message}");
+            }
             tracing::warn!(
                 requested_provider = ?self.fs_snapshots,
                 requested_working_copy = ?self.working_copy,

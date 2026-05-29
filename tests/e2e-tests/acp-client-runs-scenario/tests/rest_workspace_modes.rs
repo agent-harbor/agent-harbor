@@ -52,23 +52,15 @@
 //!
 //! Run `just create-test-filesystems` to create ZFS and Btrfs test filesystems.
 //!
-//! # TODO (Issue D — `--working-copy isolated --fs-snapshots git` diagnostic)
+//! # Issue D higher-layer diagnostic test
 //!
-//! The CLI-level resolver now emits a `tracing::warn!` (message:
-//! "CoW overlay requested but no CoW-capable provider available; falling back
-//! to worktree") whenever a CoW working-copy is requested but only the Git
-//! provider qualifies — see `resolve_workspace_prepare_fs_snapshots` in
-//! `crates/ah-cli/src/agent/workspace.rs` and its unit tests. The REST
-//! harness in this file does NOT currently surface CLI tracing events
-//! (`RestTaskHarnessBuilder` spawns the agent in-process via the REST
-//! TaskExecutor rather than driving `ah agent workspace prepare` as a child
-//! process, so the warn goes to the test logger, not into the harness's
-//! event stream). A proper higher-layer cell here would either (a) drive
-//! `ah agent workspace prepare --working-copy isolated --fs-snapshots git
-//! --json` directly via `assert_cmd` and grep its stderr for the diagnostic
-//! string, or (b) install a `tracing_subscriber` test layer in the harness
-//! that buffers warn-level events. Pick (a) when wiring this up — it
-//! exercises the exact production code path that ships in the `ah` binary.
+//! `isolated_workspace_with_only_git_provider_emits_fallback_diagnostic` and
+//! `worktree_workspace_with_explicit_git_provider_does_not_warn` below drive
+//! the real `ah` binary as a child process (per option (a) in the original
+//! TODO) and grep its stderr. They exercise the exact production code path
+//! that ships in the `ah` binary and pin the diagnostic wording from
+//! `resolve_workspace_prepare_fs_snapshots` (see Issue D commit and
+//! `crates/ah-cli/src/agent/workspace.rs`).
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
 use anyhow::{Context, Result};
@@ -980,4 +972,135 @@ async fn test_workspace_cleanup() -> Result<()> {
 
     info!("Cleanup verification passed");
     Ok(())
+}
+
+// =============================================================================
+// Issue D: Workspace Prepare Fallback Diagnostic Tests
+// =============================================================================
+//
+// The CLI resolver in `crates/ah-cli/src/agent/workspace.rs::
+// resolve_workspace_prepare_fs_snapshots` is required by
+// `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md:123-131` to emit a
+// diagnostic whenever a CoW-overlay-capable working copy is requested but
+// only the Git provider is available — the user gets a worktree, not a CoW
+// overlay, and is told why. These tests drive the real `ah` binary so they
+// exercise the same code path that ships in production.
+
+/// The diagnostic text emitted by `resolve_workspace_prepare_fs_snapshots`.
+/// Pin the exact wording so silent drift (e.g. an i18n refactor) breaks the
+/// test rather than the contract.
+const ISSUE_D_FALLBACK_DIAGNOSTIC: &str =
+    "CoW overlay requested but no CoW-capable provider available; falling back to worktree";
+
+/// Locate the workspace's `ah` binary the same way the unified-e2e tests do:
+/// honor `AH_BIN` if set, otherwise fall back to `<workspace>/target/debug/ah`.
+/// The crate already depends on `ah-cli` so the binary is guaranteed to exist
+/// by the time `cargo test` (or `nextest`) reaches this file.
+fn ah_binary_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("AH_BIN") {
+        let p = PathBuf::from(path);
+        if p.exists() {
+            return p;
+        }
+    }
+    // CARGO_MANIFEST_DIR points to `tests/e2e-tests/acp-client-runs-scenario`;
+    // walk up four levels to reach the workspace root.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .ancestors()
+        .nth(3)
+        .expect("manifest_dir should have at least 3 ancestors")
+        .join("target")
+        .join("debug")
+        .join("ah")
+}
+
+/// Build a `Command` for the `ah` binary configured for hermetic test runs:
+/// suppress analytics and suppress onboarding tips. The fallback diagnostic
+/// itself is emitted via `eprintln!` from
+/// `WorkspacePrepareArgs::run` and so reaches stderr regardless of how the
+/// CLI's tracing layer is configured.
+fn ah_workspace_prepare_cmd(cwd: &Path) -> Command {
+    let mut cmd = Command::new(ah_binary_path());
+    cmd.arg("agent")
+        .arg("workspace")
+        .arg("prepare")
+        .arg("--cwd")
+        .arg(cwd)
+        .env("AH_DISABLE_ANALYTICS", "1")
+        .env("AH_SUPPRESS_TIPS", "1");
+    cmd
+}
+
+/// `--working-copy isolated --fs-snapshots git` is the cell that used to
+/// silently produce a worktree before Issue D. After Issue D it must succeed
+/// AND surface the documented diagnostic on stderr.
+#[test]
+fn isolated_workspace_with_only_git_provider_emits_fallback_diagnostic() {
+    init_tracing();
+    let temp_dir = TempDir::new().expect("create tempdir");
+    init_git_repo(temp_dir.path()).expect("init git repo");
+    // Single commit so the prepare path has a HEAD to branch from.
+    std::fs::write(temp_dir.path().join("seed.txt"), "seed\n").expect("write seed file");
+    let _ = Command::new("git")
+        .args(["add", "seed.txt"])
+        .current_dir(temp_dir.path())
+        .output();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "seed"])
+        .current_dir(temp_dir.path())
+        .output();
+
+    let output = ah_workspace_prepare_cmd(temp_dir.path())
+        .args(["--working-copy", "isolated"])
+        .args(["--fs-snapshots", "git"])
+        .arg("--json")
+        .output()
+        .expect("spawn ah agent workspace prepare");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "ah agent workspace prepare should succeed for (isolated, git); stderr was:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(ISSUE_D_FALLBACK_DIAGNOSTIC),
+        "stderr must surface the documented fallback diagnostic. Got:\n{stderr}"
+    );
+}
+
+/// When the user explicitly requested `--working-copy worktree`, they did
+/// NOT request CoW overlay, so the diagnostic must NOT fire. This pins the
+/// "no false-positive" half of the contract.
+#[test]
+fn worktree_workspace_with_explicit_git_provider_does_not_warn() {
+    init_tracing();
+    let temp_dir = TempDir::new().expect("create tempdir");
+    init_git_repo(temp_dir.path()).expect("init git repo");
+    std::fs::write(temp_dir.path().join("seed.txt"), "seed\n").expect("write seed file");
+    let _ = Command::new("git")
+        .args(["add", "seed.txt"])
+        .current_dir(temp_dir.path())
+        .output();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "seed"])
+        .current_dir(temp_dir.path())
+        .output();
+
+    let output = ah_workspace_prepare_cmd(temp_dir.path())
+        .args(["--working-copy", "worktree"])
+        .args(["--fs-snapshots", "git"])
+        .arg("--json")
+        .output()
+        .expect("spawn ah agent workspace prepare");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "ah agent workspace prepare should succeed for (worktree, git); stderr was:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(ISSUE_D_FALLBACK_DIAGNOSTIC),
+        "explicit (worktree, git) is not a CoW request and must not warn. Got stderr:\n{stderr}"
+    );
 }
