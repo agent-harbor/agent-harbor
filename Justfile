@@ -527,6 +527,10 @@ test-incus-deb-package-base:
 test-incus-native-linux-deb-upgrade:
     @./tests/native-linux-package-upgrade/run-incus-deb-upgrade-test.sh
 
+# Run the Incus-backed DEB/apt rollback fault-injection proof for M6.
+test-incus-native-linux-deb-rollback-upgrade:
+    @./tests/native-linux-package-upgrade/run-incus-deb-rollback-upgrade-test.sh
+
 # Run the Docker-backed DEB/apt package-manager rollback fault-injection proof.
 test-native-linux-deb-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-rollback-upgrade-test.sh

@@ -816,6 +816,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "prepare-incus-deb-package-base.sh",
             "test-incus-native-linux-deb-upgrade:",
             "run-incus-deb-upgrade-test.sh",
+            "test-incus-native-linux-deb-rollback-upgrade:",
+            "run-incus-deb-rollback-upgrade-test.sh",
         ],
         &log,
     );
@@ -890,6 +892,56 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    let incus_deb_rollback_design = read_repo(
+        "tests/native-linux-package-upgrade/Incus-DEB-Rollback-Upgrade-Test-Design.md",
+        &log,
+    );
+    assert_all_present(
+        "Incus DEB rollback design",
+        &incus_deb_rollback_design,
+        &[
+            "second real Incus package-manager workload proof",
+            "before-adoption activation fault only",
+            "real version N and N+1 `.deb` packages",
+            "`agent-harbor-fs`",
+            "`agent-harbor-cli`",
+            "production nFPM manifests",
+            "real `apt` and `dpkg`",
+            "real daemon and real `ah agent record` runner processes",
+            "`guest-deb-rollback-upgrade-driver.sh`",
+            "`test-incus-deb-package-base`",
+            "target/test-logs/incus-deb-package-base/<run-id>/",
+            "`ah-incus-deb-base-*`",
+            "`ah-incus-deb-clone-*`",
+            "`ahdeb*`",
+            "`AH_INCUS_DEB_BASE_ENV_FILE`",
+            "`prepare-incus-deb-package-base.sh --keep`",
+            "`run-incus-deb-rollback-upgrade-test.sh`",
+            "disposable Incus clone",
+            "AH_DEB_ROLLBACK_UPGRADE_FAULT_MODE=before-adoption",
+            "`AH_DAEMON_UPGRADE_FAULT=before-adoption`",
+            "`dpkg --configure -a`",
+            "post-failure runner that still resolves to N",
+            "new runner resolves to N+1",
+            "deletes the disposable clone before success",
+            "target/test-logs/incus-native-linux-deb-rollback-upgrade/<run-id>/",
+            "`rollback_fault_mode=before-adoption`",
+            "pulled guest evidence",
+            "generated base/network cleanup",
+            "RPM/dnf",
+            "APK/apk",
+            "Pacman/Arch",
+            "post-takeover rollback",
+            "`agent-harbor-ai-tools`",
+            "real-adapter sessions",
+            "VM package workloads",
+            "macOS package workloads",
+            "Windows package workloads",
+            "Linux package release-gate integration",
+            "full M6/M7 completion",
+        ],
+        &log,
+    );
     let package_test_log_hygiene_design = read_repo(
         "tests/package-test-log-hygiene/Package-Test-Log-Hygiene-Test-Design.md",
         &log,
@@ -900,7 +952,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         &[
             "source-contract check covers",
             "completed Linux-verifiable slices",
-            "Incus DEB workload",
+            "Incus DEB upgrade/rollback workload",
             "`target/test-logs/<test-name>/<run-id>`",
             "The `<test-name>` evidence namespace is not reused",
             "failure trap or equivalent `on_exit` path",
@@ -916,7 +968,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "`just test-prepared-guest-lease-maintenance`",
             "`just test-native-linux-package-post-takeover-rollback-evidence-gate-self-test`",
             "must not run the native package matrix",
-            "Incus DEB package workload",
+            "Incus DEB package",
         ],
         &log,
     );
@@ -1252,6 +1304,73 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         );
     }
 
+    let incus_deb_rollback = m6_verifications
+        .get("incus_native_linux_deb_rollback_upgrade_preserves_old_generation")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the second Incus DEB/apt package-manager rollback workload separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        incus_deb_rollback.status,
+        "completed",
+        "Incus DEB/apt rollback workload proof must be marked completed after the real Incus target passed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-incus-native-linux-deb-rollback-upgrade`",
+        "`tests/native-linux-package-upgrade/Incus-DEB-Rollback-Upgrade-Test-Design.md`",
+        "`test-incus-deb-package-base`",
+        "`ah-incus-deb-clone-*`",
+        "`ahdeb*`",
+        "real N/N+1 nFPM `agent-harbor-fs` and `agent-harbor-cli` `.deb` packages",
+        "`guest-deb-rollback-upgrade-driver.sh`",
+        "real `apt` and `dpkg`",
+        "`AH_DAEMON_UPGRADE_FAULT=before-adoption`",
+        "old `ah agent record` runner survives the failed apt upgrade",
+        "current metadata remains on N",
+        "post-failure runner uses N",
+        "`dpkg --configure -a`",
+        "N+1 activation and daemon handoff after repair",
+        "new runner uses N+1",
+        "cleanup refuses live old runners",
+        "succeeds after they exit",
+        "`target/test-logs/incus-native-linux-deb-rollback-upgrade/20260529T020841Z-1357100`",
+        "`target/test-logs/incus-deb-package-base/20260529T020841Z-1357100-base`",
+        "`status=passed`",
+        "`package_manager=apt`",
+        "`rollback_fault_mode=before-adoption`",
+        "`old_runner_survived=true`",
+        "`post_failure_runner_on_n=true`",
+        "`repair_activated_n_plus_one=true`",
+        "`new_runner_on_n_plus_one=true`",
+        "`cleanup_refusal=true`",
+        "`cleanup_success=true`",
+        "`guest_evidence_pulled=true`",
+        "`clone_deleted_before_success=true`",
+        "generated base/network cleanup confirmed",
+        "does not claim RPM/dnf",
+        "post-takeover rollback",
+        "`agent-harbor-ai-tools`",
+        "real-adapter package-manager sessions",
+        "VM/macOS/Windows package workloads",
+        "Linux package release-gate integration",
+        "full M6/M7 completion",
+    ] {
+        assert!(
+            incus_deb_rollback.description.contains(term)
+                || incus_deb_rollback
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Incus DEB/apt rollback workload proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            incus_deb_rollback.description,
+            incus_deb_rollback.evidence,
+            log.failure_hint()
+        );
+    }
+
     let linux_package_activation_gate = m6_verifications
         .get("linux_package_activation_coverage_gate_enforces_completed_linux_slices")
         .unwrap_or_else(|| {
@@ -1342,6 +1461,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "log path byte-size summaries",
         "compact success output",
         "machine-readable summary/assertion JSON",
+        "completed Incus DEB upgrade and rollback workload scripts",
+        "`just test-incus-native-linux-deb-rollback-upgrade`",
         "controlled passing/failing runtime fixtures",
         "`just test-linux-package-activation-gate-self-test`",
         "`just test-prepared-guest-lease-maintenance`",
@@ -2017,6 +2138,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "release-mode fail-closed validation",
         "developer-mode capability-aware non-release summaries",
         "`just test-incus-native-linux-deb-upgrade`",
+        "`just test-incus-native-linux-deb-rollback-upgrade`",
         "`just test-native-linux-package-post-takeover-rollback-evidence-gate`",
         "eight nested DEB/RPM/APK/Pacman core and AI-tools publication-failure rollback proof evidence directories",
         "Decoded real third-party adapter session events with mocked LLM",
