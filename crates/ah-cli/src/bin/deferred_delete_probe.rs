@@ -22,14 +22,13 @@
 //!      no Unlink yet.
 //!   6. Read 1 byte from B again — must still succeed.
 //!   7. `CloseHandle(B)` → refcount drops to 0; was_last=true and
-//!      pending_delete=true → shim issues Request::Unlink BEFORE
-//!      call_next!(CloseHandle), then closes the kernel HANDLE.
+//!      pending_delete=true → shim closes the kernel HANDLE, then
+//!      issues Request::Unlink for the overlay metadata.
 //!   8. Probe exits 0.
 //!
 //! The integration test launches the probe, then (after the sandbox
-//! exits) inspects the host workspace directory and asserts the
-//! target file is GONE (the daemon's overlay propagates the
-//! Request::Unlink down to the upper layer).
+//! exits) asserts that the sandbox overlay observed the target as
+//! deleted while the host lower-layer file remains intact.
 //!
 //! Per-step diagnostic lines (stdout):
 //!   `OPENED=<path>`
@@ -39,8 +38,11 @@
 //!   `CLOSED_A`
 //!   `READ_B_AFTER_CLOSE_A=<n_bytes>`
 //!   `CLOSED_B`
+//!   `STAT_AFTER_CLOSE_NOT_FOUND`
 //!   `DONE`
 
+#[cfg(target_os = "windows")]
+use std::io::Write;
 #[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(target_os = "windows")]
@@ -54,7 +56,7 @@ use windows_sys::Win32::Foundation::{
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, SetFileInformationByHandle,
+    FILE_SHARE_WRITE, GetFileAttributesW, OPEN_EXISTING, ReadFile, SetFileInformationByHandle,
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -69,9 +71,24 @@ fn to_wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(target_os = "windows")]
+fn write_stdout_line(line: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(line.as_bytes())?;
+    stdout.write_all(b"\n")
+}
+
 /// `FILE_INFO_BY_HANDLE_CLASS::FileDispositionInfo` == 4.
 #[cfg(target_os = "windows")]
 const FILE_DISPOSITION_INFO: i32 = 4;
+#[cfg(target_os = "windows")]
+const DELETE_ACCESS: u32 = 0x0001_0000;
+#[cfg(target_os = "windows")]
+const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+#[cfg(target_os = "windows")]
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+#[cfg(target_os = "windows")]
+const ERROR_PATH_NOT_FOUND: u32 = 3;
 
 #[cfg(target_os = "windows")]
 #[repr(C)]
@@ -130,7 +147,7 @@ fn main() -> std::process::ExitCode {
     let handle_a = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_GENERIC_READ,
+            FILE_GENERIC_READ | DELETE_ACCESS,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -234,13 +251,33 @@ fn main() -> std::process::ExitCode {
     }
 
     // Step 7: close HANDLE B.  Now refcount=0 and pending_delete=true
-    // → the shim issues Request::Unlink BEFORE call_next!(CloseHandle).
+    // → the shim lets the kernel close complete, then issues
+    // Request::Unlink for overlay metadata.
     let close_b_ok = unsafe { CloseHandle(handle_b) };
     if close_b_ok == 0 {
         tracing::error!("CloseHandle(B) failed: GLE={}", unsafe { GetLastError() });
         return std::process::ExitCode::from(10);
     }
     println!("CLOSED_B");
+    unsafe { SetLastError(0) };
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs != INVALID_FILE_ATTRIBUTES {
+        tracing::error!(
+            "GetFileAttributesW after last close unexpectedly found attributes={attrs:#x}"
+        );
+        return std::process::ExitCode::from(11);
+    }
+    let stat_err = unsafe { GetLastError() };
+    if stat_err != ERROR_FILE_NOT_FOUND && stat_err != ERROR_PATH_NOT_FOUND {
+        tracing::error!(
+            "GetFileAttributesW after last close failed with unexpected GLE={stat_err}"
+        );
+        return std::process::ExitCode::from(12);
+    }
+    if let Err(e) = write_stdout_line("STAT_AFTER_CLOSE_NOT_FOUND") {
+        tracing::error!("stdout write failed: {e}");
+        return std::process::ExitCode::from(13);
+    }
     println!("DONE");
     std::process::ExitCode::SUCCESS
 }

@@ -36,10 +36,9 @@
 //! start with the DOS-device prefix `\??\` (e.g. `\??\C:\foo\bar`); the
 //! existing `canonicalize_for_daemon` helper strips this and the `\\?\`
 //! long-path prefix before forwarding. Paths whose `RootDirectory` is
-//! non-NULL are relative to that handle; the shim does not yet track
-//! per-handle base paths, so those calls fall through to ntdll
-//! unconditionally (a future enhancement, gated on the handle-map work
-//! that the handle-based hooks also need).
+//! non-NULL are relative to that handle; when the base handle is one of
+//! our daemon-proxied workspace handles, the shim resolves the relative
+//! name through the handle map and routes the resulting path to the daemon.
 
 #![allow(non_snake_case)]
 #![allow(non_camel_case_types)]
@@ -75,9 +74,9 @@ pub struct UNICODE_STRING {
 }
 
 /// Pointer-attribute container that every NT-API call takes. The path of
-/// interest lives in `ObjectName` (a `UNICODE_STRING`).  If `RootDirectory`
-/// is non-NULL the path is relative to that handle, and there's no
-/// portable way to resolve it without an open daemon-side handle map.
+/// interest lives in `ObjectName` (a `UNICODE_STRING`). If `RootDirectory`
+/// is non-NULL the path is relative to that handle; the shim can resolve it
+/// only when that handle was previously registered in the handle map.
 #[repr(C)]
 pub struct OBJECT_ATTRIBUTES {
     pub Length: u32,
@@ -207,25 +206,70 @@ pub(crate) fn unicode_string_to_string(s: *const UNICODE_STRING) -> Option<Strin
     }
 }
 
-/// Extract the path from an OBJECT_ATTRIBUTES, returning `None` when the
-/// path is rooted at a non-NULL `RootDirectory` (we can't resolve those
-/// without a handle map; the caller falls through to ntdll in that case).
+fn is_absolute_or_namespaced_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('\\')
+        || path.starts_with('/')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+fn lexical_normalize_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+fn resolve_handle_relative_path(root: HANDLE, relative: &str) -> Option<String> {
+    let entry = super::handle_map::get().lookup(root)?;
+    let mut joined = std::path::PathBuf::from(entry.original_path);
+    if !relative.is_empty() {
+        joined.push(relative);
+    }
+    Some(lexical_normalize_path(joined).to_string_lossy().to_string())
+}
+
+/// Extract the path from an OBJECT_ATTRIBUTES. If the path is relative to a
+/// registered daemon-proxied `RootDirectory` handle, resolve it to the
+/// workspace-absolute path recorded for that handle; otherwise return `None`
+/// so the caller can pass through to ntdll.
 fn object_attributes_path(oa: *const OBJECT_ATTRIBUTES) -> Option<String> {
     if oa.is_null() {
         return None;
     }
     unsafe {
         let oa = &*oa;
+        let path = unicode_string_to_string(oa.ObjectName)?;
         if !oa.RootDirectory.is_null() {
-            // Relative open against a base handle. Without a HANDLE → path
-            // map (the same prerequisite as the deferred handle-based
-            // hooks), we can't tell whether the resulting absolute path
-            // is in-workspace. Returning None tells the hook to pass
-            // through; the daemon retains coverage via the absolute
-            // creates that the same process performs elsewhere.
-            return None;
+            // Absolute ObjectName values ignore RootDirectory. Relative
+            // values are common in Git checkout hot paths: Git opens a
+            // directory once, then creates children by NtCreateFile with
+            // RootDirectory set to that directory handle. Passing those
+            // through bypasses the overlay and can silently drop nested
+            // checkout files.
+            if is_absolute_or_namespaced_path(&path) {
+                return Some(path);
+            }
+            return resolve_handle_relative_path(oa.RootDirectory, &path);
         }
-        unicode_string_to_string(oa.ObjectName)
+        Some(path)
     }
 }
 
@@ -234,6 +278,10 @@ fn object_attributes_path(oa: *const OBJECT_ATTRIBUTES) -> Option<String> {
 /// so the patterns documented in `windows::skiplist` (which target
 /// Win32-style paths) match consistently.
 fn nt_should_skip_path(raw: &str) -> bool {
+    if super::nt_device_path_to_dos_path(raw).is_some() {
+        return false;
+    }
+
     // Strip the NT-namespace prefix `\??\` for skip-list lookup.  The
     // skip-list patterns are keyed against either Win32-form pipe
     // paths (`\\.\pipe\…`) or the `\Device\NamedPipe\…` device form;
@@ -1295,28 +1343,28 @@ pub(crate) struct DirEntryView {
     /// Whether this entry is a directory.  Drives the
     /// `FILE_ATTRIBUTE_DIRECTORY` bit in the output.
     pub is_dir: bool,
+    /// File length in bytes.  Windows command processors inspect this
+    /// field from directory-query results when deciding whether a
+    /// discovered `.exe` is runnable.
+    pub len: u64,
 }
 
-/// Size (in bytes) of the fixed-size header for a given
-/// FILE_INFORMATION_CLASS.  Returns `None` for unsupported classes —
-/// the hook returns `STATUS_INVALID_INFO_CLASS` in that case.
-fn dir_info_header_size(class: u32) -> Option<usize> {
+/// Byte offset of the variable-length `FileName` field for a given
+/// FILE_INFORMATION_CLASS.  These are Windows C ABI field offsets, not
+/// Rust `size_of::<HEADER>()`: some layouts have tail padding in Rust before
+/// the synthetic variable-length member would start.
+///
+/// See the FILE_*_DIR_INFORMATION structures in ntifs.h:
+/// https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/
+fn dir_info_file_name_offset(class: u32) -> Option<usize> {
     use dir_info_class::*;
     Some(match class {
-        FILE_DIRECTORY_INFORMATION => std::mem::size_of::<FILE_DIRECTORY_INFORMATION_HEADER>(),
-        FILE_FULL_DIRECTORY_INFORMATION => {
-            std::mem::size_of::<FILE_FULL_DIRECTORY_INFORMATION_HEADER>()
-        }
-        FILE_BOTH_DIRECTORY_INFORMATION => {
-            std::mem::size_of::<FILE_BOTH_DIRECTORY_INFORMATION_HEADER>()
-        }
-        FILE_ID_BOTH_DIRECTORY_INFORMATION => {
-            std::mem::size_of::<FILE_ID_BOTH_DIRECTORY_INFORMATION_HEADER>()
-        }
-        FILE_ID_FULL_DIRECTORY_INFORMATION => {
-            std::mem::size_of::<FILE_ID_FULL_DIRECTORY_INFORMATION_HEADER>()
-        }
-        FILE_NAMES_INFORMATION => std::mem::size_of::<FILE_NAMES_INFORMATION_HEADER>(),
+        FILE_DIRECTORY_INFORMATION => 64,
+        FILE_FULL_DIRECTORY_INFORMATION => 68,
+        FILE_BOTH_DIRECTORY_INFORMATION => 94,
+        FILE_ID_BOTH_DIRECTORY_INFORMATION => 104,
+        FILE_ID_FULL_DIRECTORY_INFORMATION => 80,
+        FILE_NAMES_INFORMATION => 12,
         _ => return None,
     })
 }
@@ -1354,9 +1402,9 @@ pub(crate) unsafe fn write_one_entry(
     class: u32,
     is_last: bool,
 ) -> Option<usize> {
-    let header_size = dir_info_header_size(class)?;
+    let name_offset = dir_info_file_name_offset(class)?;
     let name_bytes = entry.name_utf16.len() * 2;
-    let raw_size = header_size + name_bytes;
+    let raw_size = name_offset + name_bytes;
     let padded_size = if is_last {
         raw_size
     } else {
@@ -1378,11 +1426,13 @@ pub(crate) unsafe fn write_one_entry(
     } else {
         FILE_ATTRIBUTE_NORMAL
     };
+    let end_of_file = if entry.is_dir { 0 } else { entry.len as i64 };
+    let allocation_size = end_of_file;
 
     // Zero the header first so unused fields (timestamps we don't
     // synthesize, AllocationSize on a 0-sized stub, ShortName, etc.)
     // are deterministic.
-    unsafe { std::ptr::write_bytes(entry_ptr, 0, header_size) };
+    unsafe { std::ptr::write_bytes(entry_ptr, 0, name_offset) };
 
     use dir_info_class::*;
     match class {
@@ -1391,6 +1441,8 @@ pub(crate) unsafe fn write_one_entry(
             unsafe {
                 (*h).NextEntryOffset = next_offset;
                 (*h).FileIndex = 0;
+                (*h).EndOfFile = end_of_file;
+                (*h).AllocationSize = allocation_size;
                 (*h).FileAttributes = attrs;
                 (*h).FileNameLength = name_bytes as u32;
             }
@@ -1400,6 +1452,8 @@ pub(crate) unsafe fn write_one_entry(
             unsafe {
                 (*h).NextEntryOffset = next_offset;
                 (*h).FileIndex = 0;
+                (*h).EndOfFile = end_of_file;
+                (*h).AllocationSize = allocation_size;
                 (*h).FileAttributes = attrs;
                 (*h).FileNameLength = name_bytes as u32;
                 (*h).EaSize = 0;
@@ -1410,6 +1464,8 @@ pub(crate) unsafe fn write_one_entry(
             unsafe {
                 (*h).NextEntryOffset = next_offset;
                 (*h).FileIndex = 0;
+                (*h).EndOfFile = end_of_file;
+                (*h).AllocationSize = allocation_size;
                 (*h).FileAttributes = attrs;
                 (*h).FileNameLength = name_bytes as u32;
                 (*h).EaSize = 0;
@@ -1422,6 +1478,8 @@ pub(crate) unsafe fn write_one_entry(
             unsafe {
                 (*h).NextEntryOffset = next_offset;
                 (*h).FileIndex = 0;
+                (*h).EndOfFile = end_of_file;
+                (*h).AllocationSize = allocation_size;
                 (*h).FileAttributes = attrs;
                 (*h).FileNameLength = name_bytes as u32;
                 (*h).EaSize = 0;
@@ -1434,6 +1492,8 @@ pub(crate) unsafe fn write_one_entry(
             unsafe {
                 (*h).NextEntryOffset = next_offset;
                 (*h).FileIndex = 0;
+                (*h).EndOfFile = end_of_file;
+                (*h).AllocationSize = allocation_size;
                 (*h).FileAttributes = attrs;
                 (*h).FileNameLength = name_bytes as u32;
                 (*h).EaSize = 0;
@@ -1453,7 +1513,7 @@ pub(crate) unsafe fn write_one_entry(
 
     // Copy the UTF-16 name immediately after the fixed-size header.
     if name_bytes > 0 {
-        let name_dst = unsafe { entry_ptr.add(header_size) } as *mut u16;
+        let name_dst = unsafe { entry_ptr.add(name_offset) } as *mut u16;
         for (i, c) in entry.name_utf16.iter().enumerate() {
             unsafe { *name_dst.add(i) = *c };
         }
@@ -1479,7 +1539,7 @@ pub(crate) unsafe fn write_dir_entries_to_buffer(
     class: u32,
     single: bool,
 ) -> Result<usize, NTSTATUS> {
-    if dir_info_header_size(class).is_none() {
+    if dir_info_file_name_offset(class).is_none() {
         return Err(STATUS_INVALID_INFO_CLASS);
     }
     if entries.is_empty() {
@@ -1512,9 +1572,9 @@ pub(crate) unsafe fn write_dir_entries_to_buffer(
                 // re-formatting the previous entry as if it were
                 // the last; safer than scanning the chain.
                 let prev = &effective[idx - 1];
-                let prev_header = dir_info_header_size(class).expect("checked above");
+                let prev_name_offset = dir_info_file_name_offset(class).expect("checked above");
                 let prev_name_bytes = prev.name_utf16.len() * 2;
-                let prev_raw = prev_header + prev_name_bytes;
+                let prev_raw = prev_name_offset + prev_name_bytes;
                 let prev_offset = offset - align_up_8(prev_raw);
                 unsafe {
                     let _ = write_one_entry(
@@ -1560,7 +1620,11 @@ unsafe fn drain_daemon_dir_entries(fd_id: u64) -> Result<Vec<DirEntryView>, NTST
                     let name = String::from_utf8_lossy(&e.name).into_owned();
                     let name_utf16: Vec<u16> = name.encode_utf16().collect();
                     let is_dir = e.kind == 1;
-                    out.push(DirEntryView { name_utf16, is_dir });
+                    out.push(DirEntryView {
+                        name_utf16,
+                        is_dir,
+                        len: e.len,
+                    });
                 }
             }
             Some(Ok(ref resp @ Response::Error(_))) => {
@@ -1917,9 +1981,10 @@ stackable_hooks::hook! {
         //
         // M3.9: at LAST close of a HANDLE that's been flagged
         // delete-on-close via `Set...DeleteFile=1`, route
-        // `Request::Unlink` through the daemon BEFORE the kernel
-        // releases the backing-store HANDLE.  See the M3.9 milestone
-        // block for the deferred-delete-on-close design.
+        // `Request::Unlink` through the daemon after a successful
+        // kernel close has released the backing-store HANDLE.  See
+        // the M3.9 milestone block for the deferred-delete-on-close
+        // design.
         //
         // M3.10: cross-process HANDLE resolution.  If the HANDLE is
         // unknown locally, ask the daemon whether it was duplicated
@@ -1931,13 +1996,22 @@ stackable_hooks::hook! {
         {
             close_result = super::handle_map::get().unregister(Handle);
         }
-        if let Some(ref r) = close_result {
+        if close_result.is_some() {
             log_hook_str("NtClose", None, None, "HandleClose", Outcome::Ok);
-            if r.was_last && r.pending_delete {
-                super::hooks::deferred_unlink_via_daemon("NtClose", &r.original_path);
+        }
+        let status = stackable_hooks::call_next!(Handle);
+        if status >= 0 {
+            if let Some(ref r) = close_result {
+                if r.was_last && r.pending_delete {
+                    // Mirror Win32 CloseHandle behavior: let a successful
+                    // kernel close complete delete-on-close for the physical
+                    // backstore file, then remove the overlay name through
+                    // the daemon.
+                    super::hooks::deferred_unlink_via_daemon("NtClose", &r.original_path);
+                }
             }
         }
-        stackable_hooks::call_next!(Handle)
+        status
     }
 }
 
@@ -1946,6 +2020,7 @@ stackable_hooks::hook! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::handle_map;
 
     fn make_unicode_string(s: &str) -> (UNICODE_STRING, Vec<u16>) {
         let buf: Vec<u16> = s.encode_utf16().collect();
@@ -1984,13 +2059,11 @@ mod tests {
     }
 
     #[test]
-    fn object_attributes_path_rejects_handle_relative() {
-        // RootDirectory != NULL must return None so the hook passes through
-        // — we have no way to resolve the base handle today.
+    fn object_attributes_path_rejects_unknown_handle_relative() {
         let (us, _buf) = make_unicode_string("foo.txt");
         let oa = OBJECT_ATTRIBUTES {
             Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-            RootDirectory: 0x1234 as HANDLE, // non-NULL — base-relative
+            RootDirectory: 0x1234 as HANDLE,
             ObjectName: &us as *const UNICODE_STRING,
             Attributes: 0,
             SecurityDescriptor: std::ptr::null(),
@@ -1999,8 +2072,62 @@ mod tests {
         let out = object_attributes_path(&oa as *const OBJECT_ATTRIBUTES);
         assert!(
             out.is_none(),
-            "handle-relative paths must return None (need handle map first)"
+            "unknown handle-relative paths must return None so the hook can pass through"
         );
+    }
+
+    #[test]
+    fn object_attributes_path_resolves_registered_handle_relative() {
+        let root = 0x1234_5678 as HANDLE;
+        let fd_id = 0xabc0_ffee;
+        handle_map::get().register(
+            root,
+            std::ffi::OsString::from(r"D:\workspace\checkout"),
+            handle_map::HandleKind::Directory,
+            fd_id,
+        );
+
+        let (us, _buf) = make_unicode_string(r"c_code\a.txt");
+        let oa = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: root,
+            ObjectName: &us as *const UNICODE_STRING,
+            Attributes: 0,
+            SecurityDescriptor: std::ptr::null(),
+            SecurityQualityOfService: std::ptr::null(),
+        };
+        let out =
+            object_attributes_path(&oa as *const OBJECT_ATTRIBUTES).expect("path should resolve");
+        assert_eq!(out, r"D:\workspace\checkout\c_code\a.txt");
+
+        let _ = handle_map::get().unregister(root);
+    }
+
+    #[test]
+    fn object_attributes_path_normalizes_registered_handle_relative_parent() {
+        let root = 0x1234_5679 as HANDLE;
+        let fd_id = 0xabc0_ffef;
+        handle_map::get().register(
+            root,
+            std::ffi::OsString::from(r"D:\workspace\checkout\dir"),
+            handle_map::HandleKind::Directory,
+            fd_id,
+        );
+
+        let (us, _buf) = make_unicode_string(r"..\sibling.txt");
+        let oa = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: root,
+            ObjectName: &us as *const UNICODE_STRING,
+            Attributes: 0,
+            SecurityDescriptor: std::ptr::null(),
+            SecurityQualityOfService: std::ptr::null(),
+        };
+        let out =
+            object_attributes_path(&oa as *const OBJECT_ATTRIBUTES).expect("path should resolve");
+        assert_eq!(out, r"D:\workspace\checkout\sibling.txt");
+
+        let _ = handle_map::get().unregister(root);
     }
 
     #[test]
@@ -2188,9 +2315,14 @@ mod tests {
 
     /// Build a fake daemon entry for tests.
     fn fake_entry(name: &str, is_dir: bool) -> DirEntryView {
+        fake_entry_with_len(name, is_dir, 0)
+    }
+
+    fn fake_entry_with_len(name: &str, is_dir: bool, len: u64) -> DirEntryView {
         DirEntryView {
             name_utf16: name.encode_utf16().collect(),
             is_dir,
+            len,
         }
     }
 
@@ -2211,8 +2343,27 @@ mod tests {
         h.FileAttributes
     }
 
+    fn end_of_file_at(buf: &[u8], offset: usize) -> i64 {
+        let h = unsafe { &*(buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION_HEADER) };
+        h.EndOfFile
+    }
+
+    fn allocation_size_at(buf: &[u8], offset: usize) -> i64 {
+        let h = unsafe { &*(buf.as_ptr().add(offset) as *const FILE_DIRECTORY_INFORMATION_HEADER) };
+        h.AllocationSize
+    }
+
     fn name_at(buf: &[u8], offset: usize, name_len_bytes: u32) -> String {
-        let name_off = offset + std::mem::size_of::<FILE_DIRECTORY_INFORMATION_HEADER>();
+        name_at_for_class(
+            buf,
+            offset,
+            dir_info_class::FILE_DIRECTORY_INFORMATION,
+            name_len_bytes,
+        )
+    }
+
+    fn name_at_for_class(buf: &[u8], offset: usize, class: u32, name_len_bytes: u32) -> String {
+        let name_off = offset + dir_info_file_name_offset(class).expect("known test class");
         let n = (name_len_bytes as usize) / 2;
         let slice =
             unsafe { std::slice::from_raw_parts(buf.as_ptr().add(name_off) as *const u16, n) };
@@ -2353,6 +2504,95 @@ mod tests {
         assert_eq!(attrs_at(&buf, 0), FILE_ATTRIBUTE_DIRECTORY);
         let off2 = next_offset_at(&buf, 0) as usize;
         assert_eq!(attrs_at(&buf, off2), FILE_ATTRIBUTE_NORMAL);
+    }
+
+    #[test]
+    fn write_dir_entries_to_buffer_sets_file_size_fields() {
+        let entries = vec![fake_entry_with_len("nim.exe", false, 1_048_576)];
+        let mut buf = vec![0u8; 1024];
+        let _ = unsafe {
+            write_dir_entries_to_buffer(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &entries,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect("write should succeed");
+
+        assert_eq!(end_of_file_at(&buf, 0), 1_048_576);
+        assert_eq!(allocation_size_at(&buf, 0), 1_048_576);
+    }
+
+    #[test]
+    fn write_dir_entries_to_buffer_uses_c_file_name_offsets_for_tail_padded_layouts() {
+        let entries = vec![fake_entry_with_len("nim.exe", false, 1_048_576)];
+        let mut full_buf = vec![0u8; 256];
+        let _ = unsafe {
+            write_dir_entries_to_buffer(
+                full_buf.as_mut_ptr(),
+                full_buf.len(),
+                &entries,
+                dir_info_class::FILE_FULL_DIRECTORY_INFORMATION,
+                true,
+            )
+        }
+        .expect("FILE_FULL_DIRECTORY_INFORMATION write should succeed");
+
+        let full =
+            unsafe { &*(full_buf.as_ptr() as *const FILE_FULL_DIRECTORY_INFORMATION_HEADER) };
+        assert_eq!(
+            dir_info_file_name_offset(dir_info_class::FILE_FULL_DIRECTORY_INFORMATION),
+            Some(68)
+        );
+        assert_eq!(
+            std::mem::size_of::<FILE_FULL_DIRECTORY_INFORMATION_HEADER>(),
+            72,
+            "Rust repr(C) includes tail padding that is not part of the Windows variable-name offset"
+        );
+        assert_eq!(
+            name_at_for_class(
+                &full_buf,
+                0,
+                dir_info_class::FILE_FULL_DIRECTORY_INFORMATION,
+                full.FileNameLength,
+            ),
+            "nim.exe"
+        );
+
+        let mut both_buf = vec![0u8; 256];
+        let _ = unsafe {
+            write_dir_entries_to_buffer(
+                both_buf.as_mut_ptr(),
+                both_buf.len(),
+                &entries,
+                dir_info_class::FILE_BOTH_DIRECTORY_INFORMATION,
+                true,
+            )
+        }
+        .expect("FILE_BOTH_DIRECTORY_INFORMATION write should succeed");
+
+        let both =
+            unsafe { &*(both_buf.as_ptr() as *const FILE_BOTH_DIRECTORY_INFORMATION_HEADER) };
+        assert_eq!(
+            dir_info_file_name_offset(dir_info_class::FILE_BOTH_DIRECTORY_INFORMATION),
+            Some(94)
+        );
+        assert_eq!(
+            std::mem::size_of::<FILE_BOTH_DIRECTORY_INFORMATION_HEADER>(),
+            96,
+            "Rust repr(C) includes tail padding that is not part of the Windows variable-name offset"
+        );
+        assert_eq!(
+            name_at_for_class(
+                &both_buf,
+                0,
+                dir_info_class::FILE_BOTH_DIRECTORY_INFORMATION,
+                both.FileNameLength,
+            ),
+            "nim.exe"
+        );
     }
 
     #[test]

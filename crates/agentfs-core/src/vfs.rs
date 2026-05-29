@@ -1900,6 +1900,48 @@ impl FsCore {
         }
     }
 
+    fn interpose_upper_path(&self, path: &Path) -> FsResult<Option<PathBuf>> {
+        if !self.config.interpose.enabled {
+            return Ok(None);
+        }
+
+        let Some(backstore) = &self.backstore else {
+            return Ok(None);
+        };
+
+        let vfs_path = self.effective_vfs_path(path)?;
+        Ok(Some(
+            backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path)),
+        ))
+    }
+
+    fn remove_existing_backstore_entry(path: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    fs::remove_dir(path)
+                } else {
+                    fs::remove_file(path)
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn remove_interpose_upper_file(&self, path: &Path) -> FsResult<()> {
+        let Some(upper_path) = self.interpose_upper_path(path)? else {
+            return Ok(());
+        };
+
+        match fs::symlink_metadata(&upper_path) {
+            Ok(meta) if meta.is_dir() => Err(FsError::IsADirectory),
+            Ok(_) => fs::remove_file(&upper_path).map_err(FsError::Io),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(FsError::Io(e)),
+        }
+    }
+
     /// Internal implementation of path resolution that takes explicit branch_id and user
     /// Resolve a path to a node ID and parent information (read-only)
     fn resolve_path_impl(
@@ -5651,13 +5693,24 @@ impl FsCore {
 
         // 8. If the upper entry already exists, this is a fast path: ensure
         //    eager upperization (clone the shared content if any other
-        //    branch is still sharing it) and return the backstore path.
+        //    branch is still sharing it), materialize metadata-only
+        //    directories, and return the backstore path.
         match self.resolve_path(&pid_struct, path) {
             Ok((node_id, _)) => {
                 if create && excl {
                     return Err(FsError::AlreadyExists);
                 }
-                if write || (flags & platform::O_APPEND) != 0 || (flags & platform::O_TRUNC) != 0 {
+                let is_dir = {
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    matches!(node.kind, NodeKind::Directory { .. })
+                };
+                if is_dir {
+                    std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                } else if write
+                    || (flags & platform::O_APPEND) != 0
+                    || (flags & platform::O_TRUNC) != 0
+                {
                     self.eager_upperize_for_write(node_id)?;
                 }
                 Ok(upper_path)
@@ -7108,17 +7161,27 @@ impl FsCore {
             }
         }
 
-        // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode)
-        // Resolve the path to get the node
-        let (node_id, _) = self.resolve_path(pid, path)?;
+        // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode).
+        // Lower-only directories are valid in lazy overlay mode; `readdir_plus`
+        // already merges lower and upper entries, so don't reject a path just
+        // because it has not been materialized into the VFS tree yet.
+        let node_id = match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => Some(node_id),
+            Err(FsError::NotFound)
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
+        };
 
         // Permission check for read access
-        if self.config.security.enforce_posix_permissions {
+        if self.config.security.enforce_posix_permissions && node_id.is_some() {
             let Some(user) = self.user_for_process(pid) else {
                 return Err(FsError::AccessDenied);
             };
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get(&node_id.expect("checked above")).ok_or(FsError::NotFound)?;
             let allow = self.allowed_for_user(node, &user, true, false, false);
             self.log_permission_event(
                 "opendir",
@@ -7145,7 +7208,7 @@ impl FsCore {
         let handle_id = self.allocate_handle_id();
         let handle = Handle {
             id: handle_id,
-            node_id,
+            node_id: node_id.unwrap_or(NodeId(0)),
             path: self.handle_path_for_events(path),
             kind: HandleType::Directory {
                 position: 0,
@@ -7951,6 +8014,7 @@ impl FsCore {
                     return Err(FsError::IsADirectory);
                 }
                 self.check_dir_permissions(pid, parent_id, Some(&node))?;
+                self.remove_interpose_upper_file(path)?;
 
                 let mut handles = self.handles.lock().unwrap();
                 let has_open_handles = handles.values().any(|h| h.node_id == node_id);
@@ -9520,29 +9584,29 @@ impl FsCore {
         // If using a host filesystem backstore, also rename the physical file.
         // This ensures that fd_open can find the file at its new path.
         if self.config.interpose.enabled {
-            if let (Some(backstore), Some(lower_root)) =
-                (&self.backstore, &self.config.overlay.lower_root)
-            {
-                // Convert full host paths to VFS-relative paths for backstore operations
-                let old_vfs = if let Ok(relative) = old.strip_prefix(lower_root) {
-                    relative
-                } else {
-                    old.strip_prefix("/").unwrap_or(old)
-                };
-                let new_vfs = if let Ok(relative) = new.strip_prefix(lower_root) {
-                    relative
-                } else {
-                    new.strip_prefix("/").unwrap_or(new)
-                };
-
-                let old_upper = backstore.root_path().join(old_vfs);
-                let new_upper = backstore.root_path().join(new_vfs);
-
+            if let (Some(old_upper), Some(new_upper)) = (
+                self.interpose_upper_path(old)?,
+                self.interpose_upper_path(new)?,
+            ) {
                 // Only rename if the old path exists in the backstore
                 if old_upper.exists() {
                     // Ensure parent directory exists
                     if let Some(parent) = new_upper.parent() {
                         let _ = std::fs::create_dir_all(parent);
+                    }
+                    // Windows std::fs::rename does not replace an existing
+                    // destination.  POSIX rename does, and Git's lockfile
+                    // protocol relies on `config.lock -> config` replacing
+                    // the previous config atomically enough for later opens
+                    // to see the new path.
+                    if old_upper != new_upper {
+                        if let Err(e) = Self::remove_existing_backstore_entry(&new_upper) {
+                            tracing::warn!(
+                                "Failed to remove destination backstore file before rename {:?}: {}",
+                                new_upper,
+                                e
+                            );
+                        }
                     }
                     // Rename the physical file
                     if let Err(e) = std::fs::rename(&old_upper, &new_upper) {

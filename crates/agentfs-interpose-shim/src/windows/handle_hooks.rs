@@ -925,7 +925,11 @@ mod tests {
     fn build_rename_info(target: &str, replace: bool) -> (Vec<u8>, u32) {
         let wide: Vec<u16> = target.encode_utf16().collect();
         let name_bytes = wide.len() * 2;
-        let header_size = std::mem::size_of::<FILE_RENAME_INFO_HEADER>();
+        // Match the C struct's actual `FileName` field offset. Rust's
+        // `size_of::<FILE_RENAME_INFO_HEADER>()` includes trailing alignment
+        // padding on x64, but the counted UTF-16 name starts at byte 20.
+        const FIELD_OFFSET_FILENAME: usize = 20;
+        let header_size = FIELD_OFFSET_FILENAME;
         let total = header_size + name_bytes;
         let mut buf = vec![0u8; total];
         unsafe {

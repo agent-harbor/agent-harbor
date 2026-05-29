@@ -1427,6 +1427,7 @@ pub struct FclonefileatResponse {}
 pub struct DirEntry {
     pub name: Vec<u8>,
     pub kind: u8, // 0=file, 1=directory, 2=symlink
+    pub len: u64,
 }
 
 /// Empty struct for queries without parameters
@@ -2922,9 +2923,14 @@ impl FsDirEntry {
 // Helper constructors for directory entries (protocol level)
 impl DirEntry {
     pub fn new(name: String, kind: u8) -> Self {
+        Self::with_len(name, kind, 0)
+    }
+
+    pub fn with_len(name: String, kind: u8, len: u64) -> Self {
         Self {
             name: name.into_bytes(),
             kind,
+            len,
         }
     }
 

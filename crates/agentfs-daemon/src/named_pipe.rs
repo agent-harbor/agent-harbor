@@ -13,10 +13,12 @@ use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
-    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
@@ -25,12 +27,18 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
 
 /// Maximum buffer size for the named pipe (256 KB).
 const PIPE_BUFFER_SIZE: u32 = 256 * 1024;
+const CONNECT_RETRY_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_WAIT_SLICE: Duration = Duration::from_millis(50);
+
+fn is_transient_connect_error(code: u32) -> bool {
+    matches!(code, ERROR_PIPE_BUSY | ERROR_FILE_NOT_FOUND)
+}
 
 /// Synchronous named pipe listener, analogous to `UnixListener`.
 pub struct SyncNamedPipeListener {
@@ -179,24 +187,42 @@ impl SyncNamedPipeStream {
         let wide: Vec<u16> =
             OsStr::new(pipe_name).encode_wide().chain(std::iter::once(0)).collect();
 
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
+        let started = Instant::now();
+        loop {
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                return Ok(Self {
+                    handle: unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) },
+                });
+            }
 
-        Ok(Self {
-            handle: unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) },
-        })
+            let code = unsafe { GetLastError() };
+            if !is_transient_connect_error(code) || started.elapsed() >= CONNECT_RETRY_TIMEOUT {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+
+            let remaining = CONNECT_RETRY_TIMEOUT.saturating_sub(started.elapsed());
+            let wait = remaining.min(CONNECT_WAIT_SLICE);
+            let wait_ms = wait.as_millis().max(1).min(u32::MAX as u128) as u32;
+            let wait_ok = unsafe { WaitNamedPipeW(wide.as_ptr(), wait_ms) };
+
+            // ERROR_FILE_NOT_FOUND means the daemon is between pipe instances
+            // or still starting; WaitNamedPipe cannot wait on a pipe name that
+            // does not currently exist, so add a short cooperative sleep.
+            if wait_ok == 0 && code == ERROR_FILE_NOT_FOUND {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     /// Duplicate the handle so the stream can be used from multiple places.
@@ -297,6 +323,113 @@ impl Write for SyncNamedPipeStream {
             Err(io::Error::last_os_error())
         } else {
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_pipe_name(test_name: &str) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        format!(
+            r"\\.\pipe\agentfs-{test_name}-{}-{nanos}",
+            std::process::id()
+        )
+    }
+
+    fn test_log(test_name: &str) -> (PathBuf, File) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agentfs-{test_name}-{}-{nanos}.log",
+            std::process::id()
+        ));
+        let file = File::create(&path).expect("create test log");
+        (path, file)
+    }
+
+    #[test]
+    fn connect_retries_during_concurrent_client_burst() {
+        const CLIENTS: usize = 16;
+        let (log_path, mut log) = test_log("named-pipe-connect-burst");
+        let pipe_name = unique_pipe_name("named-pipe-connect-burst");
+        writeln!(log, "pipe={pipe_name} clients={CLIENTS}").expect("write test log");
+
+        let listener = SyncNamedPipeListener::bind(&pipe_name).unwrap_or_else(|err| {
+            panic!(
+                "failed to bind named pipe for retry regression: {err}; log={}",
+                log_path.display()
+            )
+        });
+
+        let server = thread::spawn(move || -> Result<(), String> {
+            let mut streams = Vec::with_capacity(CLIENTS);
+            for idx in 0..CLIENTS {
+                let stream = listener.accept_one().map_err(|err| format!("accept {idx}: {err}"))?;
+                streams.push(stream);
+            }
+            Ok(())
+        });
+
+        let barrier = Arc::new(Barrier::new(CLIENTS + 1));
+        let mut clients = Vec::with_capacity(CLIENTS);
+        for idx in 0..CLIENTS {
+            let pipe_name = pipe_name.clone();
+            let barrier = Arc::clone(&barrier);
+            clients.push(thread::spawn(move || -> Result<(), String> {
+                barrier.wait();
+                let stream = SyncNamedPipeStream::connect(&pipe_name)
+                    .map_err(|err| format!("client {idx}: {err}"))?;
+                std::thread::sleep(Duration::from_millis(25));
+                drop(stream);
+                Ok(())
+            }));
+        }
+
+        barrier.wait();
+        let mut errors = Vec::new();
+        for client in clients {
+            match client.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => errors.push(err),
+                Err(_) => errors.push("client thread panicked".to_string()),
+            }
+        }
+
+        // If a regression makes some burst clients lose the single pending
+        // pipe-instance race, unblock the server accept loop so the test can
+        // report the actual client failures instead of hanging.
+        for _ in 0..errors.len() {
+            let _ = SyncNamedPipeStream::connect(&pipe_name);
+        }
+
+        match server.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => errors.push(err),
+            Err(_) => errors.push("server thread panicked".to_string()),
+        }
+
+        if !errors.is_empty() {
+            writeln!(log, "errors={errors:?}").expect("write test log");
+            log.flush().expect("flush test log");
+            let size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            panic!(
+                "concurrent named-pipe clients should all connect after retry; log={} size={} errors={errors:?}",
+                log_path.display(),
+                size
+            );
         }
     }
 }

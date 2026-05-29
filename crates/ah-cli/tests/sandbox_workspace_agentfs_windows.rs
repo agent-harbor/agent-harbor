@@ -48,6 +48,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Path to the `ah.exe` integration tests should drive. Cargo populates
 /// `CARGO_BIN_EXE_ah` automatically for integration tests in the
@@ -100,6 +101,56 @@ fn fresh_git_workspace() -> tempfile::TempDir {
         .current_dir(dir.path())
         .status();
     dir
+}
+
+fn fresh_committed_git_repo() -> tempfile::TempDir {
+    let dir = fresh_git_workspace();
+    std::fs::write(dir.path().join("README.md"), "agentfs clone source\n")
+        .expect("write source README");
+
+    let add_status = Command::new("git")
+        .args(["add", "README.md"])
+        .current_dir(dir.path())
+        .status()
+        .expect("git add");
+    assert!(add_status.success(), "git add failed");
+
+    let commit_status = Command::new("git")
+        .args(["commit", "--quiet", "-m", "initial"])
+        .current_dir(dir.path())
+        .status()
+        .expect("git commit");
+    assert!(commit_status.success(), "git commit failed");
+
+    dir
+}
+
+fn path_for_bash(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn bash_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn write_sandbox_capture_log(test_name: &str, stdout: &str, stderr: &str) -> PathBuf {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "ah-cli-agentfs-{test_name}-{}-{unique}.log",
+        std::process::id()
+    ));
+    let mut file = std::fs::File::create(&path).unwrap_or_else(|err| {
+        panic!(
+            "failed to create sandbox capture log {}: {err}",
+            path.display()
+        )
+    });
+    use std::io::Write as _;
+    writeln!(file, "=== stdout ({} bytes) ===", stdout.len()).expect("write stdout header");
+    file.write_all(stdout.as_bytes()).expect("write stdout");
+    writeln!(file, "\n=== stderr ({} bytes) ===", stderr.len()).expect("write stderr header");
+    file.write_all(stderr.as_bytes()).expect("write stderr");
+    path
 }
 
 /// Run `ah agent sandbox --fs-snapshots <provider> -- bash -c '<cmd>'` and
@@ -185,6 +236,199 @@ fn assert_sandbox_does_not_leak(provider: &str) {
 #[test]
 fn windows_sandbox_agentfs_interpose_does_not_leak_writes() {
     assert_sandbox_does_not_leak("agentfs-interpose");
+}
+
+/// Regression for Git-for-Windows clone setup under interpose mode.
+///
+/// Git creates parts of a fresh `.git` directory through msvcrt.dll CRT calls
+/// rather than the Win32 APIs covered by `CreateDirectoryW`. In particular,
+/// `.git/refs` can be created through `_wmkdir`; if that bypasses AgentFS, the
+/// directory exists only in the physical backstore and the daemon later reports
+/// `clone_dst/.git/refs: No such file or directory`.
+#[test]
+fn windows_sandbox_agentfs_interpose_git_clone_creates_refs_directory() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        tracing::warn!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let source = fresh_committed_git_repo();
+    let source_bash = bash_single_quote(&path_for_bash(source.path()));
+    let bash_cmd = format!(
+        "set -euo pipefail\n\
+         git clone --quiet {source_bash} clone_dst\n\
+         test -d clone_dst/.git/refs\n\
+         git -C clone_dst rev-parse --verify HEAD >/dev/null\n\
+         echo CLONE_OK"
+    );
+
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        workspace.path(),
+        "agentfs-interpose",
+        &bash_cmd,
+        &control_path,
+    );
+    let log_path = write_sandbox_capture_log("git_clone_refs", &stdout, &stderr);
+    let log_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+
+    assert_eq!(
+        rc,
+        0,
+        "ah agent sandbox git-clone regression exited non-zero ({rc}). \
+         Full capture: {} ({} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+        log_size
+    );
+    assert!(
+        stdout.contains("CLONE_OK"),
+        "sandboxed git clone did not complete its refs-directory probe. \
+         Full capture: {} ({} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+        log_size
+    );
+    assert!(
+        !workspace.path().join("clone_dst").exists(),
+        "ISOLATION VIOLATION: sandboxed git clone leaked clone_dst to the host workspace. \
+         Full capture: {} ({} bytes).\nstderr:\n{stderr}",
+        log_path.display(),
+        log_size
+    );
+}
+
+/// Regression for Git-for-Windows clone into an existing empty destination.
+///
+/// `git submodule update --init` can pre-create the working tree directory and
+/// then delegate to `git clone`. Git's emptiness check expects Win32 wildcard
+/// enumeration to return the synthetic "." and ".." entries for an empty
+/// directory; if AgentFS reports `ERROR_FILE_NOT_FOUND` instead, clone aborts
+/// with "already exists and is not an empty directory".
+#[test]
+fn windows_sandbox_agentfs_interpose_git_clone_existing_empty_directory() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        tracing::warn!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let source = fresh_committed_git_repo();
+    let source_bash = bash_single_quote(&path_for_bash(source.path()));
+    let bash_cmd = format!(
+        "set -euo pipefail\n\
+         mkdir clone_dst\n\
+         git clone --quiet {source_bash} clone_dst\n\
+         test -d clone_dst/.git/refs\n\
+         git -C clone_dst rev-parse --verify HEAD >/dev/null\n\
+         echo EXISTING_EMPTY_CLONE_OK"
+    );
+
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        workspace.path(),
+        "agentfs-interpose",
+        &bash_cmd,
+        &control_path,
+    );
+    let log_path = write_sandbox_capture_log("git_clone_existing_empty", &stdout, &stderr);
+    let log_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+
+    assert_eq!(
+        rc,
+        0,
+        "ah agent sandbox existing-empty git-clone regression exited non-zero ({rc}). \
+         Full capture: {} ({} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+        log_size
+    );
+    assert!(
+        stdout.contains("EXISTING_EMPTY_CLONE_OK"),
+        "sandboxed git clone did not complete its existing-empty-destination probe. \
+         Full capture: {} ({} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+        log_size
+    );
+    assert!(
+        !workspace.path().join("clone_dst").exists(),
+        "ISOLATION VIOLATION: sandboxed git clone leaked clone_dst to the host workspace. \
+         Full capture: {} ({} bytes).\nstderr:\n{stderr}",
+        log_path.display(),
+        log_size
+    );
+}
+
+/// Regression for MSYS2/Cygwin `rm` after executing a workspace `.exe`.
+///
+/// Coreutils `rm` opens each target with DELETE access and marks the handle
+/// delete-on-close through `NtSetInformationFile(FileDispositionInformation)`.
+/// The daemon-proxied backstore handle must include DELETE rights, and the
+/// shim must remove overlay metadata after the kernel's last close releases
+/// the physical file. The extensionless `bench_smoke` argument deliberately
+/// exercises MSYS's `.exe` suffix resolution before the explicit
+/// `bench_smoke.exe` cleanup path.
+#[test]
+fn windows_sandbox_agentfs_interpose_rm_after_executing_exe() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        tracing::warn!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let bash_cmd = "set -euo pipefail\n\
+         echo smoke > bench_smoke.nim\n\
+         cp /c/Windows/System32/cmd.exe bench_smoke.exe\n\
+         MSYS2_ARG_CONV_EXCL='*' ./bench_smoke.exe /c exit 0\n\
+         rm -f bench_smoke.nim bench_smoke bench_smoke.exe\n\
+         test ! -e bench_smoke.nim\n\
+         test ! -e bench_smoke\n\
+         test ! -e bench_smoke.exe\n\
+         echo DELETE_AFTER_EXEC_OK";
+
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        workspace.path(),
+        "agentfs-interpose",
+        bash_cmd,
+        &control_path,
+    );
+    let log_path = write_sandbox_capture_log("rm_after_executing_exe", &stdout, &stderr);
+    let log_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+
+    assert_eq!(
+        rc,
+        0,
+        "ah agent sandbox executable-delete regression exited non-zero ({rc}). \
+         Full capture: {} ({} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+        log_size
+    );
+    assert!(
+        stdout.contains("DELETE_AFTER_EXEC_OK"),
+        "sandboxed executable-delete regression did not complete its probe. \
+         Full capture: {} ({} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+        log_size
+    );
+    assert!(
+        !workspace.path().join("bench_smoke.nim").exists()
+            && !workspace.path().join("bench_smoke.exe").exists(),
+        "ISOLATION VIOLATION: sandboxed cleanup leaked bench_smoke files to the host workspace. \
+         Full capture: {} ({} bytes).\nstderr:\n{stderr}",
+        log_path.display(),
+        log_size
+    );
 }
 
 /// `--fs-snapshots agentfs` (auto-pick the platform mode — Fuse/WinFsp
@@ -551,6 +795,7 @@ const NON_FS_ISOLATION_INJECT_TESTS: &[&str] = &[
     // `e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink`
     // which depends on this propagation working.
     "agentfs_shim_propagates_injection_to_grandchildren",
+    "agentfs_shim_is_silent_when_log_env_is_absent",
     "no_shim_load_when_not_injected",
 ];
 
@@ -1921,11 +2166,11 @@ fn e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts() {
 ///      MUST NOT have unlinked yet.
 ///   6. Read 1 byte through B AGAIN — must still succeed.
 ///   7. `CloseHandle(B)` — refcount drops to 0; the shim issues
-///      `Request::Unlink` at this point, BEFORE the kernel releases
-///      the backing-store HANDLE.
-///   8. After the sandbox exits, the host-side workspace dir MUST
-///      NOT contain the target file (the daemon's Unlink propagated
-///      through the overlay).
+///      `Request::Unlink` after the kernel releases the backing-store
+///      HANDLE.
+///   8. The probe stats the path inside the sandbox and must see
+///      NotFound, while the host-side lower file remains intact after
+///      the sandbox exits.
 ///
 /// Pre-M3.9 the unlink was issued eagerly at step 3.  In that
 /// scheme, the daemon's overlay would mark the file deleted BEFORE
@@ -1992,6 +2237,7 @@ fn e2e_windows_sandbox_interpose_deferred_delete_on_close() {
         "CLOSED_A",
         "READ_B_AFTER_CLOSE_A=",
         "CLOSED_B",
+        "STAT_AFTER_CLOSE_NOT_FOUND",
         "DONE",
     ];
     for needle in &must_contain {
@@ -2002,14 +2248,14 @@ fn e2e_windows_sandbox_interpose_deferred_delete_on_close() {
         );
     }
 
-    // Critical invariant: after both HANDLEs are closed, the file
-    // is gone from the host workspace.  This is the daemon-side
-    // Unlink that the M3.9 close-site hook issues.
+    // Isolation invariant: the probe verified the file is gone inside the
+    // sandbox after last-close, but the lower host workspace must still
+    // retain its original file once the overlay branch is discarded.
     let host_after = ws_path.join(&target_name);
     assert!(
-        !host_after.exists(),
-        "M3.9 deferred-delete probe: target file `{}` should have been deleted by the \
-         deferred Request::Unlink at last-handle-close, but it still exists on the host.\n\
+        host_after.exists(),
+        "M3.9 deferred-delete probe: target file `{}` should remain on the host lower layer \
+         after the sandboxed delete is represented as an overlay whiteout.\n\
          stdout:\n{stdout}\nstderr:\n{stderr}",
         host_after.display(),
     );

@@ -59,8 +59,11 @@
 
 use std::ffi::CString;
 use std::os::raw::c_void;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
+use agentfs_proto::{Request, Response};
 use windows_sys::Win32::Foundation::HANDLE;
 
 use super::log::{Outcome, log_hook_str};
@@ -161,6 +164,13 @@ unsafe extern "system" {
 /// When `None`, the shim couldn't determine its own DLL path (very
 /// unusual) and child propagation falls through to `call_next!`.
 static PAYLOAD_DLLS: OnceLock<Option<Vec<CString>>> = OnceLock::new();
+static MATERIALIZED_EXEC_COUNTER: AtomicU64 = AtomicU64::new(0);
+static SEARCH_PATH_MATERIALIZED_EXECUTABLES: OnceLock<
+    Mutex<Vec<RememberedMaterializedExecutable>>,
+> = OnceLock::new();
+const MATERIALIZED_ORIGINAL_EXE_ENV: &str = "AGENTFS_INTERPOSE_ORIGINAL_EXE";
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 fn payload_dlls() -> &'static Option<Vec<CString>> {
     PAYLOAD_DLLS.get_or_init(load_payload_dlls)
@@ -303,9 +313,913 @@ unsafe fn read_lpwstr_lossy(p: *mut u16) -> Option<String> {
     unsafe { read_lpcwstr_lossy(p as *const u16) }
 }
 
+unsafe fn read_cstr_lossy(p: *const i8) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while unsafe { *p.add(len) } != 0 {
+        len += 1;
+        if len > 32_768 {
+            break;
+        }
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLastError() -> u32;
+    fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
+    fn SetLastError(dwErrCode: u32);
+}
+
+fn win32_current_directory_string() -> Option<String> {
+    let needed = unsafe { GetCurrentDirectoryW(0, std::ptr::null_mut()) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let len = unsafe { GetCurrentDirectoryW(needed, buf.as_mut_ptr()) };
+    if len == 0 || len >= needed {
+        return None;
+    }
+    buf.truncate(len as usize);
+    String::from_utf16(&buf).ok()
+}
+
+fn wide_nul_from_string(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn shell_pwd_to_windows_path(path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(path.replace('/', "\\"));
+    }
+
+    if let Some(rest) = path.strip_prefix("//") {
+        return Some(format!(r"\\{}", rest.replace('/', "\\")));
+    }
+
+    if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() {
+        if bytes.len() == 2 || bytes[2] == b'/' {
+            let drive = bytes[1].to_ascii_uppercase() as char;
+            let rest = if bytes.len() > 3 { &path[3..] } else { "" };
+            return if rest.is_empty() {
+                Some(format!(r"{drive}:\"))
+            } else {
+                Some(format!(r"{drive}:\{}", rest.replace('/', "\\")))
+            };
+        }
+    }
+
+    if let Some(rest) = path.strip_prefix("/cygdrive/") {
+        let mut parts = rest.splitn(2, '/');
+        let drive = parts.next()?;
+        let drive_byte = drive.as_bytes().first().copied()?;
+        if drive.len() == 1 && drive_byte.is_ascii_alphabetic() {
+            let drive = drive_byte.to_ascii_uppercase() as char;
+            let rest = parts.next().unwrap_or("");
+            return if rest.is_empty() {
+                Some(format!(r"{drive}:\"))
+            } else {
+                Some(format!(r"{drive}:\{}", rest.replace('/', "\\")))
+            };
+        }
+    }
+
+    None
+}
+
+fn logical_current_directory_from_pwd() -> Option<String> {
+    let pwd = std::env::var("PWD").ok()?;
+    let cwd = shell_pwd_to_windows_path(&pwd)?;
+    super::workspace_absolute(&cwd)
+}
+
+fn materialized_process_current_directory_string() -> Option<String> {
+    // MSYS2/Cygwin can spawn native PE images while their Win32 CWD points at
+    // a temp/helper directory; PWD is the shell's logical directory and is the
+    // one relative probes in the child must observe.
+    logical_current_directory_from_pwd().or_else(win32_current_directory_string)
+}
+
+fn inherited_logical_current_directory(
+    explicit_current_directory: Option<&str>,
+    prefer_pwd_for_null: bool,
+) -> Option<String> {
+    if let Some(explicit) = explicit_current_directory.filter(|cwd| !cwd.trim().is_empty()) {
+        if let Some(logical) = super::workspace_absolute(explicit) {
+            return Some(logical);
+        }
+    }
+
+    if let Ok(logical) = std::env::var(super::ENV_INTERPOSE_LOGICAL_CWD) {
+        if let Some(logical) = super::workspace_absolute(&logical) {
+            return Some(logical);
+        }
+    }
+
+    if prefer_pwd_for_null {
+        logical_current_directory_from_pwd().or_else(|| {
+            win32_current_directory_string().and_then(|cwd| super::workspace_absolute(&cwd))
+        })
+    } else {
+        win32_current_directory_string()
+            .and_then(|cwd| super::workspace_absolute(&cwd))
+            .or_else(logical_current_directory_from_pwd)
+    }
+}
+
+fn backstore_current_directory_for_child(logical_cwd: &str) -> Option<String> {
+    let physical = super::workspace_to_backstore_path(logical_cwd)?;
+    if physical.eq_ignore_ascii_case(logical_cwd) {
+        return None;
+    }
+
+    let workspace_root = std::env::var("AGENTFS_INTERPOSE_WORKDIR").ok()?;
+    if logical_cwd
+        .trim_end_matches(|ch| ch == '\\' || ch == '/')
+        .eq_ignore_ascii_case(workspace_root.trim_end_matches(|ch| ch == '\\' || ch == '/'))
+    {
+        return None;
+    }
+
+    if let Err(err) = std::fs::create_dir_all(&physical) {
+        if super::log::is_enabled() {
+            eprintln!(
+                "[agentfs-interpose-shim] failed to create backstore cwd {physical:?}: {err}"
+            );
+        }
+        return None;
+    }
+    Some(physical)
+}
+
+fn materialized_process_current_directory_wide_nul() -> Option<Vec<u16>> {
+    materialized_process_current_directory_string().map(|cwd| wide_nul_from_string(&cwd))
+}
+
+fn materialized_process_current_directory_cstring() -> Option<CString> {
+    CString::new(materialized_process_current_directory_string()?).ok()
+}
+
+fn materialized_original_exe_from_env() -> Option<String> {
+    let path = std::env::var(MATERIALIZED_ORIGINAL_EXE_ENV).ok()?;
+    if path.trim().is_empty() {
+        return None;
+    }
+    super::workspace_absolute(&path)
+}
+
+fn write_wide_result_to_buffer(value: &str, output: *mut u16, capacity: u32) -> u32 {
+    if output.is_null() || capacity == 0 {
+        unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
+        return 0;
+    }
+
+    let wide: Vec<u16> = value.encode_utf16().collect();
+    let capacity = capacity as usize;
+    if wide.len() >= capacity {
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), output, capacity);
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        }
+        capacity as u32
+    } else {
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), output, wide.len());
+            *output.add(wide.len()) = 0;
+        }
+        wide.len() as u32
+    }
+}
+
+fn write_ansi_result_to_buffer(value: &str, output: *mut i8, capacity: u32) -> u32 {
+    if output.is_null() || capacity == 0 {
+        unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
+        return 0;
+    }
+
+    let bytes = value.as_bytes();
+    let capacity = capacity as usize;
+    if bytes.len() >= capacity {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const i8, output, capacity);
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        }
+        capacity as u32
+    } else {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const i8, output, bytes.len());
+            *output.add(bytes.len()) = 0;
+        }
+        bytes.len() as u32
+    }
+}
+
+fn wide_file_part_offset(value: &str) -> usize {
+    let wide: Vec<u16> = value.encode_utf16().collect();
+    wide.iter()
+        .rposition(|ch| *ch == b'\\' as u16 || *ch == b'/' as u16)
+        .map(|idx| idx + 1)
+        .unwrap_or(0)
+}
+
+fn ansi_file_part_offset(value: &str) -> usize {
+    value
+        .as_bytes()
+        .iter()
+        .rposition(|ch| *ch == b'\\' || *ch == b'/')
+        .map(|idx| idx + 1)
+        .unwrap_or(0)
+}
+
+fn write_search_path_wide_result_to_buffer(
+    value: &str,
+    output: *mut u16,
+    capacity: u32,
+    file_part: *mut *mut u16,
+) -> u32 {
+    let wide: Vec<u16> = value.encode_utf16().collect();
+    let required = wide.len().saturating_add(1);
+    let capacity = capacity as usize;
+
+    if output.is_null() || capacity < required {
+        unsafe {
+            if !file_part.is_null() {
+                *file_part = std::ptr::null_mut();
+            }
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        }
+        return required as u32;
+    }
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), output, wide.len());
+        *output.add(wide.len()) = 0;
+        if !file_part.is_null() {
+            *file_part = output.add(wide_file_part_offset(value));
+        }
+    }
+    wide.len() as u32
+}
+
+fn write_search_path_ansi_result_to_buffer(
+    value: &str,
+    output: *mut i8,
+    capacity: u32,
+    file_part: *mut *mut i8,
+) -> u32 {
+    let bytes = value.as_bytes();
+    let required = bytes.len().saturating_add(1);
+    let capacity = capacity as usize;
+
+    if output.is_null() || capacity < required {
+        unsafe {
+            if !file_part.is_null() {
+                *file_part = std::ptr::null_mut();
+            }
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        }
+        return required as u32;
+    }
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const i8, output, bytes.len());
+        *output.add(bytes.len()) = 0;
+        if !file_part.is_null() {
+            *file_part = output.add(ansi_file_part_offset(value));
+        }
+    }
+    bytes.len() as u32
+}
+
+fn should_inject_current_directory(
+    materialized_app: bool,
+    current_directory_is_null: bool,
+) -> bool {
+    materialized_app && current_directory_is_null
+}
+
+fn send_daemon_request(request: Request) -> Option<Result<Response, String>> {
+    if !super::ensure_connected() {
+        return None;
+    }
+    let conn = super::connection()?;
+    let result = conn.lock().unwrap().send_request(request);
+    Some(result)
+}
+
+fn is_absolute_or_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('\\')
+        || path.starts_with('/')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+fn extract_executable_token(command_line: &str) -> Option<String> {
+    let trimmed = command_line.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let token = &rest[..end];
+        if token.is_empty() {
+            None
+        } else {
+            Some(token.to_string())
+        }
+    } else {
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let token = &trimmed[..end];
+        if token.is_empty() {
+            None
+        } else {
+            Some(token.to_string())
+        }
+    }
+}
+
+fn executable_candidate(
+    application_name: Option<&str>,
+    command_line: Option<&str>,
+) -> Option<String> {
+    application_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| command_line.and_then(extract_executable_token))
+}
+
+fn resolve_process_path(candidate: &str, current_directory: Option<&str>) -> Option<String> {
+    let candidate = candidate.trim();
+    if candidate.is_empty() {
+        return None;
+    }
+
+    let candidate_path = Path::new(candidate);
+    if is_absolute_or_drive_path(candidate) {
+        Some(candidate.to_string())
+    } else if let Some(cwd) = current_directory.filter(|s| !s.is_empty()) {
+        Some(PathBuf::from(cwd).join(candidate_path).to_string_lossy().to_string())
+    } else {
+        super::canonicalize_for_daemon(candidate)
+    }
+}
+
+fn resolve_executable_path(candidate: &str, current_directory: Option<&str>) -> Option<String> {
+    let resolved = resolve_process_path(candidate, current_directory)?;
+    super::workspace_absolute(&resolved)
+}
+
+fn resolve_executable_candidate(
+    application_name: Option<&str>,
+    command_line: Option<&str>,
+    current_directory: Option<&str>,
+) -> Option<String> {
+    let candidate = executable_candidate(application_name, command_line)?;
+    resolve_executable_path(&candidate, current_directory)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExecutableMaterializationCandidate {
+    path: String,
+    force_exe_suffix: bool,
+    require_pe_magic: bool,
+}
+
+fn has_exe_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false)
+}
+
+fn has_any_extension(path: &str) -> bool {
+    Path::new(path).extension().is_some()
+}
+
+fn executable_materialization_candidates(path: &str) -> Vec<ExecutableMaterializationCandidate> {
+    if has_exe_extension(path) {
+        return vec![ExecutableMaterializationCandidate {
+            path: path.to_string(),
+            force_exe_suffix: false,
+            require_pe_magic: false,
+        }];
+    }
+
+    if has_any_extension(path) {
+        return Vec::new();
+    }
+
+    vec![
+        ExecutableMaterializationCandidate {
+            path: path.to_string(),
+            force_exe_suffix: true,
+            require_pe_magic: true,
+        },
+        ExecutableMaterializationCandidate {
+            path: format!("{path}.exe"),
+            force_exe_suffix: false,
+            require_pe_magic: false,
+        },
+    ]
+}
+
+fn materialized_exec_path(original_path: &str, force_exe_suffix: bool) -> Result<PathBuf, String> {
+    let mut base = Path::new(original_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("agentfs-exec.exe")
+        .to_string();
+    if force_exe_suffix && !has_exe_extension(&base) {
+        base.push_str(".exe");
+    }
+
+    materialized_exec_path_for_base(&base, materialization_temp_roots())
+}
+
+fn materialized_exec_path_for_base(
+    base: &str,
+    temp_roots: impl IntoIterator<Item = PathBuf>,
+) -> Result<PathBuf, String> {
+    let mut errors = Vec::new();
+    for temp_root in temp_roots {
+        let dir = temp_root.join(format!("agentfs-interpose-exec-{}", std::process::id()));
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => {
+                let seq = MATERIALIZED_EXEC_COUNTER.fetch_add(1, Ordering::Relaxed);
+                return Ok(dir.join(format!("{seq}-{base}")));
+            }
+            Err(err) => errors.push(format!("{}: {}", dir.display(), err)),
+        }
+    }
+
+    Err(format!(
+        "failed to create materialization dir in any temp root: {}",
+        errors.join("; ")
+    ))
+}
+
+fn materialization_temp_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    push_unique_path(&mut roots, std::env::temp_dir());
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        push_unique_path(&mut roots, PathBuf::from(local_app_data).join("Temp"));
+    }
+    if let Some(local_app_data_temp) = known_local_app_data_temp_root() {
+        push_unique_path(&mut roots, local_app_data_temp);
+    }
+    if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+        push_unique_path(
+            &mut roots,
+            PathBuf::from(user_profile).join("AppData").join("Local").join("Temp"),
+        );
+    }
+    roots
+}
+
+fn known_local_app_data_temp_root() -> Option<PathBuf> {
+    // `std::env::temp_dir()` can degrade to `C:\Windows` when MSYS2
+    // children strip TEMP/TMP from the environment.  The Known Folder
+    // API gives us the user's local app-data directory without relying
+    // on those environment variables.
+    const FOLDERID_LOCAL_APP_DATA: DetoursGuid = DetoursGuid {
+        data1: 0xf1b32785,
+        data2: 0x6fba,
+        data3: 0x4fcf,
+        data4: [0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91],
+    };
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const DetoursGuid,
+            dwFlags: u32,
+            hToken: HANDLE,
+            ppszPath: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *const c_void);
+    }
+
+    let mut raw_path: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_LOCAL_APP_DATA,
+            0,
+            std::ptr::null_mut(),
+            &mut raw_path,
+        )
+    };
+    if hr != 0 || raw_path.is_null() {
+        return None;
+    }
+
+    let path = unsafe { read_lpcwstr_lossy(raw_path as *const u16) }
+        .map(|path| PathBuf::from(path).join("Temp"));
+    unsafe { CoTaskMemFree(raw_path as *const c_void) };
+    path
+}
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    let normalized = candidate.to_string_lossy().replace('/', "\\").to_lowercase();
+    if !paths
+        .iter()
+        .any(|path| path.to_string_lossy().replace('/', "\\").to_lowercase() == normalized)
+    {
+        paths.push(candidate);
+    }
+}
+
+fn materialize_candidate(
+    candidate: &ExecutableMaterializationCandidate,
+) -> Result<PathBuf, String> {
+    let request = Request::fd_open(candidate.path.clone(), 0, 0o755);
+    let response =
+        send_daemon_request(request).ok_or_else(|| "daemon connection unavailable".to_string())?;
+    let handle = match response {
+        Ok(Response::FdOpenWindows(resp)) => resp.handle as usize as HANDLE,
+        Ok(Response::Error(err)) => {
+            let message = String::from_utf8_lossy(&err.error);
+            return Err(format!(
+                "daemon returned error code={:?} message={}",
+                err.code, message
+            ));
+        }
+        Ok(other) => return Err(format!("unexpected daemon response: {other:?}")),
+        Err(err) => return Err(err),
+    };
+
+    let copy_result = (|| -> std::io::Result<PathBuf> {
+        use std::io::{Read as _, Write as _};
+        use std::os::windows::io::FromRawHandle as _;
+
+        let mut input = unsafe { std::fs::File::from_raw_handle(handle as *mut c_void) };
+        let out_path = materialized_exec_path(&candidate.path, candidate.force_exe_suffix)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
+        let mut output = std::fs::File::create(&out_path)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut prefix = Vec::with_capacity(2);
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if candidate.require_pe_magic && prefix.len() < 2 {
+                let needed = 2 - prefix.len();
+                prefix.extend_from_slice(&buf[..n.min(needed)]);
+            }
+            output.write_all(&buf[..n])?;
+        }
+        if candidate.require_pe_magic && prefix.as_slice() != b"MZ" {
+            drop(output);
+            let _ = std::fs::remove_file(&out_path);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "extensionless executable candidate is not a PE image",
+            ));
+        }
+        output.flush()?;
+        Ok(out_path)
+    })();
+
+    copy_result.map_err(|err| err.to_string())
+}
+
+#[derive(Debug, Clone)]
+struct MaterializedExecutable {
+    original_path: String,
+    materialized_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct RememberedMaterializedExecutable {
+    normalized_materialized_path: String,
+    original_path: String,
+}
+
+fn normalized_materialized_lookup_path(path: &str) -> String {
+    super::canonicalize_for_daemon(path)
+        .unwrap_or_else(|| path.to_string())
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+fn remembered_search_path_materializations() -> &'static Mutex<Vec<RememberedMaterializedExecutable>>
+{
+    SEARCH_PATH_MATERIALIZED_EXECUTABLES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn remember_search_path_materialization(materialized: &MaterializedExecutable) {
+    let entry = RememberedMaterializedExecutable {
+        normalized_materialized_path: normalized_materialized_lookup_path(
+            &materialized.materialized_path.to_string_lossy(),
+        ),
+        original_path: materialized.original_path.clone(),
+    };
+    if let Ok(mut entries) = remembered_search_path_materializations().lock() {
+        entries.push(entry);
+    }
+}
+
+fn remembered_search_path_original(
+    candidate: &str,
+    current_directory: Option<&str>,
+) -> Option<String> {
+    let resolved = resolve_process_path(candidate, current_directory)?;
+    let normalized = normalized_materialized_lookup_path(&resolved);
+    let entries = remembered_search_path_materializations().lock().ok()?;
+    entries
+        .iter()
+        .rev()
+        .find(|entry| entry.normalized_materialized_path == normalized)
+        .map(|entry| entry.original_path.clone())
+}
+
+fn materialize_workspace_executable(original_path: &str) -> Option<MaterializedExecutable> {
+    let candidates = executable_materialization_candidates(original_path);
+    if candidates.is_empty() {
+        return None;
+    }
+
+    for candidate in &candidates {
+        match materialize_candidate(candidate) {
+            Ok(out_path) => {
+                log_hook_str(
+                    "CreateProcess",
+                    Some(&candidate.path),
+                    Some(&out_path.to_string_lossy()),
+                    "ExecMaterialize",
+                    Outcome::Ok,
+                );
+                return Some(MaterializedExecutable {
+                    original_path: candidate.path.clone(),
+                    materialized_path: out_path,
+                });
+            }
+            Err(err) => {
+                if super::log_enabled() {
+                    eprintln!(
+                        "[agentfs-interpose-shim] ExecMaterialize failed path={} error={}",
+                        candidate.path, err
+                    );
+                }
+                log_hook_str(
+                    "CreateProcess",
+                    Some(&candidate.path),
+                    None,
+                    "ExecMaterialize",
+                    Outcome::Error(1),
+                );
+                continue;
+            }
+        }
+    }
+
+    log_hook_str(
+        "CreateProcess",
+        Some(original_path),
+        None,
+        "ExecMaterialize",
+        Outcome::Error(1),
+    );
+    None
+}
+
+struct MaterializedExecutableW {
+    original_path: String,
+    application_name: Vec<u16>,
+}
+
+fn maybe_materialize_executable_w(
+    application_name: Option<&str>,
+    command_line: Option<&str>,
+    current_directory: Option<&str>,
+) -> Option<MaterializedExecutableW> {
+    if let Some(candidate) = executable_candidate(application_name, command_line) {
+        if let Some(original_path) = remembered_search_path_original(&candidate, current_directory)
+        {
+            let resolved_materialized = resolve_process_path(&candidate, current_directory)?;
+            use std::os::windows::ffi::OsStrExt as _;
+            return Some(MaterializedExecutableW {
+                original_path,
+                application_name: Path::new(&resolved_materialized)
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect(),
+            });
+        }
+    }
+
+    let workspace_exe =
+        resolve_executable_candidate(application_name, command_line, current_directory)?;
+    let materialized = materialize_workspace_executable(&workspace_exe)?;
+    use std::os::windows::ffi::OsStrExt as _;
+    Some(MaterializedExecutableW {
+        original_path: materialized.original_path,
+        application_name: materialized
+            .materialized_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect(),
+    })
+}
+
+struct MaterializedExecutableA {
+    application_name: CString,
+}
+
+fn maybe_materialize_executable_a(
+    application_name: Option<&str>,
+    command_line: Option<&str>,
+    current_directory: Option<&str>,
+) -> Option<MaterializedExecutableA> {
+    if let Some(candidate) = executable_candidate(application_name, command_line) {
+        if remembered_search_path_original(&candidate, current_directory).is_some() {
+            let resolved_materialized = resolve_process_path(&candidate, current_directory)?;
+            return Some(MaterializedExecutableA {
+                application_name: CString::new(resolved_materialized.as_bytes()).ok()?,
+            });
+        }
+    }
+
+    let workspace_exe =
+        resolve_executable_candidate(application_name, command_line, current_directory)?;
+    let materialized = materialize_workspace_executable(&workspace_exe)?;
+    Some(MaterializedExecutableA {
+        application_name: CString::new(materialized.materialized_path.to_string_lossy().as_bytes())
+            .ok()?,
+    })
+}
+
+fn path_has_directory_component(path: &str) -> bool {
+    is_absolute_or_drive_path(path) || path.contains('\\') || path.contains('/')
+}
+
+fn search_path_file_name_variants(file_name: &str, extension: Option<&str>) -> Vec<String> {
+    let file_name = file_name.trim();
+    if file_name.is_empty() {
+        return Vec::new();
+    }
+
+    if has_any_extension(file_name) {
+        return vec![file_name.to_string()];
+    }
+
+    match extension.map(str::trim).filter(|ext| !ext.is_empty()) {
+        Some(ext) if ext.eq_ignore_ascii_case(".exe") => {
+            vec![format!("{file_name}{ext}")]
+        }
+        Some(_) => Vec::new(),
+        None => vec![file_name.to_string()],
+    }
+}
+
+fn split_search_path_list(path_list: &str) -> impl Iterator<Item = &str> {
+    path_list.split(';').map(str::trim)
+}
+
+fn search_path_directory_candidates(
+    path_list: Option<&str>,
+    current_directory: Option<&str>,
+) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(path_list) = path_list {
+        for raw_dir in split_search_path_list(path_list) {
+            if raw_dir.is_empty() {
+                if let Some(cwd) = current_directory {
+                    dirs.push(cwd.to_string());
+                }
+            } else if is_absolute_or_drive_path(raw_dir) {
+                dirs.push(raw_dir.to_string());
+            } else if let Some(cwd) = current_directory {
+                dirs.push(PathBuf::from(cwd).join(raw_dir).to_string_lossy().to_string());
+            }
+        }
+    } else {
+        if let Some(cwd) = current_directory {
+            dirs.push(cwd.to_string());
+        }
+        if let Some(path_env) = std::env::var_os("PATH") {
+            for raw_dir in split_search_path_list(&path_env.to_string_lossy()) {
+                if raw_dir.is_empty() {
+                    continue;
+                }
+                if is_absolute_or_drive_path(raw_dir) {
+                    dirs.push(raw_dir.to_string());
+                } else if let Some(cwd) = current_directory {
+                    dirs.push(PathBuf::from(cwd).join(raw_dir).to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn search_path_executable_candidates(
+    path_list: Option<&str>,
+    file_name: &str,
+    extension: Option<&str>,
+    current_directory: Option<&str>,
+) -> Vec<String> {
+    let variants = search_path_file_name_variants(file_name, extension);
+    if variants.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidates = Vec::new();
+    if path_has_directory_component(file_name) {
+        for variant in variants {
+            if let Some(resolved) = resolve_process_path(&variant, current_directory) {
+                candidates.push(resolved);
+            }
+        }
+    } else {
+        for dir in search_path_directory_candidates(path_list, current_directory) {
+            for variant in &variants {
+                candidates.push(PathBuf::from(&dir).join(variant).to_string_lossy().to_string());
+            }
+        }
+    }
+
+    let mut seen = Vec::<String>::new();
+    candidates
+        .into_iter()
+        .filter(|candidate| {
+            let normalized = candidate.replace('/', "\\").to_lowercase();
+            if seen.iter().any(|existing| existing == &normalized) {
+                false
+            } else {
+                seen.push(normalized);
+                true
+            }
+        })
+        .collect()
+}
+
+fn materialize_search_path_executable(
+    path_list: Option<&str>,
+    file_name: &str,
+    extension: Option<&str>,
+) -> Option<MaterializedExecutable> {
+    let current_directory =
+        inherited_logical_current_directory(None, false).or_else(win32_current_directory_string);
+    for candidate in search_path_executable_candidates(
+        path_list,
+        file_name,
+        extension,
+        current_directory.as_deref(),
+    ) {
+        let workspace_exe = match super::workspace_absolute(&candidate) {
+            Some(path) => path,
+            None => continue,
+        };
+        if let Some(materialized) = materialize_workspace_executable(&workspace_exe) {
+            remember_search_path_materialization(&materialized);
+            return Some(materialized);
+        }
+    }
+    None
+}
+
+fn binary_type_current_directory() -> Option<String> {
+    inherited_logical_current_directory(None, false).or_else(win32_current_directory_string)
+}
+
+fn resolve_binary_type_application_path(
+    application_name: &str,
+    current_directory: Option<&str>,
+) -> Option<String> {
+    resolve_process_path(application_name, current_directory)
+}
+
+fn resolve_binary_type_application(application_name: &str) -> Option<String> {
+    let current_directory = binary_type_current_directory();
+    let resolved =
+        resolve_binary_type_application_path(application_name, current_directory.as_deref())?;
+    super::workspace_absolute(&resolved)
+}
+
+fn materialize_binary_type_application(application_name: &str) -> Option<MaterializedExecutable> {
+    let workspace_exe = resolve_binary_type_application(application_name)?;
+    materialize_workspace_executable(&workspace_exe)
 }
 
 fn dll_ptr_vec(dlls: &[CString]) -> Vec<*const i8> {
@@ -322,6 +1236,7 @@ fn dll_ptr_vec(dlls: &[CString]) -> Vec<*const i8> {
 const PROPAGATED_ENV_VARS: &[&str] = &[
     "AGENTFS_INTERPOSE_PIPE",
     "AGENTFS_INTERPOSE_WORKDIR",
+    super::ENV_INTERPOSE_BACKSTORE,
     "AGENTFS_INTERPOSE_FAIL_FAST",
     "AGENTFS_INTERPOSE_LOG",
     "AGENTFS_CONTROL_PATH",
@@ -335,7 +1250,11 @@ const PROPAGATED_ENV_VARS: &[&str] = &[
 /// directly as `lpEnvironment` to a `CreateProcess` family call.  Returns
 /// `None` if the caller asked for an ANSI environment block (low byte of
 /// `dwCreationFlags`) — that path is rare and we leave it to the caller.
-unsafe fn build_propagated_env_block(orig: *const c_void, unicode: bool) -> Option<Vec<u16>> {
+unsafe fn build_propagated_env_block(
+    orig: *const c_void,
+    unicode: bool,
+    extra: &[(&str, &str)],
+) -> Option<Vec<u16>> {
     if !unicode {
         // ANSI env handling is more annoying; skip for now.  If
         // a caller ever uses it we'll lose env propagation but the
@@ -374,7 +1293,14 @@ unsafe fn build_propagated_env_block(orig: *const c_void, unicode: bool) -> Opti
         }
     }
 
-    // 2. Overlay each PROPAGATED_ENV_VARS with the value from our process env.
+    // 2. Drop one-shot materialization metadata unless this child needs a
+    // fresh value, then overlay each persistent propagated var with the value
+    // from our process env.
+    entries.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case(MATERIALIZED_ORIGINAL_EXE_ENV)
+            && !k.eq_ignore_ascii_case(super::ENV_INTERPOSE_LOGICAL_CWD)
+    });
+
     //    If our env doesn't have it, leave the entry alone (don't blank).
     for name in PROPAGATED_ENV_VARS {
         let our_value = match std::env::var_os(name) {
@@ -384,6 +1310,11 @@ unsafe fn build_propagated_env_block(orig: *const c_void, unicode: bool) -> Opti
         // Remove any existing entry with this key (case-insensitive — Windows env is case-insensitive).
         entries.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
         entries.push((name.to_string(), our_value));
+    }
+
+    for (name, value) in extra {
+        entries.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        entries.push(((*name).to_string(), (*value).to_string()));
     }
 
     // 3. Serialise as UTF-16 with KEY=VALUE\0...\0\0 framing.
@@ -417,6 +1348,244 @@ type LpVoidMut = *mut c_void;
 // ─── Hooks ─────────────────────────────────────────────────────────────────
 
 stackable_hooks::hook! {
+    unsafe fn GetModuleFileNameW(
+        hModule: LpVoidMut,
+        lpFilename: *mut u16,
+        nSize: u32
+    ) -> u32 => agentfs_GetModuleFileNameW {
+        if hModule.is_null() {
+            if let Some(original) = materialized_original_exe_from_env() {
+                log_hook_str(
+                    "GetModuleFileNameW",
+                    Some(&original),
+                    None,
+                    "MaterializedOriginalExe",
+                    Outcome::Ok,
+                );
+                return write_wide_result_to_buffer(&original, lpFilename, nSize);
+            }
+        }
+
+        stackable_hooks::call_next!(hModule, lpFilename, nSize)
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn GetModuleFileNameA(
+        hModule: LpVoidMut,
+        lpFilename: *mut i8,
+        nSize: u32
+    ) -> u32 => agentfs_GetModuleFileNameA {
+        if hModule.is_null() {
+            if let Some(original) = materialized_original_exe_from_env() {
+                log_hook_str(
+                    "GetModuleFileNameA",
+                    Some(&original),
+                    None,
+                    "MaterializedOriginalExe",
+                    Outcome::Ok,
+                );
+                return write_ansi_result_to_buffer(&original, lpFilename, nSize);
+            }
+        }
+
+        stackable_hooks::call_next!(hModule, lpFilename, nSize)
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn SearchPathW(
+        lpPath: LpcwSTR,
+        lpFileName: LpcwSTR,
+        lpExtension: LpcwSTR,
+        nBufferLength: u32,
+        lpBuffer: *mut u16,
+        lpFilePart: *mut *mut u16
+    ) -> u32 => agentfs_SearchPathW {
+        let path_list = unsafe { read_lpcwstr_lossy(lpPath) };
+        let file_name = unsafe { read_lpcwstr_lossy(lpFileName) };
+        let extension = unsafe { read_lpcwstr_lossy(lpExtension) };
+
+        if let Some(file_name) = file_name.as_deref() {
+            if let Some(materialized) = materialize_search_path_executable(
+                path_list.as_deref(),
+                file_name,
+                extension.as_deref(),
+            ) {
+                let materialized_path = materialized.materialized_path.to_string_lossy();
+                let result = write_search_path_wide_result_to_buffer(
+                    &materialized_path,
+                    lpBuffer,
+                    nBufferLength,
+                    lpFilePart,
+                );
+                log_hook_str(
+                    "SearchPathW",
+                    Some(file_name),
+                    Some(&materialized_path),
+                    "ExecMaterialize",
+                    Outcome::Ok,
+                );
+                return result;
+            }
+        }
+
+        stackable_hooks::call_next!(
+            lpPath,
+            lpFileName,
+            lpExtension,
+            nBufferLength,
+            lpBuffer,
+            lpFilePart
+        )
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn SearchPathA(
+        lpPath: Lpcstr,
+        lpFileName: Lpcstr,
+        lpExtension: Lpcstr,
+        nBufferLength: u32,
+        lpBuffer: *mut i8,
+        lpFilePart: *mut *mut i8
+    ) -> u32 => agentfs_SearchPathA {
+        let path_list = unsafe { read_cstr_lossy(lpPath) };
+        let file_name = unsafe { read_cstr_lossy(lpFileName) };
+        let extension = unsafe { read_cstr_lossy(lpExtension) };
+
+        if let Some(file_name) = file_name.as_deref() {
+            if let Some(materialized) = materialize_search_path_executable(
+                path_list.as_deref(),
+                file_name,
+                extension.as_deref(),
+            ) {
+                let materialized_path = materialized.materialized_path.to_string_lossy();
+                let result = write_search_path_ansi_result_to_buffer(
+                    &materialized_path,
+                    lpBuffer,
+                    nBufferLength,
+                    lpFilePart,
+                );
+                log_hook_str(
+                    "SearchPathA",
+                    Some(file_name),
+                    Some(&materialized_path),
+                    "ExecMaterialize",
+                    Outcome::Ok,
+                );
+                return result;
+            }
+        }
+
+        stackable_hooks::call_next!(
+            lpPath,
+            lpFileName,
+            lpExtension,
+            nBufferLength,
+            lpBuffer,
+            lpFilePart
+        )
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn GetBinaryTypeW(
+        lpApplicationName: LpcwSTR,
+        lpBinaryType: *mut u32
+    ) -> i32 => agentfs_GetBinaryTypeW {
+        let application_name = unsafe { read_lpcwstr_lossy(lpApplicationName) };
+        if let Some(application_name) = application_name.as_deref() {
+            if resolve_binary_type_application(application_name).is_some() {
+                let materialized = match materialize_binary_type_application(application_name) {
+                    Some(materialized) => materialized,
+                    None => {
+                        unsafe { SetLastError(ERROR_FILE_NOT_FOUND) };
+                        log_hook_str(
+                            "GetBinaryTypeW",
+                            Some(application_name),
+                            None,
+                            "ExecMaterialize",
+                            Outcome::Error(ERROR_FILE_NOT_FOUND),
+                        );
+                        return 0;
+                    }
+                };
+                let materialized_path = materialized.materialized_path.to_string_lossy();
+                let materialized_wide = wide_nul_from_string(&materialized_path);
+                let result = stackable_hooks::call_next!(materialized_wide.as_ptr(), lpBinaryType);
+                let outcome = if result == 0 {
+                    Outcome::Error(unsafe { GetLastError() })
+                } else {
+                    Outcome::Ok
+                };
+                log_hook_str(
+                    "GetBinaryTypeW",
+                    Some(application_name),
+                    Some(&materialized_path),
+                    "ExecMaterialize",
+                    outcome,
+                );
+                return result;
+            }
+        }
+
+        stackable_hooks::call_next!(lpApplicationName, lpBinaryType)
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn GetBinaryTypeA(
+        lpApplicationName: Lpcstr,
+        lpBinaryType: *mut u32
+    ) -> i32 => agentfs_GetBinaryTypeA {
+        let application_name = unsafe { read_cstr_lossy(lpApplicationName) };
+        if let Some(application_name) = application_name.as_deref() {
+            if resolve_binary_type_application(application_name).is_some() {
+                let materialized = match materialize_binary_type_application(application_name) {
+                    Some(materialized) => materialized,
+                    None => {
+                        unsafe { SetLastError(ERROR_FILE_NOT_FOUND) };
+                        log_hook_str(
+                            "GetBinaryTypeA",
+                            Some(application_name),
+                            None,
+                            "ExecMaterialize",
+                            Outcome::Error(ERROR_FILE_NOT_FOUND),
+                        );
+                        return 0;
+                    }
+                };
+                let materialized_path = materialized.materialized_path.to_string_lossy();
+                let materialized_ansi = match CString::new(materialized_path.as_bytes()) {
+                    Ok(path) => path,
+                    Err(_) => {
+                        unsafe { SetLastError(ERROR_FILE_NOT_FOUND) };
+                        return 0;
+                    }
+                };
+                let result = stackable_hooks::call_next!(materialized_ansi.as_ptr(), lpBinaryType);
+                let outcome = if result == 0 {
+                    Outcome::Error(unsafe { GetLastError() })
+                } else {
+                    Outcome::Ok
+                };
+                log_hook_str(
+                    "GetBinaryTypeA",
+                    Some(application_name),
+                    Some(&materialized_path),
+                    "ExecMaterialize",
+                    outcome,
+                );
+                return result;
+            }
+        }
+
+        stackable_hooks::call_next!(lpApplicationName, lpBinaryType)
+    }
+}
+
+stackable_hooks::hook! {
     unsafe fn CreateProcessW(
         lpApplicationName: LpcwSTR,
         lpCommandLine: LpwSTR,
@@ -446,6 +1615,34 @@ stackable_hooks::hook! {
         let mut dll_ptrs = dll_ptr_vec(dlls);
         let app_name = unsafe { read_lpcwstr_lossy(lpApplicationName) };
         let cmd_line = unsafe { read_lpwstr_lossy(lpCommandLine) };
+        let current_dir = unsafe { read_lpcwstr_lossy(lpCurrentDirectory) };
+        let materialized_app = maybe_materialize_executable_w(
+            app_name.as_deref(),
+            cmd_line.as_deref(),
+            current_dir.as_deref(),
+        );
+        let effective_application_name = materialized_app
+            .as_ref()
+            .map(|app| app.application_name.as_ptr())
+            .unwrap_or(lpApplicationName);
+        let logical_child_cwd =
+            inherited_logical_current_directory(current_dir.as_deref(), materialized_app.is_some());
+        let backstore_current_dir = logical_child_cwd
+            .as_deref()
+            .and_then(backstore_current_directory_for_child)
+            .map(|cwd| wide_nul_from_string(&cwd));
+        let materialized_current_dir = if backstore_current_dir.is_none()
+            && should_inject_current_directory(materialized_app.is_some(), lpCurrentDirectory.is_null())
+        {
+            materialized_process_current_directory_wide_nul()
+        } else {
+            None
+        };
+        let effective_current_directory = backstore_current_dir
+            .as_ref()
+            .map(|dir| dir.as_ptr())
+            .or_else(|| materialized_current_dir.as_ref().map(|dir| dir.as_ptr()))
+            .unwrap_or(lpCurrentDirectory);
 
         // Inject AGENTFS_INTERPOSE_* into the child env block.  Required
         // because MSYS2 / Cygwin bash strips Win32 env vars not on their
@@ -454,7 +1651,17 @@ stackable_hooks::hook! {
         // their shims would classify all paths as out-of-workspace.
         let unicode_env = (dwCreationFlags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) != 0
             || lpEnvironment.is_null();
-        let env_block = unsafe { build_propagated_env_block(lpEnvironment, unicode_env) };
+        let mut extra_env = Vec::new();
+        if let Some(app) = materialized_app.as_ref() {
+            extra_env.push((MATERIALIZED_ORIGINAL_EXE_ENV, app.original_path.as_str()));
+        }
+        if backstore_current_dir.is_some() {
+            if let Some(logical_cwd) = logical_child_cwd.as_ref() {
+                extra_env.push((super::ENV_INTERPOSE_LOGICAL_CWD, logical_cwd.as_str()));
+            }
+        }
+        let env_block =
+            unsafe { build_propagated_env_block(lpEnvironment, unicode_env, &extra_env) };
         let env_ptr: *const c_void = match env_block.as_ref() {
             Some(blob) => blob.as_ptr() as *const c_void,
             None => lpEnvironment,
@@ -466,9 +1673,11 @@ stackable_hooks::hook! {
         };
 
         let detail = format!(
-            "app={:?} cmdline={:?} dlls={} flags=0x{:x} env_injected={}",
+            "app={:?} cmdline={:?} materialized_app={} cwd_injected={} dlls={} flags=0x{:x} env_injected={}",
             app_name.as_deref().unwrap_or("<null>"),
             cmd_line.as_deref().unwrap_or("<null>"),
+            materialized_app.is_some(),
+            backstore_current_dir.is_some() || materialized_current_dir.is_some(),
             dll_ptrs.len(),
             effective_flags,
             env_block.is_some(),
@@ -482,14 +1691,14 @@ stackable_hooks::hook! {
         );
         let result = unsafe {
             DetourCreateProcessWithDllsW(
-                lpApplicationName,
+                effective_application_name,
                 lpCommandLine,
                 lpProcessAttributes,
                 lpThreadAttributes,
                 bInheritHandles,
                 effective_flags,
                 env_ptr,
-                lpCurrentDirectory,
+                effective_current_directory,
                 lpStartupInfo,
                 lpProcessInformation,
                 dll_ptrs.len() as u32,
@@ -590,23 +1799,53 @@ stackable_hooks::hook! {
         };
 
         let mut dll_ptrs = dll_ptr_vec(dlls);
+        let app_name = unsafe { read_cstr_lossy(lpApplicationName) };
+        let cmd_line = unsafe { read_cstr_lossy(lpCommandLine) };
+        let current_dir = unsafe { read_cstr_lossy(lpCurrentDirectory) };
+        let materialized_app = maybe_materialize_executable_a(
+            app_name.as_deref(),
+            cmd_line.as_deref(),
+            current_dir.as_deref(),
+        );
+        let effective_application_name = materialized_app
+            .as_ref()
+            .map(|app| app.application_name.as_ptr())
+            .unwrap_or(lpApplicationName);
+        let materialized_current_dir =
+            if should_inject_current_directory(materialized_app.is_some(), lpCurrentDirectory.is_null()) {
+                materialized_process_current_directory_cstring()
+            } else {
+                None
+            };
+        let effective_current_directory = materialized_current_dir
+            .as_ref()
+            .map(|dir| dir.as_ptr())
+            .unwrap_or(lpCurrentDirectory);
+        let detail = format!(
+            "app={:?} cmdline={:?} materialized_app={} cwd_injected={} dlls={}",
+            app_name.as_deref().unwrap_or("<null>"),
+            cmd_line.as_deref().unwrap_or("<null>"),
+            materialized_app.is_some(),
+            materialized_current_dir.is_some(),
+            dll_ptrs.len(),
+        );
         log_hook_str(
             "CreateProcessA",
-            None,
+            Some(&detail),
             None,
             "ChildPropagate",
             Outcome::Ok,
         );
         unsafe {
             DetourCreateProcessWithDllsA(
-                lpApplicationName,
+                effective_application_name,
                 lpCommandLine,
                 lpProcessAttributes,
                 lpThreadAttributes,
                 bInheritHandles,
                 dwCreationFlags,
                 lpEnvironment,
-                lpCurrentDirectory,
+                effective_current_directory,
                 lpStartupInfo,
                 lpProcessInformation,
                 dll_ptrs.len() as u32,
@@ -789,5 +2028,232 @@ mod tests {
             !p.as_bytes().is_empty(),
             "resolved path should not be empty"
         );
+    }
+
+    #[test]
+    fn extract_executable_token_handles_quoted_paths() {
+        let token = extract_executable_token(r#""D:\repo\bin\nim.exe" c koch"#);
+        assert_eq!(token.as_deref(), Some(r"D:\repo\bin\nim.exe"));
+    }
+
+    #[test]
+    fn extract_executable_token_handles_unquoted_paths() {
+        let token = extract_executable_token(r".\bin\nim.exe c koch");
+        assert_eq!(token.as_deref(), Some(r".\bin\nim.exe"));
+    }
+
+    #[test]
+    fn executable_candidate_prefers_application_name() {
+        let candidate = executable_candidate(
+            Some(r"D:\repo\bin\nim.exe"),
+            Some(r#""D:\other\bin\nim.exe" c koch"#),
+        );
+        assert_eq!(candidate.as_deref(), Some(r"D:\repo\bin\nim.exe"));
+    }
+
+    #[test]
+    fn materialization_candidates_keep_explicit_exe_paths() {
+        let candidates = executable_materialization_candidates(r"D:\repo\bin\nim.exe");
+        assert_eq!(
+            candidates,
+            vec![ExecutableMaterializationCandidate {
+                path: r"D:\repo\bin\nim.exe".to_string(),
+                force_exe_suffix: false,
+                require_pe_magic: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn materialization_candidates_probe_extensionless_windows_aliases() {
+        let candidates = executable_materialization_candidates(r"D:\repo\bin\nim");
+        assert_eq!(
+            candidates,
+            vec![
+                ExecutableMaterializationCandidate {
+                    path: r"D:\repo\bin\nim".to_string(),
+                    force_exe_suffix: true,
+                    require_pe_magic: true,
+                },
+                ExecutableMaterializationCandidate {
+                    path: r"D:\repo\bin\nim.exe".to_string(),
+                    force_exe_suffix: false,
+                    require_pe_magic: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn materialization_candidates_skip_non_exe_extensions() {
+        assert!(executable_materialization_candidates(r"D:\repo\bin\script.sh").is_empty());
+    }
+
+    #[test]
+    fn materialized_exec_path_adds_exe_suffix_for_extensionless_candidates() {
+        let path = materialized_exec_path(r"D:\repo\bin\nim", true)
+            .expect("materialized path should be allocated");
+        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        assert!(
+            file_name.ends_with("-nim.exe"),
+            "materialized filename should be suffixed as an executable: {file_name}"
+        );
+    }
+
+    #[test]
+    fn materialized_exec_path_falls_back_after_unusable_temp_root() {
+        let root = std::env::current_dir().expect("current dir").join("target").join(format!(
+            "agentfs-materialized-exec-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create test root");
+        let blocked_root = root.join("blocked");
+        std::fs::write(&blocked_root, b"not a directory").expect("create blocking file");
+        let usable_root = root.join("usable");
+
+        let path = materialized_exec_path_for_base(
+            "nim.exe",
+            vec![blocked_root.clone(), usable_root.clone()],
+        )
+        .expect("second temp root should be usable");
+
+        assert!(
+            path.starts_with(
+                usable_root.join(format!("agentfs-interpose-exec-{}", std::process::id()))
+            ),
+            "materialized path should use fallback temp root: {}",
+            path.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn materialized_processes_need_explicit_cwd_when_caller_passes_null() {
+        assert!(should_inject_current_directory(true, true));
+        assert!(!should_inject_current_directory(false, true));
+        assert!(!should_inject_current_directory(true, false));
+    }
+
+    #[test]
+    fn shell_pwd_to_windows_path_converts_common_shell_paths() {
+        assert_eq!(
+            shell_pwd_to_windows_path("/d/blocksense/agent-harbor").as_deref(),
+            Some(r"D:\blocksense\agent-harbor")
+        );
+        assert_eq!(
+            shell_pwd_to_windows_path("/cygdrive/c/tmp").as_deref(),
+            Some(r"C:\tmp")
+        );
+        assert_eq!(
+            shell_pwd_to_windows_path("D:/work/tree").as_deref(),
+            Some(r"D:\work\tree")
+        );
+        assert_eq!(shell_pwd_to_windows_path("/usr/bin"), None);
+    }
+
+    #[test]
+    fn module_filename_override_writes_original_executable_path() {
+        let original =
+            r"D:\blocksense\agent-harbor\main\resources\bench-repos\nim-bootstrap\koch.exe";
+
+        let mut wide = vec![0u16; 256];
+        let wide_len = write_wide_result_to_buffer(original, wide.as_mut_ptr(), wide.len() as u32);
+        let wide_value = String::from_utf16(&wide[..wide_len as usize]).unwrap();
+        assert_eq!(wide_value, original);
+        assert_eq!(wide[wide_len as usize], 0);
+
+        let mut ansi = vec![0i8; 256];
+        let ansi_len = write_ansi_result_to_buffer(original, ansi.as_mut_ptr(), ansi.len() as u32);
+        let ansi_bytes: Vec<u8> = ansi[..ansi_len as usize].iter().map(|b| *b as u8).collect();
+        assert_eq!(String::from_utf8(ansi_bytes).unwrap(), original);
+        assert_eq!(ansi[ansi_len as usize], 0);
+    }
+
+    #[test]
+    fn search_path_candidates_resolve_relative_directory_exe_against_cwd() {
+        let candidates =
+            search_path_executable_candidates(None, r"bin\nim.exe", None, Some(r"D:\repo"));
+        assert_eq!(candidates, vec![r"D:\repo\bin\nim.exe".to_string()]);
+    }
+
+    #[test]
+    fn binary_type_candidate_resolves_relative_directory_exe_against_cwd() {
+        let candidate = resolve_binary_type_application_path(r"bin\nim.exe", Some(r"D:\repo"));
+        assert_eq!(candidate.as_deref(), Some(r"D:\repo\bin\nim.exe"));
+    }
+
+    #[test]
+    fn search_path_candidates_append_exe_extension_for_bare_name() {
+        let candidates = search_path_executable_candidates(
+            Some(r"D:\repo\bin"),
+            "nim",
+            Some(".exe"),
+            Some(r"D:\repo"),
+        );
+        assert_eq!(candidates, vec![r"D:\repo\bin\nim.exe".to_string()]);
+    }
+
+    #[test]
+    fn search_path_candidates_skip_non_executable_extensions() {
+        let candidates = search_path_executable_candidates(
+            Some(r"D:\repo\bin"),
+            "nim",
+            Some(".com"),
+            Some(r"D:\repo"),
+        );
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn search_path_wide_result_uses_searchpath_buffer_contract() {
+        let value = r"C:\Users\zahary\AppData\Local\Temp\agentfs-interpose-exec-1\0-nim.exe";
+        let required = value.encode_utf16().count() + 1;
+
+        let mut small = vec![0u16; 4];
+        let mut small_file_part = std::ptr::null_mut();
+        let small_len = write_search_path_wide_result_to_buffer(
+            value,
+            small.as_mut_ptr(),
+            small.len() as u32,
+            &mut small_file_part,
+        );
+        assert_eq!(small_len as usize, required);
+        assert!(small_file_part.is_null());
+
+        let mut wide = vec![0u16; required];
+        let mut file_part = std::ptr::null_mut();
+        let len = write_search_path_wide_result_to_buffer(
+            value,
+            wide.as_mut_ptr(),
+            wide.len() as u32,
+            &mut file_part,
+        );
+        assert_eq!(len as usize, required - 1);
+        assert_eq!(String::from_utf16(&wide[..len as usize]).unwrap(), value);
+        assert_eq!(wide[len as usize], 0);
+        assert_eq!(
+            unsafe { file_part.offset_from(wide.as_mut_ptr()) } as usize,
+            wide_file_part_offset(value)
+        );
+    }
+
+    #[test]
+    fn remembered_search_path_materialization_preserves_original_executable() {
+        let original = r"D:\repo\bin\nim.exe";
+        let materialized_path = std::env::temp_dir().join(format!(
+            "agentfs-searchpath-map-test-{}-nim.exe",
+            std::process::id()
+        ));
+        let materialized = MaterializedExecutable {
+            original_path: original.to_string(),
+            materialized_path: materialized_path.clone(),
+        };
+
+        remember_search_path_materialization(&materialized);
+
+        let found = remembered_search_path_original(&materialized_path.to_string_lossy(), None);
+        assert_eq!(found.as_deref(), Some(original));
     }
 }

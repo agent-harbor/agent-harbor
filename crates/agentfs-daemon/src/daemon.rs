@@ -1262,6 +1262,7 @@ impl AgentFsDaemon {
                             false => 0, // file
                         },
                     },
+                    len: entry.len,
                 };
                 Ok(vec![proto_entry])
             }
@@ -4514,6 +4515,7 @@ pub(crate) fn windows_fd_open(
     const READ_CONTROL_W: u32 = 0x00020000;
     const WRITE_DAC_W: u32 = 0x00040000;
     const WRITE_OWNER_W: u32 = 0x00080000;
+    const DELETE_W: u32 = 0x00010000;
 
     let path_str = String::from_utf8_lossy(&fd_open_req.path).to_string();
     let flags = fd_open_req.flags;
@@ -4600,10 +4602,14 @@ pub(crate) fn windows_fd_open(
     if write {
         // Include the DAC-modification standard rights for write-
         // capable opens.  See the constant block above for the
-        // chmod-on-config.lock failure this avoids.  These are
-        // cheap: the underlying NTFS object always carries a DACL,
-        // and the daemon process always runs as the workspace owner.
-        desired_access |= GENERIC_WRITE_W | READ_CONTROL_W | WRITE_DAC_W | WRITE_OWNER_W;
+        // chmod-on-config.lock failure this avoids.  Include DELETE
+        // too: MSYS2/Cygwin rm opens files with DELETE access and
+        // then calls NtSetInformationFile(FileDispositionInformation)
+        // on the returned HANDLE.  If the duplicated backstore handle
+        // lacks DELETE, the kernel rejects that delete disposition
+        // with STATUS_ACCESS_DENIED even though the daemon-side
+        // overlay unlink is allowed.
+        desired_access |= GENERIC_WRITE_W | READ_CONTROL_W | WRITE_DAC_W | WRITE_OWNER_W | DELETE_W;
     }
     let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let creation_disposition = if create && excl {

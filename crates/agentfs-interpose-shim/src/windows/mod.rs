@@ -31,12 +31,24 @@ pub mod skiplist;
 
 use once_cell::sync::OnceCell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use connection::DaemonConnection;
 
 /// Global daemon connection, lazily initialized on first hook call.
 static CONNECTION: OnceCell<Mutex<DaemonConnection>> = OnceCell::new();
+
+/// Process that owns the cached daemon connection.
+///
+/// MSYS2/Cygwin-style fork emulation can copy the shim's initialized
+/// static memory into a child process.  The named-pipe stream then still
+/// points at the parent's daemon connection, whose handshake registered
+/// the parent PID.  Requests that ask the daemon to duplicate Windows
+/// HANDLEs back into the client process fail in the child because the
+/// daemon duplicates into the original PID.  Tagging the cache with the
+/// owning PID lets the child detect the inherited connection and perform
+/// a fresh handshake before any daemon-mediated HANDLE transfer.
+static CONNECTION_OWNER_PID: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the DLL detected a valid configuration (env vars present).
 static CONFIGURED: AtomicBool = AtomicBool::new(false);
@@ -48,8 +60,15 @@ static PIPE_NAME: OnceCell<String> = OnceCell::new();
 /// under this directory and convert them to relative paths for the daemon.
 static WORKDIR_ROOT: OnceCell<String> = OnceCell::new();
 
-/// Whether initialization has been attempted (to avoid retrying on failure).
-static INIT_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+pub(crate) const ENV_INTERPOSE_BACKSTORE: &str = "AGENTFS_INTERPOSE_BACKSTORE";
+pub(crate) const ENV_INTERPOSE_LOGICAL_CWD: &str = "AGENTFS_INTERPOSE_LOGICAL_CWD";
+
+/// PID for which daemon initialization has been attempted.
+///
+/// This is PID-scoped, not boolean, because fork-emulated MSYS2 children
+/// can inherit a `true` value from the parent before they have connected
+/// to the daemon themselves.
+static INIT_ATTEMPTED_PID: AtomicU32 = AtomicU32::new(0);
 
 /// Process-wide gate for the per-close `ResolveUnknownHandle`
 /// daemon round-trip (Fix-2, 2026-05-27).
@@ -93,11 +112,15 @@ static INIT_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 /// `false` to `true`.
 pub static KNOWN_CROSS_PROCESS_HANDLES_EXIST: AtomicBool = AtomicBool::new(false);
 
-/// Whether the init-time `ListCrossProcessHandlesForPid` query has
-/// been issued (Fix-2).  Guards against duplicate queries from
+/// PID for which the init-time `ListCrossProcessHandlesForPid` query
+/// has been issued (Fix-2).  Guards against duplicate queries from
 /// concurrent first-hook callers; the query itself is idempotent
 /// daemon-side but issuing it twice would waste a round-trip.
-static CROSS_PROCESS_INIT_QUERY_DONE: AtomicBool = AtomicBool::new(false);
+///
+/// This must also be PID-scoped for MSYS2 fork inheritance: the child
+/// process needs a query for its own PID even when it inherited the
+/// parent's completed-query flag.
+static CROSS_PROCESS_INIT_QUERY_PID: AtomicU32 = AtomicU32::new(0);
 
 /// Initialize the interpose shim configuration.
 ///
@@ -124,17 +147,14 @@ pub fn init() {
     // `windows::log` module docs).  Reading the env var once here keeps
     // the hot path free of getenv() calls.
     log::init();
+    hooks::attach_msvcrt_hooks();
 
-    // Diagnostic: emit a single line whenever the shim's ctor fires, gated on
-    // AGENTFS_INTERPOSE_LOG=1 to keep production runs silent.  Helpful when
-    // diagnosing "DLL didn't load" vs "DLL loaded but env was missing" — the
-    // first shows nothing in the child stderr, the second shows this line
-    // with `<unset>` for the missing var.
-    // DLL-load diagnostic: emit ALWAYS (not gated on AGENTFS_INTERPOSE_LOG) so
-    // we can see DllMain firing in every shim-injected process — including
-    // grandchildren — to verify Detours child-propagation. The log line is
-    // tagged `dll-loaded` to distinguish it from the gated `init` lines.
-    {
+    // Diagnostic: emit a single pair of lines whenever the shim's ctor fires,
+    // gated on AGENTFS_INTERPOSE_LOG=1 to keep production runs silent.  This
+    // matters for tools like Git whose helper processes use stdout/stderr as
+    // machine-readable parent/child protocols; an unconditional ctor log line
+    // can corrupt those protocols before the program's own main() runs.
+    if log::is_enabled() {
         let pid = std::process::id();
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
@@ -144,9 +164,6 @@ pub fn init() {
         eprintln!(
             "[agentfs-interpose-shim] dll-loaded pid={pid} ppid={ppid} exe={exe} cmdline={cmdline:?}"
         );
-    }
-    if log::is_enabled() {
-        let pid = std::process::id();
         let pipe = std::env::var("AGENTFS_INTERPOSE_PIPE").unwrap_or_else(|_| "<unset>".into());
         let workdir =
             std::env::var("AGENTFS_INTERPOSE_WORKDIR").unwrap_or_else(|_| "<unset>".into());
@@ -350,6 +367,10 @@ pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
         return None;
     }
 
+    if let Some(dos_path) = nt_device_path_to_dos_path(input) {
+        return Some(dos_path);
+    }
+
     // Strip NT and Win32 long-path namespace prefixes.  Remember whether we
     // stripped a namespace prefix — if so, a bare segment in the remainder
     // is an NT named-device alias, NOT a relative file path.
@@ -431,6 +452,7 @@ pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
 pub fn workspace_absolute(input: &str) -> Option<String> {
     let root = WORKDIR_ROOT.get()?;
     let canonical = canonicalize_for_daemon(input)?;
+    let canonical = backstore_to_workspace_path(&canonical).unwrap_or(canonical);
     let normalized = canonical.replace('\\', "/").to_lowercase();
     let normalized = if normalized.ends_with('/') {
         normalized
@@ -444,6 +466,173 @@ pub fn workspace_absolute(input: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn strip_windows_namespace_prefix(path: &str) -> &str {
+    path.strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix(r"\??\"))
+        .unwrap_or(path)
+}
+
+fn normalized_windows_prefix_path(path: &str) -> String {
+    strip_windows_namespace_prefix(path)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+fn relative_to_case_insensitive_root(path: &str, root: &str) -> Option<String> {
+    let clean_path = strip_windows_namespace_prefix(path).replace('/', "\\");
+    let clean_root = strip_windows_namespace_prefix(root).replace('/', "\\");
+    let normalized_path = normalized_windows_prefix_path(&clean_path);
+    let normalized_root = normalized_windows_prefix_path(&clean_root);
+
+    if normalized_path == normalized_root {
+        return Some(String::new());
+    }
+
+    let prefix = format!("{normalized_root}\\");
+    if !normalized_path.starts_with(&prefix) {
+        return None;
+    }
+
+    Some(clean_path[clean_root.trim_end_matches('\\').len() + 1..].to_string())
+}
+
+pub(crate) fn workspace_to_backstore_path(path: &str) -> Option<String> {
+    let workspace_root = std::env::var("AGENTFS_INTERPOSE_WORKDIR").ok()?;
+    let backstore_root = std::env::var(ENV_INTERPOSE_BACKSTORE).ok()?;
+    let relative = relative_to_case_insensitive_root(path, &workspace_root)?;
+    let mut out = std::path::PathBuf::from(backstore_root);
+    if !relative.is_empty() {
+        out.push(relative);
+    }
+    Some(out.to_string_lossy().into_owned())
+}
+
+#[derive(Clone, Debug)]
+struct DosDeviceMapping {
+    device_prefix: String,
+    drive_prefix: String,
+}
+
+static DOS_DEVICE_MAPPINGS: OnceCell<Vec<DosDeviceMapping>> = OnceCell::new();
+
+fn drive_prefix(path: &str) -> Option<String> {
+    let stripped = strip_windows_namespace_prefix(path);
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+}
+
+fn query_dos_device(drive: &str) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryDosDeviceW(lpDeviceName: *const u16, lpTargetPath: *mut u16, ucchMax: u32) -> u32;
+    }
+
+    let drive_wide: Vec<u16> = OsStr::new(drive).encode_wide().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe { QueryDosDeviceW(drive_wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+
+    let first_nul = buf.iter().position(|ch| *ch == 0).unwrap_or(len as usize);
+    if first_nul == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..first_nul]))
+}
+
+fn interpose_dos_device_mappings() -> &'static [DosDeviceMapping] {
+    DOS_DEVICE_MAPPINGS
+        .get_or_init(|| {
+            let mut mappings = Vec::new();
+            for root in [
+                std::env::var("AGENTFS_INTERPOSE_WORKDIR").ok(),
+                std::env::var(ENV_INTERPOSE_BACKSTORE).ok(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let Some(drive) = drive_prefix(&root) else {
+                    continue;
+                };
+                if mappings.iter().any(|mapping: &DosDeviceMapping| {
+                    mapping.drive_prefix.eq_ignore_ascii_case(&drive)
+                }) {
+                    continue;
+                }
+                let Some(device_prefix) = query_dos_device(&drive) else {
+                    continue;
+                };
+                mappings.push(DosDeviceMapping {
+                    device_prefix,
+                    drive_prefix: drive,
+                });
+            }
+            mappings
+        })
+        .as_slice()
+}
+
+fn map_nt_device_path_with_mappings(path: &str, mappings: &[DosDeviceMapping]) -> Option<String> {
+    let raw = path
+        .strip_prefix(r"\??\")
+        .or_else(|| path.strip_prefix(r"\\?\"))
+        .unwrap_or(path)
+        .replace('/', "\\");
+    let raw = if raw.to_ascii_lowercase().starts_with(r"device\") {
+        format!(r"\{raw}")
+    } else {
+        raw
+    };
+    let raw_lower = raw.to_lowercase();
+
+    for mapping in mappings {
+        let device = mapping.device_prefix.replace('/', "\\");
+        let device = device.trim_end_matches('\\');
+        let device_lower = device.to_lowercase();
+
+        if raw_lower == device_lower {
+            return Some(mapping.drive_prefix.clone());
+        }
+
+        let prefix = format!("{device_lower}\\");
+        if raw_lower.starts_with(&prefix) {
+            let suffix = &raw[device.len()..];
+            return Some(format!("{}{}", mapping.drive_prefix, suffix));
+        }
+    }
+
+    None
+}
+
+/// Convert NT device paths for the current interpose workspace/backstore
+/// volumes (for example `\Device\HarddiskVolume3\Users\...\backstore`) back
+/// to DOS drive-letter form. Cygwin/MSYS sometimes learns backing-store names
+/// from handle metadata and reopens them through the NT device namespace; this
+/// keeps those opens inside the normal workspace/backstore remapping path while
+/// preserving pass-through for unrelated NT devices.
+pub(crate) fn nt_device_path_to_dos_path(path: &str) -> Option<String> {
+    map_nt_device_path_with_mappings(path, interpose_dos_device_mappings())
+}
+
+pub(crate) fn backstore_to_workspace_path(path: &str) -> Option<String> {
+    let workspace_root = std::env::var("AGENTFS_INTERPOSE_WORKDIR").ok()?;
+    let backstore_root = std::env::var(ENV_INTERPOSE_BACKSTORE).ok()?;
+    let relative = relative_to_case_insensitive_root(path, &backstore_root)?;
+    let mut out = std::path::PathBuf::from(workspace_root);
+    if !relative.is_empty() {
+        out.push(relative);
+    }
+    Some(out.to_string_lossy().into_owned())
 }
 
 /// Best-effort wrapper around `GetCurrentDirectoryW`. Used by
@@ -515,6 +704,12 @@ fn parent_pid() -> u32 {
 /// `canonicalize_for_daemon` to resolve relative paths into absolute form
 /// without invoking any hooked APIs.
 fn get_current_directory() -> Option<String> {
+    if let Ok(logical_cwd) = std::env::var(ENV_INTERPOSE_LOGICAL_CWD) {
+        if !logical_cwd.trim().is_empty() {
+            return Some(logical_cwd);
+        }
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
@@ -576,15 +771,27 @@ pub fn ensure_connected() -> bool {
         return false;
     }
 
-    // Fast path: already connected
-    if CONNECTION.get().is_some() {
+    let current_pid = std::process::id();
+
+    // Fast path: already connected by this process.  A cached
+    // connection owned by another PID means this process inherited the
+    // parent's shim memory through MSYS2/Cygwin fork emulation and must
+    // reconnect before asking the daemon to duplicate any Windows HANDLEs.
+    if connection_owner_matches_pid(CONNECTION_OWNER_PID.load(Ordering::Acquire), current_pid)
+        && CONNECTION.get().is_some()
+    {
         return true;
     }
 
-    // Only attempt once
-    if INIT_ATTEMPTED.swap(true, Ordering::AcqRel) {
-        return CONNECTION.get().is_some();
+    // Only attempt once per PID.  A forked child inherits the parent's
+    // value but has a different PID, so it still gets its own attempt.
+    if INIT_ATTEMPTED_PID.load(Ordering::Acquire) == current_pid {
+        return connection_owner_matches_pid(
+            CONNECTION_OWNER_PID.load(Ordering::Acquire),
+            current_pid,
+        ) && CONNECTION.get().is_some();
     }
+    INIT_ATTEMPTED_PID.store(current_pid, Ordering::Release);
 
     let pipe_name = match PIPE_NAME.get() {
         Some(name) => name,
@@ -594,7 +801,15 @@ pub fn ensure_connected() -> bool {
     let log_enabled = log::is_enabled();
 
     if log_enabled {
-        eprintln!("[agentfs-interpose-shim] connecting to {}", pipe_name);
+        let owner_pid = CONNECTION_OWNER_PID.load(Ordering::Acquire);
+        if owner_pid != 0 && owner_pid != current_pid {
+            eprintln!(
+                "[agentfs-interpose-shim] inherited daemon connection from pid={owner_pid}; \
+                 reconnecting for pid={current_pid}"
+            );
+        } else {
+            eprintln!("[agentfs-interpose-shim] connecting to {}", pipe_name);
+        }
     }
 
     match DaemonConnection::connect(pipe_name) {
@@ -602,7 +817,13 @@ pub fn ensure_connected() -> bool {
             if log_enabled {
                 eprintln!("[agentfs-interpose-shim] connected to daemon");
             }
-            let _ = CONNECTION.set(Mutex::new(conn));
+            if let Some(slot) = CONNECTION.get() {
+                *slot.lock().unwrap() = conn;
+            } else {
+                let _ = CONNECTION.set(Mutex::new(conn));
+            }
+            CONNECTION_OWNER_PID.store(current_pid, Ordering::Release);
+            KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
             // Fix-2 (2026-05-27): immediately after the handshake
             // completes, send `Request::ListCrossProcessHandlesForPid`
             // to discover whether the daemon has any cross-process
@@ -636,6 +857,14 @@ pub fn ensure_connected() -> bool {
     }
 }
 
+fn connection_owner_matches_pid(owner_pid: u32, current_pid: u32) -> bool {
+    owner_pid != 0 && owner_pid == current_pid
+}
+
+fn pid_scoped_once_already_done(recorded_pid: u32, current_pid: u32) -> bool {
+    recorded_pid == current_pid
+}
+
 /// Get a reference to the global daemon connection.
 #[allow(dead_code)]
 pub fn connection() -> Option<&'static Mutex<DaemonConnection>> {
@@ -646,7 +875,7 @@ pub fn connection() -> Option<&'static Mutex<DaemonConnection>> {
 /// `ListCrossProcessHandlesForPid` query and process the response.
 ///
 /// On success:
-///   * Empty list ⇒ leave `KNOWN_CROSS_PROCESS_HANDLES_EXIST = false`.
+///   * Empty list ⇒ set `KNOWN_CROSS_PROCESS_HANDLES_EXIST = false`.
 ///   * Non-empty list ⇒ pre-populate the local HandleMap with each
 ///     entry (so subsequent close-site hooks find the HANDLE via
 ///     the normal path) AND set the flag to `true`.
@@ -658,15 +887,20 @@ pub fn connection() -> Option<&'static Mutex<DaemonConnection>> {
 /// understand `Request::ListCrossProcessHandlesForPid` (they answer
 /// with `Response::Error("unsupported request")` or similar).
 ///
-/// Idempotent: guarded by `CROSS_PROCESS_INIT_QUERY_DONE` so
+/// Idempotent per PID: guarded by `CROSS_PROCESS_INIT_QUERY_PID` so
 /// concurrent first-hook callers see exactly one query.
 fn run_cross_process_init_query() {
     use agentfs_proto::messages::Request;
 
-    // CAS-guard so concurrent first-hook callers don't all race the
-    // query.  On second-and-later callers, `swap` returns true and
-    // we short-circuit.
-    if CROSS_PROCESS_INIT_QUERY_DONE.swap(true, Ordering::AcqRel) {
+    let current_pid = std::process::id();
+
+    // PID-scoped guard so concurrent first-hook callers don't all race
+    // the query, while fork-emulated children still query for their own
+    // daemon-side cross-process HANDLE entries.
+    if pid_scoped_once_already_done(
+        CROSS_PROCESS_INIT_QUERY_PID.swap(current_pid, Ordering::AcqRel),
+        current_pid,
+    ) {
         return;
     }
 
@@ -709,8 +943,9 @@ fn apply_cross_process_init_response(
             let entry_count = list.entries.len();
             if entry_count == 0 {
                 // The common case: this process has no cross-process
-                // HANDLEs tracked daemon-side.  Leave the flag false
+                // HANDLEs tracked daemon-side.  Clear the flag
                 // so every per-close hook short-circuits.
+                KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
                 if log_enabled {
                     eprintln!(
                         "[agentfs-interpose-shim] cross-process-init: \
@@ -927,6 +1162,46 @@ mod tests {
         assert!(
             canonicalize_for_daemon(r"\??\Device\KsecDD").is_none(),
             "\\??\\Device\\KsecDD must pass through to the kernel"
+        );
+    }
+
+    #[test]
+    fn nt_device_mapping_converts_known_dos_volume_paths() {
+        let mappings = [DosDeviceMapping {
+            device_prefix: r"\Device\HarddiskVolume3".to_string(),
+            drive_prefix: "C:".to_string(),
+        }];
+
+        assert_eq!(
+            map_nt_device_path_with_mappings(
+                r"\Device\HarddiskVolume3\Users\zahary\backstore\file.txt",
+                &mappings
+            ),
+            Some(r"C:\Users\zahary\backstore\file.txt".to_string())
+        );
+        assert_eq!(
+            map_nt_device_path_with_mappings(
+                r"\??\Device\HarddiskVolume3\Users\zahary\backstore\file.txt",
+                &mappings
+            ),
+            Some(r"C:\Users\zahary\backstore\file.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn nt_device_mapping_requires_volume_component_boundary() {
+        let mappings = [DosDeviceMapping {
+            device_prefix: r"\Device\HarddiskVolume3".to_string(),
+            drive_prefix: "C:".to_string(),
+        }];
+
+        assert_eq!(
+            map_nt_device_path_with_mappings(r"\Device\HarddiskVolume30\file.txt", &mappings),
+            None
+        );
+        assert_eq!(
+            map_nt_device_path_with_mappings(r"\Device\KsecDD", &mappings),
+            None
         );
     }
 
@@ -1236,6 +1511,19 @@ mod tests {
         assert!(is_win32_reserved_device(r"\??\nul"));
     }
 
+    #[test]
+    fn backstore_prefix_mapping_is_case_insensitive() {
+        let relative =
+            relative_to_case_insensitive_root(r"D:\Work\Repo\dist\checksums", r"d:\work\repo");
+        assert_eq!(relative.as_deref(), Some(r"dist\checksums"));
+    }
+
+    #[test]
+    fn backstore_prefix_mapping_handles_root_path() {
+        let relative = relative_to_case_insensitive_root(r"\\?\D:\Work\Repo", r"D:\Work\Repo\");
+        assert_eq!(relative.as_deref(), Some(""));
+    }
+
     // ─────────────────────────────────────────────────────────────────────
     // workspace_absolute tests
     //
@@ -1363,17 +1651,38 @@ mod tests {
     }
 
     #[test]
-    fn init_with_empty_list_leaves_flag_false() {
-        let _guard = cross_process_test_lock();
-        // Reset to known state.
-        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+    fn daemon_connection_owner_must_match_current_pid() {
+        assert!(!connection_owner_matches_pid(0, 1000));
+        assert!(connection_owner_matches_pid(1000, 1000));
+        assert!(
+            !connection_owner_matches_pid(999, 1000),
+            "fork-emulated children must reconnect instead of reusing the parent's daemon pipe"
+        );
+    }
 
-        // Empty list: flag must remain false.
+    #[test]
+    fn pid_scoped_once_allows_new_pid_after_fork() {
+        assert!(pid_scoped_once_already_done(1000, 1000));
+        assert!(
+            !pid_scoped_once_already_done(999, 1000),
+            "a child that inherited the parent's completed flag still needs its own init query"
+        );
+    }
+
+    #[test]
+    fn init_with_empty_list_clears_flag_false() {
+        let _guard = cross_process_test_lock();
+        // Reset to a pessimistic inherited state.  A forked child can
+        // inherit `true` from a parent that had cross-process HANDLEs,
+        // but an empty query for the child's PID should clear it.
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+
+        // Empty list: flag must be false.
         let response = Ok(agentfs_proto::messages::Response::cross_process_handle_list(Vec::new()));
         apply_cross_process_init_response(response, false);
         assert!(
             !KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
-            "empty cross-process list must leave the flag false so per-close queries are skipped"
+            "empty cross-process list must clear the flag so per-close queries are skipped"
         );
     }
 
@@ -1511,9 +1820,9 @@ mod tests {
         // We can't directly observe the daemon call in this minimal
         // fixture, but we can assert: with the flag false, the
         // function returns immediately without calling
-        // `send_daemon_request` (no `INIT_ATTEMPTED` mutation); with
-        // the flag true, `INIT_ATTEMPTED` may flip.  Since
-        // INIT_ATTEMPTED is process-global and prior tests may have
+        // `send_daemon_request` (no `INIT_ATTEMPTED_PID` mutation); with
+        // the flag true, `INIT_ATTEMPTED_PID` may flip.  Since
+        // INIT_ATTEMPTED_PID is process-global and prior tests may have
         // touched it, we instead just verify the function still
         // returns false (no connection ⇒ MISS) — the gating
         // contract is: flag=true means "don't skip", flag=false

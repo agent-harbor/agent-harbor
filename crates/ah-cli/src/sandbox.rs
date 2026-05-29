@@ -1664,6 +1664,7 @@ impl SandboxRunArgs {
                     }
                 };
                 let pipe_name = daemon.pipe_name.clone();
+                let backstore_root = daemon.backstore_root.clone();
                 let workdir_abs = match std::fs::canonicalize(&workspace_path) {
                     Ok(p) => p,
                     Err(_) => workspace_path.clone(),
@@ -1681,12 +1682,18 @@ impl SandboxRunArgs {
                 env_vars.retain(|(k, _)| {
                     k != "AGENTFS_INTERPOSE_PIPE"
                         && k != "AGENTFS_INTERPOSE_WORKDIR"
+                        && k != "AGENTFS_INTERPOSE_BACKSTORE"
+                        && k != "AGENTFS_INTERPOSE_LOGICAL_CWD"
                         && k != "AGENTFS_INTERPOSE_FAIL_FAST"
                 });
                 env_vars.push(("AGENTFS_INTERPOSE_PIPE".to_string(), pipe_name.clone()));
                 env_vars.push((
                     "AGENTFS_INTERPOSE_WORKDIR".to_string(),
                     workdir_clean.clone(),
+                ));
+                env_vars.push((
+                    "AGENTFS_INTERPOSE_BACKSTORE".to_string(),
+                    backstore_root.to_string_lossy().into_owned(),
                 ));
                 // Fail closed when the shim cannot reach the daemon — see
                 // `crates/agentfs-interpose-shim/src/windows/mod.rs`
@@ -1699,7 +1706,8 @@ impl SandboxRunArgs {
                     target: "ah::sandbox::agentfs",
                     pipe = %pipe_name,
                     workdir = %workdir_clean,
-                    "Configured AGENTFS_INTERPOSE_PIPE / AGENTFS_INTERPOSE_WORKDIR for sandbox child"
+                    backstore = %backstore_root.display(),
+                    "Configured AGENTFS_INTERPOSE_PIPE / WORKDIR / BACKSTORE for sandbox child"
                 );
 
                 _interpose_daemon = Some(daemon);
@@ -4098,9 +4106,15 @@ pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
 #[cfg(target_os = "windows")]
 struct WindowsInterposeDaemon {
     child: std::process::Child,
+    stderr_drain: Option<std::thread::JoinHandle<()>>,
     /// The named-pipe path the daemon listens on (in `\\.\pipe\agentfs-...`
     /// form).  Kept for diagnostics and for the env var we hand to the child.
     pipe_name: String,
+    /// HostFs root used by the daemon for upper-layer materialization.
+    /// The shim uses this when a child process must start in an overlay-only
+    /// current directory: Windows receives this physical path, while the shim
+    /// keeps resolving relative paths against the logical workspace path.
+    backstore_root: std::path::PathBuf,
     /// Scratch dir holding the HostFs backstore root.  Kept alive so the
     /// backstore stays on disk for the duration of the session and is wiped
     /// when the session ends.
@@ -4116,7 +4130,40 @@ impl Drop for WindowsInterposeDaemon {
         // does for its `DaemonProcess` RAII type.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(handle) = self.stderr_drain.take() {
+            let _ = handle.join();
+        }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_stderr_drain(
+    mut stderr: std::process::ChildStderr,
+    capture: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+) -> std::thread::JoinHandle<()> {
+    // The daemon can continue logging after its startup probe succeeds. Keep
+    // draining stderr so the child's pipe cannot fill and block request
+    // handling, while retaining a bounded prefix for startup diagnostics.
+    std::thread::spawn(move || {
+        use std::io::Read;
+
+        const MAX_CAPTURED_STDERR: usize = 64 * 1024;
+        let mut buf = [0u8; 8192];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut captured) = capture.lock() {
+                        let remaining = MAX_CAPTURED_STDERR.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            captured.extend_from_slice(&buf[..n.min(remaining)]);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
 }
 
 /// Spawn an `agentfs-daemon` for an interpose-mode sandbox session.
@@ -4202,6 +4249,11 @@ fn spawn_windows_interpose_daemon(
             daemon_path.display()
         )
     })?;
+    let daemon_stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut stderr_drain = child
+        .stderr
+        .take()
+        .map(|stderr| spawn_stderr_drain(stderr, daemon_stderr.clone()));
 
     // Wait for the daemon to either (a) come up and start listening on the
     // pipe, or (b) exit early with a startup error.  We probe the pipe via
@@ -4213,15 +4265,12 @@ fn spawn_windows_interpose_daemon(
         // If the daemon exited, capture stderr and bail with a useful error.
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stderr = child
-                    .stderr
-                    .take()
-                    .and_then(|mut s| {
-                        use std::io::Read;
-                        let mut buf = String::new();
-                        let _ = s.read_to_string(&mut buf);
-                        Some(buf)
-                    })
+                if let Some(handle) = stderr_drain.take() {
+                    let _ = handle.join();
+                }
+                let stderr = daemon_stderr
+                    .lock()
+                    .map(|buf| String::from_utf8_lossy(&buf).into_owned())
                     .unwrap_or_default();
                 anyhow::bail!(
                     "agentfs-daemon exited with status {} before its named pipe came up.\n\
@@ -4259,7 +4308,9 @@ fn spawn_windows_interpose_daemon(
 
     Ok(WindowsInterposeDaemon {
         child,
+        stderr_drain,
         pipe_name,
+        backstore_root: backstore_root.to_path_buf(),
         _backstore_dir: backstore_dir,
     })
 }

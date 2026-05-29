@@ -1945,6 +1945,34 @@ fn test_u14_merged_directory_listing() {
     assert!(names.contains(&"b"));
 }
 
+/// U14b. Opendir on Lower-Only Directory
+/// Setup: lower root contains /lib/stdlib.nimble and no upper /lib node.
+/// Action: Call core.opendir("/lib") and read entries.
+/// Assert: The directory handle exposes lower-layer entries.
+#[test]
+fn test_u14b_opendir_lower_only_directory() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+
+    let lower_dir = temp_dir.path().join("lower");
+    std::fs::create_dir_all(lower_dir.join("lib")).unwrap();
+    std::fs::write(lower_dir.join("lib").join("stdlib.nimble"), b"package").unwrap();
+
+    let core = test_core_with_overlay(&temp_dir);
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    let handle = core.opendir(&pid, "/lib".as_ref()).expect("lower-only dir should open");
+    let mut names = Vec::new();
+    while let Some(entry) = core.readdir(&pid, handle).expect("readdir should succeed") {
+        names.push(entry.name);
+    }
+    core.closedir(&pid, handle).expect("closedir should succeed");
+
+    assert!(
+        names.iter().any(|name| name == "stdlib.nimble"),
+        "opendir should expose lower-layer entries, got {names:?}"
+    );
+}
+
 /// U15. HostFS Backstore I/O
 /// Setup: Initialize FsCore with BackstoreMode::HostFs
 /// Action: create, write, read, and unlink a file /test.txt
@@ -2631,5 +2659,148 @@ fn test_fd_open_windows_resolve_refuses_blacklisted_path() {
         ok.starts_with(backstore_dir.path()),
         "resolver should return a backstore-rooted path, got {}",
         ok.display()
+    );
+}
+
+#[cfg(windows)]
+fn windows_interpose_test_core(
+    workspace_dir: &tempfile::TempDir,
+    backstore_dir: &tempfile::TempDir,
+) -> FsCore {
+    use crate::config::{
+        BackstoreMode, FsConfig, InterposeConfig, OverlayConfig, PathPolicyConfig,
+    };
+
+    FsCore::new(FsConfig {
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+            safety_net_subst: true,
+        },
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(workspace_dir.path().to_path_buf()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            materialization: crate::config::MaterializationMode::Lazy,
+            require_clone_support: false,
+            path_policy: PathPolicyConfig {
+                workspace_roots: vec![workspace_dir.path().to_path_buf()],
+                writable_carveouts: vec![],
+                blacklisted_paths: vec![],
+                default_outside_policy: crate::config::OutsideWorkspacePolicy::ReadOnly,
+            },
+        },
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir.path().to_path_buf(),
+            prefer_native_snapshots: false,
+        },
+        ..Default::default()
+    })
+    .expect("create FsCore")
+}
+
+#[cfg(windows)]
+#[test]
+fn test_interpose_fd_open_materializes_mkdir_directory() {
+    let workspace_dir = tempfile::tempdir().expect("workspace tempdir");
+    let backstore_dir = tempfile::tempdir().expect("backstore tempdir");
+
+    let core = windows_interpose_test_core(&workspace_dir, &backstore_dir);
+    let pid = core.register_process(1234, 0, 0, 0);
+    let clone_dir = workspace_dir.path().join("clone_dst");
+    let upper_clone_dir = backstore_dir.path().join("clone_dst");
+
+    core.mkdir(&pid, &clone_dir, 0o755).expect("mkdir through interpose metadata");
+    assert!(
+        !upper_clone_dir.exists(),
+        "mkdir currently records the directory in VFS metadata before any Win32 fd-open materializes it"
+    );
+
+    let resolved = core
+        .fd_open_windows_resolve(1234, &clone_dir, 0)
+        .expect("resolve mkdir-created directory for Win32 fd-open");
+
+    assert_eq!(resolved, upper_clone_dir);
+    assert!(
+        resolved.is_dir(),
+        "fd_open_windows_resolve must create the backing directory for CreateFileW"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_interpose_unlink_removes_backstore_file_before_recreate() {
+    use crate::error::FsError;
+
+    let workspace_dir = tempfile::tempdir().expect("workspace tempdir");
+    let backstore_dir = tempfile::tempdir().expect("backstore tempdir");
+    std::fs::create_dir_all(workspace_dir.path().join("repo/.git")).unwrap();
+
+    let core = windows_interpose_test_core(&workspace_dir, &backstore_dir);
+    let pid = core.register_process(1234, 0, 0, 0);
+    let lock_path = workspace_dir.path().join("repo/.git/config.lock");
+    let flags = crate::platform::O_CREAT | crate::platform::O_EXCL | crate::platform::O_WRONLY;
+
+    let upper_path = core
+        .fd_open_windows_resolve(1234, &lock_path, flags)
+        .expect("create config.lock");
+    assert!(upper_path.exists(), "lockfile must exist in backstore");
+
+    core.unlink(&pid, &lock_path).expect("unlink config.lock");
+    assert!(
+        !upper_path.exists(),
+        "unlink must remove the physical backstore entry"
+    );
+    assert!(
+        matches!(core.stat(&pid, &lock_path), Err(FsError::NotFound)),
+        "deleted lockfile must not be resurrected from the backstore"
+    );
+
+    let recreated = core
+        .fd_open_windows_resolve(1234, &lock_path, flags)
+        .expect("recreate config.lock with O_EXCL");
+    assert_eq!(recreated, upper_path);
+    assert!(
+        recreated.exists(),
+        "O_CREAT|O_EXCL should recreate the deleted lockfile"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_interpose_rename_replaces_existing_backstore_file() {
+    let workspace_dir = tempfile::tempdir().expect("workspace tempdir");
+    let backstore_dir = tempfile::tempdir().expect("backstore tempdir");
+    std::fs::create_dir_all(workspace_dir.path().join("repo/.git")).unwrap();
+
+    let core = windows_interpose_test_core(&workspace_dir, &backstore_dir);
+    let pid = core.register_process(1234, 0, 0, 0);
+    let config_path = workspace_dir.path().join("repo/.git/config");
+    let lock_path = workspace_dir.path().join("repo/.git/config.lock");
+    let flags = crate::platform::O_CREAT | crate::platform::O_EXCL | crate::platform::O_WRONLY;
+
+    let config_upper =
+        core.fd_open_windows_resolve(1234, &config_path, flags).expect("create config");
+    std::fs::write(&config_upper, b"old config").unwrap();
+
+    let lock_upper = core
+        .fd_open_windows_resolve(1234, &lock_path, flags)
+        .expect("create config.lock");
+    std::fs::write(&lock_upper, b"new config").unwrap();
+
+    core.rename(&pid, &lock_path, &config_path)
+        .expect("rename lockfile over config");
+
+    assert!(
+        !lock_upper.exists(),
+        "source lockfile must leave the backstore after rename"
+    );
+    assert_eq!(
+        std::fs::read(&config_upper).unwrap(),
+        b"new config",
+        "destination backstore file must contain the lockfile content"
     );
 }

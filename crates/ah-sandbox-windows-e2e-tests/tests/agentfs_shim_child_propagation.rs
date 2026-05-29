@@ -41,6 +41,7 @@
 #![cfg(target_os = "windows")]
 
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_sandbox_windows_e2e_tests::find_helper_path;
 use ah_sandbox_windows_e2e_tests::inject;
@@ -84,6 +85,48 @@ fn env_with_shim_log() -> Vec<(String, String)> {
     vec![("AGENTFS_INTERPOSE_LOG".to_string(), "1".to_string())]
 }
 
+struct RemovedEnvGuard {
+    key: &'static str,
+    prior: Option<std::ffi::OsString>,
+}
+
+impl RemovedEnvGuard {
+    fn remove(key: &'static str) -> Self {
+        let prior = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, prior }
+    }
+}
+
+impl Drop for RemovedEnvGuard {
+    fn drop(&mut self) {
+        match self.prior.take() {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+fn write_capture_log(test_name: &str, stdout: &[u8], stderr: &[u8]) -> PathBuf {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "agentfs-shim-{test_name}-{}-{unique}.log",
+        std::process::id()
+    ));
+    let mut file = std::fs::File::create(&path).unwrap_or_else(|err| {
+        panic!(
+            "failed to create test capture log {}: {err}",
+            path.display()
+        )
+    });
+    use std::io::Write as _;
+    writeln!(file, "=== stdout ({} bytes) ===", stdout.len()).expect("write stdout header");
+    file.write_all(stdout).expect("write stdout");
+    writeln!(file, "\n=== stderr ({} bytes) ===", stderr.len()).expect("write stderr header");
+    file.write_all(stderr).expect("write stderr");
+    path
+}
+
 #[test]
 fn agentfs_shim_propagates_injection_to_grandchildren() {
     let shim_dll = find_agentfs_shim_dll();
@@ -109,13 +152,16 @@ fn agentfs_shim_propagates_injection_to_grandchildren() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let log_path = write_capture_log("propagates_injection", &output.stdout, &output.stderr);
 
     // Sanity: the grandchild produced its expected stdout — proving
     // it actually ran (not killed prematurely by a botched spawn hook).
     assert!(
         stdout.contains("GRANDCHILD_READY"),
         "grandchild did not print expected line — spawn hook may have \
-         broken CreateProcessW.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+         broken CreateProcessW. Full capture: {} ({} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+        std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
     );
 
     let inits = count_shim_inits(&stderr);
@@ -124,7 +170,41 @@ fn agentfs_shim_propagates_injection_to_grandchildren() {
         "shim only loaded into {inits} process(es) — expected at \
          least 2 (cmd.exe + grandchild helper).  The CreateProcessW \
          hook in `crates/agentfs-interpose-shim/src/windows/process_hooks.rs` \
-         is not auto-propagating the injection.\nstderr:\n{stderr}"
+         is not auto-propagating the injection. Full capture: {} ({} bytes).\nstderr:\n{stderr}",
+        log_path.display(),
+        std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+    );
+}
+
+#[test]
+fn agentfs_shim_is_silent_when_log_env_is_absent() {
+    let shim_dll = find_agentfs_shim_dll();
+    let helper = find_helper_path();
+    let _log_guard = RemovedEnvGuard::remove("AGENTFS_INTERPOSE_LOG");
+
+    let helper_str = helper.to_string_lossy().into_owned();
+    let args = vec!["/C", helper_str.as_str(), "echo", "SILENT_READY"];
+
+    let output = inject::launch_with_dll(cmd_dot_exe_path(), &args, &shim_dll, &[], None, 30_000)
+        .expect("launch_with_dll");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let log_path = write_capture_log("silent_without_log_env", &output.stdout, &output.stderr);
+
+    assert!(
+        stdout.contains("SILENT_READY"),
+        "grandchild did not print expected line. Full capture: {} ({} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+        std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+    );
+    assert!(
+        !stderr.contains("[agentfs-interpose-shim]"),
+        "shim diagnostics must be silent unless AGENTFS_INTERPOSE_LOG=1; \
+         unconditional ctor output can corrupt child-process protocols such \
+         as git index-pack. Full capture: {} ({} bytes).\nstderr:\n{stderr}",
+        log_path.display(),
+        std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
     );
 }
 

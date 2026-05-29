@@ -18,13 +18,16 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(unused_doc_comments)]
 
-use std::ffi::OsString;
+use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Mutex, Once};
 
 use agentfs_proto::messages::{Request, Response};
 use once_cell::sync::Lazy;
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, SetLastError};
+use windows_sys::Win32::Foundation::{
+    CloseHandle as win32_CloseHandle, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
+};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
@@ -75,6 +78,39 @@ const O_RDWR: u32 = 2;
 const O_CREAT: u32 = 0o100; // 64
 const O_TRUNC: u32 = 0o1000; // 512
 const O_EXCL: u32 = 0o200; // 128
+const O_APPEND: u32 = 0o2000; // 1024
+
+// MSVCRT open flags.  These are the values used by MinGW/MSYS Git when it
+// calls msvcrt.dll's `_open` / `_wopen`; they are not the POSIX values the
+// AgentFS daemon expects on the wire.
+const CRT_O_RDONLY: i32 = 0x0000;
+const CRT_O_WRONLY: i32 = 0x0001;
+const CRT_O_RDWR: i32 = 0x0002;
+const CRT_O_ACCMODE: i32 = 0x0003;
+const CRT_O_APPEND: i32 = 0x0008;
+const CRT_O_NOINHERIT: i32 = 0x0080;
+const CRT_O_CREAT: i32 = 0x0100;
+const CRT_O_TRUNC: i32 = 0x0200;
+const CRT_O_EXCL: i32 = 0x0400;
+const CRT_O_TEXT: i32 = 0x4000;
+const CRT_O_BINARY: i32 = 0x8000;
+
+const CRT_EIO: u32 = 5;
+
+type COpenFn = unsafe extern "C" fn(*const u8, i32, i32) -> i32;
+type CWOpenFn = unsafe extern "C" fn(*const u16, i32, i32) -> i32;
+type CMkdirFn = unsafe extern "C" fn(*const u8) -> i32;
+type CWMkdirFn = unsafe extern "C" fn(*const u16) -> i32;
+type COpenOsfHandleFn = unsafe extern "C" fn(isize, i32) -> i32;
+type CSetErrnoFn = unsafe extern "C" fn(i32) -> i32;
+
+static MSVCRT_ATTACH_ONCE: Once = Once::new();
+static REAL_CRT_OPEN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static REAL_CRT_WOPEN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static REAL_CRT_MKDIR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static REAL_CRT_WMKDIR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static CRT_OPEN_OSFHANDLE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static CRT_SET_ERRNO: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 // ─── Helper functions ────────────────────────────────────────────────────────
 
@@ -92,6 +128,295 @@ fn wide_to_string(ptr: *const u16) -> Option<String> {
         let os_string = OsString::from_wide(slice);
         os_string.into_string().ok()
     }
+}
+
+/// Convert a null-terminated ANSI string pointer to a Rust `String` using the
+/// process ANSI code page, matching Win32 `CreateFileA` path decoding.
+fn ansi_to_string(ptr: *const u8) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            CodePage: u32,
+            dwFlags: u32,
+            lpMultiByteStr: *const u8,
+            cbMultiByte: i32,
+            lpWideCharStr: *mut u16,
+            cchWideChar: i32,
+        ) -> i32;
+    }
+    const CP_ACP: u32 = 0;
+
+    let bytes = unsafe { std::ffi::CStr::from_ptr(ptr as *const i8).to_bytes() };
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+
+    let needed = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            wide.len() as i32,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+
+    let os_string = OsString::from_wide(&wide[..written as usize]);
+    os_string.into_string().ok()
+}
+
+fn encode_wide_nul(s: &str) -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn get_module_handle_w(module_name: &str) -> *mut c_void {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lpModuleName: *const u16) -> *mut c_void;
+    }
+
+    let wide = encode_wide_nul(module_name);
+    unsafe { GetModuleHandleW(wide.as_ptr()) }
+}
+
+unsafe fn get_proc_address(module: *mut c_void, proc_name_nul: &'static [u8]) -> *mut c_void {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
+    }
+
+    if module.is_null() || proc_name_nul.last() != Some(&0) {
+        return std::ptr::null_mut();
+    }
+    unsafe { GetProcAddress(module, proc_name_nul.as_ptr()) }
+}
+
+unsafe fn attach_detour(
+    proc_name: &'static str,
+    proc_addr: *mut c_void,
+    detour: *mut c_void,
+    real_slot: &AtomicPtr<c_void>,
+) {
+    if proc_addr.is_null() {
+        return;
+    }
+
+    let mut target = proc_addr;
+    let current_thread = ::core::mem::transmute::<isize, _>(-2isize);
+    let begin_rc = unsafe { ::detours_rs::DetourTransactionBegin() };
+    if begin_rc != 0 {
+        log_hook_str(
+            proc_name,
+            None,
+            None,
+            "attach",
+            Outcome::Error(begin_rc as u32),
+        );
+        return;
+    }
+    let update_rc = unsafe { ::detours_rs::DetourUpdateThread(current_thread) };
+    if update_rc != 0 {
+        let _ = unsafe { ::detours_rs::DetourTransactionAbort() };
+        log_hook_str(
+            proc_name,
+            None,
+            None,
+            "attach",
+            Outcome::Error(update_rc as u32),
+        );
+        return;
+    }
+    let attach_rc =
+        unsafe { ::detours_rs::DetourAttach(&mut target as *mut _ as *mut *mut c_void, detour) };
+    if attach_rc != 0 {
+        let _ = unsafe { ::detours_rs::DetourTransactionAbort() };
+        log_hook_str(
+            proc_name,
+            None,
+            None,
+            "attach",
+            Outcome::Error(attach_rc as u32),
+        );
+        return;
+    }
+    let commit_rc = unsafe { ::detours_rs::DetourTransactionCommit() };
+    if commit_rc != 0 {
+        let _ = unsafe { ::detours_rs::DetourTransactionAbort() };
+        log_hook_str(
+            proc_name,
+            None,
+            None,
+            "attach",
+            Outcome::Error(commit_rc as u32),
+        );
+        return;
+    }
+
+    real_slot.store(target, Ordering::Release);
+    log_hook_str(proc_name, None, None, "attach", Outcome::Ok);
+}
+
+/// Attach targeted CRT hooks for MSYS2/MinGW programs that call msvcrt.dll's
+/// file APIs directly.  Git's `index-pack` creates `tmp_pack_*` through
+/// `_open` / `_wopen`; `git clone` also creates `.git/refs` via
+/// `_mkdir` / `_wmkdir`.  Routing both surfaces keeps those entries in the
+/// daemon overlay metadata instead of writing invisible backstore state.
+pub(crate) fn attach_msvcrt_hooks() {
+    MSVCRT_ATTACH_ONCE.call_once(|| unsafe {
+        let msvcrt = get_module_handle_w("msvcrt.dll");
+        if msvcrt.is_null() {
+            return;
+        }
+
+        CRT_OPEN_OSFHANDLE.store(
+            get_proc_address(msvcrt, b"_open_osfhandle\0"),
+            Ordering::Release,
+        );
+        CRT_SET_ERRNO.store(get_proc_address(msvcrt, b"_set_errno\0"), Ordering::Release);
+
+        attach_detour(
+            "msvcrt!_wopen",
+            get_proc_address(msvcrt, b"_wopen\0"),
+            agentfs_msvcrt_wopen as *mut c_void,
+            &REAL_CRT_WOPEN,
+        );
+        attach_detour(
+            "msvcrt!_open",
+            get_proc_address(msvcrt, b"_open\0"),
+            agentfs_msvcrt_open as *mut c_void,
+            &REAL_CRT_OPEN,
+        );
+        attach_detour(
+            "msvcrt!_wmkdir",
+            get_proc_address(msvcrt, b"_wmkdir\0"),
+            agentfs_msvcrt_wmkdir as *mut c_void,
+            &REAL_CRT_WMKDIR,
+        );
+        attach_detour(
+            "msvcrt!_mkdir",
+            get_proc_address(msvcrt, b"_mkdir\0"),
+            agentfs_msvcrt_mkdir as *mut c_void,
+            &REAL_CRT_MKDIR,
+        );
+    });
+}
+
+unsafe fn real_crt_open() -> Option<COpenFn> {
+    let ptr = REAL_CRT_OPEN.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, COpenFn>(ptr) })
+    }
+}
+
+unsafe fn real_crt_wopen() -> Option<CWOpenFn> {
+    let ptr = REAL_CRT_WOPEN.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, CWOpenFn>(ptr) })
+    }
+}
+
+unsafe fn real_crt_mkdir() -> Option<CMkdirFn> {
+    let ptr = REAL_CRT_MKDIR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, CMkdirFn>(ptr) })
+    }
+}
+
+unsafe fn real_crt_wmkdir() -> Option<CWMkdirFn> {
+    let ptr = REAL_CRT_WMKDIR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, CWMkdirFn>(ptr) })
+    }
+}
+
+unsafe fn crt_open_osfhandle() -> Option<COpenOsfHandleFn> {
+    let ptr = CRT_OPEN_OSFHANDLE.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, COpenOsfHandleFn>(ptr) })
+    }
+}
+
+unsafe fn crt_set_errno_fn() -> Option<CSetErrnoFn> {
+    let ptr = CRT_SET_ERRNO.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, CSetErrnoFn>(ptr) })
+    }
+}
+
+unsafe fn set_crt_errno(errno: u32) {
+    if let Some(set_errno) = unsafe { crt_set_errno_fn() } {
+        let _ = unsafe { set_errno(errno as i32) };
+    }
+}
+
+fn crt_to_posix_flags(oflag: i32) -> u32 {
+    let access = match oflag & CRT_O_ACCMODE {
+        CRT_O_WRONLY => O_WRONLY,
+        CRT_O_RDWR => O_RDWR,
+        _ => O_RDONLY,
+    };
+
+    let mut out = access;
+    if (oflag & CRT_O_CREAT) != 0 {
+        out |= O_CREAT;
+    }
+    if (oflag & CRT_O_TRUNC) != 0 {
+        out |= O_TRUNC;
+    }
+    if (oflag & CRT_O_EXCL) != 0 {
+        out |= O_EXCL;
+    }
+    if (oflag & CRT_O_APPEND) != 0 {
+        out |= O_APPEND;
+    }
+    out
+}
+
+fn crt_open_osfhandle_flags(oflag: i32) -> i32 {
+    (oflag & (CRT_O_ACCMODE | CRT_O_APPEND | CRT_O_NOINHERIT | CRT_O_TEXT | CRT_O_BINARY))
+        | match oflag & CRT_O_ACCMODE {
+            CRT_O_WRONLY => CRT_O_WRONLY,
+            CRT_O_RDWR => CRT_O_RDWR,
+            _ => CRT_O_RDONLY,
+        }
 }
 
 /// Send a request to the AgentFS daemon and return the response.
@@ -181,6 +506,10 @@ fn workspace_path(input: &str) -> Option<String> {
 /// rationale.  Lowercase + backslash normalisation is applied here so
 /// each hook just needs the original string.
 fn should_skip_path(path: &str) -> bool {
+    if super::nt_device_path_to_dos_path(path).is_some() {
+        return false;
+    }
+
     let normalised = path.replace('/', "\\").to_lowercase();
     is_path_skipped_normalized(&normalised)
 }
@@ -266,6 +595,316 @@ unsafe fn fd_open_via_daemon(
     }
 }
 
+fn daemon_error_to_errno(response: &Response) -> u32 {
+    match response {
+        Response::Error(err) => err.code.unwrap_or(CRT_EIO),
+        _ => CRT_EIO,
+    }
+}
+
+unsafe fn crt_fd_open_via_daemon(
+    api: &'static str,
+    raw_path: &str,
+    abs_path: &str,
+    oflag: i32,
+    pmode: i32,
+) -> i32 {
+    let posix_flags = crt_to_posix_flags(oflag);
+    let mode = if (oflag & CRT_O_CREAT) != 0 {
+        (pmode as u32) & 0o7777
+    } else {
+        0o644
+    };
+    let request = Request::fd_open(abs_path.to_string(), posix_flags, mode);
+
+    match send_daemon_request(request) {
+        Some(Ok(Response::FdOpenWindows(resp))) => {
+            let handle = resp.handle as usize as HANDLE;
+            let Some(open_osfhandle) = (unsafe { crt_open_osfhandle() }) else {
+                unsafe {
+                    set_crt_errno(CRT_EIO);
+                    win32_CloseHandle(handle);
+                }
+                log_hook_str(
+                    api,
+                    Some(raw_path),
+                    Some(abs_path),
+                    "FdOpen",
+                    Outcome::Error(CRT_EIO),
+                );
+                return -1;
+            };
+
+            let fd_flags = crt_open_osfhandle_flags(oflag);
+            let fd = unsafe { open_osfhandle(handle as isize, fd_flags) };
+            if fd < 0 {
+                unsafe {
+                    set_crt_errno(CRT_EIO);
+                    win32_CloseHandle(handle);
+                }
+                log_hook_str(
+                    api,
+                    Some(raw_path),
+                    Some(abs_path),
+                    "FdOpen",
+                    Outcome::Error(CRT_EIO),
+                );
+                return -1;
+            }
+
+            super::handle_map::get().register(
+                handle,
+                std::ffi::OsString::from(abs_path),
+                super::handle_map::HandleKind::File,
+                resp.fd_id,
+            );
+            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Ok);
+            fd
+        }
+        Some(Ok(ref resp @ Response::Error(_))) => {
+            let errno = daemon_error_to_errno(resp);
+            unsafe { set_crt_errno(errno) };
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "FdOpen",
+                Outcome::Error(errno),
+            );
+            -1
+        }
+        Some(Ok(_)) => {
+            unsafe { set_crt_errno(CRT_EIO) };
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "FdOpen",
+                Outcome::Error(CRT_EIO),
+            );
+            -1
+        }
+        Some(Err(_)) | None => {
+            unsafe { set_crt_errno(CRT_EIO) };
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "FdOpen",
+                Outcome::Error(CRT_EIO),
+            );
+            -1
+        }
+    }
+}
+
+unsafe fn call_real_crt_open(lpFileName: *const u8, oflag: i32, pmode: i32) -> i32 {
+    match unsafe { real_crt_open() } {
+        Some(open) => unsafe { open(lpFileName, oflag, pmode) },
+        None => {
+            unsafe { set_crt_errno(CRT_EIO) };
+            -1
+        }
+    }
+}
+
+unsafe fn call_real_crt_wopen(lpFileName: *const u16, oflag: i32, pmode: i32) -> i32 {
+    match unsafe { real_crt_wopen() } {
+        Some(wopen) => unsafe { wopen(lpFileName, oflag, pmode) },
+        None => {
+            unsafe { set_crt_errno(CRT_EIO) };
+            -1
+        }
+    }
+}
+
+unsafe fn crt_mkdir_via_daemon(api: &'static str, raw_path: &str, abs_path: &str) -> i32 {
+    let request = Request::mkdir(abs_path.to_string(), 0o755);
+    match send_daemon_request(request) {
+        Some(Ok(Response::Mkdir(_))) => {
+            log_hook_str(api, Some(raw_path), Some(abs_path), "Mkdir", Outcome::Ok);
+            0
+        }
+        Some(Ok(ref resp @ Response::Error(_))) => {
+            let errno = daemon_error_to_errno(resp);
+            unsafe { set_crt_errno(errno) };
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "Mkdir",
+                Outcome::Error(errno),
+            );
+            -1
+        }
+        Some(Ok(_)) => {
+            unsafe { set_crt_errno(CRT_EIO) };
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "Mkdir",
+                Outcome::Error(CRT_EIO),
+            );
+            -1
+        }
+        Some(Err(_)) | None => {
+            unsafe { set_crt_errno(CRT_EIO) };
+            log_hook_str(
+                api,
+                Some(raw_path),
+                Some(abs_path),
+                "Mkdir",
+                Outcome::Error(CRT_EIO),
+            );
+            -1
+        }
+    }
+}
+
+unsafe fn call_real_crt_mkdir(lpPathName: *const u8) -> i32 {
+    match unsafe { real_crt_mkdir() } {
+        Some(mkdir) => unsafe { mkdir(lpPathName) },
+        None => {
+            unsafe { set_crt_errno(CRT_EIO) };
+            -1
+        }
+    }
+}
+
+unsafe fn call_real_crt_wmkdir(lpPathName: *const u16) -> i32 {
+    match unsafe { real_crt_wmkdir() } {
+        Some(wmkdir) => unsafe { wmkdir(lpPathName) },
+        None => {
+            unsafe { set_crt_errno(CRT_EIO) };
+            -1
+        }
+    }
+}
+
+unsafe fn msvcrt_open_impl(
+    api: &'static str,
+    raw_path: &str,
+    oflag: i32,
+    pmode: i32,
+) -> Option<i32> {
+    if should_skip_path(raw_path) {
+        log_hook_str(api, Some(raw_path), None, "skip", Outcome::Ok);
+        return None;
+    }
+
+    let abs_path = match workspace_path(raw_path) {
+        Some(p) => p,
+        None => {
+            log_hook_str(api, Some(raw_path), None, "passthrough", Outcome::Ok);
+            return None;
+        }
+    };
+
+    Some(unsafe { crt_fd_open_via_daemon(api, raw_path, &abs_path, oflag, pmode) })
+}
+
+unsafe fn msvcrt_mkdir_impl(api: &'static str, raw_path: &str) -> Option<i32> {
+    if should_skip_path(raw_path) {
+        log_hook_str(api, Some(raw_path), None, "skip", Outcome::Ok);
+        return None;
+    }
+
+    let abs_path = match workspace_path(raw_path) {
+        Some(p) => p,
+        None => {
+            log_hook_str(api, Some(raw_path), None, "passthrough", Outcome::Ok);
+            return None;
+        }
+    };
+
+    Some(unsafe { crt_mkdir_via_daemon(api, raw_path, &abs_path) })
+}
+
+unsafe extern "C" fn agentfs_msvcrt_open(lpFileName: *const u8, oflag: i32, pmode: i32) -> i32 {
+    match std::panic::catch_unwind(|| unsafe {
+        if !stackable_hooks::detours_windows::hooks_enabled() || !stackable_hooks::hooks_allowed() {
+            return call_real_crt_open(lpFileName, oflag, pmode);
+        }
+
+        let Some(path) = ansi_to_string(lpFileName) else {
+            return call_real_crt_open(lpFileName, oflag, pmode);
+        };
+
+        let _guard = stackable_hooks::HookGuard::new();
+        match msvcrt_open_impl("msvcrt!_open", &path, oflag, pmode) {
+            Some(fd) => fd,
+            None => call_real_crt_open(lpFileName, oflag, pmode),
+        }
+    }) {
+        Ok(fd) => fd,
+        Err(_) => unsafe { call_real_crt_open(lpFileName, oflag, pmode) },
+    }
+}
+
+unsafe extern "C" fn agentfs_msvcrt_wopen(lpFileName: *const u16, oflag: i32, pmode: i32) -> i32 {
+    match std::panic::catch_unwind(|| unsafe {
+        if !stackable_hooks::detours_windows::hooks_enabled() || !stackable_hooks::hooks_allowed() {
+            return call_real_crt_wopen(lpFileName, oflag, pmode);
+        }
+
+        let Some(path) = wide_to_string(lpFileName) else {
+            return call_real_crt_wopen(lpFileName, oflag, pmode);
+        };
+
+        let _guard = stackable_hooks::HookGuard::new();
+        match msvcrt_open_impl("msvcrt!_wopen", &path, oflag, pmode) {
+            Some(fd) => fd,
+            None => call_real_crt_wopen(lpFileName, oflag, pmode),
+        }
+    }) {
+        Ok(fd) => fd,
+        Err(_) => unsafe { call_real_crt_wopen(lpFileName, oflag, pmode) },
+    }
+}
+
+unsafe extern "C" fn agentfs_msvcrt_mkdir(lpPathName: *const u8) -> i32 {
+    match std::panic::catch_unwind(|| unsafe {
+        if !stackable_hooks::detours_windows::hooks_enabled() || !stackable_hooks::hooks_allowed() {
+            return call_real_crt_mkdir(lpPathName);
+        }
+
+        let Some(path) = ansi_to_string(lpPathName) else {
+            return call_real_crt_mkdir(lpPathName);
+        };
+
+        let _guard = stackable_hooks::HookGuard::new();
+        match msvcrt_mkdir_impl("msvcrt!_mkdir", &path) {
+            Some(rc) => rc,
+            None => call_real_crt_mkdir(lpPathName),
+        }
+    }) {
+        Ok(rc) => rc,
+        Err(_) => unsafe { call_real_crt_mkdir(lpPathName) },
+    }
+}
+
+unsafe extern "C" fn agentfs_msvcrt_wmkdir(lpPathName: *const u16) -> i32 {
+    match std::panic::catch_unwind(|| unsafe {
+        if !stackable_hooks::detours_windows::hooks_enabled() || !stackable_hooks::hooks_allowed() {
+            return call_real_crt_wmkdir(lpPathName);
+        }
+
+        let Some(path) = wide_to_string(lpPathName) else {
+            return call_real_crt_wmkdir(lpPathName);
+        };
+
+        let _guard = stackable_hooks::HookGuard::new();
+        match msvcrt_mkdir_impl("msvcrt!_wmkdir", &path) {
+            Some(rc) => rc,
+            None => call_real_crt_wmkdir(lpPathName),
+        }
+    }) {
+        Ok(rc) => rc,
+        Err(_) => unsafe { call_real_crt_wmkdir(lpPathName) },
+    }
+}
+
 stackable_hooks::hook! {
     unsafe fn CreateFileW(
         lpFileName: *const u16,
@@ -315,6 +954,58 @@ stackable_hooks::hook! {
         };
 
         fd_open_via_daemon("CreateFileW", &path, &abs_path, dwDesiredAccess, dwCreationDisposition)
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn CreateFileA(
+        lpFileName: *const u8,
+        dwDesiredAccess: u32,
+        dwShareMode: FILE_SHARE_MODE,
+        lpSecurityAttributes: *const SECURITY_ATTRIBUTES,
+        dwCreationDisposition: FILE_CREATION_DISPOSITION,
+        dwFlagsAndAttributes: FILE_FLAGS_AND_ATTRIBUTES,
+        hTemplateFile: HANDLE
+    ) -> HANDLE => agentfs_CreateFileA {
+        let path = match ansi_to_string(lpFileName) {
+            Some(p) => p,
+            None => {
+                return stackable_hooks::call_next!(
+                    lpFileName, dwDesiredAccess, dwShareMode,
+                    lpSecurityAttributes, dwCreationDisposition,
+                    dwFlagsAndAttributes, hTemplateFile
+                );
+            }
+        };
+
+        if should_skip_path(&path) {
+            log_hook_str("CreateFileA", Some(&path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(
+                lpFileName, dwDesiredAccess, dwShareMode,
+                lpSecurityAttributes, dwCreationDisposition,
+                dwFlagsAndAttributes, hTemplateFile
+            );
+        }
+
+        let abs_path = match workspace_path(&path) {
+            Some(p) => p,
+            None => {
+                log_hook_str("CreateFileA", Some(&path), None, "passthrough", Outcome::Ok);
+                return stackable_hooks::call_next!(
+                    lpFileName, dwDesiredAccess, dwShareMode,
+                    lpSecurityAttributes, dwCreationDisposition,
+                    dwFlagsAndAttributes, hTemplateFile
+                );
+            }
+        };
+
+        fd_open_via_daemon(
+            "CreateFileA",
+            &path,
+            &abs_path,
+            dwDesiredAccess,
+            dwCreationDisposition,
+        )
     }
 }
 
@@ -952,6 +1643,7 @@ struct DirIterState {
     daemon_handle: u64,
     pending: Vec<(String, u8)>,
     index: usize,
+    mask: String,
     /// Cached path used for the dir_open (kept for diagnostics only).
     #[allow(dead_code)]
     path: String,
@@ -999,17 +1691,77 @@ fn write_find_data(data: *mut WIN32_FIND_DATAW, name: &str, kind: u8) {
     }
 }
 
-/// Strip the trailing `\*` or `/*` wildcard that callers of FindFirstFile
-/// append. The daemon's `dir_open` expects a directory path, not a glob.
-fn strip_search_wildcard(path: &str) -> String {
-    let bytes = path.as_bytes();
-    if bytes.ends_with(b"\\*") || bytes.ends_with(b"/*") {
-        return path[..path.len() - 2].to_string();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FindSearchPattern {
+    dir_path: String,
+    mask: String,
+}
+
+/// Split a Win32 FindFirstFile search path into the directory the daemon can
+/// enumerate and the final-component mask Windows would apply. Callers use
+/// both wildcard masks (`*.nimble`) and exact names (`foo.txt`); both cases
+/// are implemented by enumerating the parent directory and filtering names in
+/// the shim.
+fn split_find_search_pattern(path: &str) -> FindSearchPattern {
+    let Some(sep_idx) = path.rfind(['\\', '/']) else {
+        return FindSearchPattern {
+            dir_path: ".".to_string(),
+            mask: path.to_string(),
+        };
+    };
+
+    let mask = if sep_idx + 1 < path.len() {
+        path[sep_idx + 1..].to_string()
+    } else {
+        "*".to_string()
+    };
+
+    let mut dir_path = path[..sep_idx].to_string();
+    if dir_path.is_empty() {
+        dir_path.push(path.as_bytes()[sep_idx] as char);
+    } else if dir_path.ends_with(':') {
+        // Preserve drive-root searches like `D:\*`; `D:` is drive-relative,
+        // while `D:\` is the root that Win32 callers intended.
+        dir_path.push(path.as_bytes()[sep_idx] as char);
     }
-    if bytes.ends_with(b"*") {
-        return path[..path.len() - 1].to_string();
+
+    FindSearchPattern { dir_path, mask }
+}
+
+fn matches_find_mask(name: &str, mask: &str) -> bool {
+    let mask = mask.trim();
+    if mask.is_empty() || mask == "*" || mask == "*.*" {
+        return true;
     }
-    path.to_string()
+
+    let name = name.to_ascii_lowercase();
+    let mask = mask.to_ascii_lowercase();
+    let name = name.as_bytes();
+    let mask = mask.as_bytes();
+    let (mut ni, mut mi) = (0usize, 0usize);
+    let (mut star, mut match_after_star) = (None::<usize>, 0usize);
+
+    while ni < name.len() {
+        if mi < mask.len() && (mask[mi] == b'?' || mask[mi] == name[ni]) {
+            ni += 1;
+            mi += 1;
+        } else if mi < mask.len() && mask[mi] == b'*' {
+            star = Some(mi);
+            mi += 1;
+            match_after_star = ni;
+        } else if let Some(star_idx) = star {
+            mi = star_idx + 1;
+            match_after_star += 1;
+            ni = match_after_star;
+        } else {
+            return false;
+        }
+    }
+
+    while mi < mask.len() && mask[mi] == b'*' {
+        mi += 1;
+    }
+    mi == mask.len()
 }
 
 /// Open a daemon-side dir iterator.  On failure returns the Win32 error
@@ -1051,6 +1803,33 @@ unsafe fn dir_iter_read(daemon_handle: u64) -> Result<Vec<(String, u8)>, u32> {
     }
 }
 
+fn filter_find_entries(entries: Vec<(String, u8)>, mask: &str) -> Vec<(String, u8)> {
+    entries.into_iter().filter(|(name, _)| matches_find_mask(name, mask)).collect()
+}
+
+fn find_mask_includes_dot_entries(mask: &str) -> bool {
+    let mask = mask.trim();
+    mask.is_empty() || mask == "*" || mask == "*.*"
+}
+
+/// Read until at least one entry matches the Win32 final-component mask, or
+/// until the daemon reports end-of-directory. The daemon currently returns one
+/// entry per `DirRead`, so filtering only the first response would incorrectly
+/// miss matches such as `lib/*.nimble` when `stdlib.nimble` is not the first
+/// child in the directory.
+unsafe fn dir_iter_read_matching(daemon_handle: u64, mask: &str) -> Result<Vec<(String, u8)>, u32> {
+    loop {
+        let entries = unsafe { dir_iter_read(daemon_handle)? };
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filtered = filter_find_entries(entries, mask);
+        if !filtered.is_empty() {
+            return Ok(filtered);
+        }
+    }
+}
+
 unsafe fn dir_iter_close(daemon_handle: u64) {
     let request = Request::dir_close(daemon_handle);
     let _ = send_daemon_request(request);
@@ -1071,8 +1850,8 @@ unsafe fn find_first_via_daemon(
         log_hook_str(api, Some(&path), None, "skip", Outcome::Ok);
         return None;
     }
-    let dir_only = strip_search_wildcard(&path);
-    let abs_path = match workspace_path(&dir_only) {
+    let pattern = split_find_search_pattern(&path);
+    let abs_path = match workspace_path(&pattern.dir_path) {
         Some(p) => p,
         None => {
             log_hook_str(api, Some(&path), None, "passthrough", Outcome::Ok);
@@ -1101,7 +1880,7 @@ unsafe fn find_first_via_daemon(
         }
     };
 
-    let entries = match dir_iter_read(daemon_handle) {
+    let mut entries = match dir_iter_read_matching(daemon_handle, &pattern.mask) {
         Ok(e) => e,
         Err(code) => {
             log_hook_str(
@@ -1116,6 +1895,20 @@ unsafe fn find_first_via_daemon(
             return Some(INVALID_HANDLE_VALUE);
         }
     };
+
+    if find_mask_includes_dot_entries(&pattern.mask) {
+        // Native FindFirstFileW wildcard enumeration includes "." and "..".
+        // Git-for-Windows uses that behavior when deciding whether an
+        // existing clone destination is empty; returning ERROR_FILE_NOT_FOUND
+        // for an empty directory makes it report "already exists and is not
+        // an empty directory".
+        //
+        // API reference:
+        // https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findfirstfilew
+        let mut with_dot_entries = vec![(".".to_string(), 1), ("..".to_string(), 1)];
+        with_dot_entries.extend(entries);
+        entries = with_dot_entries;
+    }
 
     if entries.is_empty() {
         log_hook_str(
@@ -1145,6 +1938,7 @@ unsafe fn find_first_via_daemon(
         daemon_handle,
         pending: entries,
         index: 1,
+        mask: pattern.mask,
         path: abs_path,
     });
     let raw = Box::into_raw(state);
@@ -1214,9 +2008,20 @@ stackable_hooks::hook! {
             // Try one more daemon dir_read for additional entries.
             // (Our daemon returns all entries in a single call today, but
             // future versions may stream — be prepared for that.)
-            let extra = unsafe { dir_iter_read(state.daemon_handle) };
+            let extra = unsafe { dir_iter_read_matching(state.daemon_handle, &state.mask) };
             match extra {
-                Ok(e) if !e.is_empty() => {
+                Ok(e) => {
+                    if e.is_empty() {
+                        log_hook_str(
+                            "FindNextFileW",
+                            None,
+                            None,
+                            "DirRead",
+                            Outcome::Error(ERROR_NO_MORE_FILES),
+                        );
+                        set_last_error(ERROR_NO_MORE_FILES);
+                        return 0;
+                    }
                     state.pending = e;
                     state.index = 0;
                 }
@@ -1284,25 +2089,25 @@ stackable_hooks::hook! {
         if close_result.is_none() && resolve_unknown_handle_via_daemon(hObject) {
             close_result = super::handle_map::get().unregister(hObject);
         }
-        if let Some(ref r) = close_result {
+        if close_result.is_some() {
             log_hook_str("CloseHandle", None, None, "HandleClose", Outcome::Ok);
-            if r.was_last && r.pending_delete {
-                // Last reference to a fd_id flagged delete-on-close
-                // — issue Request::Unlink BEFORE the kernel closes
-                // the backing-store HANDLE.  We deliberately keep
-                // running through `call_next!` regardless of the
-                // daemon's response: failing the CloseHandle return
-                // value here would force the caller to leak the
-                // HANDLE (Win32 CloseHandle's "0 = failure" mode is
-                // for already-closed / invalid handles; we always
-                // want the kernel side to release).  A daemon error
-                // is logged so it's visible in AGENTFS_INTERPOSE_LOG.
-                deferred_unlink_via_daemon("CloseHandle", &r.original_path);
-            }
         }
         // Always pass through to the real CloseHandle so the kernel
         // releases the handle.  The shim never "swallows" a close.
-        stackable_hooks::call_next!(hObject)
+        let result = stackable_hooks::call_next!(hObject);
+        if result != 0 {
+            if let Some(ref r) = close_result {
+                if r.was_last && r.pending_delete {
+                    // Last reference to a fd_id flagged delete-on-close.
+                    // Let the kernel close run first so a successful
+                    // FileDispositionInformation delete can release the
+                    // physical backstore file before the daemon removes
+                    // the overlay name.
+                    deferred_unlink_via_daemon("CloseHandle", &r.original_path);
+                }
+            }
+        }
+        result
     }
 }
 
@@ -1573,4 +2378,114 @@ stackable_hooks::hook! {
 /// shim-side bookkeeping in the `DuplicateHandle` hook.
 fn current_process_pseudo_handle() -> HANDLE {
     -1i64 as usize as HANDLE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_find_search_pattern_keeps_parent_for_extension_mask() {
+        let pattern = split_find_search_pattern(r"D:\repo\lib\*.nimble");
+        assert_eq!(
+            pattern,
+            FindSearchPattern {
+                dir_path: r"D:\repo\lib".to_string(),
+                mask: "*.nimble".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn split_find_search_pattern_preserves_drive_root() {
+        let pattern = split_find_search_pattern(r"D:\*");
+        assert_eq!(
+            pattern,
+            FindSearchPattern {
+                dir_path: r"D:\".to_string(),
+                mask: "*".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn split_find_search_pattern_handles_exact_name_without_parent() {
+        let pattern = split_find_search_pattern("stdlib.nimble");
+        assert_eq!(
+            pattern,
+            FindSearchPattern {
+                dir_path: ".".to_string(),
+                mask: "stdlib.nimble".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn matches_find_mask_handles_windows_wildcards_case_insensitively() {
+        assert!(matches_find_mask("stdlib.nimble", "*.nimble"));
+        assert!(matches_find_mask("StdLib.NIMBLE", "stdlib.nimble"));
+        assert!(matches_find_mask("foo.txt", "foo.???"));
+        assert!(matches_find_mask("foo", "*.*"));
+        assert!(!matches_find_mask("stdlib.nimble", "*.nim"));
+        assert!(!matches_find_mask("foo.txt", "foo.??"));
+    }
+
+    #[test]
+    fn wildcard_find_masks_include_dot_entries() {
+        assert!(find_mask_includes_dot_entries("*"));
+        assert!(find_mask_includes_dot_entries("*.*"));
+        assert!(find_mask_includes_dot_entries(""));
+        assert!(!find_mask_includes_dot_entries("*.nim"));
+        assert!(!find_mask_includes_dot_entries("README.md"));
+    }
+
+    #[test]
+    fn filter_find_entries_keeps_later_matching_entries() {
+        let entries = vec![
+            ("system".to_string(), 1),
+            ("pure".to_string(), 1),
+            ("stdlib.nimble".to_string(), 0),
+        ];
+        assert_eq!(
+            filter_find_entries(entries, "*.nimble"),
+            vec![("stdlib.nimble".to_string(), 0)]
+        );
+    }
+
+    #[test]
+    fn ansi_to_string_decodes_ascii_createfile_path() {
+        let path = b".git/objects/pack/tmp_pack_ABC123\0";
+        assert_eq!(
+            ansi_to_string(path.as_ptr()),
+            Some(".git/objects/pack/tmp_pack_ABC123".to_string())
+        );
+    }
+
+    #[test]
+    fn crt_to_posix_flags_translates_msvcrt_create_exclusive() {
+        let flags = crt_to_posix_flags(CRT_O_RDWR | CRT_O_CREAT | CRT_O_EXCL | CRT_O_BINARY);
+        assert_eq!(flags & O_RDWR, O_RDWR);
+        assert_eq!(flags & O_CREAT, O_CREAT);
+        assert_eq!(flags & O_EXCL, O_EXCL);
+        assert_eq!(flags & O_TRUNC, 0);
+    }
+
+    #[test]
+    fn crt_to_posix_flags_preserves_append_intent() {
+        let flags = crt_to_posix_flags(CRT_O_WRONLY | CRT_O_APPEND);
+        assert_eq!(flags & O_WRONLY, O_WRONLY);
+        assert_eq!(flags & O_APPEND, O_APPEND);
+    }
+
+    #[test]
+    fn crt_open_osfhandle_flags_strips_create_disposition_bits() {
+        let flags = crt_open_osfhandle_flags(
+            CRT_O_RDWR | CRT_O_CREAT | CRT_O_EXCL | CRT_O_TRUNC | CRT_O_BINARY,
+        );
+        assert_eq!(flags & CRT_O_RDWR, CRT_O_RDWR);
+        assert_eq!(flags & CRT_O_BINARY, CRT_O_BINARY);
+        assert_eq!(flags & CRT_O_CREAT, 0);
+        assert_eq!(flags & CRT_O_EXCL, 0);
+        assert_eq!(flags & CRT_O_TRUNC, 0);
+    }
 }

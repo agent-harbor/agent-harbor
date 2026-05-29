@@ -70,16 +70,15 @@ echo "csources: url=$csources_url branch=$csources_branch hash=$csources_hash di
 case "$(uname -s 2>/dev/null || echo Windows)" in
 MINGW* | MSYS* | CYGWIN* | Windows*)
   is_windows=1
-  # `cmd /c <name>` does NOT look in cwd unless the name carries a path
-  # prefix — even though interactive `cmd.exe` does. Without `.\` the
-  # batch file is silently "not recognized" with non-zero exit. The
-  # double-slash is the Git Bash idiom that prevents MSYS from
-  # mangling `/c` into a Windows path.
-  csources_build_cmd='cmd //c ".\\build.bat"'
+  # Use the POSIX build entrypoint even on Windows: interpose-mode
+  # checkouts may live only in the overlay, and native cmd.exe directory
+  # changes bypass the shim before it can resolve those overlay paths.
+  # Force gcc so Git Bash's `cc` cannot resolve to MSVC cl.exe.
+  csources_build_cmd="CC=gcc sh build.sh"
   ;;
 *)
   is_windows=0
-  csources_build_cmd="sh build.sh"
+  csources_build_cmd="CC=gcc sh build.sh"
   ;;
 esac
 
@@ -92,7 +91,9 @@ fi
 # --- Phase 1: csources clone ----------------------------------------------
 
 ah_phase_begin csources-clone
+csources_created=0
 if [ ! -d "$csources_dir/.git" ]; then
+  csources_created=1
   # WORKAROUND (interpose-mode-friendly): `git clone URL` (with or
   # without `-b BRANCH`) creates the repo with mingw's
   # `create_default_files` which calls
@@ -139,7 +140,12 @@ fi
   # outer nim-bootstrap level, which SKIPS nested git repositories
   # (csources_v3 is one). Without this, a previous interrupted run's
   # .o files corrupt the csources build.
-  git clean -fdx
+  # A freshly initialized csources repo cannot contain stale build
+  # artifacts yet, and skipping this avoids immediately traversing
+  # backend-specific phantom directory entries in interpose-mode runs.
+  if [ "$csources_created" = "0" ]; then
+    git clean -fdx
+  fi
 )
 ah_phase_end
 
@@ -151,16 +157,31 @@ ah_phase_begin csources-build
   # Build the stage0 nim binary into ../bin (which is $repo_root/bin).
   eval "$csources_build_cmd"
 )
-# csources build outputs to ../bin/nim on POSIX and ..\bin\nim.exe on Windows.
-if [ "$is_windows" = "1" ]; then
-  stage0_nim="bin/nim.exe"
-else
-  stage0_nim="bin/nim"
+# The build.sh entrypoint writes `../bin/nim` even under Git Bash/Windows.
+# MSYS2 also exposes a `bin/nim.exe` view for executable probing, but launching
+# that synthetic suffix can fail for freshly overlay-created files. Prefer the
+# concrete build.sh output path and let MSYS2/Win32 execute the PE image there.
+stage0_nim="bin/nim"
+if [ ! -x "$stage0_nim" ]; then
+  if [ "$is_windows" = "1" ] && [ -x "bin/nim.exe" ]; then
+    stage0_nim="bin/nim.exe"
+  else
+    echo "FATAL: stage0 nim binary missing after csources build: $stage0_nim" >&2
+    ls -la bin >&2 || true
+    exit 4
+  fi
 fi
 if [ ! -x "$stage0_nim" ]; then
-  echo "FATAL: stage0 nim binary missing after csources build: $stage0_nim" >&2
+  echo "FATAL: stage0 nim binary not executable after csources build: $stage0_nim" >&2
   ls -la bin >&2 || true
   exit 4
+fi
+# `koch.exe` is compiled as a Windows binary and its `findNimImpl` probes
+# `bin/nim.exe` on Windows.  The POSIX csources build writes the concrete PE
+# image as `bin/nim`; create a real `.exe` sibling so koch does not depend on
+# MSYS2's synthetic executable suffix view.
+if [ "$is_windows" = "1" ] && [ "$stage0_nim" = "bin/nim" ] && [ ! -f "bin/nim.exe" ]; then
+  cp -p "bin/nim" "bin/nim.exe"
 fi
 echo "stage0 nim: $stage0_nim"
 ah_phase_end
@@ -202,11 +223,12 @@ ah_phase_end
 # don't touch).
 
 echo 'echo "OK ", NimVersion' >bench_smoke.nim
-if [ "$is_windows" = "1" ]; then
-  bin/nim.exe c -r --hints:off --skipUserCfg --skipParentCfg bench_smoke.nim
+if [ "$is_windows" = "1" ] && [ -x bin/nim.exe ] && [ ! -x bin/nim ]; then
+  final_nim=bin/nim.exe
 else
-  bin/nim c -r --hints:off --skipUserCfg --skipParentCfg bench_smoke.nim
+  final_nim=bin/nim
 fi
+"$final_nim" c -r --hints:off --skipUserCfg --skipParentCfg bench_smoke.nim
 rm -f bench_smoke.nim bench_smoke bench_smoke.exe
 
 echo "Nim bootstrap benchmark: SUCCESS"
