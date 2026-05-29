@@ -520,6 +520,7 @@ $tmuxLibeventVersion = $versions["DIY_TMUX_LIBEVENT_VERSION"]
 $tmuxNcursesVersion = $versions["DIY_TMUX_NCURSES_VERSION"]
 $wixVersion = $versions["DIY_WIX_VERSION"]
 $piperVersion = $versions["DIY_PIPER_VERSION"]
+$mingwGccVersion = $versions["DIY_MINGW_GCC_VERSION"]
 $msvcToolsVersion = $versions["WINDOWS_VCTOOLS_VERSION"]
 $windowsSdkVersion = $versions["WINDOWS_SDK_VERSION"]
 $opencodeVersion = $versions["DIY_OPENCODE_VERSION"]
@@ -568,6 +569,14 @@ $wixLightExe = Join-Path $wixBinDir "light.exe"
 $piperBinDir = if (-not [string]::IsNullOrWhiteSpace($piperVersion)) { Join-Path $InstallRoot "piper\$piperVersion" } else { $null }
 $piperExe = if ($piperBinDir) { Join-Path $piperBinDir "piper.exe" } else { $null }
 $piperMarker = if ($piperBinDir) { Join-Path $piperBinDir "piper" } else { $null }
+# MinGW gcc (bench-nim, llvm-subset, chromium). The DIY shim under
+# $customToolsDir copies just gcc.exe out of mingw64/bin without bringing
+# its libexec siblings, so the shim cannot spawn cc1. Surface the real
+# install dir on PATH (ahead of $customToolsDir) so gcc resolves to the
+# full mingw-gcc install with cc1.exe reachable via the standard
+# libexec/gcc/... relative search.
+$mingwGccBinDir = if (-not [string]::IsNullOrWhiteSpace($mingwGccVersion)) { Join-Path $InstallRoot "mingw-gcc\$mingwGccVersion\mingw64\bin" } else { $null }
+$mingwGccExe = if ($mingwGccBinDir) { Join-Path $mingwGccBinDir "gcc.exe" } else { $null }
 $nodeToolsDir = Join-Path $worktreeEnvDir "node-tools"
 $customToolsDir = Join-Path $InstallRoot "bin"
 $hostArch = Get-HostArch
@@ -680,6 +689,9 @@ if (-not (Test-Path $wixCandleExe) -or -not (Test-Path $wixLightExe)) {
 if ($piperBinDir -and ((-not (Test-Path $piperExe)) -or (-not (Test-Path $piperMarker)))) {
   throw "Piper TTS runtime $piperVersion not found under $piperBinDir (piper.exe/piper). Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
+if ($mingwGccBinDir -and -not (Test-Path $mingwGccExe)) {
+  throw "MinGW gcc $mingwGccVersion not found at $mingwGccExe. Run scripts/windows-devenv/windows-diy-sync.ps1."
+}
 if (-not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd)) {
   throw "Node hook tools not found under $nodeToolsDir. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
@@ -717,7 +729,9 @@ $llvmBin = Join-Path $clangDir.FullName "bin"
 $neovimBin = Split-Path -Parent $neovimExe.FullName
 $wtBin = Split-Path -Parent $wtExe.FullName
 $playwrightBrowsersDir = Join-Path $worktreeEnvDir "playwright-browsers"
-$pathDirs = @($customToolsDir, $nodeToolsBinDir, $cargoBin, $nodeDir, $pythonToolsBin, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin, $tmuxBinDir, $wixBinDir)
+$pathDirs = @()
+if ($mingwGccBinDir) { $pathDirs += $mingwGccBinDir }
+$pathDirs += @($customToolsDir, $nodeToolsBinDir, $cargoBin, $nodeDir, $pythonToolsBin, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin, $tmuxBinDir, $wixBinDir)
 if ($piperBinDir) { $pathDirs += $piperBinDir }
 if ($winfspBinDir) { $pathDirs += $winfspBinDir }
 $env:PATH = ($pathDirs -join ";") + ";" + $env:PATH

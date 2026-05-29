@@ -370,12 +370,29 @@ activate_env() {
       return 1
     fi
   fi
+  # MinGW gcc (bench-nim, llvm-subset, chromium). The DIY shim under
+  # $install_root/bin only copies gcc.exe and not its libexec siblings, so
+  # gcc-from-the-shim cannot spawn cc1. Surface the real install dir here
+  # so gcc resolves to mingw-gcc/$ver/mingw64/bin/gcc.exe with cc1.exe etc.
+  # reachable via the standard libexec/gcc/... relative search.
+  local mingw_gcc_bin=""
+  if [[ -n "${DIY_MINGW_GCC_VERSION:-}" ]]; then
+    mingw_gcc_bin="$install_root/mingw-gcc/$DIY_MINGW_GCC_VERSION/mingw64/bin"
+    if [[ ! -f "$mingw_gcc_bin/gcc.exe" ]]; then
+      echo "MinGW gcc $DIY_MINGW_GCC_VERSION not found at $mingw_gcc_bin/gcc.exe" >&2
+      return 1
+    fi
+  fi
   local neovim_bin
   neovim_bin="$(dirname "${neovim_matches[0]}")"
   local wt_bin
   wt_bin="$(dirname "${wt_matches[0]}")"
 
-  local path_entries=(
+  local path_entries=()
+  if [[ -n "$mingw_gcc_bin" ]]; then
+    path_entries+=("$mingw_gcc_bin")
+  fi
+  path_entries+=(
     "$custom_tools_dir"
     "$node_tools_bin"
     "$CARGO_HOME/bin"
