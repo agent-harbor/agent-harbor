@@ -12,6 +12,55 @@ handling, sandboxing, filesystem access, request routing, hosted platform
 behavior, or any change that could expose data or capabilities across trust
 boundaries.
 
+## Default Security Campaign
+
+The default workflow is a security campaign, not a single review comment or a
+single patch. Each campaign should preserve evidence from discovery through
+verification so a later reviewer can tell exactly why the issue was real and why
+the fix is complete.
+
+Run the campaign in this order:
+
+1. **Prepare the baseline**: start from the intended base branch, make sure the
+   working tree is understood, and identify the spec, implementation, and
+   deployment mode being reviewed.
+2. **Map the promise**: state the security invariant before reporting findings.
+   For multi-tenant systems, name the tenant, account, principal, credential,
+   resource owner, and operation.
+3. **Use focused reviewers**: run specialized review passes for the relevant
+   risk classes, such as authentication, authorization, tenant isolation,
+   sandbox/filesystem boundaries, secret handling, and session lifecycle. Their
+   output is candidate evidence, not a completed fix.
+4. **Confirm every candidate with an attack test**: before changing production
+   code, add an automated test or PoC that attempts the forbidden action through
+   the real boundary and demonstrates the vulnerable behavior when practical.
+5. **Fix the enforcement boundary**: patch the last shared boundary before a
+   protected resource is read, written, diffed, streamed, materialized, or
+   returned.
+6. **Transform the same test into the regression**: keep the original attack
+   path and update only the expected assertions so the passing test proves the
+   attack is blocked and no protected data or capability leaks.
+7. **Run focused and full verification**: run the new test, nearby tests, the
+   full required suite, lint, and pre-commit checks. Investigate every failure
+   encountered during validation, even when it appears pre-existing.
+8. **Send the result to an independent verifier**: the verifier checks the spec,
+   implementation, test strength, status updates, and full-suite results. The
+   verifier rejects weak assertions, ignored tests, environment-only skips,
+   mocked boundaries, and fixes that only hide the issue at a caller or UI
+   layer.
+9. **Sweep adjacent paths**: search for equivalent bypasses in neighboring
+   endpoints, related ids, background jobs, stream/diff/materialization paths,
+   and fallback routes. Repeat the attack-test-first loop for each confirmed
+   issue.
+10. **Commit only verified work**: commit after the verifier confirms that the
+    tests are strong, the full suite passes, and any status or handoff files
+    accurately describe the final state.
+
+This sequence is mandatory for confirmed security issues. A finding is not
+confirmed until there is a concrete attack path and automated evidence. A fix is
+not complete until that evidence has been turned into a passing regression and
+reviewed independently.
+
 ## Core Rule
 
 Do not fix a suspected vulnerability only by inspection.
@@ -106,6 +155,25 @@ passing regression assertion.
    Re-read the changed code and adjacent paths with the original threat model in
    mind. Security fixes often expose similar bypasses in neighboring endpoints.
    Add follow-up tests and fixes before declaring the work complete.
+
+## Evidence Ledger
+
+Keep a short evidence ledger in the issue, status file, commit body, or handoff
+notes for each vulnerability:
+
+- spec promise or policy invariant
+- attacker identity, credentials, and tenant or principal context
+- protected resource and forbidden operation
+- vulnerable path or missing enforcement boundary
+- attack test name and the failure it demonstrated
+- production fix and why it is at the correct boundary
+- regression assertions that prove the attack no longer works
+- focused tests, full-suite command, lint, and pre-commit results
+- adjacent paths reviewed and any follow-up issues opened
+
+The ledger is part of the security artifact. It prevents a speculative finding
+from being treated as confirmed and prevents a patch from being accepted without
+proof that it blocks the original attack.
 
 ## Current Agent Security Review Signals
 
@@ -400,21 +468,40 @@ authorization checks before use.
 
 ## Review and Sub-Agent Protocol
 
-When using sub-agents or reviewers, keep edit ownership sequential. Only one
-agent should modify the working tree at a time.
+When using sub-agents or reviewers, keep edit ownership explicit. Discovery
+reviewers can run concurrently only when each reviewer has an isolated workspace
+such as a git worktree, AgentFS branch, filesystem snapshot, or equivalent
+backend. Without workspace isolation, run reviewers sequentially by default.
+
+Only one agent should modify a given working tree at a time. If multiple
+reviewers run in isolated workspaces, treat their findings as candidate evidence
+and perform implementation in a controlled fix workspace after triage.
 
 Recommended roles:
 
-- implementation agent: writes the vulnerability test, applies the fix, and
-  updates status documents when relevant
-- review agent: verifies the test is not weak, skipped, or overly mocked; runs
-  focused and full-suite checks; confirms status updates are true
-- coordinator: re-reads the spec and implementation after each fix and decides
-  whether more security review is needed
+- coordinator: owns the campaign plan, assigns focused review passes, keeps the
+  evidence ledger current, re-reads the spec and implementation after each fix,
+  and decides when adjacent-path review is needed
+- discovery reviewer: inspects the spec and implementation for a specific risk
+  class and reports only candidates with a realistic attacker, policy promise,
+  and attack path
+- implementation agent: writes the vulnerability test, confirms the vulnerable
+  behavior when practical, applies the fix, and updates status documents when
+  relevant
+- verification reviewer: verifies the test is not weak, skipped, overly mocked,
+  or narrowed; runs focused and full-suite checks; confirms status updates are
+  true
 
-Review agents may commit once a fix is confirmed and there are no regressions.
-Implementation agents should not commit until review is complete, unless the
-task explicitly says otherwise.
+Reviewers should record how they monitored long-running sessions and where the
+logs or session events can be inspected. When using Agent Harbor review
+sessions, periodically check the running sessions through the CLI and daemon API
+so the campaign can be audited from outside the terminal multiplexer.
+
+Verification reviewers may commit once a fix is confirmed and there are no
+regressions. Implementation agents should not commit until review is complete,
+unless the task explicitly says otherwise. If a reviewer finds a regression or a
+weak test, send the work back through the attack-test-first loop instead of
+committing a partial fix.
 
 ## Commit Expectations
 
