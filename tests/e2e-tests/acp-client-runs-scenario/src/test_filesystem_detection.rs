@@ -32,6 +32,7 @@
 
 use crate::agent_types::AgentType;
 use ah_cli::test_config;
+#[cfg(unix)]
 use ah_fs_snapshots_daemon::client::DaemonClient;
 use std::path::PathBuf;
 use std::process::Command;
@@ -430,7 +431,10 @@ impl TestFilesystemCapabilities {
         }
 
         // Also check environment variables for explicit socket overrides.
-        for var in [DaemonClient::SOCKET_ENV_VAR, "AGENTFS_SOCKET"] {
+        // SOCKET_ENV_VAR mirrors DaemonClient::SOCKET_ENV_VAR but is replicated
+        // here so non-unix targets (where the `client` module is cfg-gated out)
+        // still compile.
+        for var in ["AH_FS_SNAPSHOTS_DAEMON_SOCKET", "AGENTFS_SOCKET"] {
             if let Ok(socket_path) = std::env::var(var) {
                 push_socket_candidate(&mut socket_paths, socket_path);
             }
@@ -489,8 +493,14 @@ impl TestFilesystemCapabilities {
         socket_paths
     }
 
+    #[cfg(unix)]
     fn agentfs_socket_responds(path: &str) -> bool {
         std::path::Path::new(path).exists() && DaemonClient::with_socket_path(path).ping().is_ok()
+    }
+
+    #[cfg(not(unix))]
+    fn agentfs_socket_responds(_path: &str) -> bool {
+        false
     }
 
     /// Resolve the worktree-specific AgentFS socket path via the daemonctl
