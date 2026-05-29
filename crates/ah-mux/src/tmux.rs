@@ -831,6 +831,14 @@ impl TmuxMultiplexer {
             Ok(())
         } else {
             debug!("Ensuring tmux session exists, will create if missing");
+            // Best-effort cleanup for dead/stale sockets left by crashed
+            // servers. `open_window` reuses this path for every reviewer pane,
+            // so a stale `agent-harbor` socket file from a prior run would
+            // otherwise turn `ah review --multiplexer tmux` into a hard launch
+            // failure with "server exited unexpectedly". Mirrors the proactive
+            // cleanup in `start_session`.
+            Self::cleanup_stale_tmux_sockets();
+
             // Check if session exists
             let result = self.run_tmux_command(&["has-session", "-t", &self.session_name]);
 
@@ -843,17 +851,43 @@ impl TmuxMultiplexer {
                     info!("tmux session does not exist, creating new session");
                     // Session doesn't exist, create it
                     #[cfg(windows)]
-                    self.run_tmux_command(&["new-session", "-d", "-s", &self.session_name])?;
+                    let create_args: Vec<&str> =
+                        vec!["new-session", "-d", "-s", &self.session_name];
 
                     #[cfg(not(windows))]
-                    self.run_tmux_command(&[
+                    let cwd_arg =
+                        tmux_working_dir_arg(&std::env::current_dir().map_err(MuxError::Io)?);
+                    #[cfg(not(windows))]
+                    let create_args: Vec<&str> = vec![
                         "new-session",
                         "-d",
                         "-s",
                         &self.session_name,
                         "-c",
-                        &tmux_working_dir_arg(&std::env::current_dir().map_err(MuxError::Io)?),
-                    ])?;
+                        &cwd_arg,
+                    ];
+
+                    // A previous tmux server may have left a stale socket file
+                    // behind. The first new-session attempt then surfaces
+                    // "server exited unexpectedly" (see
+                    // tmux_stderr_indicates_dead_server). Mirror
+                    // `start_session`: clean stale sockets and retry once
+                    // before failing the whole review run.
+                    let create_result = self.run_tmux_command(&create_args);
+                    if let Err(error) = create_result {
+                        if command_failed_indicates_stale_socket(&error) {
+                            warn!(
+                                socket = %self.socket,
+                                error = %error,
+                                "Detected stale tmux socket while ensuring session; cleaning up and retrying once"
+                            );
+                            #[cfg(unix)]
+                            Self::cleanup_stale_tmux_sockets();
+                            self.run_tmux_command(&create_args)?;
+                        } else {
+                            return Err(error);
+                        }
+                    }
                     info!("tmux session created successfully");
                     Ok(())
                 }
@@ -3333,6 +3367,184 @@ esac
         assert!(
             fake_log_contents.contains("new-session"),
             "start_session should retry/create a new session after cleanup"
+        );
+    }
+
+    /// Regression: `open_window` must recover from a stale `agent-harbor` tmux
+    /// socket the same way `start_session` does. Without recovery,
+    /// `ah review --multiplexer tmux` (which calls `open_window` per reviewer)
+    /// fails the entire campaign with `server exited unexpectedly` whenever a
+    /// previous run left a dead socket behind.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_window_recovers_from_stale_socket_file() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let mut log = TestLog::new("test_open_window_recovers_from_stale_socket_file");
+        let _lock = ENV_MUTEX.lock().expect("ENV mutex poisoned");
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("valid system time")
+            .as_nanos();
+        let temp_root =
+            std::path::PathBuf::from(format!("/tmp/ahmux-ow-{}-{}", std::process::id(), unique));
+        let bin_dir = temp_root.join("bin");
+        let state_dir = temp_root.join("state");
+        std::fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+        std::fs::create_dir_all(&state_dir).expect("create fake state dir");
+
+        let uid = Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .expect("resolve uid");
+        let socket_dir = temp_root.join(format!("tmux-{}", uid));
+        std::fs::create_dir_all(&socket_dir).expect("create fake socket dir");
+
+        let socket_name = format!("ahow{}", std::process::id());
+        let stale_socket_path = socket_dir.join(&socket_name);
+        let stale_listener = UnixListener::bind(&stale_socket_path).expect("create stale socket");
+        drop(stale_listener);
+        assert!(
+            stale_socket_path.exists(),
+            "precondition: stale socket must exist"
+        );
+
+        let fake_tmux_log = temp_root.join("fake-tmux.log");
+        let fake_tmux = bin_dir.join("tmux");
+        // The fake tmux behaves like a real tmux server bound to a dead socket
+        // file: every command that would otherwise contact the server fails
+        // with "server exited unexpectedly" as long as the socket file is
+        // present. Once the socket file is removed by the production cleanup
+        // path, subsequent `new-session`/`new-window`/`list-sessions` calls
+        // succeed and the synthetic state file tracks the live session.
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+socket=""
+if [[ "${#args[@]}" -ge 2 && "${args[0]}" == "-L" ]]; then
+  socket="${args[1]}"
+  args=("${args[@]:2}")
+fi
+cmd="${args[0]:-}"
+echo "$*" >> "${AH_TEST_TMUX_LOG}"
+socket_path="${AH_TEST_SOCKET_DIR}/${socket}"
+session_file="${AH_TEST_STATE_DIR}/session-${socket}"
+case "$cmd" in
+  -V)
+    echo "tmux 9.9"
+    exit 0
+    ;;
+  list-sessions)
+    if [[ -S "$socket_path" ]]; then
+      echo "server exited unexpectedly" >&2
+      exit 1
+    fi
+    if [[ -f "$session_file" ]]; then
+      echo "ah:1"
+      exit 0
+    fi
+    echo "no server running on $socket_path" >&2
+    exit 1
+    ;;
+  has-session)
+    if [[ -S "$socket_path" ]]; then
+      echo "server exited unexpectedly" >&2
+      exit 1
+    fi
+    if [[ -f "$session_file" ]]; then
+      exit 0
+    fi
+    echo "no server running on $socket_path" >&2
+    exit 1
+    ;;
+  new-session)
+    if [[ -S "$socket_path" ]]; then
+      echo "server exited unexpectedly" >&2
+      exit 1
+    fi
+    mkdir -p "${AH_TEST_STATE_DIR}"
+    touch "$session_file"
+    exit 0
+    ;;
+  new-window)
+    if [[ -S "$socket_path" ]]; then
+      echo "server exited unexpectedly" >&2
+      exit 1
+    fi
+    if [[ ! -f "$session_file" ]]; then
+      echo "session not found" >&2
+      exit 1
+    fi
+    # Emit a realistic pane id so production parsing succeeds.
+    echo "ah:1.0"
+    exit 0
+    ;;
+  send-keys|attach-session|kill-session|kill-server|display-message|list-windows|list-panes|select-window|select-pane|split-window|select-layout|set-option)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#;
+        std::fs::write(&fake_tmux, script).expect("write fake tmux script");
+        let mut perms =
+            std::fs::metadata(&fake_tmux).expect("read fake tmux metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_tmux, perms).expect("chmod fake tmux script");
+
+        let path_os = std::env::var_os("PATH").unwrap_or_default();
+        let mut path_entries: Vec<std::path::PathBuf> = vec![bin_dir.clone()];
+        path_entries.extend(std::env::split_paths(&path_os));
+        let merged_path = std::env::join_paths(path_entries).expect("join PATH entries");
+
+        let _path_guard = EnvVarGuard::set("PATH", &merged_path);
+        let _tmux_tmpdir_guard = EnvVarGuard::set("TMUX_TMPDIR", &temp_root);
+        let _ah_socket_guard = EnvVarGuard::set("AH_TMUX_SOCKET", &socket_name);
+        let _tmux_guard = EnvVarGuard::unset("TMUX");
+        let _tmux_test_socket_guard = EnvVarGuard::unset("TMUX_TEST_SOCKET");
+        let _fake_log_guard = EnvVarGuard::set("AH_TEST_TMUX_LOG", &fake_tmux_log);
+        let _fake_socket_dir_guard = EnvVarGuard::set("AH_TEST_SOCKET_DIR", &socket_dir);
+        let _fake_state_dir_guard = EnvVarGuard::set("AH_TEST_STATE_DIR", &state_dir);
+
+        let tmux = TmuxMultiplexer::with_session_name("ah".to_string());
+        let opts = WindowOptions {
+            title: Some("regression-window"),
+            cwd: Some(std::path::Path::new("/tmp")),
+            ..Default::default()
+        };
+        let result = tmux.open_window(&opts);
+        assert!(
+            result.is_ok(),
+            "open_window should recover from stale socket; got: {result:?}"
+        );
+        assert!(
+            !stale_socket_path.exists(),
+            "stale socket should be removed during recovery"
+        );
+
+        let fake_log_contents = std::fs::read_to_string(&fake_tmux_log)
+            .unwrap_or_else(|_| "<missing fake tmux log>".to_string());
+        let _ = writeln!(
+            log.file,
+            "fake_tmux_log={} stale_socket={} result={:?}\n{}",
+            fake_tmux_log.display(),
+            stale_socket_path.display(),
+            result,
+            fake_log_contents
+        );
+        assert!(
+            fake_log_contents.contains("new-window"),
+            "open_window should reach new-window after stale-socket recovery"
+        );
+        assert!(
+            fake_log_contents.contains("new-session"),
+            "ensure_session should still create the management session after cleanup"
         );
     }
 
