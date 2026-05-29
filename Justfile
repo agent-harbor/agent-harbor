@@ -585,6 +585,12 @@ test-incus-native-linux-pacman-upgrade:
 test-incus-native-linux-pacman-rollback-upgrade:
     @./tests/native-linux-package-upgrade/run-incus-pacman-rollback-upgrade-test.sh
 
+# Run the Incus-backed Pacman/Arch post-takeover publication-failure rollback proof for M6.
+test-incus-native-linux-pacman-post-takeover-rollback-upgrade:
+    @AH_INCUS_PACMAN_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication \
+    AH_INCUS_PACMAN_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=incus-native-linux-pacman-post-takeover-rollback-upgrade \
+    ./tests/native-linux-package-upgrade/run-incus-pacman-rollback-upgrade-test.sh
+
 # Run the Docker-backed DEB/apt package-manager rollback fault-injection proof.
 test-native-linux-deb-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-rollback-upgrade-test.sh

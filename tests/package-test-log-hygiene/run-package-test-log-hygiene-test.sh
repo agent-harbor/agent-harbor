@@ -240,6 +240,7 @@ SLOW_TARGETS_NOT_RUN = [
     "test-incus-pacman-package-base",
     "test-incus-native-linux-pacman-upgrade",
     "test-incus-native-linux-pacman-rollback-upgrade",
+    "test-incus-native-linux-pacman-post-takeover-rollback-upgrade",
     "test-package-activation-release-gate",
 ]
 

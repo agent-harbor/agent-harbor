@@ -861,6 +861,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "run-incus-pacman-upgrade-test.sh",
             "test-incus-native-linux-pacman-rollback-upgrade:",
             "run-incus-pacman-rollback-upgrade-test.sh",
+            "test-incus-native-linux-pacman-post-takeover-rollback-upgrade:",
+            "AH_INCUS_PACMAN_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication",
         ],
         &log,
     );
@@ -2207,6 +2209,88 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         log.failure_hint()
     );
 
+    let incus_pacman_post_takeover_rollback = m6_verifications
+        .get("incus_native_linux_pacman_post_takeover_rollback_upgrade_restores_previous_daemon")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Incus Pacman/Arch post-takeover rollback workload separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        incus_pacman_post_takeover_rollback.status,
+        "completed",
+        "Incus Pacman/Arch post-takeover rollback workload proof must be marked completed after the real Incus target passed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-incus-native-linux-pacman-post-takeover-rollback-upgrade`",
+        "`tests/native-linux-package-upgrade/Incus-Pacman-Rollback-Upgrade-Test-Design.md`",
+        "`test-incus-pacman-package-base`",
+        "`ah-incus-pacman-clone-*`",
+        "`ahpacman*`",
+        "real N/N+1 nFPM `agent-harbor-fs` and `agent-harbor-cli` `.pkg.tar.zst` packages",
+        "`guest-pacman-rollback-upgrade-driver.sh`",
+        "real `pacman -U`",
+        "`AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`",
+        "successor N+1 daemon takes over",
+        "current metadata remains on N",
+        "restored N daemon from a new process",
+        "post-failure runner uses N",
+        "N+1 activation and daemon handoff after repair",
+        "new runner uses N+1",
+        "cleanup refuses live old runners",
+        "succeeds after they exit",
+        "`target/test-logs/incus-native-linux-pacman-post-takeover-rollback-upgrade/",
+        "`status=passed`",
+        "`package_manager_pacman=true`",
+        "`rollback_fault_mode=after-successor-before-publication`",
+        "`post_failure_runner_on_n=true`",
+        "`repair_activated_n_plus_one=true`",
+        "`new_runner_on_n_plus_one=true`",
+        "`post_takeover_fault_restored_daemon_from_new_n_process=true`",
+        "`post_takeover_fault_logs_reported_takeover_and_rollback_success=true`",
+        "`cleanup_refusal=true`",
+        "`cleanup_success=true`",
+        "`guest_evidence_pulled=true`",
+        "`clone_deleted_before_success=true`",
+        "`real_nfpm_pacman_packages_built=true`",
+        "`no_simulator_shortcuts=true`",
+        "generated base/network cleanup confirmed",
+        "Incus `agent-harbor-ai-tools`",
+        "real-adapter package-manager sessions",
+        "VM/macOS/Windows package workloads",
+        "Linux package release-gate integration",
+        "full M6/M7 completion",
+    ] {
+        assert!(
+            incus_pacman_post_takeover_rollback.description.contains(term)
+                || incus_pacman_post_takeover_rollback
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Incus Pacman/Arch post-takeover rollback workload proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            incus_pacman_post_takeover_rollback.description,
+            incus_pacman_post_takeover_rollback.evidence,
+            log.failure_hint()
+        );
+    }
+    assert!(
+        !m6.contains("Incus Pacman post-takeover rollback remains outstanding"),
+        "M6 must not keep the Incus Pacman post-takeover rollback proof listed as outstanding after the proof was added; {}",
+        log.failure_hint()
+    );
+    assert!(
+        !m6.contains("remaining Pacman/Arch Incus package-manager post-takeover rollback workload"),
+        "M6 must narrow Pacman/Arch Incus rollback wording after the Pacman post-takeover rollback proof was added; {}",
+        log.failure_hint()
+    );
+    assert!(
+        !m6.contains("remaining Pacman/Arch Incus package-manager rollback workloads beyond the before-adoption slice"),
+        "M6 must narrow Pacman/Arch Incus rollback wording after the Pacman post-takeover rollback proof was added; {}",
+        log.failure_hint()
+    );
+
     let linux_package_activation_gate = m6_verifications
         .get("linux_package_activation_coverage_gate_enforces_completed_linux_slices")
         .unwrap_or_else(|| {
@@ -2254,7 +2338,6 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "portable tarball, AppImage upgrade, AppImage rollback, and AppImage post-takeover rollback",
         "`appimage_post_takeover_rollback`",
         "does not claim full M6/M7 completion",
-        "remaining Pacman/Arch Incus package-manager rollback workloads beyond the before-adoption slice",
         "non-Docker portable/AppImage platform coverage",
         "VM/macOS/Windows package workloads",
         "full cross-platform release-gate orchestration",
@@ -2297,7 +2380,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "log path byte-size summaries",
         "compact success output",
         "machine-readable summary/assertion JSON",
-        "completed Incus DEB upgrade and rollback workload scripts plus the Incus RPM upgrade/rollback workload scripts, the Incus APK upgrade, before-adoption rollback, and post-takeover rollback workload scripts, and the Incus Pacman upgrade and before-adoption rollback workload scripts",
+        "completed Incus DEB upgrade and rollback workload scripts plus the Incus RPM upgrade/rollback workload scripts, the Incus APK upgrade, before-adoption rollback, and post-takeover rollback workload scripts, and the Incus Pacman upgrade, before-adoption rollback, and post-takeover rollback workload scripts",
         "`just test-incus-native-linux-deb-rollback-upgrade`",
         "`test-incus-native-linux-deb-post-takeover-rollback-upgrade`",
         "`just test-incus-rpm-package-base`",
@@ -2315,13 +2398,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`test-incus-native-linux-pacman-upgrade`",
         "`just test-incus-native-linux-pacman-rollback-upgrade`",
         "`test-incus-native-linux-pacman-rollback-upgrade`",
+        "`just test-incus-native-linux-pacman-post-takeover-rollback-upgrade`",
+        "`test-incus-native-linux-pacman-post-takeover-rollback-upgrade`",
         "controlled passing/failing runtime fixtures",
         "`just test-linux-package-activation-gate-self-test`",
         "`just test-prepared-guest-lease-maintenance`",
         "source-contracts.json",
         "`assertions.json`",
         "does not claim the full host-side package harness",
-        "remaining Pacman/Arch Incus package-manager rollback workloads beyond the before-adoption slice",
         "VM/macOS/Windows package workloads",
         "full M6/M7 release gates",
     ] {
@@ -2996,10 +3080,10 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`just test-incus-native-linux-rpm-rollback-upgrade`",
         "`just test-incus-native-linux-rpm-post-takeover-rollback-upgrade`",
         "`just test-incus-native-linux-pacman-rollback-upgrade`",
+        "`just test-incus-native-linux-pacman-post-takeover-rollback-upgrade`",
         "`just test-native-linux-package-post-takeover-rollback-evidence-gate`",
         "eight nested DEB/RPM/APK/Pacman core and AI-tools publication-failure rollback proof evidence directories",
         "Decoded real third-party adapter session events with mocked LLM",
-        "remaining Pacman/Arch Incus package-manager rollback workloads beyond the before-adoption slice",
         "VM package workloads",
         "macOS",
         "Windows",
@@ -3054,7 +3138,6 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "does not claim AppImage auto-update, Incus restore, VM snapshot restore, macOS, Windows, real adapter AppImage sessions, non-Docker portable gates",
             "The completed Linux-slice coverage policy is covered by `just test-linux-package-activation-gate`",
             "release-mode fail-closed validation and developer-mode capability-aware non-release summaries",
-            "remaining Pacman/Arch Incus package-manager rollback workloads beyond the before-adoption slice",
             "VM package workloads",
             "The log-hygiene gate satisfies the per-test log file and concise",
             "slow native package matrices",

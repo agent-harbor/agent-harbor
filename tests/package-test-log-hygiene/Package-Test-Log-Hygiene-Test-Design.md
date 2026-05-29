@@ -118,8 +118,9 @@ package workloads including `test-incus-apk-package-base`,
 `test-incus-native-linux-apk-rollback-upgrade`, and
 `test-incus-native-linux-apk-post-takeover-rollback-upgrade`, Incus
 Pacman package workloads including `test-incus-pacman-package-base`,
-`test-incus-native-linux-pacman-upgrade`, and
-`test-incus-native-linux-pacman-rollback-upgrade`, or slow
+`test-incus-native-linux-pacman-upgrade`,
+`test-incus-native-linux-pacman-rollback-upgrade`, and
+`test-incus-native-linux-pacman-post-takeover-rollback-upgrade`, or slow
 evidence-bundle producers.
 
 The prepared-matrix evidence-export self-test uses explicit wrapper self-test
