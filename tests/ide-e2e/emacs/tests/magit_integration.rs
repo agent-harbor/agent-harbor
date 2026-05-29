@@ -476,6 +476,13 @@ fn resolve_emacs_with_magit(repo: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
         return Ok((emacs, Vec::new()));
     }
 
+    // Derive the load-path from magit's own `propagatedBuildInputs` rather
+    // than hand-rolling the list. The hand-rolled variant breaks every time
+    // upstream magit reshuffles its dependency closure (cond-let was added,
+    // then removed; llama and compat have similarly drifted in and out),
+    // and the developer's local `<nixpkgs>` snapshot is unlikely to match
+    // the snapshot whoever last touched this test was using. The dynamic
+    // form auto-tracks whatever the installed nixpkgs says magit needs.
     let output = std::process::Command::new("nix")
         .args([
             "build",
@@ -483,7 +490,9 @@ fn resolve_emacs_with_magit(repo: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
             "--print-out-paths",
             "--impure",
             "--expr",
-            "let pkgs = import <nixpkgs> {}; in pkgs.symlinkJoin { name = \"emacs-magit-load-paths\"; paths = with pkgs.emacsPackages; [ magit magit-section transient with-editor compat cond-let llama seq ]; }",
+            "let pkgs = import <nixpkgs> {}; m = pkgs.emacsPackages.magit; in \
+             pkgs.symlinkJoin { name = \"emacs-magit-load-paths\"; \
+             paths = [ m ] ++ m.propagatedBuildInputs; }",
         ])
         .current_dir(repo)
         .output()

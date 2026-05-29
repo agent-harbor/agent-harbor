@@ -290,8 +290,16 @@ fn editor_install_emacs_melpa_package_install_has_bounded_timeout() {
 
     let temp = tempfile::tempdir().expect("tempdir");
     let fake_emacs = temp.path().join("fake-emacs");
-    let mut file = std::fs::File::create(&fake_emacs).expect("fake emacs");
-    writeln!(file, "#!/bin/sh\nexec sleep 30\n").expect("write fake emacs");
+    // Flush the script and drop the writable file descriptor before chmod +
+    // exec, otherwise `install_emacs` racing in below trips ETXTBSY ("Text
+    // file busy", os error 26): the kernel refuses to execve(2) a file
+    // whose inode still has an open writable FD. The drop must happen
+    // BEFORE `install_emacs` is called.
+    {
+        let mut file = std::fs::File::create(&fake_emacs).expect("fake emacs");
+        writeln!(file, "#!/bin/sh\nexec sleep 30\n").expect("write fake emacs");
+        file.sync_all().expect("sync fake emacs");
+    }
     let mut permissions = std::fs::metadata(&fake_emacs).expect("metadata").permissions();
     permissions.set_mode(0o755);
     std::fs::set_permissions(&fake_emacs, permissions).expect("chmod fake emacs");
