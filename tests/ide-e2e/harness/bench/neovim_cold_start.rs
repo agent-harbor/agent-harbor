@@ -105,13 +105,13 @@ ah.setup({{
 vim.cmd("AgentHarbor")
 local daemon = require("agent-harbor.daemon")
 local panel = require("agent-harbor.panel")
-local deadline = uv.now() + 5000
-while daemon.state ~= "connected" and uv.now() < deadline do
+for _ = 1, 100 do
   daemon.refresh()
   panel.refresh()
-  vim.wait(50, function()
-    return daemon.state == "connected"
-  end, 10)
+  if daemon.state == "connected" then
+    break
+  end
+  vim.wait(50)
 end
 panel.refresh()
 panel.render()
@@ -128,7 +128,7 @@ local payload = {{
 print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
-vim.cmd("quitall!")
+os.exit(0)
 "#,
         plugin_dir = plugin_dir.to_string_lossy()
     );

@@ -25,6 +25,7 @@ tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+wait-timeout = { workspace = true }
 
 [dev-dependencies]
 ci-skip-tracker = { workspace = true }

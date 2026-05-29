@@ -30,6 +30,12 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tracing::{info, warn};
 
+/// These cases exercise the full local task-manager launch path:
+/// mock multiplexer, `ah agent record`, command-trace shim startup, ACP client,
+/// and mock-agent scenario playback. Keep the assertions strict, but give the
+/// bridge a realistic full-suite budget instead of a unit-test-sized one.
+const LOCAL_TASK_HARNESS_EVENT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Initialize logging for tests
 fn init_logging() {
     let _ = tracing_subscriber::fmt()
@@ -73,7 +79,7 @@ async fn test_permission_request_via_local_harness() -> Result<()> {
 
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(10))
+        .timeout(LOCAL_TASK_HARNESS_EVENT_TIMEOUT)
         .build()
         .await?;
 
@@ -155,7 +161,7 @@ async fn test_file_reads_via_local_harness() -> Result<()> {
 
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(10))
+        .timeout(LOCAL_TASK_HARNESS_EVENT_TIMEOUT)
         .build()
         .await?;
 

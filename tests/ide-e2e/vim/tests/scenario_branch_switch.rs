@@ -119,7 +119,7 @@ print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             task_a_json = serde_json::to_string(&setup.task_a.task_id)?,
             task_b_json = serde_json::to_string(&setup.task_b.task_id)?,
@@ -285,7 +285,7 @@ print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             task_a_json = serde_json::to_string(&setup.task_a.task_id)?,
             task_b_json = serde_json::to_string(&setup.task_b.task_id)?,
@@ -439,7 +439,7 @@ print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             task_a_json = serde_json::to_string(&setup.task_a.task_id)?,
             task_b_json = serde_json::to_string(&setup.task_b.task_id)?,
@@ -576,7 +576,7 @@ async fn post_task(harness: &ScenarioHarness, title: &str, workspace: &Path) -> 
             "model": "test-model",
             "count": 1,
             "acpStdioLaunchCommand": {
-                "binary": "/bin/true",
+                "binary": "true",
                 "args": []
             }
         }],

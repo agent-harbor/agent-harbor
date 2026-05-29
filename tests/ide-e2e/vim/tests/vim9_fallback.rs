@@ -666,7 +666,7 @@ async fn post_branch_task(
             "model": "test-model",
             "count": 1,
             "acpStdioLaunchCommand": {
-                "binary": "/bin/true",
+                "binary": "true",
                 "args": []
             }
         }],

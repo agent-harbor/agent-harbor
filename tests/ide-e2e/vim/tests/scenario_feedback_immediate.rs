@@ -63,7 +63,7 @@ print(vim.json.encode(state))
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             setup = neovim_setup(),
             task_id_json = serde_json::to_string(&posted.task_id)?,
@@ -141,7 +141,7 @@ print(vim.json.encode({{ pending = pending, after = after }}))
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             setup = neovim_setup(),
             task_id_json = serde_json::to_string(&posted.task_id)?,

@@ -19,16 +19,109 @@
 //! task gets its own layout containing one or more windows and regions.
 
 use std::env;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::Once;
+use std::time::Duration;
 
 use ah_mux_core::*;
 use regex::Regex;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::MuxError;
+use crate::utils::{TimedCommandError, command_output_with_timeout};
 
 static INIT: Once = Once::new();
+
+const SCREEN_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn screen_command_timeout() -> Duration {
+    std::env::var("AH_SCREEN_COMMAND_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(SCREEN_COMMAND_TIMEOUT)
+}
+
+fn screen_output_with_timeout(
+    command: Command,
+    operation: &str,
+    timeout: Duration,
+) -> Result<Output, MuxError> {
+    command_output_with_timeout(command, None, timeout).map_err(|error| {
+        if error.io_kind() == Some(std::io::ErrorKind::NotFound) {
+            return MuxError::NotAvailable("screen");
+        }
+
+        match error {
+            TimedCommandError::Timeout {
+                timeout, output, ..
+            } => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                error!(
+                    operation = operation,
+                    timeout_seconds = timeout.as_secs_f64(),
+                    stdout = %stdout.trim(),
+                    stderr = %stderr.trim(),
+                    "screen command timed out"
+                );
+                MuxError::CommandFailed(format!(
+                    "screen {operation} timed out after {timeout:?}; stdout: {}; stderr: {}",
+                    stdout.trim(),
+                    stderr.trim()
+                ))
+            }
+            TimedCommandError::Spawn { .. }
+            | TimedCommandError::Stdin { .. }
+            | TimedCommandError::Wait { .. } => {
+                MuxError::Other(format!("failed to run screen {operation}: {error}"))
+            }
+        }
+    })
+}
+
+fn screen_output(command: Command, operation: &str) -> Result<Output, MuxError> {
+    screen_output_with_timeout(command, operation, screen_command_timeout())
+}
+
+fn screen_status_error(operation: &str, output: &Output) -> MuxError {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    MuxError::CommandFailed(format!(
+        "screen {operation} failed with status {}; stdout: {}; stderr: {}",
+        output.status,
+        stdout.trim(),
+        stderr.trim()
+    ))
+}
+
+fn screen_checked_output(command: Command, operation: &str) -> Result<Output, MuxError> {
+    let output = screen_output(command, operation)?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(screen_status_error(operation, &output))
+    }
+}
+
+fn escape_screen_shell_command(command: &str) -> String {
+    command.replace('\\', "\\\\").replace('$', "\\$").replace('\'', "'\\''")
+}
+
+fn build_screen_stuff_shell_command(
+    cwd: Option<&std::path::Path>,
+    initial_cmd: Option<&str>,
+) -> String {
+    let cmd_str = match (cwd, initial_cmd) {
+        (Some(cwd), Some(cmd)) => format!("cd '{}' && {}", cwd.display(), cmd),
+        (Some(cwd), None) => format!("cd '{}' && bash", cwd.display()),
+        (None, Some(cmd)) => cmd.to_string(),
+        (None, None) => return "bash\n".to_string(),
+    };
+
+    format!("bash -lc '{}'\n", escape_screen_shell_command(&cmd_str))
+}
 
 /// Resolve the directory the test harness wants `screen` to use for its
 /// per-user socket.
@@ -79,10 +172,9 @@ impl ScreenMultiplexer {
         debug!("Checking GNU Screen availability");
 
         // Check if screen is available
-        let output = screen_command().arg("--version").output().map_err(|e| {
-            error!(error = %e, component = "ah-mux", "Failed to run screen --version");
-            MuxError::Other(format!("Failed to run screen --version: {}", e))
-        })?;
+        let mut command = screen_command();
+        command.arg("--version");
+        let output = screen_output(command, "--version")?;
 
         if !output.status.success() {
             warn!(
@@ -115,18 +207,15 @@ impl ScreenMultiplexer {
 
         // Create agent-harbor layout
         // screen -S <session_name> -X layout new agent-harbor
-        let output = screen_command()
+        let mut command = screen_command();
+        command
             .arg("-S")
             .arg(&session_name)
             .arg("-X")
             .arg("layout")
             .arg("new")
-            .arg("agent-harbor")
-            .output()
-            .map_err(|e| {
-                error!(error = %e, session_name = %session_name, "Failed to create agent-harbor layout");
-                MuxError::Other(format!("Failed to create agent-harbor layout: {}", e))
-            })?;
+            .arg("agent-harbor");
+        let output = screen_output(command, "layout new agent-harbor")?;
 
         if !output.status.success() {
             debug!(session_name = %session_name, "Layout creation returned non-success status (might already exist)");
@@ -134,17 +223,9 @@ impl ScreenMultiplexer {
 
         // Select window 0 (original agent-harbor-tui)
         // screen -S <session_name> -X select 0
-        let output = screen_command()
-            .arg("-S")
-            .arg(&session_name)
-            .arg("-X")
-            .arg("select")
-            .arg("0")
-            .output()
-            .map_err(|e| {
-                error!(error = %e, session_name = %session_name, "Failed to select window 0");
-                MuxError::Other(format!("Failed to select window 0: {}", e))
-            })?;
+        let mut command = screen_command();
+        command.arg("-S").arg(&session_name).arg("-X").arg("select").arg("0");
+        let output = screen_output(command, "select window 0")?;
 
         if !output.status.success() {
             debug!(session_name = %session_name, "Window 0 selection returned non-success status");
@@ -165,9 +246,9 @@ impl Multiplexer for ScreenMultiplexer {
         fields(component = "ah-mux", operation = "check_availability")
     )]
     fn is_available(&self) -> bool {
-        let available = screen_command()
-            .arg("--version")
-            .output()
+        let mut command = screen_command();
+        command.arg("--version");
+        let available = screen_output(command, "--version")
             .map(|output| output.status.success())
             .unwrap_or(false);
 
@@ -178,7 +259,9 @@ impl Multiplexer for ScreenMultiplexer {
     fn version(&self) -> Option<String> {
         // Run screen --version to get version
         // Output is like "Screen version 4.09.00 (GNU) 30-Jan-22" or "Screen version 5.0.1 (GNU) 01-Dec-24"
-        screen_command().arg("--version").output().ok().and_then(|output| {
+        let mut command = screen_command();
+        command.arg("--version");
+        screen_output(command, "--version").ok().and_then(|output| {
             if output.status.success() {
                 let version_str = String::from_utf8_lossy(&output.stdout);
                 // Extract version number from "Screen version X.Y.Z"
@@ -220,25 +303,31 @@ impl Multiplexer for ScreenMultiplexer {
 
         // Create a new layout for this task
         // screen -S <session_name> -X layout new <task_name>
-        let _split_layout_cmd = screen_command()
+        let mut layout_command = screen_command();
+        layout_command
             .arg("-S")
             .arg(&session_name)
             .arg("-X")
             .arg("layout")
             .arg("new")
-            .arg(task_name)
-            .output();
+            .arg(task_name);
+        if let Err(error) = screen_output(layout_command, "layout new task") {
+            debug!(error = %error, session_name = %session_name, task_name = %task_name, "Screen layout creation did not complete");
+        }
 
         // Create a new window within this layout with the task name as its title
         // screen -S <session_name> -X screen -t <task_name>
-        let _screen_cmd = screen_command()
+        let mut new_window_command = screen_command();
+        new_window_command
             .arg("-S")
             .arg(&session_name)
             .arg("-X")
             .arg("screen")
             .arg("-t")
-            .arg(task_name)
-            .output();
+            .arg(task_name);
+        if let Err(error) = screen_output(new_window_command, "screen -t task") {
+            debug!(error = %error, session_name = %session_name, task_name = %task_name, "Screen window creation did not complete");
+        }
         // -- Finish new task layout --
 
         info!(session_name = %session_name, task_name = %task_name, "Window opened successfully");
@@ -261,13 +350,23 @@ impl Multiplexer for ScreenMultiplexer {
         let session_name = std::env::var("STY").unwrap_or_default();
         match window {
             Some(w) => {
-                let _select_window_cmd = screen_command()
+                let mut select_window_command = screen_command();
+                select_window_command
                     .arg("-S")
                     .arg(&session_name)
                     .arg("-X")
                     .arg("select")
-                    .arg(w)
-                    .output();
+                    .arg(w);
+                let output = screen_output(select_window_command, "select split window")?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    debug!(
+                        session_name = %session_name,
+                        window = %w,
+                        stderr = %stderr.trim(),
+                        "Screen window selection returned non-success status; splitting current window"
+                    );
+                }
             }
             None => {
                 debug!("No window specified for GNU Screen split operation");
@@ -293,20 +392,17 @@ impl Multiplexer for ScreenMultiplexer {
         if let SplitDirection::Vertical = dir {
             split_cmd.arg("-v");
         }
-        let _split_result = split_cmd.output();
+        screen_checked_output(split_cmd, "split region")?;
 
         // screen -S <session_name> -X focus <direction>
-        let _focus_cmd = screen_command()
-            .arg("-S")
-            .arg(&session_name)
-            .arg("-X")
-            .arg("focus")
-            .arg(focus_dir)
-            .output();
+        let mut focus_command = screen_command();
+        focus_command.arg("-S").arg(&session_name).arg("-X").arg("focus").arg(focus_dir);
+        screen_checked_output(focus_command, "focus split region")?;
 
         // screen -S <session_name> -X screen
-        let _screen_cmd =
-            screen_command().arg("-S").arg(&session_name).arg("-X").arg("screen").output();
+        let mut new_region_window_command = screen_command();
+        new_region_window_command.arg("-S").arg(&session_name).arg("-X").arg("screen");
+        screen_checked_output(new_region_window_command, "create split shell")?;
         // -- Finish split --
 
         let mut stuff_command = screen_command();
@@ -314,44 +410,11 @@ impl Multiplexer for ScreenMultiplexer {
 
         if let Some(cwd) = opts.cwd {
             debug!(cwd = %cwd.display(), "Setting working directory for pane");
-
-            // Screen doesn't support setting CWD directly, so we use bash -lc with cd
-            let cmd_str = if let Some(cmd) = initial_cmd {
-                format!("cd '{}' && {}", cwd.display(), cmd)
-            } else {
-                format!("cd '{}' && bash", cwd.display())
-            };
-
-            // For Screen's stuff command, we need to properly escape the string.
-            // Screen uses $ for special escape sequences. We need to escape:
-            // - Single quotes: use '\'' (end quote, escaped quote, start quote)
-            // - Dollar signs: use \$
-            // The entire command is wrapped in single quotes for Screen
-            let escaped_cmd = cmd_str
-                .replace('\\', "\\\\") // Escape backslashes first
-                .replace('$', "\\$") // Escape dollar signs
-                .replace('\'', "'\\''"); // Escape single quotes using shell-safe method
-
-            // Build the command: bash -lc '<escaped_cmd>' followed by newline
-            // The newline (\n) tells Screen to press Enter after typing
-            let full_cmd = format!("bash -lc '{}'\n", escaped_cmd);
-
-            stuff_command.arg(full_cmd);
-        } else if let Some(cmd) = initial_cmd {
-            // Escape for Screen's stuff command
-            let escaped_cmd = cmd
-                .replace('\\', "\\\\") // Escape backslashes first
-                .replace('$', "\\$") // Escape dollar signs
-                .replace('\'', "'\\''"); // Escape single quotes
-
-            let full_cmd = format!("bash -lc '{}'\n", escaped_cmd);
-            stuff_command.arg(full_cmd);
-        } else {
-            // Just start bash with a newline
-            let _ = stuff_command.arg("bash\n");
         }
 
-        let _ = stuff_command.output();
+        let stuff_text = build_screen_stuff_shell_command(opts.cwd, initial_cmd);
+        stuff_command.arg(stuff_text);
+        screen_checked_output(stuff_command, "stuff split command")?;
 
         // For screen, we don't have reliable pane IDs like tmux
         // Screen's window concept is different - it's more like a window manager
@@ -382,10 +445,7 @@ impl Multiplexer for ScreenMultiplexer {
         let mut command = screen_command();
         command.arg("-S").arg(&session_name).arg("-X").arg("stuff").arg(stuff_command);
 
-        let output = command.output().map_err(|e| {
-            error!(error = %e, session_name = %session_name, pane_id = %pane, "Failed to send command to screen");
-            MuxError::Other(format!("Failed to send command to screen: {}", e))
-        })?;
+        let output = screen_output(command, "stuff command")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -411,10 +471,7 @@ impl Multiplexer for ScreenMultiplexer {
         let mut command = screen_command();
         command.arg("-S").arg(&session_name).arg("-X").arg("stuff").arg(text);
 
-        let output = command.output().map_err(|e| {
-            error!(error = %e, session_name = %session_name, pane_id = %pane, "Failed to send text to screen");
-            MuxError::Other(format!("Failed to send text to screen: {}", e))
-        })?;
+        let output = screen_output(command, "stuff text")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -441,17 +498,9 @@ impl Multiplexer for ScreenMultiplexer {
 
         // Use screen -X select to switch to a window by title
         // Screen can select by window title using the select command
-        let output = screen_command()
-            .arg("-S")
-            .arg(&session_name)
-            .arg("-X")
-            .arg("select")
-            .arg(window)
-            .output()
-            .map_err(|e| {
-                error!(error = %e, window_id = %window, "Failed to select screen window");
-                MuxError::Other(format!("Failed to select screen window: {}", e))
-            })?;
+        let mut command = screen_command();
+        command.arg("-S").arg(&session_name).arg("-X").arg("select").arg(window);
+        let output = screen_output(command, "select window")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -485,16 +534,9 @@ impl Multiplexer for ScreenMultiplexer {
         debug!(session_name = %session_name, filter = ?title_substr, "Listing Screen windows");
 
         // screen -S <session_name> -Q windows
-        let output = screen_command()
-            .arg("-S")
-            .arg(&session_name)
-            .arg("-Q")
-            .arg("windows")
-            .output()
-            .map_err(|e| {
-                error!(error = %e, "Failed to list screen windows");
-                MuxError::Other(format!("Failed to list screen windows: {}", e))
-            })?;
+        let mut command = screen_command();
+        command.arg("-S").arg(&session_name).arg("-Q").arg("windows");
+        let output = screen_output(command, "query windows")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -566,17 +608,19 @@ impl Multiplexer for ScreenMultiplexer {
             if let Some(cmd_str) = command {
                 debug!(command = %cmd_str, "Sending command to current session");
                 let stuff_text = format!("{}\n", cmd_str);
-                let send_status = screen_command().args(["-X", "stuff", &stuff_text]).status();
+                let mut command = screen_command();
+                command.args(["-X", "stuff", &stuff_text]);
+                let send_output = screen_output(command, "stuff current session");
 
-                match send_status {
-                    Ok(s) if s.success() => {
+                match send_output {
+                    Ok(output) if output.status.success() => {
                         debug!("Command sent successfully to current session");
                     }
-                    Ok(s) => {
-                        warn!(exit_code = ?s.code(), "screen -X stuff returned non-zero");
+                    Ok(output) => {
+                        warn!(exit_code = ?output.status.code(), "screen -X stuff returned non-zero");
                     }
-                    Err(e) => {
-                        warn!(error = %e, "Failed to send command to current session");
+                    Err(error) => {
+                        warn!(error = %error, "Failed to send command to current session");
                     }
                 }
             }
@@ -587,9 +631,9 @@ impl Multiplexer for ScreenMultiplexer {
         // ── Check whether the target session already exists ─────────
         // `screen -list` exits 0 when there are matching sessions and
         // non-zero otherwise. We parse stdout to confirm the session exists.
-        let has_session = screen_command()
-            .args(["-list", session_name])
-            .output()
+        let mut list_command = screen_command();
+        list_command.args(["-list", session_name]);
+        let has_session = screen_output(list_command, "list sessions")
             .map(|o| {
                 let stdout = String::from_utf8_lossy(&o.stdout);
                 stdout.contains(session_name)
@@ -611,13 +655,7 @@ impl Multiplexer for ScreenMultiplexer {
                 cmd.current_dir(cwd);
             }
 
-            let status = cmd.status().map_err(MuxError::Io)?;
-            if !status.success() {
-                return Err(MuxError::CommandFailed(format!(
-                    "screen -d -m -S {} failed",
-                    session_name
-                )));
-            }
+            screen_checked_output(cmd, "create detached session")?;
 
             // Give the session a brief moment to start.
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -625,19 +663,19 @@ impl Multiplexer for ScreenMultiplexer {
             // If an initial command was provided, send it via `stuff`.
             if let Some(cmd_str) = command {
                 let stuff_text = format!("{}\n", cmd_str);
-                let send_status = screen_command()
-                    .args(["-S", session_name, "-X", "stuff", &stuff_text])
-                    .status();
+                let mut command = screen_command();
+                command.args(["-S", session_name, "-X", "stuff", &stuff_text]);
+                let send_output = screen_output(command, "stuff initial session command");
 
-                match send_status {
-                    Ok(s) if s.success() => {
+                match send_output {
+                    Ok(output) if output.status.success() => {
                         debug!("Initial command sent to screen session");
                     }
-                    Ok(s) => {
-                        warn!(exit_code = ?s.code(), "screen -X stuff returned non-zero");
+                    Ok(output) => {
+                        warn!(exit_code = ?output.status.code(), "screen -X stuff returned non-zero");
                     }
-                    Err(e) => {
-                        warn!(error = %e, "Failed to send initial command to screen session");
+                    Err(error) => {
+                        warn!(error = %error, "Failed to send initial command to screen session");
                     }
                 }
             }
@@ -738,7 +776,9 @@ impl TestMultiplexer for ScreenMultiplexer {
         use std::{thread, time::Duration};
 
         // 1) Check if screen is runnable at all
-        let version_output = screen_command().arg("--version").output().ok()?;
+        let mut command = screen_command();
+        command.arg("--version");
+        let version_output = screen_output(command, "--version").ok()?;
         debug!(
             "screen --version: status={:?}, stdout={}, stderr={}",
             version_output.status,
@@ -751,7 +791,9 @@ impl TestMultiplexer for ScreenMultiplexer {
         }
 
         // 2) Try to start a detached session
-        let start_output = screen_command().args(["-d", "-m", "-S", name]).output().ok()?;
+        let mut command = screen_command();
+        command.args(["-d", "-m", "-S", name]);
+        let start_output = screen_output(command, "create test detached session").ok()?;
         debug!(
             "screen -d -m -S {}: status={:?}, stdout={}, stderr={}",
             name,
@@ -769,7 +811,9 @@ impl TestMultiplexer for ScreenMultiplexer {
         thread::sleep(Duration::from_millis(500));
 
         // 4) Verify the session exists
-        let ls_output = screen_command().arg("-ls").output().ok()?;
+        let mut command = screen_command();
+        command.arg("-ls");
+        let ls_output = screen_output(command, "list test sessions").ok()?;
         debug!(
             "screen -ls: status={:?}, stdout={}, stderr={}",
             ls_output.status,
@@ -801,7 +845,9 @@ impl TestMultiplexer for ScreenMultiplexer {
     }
 
     fn stop_session(session_id: &str) {
-        let _ = screen_command().args(["-S", session_id, "-X", "quit"]).status();
+        let mut command = screen_command();
+        command.args(["-S", session_id, "-X", "quit"]);
+        let _ = screen_output(command, "quit session");
     }
 }
 
@@ -813,6 +859,24 @@ mod tests {
     use serial_test::serial;
 
     use super::*;
+
+    fn unique_test_log_path(test_name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "ah-mux-screen-{}-{}-{}.log",
+            test_name,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    fn log_status(path: &std::path::Path) -> String {
+        let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        format!("log: {}, size: {} bytes", path.display(), size)
+    }
 
     /// Initialize tracing for tests if not already initialized
     fn init_tracing() {
@@ -881,7 +945,9 @@ mod tests {
             if let Ok(entries) = std::fs::read_dir(&self.path) {
                 for entry in entries.flatten() {
                     if let Some(name) = entry.file_name().to_str() {
-                        let _ = screen_command().args(["-S", name, "-X", "quit"]).output();
+                        let mut command = screen_command();
+                        command.args(["-S", name, "-X", "quit"]);
+                        let _ = screen_output(command, "quit guarded session");
                     }
                 }
             }
@@ -904,7 +970,9 @@ mod tests {
         // This is a simple sanity check that the function works
 
         // If screen is installed, we should get a version
-        if screen_command().arg("--version").output().is_ok() {
+        let mut command = screen_command();
+        command.arg("--version");
+        if screen_output(command, "--version").is_ok() {
             if let Ok(mux) = ScreenMultiplexer::new() {
                 let version = mux.version();
                 assert!(
@@ -944,7 +1012,9 @@ mod tests {
         ensure_test_screendir();
 
         // 1) Check if screen is runnable at all
-        let version_output = screen_command().arg("--version").output().ok()?;
+        let mut command = screen_command();
+        command.arg("--version");
+        let version_output = screen_output(command, "--version").ok()?;
         debug!(
             "screen --version: status={:?}, stdout={}, stderr={}",
             version_output.status,
@@ -957,7 +1027,9 @@ mod tests {
         }
 
         // 2) Try to start a detached session
-        let start_output = screen_command().args(["-d", "-m", "-S", name]).output().ok()?;
+        let mut command = screen_command();
+        command.args(["-d", "-m", "-S", name]);
+        let start_output = screen_output(command, "create test detached session").ok()?;
         debug!(
             "screen -d -m -S {}: status={:?}, stdout={}, stderr={}",
             name,
@@ -975,7 +1047,9 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
 
         // 4) Verify the session exists
-        let ls_output = screen_command().arg("-ls").output().ok()?;
+        let mut command = screen_command();
+        command.arg("-ls");
+        let ls_output = screen_output(command, "list test sessions").ok()?;
         debug!(
             "screen -ls: status={:?}, stdout={}, stderr={}",
             ls_output.status,
@@ -1011,7 +1085,9 @@ mod tests {
 
     /// Stop and kill the screen session
     pub(crate) fn stop_session(sty: &str) {
-        let _ = screen_command().args(["-S", sty, "-X", "quit"]).status();
+        let mut command = screen_command();
+        command.args(["-S", sty, "-X", "quit"]);
+        let _ = screen_output(command, "quit test session");
     }
 
     /// Verifies that id() returns "screen" for the multiplexer.
@@ -1224,6 +1300,67 @@ mod tests {
         assert_eq!(windows[0], "task-123");
         assert_eq!(windows[1], "window-456");
         assert_eq!(windows[2], "test789");
+    }
+
+    /// Verifies that split_pane builds the exact shell payload sent via
+    /// `screen -X stuff` for commands containing shell-sensitive characters.
+    #[test]
+    fn test_screen_stuff_shell_command_escapes_initial_cmd() {
+        let log_path = unique_test_log_path("stuff-shell-command-escaping");
+        let input = "echo 'test $HOME \\path'";
+        let payload = build_screen_stuff_shell_command(None, Some(input));
+        std::fs::write(&log_path, format!("input={input:?}\npayload={payload:?}\n"))
+            .expect("write test log");
+
+        assert_eq!(
+            payload,
+            concat!(r#"bash -lc 'echo '\''test \$HOME \\path'\'''"#, "\n"),
+            "screen stuff payload must preserve literal dollar signs, backslashes, and single quotes; {}",
+            log_status(&log_path)
+        );
+    }
+
+    /// Verifies short-lived GNU Screen control commands are bounded before
+    /// nextest's outer timeout has to kill the whole test process.
+    #[test]
+    #[cfg(not(windows))]
+    fn test_screen_output_with_timeout_reports_hung_command() {
+        let log_path = unique_test_log_path("command-timeout");
+        std::fs::write(
+            &log_path,
+            "starting screen command timeout regression test\n",
+        )
+        .expect("write test log");
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf started; sleep 5"]);
+        let timeout = Duration::from_secs(1);
+        let started = std::time::Instant::now();
+        let result = screen_output_with_timeout(command, "test hung command", timeout);
+        let elapsed = started.elapsed();
+
+        std::fs::write(
+            &log_path,
+            format!("elapsed={elapsed:?}\nresult={result:?}\n"),
+        )
+        .expect("write timeout diagnostics");
+
+        let Err(MuxError::CommandFailed(message)) = result else {
+            panic!(
+                "hung command should report a command failure timeout; {}",
+                log_status(&log_path)
+            );
+        };
+        assert!(
+            message.contains("timed out after"),
+            "timeout message should identify the timeout; {}; message: {message}",
+            log_status(&log_path)
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout wrapper waited too long ({elapsed:?}); {}",
+            log_status(&log_path)
+        );
     }
 
     /// Verifies send_text sends keystrokes to a screen session.
@@ -2258,7 +2395,9 @@ mod tests {
 
         // Verify cleanup
         thread::sleep(Duration::from_millis(200));
-        let output = screen_command().arg("-ls").output().unwrap();
+        let mut command = screen_command();
+        command.arg("-ls");
+        let output = screen_output(command, "list sessions after cleanup").unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(!stdout.contains(&sty));
     }
@@ -2289,7 +2428,9 @@ mod tests {
         let session_name = format!("test-ss-scrn-{}", ts);
 
         // Ensure clean slate.
-        let _ = screen_command().args(["-S", &session_name, "-X", "quit"]).output();
+        let mut command = screen_command();
+        command.args(["-S", &session_name, "-X", "quit"]);
+        let _ = screen_output(command, "quit stale test session");
 
         let name_for_thread = session_name.clone();
         let handle = thread::spawn(move || {
@@ -2305,7 +2446,9 @@ mod tests {
         let mut found = false;
         for _ in 0..25 {
             thread::sleep(Duration::from_millis(200));
-            let ls = screen_command().arg("-list").output();
+            let mut command = screen_command();
+            command.arg("-list");
+            let ls = screen_output(command, "poll sessions");
             if let Ok(output) = ls {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if stdout.contains(&session_name) {
@@ -2321,7 +2464,9 @@ mod tests {
         );
 
         // Clean up: kill session to unblock the thread.
-        let _ = screen_command().args(["-S", &session_name, "-X", "quit"]).output();
+        let mut command = screen_command();
+        command.args(["-S", &session_name, "-X", "quit"]);
+        let _ = screen_output(command, "quit start_session test session");
 
         let _ = handle.join().expect("start_session thread must not panic");
     }
@@ -2349,9 +2494,9 @@ mod tests {
         // Count how many sessions match our name.
         let count_sessions = || -> usize {
             let name = session_name.clone();
-            screen_command()
-                .arg("-list")
-                .output()
+            let mut command = screen_command();
+            command.arg("-list");
+            screen_output(command, "count sessions")
                 .map(|o| {
                     String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(&name)).count()
                 })
@@ -2403,7 +2548,9 @@ mod tests {
         let session_name = format!("test-ss-scrn-inside-{}", ts);
 
         // Clean slate.
-        let _ = screen_command().args(["-S", &session_name, "-X", "quit"]).output();
+        let mut command = screen_command();
+        command.args(["-S", &session_name, "-X", "quit"]);
+        let _ = screen_output(command, "quit stale target session");
 
         // Create a detached session.
         let sty = match start_session(&session_name) {
@@ -2459,8 +2606,12 @@ mod tests {
         let session_name_2 = format!("test-ss-scrn-diff-2-{}", ts);
 
         // Clean slate.
-        let _ = screen_command().args(["-S", &session_name_1, "-X", "quit"]).output();
-        let _ = screen_command().args(["-S", &session_name_2, "-X", "quit"]).output();
+        let mut command = screen_command();
+        command.args(["-S", &session_name_1, "-X", "quit"]);
+        let _ = screen_output(command, "quit stale source session");
+        let mut command = screen_command();
+        command.args(["-S", &session_name_2, "-X", "quit"]);
+        let _ = screen_output(command, "quit stale target session");
 
         // Create session 1 (the one we're "inside").
         let sty_1 = match start_session(&session_name_1) {
@@ -2490,9 +2641,9 @@ mod tests {
         );
 
         // Verify that session 2 was NOT created (proving early return).
-        let has_session_2 = screen_command()
-            .arg("-list")
-            .output()
+        let mut command = screen_command();
+        command.arg("-list");
+        let has_session_2 = screen_output(command, "list sessions after inside-start")
             .map(|o| {
                 let stdout = String::from_utf8_lossy(&o.stdout);
                 stdout.contains(&session_name_2)

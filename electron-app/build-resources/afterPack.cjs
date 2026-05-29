@@ -40,6 +40,7 @@
 const { execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 
 exports.default = async function afterPack(context) {
   if (context.electronPlatformName !== 'darwin') return;
@@ -50,6 +51,11 @@ exports.default = async function afterPack(context) {
 
   if (!fs.existsSync(extensionPath)) {
     console.log('  No FSKit extension found in bundle, skipping extension signing');
+    return;
+  }
+
+  if (process.env.SKIP_CODESIGN === '1') {
+    console.log('  SKIP_CODESIGN=1, skipping FSKit extension signing');
     return;
   }
 
@@ -65,15 +71,18 @@ exports.default = async function afterPack(context) {
     'AgentFSKitExtension.entitlements',
   );
 
+  const keychain = process.env.CODESIGN_KEYCHAIN || '';
+  configureKeychain(keychain);
+
   let identity = process.env.CODESIGN_IDENTITY || process.env.CSC_NAME;
   if (!identity) {
     // Auto-discover signing identity from keychain, matching electron-builder behaviour.
     // Use the SHA-1 hash instead of the name to avoid "ambiguous" errors when
     // multiple certificates share the same common name.
     try {
-      const out = execFileSync('security', ['find-identity', '-v', '-p', 'codesigning'], {
-        encoding: 'utf8',
-      });
+      const args = ['find-identity', '-v', '-p', 'codesigning'];
+      if (keychain) args.push(keychain);
+      const out = execFileSync('security', args, { encoding: 'utf8' });
       const match = out.match(/^\s*\d+\)\s+([A-F0-9]+)\s+"(Apple Development:[^"]+)"/m);
       if (match) {
         identity = match[1];
@@ -84,11 +93,13 @@ exports.default = async function afterPack(context) {
     }
   }
   if (!identity) {
-    console.log(
-      '  No signing identity (CODESIGN_IDENTITY / CSC_NAME / keychain), skipping extension signing',
+    throw new Error(
+      'No FSKit signing identity found. Run `just user-setup` or set CODESIGN_IDENTITY/CSC_NAME. ' +
+        'Use SKIP_CODESIGN=1 only when a later release step signs the complete app bundle.',
     );
-    return;
   }
+
+  verifySigningIdentity(identity, keychain);
 
   // --- Embed provisioning profiles ---
 
@@ -121,23 +132,20 @@ exports.default = async function afterPack(context) {
   console.log('  Signing FSKit extension binary...');
   execFileSync(
     'codesign',
-    ['--force', '--sign', identity, '--options', 'runtime', extensionBinary],
+    codesignArgs(identity, keychain, ['--options', 'runtime', extensionBinary]),
     { stdio: 'inherit' },
   );
 
   console.log('  Signing FSKit extension bundle...');
   execFileSync(
     'codesign',
-    [
-      '--force',
-      '--sign',
-      identity,
+    codesignArgs(identity, keychain, [
       '--entitlements',
       extensionEntitlements,
       '--options',
       'runtime',
       extensionPath,
-    ],
+    ]),
     { stdio: 'inherit' },
   );
 
@@ -147,6 +155,65 @@ exports.default = async function afterPack(context) {
   });
   console.log('  FSKit extension signed and verified');
 };
+
+function configureKeychain(keychain) {
+  if (!keychain) return;
+
+  const password = process.env.CODESIGN_KEYCHAIN_PASSWORD || '';
+  if (password) {
+    execFileSync('security', ['unlock-keychain', '-p', password, keychain], { stdio: 'inherit' });
+    execFileSync(
+      'security',
+      [
+        'set-key-partition-list',
+        '-S',
+        'apple-tool:,apple:,codesign:',
+        '-s',
+        '-k',
+        password,
+        keychain,
+      ],
+      { stdio: 'inherit' },
+    );
+  }
+
+  execFileSync(
+    'security',
+    ['list-keychains', '-d', 'user', '-s', keychain, '/Library/Keychains/System.keychain'],
+    {
+      stdio: 'inherit',
+    },
+  );
+}
+
+function codesignArgs(identity, keychain, args) {
+  const fullArgs = ['--force', '--sign', identity];
+  if (keychain) fullArgs.push('--keychain', keychain);
+  fullArgs.push(...args);
+  return fullArgs;
+}
+
+function verifySigningIdentity(identity, keychain) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-harbor-codesign-preflight-'));
+  const probe = path.join(tmpDir, 'codesign-probe');
+  try {
+    fs.copyFileSync('/bin/echo', probe);
+    execFileSync('codesign', codesignArgs(identity, keychain, ['--options', 'runtime', probe]), {
+      stdio: 'pipe',
+    });
+  } catch (error) {
+    const stderr = error.stderr ? error.stderr.toString().trim() : '';
+    const detail = stderr ? `\n\ncodesign output:\n${stderr}` : '';
+    throw new Error(
+      `Signing identity '${identity}' is present but cannot sign binaries. ` +
+        'On local machines this usually means the login keychain is locked or the private key ACL does not allow non-interactive codesign. ' +
+        'Unlock the keychain, run `just user-setup`, or set CODESIGN_KEYCHAIN and CODESIGN_KEYCHAIN_PASSWORD for a build keychain.' +
+        detail,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
 
 /**
  * Embed a provisioning profile into the bundle.

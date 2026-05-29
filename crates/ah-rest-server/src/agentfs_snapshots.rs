@@ -412,7 +412,10 @@ struct ImportedBranch {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-type ImportMountSession = fuser::BackgroundSession;
+enum ImportMountSession {
+    Fuse(fuser::BackgroundSession),
+    MaterializedDirectory,
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 struct ImportMountSession;
@@ -3070,8 +3073,13 @@ fn spawn_import_mount_platform(
     mount_path: &Path,
 ) -> ServerResult<ImportMountSession> {
     if !agentfs_import_mounts_available() {
+        if runtime.can_materialize_static_tree()? {
+            materialize_static_import_tree(runtime, mount_path)?;
+            return Ok(ImportMountSession::MaterializedDirectory);
+        }
         return Err(ServerError::Internal(
-            "AgentFS import mounts require a loaded macFUSE system extension on macOS".to_string(),
+            "AgentFS lazy import mounts require a loaded macFUSE system extension on macOS"
+                .to_string(),
         ));
     }
 
@@ -3084,12 +3092,130 @@ fn spawn_import_mount_platform(
         // mounts are explicitly unmounted when an import is deleted or when the
         // snapshot service is dropped.
     ];
-    fuser::spawn_mount2(ImportedBranchFs { runtime }, mount_path, &options).map_err(|err| {
+    fuser::spawn_mount2(ImportedBranchFs { runtime }, mount_path, &options)
+        .map(ImportMountSession::Fuse)
+        .map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to mount AgentFS import at '{}': {err}",
+                mount_path.display()
+            ))
+        })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn materialize_static_import_tree(
+    runtime: Arc<ImportedBranchRuntime>,
+    mount_path: &Path,
+) -> ServerResult<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(mount_path).map_err(|err| {
         ServerError::Internal(format!(
-            "failed to mount AgentFS import at '{}': {err}",
+            "failed to create AgentFS static import root '{}': {err}",
             mount_path.display()
         ))
-    })
+    })?;
+
+    let mut dirs = Vec::<(PathBuf, u32)>::new();
+    let mut entries = runtime.manifest.entries.clone();
+    entries.sort_by_key(|entry| (entry.path.matches('/').count(), entry.path.clone()));
+
+    for entry in entries {
+        let relative = normalize_manifest_entry_path(&entry.path)?;
+        let target = mount_path.join(&relative);
+        match entry.kind {
+            AgentFsManifestEntryKind::Directory => {
+                fs::create_dir_all(&target).map_err(|err| {
+                    ServerError::Internal(format!(
+                        "failed to create AgentFS static import directory '{}': {err}",
+                        target.display()
+                    ))
+                })?;
+                dirs.push((target, readonly_dir_mode(entry.mode)));
+            }
+            AgentFsManifestEntryKind::File => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        ServerError::Internal(format!(
+                            "failed to create AgentFS static import parent '{}': {err}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                let bytes = runtime.fetch_verified_blob(&entry)?;
+                fs::write(&target, bytes).map_err(|err| {
+                    ServerError::Internal(format!(
+                        "failed to write AgentFS static import file '{}': {err}",
+                        target.display()
+                    ))
+                })?;
+                fs::set_permissions(
+                    &target,
+                    fs::Permissions::from_mode(readonly_file_mode(entry.mode)),
+                )
+                .map_err(|err| {
+                    ServerError::Internal(format!(
+                        "failed to set AgentFS static import file permissions '{}': {err}",
+                        target.display()
+                    ))
+                })?;
+            }
+            AgentFsManifestEntryKind::Symlink => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        ServerError::Internal(format!(
+                            "failed to create AgentFS static import parent '{}': {err}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                let bytes = runtime.fetch_verified_blob(&entry)?;
+                std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&bytes), &target).map_err(
+                    |err| {
+                        ServerError::Internal(format!(
+                            "failed to create AgentFS static import symlink '{}': {err}",
+                            target.display()
+                        ))
+                    },
+                )?;
+            }
+        }
+    }
+
+    dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, mode) in dirs {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to set AgentFS static import directory permissions '{}': {err}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn readonly_file_mode(mode: u32) -> u32 {
+    let mut mode = mode & 0o777;
+    if mode == 0 {
+        mode = 0o444;
+    }
+    mode &= !0o222;
+    if mode & 0o444 == 0 {
+        mode |= 0o444;
+    }
+    mode
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn readonly_dir_mode(mode: u32) -> u32 {
+    let mut mode = mode & 0o777;
+    if mode == 0 {
+        mode = 0o755;
+    }
+    mode |= 0o555;
+    mode & !0o222
 }
 
 #[cfg(target_os = "macos")]
@@ -3122,8 +3248,13 @@ fn agentfs_import_mounts_available_platform() -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn stop_import_mount_platform(session: ImportMountSession, mount_path: &Path) {
-    unmount_import_path(mount_path);
-    drop(session);
+    match session {
+        ImportMountSession::Fuse(session) => {
+            unmount_import_path(mount_path);
+            drop(session);
+        }
+        ImportMountSession::MaterializedDirectory => {}
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -3344,6 +3475,22 @@ impl ImportedBranchRuntime {
             .iter()
             .filter(|entry| entry.kind != AgentFsManifestEntryKind::Directory)
             .collect()
+    }
+
+    fn can_materialize_static_tree(&self) -> ServerResult<bool> {
+        if !self.ahr_offline_source {
+            return Ok(false);
+        }
+        for entry in self.file_entries() {
+            if !self
+                .cas
+                .has_blob(&entry.hash)
+                .map_err(|err| map_cas_read_error(err, &entry.hash))?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn prefetch(&self, request: &AgentFsPrefetchRequest) -> ServerResult<AgentFsPrefetchResponse> {

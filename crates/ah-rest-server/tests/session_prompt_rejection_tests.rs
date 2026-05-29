@@ -36,6 +36,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use serial_test::serial;
 use std::time::Duration;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 mod common;
@@ -96,6 +97,17 @@ async fn wait_for_status(
         }
     }
     false
+}
+
+async fn shutdown_acp_server(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    handle: JoinHandle<()>,
+) {
+    let _ = socket.close(None).await;
+    handle.abort();
+    let _ = handle.await;
 }
 
 // =============================================================================
@@ -229,7 +241,7 @@ async fn test_prompt_to_paused_session_returns_error() {
         );
     }
 
-    handle.abort();
+    shutdown_acp_server(&mut socket, handle).await;
 }
 
 /// Verifies that sending a prompt to a cancelled session returns an error.
@@ -350,7 +362,7 @@ async fn test_prompt_to_cancelled_session_returns_error() {
         );
     }
 
-    handle.abort();
+    shutdown_acp_server(&mut socket, handle).await;
 }
 
 /// Verifies that sending a prompt to an active (running) session succeeds.
@@ -441,7 +453,7 @@ async fn test_prompt_to_active_session_succeeds() {
         "Response should include the session ID"
     );
 
-    handle.abort();
+    shutdown_acp_server(&mut socket, handle).await;
 }
 
 /// Verifies that the pausing state also rejects prompts.
@@ -564,7 +576,7 @@ async fn test_prompt_to_pausing_session_returns_error() {
         }
     }
 
-    handle.abort();
+    shutdown_acp_server(&mut socket, handle).await;
 }
 
 /// Verifies that sending a prompt to a completed session returns an error.

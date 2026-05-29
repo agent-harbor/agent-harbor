@@ -12,9 +12,34 @@ use std::process::Stdio;
 use tempfile::TempDir;
 use tokio::process::Command;
 
+fn git_runtime_config_args() -> [&'static str; 4] {
+    ["-c", "gc.auto=0", "-c", "maintenance.auto=false"]
+}
+
+fn std_git_command() -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    // Test repositories are short-lived and frequently created in parallel.
+    // Disable automatic Git maintenance so helper calls do not leave detached
+    // `git maintenance`/`git gc --auto` processes behind after a test returns.
+    //
+    // Git config reference:
+    // https://git-scm.com/docs/git-config#Documentation/git-config.txt-gcauto
+    // https://git-scm.com/docs/git-config#Documentation/git-config.txt-maintenanceauto
+    command.args(git_runtime_config_args());
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    command.args(git_runtime_config_args());
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
 /// Check if git is available on the system.
 pub fn git_available() -> bool {
-    std::process::Command::new("git")
+    std_git_command()
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -137,7 +162,7 @@ pub async fn create_git_repo_with_remote(
     let local_path = local_repo.path().to_path_buf();
 
     // Create bare remote repository
-    let status = Command::new("git")
+    let status = git_command()
         .args(["init", "--bare"])
         .current_dir(&remote_path)
         .stdout(Stdio::null())
@@ -153,7 +178,7 @@ pub async fn create_git_repo_with_remote(
     initialize_git_repo_with_config(&local_path, &config)?;
 
     // Add remote
-    let status = Command::new("git")
+    let status = git_command()
         .args(["remote", "add", "origin", &remote_path.to_string_lossy()])
         .current_dir(&local_path)
         .stdout(Stdio::null())
@@ -192,7 +217,7 @@ pub fn initialize_git_repo_with_config(
     config: &GitRepoConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Initialize git repo
-    let status = std::process::Command::new("git")
+    let status = std_git_command()
         .args(["init", "-b", "main"])
         .current_dir(repo_path)
         .stdout(Stdio::null())
@@ -215,7 +240,7 @@ pub fn initialize_git_repo_with_config(
     }
 
     for args in config_commands {
-        let status = std::process::Command::new("git")
+        let status = std_git_command()
             .args(&args)
             .current_dir(repo_path)
             .stdout(Stdio::null())
@@ -230,7 +255,7 @@ pub fn initialize_git_repo_with_config(
     // Create initial commit if requested
     if config.create_initial_commit {
         std::fs::write(repo_path.join("README.md"), "Initial content")?;
-        let status = std::process::Command::new("git")
+        let status = std_git_command()
             .args(["add", "README.md"])
             .current_dir(repo_path)
             .stdout(Stdio::null())
@@ -241,7 +266,7 @@ pub fn initialize_git_repo_with_config(
             return Err("Failed to stage initial file".into());
         }
 
-        let output = std::process::Command::new("git")
+        let output = std_git_command()
             .args(["commit", "-m", &config.initial_commit_message])
             .current_dir(repo_path)
             .output()?;
@@ -269,7 +294,7 @@ pub async fn create_commit(
 ) -> Result<String, Box<dyn std::error::Error>> {
     tokio::fs::write(repo_path.join(filename), content).await?;
 
-    let status = Command::new("git")
+    let status = git_command()
         .args(["add", filename])
         .current_dir(repo_path)
         .stdout(Stdio::null())
@@ -281,7 +306,7 @@ pub async fn create_commit(
         return Err(format!("Failed to stage {}", filename).into());
     }
 
-    let status = Command::new("git")
+    let status = git_command()
         .args(["commit", "-m", message])
         .current_dir(repo_path)
         .stdout(Stdio::null())
@@ -294,7 +319,7 @@ pub async fn create_commit(
     }
 
     // Get the commit hash
-    let output = Command::new("git")
+    let output = git_command()
         .args(["rev-parse", "HEAD"])
         .current_dir(repo_path)
         .stdout(Stdio::piped())
@@ -317,7 +342,7 @@ pub async fn stage_file(
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::fs::write(repo_path.join(filename), content).await?;
 
-    let status = Command::new("git")
+    let status = git_command()
         .args(["add", filename])
         .current_dir(repo_path)
         .stdout(Stdio::null())
@@ -344,7 +369,7 @@ pub async fn create_uncommitted_file(
 
 /// Get the current git status (porcelain format) for an existing repository.
 pub async fn git_status(repo_path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let output = Command::new("git")
+    let output = git_command()
         .args(["status", "--porcelain"])
         .current_dir(repo_path)
         .stdout(Stdio::piped())
@@ -361,7 +386,7 @@ pub async fn git_status(repo_path: &Path) -> Result<String, Box<dyn std::error::
 
 /// Push the current branch to the remote.
 pub async fn push_to_remote(repo_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let status = Command::new("git")
+    let status = git_command()
         .args(["push", "-u", "origin", "main"])
         .current_dir(repo_path)
         .stdout(Stdio::null())
@@ -380,6 +405,29 @@ pub async fn push_to_remote(repo_path: &Path) -> Result<(), Box<dyn std::error::
 mod tests {
     use super::*;
 
+    /// Verifies test Git helpers cannot spawn automatic maintenance helpers.
+    #[test]
+    fn test_git_helpers_disable_auto_maintenance() {
+        let command = std_git_command();
+
+        assert_eq!(command.get_program().to_string_lossy(), "git");
+
+        let args: Vec<_> =
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let expected_args: Vec<_> =
+            git_runtime_config_args().into_iter().map(str::to_string).collect();
+        assert_eq!(args, expected_args);
+
+        let terminal_prompt = command
+            .get_envs()
+            .find_map(|(key, value)| {
+                (key == std::ffi::OsStr::new("GIT_TERMINAL_PROMPT"))
+                    .then(|| value.map(|value| value.to_string_lossy().into_owned()))
+            })
+            .flatten();
+        assert_eq!(terminal_prompt.as_deref(), Some("0"));
+    }
+
     /// Verifies that create_git_repo creates a valid git repo with initial commit.
     #[tokio::test]
     async fn test_simple_git_repo_creation() {
@@ -394,7 +442,7 @@ mod tests {
         assert!(repo.path.join(".git").exists());
 
         // Verify initial commit exists
-        let output = Command::new("git")
+        let output = git_command()
             .args(["log", "--oneline", "-1"])
             .current_dir(&repo.path)
             .stdout(Stdio::piped())
@@ -425,7 +473,7 @@ mod tests {
         assert!(repo.remote_path.join("HEAD").exists());
 
         // Verify remote is configured
-        let output = Command::new("git")
+        let output = git_command()
             .args(["remote", "-v"])
             .current_dir(&repo.local_path)
             .stdout(Stdio::piped())
@@ -454,7 +502,7 @@ mod tests {
             .unwrap();
 
         // Verify commit exists
-        let output = Command::new("git")
+        let output = git_command()
             .args(["show", "--name-only", &commit_hash])
             .current_dir(&repo.path)
             .stdout(Stdio::piped())

@@ -119,10 +119,10 @@ const PREEXISTING_FSKIT_MOUNT: &str = ".cache/agent-harbor/fskit_mount";
 
 /// Per-test BumpAllocator capacity for fresh FSKit mounts.
 ///
-/// Some shared filesystem tests seek to 100 MiB offsets and then continue
-/// mutating the same file. Keep this comfortably above that workload while
-/// staying small enough for many concurrent sparse test images.
-const BUMP_ALLOCATOR_TEST_DEVICE_SIZE_MB: u32 = 512;
+/// The large-file conformance case seeks past 2 GiB and writes a byte. Keep
+/// this comfortably above that workload while staying far below the old 20 GiB
+/// default that caused unnecessary disk pressure during full-suite runs.
+const BUMP_ALLOCATOR_TEST_DEVICE_SIZE_MB: u32 = 4096;
 
 /// Check if a pre-existing mount is available at the given absolute mount point.
 ///

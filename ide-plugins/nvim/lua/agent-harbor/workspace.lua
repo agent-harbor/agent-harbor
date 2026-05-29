@@ -40,8 +40,20 @@ local function get(value, key)
   return found
 end
 
-local function normalize_dir(path)
+local function normalize_path(path)
+  if type(path) ~= "string" or path == "" then
+    return path
+  end
   local full = vim.fn.fnamemodify(path, ":p")
+  local resolved = uv.fs_realpath(full)
+  if resolved and resolved ~= "" then
+    full = resolved
+  end
+  return full
+end
+
+local function normalize_dir(path)
+  local full = normalize_path(path)
   if not full:match("/$") then
     full = full .. "/"
   end
@@ -49,7 +61,7 @@ local function normalize_dir(path)
 end
 
 local function normalize_file(path)
-  return vim.fn.fnamemodify(path, ":p")
+  return normalize_path(path)
 end
 
 local function in_root(path, root)

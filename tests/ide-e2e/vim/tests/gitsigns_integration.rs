@@ -42,13 +42,15 @@ ah.setup({{
     auto_start = false,
   }},
 }})
+local daemon = require("agent-harbor.daemon")
+daemon.stop_monitor()
 
 local gitsigns = require("gitsigns")
-gitsigns.setup({{ watch_gitdir = {{ enable = false }} }})
+gitsigns.setup({{ watch_gitdir = {{ enable = false }}, auto_attach = false }})
 
 local workspace = require("agent-harbor.workspace")
-workspace.focus({task_a_json}, {{ branch_id = {branch_a_json} }})
 vim.cmd("edit " .. vim.fn.fnameescape({file_a_json}))
+workspace.focus({task_a_json}, {{ branch_id = {branch_a_json} }})
 local bufnr = vim.api.nvim_get_current_buf()
 local function buffer_text()
   return table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, true), "\n") .. "\n"
@@ -63,22 +65,32 @@ local function hunk_lines()
   end
   return hunks, table.concat(lines, "\n")
 end
-vim.wait(3000, function()
+local function wait_until(timeout_ms, predicate)
+  local deadline = (vim.uv or vim.loop).hrtime() + (timeout_ms * 1000000)
+  while (vim.uv or vim.loop).hrtime() < deadline do
+    if predicate() then
+      return true
+    end
+    vim.cmd("sleep 50m")
+  end
+  return predicate()
+end
+wait_until(3000, function()
   local hunks = gitsigns.get_hunks(bufnr)
   return hunks and #hunks > 0
-end, 50)
+end)
 local hunks_a, lines_a = hunk_lines()
 local before = buffer_text()
 
 workspace.focus({task_b_json}, {{ branch_id = {branch_b_json} }})
-local reached = vim.wait(5000, function()
+local reached = wait_until(5000, function()
   local hunks, lines = hunk_lines()
   return vim.api.nvim_buf_get_name(bufnr) == {file_b_json}
     and buffer_text() == {head_b_json}
     and #hunks > 0
     and lines:find("branch%-b") ~= nil
     and lines:find("branch_hash") ~= nil
-end, 50)
+end)
 local hunks_b, lines_b = hunk_lines()
 local payload = {{
   reached = reached,
@@ -94,8 +106,8 @@ local payload = {{
 print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
-require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+daemon.stop_monitor()
+os.exit(0)
 "#,
             task_a_json = serde_json::to_string(&setup.branch_a.task_id)?,
             task_b_json = serde_json::to_string(&setup.branch_b.task_id)?,

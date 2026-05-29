@@ -66,6 +66,8 @@ use tracing::{debug, info, trace, warn};
 type RatatuiTerminal = ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>;
 
 static SNAPSHOT_TRACE_LOG_LOCK: Mutex<()> = Mutex::new(());
+const NOTIFICATION_SOCKET_CONNECT_RETRIES: usize = 120;
+const NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 fn with_snapshot_trace_log_lock<R>(f: impl FnOnce() -> R) -> R {
     let _guard = SNAPSHOT_TRACE_LOG_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -89,7 +91,21 @@ fn append_snapshot_trace_line(trace_path: Option<&str>, prefix: &str, msg: &str)
 
 #[cfg(test)]
 mod snapshot_trace_log_tests {
-    use super::append_snapshot_trace_line;
+    use super::{
+        NOTIFICATION_SOCKET_CONNECT_RETRIES, NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL,
+        append_snapshot_trace_line,
+    };
+
+    #[test]
+    fn notification_socket_connect_budget_covers_slow_child_startup() {
+        let budget_ms = NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL.as_millis()
+            * NOTIFICATION_SOCKET_CONNECT_RETRIES as u128;
+
+        assert!(
+            budget_ms >= 30_000,
+            "recorder must keep trying long enough for child proxy startup under full-suite load"
+        );
+    }
 
     #[test]
     fn snapshot_trace_log_append_serializes_concurrent_writers() {
@@ -3651,7 +3667,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         notification_listener_task = Some(tokio::spawn(async move {
             // Retry connection with backoff — the proxy may not be ready yet
             let mut client = None;
-            for attempt in 0..20 {
+            for attempt in 0..NOTIFICATION_SOCKET_CONNECT_RETRIES {
                 match ah_core::expected_events_client::ExpectedEventsClient::connect(
                     std::path::Path::new(&socket_path),
                 )
@@ -3667,13 +3683,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         break;
                     }
                     Err(e) => {
-                        if attempt < 19 {
+                        if attempt + 1 < NOTIFICATION_SOCKET_CONNECT_RETRIES {
                             debug!(
                                 attempt,
                                 error = %e,
                                 "Notification socket not ready, retrying..."
                             );
-                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            tokio::time::sleep(NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL).await;
                         } else {
                             warn!(
                                 error = %e,

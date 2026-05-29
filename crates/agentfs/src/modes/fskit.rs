@@ -104,6 +104,9 @@ pub(crate) mod fskit_impl {
     /// This default is used when `ModeConfig::sparse_device_size_mb` is not set.
     const DEFAULT_BACKING_IMAGE_SIZE_MB: u32 = 50;
 
+    /// Block size used by the FSKit BumpAllocator backstore.
+    const BUMP_ALLOCATOR_BLOCK_SIZE: u64 = 4096;
+
     /// Maximum number of retries when verifying the mount succeeded.
     const MOUNT_VERIFY_RETRIES: u32 = 20;
 
@@ -611,27 +614,47 @@ pub(crate) mod fskit_impl {
     ///
     /// Writes the `user.afs.backstore` extended attribute on the mount root,
     /// which the Swift FSKit extension intercepts and uses to call
-    /// `af_set_backstore_create()` FFI, creating a temp-file-backed bump
-    /// allocator. Uses "capacity" mode because the FSKit extension sandbox
-    /// prevents opening raw device paths directly.
-    async fn configure_backstore_xattr(
-        mount_point: &std::path::Path,
-        _device_path: &str,
-    ) -> Result<(), AgentFsError> {
-        // Use capacity mode: Rust creates a temp file internally.
-        // 20GB capacity — the backing file is sparse so actual disk usage is much less.
-        // The bump allocator never reclaims space (append-only), so we need generous
-        // headroom to survive a full test suite run without ENOSPC.
-        let capacity_bytes: u64 = 20 * 1024 * 1024 * 1024;
+    /// `af_set_backstore_create()` or `af_set_backstore_create_in_dir()` FFI,
+    /// creating a temp-file-backed bump allocator. Uses "capacity" mode because
+    /// the FSKit extension sandbox prevents opening raw device paths directly.
+    pub(super) fn bump_backstore_capacity_bytes(image_size_mb: u32) -> Result<u64, AgentFsError> {
+        u64::from(image_size_mb).checked_mul(1024 * 1024).ok_or_else(|| {
+            AgentFsError::InvalidConfig(format!(
+                "FSKit BumpAllocator image size overflows u64: {image_size_mb} MiB"
+            ))
+        })
+    }
+
+    pub(super) fn backstore_xattr_payload(
+        capacity_bytes: u64,
+        block_size: u64,
+        backing_dir: Option<&std::path::Path>,
+    ) -> serde_json::Value {
         let mut payload = serde_json::json!({
             "capacity": capacity_bytes,
-            "block_size": 4096_u64,
+            "block_size": block_size,
         });
-        if let Ok(backing_dir) = std::env::var(agentfs_core::vfs::ENV_BUMP_BACKING_DIR) {
+        if let Some(backing_dir) = backing_dir {
+            payload["backing_dir"] =
+                serde_json::Value::String(backing_dir.to_string_lossy().into_owned());
+        } else if let Ok(backing_dir) = std::env::var(agentfs_core::vfs::ENV_BUMP_BACKING_DIR) {
             if !backing_dir.is_empty() {
                 payload["backing_dir"] = serde_json::Value::String(backing_dir);
             }
         }
+        payload
+    }
+
+    async fn configure_backstore_xattr(
+        mount_point: &std::path::Path,
+        capacity_bytes: u64,
+        backing_dir: &std::path::Path,
+    ) -> Result<(), AgentFsError> {
+        // Use capacity mode: Rust creates a file-backed bump allocator inside
+        // the extension. Match the backing image capacity so fresh per-test
+        // mounts do not create larger sparse files than the test requested.
+        let payload =
+            backstore_xattr_payload(capacity_bytes, BUMP_ALLOCATOR_BLOCK_SIZE, Some(backing_dir));
         let json = payload.to_string();
         debug!(
             "Setting backstore xattr on {}: {}",
@@ -784,7 +807,11 @@ pub(crate) mod fskit_impl {
             // the Swift extension handles by calling af_set_backstore() FFI to
             // switch the FsCore from InMemory to BumpAllocator mode.
             if config.use_bump_allocator {
-                if let Err(e) = configure_backstore_xattr(&mount_point, &device_path).await {
+                let capacity_bytes = bump_backstore_capacity_bytes(image_size_mb)?;
+                let bump_backing_dir = temp_dir.path().join("bump-backstore");
+                if let Err(e) =
+                    configure_backstore_xattr(&mount_point, capacity_bytes, &bump_backing_dir).await
+                {
                     warn!("Failed to configure BumpAllocator backstore: {}", e);
                     let _ = unmount(&mount_point).await;
                     let _ = detach_device(&device_path).await;
@@ -1184,6 +1211,25 @@ mod tests {
                 .iter()
                 .any(|candidate| candidate == "/private/var/folders/test/agentfs-fskit-test/mount"),
             "expected canonical /private/var alias in candidates, got {candidates:?}"
+        );
+    }
+
+    /// Verifies fresh FSKit BumpAllocator mounts size their backing file from
+    /// the configured sparse image instead of always creating a large default.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_bump_backstore_capacity_matches_configured_image_size() {
+        let capacity =
+            fskit_impl::bump_backstore_capacity_bytes(4096).expect("capacity should fit in u64");
+        assert_eq!(capacity, 4096 * 1024 * 1024);
+
+        let backing_dir = Path::new("/tmp/agentfs-fskit-test-bump-backstore");
+        let payload = fskit_impl::backstore_xattr_payload(capacity, 4096, Some(backing_dir));
+        assert_eq!(payload["capacity"].as_u64(), Some(capacity));
+        assert_eq!(payload["block_size"].as_u64(), Some(4096));
+        assert_eq!(
+            payload["backing_dir"].as_str(),
+            Some("/tmp/agentfs-fskit-test-bump-backstore")
         );
     }
 

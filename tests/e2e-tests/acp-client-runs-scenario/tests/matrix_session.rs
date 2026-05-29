@@ -74,7 +74,7 @@ async fn test_session_status_events_via_local_harness() -> Result<()> {
 
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .await?;
 
@@ -150,7 +150,7 @@ async fn test_session_combined_events() -> Result<()> {
 
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .await?;
 

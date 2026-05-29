@@ -10708,6 +10708,30 @@ mod tests {
         assert!(device_path.exists(), "backing file should exist");
     }
 
+    /// Verifies the explicit-directory BumpAllocator API used by FSKit xattr
+    /// handling does not fall back to the extension process temp directory.
+    #[test]
+    fn create_backstore_bump_allocator_in_dir_uses_explicit_backing_dir() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let backing_dir = temp_dir.path().join("explicit-agentfs-bump-backstores");
+
+        let mut fs = create_test_fs();
+        fs.create_backstore_bump_allocator_in_dir(4096, 4096, &backing_dir)
+            .expect("create bump allocator backstore in explicit directory");
+
+        let crate::config::BackstoreMode::BumpAllocator { device_path, .. } = &fs.config.backstore
+        else {
+            panic!("expected BumpAllocator backstore");
+        };
+        assert!(
+            device_path.starts_with(&backing_dir),
+            "explicit backing file should be created under {} but was {}",
+            backing_dir.display(),
+            device_path.display()
+        );
+        assert!(device_path.exists(), "backing file should exist");
+    }
+
     /// Tests stat returns correct attributes for regular files.
     #[test]
     fn test_stat_regular_file() {

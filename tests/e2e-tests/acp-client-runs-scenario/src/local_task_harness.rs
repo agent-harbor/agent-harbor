@@ -513,7 +513,6 @@ impl LocalTaskHarness {
 
             match event_result {
                 Ok(Ok(task_event)) => {
-                    // Log time since the last event so we can spot stalls.
                     let now = Instant::now();
                     debug!(
                         elapsed_since_last_ms = now.duration_since(last_event_at).as_millis(),
@@ -521,11 +520,14 @@ impl LocalTaskHarness {
                         "Received task event: {:?}",
                         task_event
                     );
-                    last_event_at = now;
-                    saw_event = true;
 
                     // Convert SessionEvent to TestEvent
                     if let Some(test_event) = self.convert_session_event(task_event) {
+                        if Self::event_resets_idle_timeout(&test_event) {
+                            last_event_at = now;
+                            saw_event = true;
+                        }
+
                         events.push(test_event.clone());
 
                         // Check if this is a terminal status event
@@ -604,13 +606,7 @@ impl LocalTaskHarness {
                 message,
                 tool_execution_id: _,
                 ts,
-            } => {
-                // Convert log messages to text events for simplicity
-                Some(TestEvent::Text {
-                    content: message,
-                    ts,
-                })
-            }
+            } => self.convert_log_message(message, ts),
 
             SessionEvent::Thought {
                 thought,
@@ -713,6 +709,48 @@ impl LocalTaskHarness {
             SessionEvent::Plan { .. } => None,
             SessionEvent::TurnComplete { .. } => None,
         }
+    }
+
+    fn convert_log_message(
+        &mut self,
+        message: String,
+        ts: chrono::DateTime<chrono::Utc>,
+    ) -> Option<TestEvent> {
+        let trimmed = message.trim_start();
+
+        // `ah acp client` emits serialized `SessionEvent` JSON to stdout when
+        // it runs headlessly. The recorder sees those lines as PTY log lines,
+        // while the direct event socket may deliver the same event slightly
+        // later under full-suite load. Preserve the structured event semantics
+        // instead of treating the JSON as user-visible assistant text.
+        if trimmed.starts_with('{') {
+            if let Ok(event) = serde_json::from_str::<ah_core::task_manager::SessionEvent>(trimmed)
+            {
+                return self.convert_session_event(event);
+            }
+        }
+
+        if Self::is_runtime_diagnostic_log(trimmed) {
+            return None;
+        }
+
+        Some(TestEvent::Text {
+            content: message,
+            ts,
+        })
+    }
+
+    fn is_runtime_diagnostic_log(message: &str) -> bool {
+        message.starts_with("[stackable-hooks]")
+            || message.contains("ah_command_trace_shim::")
+            || message.contains("[ah-command-trace-shim]")
+    }
+
+    fn event_resets_idle_timeout(event: &TestEvent) -> bool {
+        !matches!(
+            event,
+            TestEvent::Status { state, .. } if !state.is_terminal()
+        )
     }
 }
 

@@ -67,6 +67,7 @@
 
 use crate::config::{AuthMethod, RemoteHost, SshConfig};
 use crate::error::{RemoteExecError, Result};
+use crate::ssh::ssh_binary;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -316,7 +317,8 @@ impl ControlMaster {
 
         // Send the exit command to the control socket.
         // -O exit: Send exit request to master
-        let mut cmd = Command::new("ssh");
+        let mut cmd = Command::new(ssh_binary());
+        cmd.kill_on_drop(true);
         cmd.args([
             "-o",
             &format!("ControlPath={}", self.socket_path.display()),
@@ -365,7 +367,8 @@ impl ControlMaster {
 
         // Send a check command to verify the connection.
         // -O check: Check that the master is running
-        let mut cmd = Command::new("ssh");
+        let mut cmd = Command::new(ssh_binary());
+        cmd.kill_on_drop(true);
         cmd.args([
             "-o",
             &format!("ControlPath={}", self.socket_path.display()),
@@ -426,7 +429,8 @@ impl ControlMaster {
 
     /// Build the base SSH command with authentication options.
     fn build_ssh_command(&self) -> Command {
-        let mut cmd = Command::new("ssh");
+        let mut cmd = Command::new(ssh_binary());
+        cmd.kill_on_drop(true);
 
         // Add port if non-default.
         if self.host.port != 22 {
@@ -491,7 +495,7 @@ impl Drop for ControlMaster {
             );
 
             // Try to send exit command synchronously.
-            let _ = std::process::Command::new("ssh")
+            let _ = std::process::Command::new(ssh_binary())
                 .args([
                     "-o",
                     &format!("ControlPath={}", self.socket_path.display()),

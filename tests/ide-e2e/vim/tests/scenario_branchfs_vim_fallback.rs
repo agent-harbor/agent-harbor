@@ -106,7 +106,7 @@ async fn post_task(harness: &ScenarioHarness, title: &str, workspace: &Path) -> 
             "type": "acp",
             "model": "test-model",
             "count": 1,
-            "acpStdioLaunchCommand": { "binary": "/bin/true", "args": [] }
+            "acpStdioLaunchCommand": { "binary": "true", "args": [] }
         }],
         "llmProvider": {
             "apiStyle": "anthropic",

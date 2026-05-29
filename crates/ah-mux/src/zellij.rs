@@ -16,7 +16,11 @@ use tracing::{debug, error, info, instrument, warn};
 use crate::MuxError;
 use crate::utils::{TimedCommandError, command_output_with_timeout};
 
-const ZELLIJ_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+// Zellij startup and wrapper scripts can be slow when the workspace test suite
+// is also compiling/linking hundreds of binaries. Keep the command path bounded
+// for production, but do not use a timeout so tight that a healthy CLI is
+// treated as unavailable under normal system contention.
+const ZELLIJ_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const ZELLIJ_SESSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 // Headroom for `attach --create-background` to materialise its initial
 // pane and for `list-sessions`/`dump-layout` to observe the new session.

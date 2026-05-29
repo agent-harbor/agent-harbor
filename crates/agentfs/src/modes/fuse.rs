@@ -49,11 +49,12 @@ mod fuse_impl {
         AgentfsRamDiskBackstore, DaemonClient, get_default_socket_path,
     };
     use std::path::PathBuf;
+    use std::process::{Child as StdChild, Command as StdCommand, Stdio};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
     use tempfile::TempDir;
-    use tokio::process::{Child, Command};
-    use tokio::time::{Duration, sleep, timeout};
+    use tokio::process::Command;
+    use tokio::time::{Duration, sleep};
     use tracing::{debug, info, warn};
     use uuid::Uuid;
 
@@ -83,12 +84,18 @@ mod fuse_impl {
     /// State for standalone mode (spawns agentfs-fuse-host).
     struct StandaloneState {
         /// Child process running agentfs-fuse-host
-        child: Child,
+        child: StdChild,
         /// Mount point path (kept for potential future use, e.g., diagnostics)
         #[allow(dead_code)]
         mount_point: PathBuf,
         /// Temporary directory (kept alive for cleanup)
         _temp_dir: TempDir,
+    }
+
+    impl Drop for StandaloneState {
+        fn drop(&mut self) {
+            cleanup_standalone_process_blocking(&mut self.child, &self.mount_point);
+        }
     }
 
     /// State for daemon mode (connects to ah-fs-snapshots-daemon).
@@ -130,32 +137,100 @@ mod fuse_impl {
         )))
     }
 
-    /// Wait for the control file to be accessible, indicating the FUSE mount is ready.
+    /// Wait for the mount to be visible in the OS mount table.
+    ///
+    /// Avoid probing paths inside the FUSE mount here. On macOS, a not-quite-ready
+    /// or wedged macFUSE mount can block a `stat`/`open` syscall indefinitely,
+    /// which defeats Rust-side timeouts and leaves the test process stuck.
     async fn wait_for_control_file(
         mount_point: &Path,
         timeout_duration: Duration,
     ) -> Result<(), AgentFsError> {
-        let control_path = mount_point.join(".agentfs").join("control");
         let start = Instant::now();
         let poll_interval = Duration::from_millis(100);
 
         while start.elapsed() < timeout_duration {
-            match std::fs::OpenOptions::new().read(true).write(true).open(&control_path) {
-                Ok(_) => {
-                    debug!(
-                        "Control file accessible at {} after {:?}",
-                        control_path.display(),
-                        start.elapsed()
-                    );
-                    return Ok(());
-                }
-                Err(_) => {
-                    sleep(poll_interval).await;
-                }
+            if mount_point_visible(mount_point) {
+                debug!(
+                    "FUSE mount visible at {} after {:?}",
+                    mount_point.display(),
+                    start.elapsed()
+                );
+                return Ok(());
             }
+            sleep(poll_interval).await;
         }
 
         Err(AgentFsError::SetupTimeout(timeout_duration))
+    }
+
+    fn mount_point_visible(mount_point: &Path) -> bool {
+        let Ok(output) = StdCommand::new("mount").output() else {
+            return false;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        mount_output_contains_path(&stdout, mount_point)
+    }
+
+    fn mount_output_contains_path(output: &str, mount_point: &Path) -> bool {
+        let mount = mount_point.to_string_lossy();
+        output.lines().any(|line| {
+            line.contains(&format!(" on {} ", mount))
+                || line.contains(&format!(" on {} (", mount))
+                || line.ends_with(&format!(" on {}", mount))
+        })
+    }
+
+    async fn wait_std_child_exit(
+        child: &mut StdChild,
+        wait_duration: Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let start = Instant::now();
+        let poll_interval = Duration::from_millis(100);
+
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            if start.elapsed() >= wait_duration {
+                return Ok(None);
+            }
+            sleep(poll_interval).await;
+        }
+    }
+
+    fn wait_std_child_exit_blocking(
+        child: &mut StdChild,
+        wait_duration: Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let start = Instant::now();
+        let poll_interval = Duration::from_millis(100);
+
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            if start.elapsed() >= wait_duration {
+                return Ok(None);
+            }
+            std::thread::sleep(poll_interval);
+        }
+    }
+
+    fn read_process_log(path: &Path) -> String {
+        const MAX_LOG_BYTES: usize = 64 * 1024;
+
+        let Ok(bytes) = std::fs::read(path) else {
+            return String::new();
+        };
+
+        let bytes = if bytes.len() > MAX_LOG_BYTES {
+            &bytes[bytes.len() - MAX_LOG_BYTES..]
+        } else {
+            &bytes
+        };
+
+        String::from_utf8_lossy(bytes).into_owned()
     }
 
     /// Create a unique mount point directory.
@@ -186,7 +261,7 @@ mod fuse_impl {
             mount_point.display()
         );
 
-        let mut cmd = Command::new(&fuse_host_path);
+        let mut cmd = StdCommand::new(&fuse_host_path);
         cmd.arg(&mount_point).arg("--auto-unmount");
 
         // Configure backstore via config file
@@ -257,40 +332,69 @@ mod fuse_impl {
         std::fs::write(&config_path, &config_json)?;
         cmd.arg("--config").arg(&config_path);
 
-        cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        // Do not keep stderr as a pipe. macFUSE's mount helper can inherit the
+        // descriptor and keep it open after the host process exits, which makes
+        // a blocking read hang the test process. A temp log file gives us the
+        // same diagnostics without depending on pipe EOF.
+        let stderr_path = temp_dir.path().join("agentfs-fuse-host.stderr.log");
+        let stderr_file = std::fs::File::create(&stderr_path).map_err(AgentFsError::Io)?;
+
+        cmd.stdout(Stdio::null()).stderr(Stdio::from(stderr_file));
 
         let mut child = cmd.spawn().map_err(|e| {
             AgentFsError::DaemonError(format!("Failed to spawn agentfs-fuse-host: {}", e))
         })?;
 
-        // Wait for control file to be accessible
+        // Wait for control file to be accessible. If readiness fails after the
+        // host started, tear the partial mount down before returning: otherwise
+        // optional FUSE tests that skip on setup failure leave macFUSE hosts
+        // running under launchd/init.
         let wait_result = wait_for_control_file(&mount_point, config.timeout).await;
-
-        // If wait failed, check if child is still running and capture its output
-        if wait_result.is_err() {
+        if let Err(wait_err) = wait_result {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    // Child exited - capture stderr
-                    let mut stderr = String::new();
-                    if let Some(mut err_stream) = child.stderr.take() {
-                        use tokio::io::AsyncReadExt;
-                        let _ = err_stream.read_to_string(&mut stderr).await;
-                    }
+                    force_unmount(&mount_point).await;
+                    let stderr = read_process_log(&stderr_path);
                     return Err(AgentFsError::DaemonError(format!(
-                        "agentfs-fuse-host exited with status {:?} before mount ready. stderr: {}",
-                        status, stderr
+                        "agentfs-fuse-host exited with status {:?} before mount ready: {}. stderr: {}",
+                        status, wait_err, stderr
                     )));
                 }
                 Ok(None) => {
-                    debug!("Child process still running but mount not ready");
+                    warn!(
+                        "agentfs-fuse-host did not become ready before timeout; cleaning up partial mount at {}",
+                        mount_point.display()
+                    );
+                    force_unmount(&mount_point).await;
+                    if let Err(e) = child.kill() {
+                        warn!("Failed to kill unready agentfs-fuse-host: {}", e);
+                    }
+                    let wait_status = wait_std_child_exit(&mut child, Duration::from_secs(5)).await;
+                    let stderr = match wait_status {
+                        Ok(Some(_)) => read_process_log(&stderr_path),
+                        _ => String::new(),
+                    };
+                    return Err(AgentFsError::DaemonError(format!(
+                        "agentfs-fuse-host did not expose the mount before timeout: {}; cleanup status: {:?}; stderr: {}",
+                        wait_err, wait_status, stderr
+                    )));
                 }
                 Err(e) => {
-                    warn!("Error checking child status: {}", e);
+                    force_unmount(&mount_point).await;
+                    if let Err(kill_err) = child.kill() {
+                        warn!(
+                            "Failed to kill agentfs-fuse-host after try_wait error: {}",
+                            kill_err
+                        );
+                    }
+                    let _ = wait_std_child_exit(&mut child, Duration::from_secs(5)).await;
+                    return Err(AgentFsError::DaemonError(format!(
+                        "error checking agentfs-fuse-host status after mount readiness failure: {}; readiness error: {}",
+                        e, wait_err
+                    )));
                 }
             }
         }
-
-        wait_result?;
 
         Ok((
             StandaloneState {
@@ -480,29 +584,8 @@ mod fuse_impl {
                 match state {
                     FuseState::Standalone(mut standalone) => {
                         info!("Stopping standalone agentfs-fuse-host");
-
-                        // Try graceful shutdown first (SIGTERM)
-                        if let Err(e) = standalone.child.start_kill() {
-                            warn!("Failed to send kill signal to agentfs-fuse-host: {}", e);
-                        }
-
-                        // Wait for process to exit with timeout
-                        match timeout(Duration::from_secs(5), standalone.child.wait()).await {
-                            Ok(Ok(status)) => {
-                                debug!("agentfs-fuse-host exited with status: {:?}", status);
-                            }
-                            Ok(Err(e)) => {
-                                warn!("Error waiting for agentfs-fuse-host: {}", e);
-                            }
-                            Err(_) => {
-                                warn!(
-                                    "agentfs-fuse-host did not exit gracefully, it will be force killed"
-                                );
-                                let _ = standalone.child.wait().await;
-                            }
-                        }
-
-                        // Mount point cleanup is handled by auto_unmount flag and temp_dir drop
+                        cleanup_standalone_process(&mut standalone.child, &standalone.mount_point)
+                            .await;
                     }
                     FuseState::Daemon(daemon) => {
                         info!("Unmounting AgentFS FUSE via daemon");
@@ -533,13 +616,258 @@ mod fuse_impl {
 
     /// Force unmount a filesystem (last resort).
     async fn force_unmount(mount_point: &Path) {
+        let mount_point = mount_point.to_path_buf();
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            force_unmount_blocking(&mount_point);
+        })
+        .await
+        {
+            warn!("force-unmount worker failed to join: {}", e);
+        }
+    }
+
+    async fn cleanup_standalone_process(child: &mut StdChild, mount_point: &Path) {
+        // Ask the kernel/FUSE helper to unmount first. On macOS this is the
+        // reliable way to unwind the mount_macfuse helper and lets the host
+        // exit from its fuser session cleanly.
+        force_unmount(mount_point).await;
+        match wait_std_child_exit(child, Duration::from_secs(5)).await {
+            Ok(Some(status)) => {
+                debug!("agentfs-fuse-host exited with status: {:?}", status);
+            }
+            Ok(None) => {
+                warn!("agentfs-fuse-host did not exit after unmount; killing it");
+                if let Err(e) = child.kill() {
+                    warn!("Failed to kill agentfs-fuse-host: {}", e);
+                }
+                let _ = wait_std_child_exit(child, Duration::from_secs(5)).await;
+            }
+            Err(e) => {
+                warn!("Error waiting for agentfs-fuse-host: {}", e);
+            }
+        }
+    }
+
+    fn cleanup_standalone_process_blocking(child: &mut StdChild, mount_point: &Path) {
+        // Drop is the last line of defense for panic, early-return, and
+        // nextest-timeout paths where callers never reach async teardown.
+        force_unmount_blocking(mount_point);
+        match wait_std_child_exit_blocking(child, Duration::from_secs(5)) {
+            Ok(Some(status)) => {
+                debug!("agentfs-fuse-host exited with status: {:?}", status);
+            }
+            Ok(None) => {
+                warn!("agentfs-fuse-host did not exit after blocking unmount; killing it");
+                if let Err(e) = child.kill() {
+                    warn!("Failed to kill agentfs-fuse-host from Drop: {}", e);
+                }
+                let _ = wait_std_child_exit_blocking(child, Duration::from_secs(5));
+            }
+            Err(e) => {
+                warn!("Error waiting for agentfs-fuse-host from Drop: {}", e);
+            }
+        }
+    }
+
+    fn force_unmount_blocking(mount_point: &Path) {
         #[cfg(target_os = "macos")]
         {
-            let _ = Command::new("umount").arg("-f").arg(mount_point).output().await;
+            let mut umount = StdCommand::new("umount");
+            umount.arg("-f").arg(mount_point);
+            if !run_unmount_command_blocking(umount, "umount -f") {
+                let mut diskutil = StdCommand::new("diskutil");
+                diskutil.arg("unmount").arg("force").arg(mount_point);
+                let _ = run_unmount_command_blocking(diskutil, "diskutil unmount force");
+            }
+            kill_macos_mount_helpers_for_blocking(mount_point);
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = Command::new("fusermount").arg("-uz").arg(mount_point).output().await;
+            let mut fusermount = StdCommand::new("fusermount");
+            fusermount.arg("-uz").arg(mount_point);
+            let _ = run_unmount_command_blocking(fusermount, "fusermount -uz");
+        }
+    }
+
+    fn run_unmount_command_blocking(mut command: StdCommand, label: &str) -> bool {
+        let mut child = match command.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                warn!("failed to spawn {}: {}", label, e);
+                return false;
+            }
+        };
+
+        match wait_std_child_exit_blocking(&mut child, Duration::from_secs(5)) {
+            Ok(Some(status)) => status.success(),
+            Ok(None) => {
+                warn!("{} timed out; killing unmount helper", label);
+                if let Err(e) = child.kill() {
+                    warn!("failed to kill timed-out {} helper: {}", label, e);
+                }
+                let _ = wait_std_child_exit_blocking(&mut child, Duration::from_secs(1));
+                false
+            }
+            Err(e) => {
+                warn!("{} wait failed: {}", label, e);
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn kill_macos_mount_helpers_for_blocking(mount_point: &Path) {
+        let pids = macos_mount_helper_pids(mount_point);
+        if pids.is_empty() {
+            return;
+        }
+
+        for pid in &pids {
+            debug!(
+                "terminating orphaned mount_macfuse helper {} for {}",
+                pid,
+                mount_point.display()
+            );
+            let _ = StdCommand::new("kill").arg("-TERM").arg(pid.to_string()).status();
+        }
+
+        std::thread::sleep(Duration::from_millis(200));
+
+        for pid in macos_mount_helper_pids(mount_point) {
+            warn!(
+                "mount_macfuse helper {} for {} survived SIGTERM; killing",
+                pid,
+                mount_point.display()
+            );
+            let _ = StdCommand::new("kill").arg("-KILL").arg(pid.to_string()).status();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_mount_helper_pids(mount_point: &Path) -> Vec<u32> {
+        let Ok(output) = StdCommand::new("ps").args(["-axo", "pid=,command="]).output() else {
+            return Vec::new();
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        macos_mount_helper_pids_from_ps_output(&stdout, mount_point)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_mount_helper_pids_from_ps_output(output: &str, mount_point: &Path) -> Vec<u32> {
+        let mount = mount_point.to_string_lossy();
+
+        output
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.trim_start().splitn(2, char::is_whitespace);
+                let pid = parts.next()?.parse::<u32>().ok()?;
+                let command = parts.next().unwrap_or_default().trim_start();
+
+                if command.contains("/mount_macfuse") && command.contains(mount.as_ref()) {
+                    Some(pid)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn process_log_read_does_not_wait_for_inherited_stderr_eof()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let temp_dir = tempfile::tempdir()?;
+            let stderr_path = temp_dir.path().join("stderr.log");
+            let pid_path = temp_dir.path().join("descendant.pid");
+            let stderr_file = std::fs::File::create(&stderr_path)?;
+
+            let mut child = StdCommand::new("sh")
+                .arg("-c")
+                .arg(
+                    "(sleep 30) & echo $! > \"$PID_FILE\"; \
+                     printf 'host-stderr\\n' >&2; exit 42",
+                )
+                .env("PID_FILE", &pid_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr_file))
+                .spawn()?;
+
+            let status = child.wait()?;
+            assert_eq!(status.code(), Some(42));
+
+            let start = Instant::now();
+            let stderr = read_process_log(&stderr_path);
+            let elapsed = start.elapsed();
+
+            if let Ok(pid) = std::fs::read_to_string(&pid_path) {
+                let _ = StdCommand::new("kill").arg(pid.trim()).status();
+            }
+
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "reading process log should not wait for descendant stderr EOF; elapsed={elapsed:?}"
+            );
+            assert!(stderr.contains("host-stderr"));
+
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn standalone_state_drop_kills_child_when_teardown_is_skipped()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let temp_dir = tempfile::tempdir()?;
+            let mount_point = temp_dir.path().join("mount");
+            std::fs::create_dir_all(&mount_point)?;
+
+            let child = StdCommand::new("sleep")
+                .arg("30")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let pid = child.id();
+
+            {
+                let _state = StandaloneState {
+                    child,
+                    mount_point,
+                    _temp_dir: temp_dir,
+                };
+            }
+
+            let alive = StdCommand::new("kill")
+                .arg("-0")
+                .arg(pid.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+
+            assert!(
+                !alive,
+                "standalone FUSE child process {pid} should not survive StandaloneState drop"
+            );
+
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn macos_mount_helper_pid_detection_requires_exact_mount_path() {
+            let mount_point = Path::new("/var/folders/x/T/agentfs-fuse-active/mount");
+            let ps_output = "\
+101 /Library/Filesystems/macfuse.fs/Contents/Resources/mount_macfuse -o fsname=agentfs /var/folders/x/T/agentfs-fuse-active/mount
+202 /Library/Filesystems/macfuse.fs/Contents/Resources/mount_macfuse -o fsname=agentfs /var/folders/x/T/agentfs-fuse-other/mount
+303 /bin/zsh -c rg mount_macfuse /var/folders/x/T/agentfs-fuse-active/mount
+";
+
+            let pids = macos_mount_helper_pids_from_ps_output(ps_output, mount_point);
+
+            assert_eq!(pids, vec![101]);
         }
     }
 }

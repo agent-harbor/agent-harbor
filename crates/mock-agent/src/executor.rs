@@ -26,7 +26,10 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
-use tokio::time::{Duration, sleep};
+use tokio::time::{Duration, Instant, sleep};
+
+const TERMINAL_OUTPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const TERMINAL_OUTPUT_POLL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Executor for running ACP scenarios
 #[derive(Clone)]
@@ -2594,9 +2597,8 @@ async fn stream_terminal_output(
     tool_id: String,
     terminal_id: TerminalId,
 ) {
-    let mut attempts = 0usize;
+    let started_at = Instant::now();
     loop {
-        attempts += 1;
         match conn
             .terminal_output(TerminalOutputRequest {
                 session_id: session_id.clone(),
@@ -2686,12 +2688,15 @@ async fn stream_terminal_output(
                 break;
             }
         }
-        // Poll for up to 10 seconds (200 attempts at 50ms each).
-        // This gives enough time for commands to complete without blocking
-        // the mock-agent for too long (especially on macOS where PTY nesting
-        // can cause delays).
-        if attempts > 200 {
-            tracing::warn!(%tool_id, attempts, "terminal_output polling timed out after 10 seconds");
+        // Terminal tool calls are real ACP requests. Keep this above the
+        // longest delayed-feedback gate so slow editor startup under suite load
+        // cannot make the mock agent continue before the command completes.
+        if started_at.elapsed() >= TERMINAL_OUTPUT_POLL_TIMEOUT {
+            tracing::warn!(
+                %tool_id,
+                timeout_ms = TERMINAL_OUTPUT_POLL_TIMEOUT.as_millis(),
+                "terminal_output polling timed out"
+            );
             // Send a timeout notification so test harness can detect the failure
             let _ = conn.notify(
                 CLIENT_METHOD_NAMES.session_update,
@@ -2709,7 +2714,10 @@ async fn stream_terminal_output(
                                         content: Some(vec![ToolCallContent::Content {
                                             content: ContentBlock::Text(TextContent {
                                                 annotations: None,
-                                                text: "Terminal output polling timed out after 10 seconds".to_string(),
+                                                text: format!(
+                                                    "Terminal output polling timed out after {} seconds",
+                                                    TERMINAL_OUTPUT_POLL_TIMEOUT.as_secs()
+                                                ),
                                                 meta: None,
                                             }),
                                         }]),
@@ -2725,12 +2733,12 @@ async fn stream_terminal_output(
             );
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(TERMINAL_OUTPUT_POLL_INTERVAL).await;
     }
     // Note: We intentionally don't call wait_for_terminal_exit here because:
     // 1. The polling loop above already handles terminal completion detection
     // 2. wait_for_terminal_exit would block indefinitely if the terminal never completes
-    // 3. The 60-second timeout above ensures we don't wait forever
+    // 3. The bounded timeout above ensures we don't wait forever.
 }
 
 /// Classify a `SessionUpdate` into a short event-kind tag plus an optional
@@ -2754,5 +2762,22 @@ fn classify_session_update(update: &SessionUpdate) -> (&'static str, Option<Stri
         // The catch-all keeps the function compiling against future ACP
         // schema additions without forcing every consumer to update.
         _ => ("other", None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_poll_timeout_covers_delayed_feedback_gate_budget() {
+        assert!(
+            TERMINAL_OUTPUT_POLL_TIMEOUT >= Duration::from_secs(30),
+            "real runCmd polling must outlive delayed feedback gates plus editor startup jitter"
+        );
+        assert!(
+            TERMINAL_OUTPUT_POLL_INTERVAL <= Duration::from_millis(100),
+            "terminal output polling should remain responsive enough for live tool output"
+        );
     }
 }

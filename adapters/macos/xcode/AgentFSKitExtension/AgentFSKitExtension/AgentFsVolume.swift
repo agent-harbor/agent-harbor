@@ -97,6 +97,9 @@ func af_set_backstore(_ fs: UInt64, _ device_path: UnsafePointer<CChar>?, _ bloc
 @_silgen_name("af_set_backstore_create")
 func af_set_backstore_create(_ fs: UInt64, _ capacity_bytes: UInt64, _ block_size: UInt64) -> Int32
 
+@_silgen_name("af_set_backstore_create_in_dir")
+func af_set_backstore_create_in_dir(_ fs: UInt64, _ capacity_bytes: UInt64, _ block_size: UInt64, _ backing_dir: UnsafePointer<CChar>?) -> Int32
+
 /// Physical extent on the backing block device.
 struct AfBlockExtent {
     var device_offset: UInt64
@@ -2051,6 +2054,7 @@ extension AgentFsVolume: FSVolume.XattrOperations {
         // Two modes:
         //   {"device_path":"...", "block_size":4096}  — open existing device/file
         //   {"capacity":2147483648, "block_size":4096}  — create temp file (sandbox-safe)
+        //   {"capacity":2147483648, "block_size":4096, "backing_dir":"..."}  — create in explicit directory
         if nameStr == AgentFsVolume.backstoreXattr {
             guard let data = value else {
                 AgentFsVolume.debugLog("setXattr backstore: EINVAL (no data)")
@@ -2081,10 +2085,17 @@ extension AgentFsVolume: FSVolume.XattrOperations {
                     af_set_backstore(handleId, cPath, blockSize)
                 }
             } else if let capacityNum = json["capacity"] as? NSNumber {
-                // Mode 2: create a temp-file-backed bump allocator (sandbox-safe)
+                // Mode 2: create a temp-file-backed bump allocator.
                 let capacity = capacityNum.uint64Value
-                AgentFsVolume.debugLog("setXattr backstore: mode=capacity, capacity=\(capacity)")
-                rc = af_set_backstore_create(handleId, capacity, blockSize)
+                if let backingDir = json["backing_dir"] as? String, !backingDir.isEmpty {
+                    AgentFsVolume.debugLog("setXattr backstore: mode=capacity, capacity=\(capacity), backingDir=\(backingDir)")
+                    rc = backingDir.withCString { cBackingDir in
+                        af_set_backstore_create_in_dir(handleId, capacity, blockSize, cBackingDir)
+                    }
+                } else {
+                    AgentFsVolume.debugLog("setXattr backstore: mode=capacity, capacity=\(capacity)")
+                    rc = af_set_backstore_create(handleId, capacity, blockSize)
+                }
             } else {
                 AgentFsVolume.debugLog("setXattr backstore: EINVAL (no device_path or capacity in JSON)")
                 throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)

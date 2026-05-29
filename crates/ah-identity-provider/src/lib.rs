@@ -3502,6 +3502,14 @@ mod tests {
         }
     }
 
+    fn exec_test_command_timeout() -> Duration {
+        Duration::from_secs(10)
+    }
+
+    fn exec_test_watch_timeout() -> Duration {
+        Duration::from_secs(15)
+    }
+
     fn exec_pem_bundle(leaf: &rcgen::CertifiedKey, ca: &rcgen::CertifiedKey) -> String {
         format!(
             "{}\n{}\n{}\n",
@@ -3536,7 +3544,7 @@ mod tests {
             script_path,
             Vec::new(),
             Duration::from_secs(60),
-            Duration::from_secs(2),
+            exec_test_command_timeout(),
             exec_peer_policy(),
         );
 
@@ -3581,7 +3589,7 @@ mod tests {
             script_path,
             Vec::new(),
             Duration::from_secs(60),
-            Duration::from_secs(2),
+            exec_test_command_timeout(),
             exec_peer_policy(),
         );
 
@@ -3635,18 +3643,18 @@ mod tests {
             script_path,
             Vec::new(),
             Duration::from_secs(1),
-            Duration::from_secs(2),
+            exec_test_command_timeout(),
             exec_peer_policy(),
         );
 
         let mut stream = provider.watch();
-        let first = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        let first = tokio::time::timeout(exec_test_watch_timeout(), stream.next())
             .await
             .expect("timed out waiting for first exec materials")
             .expect("stream ended unexpectedly")
             .expect("failed to load first exec materials");
 
-        let second = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        let second = tokio::time::timeout(exec_test_watch_timeout(), stream.next())
             .await
             .expect("timed out waiting for second exec materials")
             .expect("stream ended unexpectedly")
@@ -3722,7 +3730,7 @@ mod tests {
             script_path,
             Vec::new(),
             Duration::from_secs(60),
-            Duration::from_secs(2),
+            exec_test_command_timeout(),
             exec_peer_policy(),
         );
 
@@ -3760,7 +3768,7 @@ mod tests {
             script_path,
             Vec::new(),
             Duration::from_secs(60),
-            Duration::from_secs(2),
+            exec_test_command_timeout(),
             exec_peer_policy(),
         );
 

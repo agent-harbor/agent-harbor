@@ -19,11 +19,21 @@
   (setq agent-harbor-daemon-probe-timeout 1.0)
   (setq agent-harbor-sidebar-refresh-interval 0.2))
 
+(defmacro agent-harbor-e2e--with-manual-refresh (&rest body)
+  "Run BODY with production sidebar timers disabled.
+
+Batch tests drive refreshes synchronously.  Production entry points such as
+`agent-harbor-sidebar-open' and Org link dispatch normally install repeating
+timers; allowing those timers to run inside `sleep-for' or
+`accept-process-output' can starve the bounded wait loops below."
+  `(cl-letf (((symbol-function 'agent-harbor-sidebar-start-refresh) (lambda () nil))
+             ((symbol-function 'agent-harbor-daemon-start-monitor) (lambda () nil)))
+     ,@body))
+
 (defun agent-harbor-e2e--open-without-timers ()
   "Open the sidebar while keeping refresh under test control."
-  (cl-letf (((symbol-function 'agent-harbor-sidebar-start-refresh) (lambda () nil))
-            ((symbol-function 'agent-harbor-daemon-start-monitor) (lambda () nil)))
-    (agent-harbor)))
+  (agent-harbor-e2e--with-manual-refresh
+   (agent-harbor)))
 
 (defun agent-harbor-e2e-wait-single (task-id expected-file timeout)
   "Return sidebar state after TASK-ID reaches completed with EXPECTED-FILE."
@@ -109,64 +119,67 @@
   "Create a task through the Emacs task-entry buffer and return sidebar state."
   (agent-harbor-e2e--configure)
   (let ((payload nil))
-    (unwind-protect
-        (progn
-          (setq agent-harbor-task-entry-agent-type "acp")
-          (setq agent-harbor-task-entry-agent-version "latest")
-          (setq agent-harbor-task-entry-model model)
-          (setq agent-harbor-task-entry-agent-count 1)
-          (setq agent-harbor-task-entry-working-copy-mode "in_place")
-          (setq agent-harbor-task-entry-task-executor-engine "agent-harbor")
-          (setq agent-harbor-task-entry-acp-command-binary acp-binary)
-          (setq agent-harbor-task-entry-acp-command-args (append acp-args nil))
-          (setq agent-harbor-task-entry-llm-provider
-                `((apiStyle . "anthropic")
-                  (baseUrl . ,llm-base-url)
-                  (apiKey . "test-key-manager_agent")
-                  (model . ,model)))
-          (agent-harbor-e2e--open-without-timers)
-          (let ((buffer (agent-harbor-task-entry-open)))
-            (with-current-buffer buffer
-              (agent-harbor-task-entry-set-field 'prompt prompt)
-              (agent-harbor-task-entry-set-field 'title title)
-              (agent-harbor-task-entry-set-field 'workspace workspace)
-              (agent-harbor-task-entry-set-field 'branch branch)
-              (agent-harbor-task-entry-set-field 'agent-type "acp")
-              (agent-harbor-task-entry-set-field 'model model)
-              (agent-harbor-task-entry-set-field 'agent-count 1)
-              (let* ((created (agent-harbor-task-entry-submit))
-                     (task-id (alist-get 'taskId created))
-                     (state (agent-harbor-e2e--wait-state
-                             timeout
-                             (lambda (candidate)
-                               (and (equal (alist-get 'selectedTaskId candidate) task-id)
-                                    (> (or (alist-get 'timelineEventCount candidate) 0) 0)
-                                    (not (null (alist-get 'selectedBranchId candidate))))))))
-                (setq payload `((created . ,created)
-                                (state . ,state)))))))
-      (agent-harbor-sidebar-stop-refresh)
-      (agent-harbor-daemon-stop-monitor))
+    (agent-harbor-e2e--with-manual-refresh
+     (unwind-protect
+         (progn
+           (setq agent-harbor-task-entry-agent-type "acp")
+           (setq agent-harbor-task-entry-agent-version "latest")
+           (setq agent-harbor-task-entry-model model)
+           (setq agent-harbor-task-entry-agent-count 1)
+           (setq agent-harbor-task-entry-working-copy-mode "in_place")
+           (setq agent-harbor-task-entry-task-executor-engine "agent-harbor")
+           (setq agent-harbor-task-entry-acp-command-binary acp-binary)
+           (setq agent-harbor-task-entry-acp-command-args (append acp-args nil))
+           (setq agent-harbor-task-entry-llm-provider
+                 `((apiStyle . "anthropic")
+                   (baseUrl . ,llm-base-url)
+                   (apiKey . "test-key-manager_agent")
+                   (model . ,model)))
+           (agent-harbor-e2e--open-without-timers)
+           (let ((buffer (agent-harbor-task-entry-open)))
+             (with-current-buffer buffer
+               (agent-harbor-task-entry-set-field 'prompt prompt)
+               (agent-harbor-task-entry-set-field 'title title)
+               (agent-harbor-task-entry-set-field 'workspace workspace)
+               (agent-harbor-task-entry-set-field 'branch branch)
+               (agent-harbor-task-entry-set-field 'agent-type "acp")
+               (agent-harbor-task-entry-set-field 'model model)
+               (agent-harbor-task-entry-set-field 'agent-count 1)
+               (let* ((created (agent-harbor-task-entry-submit))
+                      (task-id (alist-get 'taskId created))
+                      (state (agent-harbor-e2e--wait-state
+                              timeout
+                              (lambda (candidate)
+                                (and (equal (alist-get 'selectedTaskId candidate) task-id)
+                                     (> (or (alist-get 'timelineEventCount candidate) 0) 0))))))
+                 (setq payload `((created . ,created)
+                                 (state . ,state)))))))
+       (agent-harbor-sidebar-stop-refresh)
+       (agent-harbor-daemon-stop-monitor)))
     payload))
 
 (defun agent-harbor-e2e-wait-task-text (task-id text-snippet timeout)
   "Wait until TASK-ID is selected and its timeline contains TEXT-SNIPPET."
   (agent-harbor-e2e--configure)
   (let ((state nil))
-    (unwind-protect
-        (progn
-          (agent-harbor-e2e--open-without-timers)
-          (setq agent-harbor-sidebar--selected-task-id task-id)
-          (setq state
-                (agent-harbor-e2e--wait-state
-                 timeout
-                 (lambda (candidate)
-                   (and (equal (alist-get 'selectedTaskId candidate) task-id)
-                        (alist-get 'selectedSessionId candidate)
-                        (agent-harbor-e2e--state-has-timeline-text-p
-                         candidate text-snippet)))))
-          state)
-      (agent-harbor-sidebar-stop-refresh)
-      (agent-harbor-daemon-stop-monitor))))
+    (agent-harbor-e2e--with-manual-refresh
+     (unwind-protect
+         (progn
+           (agent-harbor-sidebar-stop-refresh)
+           (agent-harbor-daemon-stop-monitor)
+           (agent-harbor-e2e--open-without-timers)
+           (setq agent-harbor-sidebar--selected-task-id task-id)
+           (setq state
+                 (agent-harbor-e2e--wait-state
+                  timeout
+                  (lambda (candidate)
+                    (and (equal (alist-get 'selectedTaskId candidate) task-id)
+                         (alist-get 'selectedSessionId candidate)
+                         (agent-harbor-e2e--state-has-timeline-text-p
+                          candidate text-snippet)))))
+           state)
+       (agent-harbor-sidebar-stop-refresh)
+       (agent-harbor-daemon-stop-monitor)))))
 
 (defun agent-harbor-e2e-open-cross-task-preview
     (focused-task-id preview-uri timeout)

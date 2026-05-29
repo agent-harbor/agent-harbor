@@ -4815,7 +4815,10 @@ build-sandbox-tools-darwin:
 # Builds for the current machine's architecture (arm64 or x64).
 # For cross-arch builds, use the arch-specific targets or pass --arm64/--x64
 # to electron-builder directly via build-electron-macos-skip-cli.
-build-electron-macos: electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
+check-macos-codesign:
+    ./scripts/check-macos-codesign.sh
+
+build-electron-macos: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos requires macOS"; \
         exit 1; \
@@ -4828,7 +4831,7 @@ build-electron-macos: electron-build-webui build-cli-darwin-current-arch build-a
     @echo "macOS packages built in electron-app/release/"
 
 # Build Electron DMG only for macOS (current architecture)
-build-electron-macos-dmg: electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
+build-electron-macos-dmg: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-dmg requires macOS"; \
         exit 1; \
@@ -4841,7 +4844,7 @@ build-electron-macos-dmg: electron-build-webui build-cli-darwin-current-arch bui
     @echo "DMG built in electron-app/release/"
 
 # Build Electron PKG only for macOS (current architecture)
-build-electron-macos-pkg: electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
+build-electron-macos-pkg: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-pkg requires macOS"; \
         exit 1; \
@@ -4855,7 +4858,7 @@ build-electron-macos-pkg: electron-build-webui build-cli-darwin-current-arch bui
 
 # Build Electron for macOS without building CLI or AI agent binaries
 # Use this if you've already built all binaries separately
-build-electron-macos-skip-cli: electron-build-webui
+build-electron-macos-skip-cli: check-macos-codesign electron-build-webui
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-skip-cli requires macOS"; \
         exit 1; \

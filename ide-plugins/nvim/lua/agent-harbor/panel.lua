@@ -331,12 +331,40 @@ local function task_status(task)
 end
 
 local function event_key(session, event)
+  local event_type = timeline.event_type(event)
+  local function field(key)
+    return timeline.text_field(key, event) or ""
+  end
+  local fields = {}
+  if event_type == "status" then
+    fields = { field("status") }
+  elseif event_type == "workspace" then
+    fields = { field("status"), field("mount_path"), field("working_copy_mode"), field("provider"), field("error") }
+  elseif event_type == "log" then
+    fields = { field("level"), field("message"), field("tool_execution_id") }
+  elseif event_type == "thought" then
+    fields = { field("thought"), field("reasoning") }
+  elseif event_type == "tool_use" then
+    fields = { field("tool_name"), field("tool_args"), field("tool_execution_id"), field("status") }
+  elseif event_type == "tool_result" then
+    fields = { field("tool_name"), field("tool_output"), field("tool_execution_id"), field("status"), field("exit_code") }
+  elseif event_type == "file_edit" then
+    fields = { field("file_path"), field("lines_added"), field("lines_removed"), field("description") }
+  elseif event_type == "file_read" then
+    fields = { field("file_path"), field("start_line"), field("end_line") }
+  elseif event_type == "diff" then
+    fields = { field("path"), field("tool_execution_id"), field("oldText"), field("newText"), field("fullDiffUrl") }
+  elseif event_type == "user_input" then
+    fields = { field("content"), field("input_type"), field("user_id"), field("user_name") }
+  else
+    fields = { timeline.event_text(event) }
+  end
   return table.concat({
     session or "",
     tostring(timeline.event_timestamp(event)),
-    timeline.event_type(event),
-    timeline.event_text(event),
-  }, ":")
+    event_type,
+    table.concat(fields, "\31"),
+  }, "\30")
 end
 
 local function merge_events(id, events)

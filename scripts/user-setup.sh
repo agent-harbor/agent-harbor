@@ -187,30 +187,56 @@ if [ "$NUM_CERTS" -eq 1 ]; then
   echo "   $CERT_NAME"
   echo "   SHA-1: $SHA1"
 else
-  # Multiple matches — prompt user to select
-  echo "Found $NUM_CERTS Apple Development certificates:"
-  echo ""
-  INDEX=1
-  while IFS= read -r line; do
-    SHA=$(echo "$line" | awk '{print $2}')
-    NAME=$(echo "$line" | sed 's/.*"\(.*\)"/\1/')
-    echo "  $INDEX) $NAME"
-    echo "     SHA-1: $SHA"
-    INDEX=$((INDEX + 1))
-  done <<<"$DEV_LINES"
-  echo ""
-  read -rp "Select certificate number [1-$NUM_CERTS]: " SELECTION
-
-  if ! [[ "$SELECTION" =~ ^[0-9]+$ ]] || [ "$SELECTION" -lt 1 ] || [ "$SELECTION" -gt "$NUM_CERTS" ]; then
-    echo "❌ Invalid selection."
-    exit 1
+  # Multiple matches — prefer an already configured identity so setup remains
+  # usable from non-interactive shells and CI diagnostics.
+  CONFIGURED_IDENTITY="${CODESIGN_IDENTITY:-}"
+  if [ -n "$CONFIGURED_IDENTITY" ]; then
+    SELECTED_LINE=$(echo "$DEV_LINES" | awk -v id="$CONFIGURED_IDENTITY" '$2 == id { print; exit }')
+  else
+    SELECTED_LINE=""
   fi
 
-  SELECTED_LINE=$(echo "$DEV_LINES" | sed -n "${SELECTION}p")
-  SHA1=$(echo "$SELECTED_LINE" | awk '{print $2}')
-  CERT_NAME=$(echo "$SELECTED_LINE" | sed 's/.*"\(.*\)"/\1/')
-  echo ""
-  echo "✅ Selected: $CERT_NAME"
+  if [ -n "$SELECTED_LINE" ]; then
+    SHA1=$(echo "$SELECTED_LINE" | awk '{print $2}')
+    CERT_NAME=$(echo "$SELECTED_LINE" | sed 's/.*"\(.*\)"/\1/')
+    echo "✅ Using configured Apple Development certificate:"
+    echo "   $CERT_NAME"
+    echo "   SHA-1: $SHA1"
+  elif [ ! -t 0 ]; then
+    echo "Found $NUM_CERTS Apple Development certificates, but stdin is not interactive"
+    echo "and CODESIGN_IDENTITY is not set to one of them."
+    echo ""
+    echo "$DEV_LINES"
+    echo ""
+    echo "Set CODESIGN_IDENTITY to the desired SHA-1 fingerprint and rerun:"
+    echo "  CODESIGN_IDENTITY=<sha1> just user-setup"
+    exit 1
+  else
+    # Multiple matches — prompt user to select
+    echo "Found $NUM_CERTS Apple Development certificates:"
+    echo ""
+    INDEX=1
+    while IFS= read -r line; do
+      SHA=$(echo "$line" | awk '{print $2}')
+      NAME=$(echo "$line" | sed 's/.*"\(.*\)"/\1/')
+      echo "  $INDEX) $NAME"
+      echo "     SHA-1: $SHA"
+      INDEX=$((INDEX + 1))
+    done <<<"$DEV_LINES"
+    echo ""
+    read -rp "Select certificate number [1-$NUM_CERTS]: " SELECTION
+
+    if ! [[ "$SELECTION" =~ ^[0-9]+$ ]] || [ "$SELECTION" -lt 1 ] || [ "$SELECTION" -gt "$NUM_CERTS" ]; then
+      echo "❌ Invalid selection."
+      exit 1
+    fi
+
+    SELECTED_LINE=$(echo "$DEV_LINES" | sed -n "${SELECTION}p")
+    SHA1=$(echo "$SELECTED_LINE" | awk '{print $2}')
+    CERT_NAME=$(echo "$SELECTED_LINE" | sed 's/.*"\(.*\)"/\1/')
+    echo ""
+    echo "✅ Selected: $CERT_NAME"
+  fi
 fi
 
 # Create config directory
@@ -218,12 +244,10 @@ mkdir -p "$CONFIG_DIR"
 
 # Preserve existing non-signing settings if the file exists
 if [ -f "$CONFIG_FILE" ]; then
-  EXISTING=$(grep -v '^CODESIGN_IDENTITY=' "$CONFIG_FILE" | grep -v '^CSC_NAME=' "$CONFIG_FILE" | grep -v '^# Auto-detected by' | grep -v '^# Certificate:' || true)
-  if [ -n "$EXISTING" ]; then
-    echo "$EXISTING" >"$CONFIG_FILE"
-  else
-    : >"$CONFIG_FILE"
-  fi
+  PRESERVED_CONFIG=$(mktemp "${CONFIG_FILE}.XXXXXX")
+  grep -Ev '^(CODESIGN_IDENTITY=|CSC_NAME=|# Auto-detected by|# Certificate:)' \
+    "$CONFIG_FILE" >"$PRESERVED_CONFIG" || true
+  mv "$PRESERVED_CONFIG" "$CONFIG_FILE"
 fi
 
 # Append the detected identity.
@@ -244,6 +268,29 @@ echo ""
 echo "📝 Written to $CONFIG_FILE:"
 echo "   CODESIGN_IDENTITY=$SHA1"
 echo "   CSC_NAME=$CERT_NAME"
+
+echo ""
+echo "🔍 Checking codesign private-key access..."
+SIGN_TEST_DIR=$(mktemp -d /tmp/agent-harbor-codesign-test.XXXXXX)
+SIGN_TEST_LOG="$SIGN_TEST_DIR/codesign.log"
+if cp /bin/echo "$SIGN_TEST_DIR/codesign-probe" &&
+  codesign --force --sign "$SHA1" --options runtime "$SIGN_TEST_DIR/codesign-probe" >"$SIGN_TEST_LOG" 2>&1; then
+  echo "   ✅ codesign can use the selected private key"
+else
+  echo "   ❌ codesign cannot use the selected private key"
+  sed 's/^/      /' "$SIGN_TEST_LOG" 2>/dev/null || true
+  rm -rf "$SIGN_TEST_DIR"
+  echo ""
+  echo "This usually means the login keychain is locked or the private key"
+  echo "does not allow non-interactive /usr/bin/codesign access."
+  echo ""
+  echo "Fix one of these before running deploy recipes:"
+  echo "  - Unlock the login keychain in Keychain Access or with security unlock-keychain"
+  echo "  - For CI/build keychains, set CODESIGN_KEYCHAIN and CODESIGN_KEYCHAIN_PASSWORD"
+  echo "  - Re-run this setup after fixing keychain access"
+  exit 1
+fi
+rm -rf "$SIGN_TEST_DIR"
 
 # ---- Verify provisioning profiles ----
 # Xcode 16+ stores profiles in a new directory with UUID-based filenames.

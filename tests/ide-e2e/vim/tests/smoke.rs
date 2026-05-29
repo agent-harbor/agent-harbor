@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ide_e2e_harness::ScenarioHarness;
@@ -36,11 +37,11 @@ ah.setup({
 })
 
 local daemon = require("agent-harbor.daemon")
-local deadline = vim.uv.now() + 5000
-while daemon.state ~= "connected" and vim.uv.now() < deadline do
-  vim.wait(50, function()
-    return daemon.state == "connected"
-  end, 10)
+for _ = 1, 100 do
+  if daemon.refresh() == "connected" then
+    break
+  end
+  vim.wait(50)
 end
 
 local payload = {
@@ -57,7 +58,7 @@ local payload = {
 print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
-vim.cmd("quitall!")
+os.exit(0)
 "#,
     )
     .await?;
@@ -108,6 +109,8 @@ async fn run_neovim_json(harness: &ScenarioHarness, lua_source: &str) -> Result<
 
     let script = harness.evidence_dir().join("neovim-smoke.lua");
     let log = harness.evidence_dir().join("neovim-smoke.log");
+    let stdout_path = harness.evidence_dir().join("neovim-smoke.stdout");
+    let stderr_path = harness.evidence_dir().join("neovim-smoke.stderr");
     std::fs::write(
         &script,
         format!(
@@ -118,7 +121,9 @@ async fn run_neovim_json(harness: &ScenarioHarness, lua_source: &str) -> Result<
     )
     .with_context(|| format!("writing Neovim smoke script {}", script.display()))?;
 
-    let output = Command::new("nvim")
+    let mut command = Command::new("nvim");
+    command
+        .kill_on_drop(true)
         .arg("--headless")
         .arg("--clean")
         .arg("-u")
@@ -127,20 +132,39 @@ async fn run_neovim_json(harness: &ScenarioHarness, lua_source: &str) -> Result<
         .arg(&script)
         .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
         .env("TMPDIR", &tmp_dir)
-        .env_remove("AH_DAEMON_URL")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .context("running Neovim headless harness")?;
+        .env_remove("AH_DAEMON_URL");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout_file = std::fs::File::create(&stdout_path)
+        .with_context(|| format!("creating {}", stdout_path.display()))?;
+    let stderr_file = std::fs::File::create(&stderr_path)
+        .with_context(|| format!("creating {}", stderr_path.display()))?;
+    let mut child = command
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .context("spawning Neovim headless harness")?;
+    let status = match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
+        Ok(result) => result.context("running Neovim headless harness")?,
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            write_neovim_log(&log, &script, "timed out after 60s", &stdout, &stderr)?;
+            return Err(error).context(format!(
+                "Neovim headless harness timed out after 60s; log: {} ({} bytes)",
+                log.display(),
+                std::fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0)
+            ));
+        }
+    };
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     std::fs::write(
         &log,
         format!(
             "status: {}\nscript: {}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
+            status,
             script.display(),
             stdout,
             stderr
@@ -148,10 +172,10 @@ async fn run_neovim_json(harness: &ScenarioHarness, lua_source: &str) -> Result<
     )
     .with_context(|| format!("writing Neovim log {}", log.display()))?;
 
-    if !output.status.success() {
+    if !status.success() {
         bail!(
             "Neovim exited with status {}; log: {} ({} bytes)",
-            output.status,
+            status,
             log.display(),
             std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
         );
@@ -163,6 +187,23 @@ async fn run_neovim_json(harness: &ScenarioHarness, lua_source: &str) -> Result<
             std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
         )
     })
+}
+
+fn write_neovim_log(
+    log: &Path,
+    script: &Path,
+    status: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Result<()> {
+    std::fs::write(
+        log,
+        format!(
+            "status: {status}\nscript: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            script.display()
+        ),
+    )
+    .with_context(|| format!("writing Neovim log {}", log.display()))
 }
 
 fn extract_marked_json(stdout: &str) -> Result<Value> {

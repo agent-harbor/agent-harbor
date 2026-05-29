@@ -74,7 +74,7 @@ local payload = {{
 print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             uri_json = serde_json::to_string(&uri)?,
             branch_json = serde_json::to_string(&setup.branch_id)?,
@@ -173,7 +173,7 @@ local payload = {{
 print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             root_json = serde_json::to_string(&root_uri)?,
             dir_json = serde_json::to_string(&dir_uri)?,
@@ -246,7 +246,7 @@ async fn post_task(harness: &ScenarioHarness, title: &str, workspace: &Path) -> 
             "type": "acp",
             "model": "test-model",
             "count": 1,
-            "acpStdioLaunchCommand": { "binary": "/bin/true", "args": [] }
+            "acpStdioLaunchCommand": { "binary": "true", "args": [] }
         }],
         "llmProvider": {
             "apiStyle": "anthropic",

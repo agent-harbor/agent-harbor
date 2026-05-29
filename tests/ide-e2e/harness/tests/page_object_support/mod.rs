@@ -29,7 +29,10 @@ pub const EXPECTED_FILE: &str = "src/lib.rs";
 
 const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
 const JSON_END: &str = "\nAH_JSON_END";
-const PANEL_CONVERGENCE_TIMEOUT_MS: u64 = 15_000;
+const TASK_HISTORY_TERMINAL_TIMEOUT: Duration = Duration::from_secs(60);
+const TASK_HISTORY_OBSERVING_TIMEOUT: Duration = Duration::from_secs(60);
+const TASK_DIFF_TIMEOUT: Duration = Duration::from_secs(30);
+const PANEL_CONVERGENCE_TIMEOUT_MS: u64 = 30_000;
 const NEOVIM_HARNESS_TIMEOUT: Duration = Duration::from_secs(60);
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -514,7 +517,7 @@ pub fn write_feedback_gate_config(
 
 pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<TaskHistory> {
     let client = http_client()?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + TASK_HISTORY_TERMINAL_TIMEOUT;
     loop {
         let sessions: Value = client
             .get(format!(
@@ -606,7 +609,7 @@ pub async fn task_history_observing(
     require_terminal_sessions: bool,
 ) -> Result<TaskHistoryBySession> {
     let client = http_client()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + TASK_HISTORY_OBSERVING_TIMEOUT;
     loop {
         let sessions: Value = client
             .get(format!(
@@ -735,7 +738,7 @@ pub async fn task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<V
 
 pub async fn task_diff_files(harness: &ScenarioHarness, task_id: &str) -> Result<Vec<String>> {
     let client = http_client()?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + TASK_DIFF_TIMEOUT;
     loop {
         let diff: Value = client
             .get(format!(
@@ -1413,7 +1416,7 @@ print(vim.json.encode(state))
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
         task_id_json = serde_json::to_string(task_id)?,
         status_json = serde_json::to_string(expected_status)?,
@@ -1522,7 +1525,7 @@ print(vim.json.encode(state))
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
         task_id_json = serde_json::to_string(task_id)?,
         file_json = serde_json::to_string(expected_file)?,
@@ -1605,7 +1608,7 @@ print(vim.json.encode(states))
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
         task_id_json = serde_json::to_string(task_id)?,
         file_json = serde_json::to_string(expected_file)?,
@@ -1684,7 +1687,7 @@ print(vim.json.encode(states))
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
         task_id_json = serde_json::to_string(task_id)?,
         status_json = serde_json::to_string(expected_status)?,

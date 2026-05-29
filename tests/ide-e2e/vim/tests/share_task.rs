@@ -82,7 +82,7 @@ print(vim.json.encode({ state = state, lastShare = state.lastShare, unnamedRegis
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#
     .replace("__TASK_ID__", &serde_json::to_string(&task.task_id)?);
     let shared = run_neovim_json(&source, &lua, "neovim-share-task.lua").await?;
@@ -164,7 +164,7 @@ async fn create_shareable_task(harness: &ScenarioHarness) -> Result<ShareableTas
                 "model": "test-model",
                 "count": 1,
                 "acpStdioLaunchCommand": {
-                    "binary": "/bin/true",
+                    "binary": "true",
                     "args": []
                 }
             }],

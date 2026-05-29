@@ -1783,6 +1783,7 @@ impl DaemonState {
                                             | TaskManagerMessage::PtyExit(_)
                                             | TaskManagerMessage::SessionFileEvent(_)
                                             | TaskManagerMessage::RegisterSession(_)
+                                            | TaskManagerMessage::RegisterRunner(_)
                                             | TaskManagerMessage::SessionEventSeq(_)
                                             | TaskManagerMessage::SendPrompt(_),
                                         ) => {

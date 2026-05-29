@@ -2949,6 +2949,8 @@ pub async fn stream_session_events(
     }
 
     let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+    let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
+
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
         move |(idx, event)| {
             let cursor = idx + 1;
@@ -2957,18 +2959,28 @@ pub async fn stream_session_events(
     ));
 
     let stream: SessionSseStream = if let Some(receiver) = live_receiver {
+        let mut replay_filter = replay_filter.unwrap_or_default();
         tracing::info!(
             session_id = %session_id,
             "SSE: subscribed successfully, sending historical + live events"
         );
-        let live_stream = BroadcastStream::new(receiver).filter_map(|result| async move {
-            match result {
+        let live_stream = BroadcastStream::new(receiver).filter_map(move |result| {
+            let item = match result {
                 Ok(event) => {
-                    tracing::debug!("SSE: broadcasting live event: {:?}", event);
-                    Some(session_event_to_sse(event))
+                    if consume_history_replay(&mut replay_filter, &event) {
+                        tracing::debug!(
+                            "SSE: suppressing live replay already sent in history: {:?}",
+                            event
+                        );
+                        None
+                    } else {
+                        tracing::debug!("SSE: broadcasting live event: {:?}", event);
+                        Some(session_event_to_sse(event))
+                    }
                 }
                 Err(_) => None,
-            }
+            };
+            async move { item }
         });
         Box::pin(history_stream.chain(live_stream))
     } else {
@@ -2981,6 +2993,36 @@ pub async fn stream_session_events(
 
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+}
+
+fn history_replay_filter(history: &[SessionEvent]) -> HashMap<Vec<u8>, usize> {
+    let mut counts = HashMap::new();
+    for event in history {
+        let key = history_replay_key(event);
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn consume_history_replay(
+    replay_filter: &mut HashMap<Vec<u8>, usize>,
+    event: &SessionEvent,
+) -> bool {
+    let key = history_replay_key(event);
+    if let Some(count) = replay_filter.get_mut(&key) {
+        if *count > 0 {
+            *count -= 1;
+            if *count == 0 {
+                replay_filter.remove(&key);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn history_replay_key(event: &SessionEvent) -> Vec<u8> {
+    serde_json::to_vec(event).unwrap_or_default()
 }
 
 /// Stream PTY output for a session (backlog + live) via SSE.
@@ -3312,4 +3354,43 @@ fn raw_export_response(
 fn header_value(value: &str) -> Result<HeaderValue, ServerError> {
     HeaderValue::from_str(value)
         .map_err(|err| ServerError::Internal(format!("invalid export header value: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_history_replay_filter_preserves_duplicate_multiplicity() {
+        let duplicate_status = SessionEvent::status(SessionStatus::Completed, 1_779_997_177_415);
+        let history_log = SessionEvent::log(SessionLogLevel::Info, "history".to_string(), None, 2);
+        let live_log = SessionEvent::log(SessionLogLevel::Info, "live".to_string(), None, 3);
+
+        let mut filter = history_replay_filter(&[
+            duplicate_status.clone(),
+            duplicate_status.clone(),
+            history_log.clone(),
+        ]);
+
+        assert!(
+            consume_history_replay(&mut filter, &duplicate_status),
+            "first live replay of a duplicated history event should be suppressed"
+        );
+        assert!(
+            consume_history_replay(&mut filter, &duplicate_status),
+            "second live replay of a duplicated history event should also be suppressed"
+        );
+        assert!(
+            !consume_history_replay(&mut filter, &duplicate_status),
+            "a third identical live event is new once history multiplicity is exhausted"
+        );
+        assert!(
+            consume_history_replay(&mut filter, &history_log),
+            "non-status history events should be replay-filtered too"
+        );
+        assert!(
+            !consume_history_replay(&mut filter, &live_log),
+            "new live events must continue through the SSE stream"
+        );
+    }
 }

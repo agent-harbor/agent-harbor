@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -160,7 +161,7 @@ async fn post_task(
             "model": "test-model",
             "count": 1,
             "acpStdioLaunchCommand": {
-                "binary": "/bin/true",
+                "binary": "true",
                 "args": []
             }
         }],
@@ -309,6 +310,8 @@ pub async fn run_neovim_json(
 
     let script = harness.evidence_dir().join(script_name);
     let log = harness.evidence_dir().join(script_name.replace(".lua", ".log"));
+    let stdout_log = harness.evidence_dir().join(script_name.replace(".lua", ".stdout"));
+    let stderr_log = harness.evidence_dir().join(script_name.replace(".lua", ".stderr"));
     let mut prefix = format!(
         "vim.opt.runtimepath:prepend({:?})\n",
         plugin_dir.to_string_lossy()
@@ -322,7 +325,7 @@ pub async fn run_neovim_json(
     std::fs::write(&script, format!("{prefix}{lua_source}"))
         .with_context(|| format!("writing Neovim script {}", script.display()))?;
 
-    let output = Command::new("nvim")
+    let mut child = Command::new("nvim")
         .arg("--headless")
         .arg("--clean")
         .arg("-u")
@@ -332,30 +335,56 @@ pub async fn run_neovim_json(
         .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
         .env("TMPDIR", &tmp_dir)
         .env_remove("AH_DAEMON_URL")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
+        .stdout(Stdio::from(File::create(&stdout_log).with_context(
+            || format!("creating {}", stdout_log.display()),
+        )?))
+        .stderr(Stdio::from(File::create(&stderr_log).with_context(
+            || format!("creating {}", stderr_log.display()),
+        )?))
+        .spawn()
         .context("running Neovim headless harness")?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    std::fs::write(
-        &log,
-        format!(
-            "status: {}\nscript: {}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            script.display(),
-            stdout,
-            stderr
-        ),
-    )
-    .with_context(|| format!("writing Neovim log {}", log.display()))?;
+    let timeout = Duration::from_secs(90);
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => status.context("waiting for Neovim headless harness")?,
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+            write_neovim_log(
+                &log,
+                &script,
+                &format!("timed out after {timeout:?}"),
+                &stdout,
+                &stderr,
+                &stdout_log,
+                &stderr_log,
+            )?;
+            bail!(
+                "Neovim timed out after {timeout:?}; log: {} ({} bytes)",
+                log.display(),
+                std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+            );
+        }
+    };
 
-    if !output.status.success() {
+    let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+    write_neovim_log(
+        &log,
+        &script,
+        &status.to_string(),
+        &stdout,
+        &stderr,
+        &stdout_log,
+        &stderr_log,
+    )?;
+
+    if !status.success() {
         bail!(
             "Neovim exited with status {}; log: {} ({} bytes)",
-            output.status,
+            status,
             log.display(),
             std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
         );
@@ -367,6 +396,30 @@ pub async fn run_neovim_json(
             std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
         )
     })
+}
+
+fn write_neovim_log(
+    log: &Path,
+    script: &Path,
+    status: &str,
+    stdout: &str,
+    stderr: &str,
+    stdout_log: &Path,
+    stderr_log: &Path,
+) -> Result<()> {
+    std::fs::write(
+        log,
+        format!(
+            "status: {status}\nscript: {}\nstdout_log: {}\nstderr_log: {}\nstdout:\n{}\nstderr:\n{}",
+            script.display(),
+            stdout_log.display(),
+            stderr_log.display(),
+            stdout,
+            stderr
+        ),
+    )
+    .with_context(|| format!("writing Neovim log {}", log.display()))?;
+    Ok(())
 }
 
 fn extract_marked_json(stdout: &str) -> Result<Value> {

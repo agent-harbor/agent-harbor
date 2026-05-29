@@ -41,6 +41,8 @@ ah.setup({{
     auto_start = false,
   }},
 }})
+local daemon = require("agent-harbor.daemon")
+daemon.stop_monitor()
 
 local neogit = require("neogit")
 neogit.setup({{
@@ -64,18 +66,29 @@ local function neogit_text()
   return "", ""
 end
 
-vim.wait(5000, function()
+local function wait_until(timeout_ms, predicate)
+  local deadline = (vim.uv or vim.loop).hrtime() + (timeout_ms * 1000000)
+  while (vim.uv or vim.loop).hrtime() < deadline do
+    if predicate() then
+      return true
+    end
+    vim.cmd("sleep 50m")
+  end
+  return predicate()
+end
+
+wait_until(5000, function()
   local text = neogit_text()
   return text:find({a_only_lua}, 1, true) ~= nil
-end, 50)
+end)
 local text_a, name_a = neogit_text()
 
 workspace.focus({task_b_json}, {{ branch_id = {branch_b_json} }})
-local reached = vim.wait(7000, function()
+local reached = wait_until(7000, function()
   local text = neogit_text()
   return text:find({b_only_lua}, 1, true) ~= nil
     and text:find({a_only_lua}, 1, true) == nil
-end, 50)
+end)
 local text_b, name_b = neogit_text()
 local payload = {{
   reached = reached,
@@ -89,8 +102,8 @@ local payload = {{
 print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
-require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+daemon.stop_monitor()
+os.exit(0)
 "#,
             task_a_json = serde_json::to_string(&setup.branch_a.task_id)?,
             task_b_json = serde_json::to_string(&setup.branch_b.task_id)?,

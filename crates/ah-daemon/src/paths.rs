@@ -21,6 +21,17 @@ pub fn default_pid_file_path() -> PathBuf {
     platform_default_pid_path()
 }
 
+/// Returns the daemon PID file path requested by the client environment.
+///
+/// `AH_DAEMON_PID_FILE` is the client-side discovery override used when a
+/// daemon is launched with a non-default `--pid-file`. If it is unset, this
+/// falls back to the platform default, which itself honors `AH_HOME`.
+pub fn pid_file_path_from_env_or_default() -> PathBuf {
+    std::env::var("AH_DAEMON_PID_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| default_pid_file_path())
+}
+
 #[cfg(target_os = "linux")]
 fn platform_default_pid_path() -> PathBuf {
     // ${XDG_STATE_HOME:-~/.local/state}/agent-harbor/daemon.pid
@@ -87,6 +98,16 @@ pub fn default_control_socket_path() -> PathBuf {
     }
 }
 
+/// Returns the daemon control socket path requested by the client environment.
+///
+/// `AH_DAEMON_CONTROL_SOCK` keeps clients in the same discovery namespace as
+/// daemons launched with a non-default `--control-sock`.
+pub fn control_socket_path_from_env_or_default() -> PathBuf {
+    std::env::var("AH_DAEMON_CONTROL_SOCK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| default_control_socket_path())
+}
+
 /// Ensure the parent directory of `path` exists with `0o700` permissions on
 /// Unix. Mirrors `ah_acp_bridge::ensure_uds_parent`. Errors are returned for
 /// directory creation failures; permission tightening is best-effort.
@@ -112,12 +133,44 @@ mod tests {
     fn ah_home_overrides_pid_path() {
         let dir = tempfile::tempdir().unwrap();
         let prev = std::env::var("AH_HOME").ok();
+        let prev_pid = std::env::var("AH_DAEMON_PID_FILE").ok();
+        std::env::remove_var("AH_DAEMON_PID_FILE");
         std::env::set_var("AH_HOME", dir.path());
         let p = default_pid_file_path();
         assert_eq!(p, dir.path().join("daemon.pid"));
         match prev {
             Some(v) => std::env::set_var("AH_HOME", v),
             None => std::env::remove_var("AH_HOME"),
+        }
+        match prev_pid {
+            Some(v) => std::env::set_var("AH_DAEMON_PID_FILE", v),
+            None => std::env::remove_var("AH_DAEMON_PID_FILE"),
+        }
+    }
+
+    /// Client discovery honors the explicit PID and control socket overrides.
+    #[test]
+    #[serial_test::serial]
+    fn client_discovery_paths_honor_daemon_env_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("custom-daemon.pid");
+        let control_sock = dir.path().join("custom-daemon.sock");
+        let prev_pid = std::env::var("AH_DAEMON_PID_FILE").ok();
+        let prev_control = std::env::var("AH_DAEMON_CONTROL_SOCK").ok();
+
+        std::env::set_var("AH_DAEMON_PID_FILE", &pid);
+        std::env::set_var("AH_DAEMON_CONTROL_SOCK", &control_sock);
+
+        assert_eq!(pid_file_path_from_env_or_default(), pid);
+        assert_eq!(control_socket_path_from_env_or_default(), control_sock);
+
+        match prev_pid {
+            Some(v) => std::env::set_var("AH_DAEMON_PID_FILE", v),
+            None => std::env::remove_var("AH_DAEMON_PID_FILE"),
+        }
+        match prev_control {
+            Some(v) => std::env::set_var("AH_DAEMON_CONTROL_SOCK", v),
+            None => std::env::remove_var("AH_DAEMON_CONTROL_SOCK"),
         }
     }
 

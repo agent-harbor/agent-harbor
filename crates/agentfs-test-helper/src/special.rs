@@ -23160,13 +23160,8 @@ pub fn test_large_file_2gb_ops(args: &[String]) {
             let err = std::io::Error::last_os_error();
             libc::close(fd);
             libc::unlink(c_file.as_ptr());
-            // Some filesystems/transports may not support >2GB
-            println!(
-                "Test 1: SKIPPED (lseek past 2GB failed: {} - transport limitation)",
-                err
-            );
-            println!("All large file (>2GB) tests completed successfully!");
-            return;
+            eprintln!("Test 1 FAILED: lseek past 2GB failed: {}", err);
+            std::process::exit(1);
         }
 
         // Write 1 byte at that offset
@@ -23176,12 +23171,8 @@ pub fn test_large_file_2gb_ops(args: &[String]) {
             let err = std::io::Error::last_os_error();
             libc::close(fd);
             libc::unlink(c_file.as_ptr());
-            println!(
-                "Test 1: SKIPPED (write past 2GB failed: {} - transport limitation)",
-                err
-            );
-            println!("All large file (>2GB) tests completed successfully!");
-            return;
+            eprintln!("Test 1 FAILED: write past 2GB failed: {}", err);
+            std::process::exit(1);
         }
 
         // Test 1: stat shows correct size (offset + 1 = 2GB + 2)

@@ -218,13 +218,79 @@ pub async fn run_logged_command(
     log_path: &Path,
     label: &str,
 ) -> Result<String> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = tokio::time::timeout(timeout_duration, command.output())
-        .await
-        .with_context(|| format!("{label} timed out after {timeout_duration:?}"))?
-        .with_context(|| format!("spawning {label}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let command_id = unix_millis();
+    let stdout_path = command_stream_path(log_path, label, command_id, "stdout");
+    let stderr_path = command_stream_path(log_path, label, command_id, "stderr");
+    let stdout_file = File::create(&stdout_path)
+        .with_context(|| format!("creating command stdout log {}", stdout_path.display()))?;
+    let stderr_file = File::create(&stderr_path)
+        .with_context(|| format!("creating command stderr log {}", stderr_path.display()))?;
+    command.stdout(Stdio::from(stdout_file)).stderr(Stdio::from(stderr_file));
+
+    let mut child = command.spawn().with_context(|| format!("spawning {label}"))?;
+    let status = match tokio::time::timeout(timeout_duration, child.wait()).await {
+        Ok(status) => status.with_context(|| format!("waiting for {label}"))?,
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            append_command_log(
+                log_path,
+                label,
+                &format!("timed out after {timeout_duration:?}"),
+                &stdout,
+                &stderr,
+                &stdout_path,
+                &stderr_path,
+            )?;
+            bail!(
+                "{label} timed out after {timeout_duration:?}; log: {} ({} bytes)",
+                log_path.display(),
+                std::fs::metadata(log_path).map(|meta| meta.len()).unwrap_or(0)
+            );
+        }
+    };
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    append_command_log(
+        log_path,
+        label,
+        &status.to_string(),
+        &stdout,
+        &stderr,
+        &stdout_path,
+        &stderr_path,
+    )?;
+    if !status.success() {
+        bail!(
+            "{label} exited with status {}; log: {} ({} bytes)",
+            status,
+            log_path.display(),
+            std::fs::metadata(log_path).map(|meta| meta.len()).unwrap_or(0)
+        );
+    }
+    Ok(format!("{stdout}{stderr}"))
+}
+
+fn command_stream_path(log_path: &Path, label: &str, command_id: u128, stream: &str) -> PathBuf {
+    let file_name = log_path.file_name().and_then(|name| name.to_str()).unwrap_or("command.log");
+    let label = label
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect::<String>();
+    log_path.with_file_name(format!("{file_name}.{command_id}.{label}.{stream}"))
+}
+
+fn append_command_log(
+    log_path: &Path,
+    label: &str,
+    status: &str,
+    stdout: &str,
+    stderr: &str,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Result<()> {
     let mut log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -232,19 +298,14 @@ pub async fn run_logged_command(
         .with_context(|| format!("opening command log {}", log_path.display()))?;
     writeln!(
         log,
-        "\n--- {label} ---\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
-        output.status, stdout, stderr
+        "\n--- {label} ---\nstatus: {status}\nstdout_log: {}\nstderr_log: {}\nstdout:\n{}\nstderr:\n{}",
+        stdout_path.display(),
+        stderr_path.display(),
+        stdout,
+        stderr
     )
     .with_context(|| format!("writing command log {}", log_path.display()))?;
-    if !output.status.success() {
-        bail!(
-            "{label} exited with status {}; log: {} ({} bytes)",
-            output.status,
-            log_path.display(),
-            std::fs::metadata(log_path).map(|meta| meta.len()).unwrap_or(0)
-        );
-    }
-    Ok(format!("{stdout}{stderr}"))
+    Ok(())
 }
 
 pub async fn measure_idle_cpu(pid: u32, duration: Duration) -> IdleCpuSample {

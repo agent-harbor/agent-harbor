@@ -18,12 +18,19 @@ use page_object_support::{
 };
 use serde_json::{Value, json};
 use serial_test::serial;
+use std::time::{Duration, Instant};
 
 const PROMPT: &str = "Editor M2 manager kickoff: presence changes mid task";
 const ASSERTION_ID: &str = "ide-task-presence-change";
 const TITLE: &str = "Presence route switch";
 const EXPECTED_FILE: &str = ".ah/notifications/route.txt";
 const EXPECTED_ROUTE: &str = "Notifications routed to: Telegram";
+const REQUIRED_HISTORY_SNIPPETS: &[&str] = &[
+    "Slack",
+    "Telegram",
+    "route.txt",
+    "Supervisor observed Telegram",
+];
 
 #[tokio::test]
 #[serial]
@@ -42,18 +49,8 @@ async fn scenario_all_editors_presence_change() -> Result<()> {
         &["manager_agent", "implementation", "supervisor"],
     )
     .await?;
-    let history = task_history_until(
-        &harness,
-        &posted.task_id,
-        3,
-        &[
-            "Slack",
-            "Telegram",
-            "route.txt",
-            "Supervisor observed Telegram",
-        ],
-    )
-    .await?;
+    let history =
+        task_history_until(&harness, &posted.task_id, 3, REQUIRED_HISTORY_SNIPPETS).await?;
     ensure!(
         history.decoded_text.contains("notification_route=telegram"),
         "daemon history did not record the telegram channel route evidence: {:?}",
@@ -61,34 +58,83 @@ async fn scenario_all_editors_presence_change() -> Result<()> {
     );
 
     let daemon_sessions = task_sessions(&harness, &posted.task_id).await?;
-    let mut editor_states = Vec::new();
-    editor_states.push((
-        "emacs",
-        run_emacs_task_state(&harness, &posted.task_id, EXPECTED_FILE).await?,
-    ));
-    editor_states.push((
-        "neovim",
-        run_neovim_task_state_for_harness(&harness, &posted.task_id, EXPECTED_FILE, &[]).await?,
-    ));
-    editor_states.push((
-        "vscode-contract",
-        vscode_contract_state(
-            &posted.task_id,
-            TITLE,
-            &history,
-            EXPECTED_FILE,
-            Some(EXPECTED_ROUTE),
-        ),
-    ));
 
-    for (editor, raw) in editor_states {
+    let editor_states = ["emacs", "neovim"];
+    for editor in editor_states {
+        let raw = match editor {
+            "emacs" => run_emacs_task_state(&harness, &posted.task_id, EXPECTED_FILE).await?,
+            "neovim" => {
+                run_neovim_task_state_for_harness(
+                    &harness,
+                    &posted.task_id,
+                    EXPECTED_FILE,
+                    &["Supervisor observed Telegram"],
+                )
+                .await?
+            }
+            _ => unreachable!("presence-change editor list is exhaustive"),
+        };
         let panel =
             SidePanel::from_value(raw).with_context(|| format!("parsing {editor} state"))?;
+        let history =
+            history_matching_panel_snapshot(&harness, &posted.task_id, editor, &panel).await?;
         assert_presence_panel(editor, &posted.task_id, &panel, &history, &daemon_sessions)?;
     }
 
+    let vscode_history =
+        task_history_until(&harness, &posted.task_id, 3, REQUIRED_HISTORY_SNIPPETS).await?;
+    let vscode_panel = SidePanel::from_value(vscode_contract_state(
+        &posted.task_id,
+        TITLE,
+        &vscode_history,
+        EXPECTED_FILE,
+        Some(EXPECTED_ROUTE),
+    ))
+    .context("parsing vscode-contract state")?;
+    assert_presence_panel(
+        "vscode-contract",
+        &posted.task_id,
+        &vscode_panel,
+        &vscode_history,
+        &daemon_sessions,
+    )?;
+
     harness.shutdown().await?;
     Ok(())
+}
+
+async fn history_matching_panel_snapshot(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    editor: &str,
+    panel: &SidePanel,
+) -> Result<TaskHistoryBySession> {
+    let selected_session = panel
+        .selected_session_id
+        .as_deref()
+        .with_context(|| format!("{editor} panel did not expose a selected session"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let history = task_history_until(harness, task_id, 3, REQUIRED_HISTORY_SNIPPETS).await?;
+        let daemon_count = history
+            .event_count_by_session
+            .get(selected_session)
+            .copied()
+            .unwrap_or_default();
+        if daemon_count == panel.activity_timeline.event_count {
+            return Ok(history);
+        }
+        if daemon_count > panel.activity_timeline.event_count || Instant::now() >= deadline {
+            anyhow::bail!(
+                "{editor} panel snapshot did not match current daemon history for selected session {selected_session}: panel_count={}, daemon_count={}, daemon_counts={:?}, cards={:?}",
+                panel.activity_timeline.event_count,
+                daemon_count,
+                history.event_count_by_session,
+                panel.activity_timeline.cards
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 fn assert_presence_panel(
@@ -121,7 +167,11 @@ fn assert_presence_panel(
                 .and_then(|session_id| history.event_count_by_session.get(session_id))
                 .copied()
                 .unwrap_or_default(),
-        "{editor} timeline event count should match selected daemon session history"
+        "{editor} timeline event count should match selected daemon session history: selected={:?}, panel_count={}, daemon_counts={:?}, cards={:?}",
+        panel.selected_session_id,
+        panel.activity_timeline.event_count,
+        history.event_count_by_session,
+        panel.activity_timeline.cards
     );
 
     let daemon_session_ids = history

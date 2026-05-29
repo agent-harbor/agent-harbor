@@ -8,16 +8,28 @@
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use ide_e2e_harness::ScenarioHarness;
 use serde_json::{Value, json};
 
+const EMACS_READY_TIMEOUT: Duration = Duration::from_secs(90);
+const EMACS_MUX_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
+const EMACS_CLIENT_MARKER_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[tokio::test]
 async fn scenario_emacs_open_new_instance_tmux() -> Result<()> {
     let mut harness = ScenarioHarness::start(fixture_path("empty.yaml")).await?;
+    let result = scenario_emacs_open_new_instance_tmux_inner(&mut harness).await;
+    let shutdown = harness.shutdown().await;
+    result?;
+    shutdown?;
+    Ok(())
+}
+
+async fn scenario_emacs_open_new_instance_tmux_inner(harness: &mut ScenarioHarness) -> Result<()> {
     harness.health_check().await?;
 
     let repo = repo_root()?;
@@ -25,8 +37,8 @@ async fn scenario_emacs_open_new_instance_tmux() -> Result<()> {
     std::fs::create_dir_all(&tmp_dir)?;
     let ah_bin = resolve_workspace_binary(&repo, "ah", "ah-cli", "AH_BIN")?;
     let workspace = prepare_workspace(harness.evidence_dir(), "emacs-m18")?;
-    let posted = post_task(&harness, "Emacs M18 mux dispatch", &workspace).await?;
-    let branch_id = create_branch_for_task(&harness, &workspace, &posted.session_id).await?;
+    let posted = post_task(harness, "Emacs M18 mux dispatch", &workspace).await?;
+    let branch_id = create_branch_for_task(harness, &workspace, &posted.session_id).await?;
 
     let marker = harness.evidence_dir().join("emacs-client-cwd.txt");
     let client = write_client_fixture(
@@ -38,11 +50,17 @@ async fn scenario_emacs_open_new_instance_tmux() -> Result<()> {
     let error_path = harness.evidence_dir().join("emacs-error.txt");
     let result_path = harness.evidence_dir().join("emacs-mux-result.json");
     let elisp = harness.evidence_dir().join("emacs-mux.el");
+    let socket = format!("ah-m18-emacs-{}", std::process::id());
+    let session = format!("ah-m18-emacs-{}", std::process::id());
+    let tmux_tmp = tmp_dir.join("tmux-emacs");
+    std::fs::create_dir_all(&tmux_tmp)?;
     write_emacs_script(EmacsScript {
         path: &elisp,
         ah_bin: &ah_bin,
         client: &client,
+        daemon_base_url: harness.daemon_base_url(),
         pid_file: harness.webui_pid_file(),
+        tmux_tmp: &tmux_tmp,
         ready_path: &ready_path,
         go_path: &go_path,
         error_path: &error_path,
@@ -50,16 +68,19 @@ async fn scenario_emacs_open_new_instance_tmux() -> Result<()> {
         task_id: &posted.task_id,
     })?;
 
-    let socket = format!("ah-m18-emacs-{}", std::process::id());
-    let session = format!("ah-m18-emacs-{}", std::process::id());
-    let tmux_tmp = tmp_dir.join("tmux-emacs");
-    std::fs::create_dir_all(&tmux_tmp)?;
-    tmux(&socket, &tmux_tmp).args(["kill-session", "-t", &session]).status().ok();
+    tmux(&socket, &tmux_tmp)
+        .args(["kill-session", "-t", &session])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok();
 
     let command = format!(
-        "env AH_WEBUI_PID_FILE={} TMPDIR={} {} --quick --batch -L {} -l {}",
+        "env AH_WEBUI_PID_FILE={} AH_DAEMON_URL={} TMPDIR={} TMUX_TMPDIR={} {} --quick --batch -L {} -l {}",
         shell_quote(&harness.webui_pid_file().to_string_lossy()),
+        shell_quote(harness.daemon_base_url()),
         shell_quote(&tmp_dir.to_string_lossy()),
+        shell_quote(&tmux_tmp.to_string_lossy()),
         shell_quote("emacs"),
         shell_quote(&repo.join("ide-plugins").join("emacs").to_string_lossy()),
         shell_quote(&elisp.to_string_lossy())
@@ -79,6 +100,7 @@ async fn scenario_emacs_open_new_instance_tmux() -> Result<()> {
     if !status.success() {
         bail!("tmux new-session failed with {status}");
     }
+    let tmux_guard = TmuxSessionGuard::new(socket.clone(), tmux_tmp.clone(), session.clone());
     let status = tmux(&socket, &tmux_tmp)
         .args(["new-window", "-t", &session, "-n", "emacs", &command])
         .status()
@@ -86,13 +108,14 @@ async fn scenario_emacs_open_new_instance_tmux() -> Result<()> {
     if !status.success() {
         bail!("tmux new-window failed with {status}");
     }
-    wait_for_file(&ready_path, Duration::from_secs(30)).context("waiting for Emacs ready gate")?;
+    wait_for_file_or_error(&ready_path, &error_path, EMACS_READY_TIMEOUT)
+        .context("waiting for Emacs ready gate")?;
     let before = list_tmux_windows(&socket, &tmux_tmp, &session)?;
     std::fs::write(&go_path, b"go")?;
 
-    wait_for_file_or_error(&result_path, &error_path, Duration::from_secs(30))
+    wait_for_file_or_error(&result_path, &error_path, EMACS_MUX_RESULT_TIMEOUT)
         .context("waiting for Emacs mux result")?;
-    wait_for_file(&marker, Duration::from_secs(30)).context("waiting for client cwd marker")?;
+    wait_for_file(&marker, EMACS_CLIENT_MARKER_TIMEOUT).context("waiting for client cwd marker")?;
     let after = list_tmux_windows(&socket, &tmux_tmp, &session)?;
     let result: Value = serde_json::from_str(&std::fs::read_to_string(&result_path)?)?;
     let rooted = std::fs::read_to_string(&marker)?.trim().to_string();
@@ -120,9 +143,34 @@ async fn scenario_emacs_open_new_instance_tmux() -> Result<()> {
         "client fixture should be rooted at selected branch workspace"
     );
 
-    tmux(&socket, &tmux_tmp).args(["kill-session", "-t", &session]).status().ok();
-    harness.shutdown().await?;
+    drop(tmux_guard);
     Ok(())
+}
+
+struct TmuxSessionGuard {
+    socket: String,
+    tmux_tmp: PathBuf,
+    session: String,
+}
+
+impl TmuxSessionGuard {
+    fn new(socket: String, tmux_tmp: PathBuf, session: String) -> Self {
+        Self {
+            socket,
+            tmux_tmp,
+            session,
+        }
+    }
+}
+
+impl Drop for TmuxSessionGuard {
+    fn drop(&mut self) {
+        let _ = tmux(&self.socket, &self.tmux_tmp)
+            .args(["kill-session", "-t", &self.session])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 struct PostedTask {
@@ -145,7 +193,7 @@ async fn post_task(harness: &ScenarioHarness, title: &str, workspace: &Path) -> 
                 "type": "acp",
                 "model": "test-model",
                 "count": 1,
-                "acpStdioLaunchCommand": { "binary": "/bin/true", "args": [] }
+                "acpStdioLaunchCommand": { "binary": "true", "args": [] }
             }],
             "llmProvider": {
                 "apiStyle": "anthropic",
@@ -224,7 +272,9 @@ struct EmacsScript<'a> {
     path: &'a Path,
     ah_bin: &'a str,
     client: &'a Path,
+    daemon_base_url: &'a str,
     pid_file: &'a Path,
+    tmux_tmp: &'a Path,
     ready_path: &'a Path,
     go_path: &'a Path,
     error_path: &'a Path,
@@ -243,25 +293,41 @@ fn write_emacs_script(script: EmacsScript<'_>) -> Result<()> {
       (require 'agent-harbor)
       (setq agent-harbor-daemon-poll-interval 0.1)
       (setq agent-harbor-daemon-probe-timeout 1.0)
+      (setq agent-harbor-daemon-url {daemon_base_url})
       (setq agent-harbor-mux-ah-command {ah_bin})
       (setq agent-harbor-mux-emacs-client-command {client})
       (setq agent-harbor-mux-emacs-client-args nil)
       (setenv "AH_WEBUI_PID_FILE" {pid_file})
+      (setenv "AH_DAEMON_URL" {daemon_base_url})
+      (setenv "TMUX_TMPDIR" {tmux_tmp})
       (agent-harbor)
-      (let ((deadline (+ (float-time) 10.0)))
+      (let ((deadline (+ (float-time) 60.0)))
         (while (and (not (eq agent-harbor-daemon-state 'connected))
                     (< (float-time) deadline))
           (agent-harbor-sidebar-refresh)
           (accept-process-output nil 0.05)
           (sleep-for 0.05)))
+      (unless (eq agent-harbor-daemon-state 'connected)
+        (error "Agent Harbor daemon did not connect before mux setup: %s"
+               (or agent-harbor-daemon-last-error "unknown error")))
+      (agent-harbor-daemon-stop-monitor)
+      (agent-harbor-sidebar-stop-refresh)
       (agent-harbor-sidebar-refresh)
       (with-temp-file {ready_path} (insert "ready"))
-      (let ((deadline (+ (float-time) 10.0)))
+      (let ((deadline (+ (float-time) 30.0)))
         (while (and (not (file-exists-p {go_path}))
                     (< (float-time) deadline))
           (sleep-for 0.05)))
+      (unless (file-exists-p {go_path})
+        (error "Timed out waiting for mux go signal"))
+      (agent-harbor-sidebar-refresh)
+      (unless (eq agent-harbor-daemon-state 'connected)
+        (error "Agent Harbor daemon disconnected before mux dispatch: %s"
+               (or agent-harbor-daemon-last-error "unknown error")))
       (setq agent-harbor-sidebar--selected-task-id {task_id})
       (let ((result (agent-harbor-open-in-new-instance {task_id})))
+        (agent-harbor-sidebar-stop-refresh)
+        (agent-harbor-daemon-stop-monitor)
         (with-temp-file {result_path}
           (insert (json-encode result)))))
   (error
@@ -271,7 +337,9 @@ fn write_emacs_script(script: EmacsScript<'_>) -> Result<()> {
 "#,
             ah_bin = serde_json::to_string(script.ah_bin)?,
             client = serde_json::to_string(&script.client.to_string_lossy())?,
+            daemon_base_url = serde_json::to_string(script.daemon_base_url)?,
             pid_file = serde_json::to_string(&script.pid_file.to_string_lossy())?,
+            tmux_tmp = serde_json::to_string(&script.tmux_tmp.to_string_lossy())?,
             ready_path = serde_json::to_string(&script.ready_path.to_string_lossy())?,
             go_path = serde_json::to_string(&script.go_path.to_string_lossy())?,
             error_path = serde_json::to_string(&script.error_path.to_string_lossy())?,

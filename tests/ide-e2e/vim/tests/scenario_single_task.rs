@@ -118,7 +118,7 @@ print(vim.json.encode(state))
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             task_id_json = serde_json::to_string(&posted.task_id)?,
             file_json = serde_json::to_string(EXPECTED_FILE)?,
@@ -373,7 +373,7 @@ print(vim.json.encode(state))
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             mock_agent_json = serde_json::to_string(&mock_agent)?,
             acp_args_json = serde_json::to_string(&serde_json::to_string(&acp_args)?)?,
@@ -580,7 +580,7 @@ print(vim.json.encode(state))
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             uri_json = serde_json::to_string(&format!("agent-harbor://task/{}", posted.task_id))?,
             task_id_json = serde_json::to_string(&posted.task_id)?,

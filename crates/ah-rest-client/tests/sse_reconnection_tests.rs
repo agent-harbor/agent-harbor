@@ -62,6 +62,19 @@ struct TestServerState {
     connection_count: AtomicU32,
 }
 
+async fn wait_for_connections(state: &TestServerState, expected: u32) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if state.connection_count.load(Ordering::SeqCst) >= expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("SSE server did not register {expected} connection(s)"));
+}
+
 /// Creates a minimal SSE server that streams session events.
 ///
 /// The server emits events from a broadcast channel and tracks connection count
@@ -86,10 +99,10 @@ async fn spawn_sse_server(
                 move |Path(_session_id): Path<String>| {
                     let state = state.clone();
                     async move {
-                        // Track connection count for reconnection tests
-                        state.connection_count.fetch_add(1, Ordering::SeqCst);
-
                         let rx = state.event_tx.subscribe();
+                        // Track readiness after subscribing so tests cannot send
+                        // events into the broadcast gap before this client exists.
+                        state.connection_count.fetch_add(1, Ordering::SeqCst);
                         let stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(
                             |result| async move {
                                 match result {
@@ -154,10 +167,8 @@ async fn test_sse_connection_established() {
         "SSE connection should be established successfully"
     );
 
-    // Give the async connection time to be established
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_connections(&state, 1).await;
 
-    // Verify connection was counted
     assert_eq!(
         state.connection_count.load(Ordering::SeqCst),
         1,
@@ -180,7 +191,7 @@ async fn test_sse_connection_established() {
 async fn test_sse_receives_events() {
     let (event_tx, _rx) = broadcast::channel::<SessionEvent>(16);
 
-    let (base_url, _state, handle) = spawn_sse_server(event_tx.clone()).await;
+    let (base_url, state, handle) = spawn_sse_server(event_tx.clone()).await;
 
     let client =
         RestClient::from_url(&base_url, AuthConfig::default()).expect("create rest client");
@@ -189,8 +200,7 @@ async fn test_sse_receives_events() {
 
     let mut stream = client.stream_session_events(session_id).await.expect("establish SSE stream");
 
-    // Give the connection time to be fully established
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_connections(&state, 1).await;
 
     // Send a status event through the broadcast channel
     let timestamp = chrono::Utc::now().timestamp_millis() as u64;
@@ -429,7 +439,7 @@ async fn test_sse_exponential_backoff() {
 async fn test_sse_receives_multiple_events_in_sequence() {
     let (event_tx, _rx) = broadcast::channel::<SessionEvent>(16);
 
-    let (base_url, _state, handle) = spawn_sse_server(event_tx.clone()).await;
+    let (base_url, state, handle) = spawn_sse_server(event_tx.clone()).await;
 
     let client =
         RestClient::from_url(&base_url, AuthConfig::default()).expect("create rest client");
@@ -438,8 +448,7 @@ async fn test_sse_receives_multiple_events_in_sequence() {
 
     let mut stream = client.stream_session_events(session_id).await.expect("establish SSE stream");
 
-    // Give the connection time to be fully established
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_connections(&state, 1).await;
 
     // Send multiple events in sequence
     let statuses = [
@@ -490,7 +499,7 @@ async fn test_sse_receives_multiple_events_in_sequence() {
 async fn test_sse_handles_different_event_types() {
     let (event_tx, _rx) = broadcast::channel::<SessionEvent>(16);
 
-    let (base_url, _state, handle) = spawn_sse_server(event_tx.clone()).await;
+    let (base_url, state, handle) = spawn_sse_server(event_tx.clone()).await;
 
     let client =
         RestClient::from_url(&base_url, AuthConfig::default()).expect("create rest client");
@@ -499,8 +508,7 @@ async fn test_sse_handles_different_event_types() {
 
     let mut stream = client.stream_session_events(session_id).await.expect("establish SSE stream");
 
-    // Give the connection time to be fully established
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_connections(&state, 1).await;
 
     let timestamp = chrono::Utc::now().timestamp_millis() as u64;
 
@@ -565,10 +573,10 @@ async fn spawn_sse_server_with_keep_alive(
                 move |Path(_session_id): Path<String>| {
                     let state = state.clone();
                     async move {
-                        // Track connection count
-                        state.connection_count.fetch_add(1, Ordering::SeqCst);
-
                         let rx = state.event_tx.subscribe();
+                        // Track readiness after subscribing so tests cannot send
+                        // events into the broadcast gap before this client exists.
+                        state.connection_count.fetch_add(1, Ordering::SeqCst);
                         let stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(
                             |result| async move {
                                 match result {
@@ -640,7 +648,7 @@ async fn test_sse_handles_keep_alive_comments() {
 
     // Use a short keep-alive interval for faster testing
     let keep_alive_interval = Duration::from_millis(100);
-    let (base_url, _state, handle) =
+    let (base_url, state, handle) =
         spawn_sse_server_with_keep_alive(event_tx.clone(), keep_alive_interval).await;
 
     let client =
@@ -649,6 +657,8 @@ async fn test_sse_handles_keep_alive_comments() {
     let session_id = "test-session-keepalive";
 
     let mut stream = client.stream_session_events(session_id).await.expect("establish SSE stream");
+
+    wait_for_connections(&state, 1).await;
 
     // Wait for several keep-alive intervals to ensure comments are being sent
     // and the client handles them without error
@@ -728,10 +738,8 @@ async fn test_sse_connection_stable_during_inactivity() {
 
     let mut stream = client.stream_session_events(session_id).await.expect("establish SSE stream");
 
-    // Give connection time to be established
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_connections(&state, 1).await;
 
-    // Verify initial connection
     assert_eq!(
         state.connection_count.load(Ordering::SeqCst),
         1,
@@ -866,8 +874,7 @@ async fn test_sse_keep_alive_interval() {
 
     let mut stream = client.stream_session_events(session_id).await.expect("establish SSE stream");
 
-    // Give connection time to establish
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_connections(&state, 1).await;
 
     assert_eq!(
         state.connection_count.load(Ordering::SeqCst),
@@ -953,6 +960,8 @@ async fn test_sse_handles_many_keep_alive_comments() {
     let session_id = "test-session-many-keepalive";
 
     let mut stream = client.stream_session_events(session_id).await.expect("establish SSE stream");
+
+    wait_for_connections(&state, 1).await;
 
     // Wait for many keep-alive intervals (approximately 100 comments with 10ms interval)
     tokio::time::sleep(Duration::from_secs(1)).await;

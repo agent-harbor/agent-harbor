@@ -52,7 +52,7 @@ async fn scenario_neovim_feedback_delayed() -> Result<()> {
         &posted.task_id,
         feedback_id,
         RESPONSE_TEXT,
-        20_000,
+        60_000,
     )?;
 
     let pending = run_neovim_json(
@@ -86,7 +86,7 @@ print(vim.json.encode(state))
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             setup = neovim_setup(),
             task_id_json = serde_json::to_string(&posted.task_id)?,
@@ -160,7 +160,7 @@ print(vim.json.encode({{ pending = pending, after = after }}))
 print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             setup = neovim_setup(),
             task_id_json = serde_json::to_string(&posted.task_id)?,

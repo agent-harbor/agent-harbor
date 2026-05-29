@@ -392,7 +392,7 @@ async fn post_task(harness: &ScenarioHarness, title: &str, workspace: &Path) -> 
             "model": "test-model",
             "count": 1,
             "acpStdioLaunchCommand": {
-                "binary": "/bin/true",
+                "binary": "true",
                 "args": []
             }
         }],

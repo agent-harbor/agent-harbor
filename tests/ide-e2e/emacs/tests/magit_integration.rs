@@ -288,7 +288,7 @@ async fn post_task(
             "model": "test-model",
             "count": 1,
             "acpStdioLaunchCommand": {
-                "binary": "/bin/true",
+                "binary": "true",
                 "args": []
             }
         }],

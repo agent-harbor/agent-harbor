@@ -44,6 +44,24 @@ struct ReadonlyMount {
 }
 
 impl GitProvider {
+    fn git_runtime_config_args() -> [&'static str; 4] {
+        ["-c", "gc.auto=0", "-c", "maintenance.auto=false"]
+    }
+
+    fn git_command() -> Command {
+        let mut command = Command::new("git");
+        // Snapshot operations are request-path work. Disable Git's automatic
+        // background maintenance so provider calls do not leave detached helper
+        // processes behind after the caller has completed.
+        //
+        // Git config reference:
+        // https://git-scm.com/docs/git-config#Documentation/git-config.txt-gcauto
+        // https://git-scm.com/docs/git-config#Documentation/git-config.txt-maintenanceauto
+        command.args(Self::git_runtime_config_args());
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        command
+    }
+
     /// Create a new Git provider with default configuration.
     pub fn new() -> Self {
         Self {
@@ -78,7 +96,7 @@ impl GitProvider {
 
     /// Check if Git is available on this system.
     fn git_available() -> bool {
-        std::process::Command::new("git")
+        Self::git_command()
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -89,7 +107,7 @@ impl GitProvider {
 
     /// Check if the given path is a Git repository.
     fn is_git_repo(path: &Path) -> bool {
-        std::process::Command::new("git")
+        Self::git_command()
             .args(["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -157,7 +175,7 @@ impl GitProvider {
         let mut metadata = HashMap::new();
 
         // Git version (the actual version string, not just "available")
-        if let Ok(output) = Command::new("git")
+        if let Ok(output) = Self::git_command()
             .arg("--version")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -170,7 +188,7 @@ impl GitProvider {
         }
 
         // Repository root (resolved via git rev-parse --show-toplevel)
-        if let Ok(output) = Command::new("git")
+        if let Ok(output) = Self::git_command()
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(repo)
             .stdout(Stdio::piped())
@@ -201,7 +219,7 @@ impl GitProvider {
         );
 
         // Git worktree support (older Git < 2.5 does not have `git worktree`)
-        let worktree_supported = Command::new("git")
+        let worktree_supported = Self::git_command()
             .args(["worktree", "list"])
             .current_dir(repo)
             .stdout(Stdio::null())
@@ -228,7 +246,7 @@ impl GitProvider {
     /// <https://github.com/git/git/blob/master/wt-status.c>
     fn detect_repo_state(&self, repo: &Path) -> String {
         // Use git rev-parse --git-dir to find the actual .git directory
-        let git_dir = match Command::new("git")
+        let git_dir = match Self::git_command()
             .args(["rev-parse", "--git-dir"])
             .current_dir(repo)
             .stdout(Stdio::piped())
@@ -280,7 +298,7 @@ impl GitProvider {
             })?;
 
             // Initialize bare repository
-            let status = Command::new("git")
+            let status = Self::git_command()
                 .args(["init", "--bare"])
                 .arg(&shadow_path)
                 .stdout(Stdio::null())
@@ -306,7 +324,7 @@ impl GitProvider {
             ];
 
             for args in config_commands {
-                let status = Command::new("git")
+                let status = Self::git_command()
                     .args(&args)
                     .current_dir(&shadow_path)
                     .stdout(Stdio::null())
@@ -354,7 +372,7 @@ impl GitProvider {
     /// Get the path to the main repository's .git/objects directory
     fn get_main_repo_objects_path(&self, repo_path: &Path) -> Result<PathBuf> {
         // Use git rev-parse --git-common-dir to get the main repo path
-        let output = Command::new("git")
+        let output = Self::git_command()
             .args(["rev-parse", "--git-common-dir"])
             .current_dir(repo_path)
             .stdout(Stdio::piped())
@@ -397,7 +415,7 @@ impl GitProvider {
         let temp_index_path = temp_index.path();
 
         // Get the current HEAD commit from worktree repo
-        let head_commit = Command::new("git")
+        let head_commit = Self::git_command()
             .args(["rev-parse", "HEAD"])
             .current_dir(worktree_repo)
             .stdout(Stdio::piped())
@@ -416,7 +434,7 @@ impl GitProvider {
         let head_commit = String::from_utf8_lossy(&head_commit.stdout).trim().to_string();
 
         // Initialize the temporary index with the current HEAD tree
-        let read_tree_output = Command::new("git")
+        let read_tree_output = Self::git_command()
             .args(["read-tree", &head_commit])
             .current_dir(worktree_repo)
             .env("GIT_INDEX_FILE", temp_index_path)
@@ -444,7 +462,7 @@ impl GitProvider {
             add_args.push("--no-ignore-removal");
         }
 
-        let output = Command::new("git")
+        let output = Self::git_command()
             .args(&add_args)
             .current_dir(worktree_repo)
             .env("GIT_INDEX_FILE", temp_index_path)
@@ -473,7 +491,7 @@ impl GitProvider {
         let mut commit_tree_args = vec!["commit-tree", "-m", &commit_message, "-p", &head_commit];
 
         // Read the tree from the temporary index
-        let tree_output = Command::new("git")
+        let tree_output = Self::git_command()
             .args(["write-tree"])
             .current_dir(worktree_repo)
             .env("GIT_INDEX_FILE", temp_index_path)
@@ -501,7 +519,7 @@ impl GitProvider {
         const SNAPSHOT_IDENTITY_NAME: &str = "Agent Harbor";
         const SNAPSHOT_IDENTITY_EMAIL: &str = "agent-harbor@localhost";
 
-        let commit_output = Command::new("git")
+        let commit_output = Self::git_command()
             .args(&commit_tree_args)
             .current_dir(shadow_repo)
             .env("GIT_AUTHOR_NAME", SNAPSHOT_IDENTITY_NAME)
@@ -545,7 +563,7 @@ impl GitProvider {
                 );
             }
 
-            let removal_status = Command::new("git")
+            let removal_status = Self::git_command()
                 .args(["worktree", "remove", "--force"])
                 .arg(&mount.path)
                 .current_dir(&mount.shadow_repo)
@@ -658,7 +676,7 @@ impl FsSnapshotProvider for GitProvider {
                 }
 
                 // Verify it's actually a git worktree or repository
-                let is_git = Command::new("git")
+                let is_git = Self::git_command()
                     .args(["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -764,7 +782,7 @@ impl FsSnapshotProvider for GitProvider {
                     repo_lock.lock().map_err(|err| Self::lock_poisoned_error(repo, err))?;
 
                 // Create worktree - capture stderr for debugging
-                let output = Command::new("git")
+                let output = Self::git_command()
                     .args([
                         "worktree",
                         "add",
@@ -860,7 +878,7 @@ impl FsSnapshotProvider for GitProvider {
         let _guard =
             repo_lock.lock().map_err(|err| Self::lock_poisoned_error(&shadow_repo, err))?;
 
-        let output = Command::new("git")
+        let output = Self::git_command()
             .args([
                 "worktree",
                 "add",
@@ -936,7 +954,7 @@ impl FsSnapshotProvider for GitProvider {
                     repo_lock.lock().map_err(|err| Self::lock_poisoned_error(&shadow_repo, err))?;
 
                 // Create worktree from snapshot commit
-                let output = Command::new("git")
+                let output = Self::git_command()
                     .args([
                         "worktree",
                         "add",
@@ -1015,7 +1033,7 @@ impl FsSnapshotProvider for GitProvider {
                 };
 
                 // Try to remove worktree using git command (this also cleans up the entry)
-                let mut remove_cmd = Command::new("git");
+                let mut remove_cmd = Self::git_command();
                 remove_cmd
                     .args(["worktree", "remove", "--force"])
                     .arg(&worktree_path)
@@ -1031,7 +1049,7 @@ impl FsSnapshotProvider for GitProvider {
 
                 // Prune the parent repo to remove any stale worktree entries
                 if let Some(parent) = parent_repo {
-                    let _ = Command::new("git")
+                    let _ = Self::git_command()
                         .args(["-C"])
                         .arg(&parent)
                         .args(["worktree", "prune"])
@@ -1060,7 +1078,7 @@ impl FsSnapshotProvider for GitProvider {
                 };
 
                 // Remove worktree
-                let mut remove_cmd = Command::new("git");
+                let mut remove_cmd = Self::git_command();
                 remove_cmd
                     .args(["worktree", "remove", "--force"])
                     .arg(&worktree_path)
@@ -1076,7 +1094,7 @@ impl FsSnapshotProvider for GitProvider {
 
                 // Prune the parent repo to remove any stale worktree entries
                 if let Some(parent) = parent_repo {
-                    let _ = Command::new("git")
+                    let _ = Self::git_command()
                         .args(["-C"])
                         .arg(&parent)
                         .args(["worktree", "prune"])
@@ -1112,6 +1130,29 @@ mod tests {
     fn test_git_provider_creation() {
         let provider = GitProvider::new();
         assert_eq!(provider.kind(), SnapshotProviderKind::Git);
+    }
+
+    /// Verifies Git invocations cannot spawn automatic maintenance helpers.
+    #[test]
+    fn test_git_command_disables_auto_maintenance() {
+        let command = GitProvider::git_command();
+
+        assert_eq!(command.get_program().to_string_lossy(), "git");
+
+        let args: Vec<_> =
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let expected_args: Vec<_> =
+            GitProvider::git_runtime_config_args().into_iter().map(str::to_string).collect();
+        assert_eq!(args, expected_args);
+
+        let terminal_prompt = command
+            .get_envs()
+            .find_map(|(key, value)| {
+                (key == std::ffi::OsStr::new("GIT_TERMINAL_PROMPT"))
+                    .then(|| value.map(|value| value.to_string_lossy().into_owned()))
+            })
+            .flatten();
+        assert_eq!(terminal_prompt.as_deref(), Some("0"));
     }
 
     /// Verifies that non-git paths report zero capability score.

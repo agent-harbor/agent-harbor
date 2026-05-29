@@ -299,7 +299,7 @@ local payload = {{
 print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
-vim.cmd("quitall!")
+os.exit(0)
 "#,
         plugin_dir = plugin_dir.to_string_lossy(),
         tasks = config.tasks,

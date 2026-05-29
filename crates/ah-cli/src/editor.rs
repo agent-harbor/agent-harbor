@@ -11,12 +11,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use url::Url;
+use wait_timeout::ChildExt;
 
 const VSCODE_EXTENSION_MANIFEST: &str = include_str!("../../../ide-plugins/vscode/package.json");
 const EMACS_PACKAGE_NAME: &str = "agent-harbor";
@@ -25,6 +27,15 @@ const EMACS_INSTALL_END: &str = ";;; END Agent Harbor installer managed block";
 const VIM_INSTALL_BEGIN: &str = "BEGIN Agent Harbor Vim installer managed block";
 const VIM_INSTALL_END: &str = "END Agent Harbor Vim installer managed block";
 const VIM_PLUGIN_NAME: &str = "agent-harbor.nvim";
+const DEFAULT_EMACS_PACKAGE_INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+const EMACS_PACKAGE_INSTALL_TIMEOUT_ENV: &str = "AH_EMACS_PACKAGE_INSTALL_TIMEOUT_SECS";
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
 
 #[derive(Debug, Clone, Args)]
 pub struct EditorArgs {
@@ -647,13 +658,7 @@ fn run_emacs_package_install(plan: &EmacsInstallPlan) -> Result<()> {
     (package-install '{})))"#,
         archive_name, archive_location, EMACS_PACKAGE_NAME, EMACS_PACKAGE_NAME
     );
-    let output = Command::new(&plan.emacs_binary)
-        .arg("--quick")
-        .arg("--batch")
-        .arg("--eval")
-        .arg(expression)
-        .output()
-        .with_context(|| format!("running {} package install", plan.emacs_binary))?;
+    let output = run_emacs_package_install_command(plan, expression)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -666,6 +671,87 @@ fn run_emacs_package_install(plan: &EmacsInstallPlan) -> Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+fn run_emacs_package_install_command(
+    plan: &EmacsInstallPlan,
+    expression: String,
+) -> Result<Output> {
+    let timeout = emacs_package_install_timeout();
+    let mut command = Command::new(&plan.emacs_binary);
+    command
+        .arg("--quick")
+        .arg("--batch")
+        .arg("--eval")
+        .arg(expression)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_package_install_process_group(&mut command);
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("starting {} package install", plan.emacs_binary))?;
+
+    match child
+        .wait_timeout(timeout)
+        .with_context(|| format!("waiting for {} package install", plan.emacs_binary))?
+    {
+        Some(_) => child
+            .wait_with_output()
+            .with_context(|| format!("collecting {} package install output", plan.emacs_binary)),
+        None => {
+            kill_package_install_process_group(&mut child);
+            let output = child.wait_with_output().with_context(|| {
+                format!(
+                    "collecting timed-out {} package install output",
+                    plan.emacs_binary
+                )
+            })?;
+            bail!(
+                "{} timed out after {}s while installing {}\nstdout:\n{}\nstderr:\n{}",
+                plan.emacs_binary,
+                timeout.as_secs(),
+                EMACS_PACKAGE_NAME,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn configure_package_install_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_package_install_process_group(_command: &mut Command) {}
+
+#[cfg(unix)]
+fn kill_package_install_process_group(child: &mut Child) {
+    let process_group_id = -(child.id() as i32);
+    // SAFETY: the installer child is spawned with `process_group(0)`, making
+    // its pid the process-group id. Killing the group prevents grandchildren
+    // from surviving a package-install timeout or keeping captured pipes open.
+    unsafe {
+        let _ = kill(process_group_id, SIGKILL);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_package_install_process_group(child: &mut Child) {
+    let _ = child.kill();
+}
+
+fn emacs_package_install_timeout() -> Duration {
+    std::env::var(EMACS_PACKAGE_INSTALL_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_EMACS_PACKAGE_INSTALL_TIMEOUT)
 }
 
 pub async fn install_vscode_extension(plan: &VscodeInstallPlan) -> Result<()> {

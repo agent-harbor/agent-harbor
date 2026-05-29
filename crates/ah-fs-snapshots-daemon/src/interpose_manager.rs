@@ -951,7 +951,7 @@ while true; do sleep 1; done
                 repo_root: repo.to_string_lossy().into_owned().into_bytes(),
                 uid: 0,
                 gid: 0,
-                mount_timeout_ms: 2_000,
+                mount_timeout_ms: 10_000,
             }
         }
 

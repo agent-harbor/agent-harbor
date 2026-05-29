@@ -18,8 +18,10 @@ use std::time::Duration;
 use cargo_test_catalog::yaml::parse_timeout_duration;
 
 const PTY_GROUP: &str = "pty-terminal-sessions";
+const UNIFIED_E2E_ORCHESTRATOR_GROUP: &str = "unified-e2e-orchestrator";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
+const IDE_E2E_HARNESS_EDITOR_SELECTOR: &str = "package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)";
 const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
     "binary(sandbox_integration_tests) & test(/^(",
     "test_backward_compatibility_no_sandbox|",
@@ -55,7 +57,7 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "binary(/^(matrix_harness_parity|opencode_native_tui)$/)",
     "package(ide-e2e-emacs)",
     "package(ide-e2e-vim)",
-    "package(ide-e2e-harness) & binary(/^(emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)",
+    IDE_E2E_HARNESS_EDITOR_SELECTOR,
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)",
 ];
 
@@ -354,15 +356,19 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     },
     CoveredPtySource {
         path: "tests/ide-e2e/harness/bench/emacs_cold_start.rs",
-        filter_fragments: &[
-            "package(ide-e2e-harness) & binary(/^(emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)",
-        ],
+        filter_fragments: &[IDE_E2E_HARNESS_EDITOR_SELECTOR],
+    },
+    CoveredPtySource {
+        path: "tests/ide-e2e/harness/tests/cli_provisioning.rs",
+        filter_fragments: &[IDE_E2E_HARNESS_EDITOR_SELECTOR],
+    },
+    CoveredPtySource {
+        path: "tests/ide-e2e/harness/tests/page_object_support/mod.rs",
+        filter_fragments: &[IDE_E2E_HARNESS_EDITOR_SELECTOR],
     },
     CoveredPtySource {
         path: "tests/ide-e2e/harness/bench/neovim_cold_start.rs",
-        filter_fragments: &[
-            "package(ide-e2e-harness) & binary(/^(emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)",
-        ],
+        filter_fragments: &[IDE_E2E_HARNESS_EDITOR_SELECTOR],
     },
     CoveredPtySource {
         path: "tests/ide-e2e/vim/tests/multiplexer_dispatch.rs",
@@ -540,6 +546,140 @@ fn acp_spawn_heavy_group_caps_concurrency_and_has_required_selectors() {
 }
 
 #[test]
+fn complete_rest_m16_final_gate_has_orchestrator_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(UNIFIED_E2E_ORCHESTRATOR_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .expect("unified-e2e-orchestrator group must declare max-threads");
+    assert_eq!(
+        max_threads, 1,
+        "Complete REST orchestrator tests share servers, browser processes, and \
+         global test resources, so the group must remain serialized"
+    );
+
+    let override_table = overrides_for_group(&config, "default", UNIFIED_E2E_ORCHESTRATOR_GROUP)
+        .into_iter()
+        .find(|override_table| {
+            override_table
+                .get("filter")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|filter| {
+                    filter.contains("package(unified-e2e)")
+                        && filter.contains("binary(complete_rest_m16_final_gate)")
+                })
+        })
+        .expect("complete_rest_m16_final_gate must use unified-e2e-orchestrator");
+
+    let slow_timeout = override_table
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .expect("complete_rest_m16_final_gate override must set slow-timeout");
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("complete_rest_m16_final_gate slow-timeout period must parse");
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("complete_rest_m16_final_gate slow-timeout terminate-after missing");
+
+    assert!(
+        period.as_secs().saturating_mul(terminate_after as u64) >= 240,
+        "complete_rest_m16_final_gate needs at least a 240s slow-timeout budget \
+         for WebUI dev-server readiness, Playwright coverage, and CLI spot checks"
+    );
+}
+
+#[test]
+fn ide_editor_e2e_group_covers_all_real_editor_harness_binaries() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get("ide-editor-e2e"))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .expect("ide-editor-e2e group must declare max-threads");
+    assert_eq!(
+        max_threads, 1,
+        "real editor E2E tests must stay serialized under full-suite load"
+    );
+
+    for profile in ["default", "single"] {
+        let filter = filter_for_group(&config, profile, "ide-editor-e2e");
+        assert!(
+            filter.contains("package(ide-e2e-emacs)") && filter.contains("package(ide-e2e-vim)"),
+            "profile.{profile} ide-editor-e2e filter must include both editor packages:\n{filter}"
+        );
+        assert!(
+            filter.contains(IDE_E2E_HARNESS_EDITOR_SELECTOR),
+            "profile.{profile} ide-editor-e2e filter must include the harness binaries \
+             that drive real Emacs/Neovim installers and page objects:\n{filter}"
+        );
+    }
+}
+
+#[test]
+fn stale_temp_cleanup_removes_only_agent_harbor_owned_dirs() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create temp root");
+
+    let owned = temp.path().join(".tmp-owned");
+    fs::create_dir_all(owned.join(".agent-harbor")).expect("create owned temp marker");
+    fs::write(owned.join("payload"), "stale").expect("write owned payload");
+
+    let recording = temp.path().join(".tmp-recording");
+    fs::create_dir_all(&recording).expect("create recording temp dir");
+    fs::write(recording.join("ah-recording-test.ahr"), "recording")
+        .expect("write recording marker");
+
+    let fuse = temp.path().join("agentfs-fuse-stale");
+    fs::create_dir_all(&fuse).expect("create stale fuse temp dir");
+
+    let unrelated = temp.path().join(".tmp-unrelated");
+    fs::create_dir_all(&unrelated).expect("create unrelated temp dir");
+    fs::write(unrelated.join("payload"), "keep").expect("write unrelated payload");
+
+    let output = Command::new(root.join("scripts/cleanup-agent-harbor-test-tempdirs.sh"))
+        .env("AH_TEST_TEMP_ROOT", temp.path())
+        .env("AH_TEST_TEMP_CLEANUP_MINUTES", "0")
+        .output()
+        .expect("run stale temp cleanup script");
+
+    assert!(
+        output.status.success(),
+        "cleanup script failed: status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !owned.exists(),
+        "Agent Harbor marker temp dir should be removed"
+    );
+    assert!(
+        !recording.exists(),
+        "Agent Harbor recording temp dir should be removed"
+    );
+    assert!(!fuse.exists(), "AgentFS FUSE temp dir should be removed");
+    assert!(
+        unrelated.exists(),
+        "unrelated .tmp directory must not be removed"
+    );
+}
+
+#[test]
 fn shared_components_and_isolated_daemons_are_not_serialized_by_nextest() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
@@ -566,6 +706,44 @@ fn shared_components_and_isolated_daemons_are_not_serialized_by_nextest() {
             );
         }
     }
+}
+
+#[test]
+fn agentfs_starting_point_fuse_tests_have_extended_timeout() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let override_table = overrides_for_group(&config, "default", "agentfs-shared-mount")
+        .into_iter()
+        .find(|override_table| {
+            override_table
+                .get("filter")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|filter| {
+                    filter.contains("package(ah-starting-point)")
+                        && filter.contains("binary(host_fs_agentfs)")
+                })
+        })
+        .expect("ah-starting-point host_fs_agentfs must use agentfs-shared-mount");
+
+    let slow_timeout = override_table
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .expect("host_fs_agentfs override must set slow-timeout");
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("host_fs_agentfs slow-timeout period must parse");
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("host_fs_agentfs slow-timeout terminate-after missing");
+
+    assert!(
+        period.as_secs().saturating_mul(terminate_after as u64) >= 180,
+        "host_fs_agentfs needs at least a 180s slow-timeout budget under \
+         full-workspace AgentFS/FUSE contention"
+    );
 }
 
 #[test]

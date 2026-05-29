@@ -670,15 +670,11 @@ fn run_installed_neovim_daemon_smoke(
         &script,
         r#"local ah = require("agent-harbor")
 local daemon = require("agent-harbor.daemon")
-daemon.refresh()
-local deadline = vim.uv.now() + 5000
-while daemon.state ~= "connected" and vim.uv.now() < deadline do
-  vim.wait(50, function()
-    return daemon.state == "connected"
-  end, 10)
-  if daemon.state ~= "connected" then
-    daemon.refresh()
+for _ = 1, 100 do
+  if daemon.refresh() == "connected" then
+    break
   end
+  vim.wait(50)
 end
 
 local payload = {
@@ -694,7 +690,7 @@ local payload = {
 print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
-vim.cmd("quitall!")
+os.exit(0)
 "#,
     )
     .with_context(|| format!("writing Neovim smoke script {}", script.display()))?;

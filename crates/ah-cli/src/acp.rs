@@ -1085,8 +1085,8 @@ async fn ensure_unified_daemon(
     remote_server: Option<&str>,
     mode: DaemonizeMode,
 ) -> Result<PathBuf> {
-    let pid_file_path = ah_daemon::paths::default_pid_file_path();
-    let control_sock_path = ah_daemon::paths::default_control_socket_path();
+    let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
+    let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
 
     if matches!(mode, DaemonizeMode::Disabled) {
         bail!("daemonize=disabled and no daemon running");

@@ -10,6 +10,7 @@
 use crate::utils::{TimedCommandError, command_output_with_timeout};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
+use std::io::IsTerminal;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use tracing::{debug, error, info, instrument, warn};
@@ -325,6 +326,10 @@ fn tmux_working_dir_arg(path: &std::path::Path) -> String {
     {
         path.to_string_lossy().to_string()
     }
+}
+
+fn process_stdio_is_interactive_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 fn build_new_session_args(
@@ -1296,6 +1301,14 @@ impl Multiplexer for TmuxMultiplexer {
         } else {
             // ── Case 2: session exists – just attach ────────────────
             info!("Session already exists – will attach");
+        }
+
+        if !process_stdio_is_interactive_terminal() {
+            info!(
+                "Current process stdio is not an interactive terminal; \
+                 leaving tmux session detached instead of attempting attach"
+            );
+            return Ok(());
         }
 
         // Attach to the session.  We use `Command::status()` which inherits
@@ -2972,6 +2985,7 @@ mod tests {
         skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
 
+        let mut log = TestLog::new("test_start_session_creates_new_session");
         let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());
         if !tmux_check.is_available() {
             return;
@@ -2979,70 +2993,36 @@ mod tests {
 
         // Reap the tmux server on this process's socket when the test ends.
         let _server_guard = TmuxServerGuard::new();
+        let _tmux_env_guard = EnvVarGuard::unset("TMUX");
 
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis();
         let session_name = format!("test-ss-create-{}", ts);
+        let session_guard = TmuxSessionGuard::new(&session_name);
+        let _ = writeln!(log.file, "session_name={session_name}");
+        let _ = writeln!(log.file, "socket={}", session_guard.socket);
 
         // Ensure clean slate — use tmux_command() to target the correct
         // isolated socket (ah-test-guard under nextest).
-        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
+        session_guard.kill();
 
-        // Spawn start_session in a thread. The session creation (new-session
-        // + send-keys) uses `Command::output()` which works without a TTY.
-        // The final `attach-session` uses `Command::status()` which will
-        // fail immediately if stdin is not a terminal (typical in `cargo
-        // test`).  Either way the session will have been created before the
-        // attach step is attempted.
-        //
-        // Clear TMUX env var so start_session doesn't short-circuit when test
-        // runs inside a tmux session.
-        let name_for_thread = session_name.clone();
-        let handle = thread::spawn(move || {
-            std::env::remove_var("TMUX");
-            let tmux = TmuxMultiplexer::with_session_name(name_for_thread.clone());
-            let opts = WindowOptions {
-                cwd: Some(Path::new("/tmp")),
-                ..Default::default()
-            };
-            tmux.start_session(
-                &name_for_thread,
-                Some("echo hello-start-session-test"),
-                &opts,
-            )
-        });
-
-        // Poll until the session appears.  Check FIRST then sleep, so a fast
-        // success path returns immediately rather than always burning a full
-        // 200 ms tick before the first check.  Under workspace-wide nextest
-        // load on Windows MSYS2 each tmux subprocess launch is slow (~tens to
-        // hundreds of ms), so a deadline-based loop is far more responsive
-        // than a fixed N-iteration loop with a leading sleep.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut found = false;
-        loop {
-            let ok = tmux_command()
-                .args(["has-session", "-t", &session_name])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                found = true;
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+        let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
+        let opts = WindowOptions {
+            cwd: Some(Path::new("/tmp")),
+            ..Default::default()
+        };
+        let result =
+            tmux.start_session(&session_name, Some("echo hello-start-session-test"), &opts);
+        let _ = writeln!(log.file, "start_session result: {result:?}");
+        assert!(
+            result.is_ok(),
+            "start_session should create a detached session in non-interactive tests: {result:?}"
+        );
 
         assert!(
-            found,
+            session_guard.exists(),
             "start_session must create a detached tmux session before attempting attach"
         );
 
@@ -3060,9 +3040,6 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-
-        // Join thread — the result is an error (attach failed) which is expected.
-        let _ = handle.join().expect("start_session thread must not panic");
     }
 
     /// Verifies that `start_session` does NOT create a duplicate when the
@@ -3151,6 +3128,7 @@ mod tests {
         skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
 
+        let mut log = TestLog::new("test_start_session_sends_initial_command");
         let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());
         if !tmux_check.is_available() {
             return;
@@ -3159,6 +3137,7 @@ mod tests {
         // Reap the tmux server on this process's socket when the test ends,
         // regardless of how it exits, so no server is leaked into nextest.
         let _server_guard = TmuxServerGuard::new();
+        let _tmux_env_guard = EnvVarGuard::unset("TMUX");
 
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3166,52 +3145,27 @@ mod tests {
             .as_millis();
         let session_name = format!("test-ss-cmd-{}", ts);
         let marker = format!("START_SESSION_MARKER_{}", ts);
+        let session_guard = TmuxSessionGuard::new(&session_name);
+        let _ = writeln!(log.file, "session_name={session_name}");
+        let _ = writeln!(log.file, "socket={}", session_guard.socket);
+        let _ = writeln!(log.file, "marker={marker}");
 
-        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
-
-        // Clear TMUX env var so start_session doesn't short-circuit when test
-        // runs inside a tmux session.
-        let name_for_thread = session_name.clone();
-        let marker_for_thread = marker.clone();
-        let handle = thread::spawn(move || {
-            std::env::remove_var("TMUX");
-            let tmux = TmuxMultiplexer::with_session_name(name_for_thread.clone());
-            let opts = WindowOptions {
-                cwd: Some(Path::new("/tmp")),
-                ..Default::default()
-            };
-            // The command echoes a unique marker that we can find in the pane.
-            tmux.start_session(
-                &name_for_thread,
-                Some(&format!("echo {}", marker_for_thread)),
-                &opts,
-            )
-        });
-
-        // Wait for the session and give the shell time to execute the echo.
-        // Use tmux_command() to query the same socket the thread is using.
-        let mut found_session = false;
-        for _ in 0..25 {
-            thread::sleep(Duration::from_millis(200));
-            if tmux_command()
-                .args(["has-session", "-t", &session_name])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-            {
-                found_session = true;
-                break;
-            }
-        }
-
-        if !found_session {
-            // Clean up and skip assertion – session creation itself is tested
-            // separately.
-            let _ = handle.join();
-            panic!("Session was not created — cannot verify command sending");
-        }
+        session_guard.kill();
+        let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
+        let opts = WindowOptions {
+            cwd: Some(Path::new("/tmp")),
+            ..Default::default()
+        };
+        let result = tmux.start_session(&session_name, Some(&format!("echo {}", marker)), &opts);
+        let _ = writeln!(log.file, "start_session result: {result:?}");
+        assert!(
+            result.is_ok(),
+            "start_session should create the session and send the initial command: {result:?}"
+        );
+        assert!(
+            session_guard.exists(),
+            "Session was not created — cannot verify command sending"
+        );
 
         // Poll the pane until the echo'd marker renders. A fixed sleep is not
         // reliable: under full-suite parallel load on Windows/MSYS2 the shell
@@ -3226,8 +3180,7 @@ mod tests {
         );
 
         // Clean up.
-        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
-        let _ = handle.join();
+        session_guard.kill();
     }
 
     /// Regression: recover when the selected tmux socket path exists but is

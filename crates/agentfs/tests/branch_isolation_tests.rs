@@ -11,10 +11,10 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use tempfile::TempDir;
 #[cfg(target_os = "linux")]
-use tracing::info;
-use tracing::warn;
+use tracing::{info, warn};
 
 // Initialize tracing for tests
+#[cfg(target_os = "linux")]
 fn init_tracing() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
@@ -341,20 +341,28 @@ fn check_user_namespace_available() -> bool {
     }
 }
 
-/// Verifies that the sandbox branch root test is skipped on non-Linux platforms
-/// since Linux user namespaces are required for sandbox isolation.
+/// Verifies that non-Linux builds compile only the platform placeholder because
+/// Linux user namespaces are required for sandbox isolation.
 #[test]
 #[cfg(not(target_os = "linux"))]
 fn test_sandbox_branch_root_non_linux() {
-    init_tracing();
-    warn!("test_sandbox_branch_root is only supported on Linux, skipping");
+    assert_non_linux_placeholder_target();
 }
 
-/// Verifies that the sandbox symlink containment test is skipped on non-Linux platforms
-/// since Linux user namespaces are required for sandbox isolation.
+/// Verifies that non-Linux builds compile only the platform placeholder because
+/// Linux user namespaces are required for sandbox isolation.
 #[test]
 #[cfg(not(target_os = "linux"))]
 fn test_sandbox_symlink_contained_non_linux() {
-    init_tracing();
-    warn!("test_sandbox_symlink_contained is only supported on Linux, skipping");
+    assert_non_linux_placeholder_target();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn assert_non_linux_placeholder_target() {
+    let target_os =
+        std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| std::env::consts::OS.to_string());
+    assert_ne!(
+        target_os, "linux",
+        "Linux sandbox isolation tests should compile only on Linux targets"
+    );
 }

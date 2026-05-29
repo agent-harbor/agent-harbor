@@ -41,6 +41,7 @@ ah-rest-client = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 base64 = { workspace = true }
 blake3 = { workspace = true }
+libc = { workspace = true }
 serial_test = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }

@@ -219,10 +219,14 @@ async fn test_local_task_harness_event_verification() -> Result<()> {
         matcher.remaining_expected()
     );
 
-    // Create and run harness
+    // Create and run harness. The first meaningful event can arrive after
+    // recorder/socket startup diagnostics when the full Rust suite is running
+    // under load, so keep this budget separate from the stricter post-event
+    // idle timeout below.
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path)
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .idle_timeout(Duration::from_secs(2))
         .build()
         .await?;
 
@@ -250,6 +254,25 @@ async fn test_local_task_harness_event_verification() -> Result<()> {
         "Matched {} events, {} remaining expected",
         matcher.matched_count(),
         matcher.remaining_expected()
+    );
+
+    matcher.validate_final_state().map_err(|e| {
+        anyhow::anyhow!(
+            "expected harness events to satisfy scenario: {}\n{}",
+            e,
+            report
+        )
+    })?;
+    assert_eq!(
+        matcher.remaining_expected(),
+        0,
+        "expected all queued scenario events to be consumed\n{}",
+        report
+    );
+    assert!(
+        matcher.matched_count() > 0,
+        "expected at least one scenario event match\n{}",
+        report
     );
 
     harness.cleanup().await?;

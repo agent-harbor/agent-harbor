@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
@@ -91,7 +91,7 @@ struct RunningWebUi {
 impl RunningWebUi {
     async fn stop(mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
+            terminate_webui_process_tree(&mut child);
             let _ = child.wait().await;
         }
     }
@@ -100,8 +100,47 @@ impl RunningWebUi {
 impl Drop for RunningWebUi {
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
+            terminate_webui_process_tree(child);
         }
+    }
+}
+
+#[cfg(unix)]
+fn configure_webui_process_group(command: &mut tokio::process::Command) {
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_webui_process_group(_command: &mut tokio::process::Command) {}
+
+fn terminate_webui_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        signal_webui_process_group(pid, libc::SIGTERM);
+        std::thread::sleep(Duration::from_millis(100));
+        signal_webui_process_group(pid, libc::SIGKILL);
+    }
+
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    let _ = child.start_kill();
+}
+
+#[cfg(unix)]
+fn signal_webui_process_group(pid: u32, signal: libc::c_int) {
+    // The WebUI test launches through `yarn`, which then execs/spawns the real
+    // Vinxi dev server.  Killing only the direct child can leave Vinxi orphaned;
+    // the child is spawned as a process-group leader so a negative PID signals
+    // the whole tree.
+    unsafe {
+        let _ = libc::kill(-(pid as libc::pid_t), signal);
     }
 }
 
@@ -516,7 +555,8 @@ async fn start_webui(
     fs::create_dir_all(&webui_test_home)?;
     let stdout = File::create(evidence_dir.join("webui.stdout.log"))?;
     let stderr = File::create(evidence_dir.join("webui.stderr.log"))?;
-    let mut child = tokio::process::Command::new("yarn")
+    let mut command = tokio::process::Command::new("yarn");
+    command
         .args([
             "workspace",
             "ah-webui-ssr-sidecar",
@@ -542,9 +582,9 @@ async fn start_webui(
         .env("CHOKIDAR_INTERVAL", "250")
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
-        .kill_on_drop(true)
-        .spawn()
-        .context("spawn WebUI SSR dev server")?;
+        .kill_on_drop(true);
+    configure_webui_process_group(&mut command);
+    let mut child = command.spawn().context("spawn WebUI SSR dev server")?;
 
     let base_url = format!("http://127.0.0.1:{port}");
     let ready_url = format!("{base_url}/tasks/{task_id}");
@@ -570,6 +610,55 @@ async fn start_webui(
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn webui_process_tree_cleanup_terminates_wrapper_grandchild() -> Result<()> {
+    let mut command = tokio::process::Command::new("sh");
+    command
+        .args(["-c", "sleep 300 & wait"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    configure_webui_process_group(&mut command);
+    let mut child = command.spawn().context("spawn wrapper process with long-lived grandchild")?;
+    let pgid = child.id().context("spawned wrapper process should expose a pid")?;
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    terminate_webui_process_tree(&mut child);
+    tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .context("wrapper process did not exit after process-group cleanup")?
+        .context("wait for wrapper process")?;
+    wait_for_process_group_empty(pgid, Duration::from_secs(2)).await
+}
+
+#[cfg(unix)]
+async fn wait_for_process_group_empty(pgid: u32, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !process_group_has_members(pgid)? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("process group {pgid} still had live members after cleanup");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(unix)]
+fn process_group_has_members(pgid: u32) -> Result<bool> {
+    let status = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+    if status == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+    Err(error).with_context(|| format!("probe process group {pgid}"))
 }
 
 fn free_port() -> Result<u16> {

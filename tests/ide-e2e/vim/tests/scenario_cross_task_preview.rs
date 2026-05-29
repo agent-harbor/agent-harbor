@@ -151,7 +151,7 @@ end
 	print("AH_JSON_END")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
                 mode_json = serde_json::to_string(mode)?,
                 focused_json = serde_json::to_string(&focused.task_id)?,
@@ -174,7 +174,7 @@ end)
 print("AH_JSON_BEGIN")
 print(vim.json.encode({ ok = ok, err = tostring(err) }))
 print("AH_JSON_END")
-vim.cmd("quitall!")
+os.exit(0)
 "#,
         "neovim-cross-task-new-frame-rejected.lua",
     )

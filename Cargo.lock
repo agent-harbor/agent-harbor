@@ -891,6 +891,7 @@ dependencies = [
  "url",
  "uuid",
  "vt100",
+ "wait-timeout",
  "which 6.0.3",
  "winapi",
  "windows-sys 0.60.2",
@@ -1764,6 +1765,7 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
+ "serial_test",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -2158,6 +2160,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "wait-timeout",
 ]
 
 [[package]]
@@ -15659,6 +15662,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "chrono",
+ "libc",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

@@ -29,6 +29,10 @@
 #                           Set by this wrapper to a worktree-local scratch
 #                           directory for FSKit capacity-mode BumpAllocator
 #                           sparse files.
+#   AH_TEST_TEMP_CLEANUP_MINUTES
+#                           Minimum age, in minutes, for Agent Harbor-owned
+#                           stale temp directories removed during startup
+#                           cleanup (default: 120).
 
 set -euo pipefail
 
@@ -70,6 +74,7 @@ cleanup_test_processes() {
 }
 
 cleanup_test_processes startup
+"$(dirname "$0")/cleanup-agent-harbor-test-tempdirs.sh" || true
 trap 'status=$?; cleanup_test_processes exit; exit "$status"' EXIT
 
 # ── Worktree-local AgentFS scratch files ──────────────────────────────────

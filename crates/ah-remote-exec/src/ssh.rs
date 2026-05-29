@@ -31,6 +31,7 @@ use crate::error::{RemoteExecError, Result, is_transient_ssh_error};
 use crate::executor::{ExecOutput, RemoteExecutor};
 use ah_domain_types::OperatingSystem;
 use async_trait::async_trait;
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -39,6 +40,17 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info};
+
+const SSH_BINARY_ENV: &str = "AH_REMOTE_EXEC_SSH_BINARY";
+const SCP_BINARY_ENV: &str = "AH_REMOTE_EXEC_SCP_BINARY";
+
+pub(crate) fn ssh_binary() -> OsString {
+    std::env::var_os(SSH_BINARY_ENV).unwrap_or_else(|| OsString::from("ssh"))
+}
+
+fn scp_binary() -> OsString {
+    std::env::var_os(SCP_BINARY_ENV).unwrap_or_else(|| OsString::from("scp"))
+}
 
 /// SSH-based remote executor implementation.
 ///
@@ -209,8 +221,9 @@ impl SshRemoteExecutor {
                 c.args(["-p", password, "ssh"]);
                 c
             }
-            _ => Command::new("ssh"),
+            _ => Command::new(ssh_binary()),
         };
+        cmd.kill_on_drop(true);
 
         // Add port if non-default.
         if self.host.port != 22 {
@@ -276,8 +289,9 @@ impl SshRemoteExecutor {
                 c.args(["-p", password, "scp"]);
                 c
             }
-            _ => Command::new("scp"),
+            _ => Command::new(scp_binary()),
         };
+        cmd.kill_on_drop(true);
 
         // Add port if non-default (scp uses -P instead of -p).
         if self.host.port != 22 {
@@ -646,6 +660,50 @@ fn powershell_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RemoteExecutor;
+
+    #[cfg(unix)]
+    use serial_test::serial;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    fn process_exists(pid: i32) -> bool {
+        ["/bin/kill", "/usr/bin/kill"].iter().any(|kill| {
+            std::process::Command::new(kill)
+                .arg("-0")
+                .arg(pid.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+    }
+
+    #[cfg(unix)]
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     #[test]
     fn test_shell_escape() {
@@ -708,5 +766,53 @@ mod tests {
         let desc = executor.description();
         assert!(desc.contains("admin@server.example.com:2222"));
         assert!(desc.contains("Linux"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn test_ssh_timeout_reaps_spawned_child_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let pid_file = tmp.path().join("fake-ssh.pid");
+        let ssh_path = bin_dir.join("ssh");
+        std::fs::write(
+            &ssh_path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' $$ > '{}'\nsleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&ssh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ssh_path, perms).unwrap();
+
+        let _ssh_binary_guard = EnvVarGuard::set(SSH_BINARY_ENV, &ssh_path);
+
+        let host = RemoteHost::with_agent("example.com", "admin", OperatingSystem::Linux);
+        let executor =
+            SshRemoteExecutor::without_control_master(host, SshConfig::for_testing()).unwrap();
+
+        let result = executor.exec("echo should-time-out", Duration::from_secs(1)).await;
+        assert!(
+            matches!(result, Err(RemoteExecError::CommandTimeout(_))),
+            "expected SSH command timeout, got {result:?}"
+        );
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("fake ssh should write its pid before timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_exists(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !process_exists(pid),
+            "timed out waiting for fake ssh child {pid} to be reaped"
+        );
     }
 }

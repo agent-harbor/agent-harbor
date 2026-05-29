@@ -12,6 +12,8 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+const CPAL_DEVICE_ENUMERATION_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Runtime state for an input device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -172,7 +174,7 @@ pub struct PlatformAudioDiagnostic {
 /// Run a real-device diagnostic and return structured availability details.
 pub fn run_platform_audio_diagnostic() -> PlatformAudioDiagnostic {
     let platform = std::env::consts::OS.to_string();
-    match list_cpal_input_devices() {
+    match list_cpal_input_devices_bounded(CPAL_DEVICE_ENUMERATION_TIMEOUT) {
         Ok(devices) => PlatformAudioDiagnostic {
             available: devices.iter().any(|device| device.state == CaptureDeviceState::Available),
             devices,
@@ -228,24 +230,66 @@ fn list_cpal_input_devices() -> Result<Vec<AudioCaptureDevice>> {
             .id()
             .map(|id| id.to_string())
             .unwrap_or_else(|_| format!("cpal-input-{index}"));
-        let available = device.default_input_config().is_ok();
-        devices.push(AudioCaptureDevice {
-            is_default: default_id.as_deref() == Some(id.as_str()),
-            id,
-            name,
-            state: if available {
-                CaptureDeviceState::Available
-            } else {
-                CaptureDeviceState::Unavailable
-            },
-        });
+        devices.push(listed_input_device(index, default_id.as_deref(), id, name));
     }
     Ok(devices)
 }
 
+fn list_cpal_input_devices_bounded(timeout: Duration) -> Result<Vec<AudioCaptureDevice>> {
+    list_input_devices_with_timeout(timeout, list_cpal_input_devices)
+}
+
+fn list_input_devices_with_timeout<F>(
+    timeout: Duration,
+    enumerate: F,
+) -> Result<Vec<AudioCaptureDevice>>
+where
+    F: FnOnce() -> Result<Vec<AudioCaptureDevice>> + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("ah-voice-cpal-device-enumeration".to_string())
+        .spawn(move || {
+            let _ = sender.send(enumerate());
+        })
+        .map_err(|err| {
+            VoiceError::Recording(format!(
+                "failed to start platform audio device enumeration: {err}"
+            ))
+        })?;
+
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(VoiceError::Recording(format!(
+            "timed out after {}ms enumerating platform audio input devices",
+            timeout.as_millis()
+        ))),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(VoiceError::Recording(
+            "platform audio device enumeration worker exited without a result".to_string(),
+        )),
+    }
+}
+
+fn listed_input_device(
+    _index: usize,
+    default_id: Option<&str>,
+    id: String,
+    name: String,
+) -> AudioCaptureDevice {
+    AudioCaptureDevice {
+        is_default: default_id == Some(id.as_str()),
+        id,
+        name,
+        // Device enumeration is the diagnostic. Probing stream configs here can
+        // block on CoreAudio/TCC/device drivers under full-suite load; actual
+        // capture still validates `default_input_config` before recording.
+        state: CaptureDeviceState::Available,
+    }
+}
+
 impl AudioCaptureBackend for AudioRecorder {
     fn list_input_devices(&self) -> Result<Vec<AudioCaptureDevice>> {
-        list_cpal_input_devices()
+        list_cpal_input_devices_bounded(CPAL_DEVICE_ENUMERATION_TIMEOUT)
     }
 
     fn capture_wav(
@@ -370,5 +414,61 @@ mod tests {
                 selection
             );
         }
+    }
+
+    #[test]
+    fn listed_input_device_does_not_probe_capture_configuration() {
+        let device = listed_input_device(
+            0,
+            Some("fixture-device"),
+            "fixture-device".to_string(),
+            "Fixture microphone".to_string(),
+        );
+
+        assert_eq!(
+            device,
+            AudioCaptureDevice {
+                id: "fixture-device".to_string(),
+                name: "Fixture microphone".to_string(),
+                is_default: true,
+                state: CaptureDeviceState::Available,
+            }
+        );
+    }
+
+    #[test]
+    fn input_device_enumeration_timeout_returns_structured_error() {
+        let started = std::time::Instant::now();
+        let err = list_input_devices_with_timeout(Duration::from_millis(5), || {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(Vec::new())
+        })
+        .expect_err("slow platform enumeration must time out");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "device enumeration timeout must bound diagnostic latency"
+        );
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected timeout error: {err}"
+        );
+    }
+
+    #[test]
+    fn input_device_enumeration_timeout_returns_worker_result() {
+        let devices = list_input_devices_with_timeout(Duration::from_secs(1), || {
+            Ok(vec![listed_input_device(
+                0,
+                Some("fixture-device"),
+                "fixture-device".to_string(),
+                "Fixture microphone".to_string(),
+            )])
+        })
+        .expect("fast platform enumeration should return devices");
+
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, "fixture-device");
+        assert!(devices[0].is_default);
     }
 }

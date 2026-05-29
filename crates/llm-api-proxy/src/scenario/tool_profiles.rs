@@ -928,7 +928,8 @@ impl ToolProfiles {
         } else {
             workspace_root
         };
-        Self::lexically_normalize_path(&absolute_root)
+        std::fs::canonicalize(&absolute_root)
+            .unwrap_or_else(|_| Self::lexically_normalize_path(&absolute_root))
     }
 
     fn join_workspace_relative_path(workspace_root: &Path, relative_path: &str) -> Option<PathBuf> {
@@ -2796,7 +2797,13 @@ mod tests {
     fn test_tool_profiles_claude_file_tools_resolve_workspace_relative_paths() {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         let profiles = ToolProfiles::with_workspace_root(workspace.path());
-        let expected_path = workspace.path().join("hello.py").to_string_lossy().into_owned();
+        let expected_path = workspace
+            .path()
+            .canonicalize()
+            .expect("workspace tempdir should canonicalize")
+            .join("hello.py")
+            .to_string_lossy()
+            .into_owned();
 
         let mut read_args = HashMap::new();
         read_args.insert("file_path".to_string(), string_arg("hello.py"));

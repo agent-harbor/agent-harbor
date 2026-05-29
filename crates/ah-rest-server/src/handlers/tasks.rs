@@ -98,15 +98,39 @@ fn normalize_workspace_path_buf(workspace_path: &str) -> Result<PathBuf, String>
 
 fn normalize_path_for_validation(path: &FilePath) -> Result<PathBuf, String> {
     // Resolve the path to handle .. and . components. Use canonicalize only
-    // when the path exists; otherwise normalize manually so new workspace
-    // directories can still be validated before they are created.
-    if path.exists() {
-        Ok(dunce::canonicalize(path).unwrap_or_else(|_| {
-            normalize_path_components(path).unwrap_or_else(|_| path.to_path_buf())
-        }))
-    } else {
-        normalize_path_components(path)
+    // when the path exists; for not-yet-created workspaces, canonicalize the
+    // nearest existing ancestor and append the normalized suffix. This keeps
+    // macOS `/var` and `/private/var` spellings comparable without requiring
+    // the leaf directory to exist first.
+    let normalized = normalize_path_components(path)?;
+    if normalized.exists() {
+        return Ok(dunce::canonicalize(&normalized).unwrap_or(normalized));
     }
+
+    canonicalize_existing_ancestor(&normalized)
+}
+
+fn canonicalize_existing_ancestor(path: &FilePath) -> Result<PathBuf, String> {
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+
+    while !ancestor.exists() {
+        let Some(file_name) = ancestor.file_name() else {
+            return Ok(path.to_path_buf());
+        };
+        suffix.push(file_name.to_os_string());
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| "Path traversal above root not allowed".to_string())?;
+    }
+
+    let mut canonical = dunce::canonicalize(ancestor).unwrap_or_else(|_| {
+        normalize_path_components(ancestor).unwrap_or_else(|_| ancestor.to_path_buf())
+    });
+    for component in suffix.iter().rev() {
+        canonical.push(component);
+    }
+    Ok(canonical)
 }
 
 /// Manually normalize path components when the path doesn't exist.
@@ -157,6 +181,22 @@ async fn require_tenant_parent_session(
         .map_err(|e| ServerError::Internal(format!("Failed to look up parent session: {e}")))?
         .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?;
     Ok(())
+}
+
+fn rest_server_port_for_task_callbacks(state: &AppState) -> Option<u16> {
+    rest_server_port_from_sources(
+        state.server_port,
+        state.config.bind_addr.port(),
+        std::env::var("AH_SERVER_PORT").ok().and_then(|s| s.parse().ok()),
+    )
+}
+
+fn rest_server_port_from_sources(
+    state_port: Option<u16>,
+    bind_port: u16,
+    env_port: Option<u16>,
+) -> Option<u16> {
+    state_port.or(env_port).or_else(|| (bind_port != 0).then_some(bind_port))
 }
 
 // =============================================================================
@@ -474,10 +514,7 @@ pub async fn create_task(
                 "Built enriched manager prompt for AgentHarbor executor"
             );
 
-            // Determine server port: prefer AppState, fall back to AH_SERVER_PORT env var.
-            let server_port: Option<u16> = state
-                .server_port
-                .or_else(|| std::env::var("AH_SERVER_PORT").ok().and_then(|s| s.parse().ok()));
+            let server_port = rest_server_port_for_task_callbacks(&state);
 
             // NOTE: The enriched manager_prompt will be used when we wire the
             // manager agent as a separate ACP session (before the loop driver).
@@ -658,10 +695,7 @@ pub async fn create_task(
                 "Built enriched manager prompt for ManagerHarness executor"
             );
 
-            // Determine server port
-            let server_port: Option<u16> = state
-                .server_port
-                .or_else(|| std::env::var("AH_SERVER_PORT").ok().and_then(|s| s.parse().ok()));
+            let server_port = rest_server_port_for_task_callbacks(&state);
 
             let _ = &manager_prompt; // suppress unused warning
 
@@ -2150,5 +2184,26 @@ mod tests {
         assert!(validate_context_file_path("specs/../../../etc/passwd", &tmp).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_task_callback_port_falls_back_to_bound_server_port() {
+        assert_eq!(
+            rest_server_port_from_sources(None, 52123, None),
+            Some(52123)
+        );
+    }
+
+    #[test]
+    fn test_task_callback_port_prefers_state_then_env_then_bind_port() {
+        assert_eq!(
+            rest_server_port_from_sources(Some(4100), 52123, Some(4200)),
+            Some(4100)
+        );
+        assert_eq!(
+            rest_server_port_from_sources(None, 52123, Some(4200)),
+            Some(4200)
+        );
+        assert_eq!(rest_server_port_from_sources(None, 0, None), None);
     }
 }

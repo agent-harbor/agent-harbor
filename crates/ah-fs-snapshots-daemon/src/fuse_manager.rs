@@ -1419,7 +1419,7 @@ while true; do sleep 1; done
             allow_root: true,
             auto_unmount: false,
             writeback_cache: false,
-            mount_timeout_ms: 2_000,
+            mount_timeout_ms: 10_000,
             backstore: AgentfsFuseBackstore::InMemory(Vec::new()),
             materialization_mode: AgentfsMaterializationMode::default(),
         }

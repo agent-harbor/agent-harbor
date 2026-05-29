@@ -49,6 +49,7 @@ async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
     let go_path = harness.evidence_dir().join("nvim-go");
     let error_path = harness.evidence_dir().join("nvim-error.txt");
     let result_path = harness.evidence_dir().join("nvim-mux-result.json");
+    let trace_path = harness.evidence_dir().join("nvim-trace.log");
     let script = harness.evidence_dir().join("nvim-mux.lua");
     let plugin_dir = repo.join("ide-plugins").join("nvim");
     write_neovim_script(NeovimScript {
@@ -60,6 +61,7 @@ async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
         go_path: &go_path,
         error_path: &error_path,
         result_path: &result_path,
+        trace_path: &trace_path,
         task_id: &posted.task_id,
     })?;
 
@@ -225,7 +227,7 @@ async fn post_task(harness: &ScenarioHarness, title: &str, workspace: &Path) -> 
                 "type": "acp",
                 "model": "test-model",
                 "count": 1,
-                "acpStdioLaunchCommand": { "binary": "/bin/true", "args": [] }
+                "acpStdioLaunchCommand": { "binary": "true", "args": [] }
             }],
             "llmProvider": {
                 "apiStyle": "anthropic",
@@ -309,6 +311,7 @@ struct NeovimScript<'a> {
     go_path: &'a Path,
     error_path: &'a Path,
     result_path: &'a Path,
+    trace_path: &'a Path,
     task_id: &'a str,
 }
 
@@ -318,7 +321,12 @@ fn write_neovim_script(script: NeovimScript<'_>) -> Result<()> {
         format!(
             r#"
 vim.opt.runtimepath:prepend({plugin_dir})
+local function trace(message)
+  vim.fn.writefile({{ os.date("!%Y-%m-%dT%H:%M:%SZ") .. " " .. tostring(message) }}, {trace_path}, "a")
+end
 local ok, err = pcall(function()
+  local uv = vim.uv or vim.loop
+  trace("setup-start")
   local ah = require("agent-harbor")
   ah.setup({{
     daemon = {{ poll_interval_ms = 100, probe_timeout_ms = 1000, auto_start = false }},
@@ -330,23 +338,56 @@ local ok, err = pcall(function()
       open_new_mode = "mux",
     }},
   }})
+  trace("setup-complete")
   vim.cmd("AgentHarbor")
+  trace("panel-opened")
+  local daemon = require("agent-harbor.daemon")
   local panel = require("agent-harbor.panel")
+  for _ = 1, 600 do
+    panel.refresh()
+    if daemon.state == "connected" then
+      break
+    end
+    uv.sleep(50)
+  end
+  if daemon.state ~= "connected" then
+    error("Agent Harbor daemon did not connect before mux setup: " .. tostring(daemon.last_error))
+  end
+  trace("daemon-connected")
   panel.select_task({task_id})
   vim.fn.writefile({{ "ready" }}, {ready_path})
-  vim.wait(10000, function()
-    return vim.fn.filereadable({go_path}) == 1
-  end, 50)
+  trace("ready-written")
+  local go_seen = false
+  for _ = 1, 200 do
+    if vim.fn.filereadable({go_path}) == 1 then
+      go_seen = true
+      break
+    end
+    uv.sleep(50)
+  end
+  if not go_seen then
+    error("Timed out waiting for mux go signal")
+  end
+  trace("go-seen")
+  panel.refresh()
+  trace("panel-refreshed-before-dispatch")
+  if daemon.state ~= "connected" then
+    error("Agent Harbor daemon disconnected before mux dispatch: " .. tostring(daemon.last_error))
+  end
+  trace("open-new-start")
   local result = require("agent-harbor.mux").open_new({task_id})
+  trace("open-new-complete")
   vim.fn.writefile({{ vim.json.encode(result) }}, {result_path})
+  trace("result-written")
   panel.stop_refresh()
-  require("agent-harbor.daemon").stop_monitor()
+  daemon.stop_monitor()
 end)
 if not ok then
+  trace("error: " .. tostring(err))
   vim.fn.writefile({{ tostring(err) }}, {error_path})
   error(err)
 end
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             plugin_dir = serde_json::to_string(&script.plugin_dir.to_string_lossy())?,
             ah_bin = serde_json::to_string(script.ah_bin)?,
@@ -355,6 +396,7 @@ vim.cmd("quitall!")
             go_path = serde_json::to_string(&script.go_path.to_string_lossy())?,
             error_path = serde_json::to_string(&script.error_path.to_string_lossy())?,
             result_path = serde_json::to_string(&script.result_path.to_string_lossy())?,
+            trace_path = serde_json::to_string(&script.trace_path.to_string_lossy())?,
             task_id = serde_json::to_string(script.task_id)?,
         ),
     )?;
@@ -365,7 +407,7 @@ fn write_client_fixture(path: &Path, marker: &Path) -> Result<PathBuf> {
     std::fs::write(
         path,
         format!(
-            "#!/bin/sh\n{{ pwd; env | grep '^ZELLIJ' | sort; }} > {}\nsleep 15\n",
+            "#!/bin/sh\nmarker={}\ntmp=\"$marker.$$\"\n{{ pwd; env | grep '^ZELLIJ' | sort; }} > \"$tmp\"\nmv \"$tmp\" \"$marker\"\nsleep 15\n",
             shell_quote(&marker.to_string_lossy())
         ),
     )?;

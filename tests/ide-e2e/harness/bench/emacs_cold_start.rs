@@ -88,25 +88,49 @@ async fn run_emacs_sample(
     timeout: Duration,
 ) -> Result<EditorBenchSample> {
     let emacs_dir = repo_root()?.join("ide-plugins").join("emacs");
-    let expression = r#"
+    let trace_path = harness.evidence_dir().join(format!("emacs-cold-start-{sample_index}.trace"));
+    let expression = format!(
+        r#"
 (progn
   (require 'json)
+  (defun ah-bench-trace (message)
+    (write-region
+     (concat (format-time-string "%FT%TZ" (current-time) t)
+             " "
+             message
+             "\n")
+     nil
+     {trace_path}
+     t
+     'silent))
   (let ((start-time (current-time)))
+    (ah-bench-trace "require-agent-harbor-start")
     (require 'agent-harbor)
+    (ah-bench-trace "require-agent-harbor-complete")
     (setq agent-harbor-daemon-poll-interval 0.1)
     (setq agent-harbor-daemon-probe-timeout 1.0)
     (setq agent-harbor-sidebar-refresh-interval 60.0)
+    (ah-bench-trace "agent-harbor-open-start")
     (agent-harbor)
+    (ah-bench-trace "agent-harbor-open-complete")
     (agent-harbor-sidebar-stop-refresh)
+    (ah-bench-trace "initial-sidebar-stop-complete")
     (let ((deadline (+ (float-time) 5.0)))
       (while (and (not (eq agent-harbor-daemon-state 'connected))
                   (< (float-time) deadline))
+        (ah-bench-trace "daemon-refresh-start")
         (agent-harbor-daemon-refresh)
+        (ah-bench-trace (format "daemon-refresh-complete:%s" agent-harbor-daemon-state))
         (accept-process-output nil 0.05)
         (sleep-for 0.05)))
+    (ah-bench-trace "sidebar-refresh-start")
     (agent-harbor-sidebar-refresh)
+    (ah-bench-trace "sidebar-refresh-complete")
     (agent-harbor-sidebar-render)
-    (redisplay t)
+    (ah-bench-trace "sidebar-render-complete")
+    (unless noninteractive
+      (redisplay t))
+    (ah-bench-trace "redisplay-complete")
     (let* ((buffer (get-buffer agent-harbor-buffer-name))
            (line-count (with-current-buffer buffer (count-lines (point-min) (point-max))))
            (elapsed-ms (* 1000.0 (float-time (time-subtract (current-time) start-time))))
@@ -117,10 +141,16 @@ async fn run_emacs_sample(
                       (sseEventCount . ,agent-harbor-sidebar--sse-event-count)
                       (mode . "package-load-to-first-sidebar-paint"))))
       (agent-harbor-sidebar-stop-refresh)
+      (ah-bench-trace "sidebar-stop-complete")
+      (agent-harbor-daemon-stop-monitor)
+      (ah-bench-trace "daemon-stop-complete")
       (princ "AH_JSON_BEGIN\n")
       (princ (json-encode payload))
-      (princ "\nAH_JSON_END\n"))))
-"#;
+      (princ "\nAH_JSON_END\n")
+      (ah-bench-trace "json-written"))))
+"#,
+        trace_path = serde_json::to_string(&trace_path.to_string_lossy())?
+    );
 
     let mut command = command_with_editor_env("emacs", harness)?;
     command

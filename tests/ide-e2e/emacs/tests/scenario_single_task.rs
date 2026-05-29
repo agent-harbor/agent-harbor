@@ -26,6 +26,7 @@ const SINGLE_TASK_ASSERTION_ID: &str = "ide-task-single-001";
 const SINGLE_TASK_TITLE: &str = "Implement greeting helper";
 const EXPECTED_FILE: &str = "src/lib.rs";
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+static EMACS_RUN_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]
 async fn scenario_emacs_renders_single_task() -> Result<()> {
@@ -724,36 +725,79 @@ async fn run_emacs_json(harness: &ScenarioHarness, expression: &str) -> Result<V
     let tmp_dir = repo.join(".tmp").join("codex-tmp");
     std::fs::create_dir_all(&tmp_dir).with_context(|| format!("creating {}", tmp_dir.display()))?;
 
-    let output = Command::new("emacs")
+    let run_id = EMACS_RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let expression_path = harness.evidence_dir().join(format!("emacs-batch-{run_id}.el"));
+    let stdout_path = harness.evidence_dir().join(format!("emacs-batch-{run_id}.stdout.log"));
+    let stderr_path = harness.evidence_dir().join(format!("emacs-batch-{run_id}.stderr.log"));
+    let wrapped_expression = format!(
+        "(progn\n{}\n(force-output standard-output)\n(kill-emacs 0))\n",
+        expression
+    );
+    std::fs::write(&expression_path, wrapped_expression)
+        .with_context(|| format!("writing {}", expression_path.display()))?;
+
+    let stdout_file = std::fs::File::create(&stdout_path)
+        .with_context(|| format!("creating {}", stdout_path.display()))?;
+    let stderr_file = std::fs::File::create(&stderr_path)
+        .with_context(|| format!("creating {}", stderr_path.display()))?;
+
+    let mut child = Command::new("emacs")
         .arg("--quick")
         .arg("--batch")
         .arg("-L")
         .arg(&emacs_dir)
         .arg("-L")
         .arg(&emacs_tests_dir)
-        .arg("--eval")
-        .arg(expression)
+        .arg("--load")
+        .arg(&expression_path)
         .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
         .env("TMPDIR", &tmp_dir)
         .env_remove("AH_DAEMON_URL")
-        .stdout(StdStdio::piped())
-        .stderr(StdStdio::piped())
-        .output()
-        .await
-        .context("running Emacs batch harness")?;
+        .stdout(StdStdio::from(stdout_file))
+        .stderr(StdStdio::from(stderr_file))
+        .spawn()
+        .context("spawning Emacs batch harness")?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
+    let status = match tokio::time::timeout(Duration::from_secs(90), child.wait()).await {
+        Ok(result) => result.context("waiting for Emacs batch harness")?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            bail!(
+                "Emacs batch harness timed out after 90s\nexpression: {}\nstdout log: {}\nstderr log: {}\nstdout:\n{}\nstderr:\n{}",
+                expression_path.display(),
+                stdout_path.display(),
+                stderr_path.display(),
+                stdout,
+                stderr
+            );
+        }
+    };
+
+    let stdout = std::fs::read_to_string(&stdout_path)
+        .with_context(|| format!("reading {}", stdout_path.display()))?;
+    let stderr = std::fs::read_to_string(&stderr_path)
+        .with_context(|| format!("reading {}", stderr_path.display()))?;
+    if !status.success() {
         bail!(
-            "Emacs exited with status {}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
+            "Emacs exited with status {}\nexpression: {}\nstdout log: {}\nstderr log: {}\nstdout:\n{}\nstderr:\n{}",
+            status,
+            expression_path.display(),
+            stdout_path.display(),
+            stderr_path.display(),
             stdout,
             stderr
         );
     }
     extract_marked_json(&stdout).with_context(|| {
-        format!("extracting marked JSON from Emacs stdout\nstdout:\n{stdout}\nstderr:\n{stderr}")
+        format!(
+            "extracting marked JSON from Emacs stdout\nexpression: {}\nstdout log: {}\nstderr log: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            expression_path.display(),
+            stdout_path.display(),
+            stderr_path.display()
+        )
     })
 }
 

@@ -4,6 +4,8 @@
 local daemon = require("agent-harbor.daemon")
 local rest = require("agent-harbor.rest")
 
+local uv = vim.uv or vim.loop
+
 local M = {}
 
 local state = {
@@ -37,11 +39,23 @@ local function get(value, key)
   return found
 end
 
-local function normalize_dir(path)
+local function normalize_path(path)
   if type(path) ~= "string" or path == "" then
     return nil
   end
   local full = vim.fn.fnamemodify(path, ":p")
+  local resolved = uv.fs_realpath(full)
+  if resolved and resolved ~= "" then
+    full = resolved
+  end
+  return full
+end
+
+local function normalize_dir(path)
+  local full = normalize_path(path)
+  if not full then
+    return nil
+  end
   if not full:match("/$") then
     full = full .. "/"
   end
@@ -53,7 +67,10 @@ local function in_root(path, root)
   if type(path) ~= "string" or path == "" or not normalized then
     return false
   end
-  local full = vim.fn.fnamemodify(path, ":p")
+  local full = normalize_path(path)
+  if not full then
+    return false
+  end
   return full:sub(1, #normalized) == normalized
 end
 
@@ -439,38 +456,55 @@ local function loaded_module(name)
   return false, module
 end
 
+local function attach_gitsigns_buffer(gitsigns, bufnr, root)
+  if not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
+  if not in_root(vim.api.nvim_buf_get_name(bufnr), root) then
+    return
+  end
+  pcall(gitsigns.detach, bufnr)
+  vim.api.nvim_buf_call(bufnr, function()
+    if vim.fn.exists(":Gitsigns") == 2 then
+      vim.cmd("silent! Gitsigns attach")
+    elseif type(gitsigns.attach) == "function" then
+      local file = vim.api.nvim_buf_get_name(bufnr)
+      gitsigns.attach(bufnr, {
+        file = file,
+        toplevel = root:gsub("/$", ""),
+        gitdir = root .. ".git",
+      }, "AgentHarborRerooted")
+    end
+  end)
+end
+
 local function refresh_gitsigns(root)
   local ok, gitsigns = loaded_module("gitsigns")
   if not ok then
     state.bridge.gitsigns.available = false
     return
   end
+  local matched = 0
   local refreshed, err = pcall(function()
     for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-      if vim.api.nvim_buf_is_loaded(bufnr) and in_root(vim.api.nvim_buf_get_name(bufnr), root) then
-        pcall(gitsigns.detach, bufnr)
-        if type(gitsigns.attach) == "function" then
-          local file = vim.api.nvim_buf_get_name(bufnr)
-          vim.defer_fn(function()
-            if vim.api.nvim_buf_is_loaded(bufnr) then
-              gitsigns.attach(bufnr, {
-                file = file,
-                toplevel = root:gsub("/$", ""),
-                gitdir = root .. ".git",
-              }, "AgentHarborRerooted")
-              if type(gitsigns.refresh) == "function" then
-                gitsigns.refresh()
-              end
-            end
-          end, 150)
-        end
+      local name = vim.api.nvim_buf_get_name(bufnr)
+      if vim.api.nvim_buf_is_loaded(bufnr) and in_root(name, root) then
+        matched = matched + 1
+        vim.defer_fn(function()
+          pcall(attach_gitsigns_buffer, gitsigns, bufnr, root)
+          if type(gitsigns.refresh) == "function" then
+            pcall(gitsigns.refresh)
+          end
+        end, 50)
       end
     end
-    if type(gitsigns.refresh) == "function" then
-      gitsigns.refresh()
-    end
   end)
-  mark_bridge("gitsigns", refreshed, err)
+  if refreshed and matched == 0 then
+    state.bridge.gitsigns.available = true
+    state.bridge.gitsigns.error = nil
+  else
+    mark_bridge("gitsigns", refreshed, err)
+  end
 end
 
 local function fugitive_status_buffers()

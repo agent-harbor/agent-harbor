@@ -36,6 +36,15 @@ local function process_env(extra)
   return result
 end
 
+local function schedule_status_redraw()
+  if #vim.api.nvim_list_uis() == 0 then
+    return
+  end
+  vim.schedule(function()
+    pcall(vim.cmd, "redrawstatus")
+  end)
+end
+
 function M.resolve_pid_file()
   local opts = config.get().daemon
   if opts.pid_file then
@@ -176,9 +185,7 @@ function M.refresh()
       end
     end
   end
-  vim.schedule(function()
-    vim.cmd("redrawstatus")
-  end)
+  schedule_status_redraw()
   return M.state
 end
 

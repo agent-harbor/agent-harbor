@@ -1685,8 +1685,8 @@ async fn spawn_task_event_forwarder(
         return Some(spawn_direct_socket_forwarder(socket_path, session_id).await);
     }
 
-    let pid_file_path = ah_daemon::paths::default_pid_file_path();
-    let control_sock_path = ah_daemon::paths::default_control_socket_path();
+    let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
+    let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
     let spawn_args: Vec<std::ffi::OsString> =
         vec![std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah")).into()];
     let client = ah_daemon::recorder::DaemonSessionClient::open(
@@ -2108,8 +2108,8 @@ fn spawn_command_trace_forwarder(
     // compatibility; M13b routes events through the unified daemon's
     // reconnect-with-resume client instead.
     let _ = socket_path;
-    let pid_file_path = ah_daemon::paths::default_pid_file_path();
-    let control_sock_path = ah_daemon::paths::default_control_socket_path();
+    let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
+    let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
     let spawn_args: Vec<std::ffi::OsString> =
         vec![std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah")).into()];
     let client = ah_daemon::recorder::DaemonSessionClient::open(

@@ -70,7 +70,7 @@ print("AH_JSON_BEGIN")
 print(vim.json.encode({{ result = result, readText = read_text, status = status, cwd = vim.fn.getcwd() }}))
 print("AH_JSON_END")
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             url_json = serde_json::to_string(&import_url)?,
         ),
@@ -114,7 +114,7 @@ offline:close()
 print("AH_JSON_BEGIN")
 print(vim.json.encode({{ remoteText = remote_text, offlineText = offline_text }}))
 print("AH_JSON_END")
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             mount_path_json = serde_json::to_string(mount_path)?,
         ),

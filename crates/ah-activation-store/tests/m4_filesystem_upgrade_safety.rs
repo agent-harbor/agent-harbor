@@ -3,16 +3,16 @@
 
 use ah_activation_store::{
     ActivationStore, ActivationStoreError, CleanupOutcome, LiveReference, LiveReferenceKind,
-    ProcessFileReferenceKind, VersionId, collect_process_file_references_under_root,
+    VersionId,
 };
+#[cfg(target_os = "linux")]
+use ah_activation_store::{ProcessFileReferenceKind, collect_process_file_references_under_root};
+#[cfg(target_os = "linux")]
 use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-// `std::os::fd` is Unix-only; this trait is only used by the cfg(unix)-gated
-// tests below (the AgentFS-FUSE/interpose/snapshot-daemon Linux tests). Gating
-// the import lets the file compile on Windows so the WinFsp-payload and
-// FSKit-defer tests above can still run there.
-#[cfg(unix)]
+// `std::os::fd` is Unix-only; this trait is only used by the Linux mmap helper.
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -21,6 +21,7 @@ use tempfile::TempDir;
 
 static TEST_NONCE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Deserialize)]
 struct FuseStatus {
     state: String,
@@ -366,6 +367,7 @@ fn e2e_hot_upgrade_fskit_upgrade_defers_until_mount_drain() {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn stage_agentfs_payload(
     store: &ActivationStore,
     version: &VersionId,
@@ -390,6 +392,7 @@ fn stage_winfsp_payload(
     )
 }
 
+#[cfg(target_os = "linux")]
 fn stage_interpose_payload(
     store: &ActivationStore,
     version: &VersionId,

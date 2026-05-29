@@ -29,8 +29,94 @@ use ah_domain_types::starting_point::{
 use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotRef};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use wait_timeout::ChildExt;
 
 use crate::provider::StartingPointProvider;
+
+const DEFAULT_GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn git_command_timeout() -> Duration {
+    std::env::var("AH_STARTING_POINT_GIT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_GIT_COMMAND_TIMEOUT)
+}
+
+fn run_git_command(
+    cwd: &std::path::Path,
+    args: &[&str],
+    operation: &str,
+) -> Result<std::process::Output> {
+    let timeout = git_command_timeout();
+    let mut child = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| {
+            format!(
+                "failed to start git {operation} in workspace {}",
+                cwd.display()
+            )
+        })?;
+
+    match child
+        .wait_timeout(timeout)
+        .with_context(|| format!("failed to wait for git {operation}"))?
+    {
+        Some(_) => child
+            .wait_with_output()
+            .with_context(|| format!("failed to collect git {operation} output")),
+        None => {
+            let _ = child.kill();
+            let output = child
+                .wait_with_output()
+                .with_context(|| format!("failed to collect timed-out git {operation} output"))?;
+            bail!(
+                "git {operation} timed out after {:?} in {}; stdout: {}; stderr: {}",
+                timeout,
+                cwd.display(),
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+    }
+}
+
+fn ensure_git_success(output: std::process::Output, operation: &str) -> Result<String> {
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        bail!(
+            "git {operation} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    }
+}
+
+fn workspace_head_matches_commit(cwd: &std::path::Path, commit: &str) -> Result<bool> {
+    let output = run_git_command(cwd, &["rev-parse", "HEAD"], "rev-parse HEAD")?;
+    let head = ensure_git_success(output, "rev-parse HEAD")?;
+    Ok(head.trim() == commit)
+}
+
+fn checkout_workspace_commit(cwd: &std::path::Path, commit: &str) -> Result<()> {
+    if workspace_head_matches_commit(cwd, commit)? {
+        return Ok(());
+    }
+
+    let output = run_git_command(cwd, &["checkout", commit], "checkout")?;
+    ensure_git_success(output, "checkout").map(|_| ())
+}
+
+fn clean_workspace(cwd: &std::path::Path) -> Result<()> {
+    let output = run_git_command(cwd, &["clean", "-fdx"], "clean")?;
+    ensure_git_success(output, "clean").map(|_| ())
+}
 
 // ---------------------------------------------------------------------------
 // Internal state
@@ -301,35 +387,19 @@ impl StartingPointProvider for HostFsStartingPointProvider {
             .prepare_writable_workspace(repo_path, WorkingCopyMode::Isolated)
             .map_err(|e| anyhow::anyhow!("failed to create workspace from {repo_url}: {e}"))?;
 
-        // Step 2: Checkout the specified commit in the workspace.
-        let checkout_output = std::process::Command::new("git")
-            .args(["checkout", commit])
-            .current_dir(&workspace.exec_path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .context("failed to run git checkout")?;
-
-        if !checkout_output.status.success() {
-            let stderr = String::from_utf8_lossy(&checkout_output.stderr);
-            // Clean up the workspace before returning the error.
+        // Step 2: Checkout the specified commit in the workspace. AgentFS and
+        // other CoW providers often prepare a branch that is already at the
+        // requested HEAD; skip the no-op checkout in that common case to avoid
+        // expensive metadata churn through FUSE/FSKit.
+        if let Err(error) = checkout_workspace_commit(&workspace.exec_path, commit) {
             let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
-            bail!("git checkout failed for commit {commit}: {stderr}");
+            return Err(error.context(format!("git checkout failed for commit {commit}")));
         }
 
         // Step 3: Remove all untracked files and build artifacts.
-        let clean_output = std::process::Command::new("git")
-            .args(["clean", "-fdx"])
-            .current_dir(&workspace.exec_path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .context("failed to run git clean")?;
-
-        if !clean_output.status.success() {
-            let stderr = String::from_utf8_lossy(&clean_output.stderr);
+        if let Err(error) = clean_workspace(&workspace.exec_path) {
             let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
-            bail!("git clean failed: {stderr}");
+            return Err(error.context("git clean failed"));
         }
 
         // Step 4: Snapshot the clean workspace state.
@@ -389,33 +459,15 @@ impl StartingPointProvider for HostFsStartingPointProvider {
             .map_err(|e| anyhow::anyhow!("failed to create workspace from {repo_url}: {e}"))?;
 
         // Checkout the specified commit.
-        let checkout_output = std::process::Command::new("git")
-            .args(["checkout", commit])
-            .current_dir(&workspace.exec_path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .context("failed to run git checkout")?;
-
-        if !checkout_output.status.success() {
-            let stderr = String::from_utf8_lossy(&checkout_output.stderr);
+        if let Err(error) = checkout_workspace_commit(&workspace.exec_path, commit) {
             let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
-            bail!("git checkout failed for commit {commit}: {stderr}");
+            return Err(error.context(format!("git checkout failed for commit {commit}")));
         }
 
         // Clean untracked files.
-        let clean_output = std::process::Command::new("git")
-            .args(["clean", "-fdx"])
-            .current_dir(&workspace.exec_path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .context("failed to run git clean")?;
-
-        if !clean_output.status.success() {
-            let stderr = String::from_utf8_lossy(&clean_output.stderr);
+        if let Err(error) = clean_workspace(&workspace.exec_path) {
             let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
-            bail!("git clean failed: {stderr}");
+            return Err(error.context("git clean failed"));
         }
 
         // Run the build command (if non-empty).

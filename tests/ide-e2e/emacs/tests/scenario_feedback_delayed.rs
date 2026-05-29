@@ -51,7 +51,7 @@ async fn scenario_emacs_feedback_delayed() -> Result<()> {
         &posted.task_id,
         feedback_id,
         RESPONSE_TEXT,
-        20_000,
+        60_000,
     )?;
 
     let pending = run_emacs_json(

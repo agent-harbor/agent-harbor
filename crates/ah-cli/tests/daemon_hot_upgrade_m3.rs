@@ -55,15 +55,16 @@ struct M3Env {
 
 impl M3Env {
     fn new(_test_name: &str) -> Result<Self> {
-        let env_id = NEXT_M3_ENV_ID.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "m3-{}-{env_id:x}-{:x}",
+        let temp_base = socket_safe_temp_base();
+        std::fs::create_dir_all(&temp_base)
+            .with_context(|| format!("creating socket-safe temp base {}", temp_base.display()))?;
+        let root = temp_base.join(format!(
+            "ahm3-{}-{}",
             std::process::id(),
-            nanos & 0x000f_ffff
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
         ));
         let ah_home = root.join("ah-home");
         let runtime_dir = root.join("runtime");
@@ -92,6 +93,8 @@ impl M3Env {
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.ah_bin);
         cmd.env("AH_HOME", &self.ah_home)
+            .env("AH_DAEMON_PID_FILE", &self.pid_file)
+            .env("AH_DAEMON_CONTROL_SOCK", &self.control_sock)
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
             .env("AH_SOCKET_DIR", &self.runtime_dir)
             .env("AH_RECORDINGS_DIR", &self.recordings_dir)
@@ -101,6 +104,18 @@ impl M3Env {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         cmd
+    }
+}
+
+fn socket_safe_temp_base() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/tmp")
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::temp_dir()
     }
 }
 

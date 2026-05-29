@@ -7,6 +7,8 @@ use ah_cli::editor::{
     build_vim_install_plan, build_vscode_install_plan, install_emacs, install_vim,
 };
 use clap::Parser;
+#[cfg(unix)]
+use serial_test::serial;
 use url::Url;
 
 #[test]
@@ -251,6 +253,76 @@ fn editor_install_emacs_refuses_nix_store_config_symlink() {
 
     assert!(
         err.to_string().contains("symlink into /nix/store"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn editor_install_emacs_melpa_package_install_has_bounded_timeout() {
+    use std::ffi::OsString;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_emacs = temp.path().join("fake-emacs");
+    let mut file = std::fs::File::create(&fake_emacs).expect("fake emacs");
+    writeln!(file, "#!/bin/sh\nexec sleep 30\n").expect("write fake emacs");
+    let mut permissions = std::fs::metadata(&fake_emacs).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&fake_emacs, permissions).expect("chmod fake emacs");
+
+    let args = EditorInstallEmacsArgs {
+        method: Some(EmacsInstallMethod::Melpa),
+        melpa_channel: EmacsMelpaChannel::Melpa,
+        melpa_url: Some(Url::parse("file:///tmp/melpa/").expect("MELPA fixture URL")),
+        emacs_binary: fake_emacs.to_string_lossy().into_owned(),
+        config_path: Some(temp.path().join("init.el")),
+        install_dir: None,
+        source_dir: None,
+        doom_dir: None,
+        spacemacs_file: None,
+        spacemacs_layer_dir: None,
+        dry_run: false,
+        skip_package_install: false,
+        force: false,
+    };
+    let plan = build_emacs_install_plan(&args).expect("MELPA plan");
+
+    let _timeout_guard = EnvVarGuard::set("AH_EMACS_PACKAGE_INSTALL_TIMEOUT_SECS", "1");
+    let started = Instant::now();
+    let err = install_emacs(&plan).expect_err("hung Emacs package install should time out");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "installer must bound hung Emacs package installs"
+    );
+    assert!(
+        err.to_string().contains("timed out"),
         "unexpected error: {err:#}"
     );
 }

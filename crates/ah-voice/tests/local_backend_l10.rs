@@ -15,7 +15,7 @@ use ah_voice::{
 use std::fs::{File, create_dir_all, read_to_string};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct TestLog {
     path: PathBuf,
@@ -315,11 +315,19 @@ fn platform_audio_diagnostic_runs_without_env_gate_and_reports_structured_status
     let mut log = TestLog::new(
         "platform_audio_diagnostic_runs_without_env_gate_and_reports_structured_status",
     );
+    let started = Instant::now();
     let report = run_platform_audio_diagnostic();
+    let elapsed = started.elapsed();
     log.record(serde_json::to_string_pretty(&report).expect("serialize platform diagnostic"));
+    log.record(format!("elapsed_ms={}", elapsed.as_millis()));
 
     assert!(report.opt_in);
     assert!(!report.platform.is_empty());
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "platform audio diagnostic should enumerate devices without blocking on capture config probes, elapsed={elapsed:?}, log={}",
+        log.path.display()
+    );
     if report.available {
         assert!(!report.devices.is_empty(), "log={}", log.path.display());
     } else {

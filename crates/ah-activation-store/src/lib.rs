@@ -10,7 +10,7 @@
 //! mentioned by a live reference manifest.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -869,9 +869,33 @@ fn roots_overlap(candidate: &Path, referenced: &Path) -> bool {
 }
 
 fn canonical_or_absolute(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| {
-        absolute_path(path.to_path_buf()).unwrap_or_else(|_| path.to_path_buf())
-    })
+    let absolute = absolute_path(path.to_path_buf()).unwrap_or_else(|_| path.to_path_buf());
+    canonicalize_existing_ancestor(&absolute)
+}
+
+fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    while !ancestor.exists() {
+        let Some(file_name) = ancestor.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix.push(file_name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            return path.to_path_buf();
+        };
+        ancestor = parent;
+    }
+
+    let mut canonical = ancestor.canonicalize().unwrap_or_else(|_| ancestor.to_path_buf());
+    for component in suffix.iter().rev() {
+        canonical.push(component);
+    }
+    canonical
 }
 
 #[cfg(target_os = "linux")]
@@ -882,7 +906,7 @@ fn collect_linux_process_file_references_under_root(
     let root = canonical_or_absolute(root);
     let proc_dir = PathBuf::from("/proc").join(pid.to_string());
     let mut references = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
 
     let exe_path = proc_dir.join("exe");
     let exe = fs::read_link(&exe_path).map_err(|source| ActivationStoreError::Io {

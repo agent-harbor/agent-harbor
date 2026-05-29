@@ -355,6 +355,7 @@ impl E2ETestHarness {
         #[cfg(not(target_os = "windows"))]
         let result = {
             let mut cmd = tokio::process::Command::new(program);
+            cmd.kill_on_drop(true);
             cmd.args(args);
 
             #[cfg(target_os = "linux")]
@@ -633,6 +634,22 @@ pub fn list_test_programs() -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    fn process_exists(pid: i32) -> bool {
+        ["/bin/kill", "/usr/bin/kill"].iter().any(|kill| {
+            std::process::Command::new(kill)
+                .arg("-0")
+                .arg(pid.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+    }
+
     #[test]
     fn test_command_result_success() {
         let result = CommandResult {
@@ -682,5 +699,49 @@ mod tests {
         // This test just verifies the function runs without panicking
         // The actual programs may or may not be built
         let _programs = list_test_programs();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_run_command_reaps_spawned_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("traced-command.pid");
+        let script = tmp.path().join("slow-command.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut harness = E2ETestHarness::new("timeout_reaps_spawned_process")
+            .await
+            .unwrap()
+            .with_timeout(Duration::from_secs(1));
+        let result = harness.run_command(script.to_str().unwrap(), &[]).await;
+        harness.shutdown().await;
+        assert!(
+            result.as_ref().is_err_and(|err| err.to_string().contains("Command timed out")),
+            "expected run_command timeout, got {result:?}"
+        );
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("slow command should write pid before timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while process_exists(pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !process_exists(pid),
+            "timed out waiting for traced child process {pid} to be reaped"
+        );
     }
 }

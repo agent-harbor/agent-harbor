@@ -38,6 +38,9 @@ use tower_http::cors::CorsLayer;
 use tracing_subscriber::EnvFilter;
 
 const HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
+const RAW_MITM_NOTIFICATION_SUBSCRIBER_TIMEOUT_RECORDED: Duration = Duration::from_secs(15);
+const RAW_MITM_NOTIFICATION_SUBSCRIBER_TIMEOUT_STANDALONE: Duration = Duration::from_millis(500);
+const RAW_MITM_NOTIFICATION_SUBSCRIBER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Type alias for the optional expected event notification sender.
 /// When present, handlers will extract tool_use from LLM responses and
@@ -906,6 +909,23 @@ async fn run_raw_tls_mitm_launch(
     } else {
         None
     };
+    if let Some(tx) = notification_event_tx.as_ref() {
+        let subscriber_timeout = raw_mitm_notification_subscriber_timeout();
+        if wait_for_notification_subscriber(
+            tx,
+            subscriber_timeout,
+            RAW_MITM_NOTIFICATION_SUBSCRIBER_POLL_INTERVAL,
+        )
+        .await
+        {
+            tracing::info!("Notification socket subscriber connected before child launch");
+        } else {
+            tracing::warn!(
+                timeout_ms = subscriber_timeout.as_millis(),
+                "No notification socket subscriber connected before child launch; early LLM events may be dropped"
+            );
+        }
+    }
 
     // Track every per-connection MITM handler so we can drain them when the
     // child exits. Without this, the `event_tx.send(LlmRequest)` performed on
@@ -1500,6 +1520,34 @@ async fn write_capture_log(
     }
     file.flush().await?;
     Ok(())
+}
+
+fn raw_mitm_notification_subscriber_timeout() -> Duration {
+    if std::env::var_os("AH_CMDTRACE_SOCKET").is_some() {
+        RAW_MITM_NOTIFICATION_SUBSCRIBER_TIMEOUT_RECORDED
+    } else {
+        RAW_MITM_NOTIFICATION_SUBSCRIBER_TIMEOUT_STANDALONE
+    }
+}
+
+async fn wait_for_notification_subscriber(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    timeout_duration: Duration,
+    poll_interval: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout_duration;
+
+    loop {
+        if tx.receiver_count() > 0 {
+            return true;
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+
+        tokio::time::sleep(poll_interval).await;
+    }
 }
 
 fn resolve_command_trace_shim(
@@ -5184,6 +5232,37 @@ mod tests {
         let anthropic = routes.get("api.anthropic.com").expect("anthropic route");
         assert_eq!(anthropic.upstream_base_url, "https://api.anthropic.com");
         assert_eq!(anthropic.custom_backend_base_url, None);
+    }
+
+    #[tokio::test]
+    async fn wait_for_notification_subscriber_observes_existing_receiver() {
+        let (tx, _rx) = broadcast::channel(1);
+
+        assert!(
+            wait_for_notification_subscriber(
+                &tx,
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+            )
+            .await,
+            "existing subscribers must be detected before launching a child that can emit LLM events"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_notification_subscriber_times_out_without_receiver() {
+        let (tx, rx) = broadcast::channel::<ExpectedEventRequest>(1);
+        drop(rx);
+
+        assert!(
+            !wait_for_notification_subscriber(
+                &tx,
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+            )
+            .await,
+            "standalone proxy launches should not wait forever for an optional subscriber"
+        );
     }
 
     #[derive(Debug, Default)]

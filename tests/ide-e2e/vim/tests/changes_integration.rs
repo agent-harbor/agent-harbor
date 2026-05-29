@@ -173,7 +173,7 @@ print("AH_JSON_BEGIN")
 print(vim.json.encode(payload))
 print("AH_JSON_END")
 require("agent-harbor.daemon").stop_monitor()
-vim.cmd("quitall!")
+os.exit(0)
 "#,
             task_json = serde_json::to_string(&setup.branch_b.task_id)?,
             branch_json = serde_json::to_string(&setup.branch_b.branch_id)?,
