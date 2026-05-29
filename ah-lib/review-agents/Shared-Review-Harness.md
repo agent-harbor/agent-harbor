@@ -24,9 +24,15 @@ The invocation context will state whether this is a changed-code review with a d
    - If you find a confirmed issue, **use your tools to fix it**.
    - Implement the fix in the code.
    - Re-run verification/tests again to ensure the fix works and doesn't break existing functionality.
-4. **REPORT**:
+4. **COMMIT**:
+   - Before you write the JSON report, you MUST persist every change you made into a git commit in your isolated workspace.
+   - Run `git add` on each edited or newly-created path that you intend to list in `fixes_applied`, then run `git commit -m "review(<reviewer>): <one-line summary>"`. Substitute `<reviewer>` with the name of this review role (e.g. `security-injection`, `idioms`).
+   - If you made zero changes (a clean-pass verdict with an empty `fixes_applied`), you do not need to create a commit.
+   - The supervisor merges per-reviewer commits from each reviewer's branch into a single coordinator branch; a `fixes_applied` entry that is not present as a real commit on your branch will be rejected and you will be nudged to commit before re-writing the report.
+5. **REPORT**:
    - You MUST write your final report to the file specified in the prompt variable `${output_file}`.
    - The report MUST be valid JSON conforming to the schema below.
+   - Write the report ONLY after the fix-commit from step 4 exists in your workspace's `git log`.
 
 ## SAFETY & LIMITS
 

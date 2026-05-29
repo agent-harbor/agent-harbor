@@ -84,6 +84,8 @@ pub enum ReviewCommand {
     Cleanup(ReviewCleanupArgs),
     /// Sweep abandoned reviewer worktrees and branches from previous runs.
     CleanupOrphans(ReviewCleanupOrphansArgs),
+    /// Merge reviewer branches from a review run into `ah-review/<run-id>`.
+    Merge(ReviewMergeArgs),
 }
 
 /// Review a git diff, commit, branch, or revision range.
@@ -126,6 +128,19 @@ pub struct ReviewCleanupArgs {
     /// Print cleanup actions without running them.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+/// Merge reviewer branches from a review run into `ah-review/<run-id>`.
+///
+/// Re-runs the same coordinator merge step that `ah review codebase` /
+/// `ah review changes` runs at the end of a normal run. Useful when the
+/// previous run aborted before the merge ran, or when you want to retry
+/// the merge after fixing conflicts by hand.
+#[derive(Args, Clone, Debug)]
+pub struct ReviewMergeArgs {
+    /// Review run directory containing `parallel-reviewers.json`.
+    #[arg(value_name = "RUN_DIR")]
+    pub run_dir: PathBuf,
 }
 
 /// Sweep abandoned reviewer worktrees and branches from previous review runs.
@@ -333,6 +348,7 @@ impl ReviewArgs {
         match self.command {
             ReviewCommand::Cleanup(args) => cleanup_review_run(args).await,
             ReviewCommand::CleanupOrphans(args) => cleanup_review_orphans(args).await,
+            ReviewCommand::Merge(args) => merge_review_run(args).await,
             command => {
                 let invocation = ReviewInvocation::from(command);
                 invocation.run(ah_lib).await
@@ -535,19 +551,33 @@ impl ReviewInvocation {
             );
         }
 
-        // TODO Bonus: gate-then-nudge.
+        // Gate-then-nudge for schema validation: relaunch the reviewer with
+        // a follow-up prompt up to REVIEWER_NUDGE_BUDGET times when the
+        // report fails to read or fails the schema validator. After the
+        // budget is exhausted, surface an infrastructure-failure error.
         //
-        // Per `specs/Public/Long-Horizon-Task-Execution.md:1914-1916`, when
-        // the reviewer ends its turn without a valid JSON report we should
-        // call `run_reviewer_schema_gate` here with a `ReviewerGateDriver`
-        // that (a) re-reads `run.output_file` on each retry and (b) sends the
-        // nudge through `LocalTaskManager::send_prompt` (so it arrives on the
-        // agent's `SendPrompt` subscriber → ACP `session/prompt`). The unit
-        // tests `reviewer_gate_*` pin the budget arithmetic; the wiring is
-        // gated on the foreground-launcher gaining a long-lived ACP session
-        // for the reviewer instead of the current fire-and-kill wrapper
-        // script, which kills the reviewer process the moment the report
-        // file stabilizes and so has no agent left to nudge.
+        // `run_single_reviewer` runs in the caller's checkout (no isolated
+        // workspace), so we do not enforce the fix-without-commit guard
+        // here — see `run_prepared_reviewers_directly` /
+        // `wait_for_parallel_reviewers` for the workspace-isolated paths
+        // that do.
+        let mut driver = LocalReviewerGateDriver::new(
+            run.reviewer.clone(),
+            run.output_file.clone(),
+            run.prompt_file.clone(),
+            args.clone(),
+            repo_root.to_path_buf(),
+            self.common.reviewer_timeout_seconds,
+            None,
+        );
+        let outcome = run_reviewer_schema_gate(&run.output_file, &mut driver).await?;
+        if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
+            anyhow::bail!(
+                "{} reviewer exhausted nudge budget ({} retries) without producing a valid report: {last_error}",
+                run.reviewer,
+                REVIEWER_NUDGE_BUDGET
+            );
+        }
         let report = read_review_report(&run.output_file)
             .with_context(|| format!("{} reviewer did not produce a valid report", run.reviewer))?;
         validate_review_report(&run.reviewer, &report)?;
@@ -664,17 +694,69 @@ impl ReviewInvocation {
             }
         }
         .await;
+
+        // Coordinator merge step (spec
+        // `specs/Public/Long-Horizon-Task-Execution.md:1072`): for every
+        // reviewer plan with a `task_branch`, merge that branch into a
+        // single coordinator branch `ah-review/<run-id>` on the parent
+        // repo. A conflict stops the merge and leaves the branch in the
+        // MERGING state so the user can resolve it. Print the next steps
+        // either way.
+        //
+        // The merge runs even when `run_result` is `Err` because reviewer
+        // branches may still contain useful committed fixes the user wants
+        // to merge after diagnosing the failure. The merge result is
+        // surfaced as a *warning* on a failed run and as a *hard error*
+        // only when nothing else has failed.
+        let merge_result = merge_review_branches_from_plans(repo_root, run_dir, &plans).await;
+
+        // When the merge hit a conflict (or any merge failure), do NOT
+        // delete reviewer branches: the user needs them to resolve the
+        // conflict by hand. We force `keep_workspaces` for the cleanup
+        // call in that case so the per-reviewer worktrees + branches
+        // survive the failure. The unmerged reviewer commits would
+        // otherwise be unrecoverable.
+        let merge_failed = merge_result.is_err()
+            || matches!(&merge_result, Ok(ReviewMergeOutcome::Conflict { .. }));
+        let cleanup_keep_workspaces = self.common.keep_workspaces || merge_failed;
+
         let archive_result = archive_review_reports(&plans);
         let cleanup_result = cleanup_review_run_resources(
             &review_cleanup_targets_from_plans(&plans),
             repo_root,
             run_dir,
-            self.common.keep_workspaces,
+            cleanup_keep_workspaces,
             false,
         )
         .await;
 
         let mut final_error = run_result.err();
+        match &merge_result {
+            Ok(ReviewMergeOutcome::Success { .. } | ReviewMergeOutcome::NothingToMerge) => {}
+            Ok(ReviewMergeOutcome::Conflict {
+                branch, conflicts, ..
+            }) => {
+                let conflict_msg = format!(
+                    "coordinator merge into {branch} stopped on conflict ({} file(s)). \
+                     Resolve manually with `git -C {} status` and finish the merge.",
+                    conflicts.len(),
+                    repo_root.display()
+                );
+                if final_error.is_none() {
+                    final_error = Some(anyhow::anyhow!("{conflict_msg}"));
+                } else {
+                    tracing::warn!("{conflict_msg}");
+                }
+            }
+            Err(error) => {
+                let msg = format!("coordinator merge into ah-review/<run-id> failed: {error:#}");
+                if final_error.is_none() {
+                    final_error = Some(anyhow::anyhow!("{msg}"));
+                } else {
+                    tracing::warn!("{msg}");
+                }
+            }
+        }
         if let Err(error) = archive_result {
             if final_error.is_none() {
                 final_error = Some(error);
@@ -824,6 +906,9 @@ impl From<ReviewCommand> for ReviewInvocation {
             ReviewCommand::Cleanup(_) => unreachable!("cleanup is handled before ReviewInvocation"),
             ReviewCommand::CleanupOrphans(_) => {
                 unreachable!("cleanup-orphans is handled before ReviewInvocation")
+            }
+            ReviewCommand::Merge(_) => {
+                unreachable!("merge is handled before ReviewInvocation")
             }
         }
     }
@@ -1316,12 +1401,14 @@ async fn prepare_review_workspace(
     working_copy: WorkingCopyMode,
 ) -> anyhow::Result<PreparedReviewWorkspace> {
     if matches!(working_copy, WorkingCopyMode::InPlace) {
+        let base_commit = read_workspace_head(repo_root);
         return Ok(PreparedReviewWorkspace {
             exec_path: repo_root.to_path_buf(),
             cleanup_token: None,
             working_copy: WorkingCopyMode::InPlace.as_str().to_string(),
             provider: "none".to_string(),
             task_branch: None,
+            base_commit,
         });
     }
 
@@ -1367,13 +1454,32 @@ async fn prepare_review_workspace(
     // Tests" — every reviewer's `git diff HEAD` would silently include the
     // parent's pending edits, making reviewer-authored changes impossible to
     // attribute. The sync helper has been removed entirely.
+    let base_commit = read_workspace_head(&prepared.exec_path);
     Ok(PreparedReviewWorkspace {
         exec_path: prepared.exec_path,
         cleanup_token: prepared.cleanup_token,
         working_copy: prepared.working_copy,
         provider: prepared.provider,
         task_branch: prepared.task_branch,
+        base_commit,
     })
+}
+
+/// Read `git rev-parse HEAD` from a workspace, returning `None` if the call
+/// fails (not a git checkout, missing binary, etc.). Used to record the base
+/// commit a reviewer's branch will be diffed against.
+fn read_workspace_head(workspace: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let head = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if head.is_empty() { None } else { Some(head) }
 }
 
 fn build_review_multiplexer(
@@ -1502,13 +1608,42 @@ async fn wait_for_parallel_reviewers(
                 continue;
             }
 
-            // TODO Bonus: gate-then-nudge — replace these aggregating
-            // `failures.push` arms with a `run_reviewer_schema_gate` call
-            // once the parallel reviewer launcher exposes the reviewer's
-            // live ACP session id. See `run_single_reviewer` for the
-            // longer comment + spec citation. Until then we keep the
-            // current "first failure stops the reviewer" behavior so
-            // existing happy-path tests do not regress.
+            // Gate-then-nudge for the parallel/tmux path. The wrapper
+            // script has already killed the original reviewer process by
+            // the time we get here (it polls the report file and SIGTERMs
+            // the agent once the JSON stabilizes), but the driver below
+            // re-launches `ah <agent>` against the same workspace +
+            // prompt-file with the nudge text appended, which is the
+            // simpler scope-C strategy preferred over converting the
+            // reviewer to a long-lived ACP session.
+            let mut driver = LocalReviewerGateDriver::new(
+                plan.reviewer.clone(),
+                plan.output_file.clone(),
+                plan.prompt_file.clone(),
+                plan.args.clone(),
+                plan.workspace.exec_path.clone(),
+                reviewer_timeout_seconds,
+                plan.workspace.base_commit.clone(),
+            );
+            let outcome = match run_reviewer_schema_gate(&plan.output_file, &mut driver).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    failures.push(format!(
+                        "{} reviewer gate driver failed: {error:#}",
+                        plan.reviewer
+                    ));
+                    continue;
+                }
+            };
+            if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
+                failures.push(format!(
+                    "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
+                    plan.reviewer,
+                    REVIEWER_NUDGE_BUDGET,
+                    plan.output_file.display()
+                ));
+                continue;
+            }
             let report = match read_review_report(&plan.output_file) {
                 Ok(report) => report,
                 Err(error) => {
@@ -1521,6 +1656,18 @@ async fn wait_for_parallel_reviewers(
                 }
             };
             if let Err(error) = validate_review_report(&plan.reviewer, &report) {
+                failures.push(format!(
+                    "{} reviewer report rejected: {error}",
+                    plan.reviewer
+                ));
+                continue;
+            }
+            if let Err(error) = validate_workspace_has_commit_for_fixes(
+                &plan.reviewer,
+                &plan.workspace.exec_path,
+                plan.workspace.base_commit.as_deref(),
+                &report,
+            ) {
                 failures.push(format!(
                     "{} reviewer report rejected: {error}",
                     plan.reviewer
@@ -1603,13 +1750,31 @@ async fn run_prepared_reviewers_directly(
             );
         }
 
-        // TODO Bonus: gate-then-nudge — same as `run_single_reviewer`
-        // above. Once the foreground reviewer launcher carries an
-        // addressable session id, replace these `?`-bail paths with
-        // `run_reviewer_schema_gate(&plan.output_file, &mut driver).await?`
-        // so the reviewer gets up to `REVIEWER_NUDGE_BUDGET` retries
-        // before the run is marked an infrastructure failure (spec line
-        // 1916).
+        // Gate-then-nudge: relaunch the reviewer with a follow-up prompt
+        // up to REVIEWER_NUDGE_BUDGET times when (a) the report fails to
+        // read, (b) the report fails the schema validator, or (c) the
+        // reviewer reported fixes but never committed them. The driver
+        // reuses `plan.args` (the same `ah <agent>` invocation) so the
+        // relaunch sees the same `--no-sandbox` / `--home-isolation` /
+        // `--fs-snapshots` settings as the initial launch.
+        let mut driver = LocalReviewerGateDriver::new(
+            plan.reviewer.clone(),
+            plan.output_file.clone(),
+            plan.prompt_file.clone(),
+            plan.args.clone(),
+            plan.workspace.exec_path.clone(),
+            reviewer_timeout_seconds,
+            plan.workspace.base_commit.clone(),
+        );
+        let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
+        if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
+            anyhow::bail!(
+                "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
+                plan.reviewer,
+                REVIEWER_NUDGE_BUDGET,
+                plan.output_file.display()
+            );
+        }
         let report = read_review_report(&plan.output_file).with_context(|| {
             format!(
                 "{} reviewer did not produce a valid report at {}",
@@ -1618,6 +1783,12 @@ async fn run_prepared_reviewers_directly(
             )
         })?;
         validate_review_report(&plan.reviewer, &report)?;
+        validate_workspace_has_commit_for_fixes(
+            &plan.reviewer,
+            &plan.workspace.exec_path,
+            plan.workspace.base_commit.as_deref(),
+            &report,
+        )?;
         println!(
             "{} reviewer verdict: {} ({})",
             plan.reviewer,
@@ -1721,6 +1892,10 @@ struct ReviewWorkspaceCleanupTarget {
     cleanup_token: Option<String>,
     provider: Option<String>,
     task_branch: Option<String>,
+    /// Snapshot HEAD recorded at workspace-prepare time. Optional for
+    /// backward compatibility with manifests written before Issue C.
+    #[serde(default)]
+    base_commit: Option<String>,
 }
 
 fn review_cleanup_targets_from_plans(
@@ -1734,8 +1909,55 @@ fn review_cleanup_targets_from_plans(
             cleanup_token: plan.workspace.cleanup_token.clone(),
             provider: Some(plan.workspace.provider.clone()),
             task_branch: plan.workspace.task_branch.clone(),
+            base_commit: plan.workspace.base_commit.clone(),
         })
         .collect()
+}
+
+/// Implementation of `ah review merge <RUN_DIR>` — runs the same coordinator
+/// merge step as the end of `ah review codebase` / `ah review changes`, but
+/// against an existing run directory. Useful when the previous run aborted
+/// before the merge ran, or to retry after resolving conflicts.
+async fn merge_review_run(args: ReviewMergeArgs) -> anyhow::Result<()> {
+    let repo_root = git_repo_root()?;
+    let outcome = merge_review_branches_from_manifest(&repo_root, &args.run_dir).await?;
+    match outcome {
+        ReviewMergeOutcome::Success {
+            branch,
+            head_commit,
+            merged,
+        } => {
+            println!(
+                "Merged {} reviewer branch(es) into {branch}{}.",
+                merged.len(),
+                head_commit.as_deref().map(|c| format!(" (HEAD {c})")).unwrap_or_default()
+            );
+            Ok(())
+        }
+        ReviewMergeOutcome::NothingToMerge => {
+            println!(
+                "No reviewer branches recorded in {}; nothing to merge.",
+                args.run_dir.display()
+            );
+            Ok(())
+        }
+        ReviewMergeOutcome::Conflict {
+            branch,
+            merged,
+            conflicted_with,
+            conflicts,
+        } => {
+            anyhow::bail!(
+                "coordinator merge into {branch} stopped on conflict while merging {conflicted_with}: \
+                 {} file(s) conflicting, {} branch(es) already merged. \
+                 Resolve manually with `git -C {} status` then `git -C {} commit` to finish.",
+                conflicts.len(),
+                merged.len(),
+                repo_root.display(),
+                repo_root.display()
+            );
+        }
+    }
 }
 
 async fn cleanup_review_run(args: ReviewCleanupArgs) -> anyhow::Result<()> {
@@ -2350,6 +2572,306 @@ async fn cleanup_review_workspaces(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Coordinator merge step
+// (`specs/Public/Long-Horizon-Task-Execution.md:1072` — "the supervisor merges
+// fixes from review agents (resolving conflicts)").
+//
+// After every reviewer commits its work into its isolated workspace, the
+// coordinator creates a single merge branch `ah-review/<run-id>` on the
+// parent repo and merges each reviewer's branch into it with `git merge
+// --no-ff`. A conflict stops the merge and leaves the branch in the MERGING
+// state so the user can resolve it by hand; the rest of the reviewer
+// branches are NOT merged in that case.
+// ---------------------------------------------------------------------------
+
+/// Per-plan target consumed by the coordinator merge step.
+#[derive(Clone, Debug)]
+pub(crate) struct ReviewMergeBranch {
+    pub reviewer: String,
+    pub task_branch: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ReviewMergeOutcome {
+    /// Every reviewer branch was merged cleanly. The coordinator branch is
+    /// `branch` and its HEAD commit (if printed by `git rev-parse HEAD`) is
+    /// `head_commit`.
+    Success {
+        branch: String,
+        head_commit: Option<String>,
+        merged: Vec<String>,
+    },
+    /// No reviewer plan contributed a `task_branch` to merge (e.g. an
+    /// in-place review). The coordinator branch is not created.
+    NothingToMerge,
+    /// A `git merge --no-ff` stopped on a conflict. `branch` is the
+    /// coordinator branch, which is left in the MERGING state pointing at
+    /// the conflicting reviewer's tentative merge. The previously-merged
+    /// reviewers are listed in `merged`; the one that conflicted is in
+    /// `conflicted_with`.
+    Conflict {
+        branch: String,
+        merged: Vec<String>,
+        conflicted_with: String,
+        conflicts: Vec<String>,
+    },
+}
+
+/// Compute the coordinator branch name for a run dir.
+fn coordinator_branch_for_run(run_dir: &Path) -> String {
+    let id = run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("review");
+    format!("ah-review/{id}")
+}
+
+fn merge_targets_from_plans(plans: &[ParallelReviewerRun]) -> Vec<ReviewMergeBranch> {
+    plans
+        .iter()
+        .filter_map(|plan| {
+            plan.workspace.task_branch.clone().map(|branch| ReviewMergeBranch {
+                reviewer: plan.reviewer.clone(),
+                task_branch: branch,
+            })
+        })
+        .collect()
+}
+
+fn pick_merge_base_commit(plans: &[ParallelReviewerRun]) -> Option<String> {
+    plans.iter().find_map(|plan| plan.workspace.base_commit.clone())
+}
+
+async fn merge_review_branches_from_plans(
+    repo_root: &Path,
+    run_dir: &Path,
+    plans: &[ParallelReviewerRun],
+) -> anyhow::Result<ReviewMergeOutcome> {
+    let targets = merge_targets_from_plans(plans);
+    if targets.is_empty() {
+        return Ok(ReviewMergeOutcome::NothingToMerge);
+    }
+    let branch = coordinator_branch_for_run(run_dir);
+    let base = pick_merge_base_commit(plans).context(
+        "coordinator merge requires at least one reviewer plan to record a base commit; \
+         none was found in the manifest",
+    )?;
+    merge_review_branches(repo_root, &branch, &base, &targets).await
+}
+
+/// Drive the per-branch merge. `branch` is the coordinator merge branch
+/// (`ah-review/<run-id>`); `base` is the snapshot HEAD all reviewers
+/// branched from. Each branch in `targets` is merged in order with
+/// `git merge --no-ff`. On the first conflict, returns
+/// `ReviewMergeOutcome::Conflict` with the partial state preserved.
+async fn merge_review_branches(
+    repo_root: &Path,
+    branch: &str,
+    base: &str,
+    targets: &[ReviewMergeBranch],
+) -> anyhow::Result<ReviewMergeOutcome> {
+    // Refuse to operate when the merge would be unsafe: the parent repo
+    // must not be mid-rebase/merge already, and we must be allowed to
+    // create or reset `branch`. We use `git switch -C` to (re)create the
+    // branch at `base`; if that fails we surface the error to the caller.
+    let switch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["switch", "-C", branch, base])
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run git switch -C {branch} {base} in {}",
+                repo_root.display()
+            )
+        })?;
+    if !switch.status.success() {
+        anyhow::bail!(
+            "git switch -C {branch} {base} failed: {}",
+            String::from_utf8_lossy(&switch.stderr).trim()
+        );
+    }
+
+    let mut merged: Vec<String> = Vec::new();
+    for target in targets {
+        // `git merge --no-ff` records a merge commit even when fast-forward
+        // would be possible; we want every reviewer's contribution visible
+        // as a distinct merge in `git log` so the user can audit it.
+        let merge = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args([
+                "merge",
+                "--no-ff",
+                "-m",
+                &format!("review: merge {} into coordinator", target.reviewer),
+                &target.task_branch,
+            ])
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to run git merge --no-ff {} into {branch}",
+                    target.task_branch
+                )
+            })?;
+        if merge.status.success() {
+            merged.push(target.task_branch.clone());
+            continue;
+        }
+
+        // Merge failed. The dominant failure mode is a conflict; detect
+        // that by checking for unmerged paths via `git diff --name-only
+        // --diff-filter=U`. If we don't see conflicts the merge failed
+        // for some other reason (e.g. branch missing), abort the merge
+        // and surface the error.
+        let unmerged_output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["diff", "--name-only", "--diff-filter=U"])
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to detect conflicts after git merge {} failed",
+                    target.task_branch
+                )
+            })?;
+        let conflicts: Vec<String> = String::from_utf8_lossy(&unmerged_output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+
+        if conflicts.is_empty() {
+            // Not a conflict — surface the underlying error.
+            let stderr = String::from_utf8_lossy(&merge.stderr);
+            // Abort whatever partial merge state git left behind so the
+            // repo is usable again.
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .args(["merge", "--abort"])
+                .output();
+            anyhow::bail!(
+                "git merge --no-ff {} into {branch} failed (not a conflict): {}",
+                target.task_branch,
+                stderr.trim()
+            );
+        }
+
+        // Make the conflict actionable. Per the user's request we do NOT
+        // run `git merge --abort` here — the merge stays in the MERGING
+        // state so the user can resolve it.
+        println!(
+            "\n--- Coordinator merge conflict ---\n\
+             Branch: {branch}\n\
+             Reviewer: {} (branch {})\n\
+             Conflicting paths ({}):",
+            target.reviewer,
+            target.task_branch,
+            conflicts.len()
+        );
+        for path in &conflicts {
+            println!("  {path}");
+        }
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["status"])
+            .output();
+        if let Ok(status) = status {
+            println!(
+                "\n--- git -C {} status ---\n{}",
+                repo_root.display(),
+                String::from_utf8_lossy(&status.stdout)
+            );
+        }
+        println!(
+            "\nResolve the conflict in {}, then `git -C {} commit` to finish the merge \
+             and switch back to your branch with `git -C {} switch <your-branch> && \
+             git -C {} merge {branch}`.",
+            repo_root.display(),
+            repo_root.display(),
+            repo_root.display(),
+            repo_root.display(),
+        );
+
+        return Ok(ReviewMergeOutcome::Conflict {
+            branch: branch.to_string(),
+            merged,
+            conflicted_with: target.task_branch.clone(),
+            conflicts,
+        });
+    }
+
+    let head_commit = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .and_then(|out| {
+            if out.status.success() {
+                Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                None
+            }
+        });
+    if let Some(commit) = head_commit.as_deref() {
+        println!(
+            "Coordinator branch {branch} now at {commit}. Next step: `git -C {} switch <your-branch> && git -C {} merge {branch}`.",
+            repo_root.display(),
+            repo_root.display()
+        );
+    } else {
+        println!(
+            "Coordinator branch {branch} created. Next step: `git -C {} switch <your-branch> && git -C {} merge {branch}`.",
+            repo_root.display(),
+            repo_root.display()
+        );
+    }
+
+    Ok(ReviewMergeOutcome::Success {
+        branch: branch.to_string(),
+        head_commit,
+        merged,
+    })
+}
+
+/// Manifest-driven merge: read `parallel-reviewers.json` under `run_dir` and
+/// merge every reviewer's `task_branch` into `ah-review/<run-id>`. Used by
+/// `ah review merge <RUN_DIR>` and the standalone re-run path.
+async fn merge_review_branches_from_manifest(
+    repo_root: &Path,
+    run_dir: &Path,
+) -> anyhow::Result<ReviewMergeOutcome> {
+    let manifest_path = run_dir.join("parallel-reviewers.json");
+    let content = fs::read_to_string(&manifest_path)
+        .with_context(|| format!("failed to read review manifest {}", manifest_path.display()))?;
+    let targets: Vec<ReviewWorkspaceCleanupTarget> =
+        serde_json::from_str(&content).with_context(|| {
+            format!(
+                "failed to parse review manifest {}",
+                manifest_path.display()
+            )
+        })?;
+    let merge_targets: Vec<ReviewMergeBranch> = targets
+        .iter()
+        .filter_map(|target| {
+            target.task_branch.clone().map(|branch| ReviewMergeBranch {
+                reviewer: target.reviewer.clone(),
+                task_branch: branch,
+            })
+        })
+        .collect();
+    if merge_targets.is_empty() {
+        return Ok(ReviewMergeOutcome::NothingToMerge);
+    }
+    let base = targets.iter().find_map(|target| target.base_commit.clone()).context(
+        "coordinator merge requires at least one manifest entry to record a base commit",
+    )?;
+    let branch = coordinator_branch_for_run(run_dir);
+    merge_review_branches(repo_root, &branch, &base, &merge_targets).await
+}
+
 fn build_review_shell_command(
     args: &[String],
     cwd: &Path,
@@ -2440,6 +2962,7 @@ fn write_parallel_manifest(run_dir: &Path, plans: &[ParallelReviewerRun]) -> any
                 "workingCopy": plan.workspace.working_copy,
                 "provider": plan.workspace.provider,
                 "taskBranch": plan.workspace.task_branch,
+                "baseCommit": plan.workspace.base_commit,
                 "promptFile": plan.prompt_file,
                 "promptArchiveFile": plan.archived_prompt_file,
                 "reportFile": plan.output_file,
@@ -2723,6 +3246,11 @@ struct PreparedReviewWorkspace {
     working_copy: String,
     provider: String,
     task_branch: Option<String>,
+    /// The git commit at HEAD when the workspace was prepared. Used by the
+    /// fix-without-commit guard (`validate_workspace_has_commit_for_fixes`)
+    /// and by the coordinator merge step to know which range to consider
+    /// "the reviewer's commits". Empty when no provider was available.
+    base_commit: Option<String>,
 }
 
 #[derive(Debug)]
@@ -2768,6 +3296,88 @@ fn validate_review_report(reviewer: &str, report: &ReviewReport) -> anyhow::Resu
         validate_security_review_report(report)?;
     }
     Ok(())
+}
+
+/// Fix-without-commit guard: if `fixes_applied` claims any path edits, the
+/// reviewer's workspace MUST have at least one commit beyond the recorded
+/// `base_commit`. Per `specs/Public/Long-Horizon-Task-Execution.md:1072`, the
+/// supervisor merges fixes from reviewer branches; if the reviewer wrote a
+/// report claiming fixes but never committed them, the merge would lose every
+/// edit and the user would have no idea.
+///
+/// `base_commit` is the snapshot HEAD recorded at workspace-prepare time
+/// (see `read_workspace_head`). When it is `None` we cannot enforce the
+/// guard (no git provider, or the prepare step failed to record the commit)
+/// — fall back to a no-op so non-git working-copy modes (e.g. agentfs CoW
+/// without an attached git branch) keep working.
+///
+/// Returns `Ok(())` when:
+///   - `fixes_applied` is empty, OR
+///   - `base_commit` is `None`, OR
+///   - the workspace has at least one commit in `<base>..HEAD`.
+///
+/// Returns an error whose message names the missing commit and the
+/// workspace path when the gate triggers.
+fn validate_workspace_has_commit_for_fixes(
+    reviewer: &str,
+    workspace: &Path,
+    base_commit: Option<&str>,
+    report: &ReviewReport,
+) -> anyhow::Result<()> {
+    if report.fixes_applied.is_empty() {
+        return Ok(());
+    }
+    let Some(base) = base_commit else {
+        return Ok(());
+    };
+    let range = format!("{base}..HEAD");
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["log", "--pretty=%H", &range])
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run git log {range} in reviewer workspace {}",
+                workspace.display()
+            )
+        })?;
+    if !output.status.success() {
+        // If git log fails (e.g. the base commit is unknown in this
+        // workspace), surface that as a hard error: we cannot prove the
+        // reviewer committed anything and silently passing would defeat
+        // the purpose of the gate.
+        anyhow::bail!(
+            "{reviewer} reviewer workspace at {} could not be diffed against base {base}: {}",
+            workspace.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let has_commits = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| !line.trim().is_empty());
+    if has_commits {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{reviewer} reviewer reported {} fix(es) in fixes_applied but the workspace at {} has no commits beyond base {base}. \
+         The reviewer must `git add` + `git commit -m \"review({reviewer}): <summary>\"` BEFORE writing the JSON report so the supervisor can merge the fix.",
+        report.fixes_applied.len(),
+        workspace.display(),
+    );
+}
+
+/// Build a follow-up prompt the orchestrator sends back to the reviewer when
+/// `validate_workspace_has_commit_for_fixes` rejects its first report. This is
+/// the spec-style nudge for the fix-without-commit case (distinct from the
+/// schema-validation nudge in `format_reviewer_nudge`).
+#[allow(dead_code)]
+fn format_fix_without_commit_nudge(reviewer: &str, workspace: &Path) -> String {
+    format!(
+        "System Error: The fixes you describe in `fixes_applied` are not present as a git commit in your workspace ({}). \
+         Stage them and run `git commit -m 'review({reviewer}): <summary>'` before re-writing the report.",
+        workspace.display(),
+    )
 }
 
 fn is_security_reviewer(reviewer: &str) -> bool {
@@ -2975,6 +3585,158 @@ pub(crate) async fn run_reviewer_schema_gate(
         }
     }
     Ok(ReviewerGateOutcome::InfrastructureFailure { last_error })
+}
+
+/// Production `ReviewerGateDriver` that relaunches `ah <agent>` with the
+/// original prompt file augmented by a follow-up nudge prompt. This is the
+/// simpler-scope strategy preferred for Issue C: instead of converting the
+/// reviewer launcher to a long-lived ACP session, we re-run the same
+/// foreground launcher with the same args and a temp prompt file whose body
+/// is `<original_prompt>\n\n---\n\n<nudge>` so the reviewer sees both the
+/// original instructions and the System Error follow-up.
+///
+/// The driver also enforces the **fix-without-commit** guard in
+/// `read_and_validate`: a report that lists `fixes_applied` but whose
+/// workspace HEAD equals the recorded `base_commit` is rejected with an
+/// error message that names the specific follow-up the reviewer must
+/// perform. The gate then nudges the reviewer with that message.
+pub(crate) struct LocalReviewerGateDriver {
+    reviewer: String,
+    output_file: PathBuf,
+    original_prompt_file: PathBuf,
+    launcher_args: Vec<String>,
+    cwd: PathBuf,
+    reviewer_timeout_seconds: u64,
+    base_commit: Option<String>,
+    /// Nudges sent so far; the count is used to disambiguate the temporary
+    /// nudge prompt files written for each retry so we don't trample the
+    /// previous turn's prompt while it is still being read.
+    nudge_count: usize,
+}
+
+impl LocalReviewerGateDriver {
+    pub(crate) fn new(
+        reviewer: String,
+        output_file: PathBuf,
+        original_prompt_file: PathBuf,
+        launcher_args: Vec<String>,
+        cwd: PathBuf,
+        reviewer_timeout_seconds: u64,
+        base_commit: Option<String>,
+    ) -> Self {
+        Self {
+            reviewer,
+            output_file,
+            original_prompt_file,
+            launcher_args,
+            cwd,
+            reviewer_timeout_seconds,
+            base_commit,
+            nudge_count: 0,
+        }
+    }
+
+    /// Replace the `--prompt-file <path>` argument in `launcher_args` with
+    /// `replacement`. Returns the rewritten args, leaving the original
+    /// untouched so each retry can target a fresh nudge prompt file.
+    fn args_with_prompt_file(&self, replacement: &Path) -> Vec<String> {
+        let mut out = self.launcher_args.clone();
+        for idx in 0..out.len() {
+            if out[idx] == "--prompt-file" && idx + 1 < out.len() {
+                out[idx + 1] = replacement.display().to_string();
+                return out;
+            }
+        }
+        // No `--prompt-file` was present (shouldn't happen for review
+        // launches, but be defensive): append one.
+        out.push("--prompt-file".to_string());
+        out.push(replacement.display().to_string());
+        out
+    }
+}
+
+#[async_trait::async_trait]
+impl ReviewerGateDriver for LocalReviewerGateDriver {
+    async fn read_and_validate(&mut self) -> Result<ReviewReport, String> {
+        let report = match read_review_report(&self.output_file) {
+            Ok(report) => report,
+            Err(err) => return Err(format!("{err:#}")),
+        };
+        if let Err(err) = validate_review_report(&self.reviewer, &report) {
+            return Err(format!("{err:#}"));
+        }
+        if let Err(err) = validate_workspace_has_commit_for_fixes(
+            &self.reviewer,
+            &self.cwd,
+            self.base_commit.as_deref(),
+            &report,
+        ) {
+            return Err(format!("{err:#}"));
+        }
+        Ok(report)
+    }
+
+    async fn nudge_and_await_next_turn(&mut self, nudge: &str) -> anyhow::Result<()> {
+        self.nudge_count += 1;
+        // Build a follow-up prompt file alongside the original so the
+        // reviewer sees the same instructions plus the System Error
+        // message. We write into the prompt file's parent directory to
+        // keep the file inside the workspace the agent has access to.
+        let parent = self
+            .original_prompt_file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        fs::create_dir_all(&parent)
+            .with_context(|| format!("failed to create nudge prompt dir {}", parent.display()))?;
+        let nudge_path = parent.join(format!(
+            "{}.nudge-{}.prompt.md",
+            self.reviewer, self.nudge_count
+        ));
+        let original_body = fs::read_to_string(&self.original_prompt_file).with_context(|| {
+            format!(
+                "failed to re-read original prompt {} for nudge",
+                self.original_prompt_file.display()
+            )
+        })?;
+        let body = format!(
+            "{original}\n\n---\n\n# SYSTEM FOLLOW-UP (attempt #{n})\n\n{nudge}\n",
+            original = original_body,
+            n = self.nudge_count,
+        );
+        fs::write(&nudge_path, body)
+            .with_context(|| format!("failed to write nudge prompt {}", nudge_path.display()))?;
+
+        let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
+        let args = self.args_with_prompt_file(&nudge_path);
+        println!(
+            "\n--- {} reviewer follow-up (attempt {}) ---",
+            self.reviewer, self.nudge_count
+        );
+        println!("{}", format_command_for_display(&args));
+
+        let mut command = Command::new(executable);
+        command
+            .args(&args)
+            .current_dir(&self.cwd)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        let status = run_reviewer_process_with_timeout(
+            &mut command,
+            self.reviewer_timeout_seconds,
+            &self.reviewer,
+        )
+        .await?;
+        if !status.success() {
+            anyhow::bail!(
+                "{} reviewer follow-up exited with status {}",
+                self.reviewer,
+                status.display_code()
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3462,6 +4224,7 @@ mod tests {
                     working_copy: "worktree".to_string(),
                     provider: "git".to_string(),
                     task_branch: None,
+                    base_commit: None,
                 },
                 prompt_file: workspace_run_dir.join("prompts/x.prompt.md"),
                 archived_prompt_file: run_dir.path().join("prompts/x.prompt.md"),
@@ -3511,6 +4274,7 @@ mod tests {
                 working_copy: "worktree".to_string(),
                 provider: "git".to_string(),
                 task_branch: Some("ah-review-security-12345678".to_string()),
+                base_commit: Some("deadbeefcafe1234".to_string()),
             },
             prompt_file: workspace_path.join("target/ah-review/run/prompts/security.prompt.md"),
             archived_prompt_file: run_dir.path().join("prompts/security.prompt.md"),
@@ -3701,6 +4465,7 @@ mod tests {
                     working_copy: "worktree".to_string(),
                     provider: "git".to_string(),
                     task_branch: None,
+                    base_commit: None,
                 },
                 prompt_file: dir.join(format!("{reviewer}.prompt.md")),
                 archived_prompt_file: dir.join(format!("{reviewer}.archived.prompt.md")),
@@ -3730,7 +4495,16 @@ mod tests {
             .await
             .expect_err("reviewer failures should be aggregated");
         let message = error.to_string();
-        assert!(message.contains("security-invalid reviewer did not produce a valid report"));
+        // After the gate-then-nudge wiring, an invalid JSON report goes
+        // through the relaunch driver and either ends with an
+        // infrastructure failure (budget exhausted) or a driver-launch
+        // error (the relaunch could not spawn `ah` in the test harness).
+        // Either way the message must name the reviewer so the user can
+        // act on it.
+        assert!(
+            message.contains("security-invalid"),
+            "aggregated error must mention the invalid-report reviewer: {message}"
+        );
         assert!(message.contains("security-fail reviewer failed: 1 blocking issue"));
     }
 
@@ -3745,6 +4519,7 @@ mod tests {
                 working_copy: "worktree".to_string(),
                 provider: "git".to_string(),
                 task_branch: None,
+                base_commit: None,
             },
             prompt_file: dir.path().join("security-hung.prompt.md"),
             archived_prompt_file: dir.path().join("security-hung.archived.prompt.md"),
@@ -3774,6 +4549,7 @@ mod tests {
             cleanup_token: None,
             provider: Some("git".to_string()),
             task_branch: Some("ah-review-security-auth-missing".to_string()),
+            base_commit: None,
         };
 
         cleanup_review_workspaces(&[target], Path::new("."), false, false)
@@ -4320,5 +5096,365 @@ mod tests {
         };
 
         validate_review_report("idioms", &report).expect("non-security report");
+    }
+
+    // ----- Piece 1: fix-without-commit guard --------------------------
+    //
+    // `specs/Public/Long-Horizon-Task-Execution.md:1072` says the
+    // supervisor merges fixes from review agents. If a reviewer claims
+    // `fixes_applied` entries but never commits them, the merge cannot
+    // see those edits — they would be lost. The guard
+    // `validate_workspace_has_commit_for_fixes` rejects that case so the
+    // gate can nudge the reviewer to commit before re-writing the
+    // report.
+
+    /// Helper: initialize a tiny git repo with one commit and return its
+    /// HEAD sha.
+    fn init_one_commit_repo(repo: &Path) -> String {
+        fs::create_dir_all(repo).expect("repo dir");
+        run_git_sync(repo, &["init", "-q", "-b", "main"]);
+        run_git_sync(
+            repo,
+            &["config", "user.email", "fix-without-commit@example.invalid"],
+        );
+        run_git_sync(repo, &["config", "user.name", "Fix Without Commit"]);
+        fs::write(repo.join("tracked.txt"), "base\n").expect("write base");
+        run_git_sync(repo, &["add", "tracked.txt"]);
+        run_git_sync(repo, &["commit", "-qm", "initial"]);
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo)
+            .output()
+            .expect("rev-parse");
+        assert!(head.status.success());
+        String::from_utf8_lossy(&head.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn fix_without_commit_guard_rejects_uncommitted_fixes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let base = init_one_commit_repo(&repo);
+
+        // Simulate a reviewer that touched tracked.txt but did NOT
+        // commit. fixes_applied claims an edit; HEAD is still `base`.
+        fs::write(repo.join("tracked.txt"), "reviewer-edit\n").expect("dirty edit");
+        let report = ReviewReport {
+            summary: Some("fixed".to_string()),
+            fixes_applied: vec![serde_json::json!({
+                "path": "tracked.txt",
+                "description": "Tightened the guard",
+                "verification": "Added regression test guard_blocks_attack and ran `cargo test`."
+            })],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+
+        let error =
+            validate_workspace_has_commit_for_fixes("security-auth", &repo, Some(&base), &report)
+                .expect_err("uncommitted fix must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("no commits beyond base"),
+            "error must mention the missing commit: {message}"
+        );
+        assert!(
+            message.contains("security-auth"),
+            "error must name the reviewer: {message}"
+        );
+        assert!(
+            message.contains(&base[..7]) || message.contains(&base),
+            "error must cite the base sha: {message}"
+        );
+    }
+
+    #[test]
+    fn fix_without_commit_guard_accepts_committed_fixes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let base = init_one_commit_repo(&repo);
+
+        // Reviewer commits its edit.
+        fs::write(repo.join("tracked.txt"), "reviewer-edit\n").expect("edit");
+        run_git_sync(&repo, &["add", "tracked.txt"]);
+        run_git_sync(
+            &repo,
+            &["commit", "-qm", "review(security-auth): tighten the guard"],
+        );
+
+        let report = ReviewReport {
+            summary: Some("fixed".to_string()),
+            fixes_applied: vec![serde_json::json!({
+                "path": "tracked.txt",
+                "description": "Tightened the guard",
+                "verification": "Automated regression test"
+            })],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+
+        validate_workspace_has_commit_for_fixes("security-auth", &repo, Some(&base), &report)
+            .expect("committed fix must pass the guard");
+    }
+
+    #[test]
+    fn fix_without_commit_guard_allows_clean_pass_with_no_fixes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let base = init_one_commit_repo(&repo);
+
+        let report = ReviewReport {
+            summary: Some("nothing to fix".to_string()),
+            fixes_applied: vec![],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+
+        validate_workspace_has_commit_for_fixes("idioms", &repo, Some(&base), &report)
+            .expect("empty fixes_applied must pass");
+    }
+
+    #[test]
+    fn fix_without_commit_guard_is_skipped_when_no_base_recorded() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let _base = init_one_commit_repo(&repo);
+
+        let report = ReviewReport {
+            summary: Some("fixed".to_string()),
+            fixes_applied: vec![serde_json::json!({
+                "path": "tracked.txt",
+                "description": "x",
+                "verification": "Automated regression test"
+            })],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+
+        // No base => no enforcement (e.g. in-place mode or non-git
+        // provider). Tests of validate_review_report cover this too but
+        // this is the direct invariant.
+        validate_workspace_has_commit_for_fixes("idioms", &repo, None, &report)
+            .expect("None base means the guard is a no-op");
+    }
+
+    #[test]
+    fn format_fix_without_commit_nudge_names_reviewer_and_workspace() {
+        let nudge = format_fix_without_commit_nudge("security-injection", Path::new("/tmp/ws"));
+        assert!(nudge.contains("security-injection"));
+        assert!(nudge.contains("/tmp/ws"));
+        assert!(nudge.contains("git commit"));
+        assert!(nudge.contains("System Error"));
+    }
+
+    // ----- Piece 2: coordinator merge step ----------------------------
+    //
+    // `specs/Public/Long-Horizon-Task-Execution.md:1072`: "the supervisor
+    // merges fixes from review agents (resolving conflicts)". The
+    // coordinator creates a single `ah-review/<run-id>` branch from the
+    // snapshot HEAD and merges each reviewer's `task_branch` into it.
+    // Conflicts stop the merge and leave the branch in MERGING state.
+
+    fn create_reviewer_branch(repo: &Path, base: &str, branch: &str, path: &str, body: &str) {
+        run_git_sync(repo, &["switch", "-C", branch, base]);
+        fs::write(repo.join(path), body).expect("write reviewer file");
+        run_git_sync(repo, &["add", path]);
+        run_git_sync(
+            repo,
+            &["commit", "-qm", &format!("review({branch}): edit {path}")],
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_review_branches_succeeds_for_non_overlapping_edits() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let base = init_one_commit_repo(&repo);
+
+        create_reviewer_branch(&repo, &base, "ah-review-a-001", "fix-a.txt", "alpha\n");
+        create_reviewer_branch(&repo, &base, "ah-review-b-002", "fix-b.txt", "beta\n");
+        create_reviewer_branch(&repo, &base, "ah-review-c-003", "fix-c.txt", "gamma\n");
+
+        // Park the repo back on main so the coordinator branch is the
+        // only thing checked out post-merge.
+        run_git_sync(&repo, &["switch", "main"]);
+
+        let targets = vec![
+            ReviewMergeBranch {
+                reviewer: "a".to_string(),
+                task_branch: "ah-review-a-001".to_string(),
+            },
+            ReviewMergeBranch {
+                reviewer: "b".to_string(),
+                task_branch: "ah-review-b-002".to_string(),
+            },
+            ReviewMergeBranch {
+                reviewer: "c".to_string(),
+                task_branch: "ah-review-c-003".to_string(),
+            },
+        ];
+
+        let outcome = merge_review_branches(&repo, "ah-review/run-XYZ", &base, &targets)
+            .await
+            .expect("merge must succeed for non-overlapping edits");
+
+        match outcome {
+            ReviewMergeOutcome::Success {
+                branch,
+                head_commit,
+                merged,
+            } => {
+                assert_eq!(branch, "ah-review/run-XYZ");
+                assert!(head_commit.is_some(), "head_commit must be recorded");
+                assert_eq!(merged.len(), 3);
+            }
+            other => panic!("expected Success, got {other:?}"),
+        }
+
+        // Every reviewer branch tip must be an ancestor of the
+        // coordinator branch HEAD.
+        for branch in ["ah-review-a-001", "ah-review-b-002", "ah-review-c-003"] {
+            let is_ancestor = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["merge-base", "--is-ancestor", branch, "ah-review/run-XYZ"])
+                .status()
+                .expect("merge-base --is-ancestor");
+            assert!(
+                is_ancestor.success(),
+                "branch {branch} must be an ancestor of ah-review/run-XYZ"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_review_branches_stops_and_preserves_state_on_conflict() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let base = init_one_commit_repo(&repo);
+
+        // Two reviewers edit the SAME file → guaranteed conflict on the
+        // second merge.
+        create_reviewer_branch(&repo, &base, "ah-review-x-001", "tracked.txt", "x-edit\n");
+        create_reviewer_branch(&repo, &base, "ah-review-y-002", "tracked.txt", "y-edit\n");
+        run_git_sync(&repo, &["switch", "main"]);
+
+        let targets = vec![
+            ReviewMergeBranch {
+                reviewer: "x".to_string(),
+                task_branch: "ah-review-x-001".to_string(),
+            },
+            ReviewMergeBranch {
+                reviewer: "y".to_string(),
+                task_branch: "ah-review-y-002".to_string(),
+            },
+        ];
+
+        let outcome = merge_review_branches(&repo, "ah-review/run-CONFLICT", &base, &targets)
+            .await
+            .expect("the function returns Ok(Conflict) on a real conflict");
+
+        match outcome {
+            ReviewMergeOutcome::Conflict {
+                branch,
+                merged,
+                conflicted_with,
+                conflicts,
+            } => {
+                assert_eq!(branch, "ah-review/run-CONFLICT");
+                assert_eq!(merged, vec!["ah-review-x-001".to_string()]);
+                assert_eq!(conflicted_with, "ah-review-y-002");
+                assert!(
+                    conflicts.iter().any(|p| p == "tracked.txt"),
+                    "tracked.txt must appear in the conflict list: {conflicts:?}"
+                );
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        // Repo must still be on the coordinator branch and in MERGING
+        // state — the user resolves by hand.
+        let branch = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .expect("rev-parse abbrev-ref");
+        assert!(branch.status.success());
+        let current = String::from_utf8_lossy(&branch.stdout).trim().to_string();
+        assert_eq!(current, "ah-review/run-CONFLICT");
+
+        let merge_head = repo.join(".git/MERGE_HEAD");
+        assert!(
+            merge_head.exists(),
+            ".git/MERGE_HEAD must exist (partial merge preserved): looked at {}",
+            merge_head.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_review_branches_from_manifest_reads_run_dir() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let base = init_one_commit_repo(&repo);
+        create_reviewer_branch(&repo, &base, "ah-review-m-001", "fix-m.txt", "manifest\n");
+        run_git_sync(&repo, &["switch", "main"]);
+
+        let run_dir = temp.path().join("run-MAN");
+        fs::create_dir_all(&run_dir).expect("run dir");
+        let manifest = serde_json::json!([
+            {
+                "reviewer": "m",
+                "workspace": repo,
+                "cleanupToken": null,
+                "workingCopy": "worktree",
+                "provider": "git",
+                "taskBranch": "ah-review-m-001",
+                "baseCommit": base,
+                "promptFile": run_dir.join("m.prompt.md"),
+                "promptArchiveFile": run_dir.join("m.prompt.md"),
+                "reportFile": run_dir.join("m.json"),
+                "reportArchiveFile": run_dir.join("m.json"),
+                "statusFile": run_dir.join("m.status"),
+            }
+        ]);
+        fs::write(
+            run_dir.join("parallel-reviewers.json"),
+            serde_json::to_string_pretty(&manifest).expect("manifest"),
+        )
+        .expect("write manifest");
+
+        let outcome = merge_review_branches_from_manifest(&repo, &run_dir)
+            .await
+            .expect("manifest merge must succeed");
+        match outcome {
+            ReviewMergeOutcome::Success { branch, merged, .. } => {
+                assert_eq!(branch, "ah-review/run-MAN");
+                assert_eq!(merged, vec!["ah-review-m-001".to_string()]);
+            }
+            other => panic!("expected Success, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_review_branches_is_noop_when_no_task_branches_recorded() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let _base = init_one_commit_repo(&repo);
+
+        let outcome = merge_review_branches(&repo, "ah-review/empty", &_base, &[])
+            .await
+            .expect("empty target list must not error");
+        // The function with no targets just creates the branch — but we
+        // expose the no-target signal at the manifest layer. Here we
+        // verify it succeeds with merged=empty.
+        match outcome {
+            ReviewMergeOutcome::Success { merged, .. } => assert!(merged.is_empty()),
+            other => panic!("expected Success with empty merged list, got {other:?}"),
+        }
     }
 }
