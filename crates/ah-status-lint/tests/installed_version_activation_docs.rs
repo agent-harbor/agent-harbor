@@ -844,6 +844,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "prepare-incus-apk-package-base.sh",
             "test-incus-native-linux-apk-upgrade:",
             "run-incus-apk-upgrade-test.sh",
+            "test-incus-native-linux-apk-rollback-upgrade:",
+            "run-incus-apk-rollback-upgrade-test.sh",
         ],
         &log,
     );
@@ -1836,6 +1838,88 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         log.failure_hint()
     );
 
+    let incus_apk_rollback = m6_verifications
+        .get("incus_native_linux_apk_rollback_upgrade_preserves_old_generation")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Incus APK/apk before-adoption rollback workload separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        incus_apk_rollback.status,
+        "completed",
+        "Incus APK/apk rollback workload proof must be marked completed after the real Incus target passed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-incus-native-linux-apk-rollback-upgrade`",
+        "`tests/native-linux-package-upgrade/Incus-APK-Rollback-Upgrade-Test-Design.md`",
+        "`test-incus-apk-package-base`",
+        "`ah-incus-apk-clone-*`",
+        "`ahapk*`",
+        "real N/N+1 nFPM `agent-harbor-fs` and `agent-harbor-cli` `.apk` packages",
+        "`guest-apk-rollback-upgrade-driver.sh`",
+        "real `apk add --allow-untrusted`",
+        "apk strips `AH_DAEMON_UPGRADE_FAULT=before-adoption`",
+        "stale dead-pid runner live reference",
+        "old `ah agent record` runner survives the failed `apk add`",
+        "current metadata remains on N",
+        "post-failure runner uses N",
+        "`apk fix --reinstall`",
+        "N+1 activation and daemon handoff after repair",
+        "new runner uses N+1",
+        "cleanup refuses live old runners",
+        "succeeds after they exit",
+        "`target/test-logs/incus-native-linux-apk-rollback-upgrade/",
+        "`status=passed`",
+        "`package_manager_apk=true`",
+        "`rollback_fault_mode=stale-runner-live-reference`",
+        "`old_runner_survived=true`",
+        "`daemon_remains_on_n=true`",
+        "`daemon_pid_unchanged_after_fault=true`",
+        "`stale_runner_live_reference_created=true`",
+        "`stale_runner_live_reference_cleared_before_repair=true`",
+        "`apk_scriptlet_preserved_ah_daemon_upgrade_fault=false`",
+        "`apk_recorded_n_plus_one_after_fault=true`",
+        "`post_failure_runner_on_n=true`",
+        "`repair_activated_n_plus_one=true`",
+        "`new_runner_on_n_plus_one=true`",
+        "`cleanup_refused_live_old_runner=true`",
+        "`cleanup_removed_old_after_runner_exit=true`",
+        "`guest_assertions_passed=true`",
+        "`scriptlet_failure_evidence_recorded=true`",
+        "`real_nfpm_apk_packages_built=true`",
+        "`no_simulator_shortcuts=true`",
+        "`clone_deleted_before_success=true`",
+        "`generated_base_deleted_or_external=true`",
+        "`generated_network_deleted_or_external=true`",
+        "the Incus APK post-takeover rollback proof is tracked separately",
+        "Pacman/Arch",
+        "Incus `agent-harbor-ai-tools`",
+        "real-adapter package-manager sessions",
+        "VM/macOS/Windows package workloads",
+        "Linux package release-gate integration",
+        "full M6/M7 completion",
+    ] {
+        assert!(
+            incus_apk_rollback.description.contains(term)
+                || incus_apk_rollback
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Incus APK/apk rollback workload proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            incus_apk_rollback.description,
+            incus_apk_rollback.evidence,
+            log.failure_hint()
+        );
+    }
+    assert!(
+        !m6.contains("Incus APK before-adoption rollback remains outstanding"),
+        "M6 must not keep the Incus APK before-adoption rollback proof listed as outstanding after the proof was added; {}",
+        log.failure_hint()
+    );
+
     let linux_package_activation_gate = m6_verifications
         .get("linux_package_activation_coverage_gate_enforces_completed_linux_slices")
         .unwrap_or_else(|| {
@@ -1926,7 +2010,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "log path byte-size summaries",
         "compact success output",
         "machine-readable summary/assertion JSON",
-        "completed Incus DEB upgrade and rollback workload scripts plus the Incus RPM upgrade and rollback workload scripts",
+        "completed Incus DEB upgrade and rollback workload scripts plus the Incus RPM upgrade/rollback workload scripts and the Incus APK upgrade and before-adoption rollback workload scripts",
         "`just test-incus-native-linux-deb-rollback-upgrade`",
         "`test-incus-native-linux-deb-post-takeover-rollback-upgrade`",
         "`just test-incus-rpm-package-base`",
@@ -1934,6 +2018,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`just test-incus-native-linux-rpm-rollback-upgrade`",
         "`test-incus-native-linux-rpm-rollback-upgrade`",
         "`test-incus-native-linux-rpm-post-takeover-rollback-upgrade`",
+        "`just test-incus-native-linux-apk-rollback-upgrade`",
+        "`test-incus-native-linux-apk-rollback-upgrade`",
         "controlled passing/failing runtime fixtures",
         "`just test-linux-package-activation-gate-self-test`",
         "`just test-prepared-guest-lease-maintenance`",
