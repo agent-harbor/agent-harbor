@@ -906,3 +906,128 @@ fn agentfs_provider_matrix_windows() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Issue E (Workspace Isolation contract): an isolated Git-provider workspace
+/// prepared at HEAD must match the snapshot commit's tree exactly. The parent
+/// repo's uncommitted edits MUST NOT leak through into the prepared worktree.
+///
+/// See `docs/contributors/Designing-Automated-Tests.md` §"Workspace Isolation
+/// Tests": "A prepared isolated workspace at `HEAD` has a clean `git status`
+/// (no spillover from the parent's uncommitted edits — see Issue E)."
+///
+/// The reproduction is exactly what the platform-security campaign hit on
+/// 2026-05-29: dirty tracked edits in the parent repo would otherwise show up
+/// as `M` in `git status --porcelain` inside every reviewer worktree, making
+/// it impossible to attribute reviewer-authored diffs without subtracting the
+/// parent's pending edits.
+#[test]
+fn git_isolated_workspace_does_not_inherit_parent_dirty_state() -> anyhow::Result<()> {
+    use ah_fs_snapshots::{FsSnapshotProvider, GitProvider, WorkingCopyMode};
+
+    if !ah_repo::test_helpers::git_available() {
+        info!("Skipping Issue E isolation test: git command not available");
+        return Ok(());
+    }
+
+    let temp = tempfile::tempdir().context("create temp dir for parent repo")?;
+    let repo = temp.path().join("parent");
+    std::fs::create_dir(&repo).context("create parent repo dir")?;
+
+    let run_git = |args: &[&str]| -> anyhow::Result<()> {
+        let output = StdCommand::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .with_context(|| format!("failed to run git {args:?}"))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {:?} failed\nstdout:\n{}\nstderr:\n{}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+
+    run_git(&["init", "-q"])?;
+    run_git(&["config", "user.email", "issue-e@example.invalid"])?;
+    run_git(&["config", "user.name", "Issue E Test"])?;
+
+    std::fs::write(repo.join("tracked.txt"), "committed\n")
+        .context("seed tracked.txt with committed contents")?;
+    run_git(&["add", "tracked.txt"])?;
+    run_git(&["commit", "-qm", "initial"])?;
+
+    // Introduce a dirty edit in the parent's working tree. This mirrors the
+    // platform-security reproduction: a developer has uncommitted local edits
+    // and then launches `ah review codebase --working-copy isolated
+    // --fs-snapshots git ...`. Every reviewer worktree must start from a clean
+    // checkout of HEAD, NOT inherit this pending edit.
+    std::fs::write(repo.join("tracked.txt"), "dirty\n")
+        .context("introduce uncommitted edit in parent working tree")?;
+
+    // Use isolated shadow/worktree directories so this test does not pollute
+    // the user's `~/.cache/ah/git-*` caches and so concurrent harness tests
+    // cannot interfere with each other.
+    let shadow_root = temp.path().join("shadow");
+    let worktree_root = temp.path().join("worktrees");
+    let provider = GitProvider::with_config(
+        shadow_root,
+        worktree_root,
+        /* include_untracked */ false,
+    );
+
+    let prepared = provider
+        .prepare_writable_workspace(&repo, WorkingCopyMode::Isolated)
+        .context("prepare isolated workspace via GitProvider")?;
+
+    let status = StdCommand::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&prepared.exec_path)
+        .output()
+        .context("git status in prepared worktree")?;
+    anyhow::ensure!(
+        status.status.success(),
+        "git status failed in prepared worktree\nstderr:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_text.trim().is_empty(),
+        "Issue E: prepared isolated worktree at {} must have a clean `git status`, but saw:\n{}",
+        prepared.exec_path.display(),
+        status_text
+    );
+
+    let diff = StdCommand::new("git")
+        .args(["diff", "HEAD"])
+        .current_dir(&prepared.exec_path)
+        .output()
+        .context("git diff HEAD in prepared worktree")?;
+    anyhow::ensure!(
+        diff.status.success(),
+        "git diff HEAD failed in prepared worktree\nstderr:\n{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let diff_text = String::from_utf8_lossy(&diff.stdout);
+    assert!(
+        diff_text.is_empty(),
+        "Issue E: `git diff HEAD` must be empty in a freshly-prepared isolated worktree, but saw:\n{}",
+        diff_text
+    );
+
+    // Also confirm the committed contents are what got checked out (not the
+    // dirty version). This guards against a future regression where someone
+    // accidentally syncs the parent's working-tree state into the snapshot.
+    let contents = std::fs::read_to_string(prepared.exec_path.join("tracked.txt"))
+        .context("read tracked.txt from prepared worktree")?;
+    assert_eq!(
+        contents, "committed\n",
+        "Issue E: prepared worktree's tracked.txt should match the committed HEAD tree, not the parent's uncommitted edit"
+    );
+
+    // Best-effort cleanup of the worktree this test created.
+    let _ = provider.cleanup(&prepared.cleanup_token);
+
+    Ok(())
+}

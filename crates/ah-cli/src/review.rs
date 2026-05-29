@@ -13,7 +13,6 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -1346,14 +1345,15 @@ async fn prepare_review_workspace(
         .with_context(|| format!("workspace prepare output for {reviewer} was not UTF-8"))?;
     let prepared: WorkspacePrepareOutput = serde_json::from_str(&stdout)
         .with_context(|| format!("workspace prepare output for {reviewer} was not valid JSON"))?;
-    if prepared.working_copy == WorkingCopyMode::Worktree.as_str() {
-        sync_dirty_worktree_into_prepared_workspace(repo_root, &prepared.exec_path)
-            .with_context(|| {
-                format!(
-                    "failed to mirror tracked working-copy changes into isolated workspace for {reviewer}"
-                )
-            })?;
-    }
+    // Issue E: a freshly-prepared isolated workspace must match its base
+    // commit's tree exactly. Previously this path also called
+    // `sync_dirty_worktree_into_prepared_workspace` to mirror the parent's
+    // tracked working-copy diff into the reviewer worktree, but that
+    // contradicted the workspace-isolation contract from
+    // `docs/contributors/Designing-Automated-Tests.md` §"Workspace Isolation
+    // Tests" — every reviewer's `git diff HEAD` would silently include the
+    // parent's pending edits, making reviewer-authored changes impossible to
+    // attribute. The sync helper has been removed entirely.
     Ok(PreparedReviewWorkspace {
         exec_path: prepared.exec_path,
         cleanup_token: prepared.cleanup_token,
@@ -1361,66 +1361,6 @@ async fn prepare_review_workspace(
         provider: prepared.provider,
         task_branch: prepared.task_branch,
     })
-}
-
-fn sync_dirty_worktree_into_prepared_workspace(
-    repo_root: &Path,
-    prepared_workspace: &Path,
-) -> anyhow::Result<()> {
-    let diff = std::process::Command::new("git")
-        .args(["diff", "--binary", "HEAD", "--"])
-        .current_dir(repo_root)
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to capture tracked working-copy diff from {}",
-                repo_root.display()
-            )
-        })?;
-    if !diff.status.success() {
-        anyhow::bail!(
-            "git diff failed while preparing review workspace: {}",
-            String::from_utf8_lossy(&diff.stderr).trim()
-        );
-    }
-    if diff.stdout.is_empty() {
-        return Ok(());
-    }
-
-    let mut child = std::process::Command::new("git")
-        .args(["apply", "--whitespace=nowarn", "--binary"])
-        .current_dir(prepared_workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| {
-            format!(
-                "failed to start git apply in prepared review workspace {}",
-                prepared_workspace.display()
-            )
-        })?;
-    child
-        .stdin
-        .take()
-        .context("git apply stdin was not available")?
-        .write_all(&diff.stdout)
-        .context("failed to pass working-copy diff to git apply")?;
-    let applied = child.wait_with_output().with_context(|| {
-        format!(
-            "failed to wait for git apply in prepared review workspace {}",
-            prepared_workspace.display()
-        )
-    })?;
-    if !applied.status.success() {
-        anyhow::bail!(
-            "git apply failed in prepared review workspace {}: {}",
-            prepared_workspace.display(),
-            String::from_utf8_lossy(&applied.stderr).trim()
-        );
-    }
-
-    Ok(())
 }
 
 fn build_review_multiplexer(
@@ -3458,8 +3398,31 @@ mod tests {
         assert_eq!(args, vec!["diff", "--stat", "--", "crates/ah-cli"]);
     }
 
+    /// Issue E: when the parent repo has uncommitted tracked edits, the
+    /// reviewer workspace prepared by `prepare_review_workspace` must start
+    /// from a clean checkout of HEAD and MUST NOT inherit the parent's dirty
+    /// state. Without this guarantee, reviewer-authored diffs are impossible
+    /// to attribute: every reviewer's `git diff HEAD` would be a superset of
+    /// the parent's pending edits PLUS whatever the reviewer actually changed.
+    ///
+    /// See `docs/contributors/Designing-Automated-Tests.md` §"Workspace
+    /// Isolation Tests": "A prepared isolated workspace at `HEAD` has a clean
+    /// `git status` (no spillover from the parent's uncommitted edits — see
+    /// Issue E)."
+    ///
+    /// Reproduction (2026-05-29 platform-security campaign): an uncommitted
+    /// edit to e.g. `crates/ah-mux/src/tmux.rs` in the parent repo would show
+    /// up as `M` in `git status --porcelain` inside every reviewer worktree.
+    ///
+    /// Replaces the previous `worktree_review_workspace_receives_tracked_dirty_diff`
+    /// test, which pinned the *opposite* (now-wrong) contract — that test
+    /// asserted the parent's dirty diff would be mirrored into the reviewer
+    /// worktree via a now-deleted `sync_dirty_worktree_into_prepared_workspace`
+    /// helper. The lowest-layer regression guard lives in
+    /// `tests/fs-snapshots-test-harness/tests/smoke.rs`
+    /// (`git_isolated_workspace_does_not_inherit_parent_dirty_state`).
     #[test]
-    fn worktree_review_workspace_receives_tracked_dirty_diff() {
+    fn isolated_review_workspace_does_not_inherit_parent_dirty_state() {
         fn run_git(dir: &Path, args: &[&str]) {
             let output = std::process::Command::new("git")
                 .args(args)
@@ -3489,6 +3452,10 @@ mod tests {
         run_git(&repo, &["add", "tracked.txt"]);
         run_git(&repo, &["commit", "-qm", "initial"]);
 
+        // Stand in for the worktree that `ah agent workspace prepare` creates
+        // for a reviewer. The provider-level guarantee (verified in
+        // `tests/fs-snapshots-test-harness/tests/smoke.rs`) is that this
+        // worktree is detached at HEAD with a clean working tree.
         let worktree = temp.path().join("review-worktree");
         let output = std::process::Command::new("git")
             .args(["worktree", "add", "--detach"])
@@ -3504,22 +3471,52 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
 
+        // Introduce a parent dirty edit AFTER the worktree exists. This is the
+        // exact platform-security reproduction: a developer who left some
+        // uncommitted edits in their checkout launches `ah review codebase
+        // --working-copy isolated --fs-snapshots git ...`.
         fs::write(repo.join("tracked.txt"), "dirty\n").expect("dirty tracked file");
 
-        sync_dirty_worktree_into_prepared_workspace(&repo, &worktree).expect("sync dirty diff");
+        // The bug used to apply this diff into the worktree via a post-prepare
+        // helper. After Issue E the production code path no longer runs that
+        // helper, so the worktree must remain at the committed HEAD tree.
 
         assert_eq!(
             fs::read_to_string(worktree.join("tracked.txt")).expect("worktree file"),
-            "dirty\n"
+            "committed\n",
+            "isolated reviewer worktree must keep the committed HEAD contents, not the parent's dirty edit"
         );
+
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&worktree)
+            .output()
+            .expect("worktree status");
+        assert!(
+            status.status.success(),
+            "git status failed in reviewer worktree\nstderr:\n{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let status_text = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            status_text.trim().is_empty(),
+            "isolated reviewer worktree must have a clean `git status`, but saw:\n{status_text}"
+        );
+
         let diff = std::process::Command::new("git")
-            .args(["diff", "--", "tracked.txt"])
+            .args(["diff", "HEAD"])
             .current_dir(&worktree)
             .output()
             .expect("worktree diff");
         assert!(
-            String::from_utf8_lossy(&diff.stdout).contains("+dirty"),
-            "prepared review worktree should contain an uncommitted copy of the dirty tracked change"
+            diff.status.success(),
+            "git diff HEAD failed in reviewer worktree\nstderr:\n{}",
+            String::from_utf8_lossy(&diff.stderr)
+        );
+        let diff_text = String::from_utf8_lossy(&diff.stdout);
+        assert!(
+            diff_text.is_empty(),
+            "isolated reviewer worktree must have an empty `git diff HEAD`, but saw:\n{diff_text}"
         );
     }
 
