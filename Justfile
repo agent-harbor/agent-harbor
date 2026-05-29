@@ -555,6 +555,14 @@ test-incus-native-linux-rpm-post-takeover-rollback-upgrade:
     AH_INCUS_RPM_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=incus-native-linux-rpm-post-takeover-rollback-upgrade \
     ./tests/native-linux-package-upgrade/run-incus-rpm-rollback-upgrade-test.sh
 
+# Build and validate a Linux-only Alpine Incus prepared base snapshot for the APK workload.
+test-incus-apk-package-base:
+    @./tests/native-linux-package-upgrade/prepare-incus-apk-package-base.sh
+
+# Run the Incus-backed APK/apk package-manager upgrade proof for M6.
+test-incus-native-linux-apk-upgrade:
+    @./tests/native-linux-package-upgrade/run-incus-apk-upgrade-test.sh
+
 # Run the Docker-backed DEB/apt package-manager rollback fault-injection proof.
 test-native-linux-deb-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-rollback-upgrade-test.sh

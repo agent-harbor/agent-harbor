@@ -836,6 +836,17 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    assert_all_present(
+        "Incus APK package workload Just targets",
+        &justfile,
+        &[
+            "test-incus-apk-package-base:",
+            "prepare-incus-apk-package-base.sh",
+            "test-incus-native-linux-apk-upgrade:",
+            "run-incus-apk-upgrade-test.sh",
+        ],
+        &log,
+    );
     let linux_package_activation_gate_design = read_repo(
         "tests/package-activation-gate/Linux-Package-Activation-Gate-Test-Design.md",
         &log,
@@ -1578,6 +1589,81 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             log.failure_hint()
         );
     }
+
+    let incus_apk_upgrade = m6_verifications
+        .get("incus_native_linux_apk_upgrade_preserves_live_sessions")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Incus APK/apk package-manager workload separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        incus_apk_upgrade.status,
+        "completed",
+        "Incus APK/apk workload proof must be marked completed after the real Incus target passed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-incus-apk-package-base`",
+        "`just test-incus-native-linux-apk-upgrade`",
+        "`tests/native-linux-package-upgrade/Incus-APK-Upgrade-Test-Design.md`",
+        "`ah-incus-apk-base-*`",
+        "`ah-incus-apk-clone-*`",
+        "`ahapk*`",
+        "`AH_INCUS_APK_IMAGE_REF`",
+        "`images:alpine/edge`",
+        "`apk fetch --recursive --root <staging> --arch x86_64 --allow-untrusted`",
+        "`apk index --allow-untrusted --output APKINDEX.tar.gz`",
+        "`/opt/agent-harbor-apk-prereq-repo`",
+        "`AH_INCUS_APK_BASE_INSTANCE`",
+        "`AH_INCUS_APK_SNAPSHOT_NAME`",
+        "`AH_INCUS_APK_PROJECT`",
+        "`AH_INCUS_APK_BASE_ARTIFACT_ID`",
+        "`AH_INCUS_APK_NETWORK_NAME`",
+        "real N/N+1 nFPM `agent-harbor-fs` and `agent-harbor-cli` `.apk` packages",
+        "`guest-apk-upgrade-driver.sh`",
+        "real `apk add --allow-untrusted`",
+        "old `ah agent record` runner survives",
+        "daemon handoff",
+        "new runner uses N+1",
+        "cleanup refuses the live old runner",
+        "succeeds after it exits",
+        "`target/test-logs/incus-apk-package-base/<run-id>`",
+        "`target/test-logs/incus-native-linux-apk-upgrade/<run-id>`",
+        "`status=passed`",
+        "`package_manager_apk=true`",
+        "`old_runner_survived=true`",
+        "`daemon_handoff_observed=true`",
+        "`new_runner_on_n_plus_one=true`",
+        "`cleanup_refused_live_old_runner=true`",
+        "`cleanup_removed_old_after_runner_exit=true`",
+        "`guest_assertions_passed=true`",
+        "`clone_deleted_before_success=true`",
+        "`real_nfpm_apk_packages_built=true`",
+        "`no_simulator_shortcuts=true`",
+        "`generated_base_deleted_or_external=true`",
+        "`generated_network_deleted_or_external=true`",
+        "the Incus APK before-adoption rollback and post-takeover rollback proofs are tracked separately",
+        "Pacman/Arch",
+        "Incus `agent-harbor-ai-tools`",
+        "real-adapter package-manager sessions",
+        "VM/macOS/Windows package workloads",
+        "Linux package release-gate integration",
+        "full M6/M7 completion",
+    ] {
+        assert!(
+            incus_apk_upgrade.description.contains(term)
+                || incus_apk_upgrade
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Incus APK/apk workload proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            incus_apk_upgrade.description,
+            incus_apk_upgrade.evidence,
+            log.failure_hint()
+        );
+    }
     assert!(
         !m6.contains("Incus DEB post-takeover rollback remains outstanding"),
         "M6 must not keep the Incus DEB post-takeover rollback proof listed as outstanding after the proof was added; {}",
@@ -1797,7 +1883,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "portable tarball, AppImage upgrade, AppImage rollback, and AppImage post-takeover rollback",
         "`appimage_post_takeover_rollback`",
         "does not claim full M6/M7 completion",
-        "remaining APK/apk and Pacman/Arch Incus package-manager workloads",
+        "remaining Pacman/Arch Incus package-manager workloads",
         "non-Docker portable/AppImage platform coverage",
         "VM/macOS/Windows package workloads",
         "full cross-platform release-gate orchestration",
@@ -1854,7 +1940,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "source-contracts.json",
         "`assertions.json`",
         "does not claim the full host-side package harness",
-        "remaining APK/apk and Pacman/Arch Incus package-manager workloads",
+        "remaining Pacman/Arch Incus package-manager workloads",
         "VM/macOS/Windows package workloads",
         "full M6/M7 release gates",
     ] {
@@ -2531,7 +2617,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`just test-native-linux-package-post-takeover-rollback-evidence-gate`",
         "eight nested DEB/RPM/APK/Pacman core and AI-tools publication-failure rollback proof evidence directories",
         "Decoded real third-party adapter session events with mocked LLM",
-        "remaining APK/apk and Pacman/Arch Incus package-manager workloads",
+        "remaining Pacman/Arch Incus package-manager workloads",
         "VM package workloads",
         "macOS",
         "Windows",
@@ -2586,7 +2672,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "does not claim AppImage auto-update, Incus restore, VM snapshot restore, macOS, Windows, real adapter AppImage sessions, non-Docker portable gates",
             "The completed Linux-slice coverage policy is covered by `just test-linux-package-activation-gate`",
             "release-mode fail-closed validation and developer-mode capability-aware non-release summaries",
-            "remaining APK/apk and Pacman/Arch Incus package-manager workloads",
+            "remaining Pacman/Arch Incus package-manager workloads",
             "VM package workloads",
             "The log-hygiene gate satisfies the per-test log file and concise",
             "slow native package matrices",
