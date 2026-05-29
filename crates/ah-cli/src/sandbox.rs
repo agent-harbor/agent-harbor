@@ -2582,8 +2582,8 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     // Network namespace provides: loopback only by default, no access to host network
     // When allow_network is true, slirp4netns will provide internet access
     //
-    // Force single-UID identity mapping (ns-UID 0 → host-UID = caller's real UID)
-    // instead of the default devcontainer-like subordinate mapping
+    // Force single-UID **identity** mapping (ns-UID = host-UID = caller's real
+    // UID) instead of the default devcontainer-like subordinate mapping
     // (ns-UID 0 → host-subuid, ns-UID 1000 → host-UID 1000).
     //
     // The subordinate variant is appropriate for *building* containers where
@@ -2599,7 +2599,15 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     // grandchild *is* the caller throughout, mount + chdir + every subsequent
     // operation hits the same DAC bits the caller already passes outside the
     // sandbox.  User-namespace isolation (separate net/pid/mount/ipc/uts/user
-    // namespaces, dropped capabilities on exec) is preserved.
+    // namespaces, dropped capabilities on exec) is preserved — user-ns owner
+    // semantics grant CAP_SYS_ADMIN *inside the namespace* regardless of the
+    // mapped UID, so mounts and other privileged setup still work.
+    //
+    // We map `real_uid → real_uid` (and the same for gid) so `getuid()` inside
+    // the sandbox returns the caller's real UID rather than 0. Programs that
+    // refuse to run as root (Claude Code's `--dangerously-skip-permissions`
+    // guard, npm's root warnings, etc.) then accept the sandboxed process
+    // without per-program escape hatches.
     let real_uid = nix::unistd::Uid::current().as_raw();
     let real_gid = nix::unistd::Gid::current().as_raw();
     let namespace_config = NamespaceConfig {
@@ -2610,8 +2618,8 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         ipc_ns: true,
         net_ns: true, // Network isolation enabled by default
         time_ns: false,
-        uid_map: Some(format!("0 {} 1", real_uid)),
-        gid_map: Some(format!("0 {} 1", real_gid)),
+        uid_map: Some(format!("{} {} 1", real_uid, real_uid)),
+        gid_map: Some(format!("{} {} 1", real_gid, real_gid)),
     };
 
     let mut sandbox = sandbox_core::Sandbox::with_namespace_config(namespace_config);

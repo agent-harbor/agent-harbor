@@ -44,6 +44,20 @@ pub struct NamespaceConfig {
     pub gid_map: Option<String>,
 }
 
+/// Parse the inside-ns id from the first line of a uid_map / gid_map string.
+///
+/// The proc map format is `inside_id outside_id count` per line; we only ever
+/// write a single line, so the first whitespace-delimited token is the
+/// inside-ns id we just established. Returns `None` when the input is empty
+/// or the first token is not a valid `u32` (defensive — callers fall back to
+/// the real UID/GID when this happens).
+pub(crate) fn parse_inside_id(map: &str) -> Option<u32> {
+    map.lines()
+        .next()
+        .and_then(|line| line.split_whitespace().next())
+        .and_then(|tok| tok.parse::<u32>().ok())
+}
+
 /// Manager for Linux namespaces
 pub struct NamespaceManager {
     config: NamespaceConfig,
@@ -117,21 +131,33 @@ impl NamespaceManager {
     /// This operation requires CAP_SETUID/CAP_SETGID capabilities or root privileges
     /// in the parent namespace. However, if the user namespace was created by an
     /// unprivileged user, they can only map their own UID/GID (no privilege escalation).
+    ///
+    /// After writing the maps, the function calls `setresuid`/`setresgid` to anchor
+    /// the inside-ns identity for the rest of setup. The values come from the
+    /// configured map's first line ("inside_uid outside_uid count" → the first
+    /// field) so identity mappings (`real_uid real_uid 1`) and devcontainer-style
+    /// mappings (`0 real_uid 1`) both work without the caller having to keep two
+    /// settings in sync.
     fn setup_user_mappings(&self) -> Result<()> {
         // For user namespaces, we need to write to /proc/self/uid_map and /proc/self/gid_map
         // This must be done after unshare but before executing the child
 
-        if let Some(uid_map) = &self.config.uid_map {
+        let inside_uid = if let Some(uid_map) = &self.config.uid_map {
             self.write_mapping("/proc/self/uid_map", uid_map)?;
+            parse_inside_id(uid_map).unwrap_or_else(|| getuid().as_raw())
         } else {
-            // Default mapping: UID 0 inside namespace maps to current UID outside
-            // This is equivalent to `unshare --map-root-user` behavior.
+            // Default mapping: identity-map the caller's real UID into the
+            // namespace so `getuid()` inside returns the same number as
+            // outside. Programs that branch on `getuid() == 0` (Claude Code's
+            // `--dangerously-skip-permissions` guard, npm's root warnings,
+            // etc.) then see the user's normal UID and behave normally.
             // Format: <inside_ns_uid> <outside_ns_uid> <count>
-            // So "0 1000 1" means: UID 0 inside -> UID 1000 outside
+            // So "1000 1000 1" means: UID 1000 inside -> UID 1000 outside.
             let uid = getuid().as_raw();
-            let default_uid_map = format!("0 {} 1", uid);
+            let default_uid_map = format!("{} {} 1", uid, uid);
             self.write_mapping("/proc/self/uid_map", &default_uid_map)?;
-        }
+            uid
+        };
 
         // Since Linux 3.19, unprivileged user namespaces must write "deny" to setgroups
         // before writing to gid_map. Older kernels may not support this file; ignore ENOENT.
@@ -144,30 +170,37 @@ impl NamespaceManager {
             }
         }
 
-        if let Some(gid_map) = &self.config.gid_map {
+        let inside_gid = if let Some(gid_map) = &self.config.gid_map {
             self.write_mapping("/proc/self/gid_map", gid_map)?;
+            parse_inside_id(gid_map).unwrap_or_else(|| nix::unistd::getgid().as_raw())
         } else {
-            // Default mapping: GID 0 inside namespace maps to current GID outside
-            // This is equivalent to `unshare --map-root-user` behavior.
-            // Format: <inside_ns_gid> <outside_ns_gid> <count>
-            // So "0 1000 1" means: GID 0 inside -> GID 1000 outside
+            // Default: identity-map the caller's real GID, same reasoning as uid_map.
             let gid = nix::unistd::getgid().as_raw();
-            let default_gid_map = format!("0 {} 1", gid);
+            let default_gid_map = format!("{} {} 1", gid, gid);
             self.write_mapping("/proc/self/gid_map", &default_gid_map)?;
-        }
+            gid
+        };
 
-        // Switch to root in the namespace
-        setresuid(Uid::from_raw(0), Uid::from_raw(0), Uid::from_raw(0)).map_err(|e| {
-            warn!("Failed to set uid: {}", e);
-            Error::Namespace(format!("Failed to set uid: {}", e))
+        // Anchor the inside-ns identity. For identity mappings this is a no-op
+        // (the kernel already mapped the outside UID to itself), for
+        // 0-to-real_uid mappings this drops to UID 0 inside the ns just as the
+        // original code did.
+        let target_uid = Uid::from_raw(inside_uid);
+        setresuid(target_uid, target_uid, target_uid).map_err(|e| {
+            warn!("Failed to set uid to {}: {}", inside_uid, e);
+            Error::Namespace(format!("Failed to set uid to {}: {}", inside_uid, e))
         })?;
 
-        setresgid(Gid::from_raw(0), Gid::from_raw(0), Gid::from_raw(0)).map_err(|e| {
-            warn!("Failed to set gid: {}", e);
-            Error::Namespace(format!("Failed to set gid: {}", e))
+        let target_gid = Gid::from_raw(inside_gid);
+        setresgid(target_gid, target_gid, target_gid).map_err(|e| {
+            warn!("Failed to set gid to {}: {}", inside_gid, e);
+            Error::Namespace(format!("Failed to set gid to {}: {}", inside_gid, e))
         })?;
 
-        debug!("User namespace mappings configured");
+        debug!(
+            "User namespace mappings configured (inside uid={}, gid={})",
+            inside_uid, inside_gid
+        );
         Ok(())
     }
 
@@ -245,5 +278,31 @@ mod tests {
         assert!(manager.config.mount_ns);
         assert!(manager.config.pid_ns);
         assert!(manager.config.net_ns);
+    }
+
+    #[test]
+    fn parse_inside_id_handles_identity_mapping() {
+        // The identity mapping ah-cli writes for unprivileged sandboxes.
+        assert_eq!(parse_inside_id("1000 1000 1"), Some(1000));
+    }
+
+    #[test]
+    fn parse_inside_id_handles_zero_to_real_uid_mapping() {
+        // The legacy devcontainer-style mapping; first field is the inside-ns UID.
+        assert_eq!(parse_inside_id("0 1000 1"), Some(0));
+    }
+
+    #[test]
+    fn parse_inside_id_ignores_subsequent_lines() {
+        // 2-UID subordinate mapping — only the first line is the one our
+        // privilege-anchor `setresuid` cares about.
+        let map = "0 100000 1\n1 1000 1";
+        assert_eq!(parse_inside_id(map), Some(0));
+    }
+
+    #[test]
+    fn parse_inside_id_returns_none_on_garbage() {
+        assert_eq!(parse_inside_id(""), None);
+        assert_eq!(parse_inside_id("not a number 1 1"), None);
     }
 }

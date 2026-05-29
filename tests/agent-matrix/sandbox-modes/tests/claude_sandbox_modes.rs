@@ -6,12 +6,22 @@
 //!
 //! # Why the matrix
 //!
-//! `ah review` campaigns spawn `ah claude --non-interactive` repeatedly. Before
-//! this matrix landed, the cell `(claude, Default sandbox)` exited with status 1
-//! within ~2 seconds because claude's `--dangerously-skip-permissions` guard
-//! refused to run as UID 0 inside our Linux user-namespace sandbox. Reviewers
-//! had to pass `--no-sandbox` to make campaigns work, which silently dropped
-//! the entire sandbox layer.
+//! `ah review` campaigns spawn `ah claude --non-interactive` repeatedly. Two
+//! regressions have already been caught here:
+//!
+//! 1. **Original bug** (Issue A): the cell `(claude, Default sandbox)` exited
+//!    with status 1 within ~2 seconds because claude's
+//!    `--dangerously-skip-permissions` guard refused to run as UID 0 inside
+//!    our Linux user-namespace sandbox. Reviewers had to pass `--no-sandbox`
+//!    to make campaigns work, which silently dropped the entire sandbox layer.
+//! 2. **Identity-mapping follow-up**: the sandbox now identity-maps the
+//!    caller's real UID into the namespace (see
+//!    `crates/ah-cli/src/sandbox.rs::create_sandbox` and
+//!    `crates/sandbox-core/src/namespaces/mod.rs::setup_user_mappings`), so
+//!    `getuid()` inside returns the user's normal UID and claude's guard
+//!    never fires — *no* `CLAUDE_CODE_BUBBLEWRAP=1` hint required. The new
+//!    cell `cell_claude_default_sandbox_runs_as_real_uid` pins that contract
+//!    so a future revert to `0 real_uid 1` mapping would be caught here.
 //!
 //! # How the cells avoid needing real Claude credentials
 //!
@@ -24,15 +34,11 @@
 //! # Matrix
 //!
 //! `(agent, sandbox_mode) ∈ {claude} × {Default, NoSandbox, AllowNetwork}`
-//!
-//! All three cells must exit 0 after the fix. Before the fix landed, `Default`
-//! exited 1 with the diagnostic
-//! `--dangerously-skip-permissions cannot be used with root/sudo privileges`.
+//! plus the UID-anchor cell described above.
 
 use std::process::Command;
 
 use agent_matrix_sandbox_modes::{resolve_ah_bin, resolve_shim_bin};
-use ci_skip_tracker::skip_in_ci;
 use tempfile::TempDir;
 
 /// Initialize one-time tracing so test failures get useful context.
@@ -99,11 +105,25 @@ impl SandboxMode {
     }
 }
 
-/// Run `ah claude --non-interactive` under the given sandbox mode and assert
-/// the wrapped command exits 0 with the shim's success marker on stdout.
-fn run_cell(mode: SandboxMode) {
+/// Run `ah claude --non-interactive` under the given sandbox mode and return
+/// the captured stdout (after asserting the wrapped command exits 0 with the
+/// shim's success marker). Tests that only need to verify the cell succeeds
+/// can ignore the returned string; tests that need to inspect the shim's
+/// runtime state (e.g. the reported `euid=` in the OK line) use it.
+///
+/// Returns `None` when the test is skipped in CI (the matrix relies on
+/// `cargo build` artifacts that aren't present in CI containers); callers
+/// gate their assertions on `Some(stdout)`.
+fn run_cell_capturing_opt(mode: SandboxMode) -> Option<String> {
     init_tracing();
-    skip_in_ci!("ah claude E2E sandbox matrix relies on local cargo build artifacts");
+    if ci_skip_tracker::is_ci() {
+        let test_name = ci_skip_tracker::current_test_name();
+        ci_skip_tracker::record_skipped_test(
+            &test_name,
+            "ah claude E2E sandbox matrix relies on local cargo build artifacts",
+        );
+        return None;
+    }
 
     let workspace = prepare_workspace().expect("prepare workspace");
     let workspace_path = workspace.path().to_path_buf();
@@ -154,7 +174,7 @@ fn run_cell(mode: SandboxMode) {
 
     let output = cmd.output().unwrap_or_else(|e| panic!("failed to spawn {:?}: {}", ah_bin, e));
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     if !output.status.success() {
@@ -176,6 +196,14 @@ fn run_cell(mode: SandboxMode) {
         mode.label(),
         stdout,
     );
+
+    Some(stdout)
+}
+
+/// Convenience wrapper for cells that only care about the success/failure
+/// result, not the runtime payload of the shim's OK line.
+fn run_cell(mode: SandboxMode) {
+    let _ = run_cell_capturing_opt(mode);
 }
 
 /// Regression test for the original bug: default sandbox profile must allow
@@ -201,6 +229,43 @@ fn cell_claude_no_sandbox() {
 #[test]
 fn cell_claude_allow_network() {
     run_cell(SandboxMode::AllowNetwork);
+}
+
+/// UID-anchor cell: under the default sandbox, the shim must observe its
+/// own effective UID as the caller's real host UID, NOT 0.
+///
+/// Before the identity-mapping switch
+/// (`crates/ah-cli/src/sandbox.rs::create_sandbox`,
+/// `crates/sandbox-core/src/namespaces/mod.rs::setup_user_mappings`), our
+/// user-namespace sandbox mapped `0 real_uid 1`, so `getuid()` inside the
+/// sandbox returned 0. That tripped Claude Code's `--dangerously-skip-permissions`
+/// guard and forced us to inject `CLAUDE_CODE_BUBBLEWRAP=1` as a per-program
+/// workaround. The mapping is now identity (`real_uid real_uid 1`), and this
+/// cell asserts that contract is observable end-to-end: a future revert to
+/// `0 real_uid 1` would make `expected_marker` not appear in the shim's
+/// `OK (euid=…)` line, and the test would fail.
+#[test]
+fn cell_claude_default_sandbox_runs_as_real_uid() {
+    let Some(stdout) = run_cell_capturing_opt(SandboxMode::Default) else {
+        // Skipped in CI; the helper already recorded the skip reason.
+        return;
+    };
+    let real_uid = nix::unistd::getuid().as_raw();
+    let expected_marker = format!("euid={}", real_uid);
+    assert!(
+        stdout.contains(&expected_marker),
+        "default-sandbox cell must surface `{}` in the shim OK line; got stdout:\n{}",
+        expected_marker,
+        stdout,
+    );
+    // Belt-and-braces: explicitly disallow the old "euid=0" stamp so we never
+    // silently regress back to the devcontainer-style mapping.
+    assert!(
+        !stdout.contains("euid=0"),
+        "default-sandbox cell must NOT report euid=0 (means the sandbox is back \
+         to `0 real_uid 1` mapping); got stdout:\n{}",
+        stdout,
+    );
 }
 
 /// Tiny sanity test that always runs (even in CI): the shim itself must

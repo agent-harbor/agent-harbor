@@ -1443,20 +1443,16 @@ impl AgentExecutor for ClaudeAgent {
         }
 
         if config.unrestricted {
-            // For interactive mode with unrestricted flag, bypass permission prompts
+            // For interactive mode with unrestricted flag, bypass permission prompts.
+            //
+            // Note: we used to also set `CLAUDE_CODE_BUBBLEWRAP=1` here to opt out
+            // of Claude Code's `getuid() === 0` guard, because our user-namespace
+            // sandbox previously mapped the caller to ns-UID 0. The sandbox now
+            // identity-maps the real UID into the namespace
+            // (`crates/ah-cli/src/sandbox.rs::create_sandbox`), so `getuid()`
+            // inside returns the user's normal UID and Claude Code accepts
+            // `--dangerously-skip-permissions` without any per-program hint.
             cmd.arg("--dangerously-skip-permissions");
-
-            // Claude Code refuses `--dangerously-skip-permissions` when running as
-            // UID 0 unless `IS_SANDBOX=1` or `CLAUDE_CODE_BUBBLEWRAP=1` is set
-            // (see Claude Code's cli.js: the root check is bypassed for these env
-            // vars). Our Linux user-namespace sandbox maps the caller's real UID
-            // to namespace-UID 0 (see `crates/ah-cli/src/sandbox.rs::create_sandbox`),
-            // so without this hint claude exits with code 1 within ~2 seconds when
-            // invoked under the default `ah claude` sandbox. Setting the var here
-            // is safe because `unrestricted` already implies the caller wants
-            // permission prompts skipped — if there is no sandbox, the host UID
-            // is unprivileged and the kernel check never triggers anyway.
-            cmd.env("CLAUDE_CODE_BUBBLEWRAP", "1");
         }
 
         // Add model specification if provided
@@ -2313,19 +2309,20 @@ mod tests {
         assert!(!injected);
     }
 
-    /// Verifies `--dangerously-skip-permissions` is paired with `CLAUDE_CODE_BUBBLEWRAP=1`.
+    /// Verifies `--dangerously-skip-permissions` is added when `unrestricted=true`
+    /// and that we DO NOT inject `CLAUDE_CODE_BUBBLEWRAP=1` along with it.
     ///
-    /// Regression test for the default `ah claude --non-interactive` sandbox path:
-    /// the Linux user-namespace sandbox maps the caller's real UID to namespace-UID 0
-    /// (single-UID identity mapping in `crates/ah-cli/src/sandbox.rs::create_sandbox`),
-    /// so claude's cli.js root check fires and exits with code 1 unless we tell it the
-    /// host is a sandbox. claude recognizes `IS_SANDBOX=1` and `CLAUDE_CODE_BUBBLEWRAP=1`
-    /// as opt-outs of that guard; we set the bubblewrap one whenever we add
-    /// `--dangerously-skip-permissions`, since the flag without the env var is unusable
-    /// under our default sandbox.
+    /// History: when the sandbox mapped the caller to ns-UID 0, Claude Code's
+    /// `getuid() === 0` guard refused `--dangerously-skip-permissions` unless we
+    /// also set one of the sandbox-runner hint env vars. The sandbox now
+    /// identity-maps the real UID (see
+    /// `crates/ah-cli/src/sandbox.rs::create_sandbox` and
+    /// `crates/sandbox-core/src/namespaces/mod.rs::setup_user_mappings`), so
+    /// the hint is no longer needed. This test guards against regressing the
+    /// sandbox change by accidentally re-introducing the env var.
     #[tokio::test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    async fn test_prepare_launch_unrestricted_sets_bubblewrap_env() {
+    async fn test_prepare_launch_unrestricted_does_not_inject_bubblewrap_env() {
         use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
 
@@ -2376,18 +2373,16 @@ mod tests {
             args
         );
 
-        let bubblewrap_value = cmd
+        let has_bubblewrap = cmd
             .as_std()
             .get_envs()
-            .find(|(k, _)| k == &std::ffi::OsStr::new("CLAUDE_CODE_BUBBLEWRAP"))
-            .and_then(|(_, v)| v.map(|s| s.to_string_lossy().to_string()));
+            .any(|(k, _)| k == std::ffi::OsStr::new("CLAUDE_CODE_BUBBLEWRAP"));
 
-        assert_eq!(
-            bubblewrap_value.as_deref(),
-            Some("1"),
-            "expected CLAUDE_CODE_BUBBLEWRAP=1 to accompany --dangerously-skip-permissions \
-             so claude does not refuse to run under our user-namespace sandbox (which presents \
-             the process as UID 0 inside the namespace)"
+        assert!(
+            !has_bubblewrap,
+            "CLAUDE_CODE_BUBBLEWRAP must NOT be set: the sandbox identity-maps the \
+             caller's real UID into the namespace, so claude's getuid() guard never \
+             fires and the env var is unnecessary"
         );
     }
 

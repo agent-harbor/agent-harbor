@@ -198,52 +198,16 @@ fn test_sandbox_proc_shows_only_sandbox_pids() {
     }
 }
 
-/// Returns the expected UID inside the sandbox based on subordinate ID availability.
+/// Returns the expected UID inside the sandbox.
 ///
-/// When subordinate UID/GID ranges are configured in `/etc/subuid` and `/etc/subgid`
-/// for the current user, the sandbox uses devcontainer-like identity mapping that
-/// drops privileges from namespace UID 0 to the real user's UID. Without subordinate
-/// ranges, the sandbox falls back to single-UID mapping where UID 0 maps to the
-/// unprivileged host user.
-///
-/// This logic mirrors `expected_sandbox_uid()` in `tests/acceptance_e2e.rs` but is
-/// kept local to avoid coupling the two test modules.
+/// The default `NamespaceConfig` (when `uid_map: None`) identity-maps the
+/// caller's real UID into the namespace, so `getuid()` inside always returns
+/// the real UID regardless of whether subordinate UID ranges are configured.
+/// When subordinate ranges *are* present, the devcontainer-style 2-UID
+/// mapping still produces the same end state (the post-mount `setresuid`
+/// drops to the real UID).
 fn expected_sandbox_uid() -> u32 {
-    let real_uid = nix::unistd::getuid().as_raw();
-
-    // When running as actual root on the host, UID is always 0
-    if real_uid == 0 {
-        return 0;
-    }
-
-    let username = std::env::var("USER").unwrap_or_default();
-
-    // Check /etc/subuid for an entry matching the current user (by name or numeric UID).
-    // Format per line: <name-or-uid>:<start>:<count>
-    // See: man 5 subuid
-    let has_subuid =
-        std::fs::read_to_string("/etc/subuid").unwrap_or_default().lines().any(|line| {
-            let parts: Vec<&str> = line.split(':').collect();
-            parts.len() == 3
-                && (parts[0] == username || parts[0].parse::<u32>().ok() == Some(real_uid))
-        });
-
-    // Same check for /etc/subgid.
-    // See: man 5 subgid
-    let has_subgid =
-        std::fs::read_to_string("/etc/subgid").unwrap_or_default().lines().any(|line| {
-            let parts: Vec<&str> = line.split(':').collect();
-            parts.len() == 3
-                && (parts[0] == username || parts[0].parse::<u32>().ok() == Some(real_uid))
-        });
-
-    // Both subordinate UID and GID ranges must be present for devcontainer-like
-    // privilege dropping (the sandbox maps 2 UIDs and drops from UID 0 to real UID).
-    if has_subuid && has_subgid {
-        real_uid
-    } else {
-        0
-    }
+    nix::unistd::getuid().as_raw()
 }
 
 /// Verify that sandboxed processes run with the real user's UID (devcontainer behavior).
