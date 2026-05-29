@@ -592,11 +592,24 @@ impl ReviewInvocation {
             Ok(())
         })();
 
-        let run_result = if let Err(error) = setup_result {
-            Err(error)
-        } else if execution.concurrent_sessions <= 1 {
-            run_prepared_reviewers_directly(&plans, self.common.reviewer_timeout_seconds).await
-        } else {
+        // Compute run_result via an async block so any early-exit (`?` from
+        // `build_review_multiplexer`, propagated reviewer errors, or the final
+        // `Err(...)` arm below) stops the *block*, not the enclosing function.
+        // Letting those errors escape the function would skip the archive and
+        // cleanup steps that follow and leave every reviewer's report stranded
+        // in its disposable workspace while polluting `~/.cache/ah/git-worktrees`
+        // with branches and worktrees nobody can find again.
+        let run_result: anyhow::Result<()> = async {
+            if let Err(error) = setup_result {
+                return Err(error);
+            }
+            if execution.concurrent_sessions <= 1 {
+                return run_prepared_reviewers_directly(
+                    &plans,
+                    self.common.reviewer_timeout_seconds,
+                )
+                .await;
+            }
             let mux = build_review_multiplexer(self.common.multiplexer.as_ref())?;
             let mut failures = Vec::new();
             for chunk in plans.chunks(execution.concurrent_sessions) {
@@ -615,9 +628,10 @@ impl ReviewInvocation {
             if failures.is_empty() {
                 Ok(())
             } else {
-                anyhow::bail!("{}", failures.join("\n"));
+                Err(anyhow::anyhow!("{}", failures.join("\n")))
             }
-        };
+        }
+        .await;
         let archive_result = archive_review_reports(&plans);
         let cleanup_result = cleanup_review_run_resources(
             &review_cleanup_targets_from_plans(&plans),
@@ -2848,6 +2862,80 @@ mod tests {
         let run_dir = review_run_dir(&args, Path::new("/workspace/repo"));
 
         assert_eq!(run_dir, PathBuf::from("/tmp/ah-review/run-123"));
+    }
+
+    /// Regression: when a campaign produces reviewer reports in disposable
+    /// workspaces (the common `--working-copy isolated --multiplexer tmux`
+    /// path), `archive_review_reports` must copy them into the run directory
+    /// before any cleanup runs. Without this, a failed-verdict or rejected
+    /// reviewer used to abort the whole call before archive/cleanup, stranding
+    /// every report in a worktree the user could not easily find.
+    #[test]
+    fn archive_review_reports_copies_every_existing_workspace_report() {
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let archive_report_dir = run_dir.path().join("reports");
+        fs::create_dir_all(&archive_report_dir).expect("create archive dir");
+
+        let mut plans = Vec::new();
+        let bodies = [
+            ("security-access-control", "{\"verdict\":\"pass\"}"),
+            ("security-secrets", "{\"verdict\":\"fail\"}"),
+            ("security-injection", ""), // empty: produced status but never wrote a report
+        ];
+        for (reviewer, body) in &bodies {
+            let workspace = run_dir.path().join(format!("workspace-{reviewer}"));
+            fs::create_dir_all(&workspace).expect("create workspace");
+            let workspace_run_dir = workspace.join("target/ah-review/run");
+            fs::create_dir_all(&workspace_run_dir).expect("create workspace run dir");
+            let output_file = workspace_run_dir.join(format!("ah-review-{reviewer}.json"));
+            if !body.is_empty() {
+                fs::write(&output_file, body).expect("write reviewer output");
+            }
+            let archived_output_file =
+                archive_report_dir.join(format!("ah-review-{reviewer}.json"));
+            plans.push(ParallelReviewerRun {
+                reviewer: reviewer.to_string(),
+                workspace: PreparedReviewWorkspace {
+                    exec_path: workspace.clone(),
+                    cleanup_token: None,
+                    working_copy: "worktree".to_string(),
+                    provider: "git".to_string(),
+                    task_branch: None,
+                },
+                prompt_file: workspace_run_dir.join("prompts/x.prompt.md"),
+                archived_prompt_file: run_dir.path().join("prompts/x.prompt.md"),
+                output_file,
+                archived_output_file,
+                status_file: run_dir.path().join(format!("ah-review-{reviewer}.status")),
+                args: vec!["claude".to_string()],
+                command: "true".to_string(),
+            });
+        }
+
+        archive_review_reports(&plans).expect("archive must not fail");
+
+        // Every reviewer whose workspace report exists must end up in the
+        // archive directory verbatim. Reviewers that never produced a report
+        // are skipped silently, but the others must not be lost.
+        for (reviewer, body) in &bodies {
+            let archived = archive_report_dir.join(format!("ah-review-{reviewer}.json"));
+            if body.is_empty() {
+                assert!(
+                    !archived.exists(),
+                    "reviewers without a workspace report should not have an archive entry"
+                );
+            } else {
+                assert!(
+                    archived.exists(),
+                    "{reviewer} should have been archived; existing entries: {:?}",
+                    fs::read_dir(&archive_report_dir)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(fs::read_to_string(&archived).expect("read archived"), *body);
+            }
+        }
     }
 
     #[test]
