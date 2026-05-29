@@ -75,6 +75,11 @@ In release mode this runs any missing producer and then validates its evidence.
 In developer mode it runs only producers whose host capability is available and
 records unavailable producers honestly.
 
+Status evidence for completed Linux slices is expected to come from a fresh
+release-mode `--run-producers` run after a completed slice is added. That run
+records the lower-level producer evidence directories and `release_coverage=true`
+in the same `gate-summary.json`.
+
 ## Evidence Inputs
 
 The gate accepts evidence directories through arguments:

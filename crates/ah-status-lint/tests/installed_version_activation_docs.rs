@@ -1150,6 +1150,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
     );
     for term in [
         "`just test-linux-package-activation-gate`",
+        "`just test-linux-package-activation-gate --run-producers`",
         "`tests/package-activation-gate/Linux-Package-Activation-Gate-Test-Design.md`",
         "Docker/Linux package upgrade evidence gate",
         "Docker/Linux package rollback evidence gate",
@@ -1161,9 +1162,12 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "Incus prepared snapshot recipe",
         "`--mode release`",
         "fails closed unless every required Linux item is present, fresh, structurally valid, and passing",
+        "fresh producer run",
         "`--mode developer`",
         "`host-capabilities.json`",
+        "`release_coverage=true`",
         "`release_coverage=false`",
+        "`run_producers=true`",
         "`--run-producers`",
         "`post-takeover-rollback-evidence-gate-summary.json`",
         "`--native-post-takeover-rollback-evidence-dir`",
@@ -1173,8 +1177,12 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`just test-linux-package-activation-gate-self-test`",
         "missing, failing, stale, malformed, unavailable, and wrong-producer evidence",
         "`target/test-logs/linux-package-activation-gate/<run-id>/gate-summary.json`",
+        "`target/test-logs/linux-package-activation-gate/20260528T235025Z-68296/`",
+        "portable tarball, AppImage upgrade, AppImage rollback, and AppImage post-takeover rollback",
+        "`appimage_post_takeover_rollback`",
         "does not claim full M6/M7 completion",
         "Incus package-manager workloads",
+        "non-Docker portable/AppImage platform coverage",
         "VM/macOS/Windows package workloads",
         "full cross-platform release-gate orchestration",
     ] {
