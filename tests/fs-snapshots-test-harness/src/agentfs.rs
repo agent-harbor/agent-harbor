@@ -641,7 +641,7 @@ fn unmount_exact_stale_mount_point(mount_point: &Path) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn unmount_exact_stale_mount_point(_mount_point: &Path) -> Result<()> {
+fn unmount_exact_stale_mount_point(_mount_point: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
