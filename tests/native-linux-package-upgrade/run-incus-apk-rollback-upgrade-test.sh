@@ -23,6 +23,7 @@ if [ -z "$run_tag_component" ]; then
 fi
 
 # source-contract: target/test-logs/incus-native-linux-apk-rollback-upgrade/$run_id
+# source-contract: target/test-logs/incus-native-linux-apk-post-takeover-rollback-upgrade/$run_id
 EVIDENCE_DIR="$REPO_ROOT/target/test-logs/$EVIDENCE_NAMESPACE/$run_id"
 HOST_LOG="$EVIDENCE_DIR/host.log"
 PORTABLE_LOG="$EVIDENCE_DIR/build-portable-binaries.log"
@@ -81,6 +82,9 @@ proof_label() {
   case "$FAULT_MODE" in
   stale-runner-live-reference)
     printf 'incus_native_linux_apk_rollback_upgrade_preserves_old_generation\n'
+    ;;
+  after-successor-before-publication)
+    printf 'incus_native_linux_apk_post_takeover_rollback_upgrade_restores_previous_daemon\n'
     ;;
   *)
     printf 'incus_native_linux_apk_rollback_upgrade_unknown_fault_mode\n'
@@ -586,6 +590,12 @@ fault_mode_stale_runner = (
     and guest.get("stale_runner_live_reference_created") is True
     and guest.get("stale_runner_live_reference_cleared_before_repair") is True
 )
+fault_mode_after_successor_before_publication = (
+    fault_mode == "after-successor-before-publication"
+    and guest.get("fault_mode") == "after-successor-before-publication"
+    and guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
+    and guest.get("post_takeover_fault_logs_reported_takeover_and_rollback_success") is True
+)
 checks = {
     "guest_assertions_passed": guest.get("old_runner_survived_faulted_apk_upgrade") is True
     and guest.get("current_metadata_stayed_on_n_after_fault") is True
@@ -607,6 +617,21 @@ checks = {
         if fault_mode == "stale-runner-live-reference"
         else True
     ),
+    "fault_mode_after_successor_before_publication": (
+        fault_mode_after_successor_before_publication
+        if fault_mode == "after-successor-before-publication"
+        else True
+    ),
+    "post_takeover_fault_restored_daemon_from_new_n_process": (
+        guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
+        if fault_mode == "after-successor-before-publication"
+        else True
+    ),
+    "post_takeover_fault_logs_reported_takeover_and_rollback_success": (
+        guest.get("post_takeover_fault_logs_reported_takeover_and_rollback_success") is True
+        if fault_mode == "after-successor-before-publication"
+        else True
+    ),
     "apk_scriptlet_stripped_ah_daemon_upgrade_fault": guest.get(
         "apk_scriptlet_preserved_ah_daemon_upgrade_fault"
     )
@@ -617,7 +642,11 @@ checks = {
     and guest.get("version_n_plus_one") == version_n_plus_one,
     "old_runner_survived": guest.get("old_runner_survived_faulted_apk_upgrade") is True,
     "daemon_remains_on_n": guest.get("daemon_version_n_after_fault") is True
-    and guest.get("daemon_pid_unchanged_after_fault") is True,
+    and (
+        guest.get("daemon_pid_unchanged_after_fault") is True
+        if fault_mode == "stale-runner-live-reference"
+        else guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
+    ),
     "post_failure_runner_on_n": guest.get("post_failure_runner_payload_root") == post_failure_root,
     "repair_activated_n_plus_one": guest.get("apk_fix_reinstall_repair_succeeded") is True
     and guest.get("current_metadata_advanced_to_n_plus_one_after_repair") is True
@@ -662,8 +691,20 @@ payload = {
     },
     "old_runner_survived": guest.get("old_runner_survived_faulted_apk_upgrade") is True,
     "daemon_remains_on_n": guest.get("daemon_version_n_after_fault") is True
-    and guest.get("daemon_pid_unchanged_after_fault") is True,
+    and (
+        guest.get("daemon_pid_unchanged_after_fault") is True
+        if fault_mode == "stale-runner-live-reference"
+        else guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
+    ),
     "daemon_pid_unchanged_after_fault": guest.get("daemon_pid_unchanged_after_fault") is True,
+    "post_takeover_fault_restored_daemon_from_new_n_process": guest.get(
+        "post_takeover_fault_restored_daemon_from_new_n_process"
+    )
+    is True,
+    "post_takeover_fault_logs_reported_takeover_and_rollback_success": guest.get(
+        "post_takeover_fault_logs_reported_takeover_and_rollback_success"
+    )
+    is True,
     "stale_runner_live_reference_created": guest.get("stale_runner_live_reference_created") is True,
     "stale_runner_live_reference_cleared_before_repair": guest.get(
         "stale_runner_live_reference_cleared_before_repair"
@@ -702,7 +743,7 @@ PY
 
 main() {
   case "$FAULT_MODE" in
-  stale-runner-live-reference) ;;
+  stale-runner-live-reference | after-successor-before-publication) ;;
   *)
     printf 'unsupported Incus APK rollback fault mode: %s\n' "$FAULT_MODE" >&2
     exit 1

@@ -10,15 +10,15 @@ cspell:words ahapk prereq procps scriptlet scriptlets SHLVL
 ## Scope
 
 This test is the next Linux-verifiable M6 Incus package-manager workload
-proof. It is scoped to the Alpine APK/apk before-adoption rollback path and
-proves one Linux-verifiable fault point:
+proof. It is scoped to the Alpine APK/apk rollback path and proves two
+Linux-verifiable fault points:
 
 - `stale-runner-live-reference`, where the N+1 package post-upgrade
   activation fails before the successor daemon takes over because a stale
   dead-pid runner live reference blocks adoption.
-
-It does **not** cover the post-takeover publication-failure mode; that is
-tracked as a separate Incus APK slice.
+- `after-successor-before-publication`, where the successor N+1 daemon has
+  already taken over and then fails before the activation-store `current`
+  pointer is published, so the daemon is rolled back to a new N process.
 
 The proof uses real version N and N+1 `.apk` packages for
 `agent-harbor-fs` and `agent-harbor-cli` built from the production nFPM
@@ -37,18 +37,27 @@ command line. The guest driver records that behavior with an `apk add`
 environment probe package and asserts that both fault variables are
 absent from the scriptlet environment.
 
-Because apk strips `AH_DAEMON_UPGRADE_FAULT`, the proof does not use an
-environment fault as the effective trigger. The guest driver intentionally
-sets `AH_DAEMON_UPGRADE_FAULT=before-adoption` on the failing `apk add`
-command line, records that apk strips it, and uses an
-activation-state-level fault instead: a stale dead-pid runner live
-reference under `/var/lib/agent-harbor/live-references/`.
+Because apk strips both fault variables, the proof does not use an
+environment fault as the effective trigger for either mode. The guest
+driver still sets `AH_DAEMON_UPGRADE_FAULT` / `AH_DAEMON_ACTIVATION_FAULT`
+on the failing `apk add` command line, records that apk strips them, and
+uses an activation-state-level fault instead:
 
-The Incus APK rollback proof therefore uses the same Docker-driver
-`stale-runner-live-reference` mode and the same
-`guest-apk-rollback-upgrade-driver.sh` without modification. The host
-runner only accepts `stale-runner-live-reference` and rejects any other
-fault mode.
+- In `stale-runner-live-reference` mode the driver pre-creates a stale
+  dead-pid runner live reference under
+  `/var/lib/agent-harbor/live-references/`, which makes apk's pre-publish
+  adoption check refuse to swing the activation-store `current` pointer.
+- In `after-successor-before-publication` mode the driver injects a real
+  activation-store `current` pointer publication fault: it pre-creates a
+  blocking directory at the `current` symlink target so the successor N+1
+  daemon takes over and then fails when it tries to publish the new
+  pointer. The daemon then rolls back from N+1 to a fresh N process.
+
+The Incus APK rollback proof therefore uses the same
+`guest-apk-rollback-upgrade-driver.sh` as the Docker APK proof without
+modification and accepts both `stale-runner-live-reference` and
+`after-successor-before-publication` fault modes through
+`AH_INCUS_APK_ROLLBACK_UPGRADE_FAULT_MODE`. Other modes are rejected.
 
 ## Prepared Base Snapshot
 
@@ -99,20 +108,53 @@ AH_APK_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE
 AH_APK_ROLLBACK_UPGRADE_FAULT_MODE=stale-runner-live-reference
 ```
 
+The post-takeover publication-failure Just target reuses the same prepared
+Alpine base, real nFPM `.apk` packages, real `apk add --allow-untrusted`
+transaction, and guest driver, but sets the Incus wrapper fault mode:
+
+```text
+AH_INCUS_APK_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication
+```
+
+The host forwards that mode to the guest as:
+
+```text
+AH_APK_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication
+```
+
 Inside the guest, the driver installs N with `apk add --allow-untrusted`,
 starts the real daemon and a long-running N `ah agent record` runner,
 records apk's stripping of `AH_DAEMON_UPGRADE_FAULT` and
 `AH_DAEMON_ACTIVATION_FAULT` from maintainer scripts via the probe
-package, creates a stale dead-pid runner live reference from a real
-killed N runner, attempts the N+1 `apk add --allow-untrusted` upgrade and
-requires it to fail because the successor activation step refuses to
-adopt while the stale reference exists, verifies current metadata remains
-on N, verifies the old runner is still on N, starts a post-failure runner
-that still resolves to N, clears only the induced stale reference,
-repairs with `apk fix --reinstall` against a local N+1 repair repository,
+package, and then takes the fault-mode-specific path.
+
+In `stale-runner-live-reference` mode the driver creates a stale dead-pid
+runner live reference from a real killed N runner, attempts the N+1
+`apk add --allow-untrusted` upgrade and requires it to fail because the
+successor activation step refuses to adopt while the stale reference
+exists, verifies current metadata remains on N, verifies the old runner
+is still on N (daemon PID unchanged), starts a post-failure runner that
+still resolves to N, clears only the induced stale reference, repairs
+with `apk fix --reinstall` against a local N+1 repair repository,
 verifies N+1 is activated, verifies a new runner resolves to N+1, and
 proves cleanup refuses live old runners before succeeding after they
 exit.
+
+In `after-successor-before-publication` mode the driver pre-creates a real
+activation-store `current` pointer publication fault (a blocking directory
+where the new `current` symlink target must land), attempts the N+1
+`apk add --allow-untrusted` upgrade and requires it to fail after the
+successor N+1 daemon has taken over but before the new `current` pointer
+is published. The expected rollback state is generation N after the
+failed transaction: current metadata still points at N, the original N
+runner remains live, the daemon is restored to N from a new process
+instead of leaving the failed N+1 process in charge, and a post-failure
+runner resolves to N. The repair step is the same real
+`apk fix --reinstall` path; after repair, current metadata advances to
+N+1, the daemon hands off to N+1, a new runner resolves to N+1, and
+cleanup refuses live old N runners before succeeding after they exit.
+Guest evidence must include scriptlet logs that mention both successor
+takeover and daemon rollback success.
 
 The host pulls `/evidence`, validates guest `assertions.json`, writes a
 host `assertions.json`, deletes the disposable clone before success, and
@@ -130,14 +172,20 @@ The before-adoption (stale runner) workload run creates:
 target/test-logs/incus-native-linux-apk-rollback-upgrade/<run-id>/
 ```
 
+The post-takeover publication-failure workload run creates:
+
+```text
+target/test-logs/incus-native-linux-apk-post-takeover-rollback-upgrade/<run-id>/
+```
+
 The evidence includes host logs, package build logs, package inventory,
 Incus command logs, pulled guest evidence, and host assertions. The host
 `assertions.json` confirms `status=passed`, `package_manager_apk=true`,
-`rollback_fault_mode=stale-runner-live-reference`,
-`old_runner_survived=true`, `daemon_remains_on_n=true`,
-`daemon_pid_unchanged_after_fault=true`,
-`stale_runner_live_reference_created=true`,
-`stale_runner_live_reference_cleared_before_repair=true`,
+the selected `rollback_fault_mode`, including
+`rollback_fault_mode=stale-runner-live-reference` for the before-adoption
+target and `rollback_fault_mode=after-successor-before-publication` for
+the post-takeover target, `old_runner_survived=true`,
+`daemon_remains_on_n=true`,
 `apk_scriptlet_preserved_ah_daemon_upgrade_fault=false`,
 `apk_recorded_n_plus_one_after_fault=true`,
 `post_failure_runner_on_n=true`, `repair_activated_n_plus_one=true`,
@@ -147,14 +195,22 @@ Incus command logs, pulled guest evidence, and host assertions. The host
 `real_nfpm_apk_packages_built=true`, `no_simulator_shortcuts=true`,
 `clone_deleted_before_success=true`,
 `generated_base_deleted_or_external=true`, and
-`generated_network_deleted_or_external=true`. Guest evidence includes apk
-package-manager logs, the faulted `apk add` status, the
-`apk-upgrade-fault.expected-error-lines.log` scriptlet error-line
-evidence, the apk scriptlet environment probe outputs
+`generated_network_deleted_or_external=true`. In before-adoption mode the
+host also confirms `daemon_pid_unchanged_after_fault=true`,
+`stale_runner_live_reference_created=true`, and
+`stale_runner_live_reference_cleared_before_repair=true`. In
+post-takeover mode the host confirms
+`post_takeover_fault_restored_daemon_from_new_n_process=true` and
+`post_takeover_fault_logs_reported_takeover_and_rollback_success=true`.
+Guest evidence includes apk package-manager logs, the faulted `apk add`
+status, the `apk-upgrade-fault.expected-error-lines.log` scriptlet
+error-line evidence, the apk scriptlet environment probe outputs
 (`apk-scriptlet-env-probe.env`, `apk-scriptlet-env-probe.fault`,
 `apk-env-probe.status`), the
 `stale-runner-live-reference-before-fault.json` and
-`stale-runner-live-reference-cleared.json` evidence, the
+`stale-runner-live-reference-cleared.json` evidence when that mode is
+selected, post-takeover daemon-rollback evidence when the
+`after-successor-before-publication` mode is selected, the
 `apk-repair-repository.txt` and `apk-fix-after-fault.*.log` repair
 artifacts, current metadata snapshots, daemon PID snapshots, runner
 manifests, `/proc/<pid>/exe` captures, live-reference snapshots, cleanup
@@ -162,13 +218,14 @@ refusal/success logs, and guest `assertions.json`.
 
 ## Non-Goals
 
-This bounded slice does not implement Incus APK/apk post-takeover
-publication-failure rollback (tracked as a separate slice), Incus
-Pacman/Arch, Incus `agent-harbor-ai-tools`, real-adapter sessions, VM
-package workloads, macOS package workloads, Windows package workloads,
-Linux package release-gate integration, AppImage auto-update, non-Docker
+This bounded slice does not implement Incus Pacman/Arch, Incus
+`agent-harbor-ai-tools`, real-adapter sessions, VM package workloads,
+macOS package workloads, Windows package workloads, Linux package
+release-gate integration, AppImage auto-update, non-Docker
 portable/AppImage platform coverage, broader package-manager/container/VM
 rollback coverage, or full M6/M7 completion. It also does not claim that
-`AH_DAEMON_UPGRADE_FAULT=before-adoption` can reach apk maintainer
-scripts; the evidence demonstrates the opposite on the tested Alpine
-edge / apk-tools version.
+`AH_DAEMON_UPGRADE_FAULT=before-adoption` or
+`AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication` can reach
+apk maintainer scripts; the evidence demonstrates the opposite on the
+tested Alpine edge / apk-tools version, which is why both proofs use
+real activation-state-level faults rather than environment-driven ones.

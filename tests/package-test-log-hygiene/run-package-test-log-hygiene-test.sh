@@ -233,6 +233,7 @@ SLOW_TARGETS_NOT_RUN = [
     "test-incus-apk-package-base",
     "test-incus-native-linux-apk-upgrade",
     "test-incus-native-linux-apk-rollback-upgrade",
+    "test-incus-native-linux-apk-post-takeover-rollback-upgrade",
     "test-package-activation-release-gate",
 ]
 

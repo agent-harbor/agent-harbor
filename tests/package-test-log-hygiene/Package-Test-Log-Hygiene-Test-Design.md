@@ -22,8 +22,8 @@ entrypoints that represent completed Linux-verifiable slices:
   prepared-matrix, base-image, Incus DEB upgrade/rollback workload,
   Incus DEB post-takeover rollback workload, Incus RPM upgrade workload,
   Incus RPM rollback workload, Incus RPM post-takeover rollback workload,
-  Incus APK upgrade workload, Incus APK rollback workload, and
-  evidence-gate entrypoints under
+  Incus APK upgrade workload, Incus APK rollback workload, Incus APK
+  post-takeover rollback workload, and evidence-gate entrypoints under
   `tests/native-linux-package-upgrade/`.
 - Portable tarball and portable/AppImage evidence-gate entrypoints under
   `tests/portable-linux-upgrade/`.
@@ -113,9 +113,10 @@ Incus RPM package workloads including `test-incus-native-linux-rpm-upgrade`,
 `test-incus-native-linux-rpm-rollback-upgrade`, and
 `test-incus-native-linux-rpm-post-takeover-rollback-upgrade`, Incus APK
 package workloads including `test-incus-apk-package-base`,
-`test-incus-native-linux-apk-upgrade`, and
-`test-incus-native-linux-apk-rollback-upgrade`, or slow evidence-bundle
-producers.
+`test-incus-native-linux-apk-upgrade`,
+`test-incus-native-linux-apk-rollback-upgrade`, and
+`test-incus-native-linux-apk-post-takeover-rollback-upgrade`, or slow
+evidence-bundle producers.
 
 The prepared-matrix evidence-export self-test uses explicit wrapper self-test
 environment variables to replace only the prepare, validate, and matrix
@@ -166,7 +167,8 @@ This gate does not claim:
 - Remaining Incus package-manager workloads beyond the completed DEB/apt
   upgrade, before-adoption rollback, post-takeover rollback, RPM/dnf upgrade,
   RPM/dnf before-adoption rollback, RPM/dnf post-takeover rollback,
-  APK/apk upgrade, and APK/apk before-adoption rollback slices.
+  APK/apk upgrade, APK/apk before-adoption rollback, and APK/apk
+  post-takeover rollback slices.
 - QEMU/libvirt VM package workloads or restore executors.
 - macOS or Windows package workloads.
 - AppImage auto-update behavior.
