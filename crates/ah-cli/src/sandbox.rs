@@ -746,10 +746,18 @@ impl SandboxRunArgs {
                     .find(|(k, _)| k == "PATH")
                     .map(|(_, v)| v.clone())
                     .unwrap_or_default();
+                // Use the platform-native PATH separator (`;` on Windows,
+                // `:` elsewhere).  A hard-coded `:` was corrupting Windows
+                // PATH: the prepended entry got fused with the first real
+                // entry across a `;`, dropping that real entry from the
+                // search.  In our setup this dropped the MinGW gcc dir, so
+                // inside-sandbox `gcc` resolved to a stranded `gcc.exe`
+                // shim that cannot find its companion cc1.
+                let sep = if cfg!(windows) { ';' } else { ':' };
                 let new_path = if existing_path.is_empty() {
                     exe_dir_str
                 } else {
-                    format!("{exe_dir_str}:{existing_path}")
+                    format!("{exe_dir_str}{sep}{existing_path}")
                 };
                 env_vars.retain(|(k, _)| k != "PATH");
                 env_vars.push(("PATH".to_string(), new_path));
