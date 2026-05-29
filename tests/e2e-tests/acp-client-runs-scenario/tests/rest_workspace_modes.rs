@@ -51,6 +51,24 @@
 //! # Setup
 //!
 //! Run `just create-test-filesystems` to create ZFS and Btrfs test filesystems.
+//!
+//! # TODO (Issue D — `--working-copy isolated --fs-snapshots git` diagnostic)
+//!
+//! The CLI-level resolver now emits a `tracing::warn!` (message:
+//! "CoW overlay requested but no CoW-capable provider available; falling back
+//! to worktree") whenever a CoW working-copy is requested but only the Git
+//! provider qualifies — see `resolve_workspace_prepare_fs_snapshots` in
+//! `crates/ah-cli/src/agent/workspace.rs` and its unit tests. The REST
+//! harness in this file does NOT currently surface CLI tracing events
+//! (`RestTaskHarnessBuilder` spawns the agent in-process via the REST
+//! TaskExecutor rather than driving `ah agent workspace prepare` as a child
+//! process, so the warn goes to the test logger, not into the harness's
+//! event stream). A proper higher-layer cell here would either (a) drive
+//! `ah agent workspace prepare --working-copy isolated --fs-snapshots git
+//! --json` directly via `assert_cmd` and grep its stderr for the diagnostic
+//! string, or (b) install a `tracing_subscriber` test layer in the harness
+//! that buffers warn-level events. Pick (a) when wiring this up — it
+//! exercises the exact production code path that ships in the `ah` binary.
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
 use anyhow::{Context, Result};

@@ -214,14 +214,25 @@ impl WorkspacePrepareArgs {
             repo_path.display()
         );
 
-        let effective_fs_snapshots =
-            effective_workspace_prepare_fs_snapshots(self.fs_snapshots, self.working_copy);
+        let (effective_fs_snapshots, diagnostic) = resolve_workspace_prepare_fs_snapshots(
+            self.fs_snapshots,
+            self.working_copy,
+            detect_best_cow_provider(&repo_path),
+        );
         if effective_fs_snapshots != self.fs_snapshots {
             tracing::info!(
                 requested_provider = ?self.fs_snapshots,
                 effective_provider = ?effective_fs_snapshots,
                 working_copy = ?self.working_copy,
                 "Using provider required by requested working-copy mode"
+            );
+        }
+        if let Some(message) = diagnostic {
+            tracing::warn!(
+                requested_provider = ?self.fs_snapshots,
+                requested_working_copy = ?self.working_copy,
+                effective_provider = ?effective_fs_snapshots,
+                "{message}"
             );
         }
 
@@ -452,14 +463,84 @@ impl WorkspacePrepareArgs {
     }
 }
 
-fn effective_workspace_prepare_fs_snapshots(
+/// Diagnostic emitted (per spec FS-Snapshots-Overview.md §"Provider Selection (Auto)"
+/// point 4) when a CoW-overlay working copy is requested but no CoW-capable
+/// provider is available on the host, forcing a fallback to a Git worktree.
+const COW_FALLBACK_DIAGNOSTIC: &str =
+    "CoW overlay requested but no CoW-capable provider available; falling back to worktree";
+
+/// Resolve the effective fs-snapshot provider for a `workspace prepare` invocation,
+/// honoring the spec rule (FS-Snapshots-Overview.md §"Provider Selection (Auto)"):
+/// when CoW-overlay is requested but only Git is available the orchestrator
+/// SHALL fall back to worktree mode and emit a diagnostic.
+///
+/// Arguments:
+/// - `fs_snapshots`: the user-requested `--fs-snapshots` value
+/// - `working_copy`: the user-requested `--working-copy` value
+/// - `best_cow_provider`: the highest-scoring CoW-capable provider detected for
+///   the host (None when only Git is available). This is injected so the
+///   resolver can be tested without touching the live filesystem.
+///
+/// Returns `(effective_provider, Option<diagnostic_message>)`. The caller is
+/// responsible for emitting the diagnostic via `tracing::warn!` so it surfaces
+/// in `ah doctor` and verbose logs.
+fn resolve_workspace_prepare_fs_snapshots(
     fs_snapshots: FsSnapshotsType,
     working_copy: WorkingCopyMode,
-) -> FsSnapshotsType {
+    best_cow_provider: Option<FsSnapshotsType>,
+) -> (FsSnapshotsType, Option<&'static str>) {
+    // Explicit Worktree working-copy implies the Git provider when the user
+    // didn't pick one (preserves the original Auto+Worktree → Git mapping).
     if fs_snapshots == FsSnapshotsType::Auto && working_copy == WorkingCopyMode::Worktree {
-        FsSnapshotsType::Git
-    } else {
-        fs_snapshots
+        return (FsSnapshotsType::Git, None);
+    }
+
+    // Spec rule: when a CoW overlay is requested (Auto/Isolated/CowOverlay
+    // working-copy) but the only available provider is Git, fall back to a
+    // worktree-equivalent provider and emit a diagnostic.
+    let wants_cow = matches!(
+        working_copy,
+        WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay | WorkingCopyMode::Worktree
+    );
+    let cow_unavailable = best_cow_provider.is_none();
+
+    match (fs_snapshots, wants_cow, cow_unavailable) {
+        // (Auto, Auto): pick the best CoW provider if one exists; otherwise
+        // fall back to Git + diagnostic.
+        (FsSnapshotsType::Auto, true, false) => (
+            best_cow_provider.expect("checked is_some via !cow_unavailable"),
+            None,
+        ),
+        (FsSnapshotsType::Auto, true, true) => {
+            (FsSnapshotsType::Git, Some(COW_FALLBACK_DIAGNOSTIC))
+        }
+
+        // (Isolated/CowOverlay/Worktree + Git): user explicitly asked for Git
+        // while also requesting CoW isolation. Honor the user's provider but
+        // surface a diagnostic so the unmet CoW intent doesn't pass silently.
+        (FsSnapshotsType::Git, true, _) if working_copy != WorkingCopyMode::Worktree => {
+            (FsSnapshotsType::Git, Some(COW_FALLBACK_DIAGNOSTIC))
+        }
+
+        _ => (fs_snapshots, None),
+    }
+}
+
+/// Detect the best available CoW-capable provider for the given repo path, in
+/// the spec-mandated preference order (ZFS → Btrfs → AgentFS). Returns `None`
+/// when only Git would qualify.
+///
+/// Implemented by delegating to `ah_fs_snapshots::provider_for` and mapping
+/// its choice back to the CLI `FsSnapshotsType` enum.
+fn detect_best_cow_provider(repo_path: &Path) -> Option<FsSnapshotsType> {
+    let provider = ah_fs_snapshots::provider_for(repo_path).ok()?;
+    match provider.kind() {
+        ah_fs_snapshots::SnapshotProviderKind::Zfs => Some(FsSnapshotsType::Zfs),
+        ah_fs_snapshots::SnapshotProviderKind::Btrfs => Some(FsSnapshotsType::Btrfs),
+        ah_fs_snapshots::SnapshotProviderKind::AgentFs => Some(FsSnapshotsType::Agentfs),
+        ah_fs_snapshots::SnapshotProviderKind::Git
+        | ah_fs_snapshots::SnapshotProviderKind::Auto
+        | ah_fs_snapshots::SnapshotProviderKind::Disable => None,
     }
 }
 
@@ -638,4 +719,157 @@ pub fn ensure_task_branch(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for the `--working-copy`/`--fs-snapshots` resolver and CLI
+    //! defaults. See Issue D and
+    //! `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md` §"Configuration"
+    //! and §"Provider Selection (Auto)".
+    use super::*;
+    use crate::common_agent_flags::CommonAgentFlags;
+    use clap::{CommandFactory, Parser};
+
+    /// Thin clap wrapper used by the default-parsing tests so we exercise the
+    /// exact same clap definitions the binary uses (mirrors how
+    /// `CommonAgentFlags` is embedded in `code.rs`/`acp.rs`/launchers via
+    /// `#[command(flatten)]`).
+    #[derive(Parser, Debug)]
+    struct CommonAgentFlagsHarness {
+        #[command(flatten)]
+        common: CommonAgentFlags,
+    }
+
+    /// Return the clap-declared default-value string for the given long flag
+    /// on the `CommonAgentFlags` clap definition. Asserting on this surfaces
+    /// the literal `default_value = "..."` attribute the binary ships with,
+    /// regardless of which enum variant the alias decodes to.
+    fn cli_default_value_for(flag: &str) -> String {
+        let cmd = CommonAgentFlagsHarness::command();
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_long() == Some(flag))
+            .unwrap_or_else(|| panic!("--{flag} not found in CommonAgentFlags clap definition"));
+        arg.get_default_values()
+            .first()
+            .and_then(|v| v.to_str())
+            .unwrap_or_else(|| panic!("--{flag} has no default_value attribute"))
+            .to_string()
+    }
+
+    #[test]
+    fn auto_auto_with_cow_provider_resolves_to_cow_without_diagnostic() {
+        // (Auto, Auto) on a host where a CoW-capable provider is detected
+        // must resolve to that CoW provider (per spec §"Provider Selection
+        // (Auto)" preference order: ZFS → Btrfs → AgentFS) and emit no
+        // fallback diagnostic.
+        let (resolved, diagnostic) = resolve_workspace_prepare_fs_snapshots(
+            FsSnapshotsType::Auto,
+            WorkingCopyMode::Isolated,
+            Some(FsSnapshotsType::Zfs),
+        );
+        assert_eq!(resolved, FsSnapshotsType::Zfs);
+        assert!(
+            diagnostic.is_none(),
+            "expected no diagnostic when CoW is available, got: {diagnostic:?}"
+        );
+    }
+
+    #[test]
+    fn auto_auto_with_only_git_falls_back_with_diagnostic() {
+        // (Auto, Auto) when only Git qualifies must fall back to Git AND
+        // surface the spec-mandated diagnostic so the user knows their CoW
+        // intent could not be honored.
+        let (resolved, diagnostic) = resolve_workspace_prepare_fs_snapshots(
+            FsSnapshotsType::Auto,
+            WorkingCopyMode::Isolated,
+            None,
+        );
+        assert_eq!(resolved, FsSnapshotsType::Git);
+        let message = diagnostic.expect("diagnostic SHOULD be emitted per spec");
+        assert!(
+            message.contains("CoW") && message.contains("falling back"),
+            "diagnostic should mention CoW fallback, got: {message}"
+        );
+    }
+
+    #[test]
+    fn isolated_with_explicit_git_emits_diagnostic() {
+        // `--working-copy isolated --fs-snapshots git` is the headline bug
+        // from Issue D: it must keep using Git AND emit the diagnostic so
+        // the CoW request is not silently dropped.
+        let (resolved, diagnostic) = resolve_workspace_prepare_fs_snapshots(
+            FsSnapshotsType::Git,
+            WorkingCopyMode::Isolated,
+            Some(FsSnapshotsType::Zfs), // even with a CoW provider available
+        );
+        assert_eq!(resolved, FsSnapshotsType::Git);
+        let message = diagnostic.expect("diagnostic SHOULD be emitted per spec");
+        assert!(
+            message.contains("CoW") && message.contains("falling back"),
+            "diagnostic should mention CoW fallback, got: {message}"
+        );
+    }
+
+    #[test]
+    fn worktree_with_auto_keeps_legacy_git_mapping() {
+        // The original Auto+Worktree → Git mapping must be preserved (the
+        // user explicitly opted into worktree mode, so no diagnostic).
+        let (resolved, diagnostic) = resolve_workspace_prepare_fs_snapshots(
+            FsSnapshotsType::Auto,
+            WorkingCopyMode::Worktree,
+            Some(FsSnapshotsType::Zfs),
+        );
+        assert_eq!(resolved, FsSnapshotsType::Git);
+        assert!(diagnostic.is_none());
+    }
+
+    #[test]
+    fn explicit_provider_is_honored_without_diagnostic() {
+        // Explicit non-Git providers must pass through unchanged regardless
+        // of the requested working-copy mode.
+        let (resolved, diagnostic) = resolve_workspace_prepare_fs_snapshots(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::Isolated,
+            Some(FsSnapshotsType::Zfs),
+        );
+        assert_eq!(resolved, FsSnapshotsType::Zfs);
+        assert!(diagnostic.is_none());
+    }
+
+    #[test]
+    fn cli_default_working_copy_is_auto() {
+        // Per FS-Snapshots-Overview.md §"Configuration" the `--working-copy`
+        // flag defaults to `auto`. We assert on the clap-level
+        // `default_value` attribute (the literal string the binary ships
+        // with) so this stays accurate even though the `auto` alias decodes
+        // to the legacy `Isolated` variant for backward compatibility.
+        assert_eq!(
+            cli_default_value_for("working-copy"),
+            "auto",
+            "--working-copy must default to 'auto' per spec"
+        );
+        // And the default must round-trip through clap parsing — the alias
+        // must be accepted as a CLI value.
+        let parsed = CommonAgentFlagsHarness::try_parse_from(["test-bin"])
+            .expect("default argv should parse with --working-copy default of 'auto'");
+        // The `auto` alias decodes to `Isolated` (the historical variant
+        // implementing the same "CoW-or-worktree, never in-place" semantics).
+        assert_eq!(
+            parsed.common.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::Isolated
+        );
+    }
+
+    #[test]
+    fn cli_default_fs_snapshots_is_auto() {
+        // Per FS-Snapshots-Overview.md §"Configuration" the `--fs-snapshots`
+        // flag also defaults to `auto`. Locked-in here to catch accidental
+        // regressions like the one Issue D fixes for `--working-copy`.
+        assert_eq!(cli_default_value_for("fs-snapshots"), "auto");
+        let parsed = CommonAgentFlagsHarness::try_parse_from(["test-bin"])
+            .expect("default argv should parse");
+        assert_eq!(parsed.common.fs_snapshots.as_config_str(), "auto");
+    }
 }

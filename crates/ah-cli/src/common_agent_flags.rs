@@ -248,11 +248,27 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub use_desktop_skill: bool,
 
-    /// Working copy mode for filesystem isolation
-    #[arg(long, value_enum, default_value = "isolated")]
+    /// Working copy mode for filesystem isolation.
+    ///
+    /// Defaults to `auto`, which per
+    /// `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md` §"Configuration"
+    /// means "guarantee source isolation via CoW overlay when available, fall
+    /// back to a worktree with a diagnostic otherwise" (i.e. never `in-place`).
+    /// Accepted values: `auto|cow-overlay|worktree|in-place`. The legacy alias
+    /// `isolated` is still accepted for backward compatibility and decodes to
+    /// `auto`.
+    #[arg(long, value_enum, default_value = "auto")]
     pub working_copy: ah_fs_snapshots::WorkingCopyMode,
 
-    /// Filesystem snapshot provider
+    /// Filesystem snapshot provider.
+    ///
+    /// Defaults to `auto`, which per
+    /// `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md` §"Provider
+    /// Selection (Auto)" evaluates providers in the order ZFS → Btrfs →
+    /// AgentFS → Git and picks the highest-scoring one. When a CoW overlay is
+    /// requested but only Git qualifies, the orchestrator falls back to a
+    /// worktree and emits a diagnostic.
+    /// Accepted values: `auto|zfs|btrfs|agentfs|git|disable`.
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
 
