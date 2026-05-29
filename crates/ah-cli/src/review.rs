@@ -1674,6 +1674,18 @@ async fn wait_for_parallel_reviewers(
                 ));
                 continue;
             }
+            if let Err(error) = validate_workspace_changed_paths_for_fixes(
+                &plan.reviewer,
+                &plan.workspace.exec_path,
+                plan.workspace.base_commit.as_deref(),
+                &report,
+            ) {
+                failures.push(format!(
+                    "{} reviewer report rejected: {error}",
+                    plan.reviewer
+                ));
+                continue;
+            }
             println!(
                 "{} reviewer verdict: {} ({})",
                 plan.reviewer,
@@ -1784,6 +1796,12 @@ async fn run_prepared_reviewers_directly(
         })?;
         validate_review_report(&plan.reviewer, &report)?;
         validate_workspace_has_commit_for_fixes(
+            &plan.reviewer,
+            &plan.workspace.exec_path,
+            plan.workspace.base_commit.as_deref(),
+            &report,
+        )?;
+        validate_workspace_changed_paths_for_fixes(
             &plan.reviewer,
             &plan.workspace.exec_path,
             plan.workspace.base_commit.as_deref(),
@@ -3380,6 +3398,282 @@ fn format_fix_without_commit_nudge(reviewer: &str, workspace: &Path) -> String {
     )
 }
 
+/// Hallucination guard: every `fixes_applied[].path` must correspond to a real
+/// edit in the reviewer's `<base>..HEAD` diff. The 2026-05-29 platform-security
+/// post-mortem (see Issue G in the platform-deployment campaign) showed a
+/// `security-lifecycle` reviewer report listing five fixes whose paths were
+/// NEVER touched in the workspace — either the agent fabricated the diff or
+/// wrote the commit to the wrong cwd. Without this gate, hallucinated reports
+/// are indistinguishable from real ones at merge time.
+///
+/// The validator:
+/// 1. Enumerates the workspace's actual changed paths via
+///    `git diff --name-only <base>..HEAD`. Submodule pointer bumps show up as
+///    a single entry whose pathname is the submodule directory.
+/// 2. For each `fixes_applied[].path`, checks membership in that set OR,
+///    if the path lives inside a submodule whose pointer moved, recurses into
+///    the submodule with `git ls-tree` (to recover the base SHA the
+///    superproject recorded) and verifies the path is in the submodule's own
+///    `<subbase>..<subhead>` diff.
+/// 3. Returns an error listing every claimed-but-missing path so the
+///    follow-up nudge can be precise.
+///
+/// Returns `Ok(())` when:
+///   - `fixes_applied` is empty, OR
+///   - `base_commit` is `None` (no-op for non-git modes, matching
+///     `validate_workspace_has_commit_for_fixes`), OR
+///   - every claimed path appears in the workspace's real diff.
+fn validate_workspace_changed_paths_for_fixes(
+    reviewer: &str,
+    workspace: &Path,
+    base_commit: Option<&str>,
+    report: &ReviewReport,
+) -> anyhow::Result<()> {
+    if report.fixes_applied.is_empty() {
+        return Ok(());
+    }
+    let Some(base) = base_commit else {
+        return Ok(());
+    };
+
+    // Collect the claimed paths (normalize: drop a leading `./` if present).
+    // A claim without a `path` field is silently skipped — the schema
+    // validator handles that case independently.
+    let mut claimed_paths: Vec<String> = Vec::new();
+    for fix in &report.fixes_applied {
+        if let Some(path) = fix.get("path").and_then(Value::as_str) {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = trimmed.trim_start_matches("./").to_string();
+            claimed_paths.push(normalized);
+        }
+    }
+    if claimed_paths.is_empty() {
+        return Ok(());
+    }
+
+    let changed = collect_workspace_changed_paths(workspace, base).with_context(|| {
+        format!(
+            "failed to enumerate {reviewer} reviewer workspace diff against base {base} at {}",
+            workspace.display()
+        )
+    })?;
+
+    let mut missing: Vec<String> = Vec::new();
+    for claimed in &claimed_paths {
+        if changed.contains(claimed) {
+            continue;
+        }
+        match claimed_path_inside_changed_submodule(workspace, base, claimed, &changed)? {
+            SubmodulePathStatus::PresentInSubmoduleDiff => continue,
+            SubmodulePathStatus::NotASubmodulePath => {}
+            SubmodulePathStatus::SubmoduleUnchanged
+            | SubmodulePathStatus::MissingFromSubmoduleDiff => {}
+        }
+        missing.push(claimed.clone());
+    }
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    anyhow::bail!(
+        "{reviewer} reviewer report lists {n} fix path(s) that are not present in the workspace's actual git diff against base {base} at {workspace}: [{paths}]. \
+         Either make the edit in this turn and commit it, or remove the bogus entries from fixes_applied.",
+        n = missing.len(),
+        workspace = workspace.display(),
+        paths = missing.join(", "),
+    );
+}
+
+/// Run `git diff --name-only <base>..HEAD` and return the set of paths it
+/// reports. Submodule pointer bumps surface as a single entry whose name is
+/// the submodule directory.
+fn collect_workspace_changed_paths(
+    workspace: &Path,
+    base: &str,
+) -> anyhow::Result<BTreeSet<String>> {
+    let range = format!("{base}..HEAD");
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["diff", "--name-only", &range])
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run `git diff --name-only {range}` in {}",
+                workspace.display()
+            )
+        })?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "`git diff --name-only {range}` failed in {}: {}",
+            workspace.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.trim_start_matches("./").to_string())
+        .collect())
+}
+
+#[derive(Debug, PartialEq)]
+enum SubmodulePathStatus {
+    /// The claimed path lives under a submodule whose pointer moved AND the
+    /// path appears in the submodule's own `<subbase>..<subhead>` diff.
+    PresentInSubmoduleDiff,
+    /// The claimed path is not inside any directory that appears as a
+    /// (potential) submodule entry in the superproject's diff.
+    NotASubmodulePath,
+    /// The claimed path's prefix is a submodule, but the submodule pointer in
+    /// the superproject did NOT move — i.e. nothing was committed inside.
+    SubmoduleUnchanged,
+    /// Submodule pointer moved but the claimed path is not part of the
+    /// submodule's diff between base and head.
+    MissingFromSubmoduleDiff,
+}
+
+/// If `claimed` is `<sub>/<rest>` for some `<sub>` that appears in the
+/// superproject's changed-path set as a submodule pointer bump, recurse into
+/// `<workspace>/<sub>` with `git ls-tree <superbase>` to recover the
+/// submodule's base SHA and `git ls-tree HEAD` to recover its current SHA,
+/// then verify `<rest>` shows up in the submodule's `<subbase>..<subhead>`
+/// diff. This is the submodule-aware branch of the hallucination guard.
+fn claimed_path_inside_changed_submodule(
+    workspace: &Path,
+    superbase: &str,
+    claimed: &str,
+    superproject_changed: &BTreeSet<String>,
+) -> anyhow::Result<SubmodulePathStatus> {
+    // Find the longest changed-path prefix of `claimed` that could be a
+    // submodule directory. We iterate over the changed entries (typically
+    // small) and pick the one that is a strict directory prefix of `claimed`.
+    let mut sub_dir: Option<&str> = None;
+    for entry in superproject_changed {
+        let prefix = format!("{entry}/");
+        if claimed.starts_with(&prefix) {
+            // Prefer the longest match (handles nested submodules).
+            if sub_dir.is_none_or(|cur| entry.len() > cur.len()) {
+                sub_dir = Some(entry.as_str());
+            }
+        }
+    }
+    let Some(sub_dir) = sub_dir else {
+        return Ok(SubmodulePathStatus::NotASubmodulePath);
+    };
+
+    // Confirm the changed entry is actually a submodule (gitlink, mode
+    // 160000) at both ends. We use `git ls-tree` so this works without
+    // relying on .gitmodules being present in the worktree.
+    let subbase = match read_submodule_sha(workspace, superbase, sub_dir)? {
+        Some(sha) => sha,
+        None => return Ok(SubmodulePathStatus::NotASubmodulePath),
+    };
+    let subhead = match read_submodule_sha(workspace, "HEAD", sub_dir)? {
+        Some(sha) => sha,
+        None => return Ok(SubmodulePathStatus::NotASubmodulePath),
+    };
+    if subbase == subhead {
+        return Ok(SubmodulePathStatus::SubmoduleUnchanged);
+    }
+
+    let sub_root = workspace.join(sub_dir);
+    if !sub_root.exists() {
+        // The submodule isn't checked out in this workspace — we can't
+        // resolve the inner diff. Treat as a missing claim so the reviewer
+        // is nudged.
+        return Ok(SubmodulePathStatus::MissingFromSubmoduleDiff);
+    }
+    let sub_range = format!("{subbase}..{subhead}");
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&sub_root)
+        .args(["log", "--pretty=", "--name-only", &sub_range])
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run `git log --name-only {sub_range}` inside submodule {}",
+                sub_root.display()
+            )
+        })?;
+    if !output.status.success() {
+        // If we cannot diff inside the submodule (e.g. base SHA is unknown
+        // because the submodule was shallow-cloned), be conservative and
+        // treat the claim as unverified. This avoids silently green-lighting
+        // a possibly hallucinated fix.
+        return Ok(SubmodulePathStatus::MissingFromSubmoduleDiff);
+    }
+    let rest = &claimed[sub_dir.len() + 1..];
+    let found = String::from_utf8_lossy(&output.stdout).lines().any(|line| line.trim() == rest);
+    if found {
+        Ok(SubmodulePathStatus::PresentInSubmoduleDiff)
+    } else {
+        Ok(SubmodulePathStatus::MissingFromSubmoduleDiff)
+    }
+}
+
+/// Read the SHA the superproject's tree at `treeish` records for the gitlink
+/// at `sub_dir`. Returns `Ok(None)` when the entry exists but is not a
+/// gitlink (mode 160000), and an error if the git invocation itself fails.
+fn read_submodule_sha(
+    workspace: &Path,
+    treeish: &str,
+    sub_dir: &str,
+) -> anyhow::Result<Option<String>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["ls-tree", treeish, "--", sub_dir])
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run `git ls-tree {treeish} -- {sub_dir}` in {}",
+                workspace.display()
+            )
+        })?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Format: `<mode> <type> <sha>\t<path>`. We want mode 160000 (commit).
+    for line in stdout.lines() {
+        let mut parts = line.splitn(2, '\t');
+        let meta = parts.next().unwrap_or("");
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next().unwrap_or("");
+        let kind = fields.next().unwrap_or("");
+        let sha = fields.next().unwrap_or("");
+        if mode == "160000" && kind == "commit" && !sha.is_empty() {
+            return Ok(Some(sha.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Build the follow-up prompt the gate sends when
+/// `validate_workspace_changed_paths_for_fixes` rejects a report. It lists
+/// each claimed-but-missing path verbatim and gives the reviewer the two
+/// recovery paths spelled out in Issue G.
+#[allow(dead_code)]
+fn format_hallucination_nudge(
+    reviewer: &str,
+    workspace: &Path,
+    missing_paths: &[String],
+) -> String {
+    let listed = missing_paths.iter().map(|p| format!("  - {p}")).collect::<Vec<_>>().join("\n");
+    format!(
+        "System Error: The `fixes_applied` entries you reported include paths that are not present in your workspace's git diff. \
+         The {reviewer} reviewer workspace ({workspace}) shows no edits to the following claimed path(s):\n{listed}\n\
+         Either (a) actually make the edit in this turn and `git add` + `git commit -m \"review({reviewer}): <summary>\"`, \
+         or (b) remove the bogus entries from `fixes_applied` and re-write the report.",
+        workspace = workspace.display(),
+    )
+}
+
 fn is_security_reviewer(reviewer: &str) -> bool {
     reviewer == "security" || reviewer.starts_with("security-")
 }
@@ -3666,6 +3960,20 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
             return Err(format!("{err:#}"));
         }
         if let Err(err) = validate_workspace_has_commit_for_fixes(
+            &self.reviewer,
+            &self.cwd,
+            self.base_commit.as_deref(),
+            &report,
+        ) {
+            return Err(format!("{err:#}"));
+        }
+        // Hallucination guard (Issue G): the schema + commit-presence guards
+        // both pass when the reviewer made *some* commit, even if the
+        // claimed paths do not match the actual diff. Cross-check
+        // `fixes_applied[].path` against `git diff --name-only <base>..HEAD`
+        // (with submodule-aware recursion) and reject when a claimed path
+        // is absent from the real change set.
+        if let Err(err) = validate_workspace_changed_paths_for_fixes(
             &self.reviewer,
             &self.cwd,
             self.base_commit.as_deref(),
@@ -5249,6 +5557,400 @@ mod tests {
         assert!(nudge.contains("/tmp/ws"));
         assert!(nudge.contains("git commit"));
         assert!(nudge.contains("System Error"));
+    }
+
+    // ----- Piece 1.5: hallucination guard (Issue G) -------------------
+    //
+    // The 2026-05-29 platform-security campaign uncovered a
+    // `security-lifecycle` reviewer that produced a JSON report listing
+    // five fixes whose paths were never touched in the workspace. The
+    // fix-without-commit guard above passes for that report as long as
+    // SOME commit exists — even an unrelated one. The hallucination
+    // guard closes that gap by cross-checking every
+    // `fixes_applied[].path` against `git diff --name-only <base>..HEAD`.
+    // See Issue G in the platform-deployment campaign tracker.
+
+    fn make_report_with_paths(paths: &[&str]) -> ReviewReport {
+        let fixes = paths
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "path": p,
+                    "description": "Targeted fix",
+                    "verification": "Added regression test and ran `cargo test`."
+                })
+            })
+            .collect();
+        ReviewReport {
+            summary: Some("fixed".to_string()),
+            fixes_applied: fixes,
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        }
+    }
+
+    /// Initialize a tiny git repo with one base commit AND one reviewer
+    /// commit that touches `src/foo.rs`. Returns `(base_sha, head_sha)`.
+    fn init_repo_with_real_fix(repo: &Path) -> (String, String) {
+        fs::create_dir_all(repo.join("src")).expect("src dir");
+        run_git_sync(repo, &["init", "-q", "-b", "main"]);
+        run_git_sync(
+            repo,
+            &[
+                "config",
+                "user.email",
+                "hallucination-guard@example.invalid",
+            ],
+        );
+        run_git_sync(repo, &["config", "user.name", "Hallucination Guard"]);
+        fs::write(repo.join("src").join("foo.rs"), "// base\n").expect("write base foo.rs");
+        fs::write(repo.join("README.md"), "base\n").expect("write README");
+        run_git_sync(repo, &["add", "src/foo.rs", "README.md"]);
+        run_git_sync(repo, &["commit", "-qm", "initial"]);
+        let base = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo)
+            .output()
+            .expect("rev-parse base");
+        let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+
+        // One real reviewer commit that touches src/foo.rs only.
+        fs::write(repo.join("src").join("foo.rs"), "// reviewer edit\n").expect("edit foo");
+        run_git_sync(repo, &["add", "src/foo.rs"]);
+        run_git_sync(
+            repo,
+            &["commit", "-qm", "review(security-lifecycle): tighten foo"],
+        );
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo)
+            .output()
+            .expect("rev-parse head");
+        let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        (base, head)
+    }
+
+    #[test]
+    fn hallucination_guard_rejects_paths_not_in_diff() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let (base, _head) = init_repo_with_real_fix(&repo);
+
+        // The reviewer committed a change to src/foo.rs but its report
+        // additionally claims src/missing.rs — a fabricated edit.
+        let report = make_report_with_paths(&["src/foo.rs", "src/missing.rs"]);
+
+        let error = validate_workspace_changed_paths_for_fixes(
+            "security-lifecycle",
+            &repo,
+            Some(&base),
+            &report,
+        )
+        .expect_err("claim outside the diff must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("src/missing.rs"),
+            "error must name the missing path verbatim: {message}"
+        );
+        assert!(
+            !message.contains("src/foo.rs"),
+            "error must NOT list paths that are present in the diff: {message}"
+        );
+        assert!(
+            message.contains("security-lifecycle"),
+            "error must name the reviewer: {message}"
+        );
+        assert!(
+            message.contains("not present in the workspace's actual git diff"),
+            "error must explain the failure: {message}"
+        );
+    }
+
+    #[test]
+    fn hallucination_guard_accepts_paths_present_in_diff() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let (base, _head) = init_repo_with_real_fix(&repo);
+
+        let report = make_report_with_paths(&["src/foo.rs"]);
+        validate_workspace_changed_paths_for_fixes(
+            "security-lifecycle",
+            &repo,
+            Some(&base),
+            &report,
+        )
+        .expect("claim that matches the diff must pass");
+    }
+
+    #[test]
+    fn hallucination_guard_normalizes_leading_dot_slash_in_claimed_path() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let (base, _head) = init_repo_with_real_fix(&repo);
+
+        let report = make_report_with_paths(&["./src/foo.rs"]);
+        validate_workspace_changed_paths_for_fixes(
+            "security-lifecycle",
+            &repo,
+            Some(&base),
+            &report,
+        )
+        .expect("leading ./ should not break the match");
+    }
+
+    #[test]
+    fn hallucination_guard_is_skipped_when_fixes_applied_is_empty() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let (base, _head) = init_repo_with_real_fix(&repo);
+
+        let report = ReviewReport {
+            summary: Some("nothing to fix".to_string()),
+            fixes_applied: vec![],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+        validate_workspace_changed_paths_for_fixes("idioms", &repo, Some(&base), &report)
+            .expect("empty fixes_applied bypasses the guard");
+    }
+
+    #[test]
+    fn hallucination_guard_is_skipped_when_no_base_recorded() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let _ignored = init_repo_with_real_fix(&repo);
+
+        let report = make_report_with_paths(&["src/missing.rs"]);
+        // No base => not a git-backed workspace; the guard cannot enforce.
+        validate_workspace_changed_paths_for_fixes("idioms", &repo, None, &report)
+            .expect("None base means the guard is a no-op");
+    }
+
+    #[test]
+    fn format_hallucination_nudge_lists_missing_paths_verbatim() {
+        let nudge = format_hallucination_nudge(
+            "security-lifecycle",
+            Path::new("/tmp/ws"),
+            &[
+                "platform/crates/ah-platform-api/src/auth_handlers.rs".to_string(),
+                "platform/crates/ah-platform-api/src/middleware.rs".to_string(),
+            ],
+        );
+        assert!(nudge.contains("System Error"), "nudge: {nudge}");
+        assert!(nudge.contains("security-lifecycle"), "nudge: {nudge}");
+        assert!(nudge.contains("/tmp/ws"), "nudge: {nudge}");
+        assert!(
+            nudge.contains("platform/crates/ah-platform-api/src/auth_handlers.rs"),
+            "nudge must list the first missing path verbatim: {nudge}"
+        );
+        assert!(
+            nudge.contains("platform/crates/ah-platform-api/src/middleware.rs"),
+            "nudge must list the second missing path verbatim: {nudge}"
+        );
+        assert!(
+            nudge.contains("actually make the edit"),
+            "nudge must offer the make-the-edit recovery path: {nudge}"
+        );
+        assert!(
+            nudge.contains("remove the bogus entries"),
+            "nudge must offer the remove-claim recovery path: {nudge}"
+        );
+        assert!(
+            nudge.contains("git commit"),
+            "nudge must mention the commit step: {nudge}"
+        );
+    }
+
+    /// Helper: prepare a parent repo with a submodule that has a real
+    /// reviewer commit inside it. Returns (parent_repo, parent_base_sha,
+    /// submodule_dir_relative).
+    ///
+    /// The setup is deliberately self-contained: a bare repo serves as the
+    /// submodule's "remote" so `git submodule add <path>` works without
+    /// network.
+    fn init_repo_with_submodule_fix(workdir: &Path) -> Option<(PathBuf, String, String)> {
+        let sub_remote = workdir.join("sub-remote.git");
+        fs::create_dir_all(&sub_remote).expect("sub remote dir");
+        // Try to create a bare-ish source repo by initializing a regular
+        // repo, committing a file, then re-using it as the submodule
+        // source via file:// URL.
+        let sub_source = workdir.join("sub-source");
+        fs::create_dir_all(sub_source.join("src")).expect("sub source src");
+        run_git_sync(&sub_source, &["init", "-q", "-b", "main"]);
+        run_git_sync(
+            &sub_source,
+            &["config", "user.email", "sub@example.invalid"],
+        );
+        run_git_sync(&sub_source, &["config", "user.name", "Sub"]);
+        fs::write(sub_source.join("src").join("bar.rs"), "// base bar\n").expect("write bar");
+        run_git_sync(&sub_source, &["add", "src/bar.rs"]);
+        run_git_sync(&sub_source, &["commit", "-qm", "sub initial"]);
+
+        // Parent repo with sub as a submodule.
+        let parent = workdir.join("parent");
+        fs::create_dir_all(&parent).expect("parent dir");
+        run_git_sync(&parent, &["init", "-q", "-b", "main"]);
+        run_git_sync(&parent, &["config", "user.email", "parent@example.invalid"]);
+        run_git_sync(&parent, &["config", "user.name", "Parent"]);
+        run_git_sync(&parent, &["config", "protocol.file.allow", "always"]);
+        fs::write(parent.join("README.md"), "parent base\n").expect("write parent README");
+        run_git_sync(&parent, &["add", "README.md"]);
+        run_git_sync(&parent, &["commit", "-qm", "parent initial"]);
+
+        // Add the submodule. If this fails (e.g. git refuses file:// URLs
+        // even with protocol.file.allow), bail and let the test treat the
+        // submodule case as skipped.
+        let sub_url = sub_source.display().to_string();
+        let add = std::process::Command::new("git")
+            .args(["-c", "protocol.file.allow=always"])
+            .args(["submodule", "add", "--", &sub_url, "sub"])
+            .current_dir(&parent)
+            .output()
+            .expect("run git submodule add");
+        if !add.status.success() {
+            return None;
+        }
+        run_git_sync(&parent, &["commit", "-qm", "parent: add sub submodule"]);
+        let base = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&parent)
+            .output()
+            .expect("rev-parse parent base");
+        let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+
+        // Drop the leftover sub-remote dir; we don't actually need it.
+        drop(sub_remote);
+        Some((parent, base, "sub".to_string()))
+    }
+
+    #[test]
+    fn hallucination_guard_handles_submodule_pointer_changes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let Some((parent, base, sub)) = init_repo_with_submodule_fix(temp.path()) else {
+            eprintln!(
+                "skipping hallucination_guard_handles_submodule_pointer_changes: \
+                 `git submodule add` not permitted in this test env"
+            );
+            return;
+        };
+
+        // Reviewer makes an edit INSIDE the submodule and commits there,
+        // then bumps the parent's submodule pointer.
+        let sub_root = parent.join(&sub);
+        fs::write(sub_root.join("src").join("bar.rs"), "// reviewer bar\n").expect("edit bar");
+        run_git_sync(&sub_root, &["add", "src/bar.rs"]);
+        run_git_sync(
+            &sub_root,
+            &["commit", "-qm", "review(security-lifecycle): tighten bar"],
+        );
+        run_git_sync(&parent, &["add", &sub]);
+        run_git_sync(
+            &parent,
+            &[
+                "commit",
+                "-qm",
+                "review(security-lifecycle): bump sub pointer",
+            ],
+        );
+
+        // The report claims a fix INSIDE the submodule via the
+        // project-root-prefixed path the reviewer would write.
+        let claimed = format!("{sub}/src/bar.rs");
+        let report = make_report_with_paths(&[&claimed]);
+        validate_workspace_changed_paths_for_fixes(
+            "security-lifecycle",
+            &parent,
+            Some(&base),
+            &report,
+        )
+        .expect(
+            "submodule-internal claim must be accepted when the pointer moved AND the file changed",
+        );
+    }
+
+    #[test]
+    fn hallucination_guard_rejects_submodule_claim_when_submodule_pointer_unchanged() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let Some((parent, base, sub)) = init_repo_with_submodule_fix(temp.path()) else {
+            eprintln!(
+                "skipping hallucination_guard_rejects_submodule_claim_when_submodule_pointer_unchanged: \
+                 `git submodule add` not permitted in this test env"
+            );
+            return;
+        };
+
+        // Reviewer makes some other commit in the parent (no submodule
+        // bump) — e.g. edits README.md. The claim that
+        // `<sub>/src/bar.rs` was changed is therefore a hallucination.
+        fs::write(parent.join("README.md"), "parent reviewer edit\n").expect("edit README");
+        run_git_sync(&parent, &["add", "README.md"]);
+        run_git_sync(
+            &parent,
+            &["commit", "-qm", "review(security-lifecycle): edit README"],
+        );
+
+        let claimed = format!("{sub}/src/bar.rs");
+        let report = make_report_with_paths(&[&claimed]);
+        let error = validate_workspace_changed_paths_for_fixes(
+            "security-lifecycle",
+            &parent,
+            Some(&base),
+            &report,
+        )
+        .expect_err("submodule-internal claim must be rejected when the pointer did not move");
+        let message = error.to_string();
+        assert!(
+            message.contains(&claimed),
+            "error must name the missing submodule-internal path: {message}"
+        );
+    }
+
+    // ----- Piece 1.6: gate-then-nudge end-to-end with hallucination ---
+    //
+    // Drive the full `run_reviewer_schema_gate` with a scripted driver
+    // whose first turn returns the hallucination error and whose second
+    // turn returns a corrected (passing) report. This pins the wiring:
+    //   - the gate consumes the validator's error message as the nudge
+    //     payload (so the reviewer sees the missing-path list verbatim),
+    //   - the gate counts the hallucination nudge against the shared
+    //     budget exactly like a schema-error nudge.
+
+    #[tokio::test]
+    async fn reviewer_gate_nudges_then_passes_when_reviewer_corrects_hallucination() {
+        // First turn: simulate a hallucination by returning the exact
+        // error string the new validator produces (`format_hallucination_nudge`
+        // is the operator-facing version; here we feed the gate the
+        // underlying anyhow message that `read_and_validate` would
+        // return in production).
+        let missing_path = "platform/crates/ah-platform-api/src/invitation_handlers.rs".to_string();
+        let halluc_err = format!(
+            "security-lifecycle reviewer report lists 1 fix path(s) that are not present in the workspace's actual git diff against base abc at /tmp/ws: [{missing_path}]. \
+             Either make the edit in this turn and commit it, or remove the bogus entries from fixes_applied."
+        );
+        let mut driver =
+            ScriptedReviewerGateDriver::new(vec![Err(halluc_err.clone()), Ok(passing_report())]);
+        let outcome =
+            run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
+                .await
+                .expect("gate must pass once the relaunched reviewer corrects the hallucination");
+
+        assert_eq!(outcome, ReviewerGateOutcome::Pass);
+        assert_eq!(
+            driver.nudges_sent.len(),
+            1,
+            "exactly one nudge expected before the corrected turn"
+        );
+        let nudge = &driver.nudges_sent[0];
+        assert!(
+            nudge.contains(&missing_path),
+            "nudge must propagate the missing path so the reviewer sees what to fix or remove: {nudge}"
+        );
+        assert!(
+            nudge.contains("not present in the workspace's actual git diff"),
+            "nudge must carry the validator's explanation: {nudge}"
+        );
     }
 
     // ----- Piece 2: coordinator merge step ----------------------------
