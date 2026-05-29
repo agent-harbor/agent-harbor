@@ -1,6 +1,39 @@
 # Designing Automated Tests
 
-Test at the lowest layer first. This document maps Agent Harbor's subsystems to their testing infrastructure.
+This guide is written for humans **and** Claude/Codex sub-agents. The goal of every change in this repo is to land tests at the **lowest meaningful layer** for the subsystem you're touching, and to make sure a **higher-layer test** also exercises the same behavior. Lowest-layer tests pin a unit's contract; higher-layer tests prove the contract still holds when the unit is wired into the system.
+
+## Core Principles
+
+1. **Lowest layer first.** A bug found in `ah review` is rarely best-tested by running `ah review` end-to-end. Find the function that _encodes the rule being violated_ and test it directly (unit or crate-integration test). Then add a higher-layer test that proves the unit's fix shows up at the user-facing boundary.
+2. **Higher-layer coverage is non-negotiable.** A unit test that proves a CLI flag is parsed correctly is not coverage for "the CLI does the right thing." If a subsystem is reachable from a user-facing command, a test running that command must also cover the change. The unit test stops regressions cheaply; the high-layer test stops the contract from drifting at the seams.
+3. **Test the failure path with the same scaffolding as the success path.** Every "the system rejects X" test should look like the corresponding "the system accepts Y" test plus one parameter change. If your repro is much more complicated than the happy-path test next to it, you're missing a helper or testing at the wrong layer.
+4. **Deterministic by default.** Replace clocks, network, randomness, third-party agents, and external services with the scenario/proxy/mock infrastructure described below. Tests that flake because they shell out to a real API are not E2E tests, they are alarms.
+5. **Discover before you write.** Use `cargo-test-catalog` (`just list-test-catalog --tag <subsystem>`) and `rg "fn test_.*<keyword>"` before adding new tests; almost every subsystem already has a harness you should extend instead of duplicating.
+
+## Decision Tree: "I'm changing X — what tests do I need?"
+
+Walk the tree top-to-bottom. Stop at the first row that matches; you owe tests at that row **and every row above it**.
+
+| If the change touches…                                                     | Add lowest-layer test in…                                                        | Add higher-layer test in…                                                       |
+| -------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| A pure function, parser, or data structure                                 | the same crate's `#[cfg(test)] mod tests`                                        | —                                                                               |
+| A function inside one crate consumed by other crates in the same workspace | the same crate's `tests/` directory                                              | `tests/integration/` if cross-crate behavior matters                            |
+| A CLI flag, command, or argv resolver                                      | a unit test on the resolver in `crates/ah-cli/src/`                              | `tests/e2e-tests/<command>-integration/` or `acp-client-runs-scenario`          |
+| Agent launcher behavior (`ah claude`, `ah codex`, …)                       | `crates/ah-agents/src/<agent>.rs` `prepare_launch` argv inspection               | `tests/e2e-tests/acp-client-runs-scenario/matrix_*.rs` (cross-agent parity)     |
+| Multiplexer (tmux/zellij/screen/ah) integration                            | `crates/ah-mux/src/<mux>.rs` `#[cfg(test)] mod tests` using a fake `tmux` script | scenario test under `tests/e2e-tests/` that opens a real pane                   |
+| Snapshot provider (ZFS/Btrfs/AgentFS/Git)                                  | `crates/ah-fs-snapshots-<provider>/` unit tests                                  | `tests/fs-snapshots-test-harness/` provider-agnostic suite                      |
+| Session lifecycle (start/pause/resume/cleanup)                             | `crates/ah-core/src/local_task_manager.rs` unit                                  | `tests/e2e-tests/acp-client-runs-scenario/local_task_harness_tests.rs`          |
+| REST endpoint                                                              | `crates/ah-rest-server/src/handlers/*.rs` unit                                   | `tests/e2e-tests/acp-client-runs-scenario/rest_*.rs`                            |
+| TUI view/viewmodel                                                         | `crates/ah-tui/src/view_model/` unit                                             | `crates/ah-tui/tests/snapshot_*.rs` golden snapshot                             |
+| Recorder / `ah agent record`                                               | `crates/ah-cli/src/agent_launchers.rs` argv test                                 | `tests/e2e-tests/acp-client-runs-scenario/recorder_*.rs`                        |
+| Review system (`ah review`)                                                | `crates/ah-cli/src/review.rs` unit + a fake `claude` in a tmpdir                 | `tests/e2e-tests/review-harness/` (see "Review System Testing" below)           |
+| Agent output schema (reviewer JSON, supervisor decision JSON)              | a validator unit test in the crate that owns the schema                          | a follow-up-message test (see "Gate-Then-Nudge Testing")                        |
+| IDE integration (Vim/Emacs side panel)                                     | the IDE plugin's own test runner                                                 | `tests/ide-e2e-harness/` + `ide-e2e-{vim,emacs}` crates                         |
+| Fleet / executor lifecycle                                                 | `crates/ah-fleet-*/` unit                                                        | `tests/e2e-tests/fleet-e2e/`, `fleet-vm-e2e/`, `fleet-container-harness-local/` |
+| Long-horizon driver behavior                                               | `crates/loop-driver-poc/` unit                                                   | `tests/unified-e2e/`                                                            |
+| WebUI store/service                                                        | `webui/app/src/**/__tests__/` Vitest unit                                        | `webui/app/src/test/__tests__/` scenario + `webui/e2e-tests/` Playwright        |
+
+**Always check the [Component → Test Location Quick Reference](#component--test-location-quick-reference) at the bottom before writing a new harness; that table is the canonical mapping.**
 
 ## Shared Infrastructure
 
@@ -334,17 +367,131 @@ From CLAUDE.md:
 
 `just test-rust` (based on `cargo nextest`) already satisfied this guideline very well without any special provisions in the code.
 
+## Extending a Matrix Test (sandbox modes, working-copy modes, fs-snapshots, agents)
+
+Many regressions in this repo are _combinatorial_: a feature works for `--working-copy isolated` but breaks for `--working-copy worktree`, or works for `claude` but breaks for `codex`, or works with sandbox off but breaks with the default sandbox profile. The fastest way to land coverage for these is to extend an existing matrix harness rather than write a new test from scratch.
+
+**Existing matrix dimensions:**
+
+| Dimension                                                                                                    | Harness                                                                                     | Test files                                                 | How values are enumerated                     |
+| ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | --------------------------------------------- |
+| Agent (claude / codex / opencode / goose / copilot / cursor / gemini / qwen / amp)                           | `tests/e2e-tests/acp-client-runs-scenario/`                                                 | `matrix_*.rs`, `agent-matrix-stuck-commands`               | const array driven by `rstest`/`parameterize` |
+| Delivery mechanism (ACP / LocalTask / REST)                                                                  | `tests/e2e-tests/acp-client-runs-scenario/`                                                 | `matrix_harness_parity.rs`                                 | `TestHarness` trait + per-flavor impl         |
+| FS snapshot provider (auto / zfs / btrfs / agentfs-fuse / agentfs-fskit / agentfs-interpose / git / disable) | `tests/fs-snapshots-test-harness/`                                                          | provider-agnostic suite                                    | `FsSnapshotsType` enum                        |
+| Working-copy mode (auto / cow-overlay / worktree / in-place / isolated)                                      | `tests/fs-snapshots-test-harness/` and `crates/ah-cli/src/agent/workspace.rs` tests         | `effective_workspace_prepare_fs_snapshots` is the resolver | `WorkingCopyMode` enum                        |
+| IDE (Vim / Emacs / Vim9 fallback)                                                                            | `tests/ide-e2e-harness/`                                                                    | `ide-e2e-{vim,emacs}/tests/`                               | per-IDE crate                                 |
+| Sandbox mode (default profile / `--no-sandbox` / `--allow-network`)                                          | partial — `tests/sandbox-integration/` covers cgroups, but launcher-side coverage is sparse | open: add `agent-matrix-sandbox-modes`                     | extend `agent-matrix-stuck-commands` pattern  |
+
+**To add a new dimension to an existing matrix:**
+
+1. Identify the matrix entry point (the `rstest`/parametrize macro or the `for variant in VARIANTS` loop).
+2. Add the new dimension as a small enum next to the existing dimension (e.g., `SandboxMode { Default, NoSandbox, AllowNetwork }`).
+3. Use `#[case(...)]` (or extend the inner loop) so the same scenario runs once per cell.
+4. Gate the impossible cells with `#[ignore]` _only_ if the platform truly can't run it (e.g., `agentfs-fskit` on Linux). Never gate a cell because "it currently fails" — that hides the regression you're trying to catch.
+5. If a cell is expected to fail today, mark it `#[expect_fail]` (or equivalent) so the test bin still proves the unexpected-pass and the expected-fail invariants.
+
+**Worked example (issues A and D):** `--working-copy isolated --sandbox <mode>` for the claude direct launcher is a 2-dimensional cell (working-copy × sandbox) inside the agent-matrix. Extend `agent-matrix-stuck-commands` with both axes; the cell `(isolated, default-sandbox, claude)` should be the failing test that pins issue A. Once issue A is fixed, the cell flips to passing without touching the test.
+
+## Gate-Then-Nudge Testing (agent output enforcement)
+
+The long-horizon spec (`specs/Public/Long-Horizon-Task-Execution.md:984`, `:1113-1116`, `:1914-1920`) prescribes that when an agent ends its turn without producing the expected output (e.g., missing JSON report, missing commit, malformed schema), the orchestrator sends a **follow-up ACP message** into the same live session and gives the agent up to **three more turns** to produce the correct output. After the retry budget is exhausted, the run is marked as an infrastructure failure.
+
+**Anatomy of a gate-then-nudge test:**
+
+```text
+1. Boot the agent in a controlled session (LocalTaskHarness or AcpClientHarness).
+2. Drive it through one turn that intentionally fails the gate
+   (e.g., scripted reviewer writes invalid JSON).
+3. Assert the gate detected the failure (validate_review_report returns Err).
+4. Assert a SendPrompt was emitted on the prompt subscriber socket whose body
+   contains the documented nudge text (file:line in the spec is the contract).
+5. Drive the agent through one more turn that produces correct output.
+6. Assert the gate now passes and the orchestrator does NOT emit another nudge.
+7. Re-run with a scripted reviewer that fails three times in a row and assert
+   the retry budget is honored (one nudge per failed turn, then a final
+   infrastructure-failure status).
+```
+
+**Where to put these tests:**
+
+- The follow-up delivery mechanism (REST `POST /api/v1/sessions/{id}/prompt` → `TaskManagerMessage::SendPrompt` → ACP `session/prompt`) lives in `crates/ah-rest-server/`, `crates/ah-core/src/local_task_manager.rs`, and `crates/ah-cli/src/agent/start.rs`. Lowest-layer unit tests in each crate plus a parity test in `crates/ah-rest-server/tests/acp_prompt.rs`.
+- The gate-then-nudge orchestration is the responsibility of whichever caller validates the agent's output (e.g., `ah review` for reviewer schema, the loop driver for supervisor decisions). Test that caller's retry loop directly against a fake agent that returns scripted outputs (use `mock-agent` with a multi-turn scenario, or a tmpdir `claude` shim).
+- Cross-suite parity: `tests/e2e-tests/acp-client-runs-scenario/` should grow a `nudge_*.rs` group that exercises the follow-up path through every delivery harness.
+
+**Existing pieces to reuse:** `crates/ah-rest-server/tests/acp_prompt.rs`, `crates/ah-rest-server/tests/session_prompt_rejection_tests.rs`, `crates/ah-core/src/task_manager_wire.rs::TaskManagerMessage::SendPrompt`.
+
+## Review System Testing (`ah review` end-to-end)
+
+`ah review` exercises a tall slice of the system: prompt assembly, agent launch, workspace isolation, multiplexer panes, daemon discovery, REST visibility, schema validation, archive, and cleanup. Most regressions are best caught with one of three layered approaches.
+
+**Layer 1 — unit tests in `crates/ah-cli/src/review.rs`.** The launcher arg builder, the wrapper-script generator, `validate_review_report`, `archive_review_reports`, `review_cleanup_targets_from_plans`, and `cleanup_review_run_resources` are all pure or near-pure functions and should have unit tests for every documented branch. These are the cheapest tests to maintain when the schema or the cleanup contract changes.
+
+**Layer 2 — fake-agent integration tests in `tests/e2e-tests/review-harness/`** (to be created — see Issue C). Use a tmpdir `claude` shim that reads a scripted scenario:
+
+- "Reviewer succeeds, writes a passing JSON report and one commit" — assert archive contains the JSON, the wrapper status is 0, the workspace is cleaned, the commit shows up under `refs/ah-review/<run-id>/<reviewer>` (or wherever the harvesting layer puts it).
+- "Reviewer succeeds at fixing but forgets to commit" — assert the gate fires and a nudge is sent.
+- "Reviewer hallucinates a fix path that doesn't exist in the diff" — assert the hallucination guard (see Issue G) flips the verdict to fail and a nudge is sent.
+- "Reviewer fails three times in a row" — assert infrastructure-failure status and that the workspace is still cleaned (no leak).
+- "Coordinator merges N reviewer branches; one conflicts with another" — assert the merge step runs, surfaces the conflict, and leaves a usable mergeable state on main per `specs/Public/Long-Horizon-Task-Execution.md:1072`.
+
+**Layer 3 — real-agent matrix in `tests/e2e-tests/acp-client-runs-scenario/`.** A parametrized cell `(agent ∈ {claude, codex, …}, sandbox ∈ {default, no-sandbox}, working-copy ∈ {isolated, in-place, worktree}, fs-snapshots ∈ {auto, git, agentfs-fuse})` running one canonical review scenario. This catches the cross-agent and cross-platform regressions that the fake-agent tests can't.
+
+**Anti-patterns:**
+
+- Driving `ah review` from a shell `for` loop in CI. Always go through the matrix harness so failures are reported per-cell and per-dimension.
+- Relying on the real `claude` binary in unit tests. Use the tmpdir shim — it's deterministic, runs in ~100ms, and proves the wrapper script semantics without paying for an LLM round-trip.
+- Asserting on `coordinator.log` text. The log format changes; assert on `parallel-reviewers.json`, the `*.status` files, and the archived `reports/*.json` instead.
+
+## Workspace Isolation Tests (`fs-snapshots-test-harness`)
+
+`tests/fs-snapshots-test-harness/` is the canonical place to prove that an "isolated" reviewer workspace is actually isolated. It should answer at least the following questions, parameterized over `(WorkingCopyMode, FsSnapshotsType)`:
+
+- A prepared isolated workspace at `HEAD` has a clean `git status` (no spillover from the parent's uncommitted edits — see Issue E).
+- Two prepared workspaces from the same `HEAD` don't share working-tree state — a write in one is invisible to the other until merged.
+- After cleanup, no worktree directory, no `refs/`, and no temporary branch remain.
+- `effective_workspace_prepare_fs_snapshots` matches the spec's provider-preference table at `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md:123-131` and emits the prescribed diagnostic when CoW is requested but only Git is available.
+
+If a harness primitive is missing for one of these, add it here first; downstream review/agent-launch tests should depend on it, not duplicate it.
+
+## Long-Horizon Driver Tests (`tests/unified-e2e`)
+
+`tests/unified-e2e/Unified-E2E-Test-Design.md` is the design doc for the full Manager + Implementation + Coordinator + Reviewer + Supervisor loop. Use this suite when the change you're making affects how those roles interact: milestone advancement, reviewer-to-supervisor merge, gate enforcement across roles, learned-context synthesis. For a single-role change, prefer the per-role harness (`acp-client-runs-scenario` for the reviewer/implementer, `agent-matrix-*` for stuck-command patterns) over the full loop — the unified suite is slower and harder to debug.
+
+## IDE Integration Tests (`tests/ide-e2e-*`)
+
+`tests/ide-e2e-harness/` is the shared TUI/IDE harness; `ide-e2e-vim`, `ide-e2e-emacs`, and the `vim9_fallback` scenarios live in their own crates. Tests here drive a real editor, point it at a session, and assert the side-panel UI, branch-switch behavior, feedback timing, and voice click-to-talk paths. When you change `ah session` REST output, the side-panel scenario tests are the higher-layer coverage for that change.
+
+## Fleet Tests (`tests/e2e-tests/fleet-*`)
+
+- `fleet-e2e/` — fleet connectivity and executor lifecycle.
+- `fleet-vm-e2e/` — VM-based executors.
+- `fleet-container-harness-local/` — container fleet on the local machine.
+- `crates/ah-harness-vm/` and `crates/ah-harness-containers/` — the underlying harness primitives.
+
+When you change executor provisioning or network isolation, the fleet suites are the higher-layer coverage. Sandbox enforcement specifically lives in `tests/sandbox-integration/` and `crates/ah-sandbox-windows-e2e-tests/`.
+
 ## Component → Test Location Quick Reference
 
-| Component         | Unit Tests                         | Integration/E2E                              |
-| ----------------- | ---------------------------------- | -------------------------------------------- |
-| `ah-core`         | `crates/ah-core/src/`              | `tests/integration/`                         |
-| `ah-tui`          | `crates/ah-tui/src/`               | `crates/ah-tui/tests/` (golden)              |
-| `ah-cli`          | `crates/ah-cli/src/`               | `tests/` (vt100 capture)                     |
-| `agentfs-core`    | `crates/agentfs-core/src/`         | pjdfstest                                    |
-| `ah-rest-server`  | `crates/ah-rest-server/src/`       | `crates/ah-rest-server/tests/`               |
-| WebUI stores      | `webui/app/src/state/__tests__/`   | -                                            |
-| WebUI services    | `webui/app/src/services/*.test.ts` | -                                            |
-| WebUI E2E         | -                                  | `webui/e2e-tests/tests/`                     |
-| Agent integration | -                                  | `tests/e2e-tests/acp-client-runs-scenario/`  |
-| Task executor     | -                                  | `tests/e2e-tests/task-executor-integration/` |
+| Component                    | Unit Tests                                                                              | Integration/E2E                                                      |
+| ---------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `ah-core`                    | `crates/ah-core/src/`                                                                   | `tests/integration/`                                                 |
+| `ah-tui`                     | `crates/ah-tui/src/`                                                                    | `crates/ah-tui/tests/` (golden)                                      |
+| `ah-cli`                     | `crates/ah-cli/src/`                                                                    | `tests/` (vt100 capture)                                             |
+| `ah-cli` (`ah review`)       | `crates/ah-cli/src/review.rs`                                                           | `tests/e2e-tests/review-harness/` (fake-agent + matrix)              |
+| `ah-mux`                     | `crates/ah-mux/src/`                                                                    | `tests/e2e-tests/acp-client-runs-scenario/` (real panes)             |
+| `ah-agents` (claude/codex)   | `crates/ah-agents/src/<agent>.rs`                                                       | `tests/e2e-tests/acp-client-runs-scenario/matrix_*.rs`               |
+| `agentfs-core`               | `crates/agentfs-core/src/`                                                              | pjdfstest                                                            |
+| `ah-rest-server`             | `crates/ah-rest-server/src/`                                                            | `crates/ah-rest-server/tests/`                                       |
+| Snapshot providers           | `crates/ah-fs-snapshots-*/`                                                             | `tests/fs-snapshots-test-harness/`                                   |
+| Working-copy resolver        | `crates/ah-cli/src/agent/workspace.rs` tests                                            | `tests/fs-snapshots-test-harness/`                                   |
+| Session prompt / nudge       | `crates/ah-rest-server/tests/acp_prompt.rs`, `crates/ah-core/src/local_task_manager.rs` | `tests/e2e-tests/acp-client-runs-scenario/` (`nudge_*` group)        |
+| Recorder / `ah agent record` | `crates/ah-cli/src/agent_launchers.rs`                                                  | `tests/e2e-tests/acp-client-runs-scenario/recorder_*.rs`             |
+| WebUI stores                 | `webui/app/src/state/__tests__/`                                                        | -                                                                    |
+| WebUI services               | `webui/app/src/services/*.test.ts`                                                      | -                                                                    |
+| WebUI E2E                    | -                                                                                       | `webui/e2e-tests/tests/`                                             |
+| Agent integration            | -                                                                                       | `tests/e2e-tests/acp-client-runs-scenario/`                          |
+| Task executor                | -                                                                                       | `tests/e2e-tests/task-executor-integration/`                         |
+| Long-horizon driver          | `crates/loop-driver-poc/`                                                               | `tests/unified-e2e/`                                                 |
+| IDE side panel               | per-plugin (vim/emacs)                                                                  | `tests/ide-e2e-harness/`, `tests/ide-e2e-{vim,emacs}/`               |
+| Fleet / executor lifecycle   | `crates/ah-fleet-*/`                                                                    | `tests/e2e-tests/fleet-*/`                                           |
+| Sandbox enforcement          | `crates/ah-sandbox-*/`                                                                  | `tests/sandbox-integration/`, `crates/ah-sandbox-windows-e2e-tests/` |
