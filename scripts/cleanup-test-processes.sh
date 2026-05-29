@@ -32,6 +32,22 @@ collect_test_pids() {
       continue
     fi
 
+    if [[ "$args" == "$repo_root"/target/*"/ah "* && "$args" == *" daemon serve "* ]]; then
+      printf '%s\n' "$pid"
+      continue
+    fi
+
+    if [[ "$args" == "$repo_root"/target/*"/ah-fs-snapshots-daemon "* ]]; then
+      printf '%s\n' "$pid"
+      continue
+    fi
+
+    if [[ "$args" == *"agentfs-daemon /tmp/ah-afs-interpose-"* &&
+      "$args" == *" --log-dir /tmp/sandbox-workspace-agentfs-linux-"* ]]; then
+      printf '%s\n' "$pid"
+      continue
+    fi
+
     if [[ "$args" == *"wezterm-mux-server --config unix_domains ="* &&
       "$args" == *"socket_path = '$repo_root/target/test-runtime/wezterm/"*"/srv.sock'"* ]]; then
       printf '%s\n' "$pid"

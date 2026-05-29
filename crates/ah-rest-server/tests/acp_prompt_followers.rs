@@ -14,7 +14,6 @@ async fn scenario_terminal_follow_detach_replays_updates() {
         .join("../../tests/scenarios/terminal/terminal_follow_detach.yaml");
 
     let (acp_url, handle) = spawn_acp_server_with_scenario(fixture.clone()).await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
     run_acp_scenario(&acp_url, fixture).await.unwrap();
 

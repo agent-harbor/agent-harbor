@@ -15,7 +15,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tempfile::TempDir;
 
@@ -33,6 +33,7 @@ struct FuseStatus {
 #[serial_test::file_serial(agentfs)]
 fn e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch() {
     let mut log = TestLog::new("e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch");
+    let _daemon = ensure_agentfs_daemon_running(&mut log);
     let before = query_fuse_status(&mut log);
     assert_eq!(before.state, "running", "{}", log.failure_hint());
     assert!(
@@ -464,30 +465,8 @@ fn assert_live_blocker<T: std::fmt::Debug>(
 
 #[cfg(target_os = "linux")]
 fn query_fuse_status(log: &mut TestLog) -> FuseStatus {
-    let daemonctl = repo_root().join("target").join("release").join("ah-fs-snapshots-daemonctl");
-    assert!(
-        daemonctl.is_file(),
-        "required daemon control binary is missing at {}; build it before running M4 FUSE safety; {}",
-        daemonctl.display(),
-        log.failure_hint()
-    );
-
-    let socket_output = Command::new(&daemonctl)
-        .current_dir(repo_root())
-        .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-        .arg("print-socket-path")
-        .output()
-        .expect("run daemonctl print-socket-path");
-    assert!(
-        socket_output.status.success(),
-        "daemonctl print-socket-path failed: stderr={}; {}",
-        String::from_utf8_lossy(&socket_output.stderr),
-        log.failure_hint()
-    );
-    let socket = String::from_utf8(socket_output.stdout)
-        .expect("socket path utf8")
-        .trim()
-        .to_owned();
+    let daemonctl = daemonctl_path(log);
+    let socket = agentfs_socket_path(&daemonctl, log);
     writeln!(log.file, "daemon_socket={socket}").expect("write daemon socket log");
 
     let mut status_output = daemonctl_fuse_status(&daemonctl, &socket);
@@ -533,23 +512,194 @@ fn daemonctl_fuse_status(daemonctl: &Path, socket: &str) -> std::process::Output
 }
 
 #[cfg(target_os = "linux")]
-fn mount_agentfs_fuse(daemonctl: &Path, socket: &str, log: &mut TestLog) {
-    let mount_point_output = Command::new(daemonctl)
-        .current_dir(repo_root())
-        .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-        .arg("print-mount-point")
-        .output()
-        .expect("run daemonctl print-mount-point");
+fn daemonctl_path(log: &TestLog) -> PathBuf {
+    let daemonctl = repo_root().join("target").join("release").join("ah-fs-snapshots-daemonctl");
     assert!(
-        mount_point_output.status.success(),
-        "daemonctl print-mount-point failed: stderr={}; {}",
-        String::from_utf8_lossy(&mount_point_output.stderr),
+        daemonctl.is_file(),
+        "required daemon control binary is missing at {}; build it before running M4 FUSE safety; {}",
+        daemonctl.display(),
         log.failure_hint()
     );
-    let mount_point = String::from_utf8(mount_point_output.stdout)
-        .expect("mount point utf8")
-        .trim()
-        .to_owned();
+    daemonctl
+}
+
+#[cfg(target_os = "linux")]
+fn agentfs_socket_path(_daemonctl: &Path, _log: &TestLog) -> String {
+    PathBuf::from("/tmp")
+        .join(format!("ah-afs-m4-{}.sock", std::process::id()))
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn agentfs_test_base_dir() -> PathBuf {
+    repo_root().join("target").join("agentfs-test-runtime").join("m4")
+}
+
+#[cfg(target_os = "linux")]
+struct AgentfsDaemonGuard {
+    child: Option<Child>,
+    daemonctl: PathBuf,
+    socket: String,
+    runtime_dir: Option<PathBuf>,
+    log_dir: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AgentfsDaemonGuard {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            let _ = Command::new(&self.daemonctl)
+                .current_dir(repo_root())
+                .args(["--socket-path", &self.socket, "fuse", "unmount"])
+                .output();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let socket_path = PathBuf::from(&self.socket);
+            let _ = fs::remove_file(&socket_path);
+            let _ = fs::remove_file(socket_path.with_extension("pid"));
+            let _ = fs::remove_file(socket_path.with_extension("unit"));
+        }
+        if !std::thread::panicking() {
+            if let Some(runtime_dir) = &self.runtime_dir {
+                let _ = fs::remove_dir_all(runtime_dir);
+            }
+            if let Some(log_dir) = &self.log_dir {
+                let _ = fs::remove_dir_all(log_dir);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_agentfs_daemon_running(log: &mut TestLog) -> AgentfsDaemonGuard {
+    let daemonctl = daemonctl_path(log);
+    let socket = agentfs_socket_path(&daemonctl, log);
+    if Command::new(&daemonctl)
+        .current_dir(repo_root())
+        .args(["--socket-path", &socket, "ping"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return AgentfsDaemonGuard {
+            child: None,
+            daemonctl,
+            socket,
+            runtime_dir: None,
+            log_dir: None,
+        };
+    }
+
+    let daemon = repo_root().join("target").join("release").join("ah-fs-snapshots-daemon");
+    let host = repo_root().join("target").join("release").join("agentfs-fuse-host");
+    assert!(
+        daemon.is_file(),
+        "required daemon binary is missing at {}; {}",
+        daemon.display(),
+        log.failure_hint()
+    );
+    assert!(
+        host.is_file(),
+        "required FUSE host binary is missing at {}; {}",
+        host.display(),
+        log.failure_hint()
+    );
+
+    let socket_path = PathBuf::from(&socket);
+    let socket_dir = socket_path.parent().expect("daemon socket parent");
+    fs::create_dir_all(socket_dir).expect("create daemon socket dir");
+    if socket_path.exists() {
+        fs::remove_file(&socket_path).expect("remove stale daemon socket");
+    }
+    for sidecar in [
+        socket_path.with_extension("pid"),
+        socket_path.with_extension("unit"),
+    ] {
+        if sidecar.exists() {
+            fs::remove_file(&sidecar).expect("remove stale daemon sidecar");
+        }
+    }
+
+    let test_base = agentfs_test_base_dir();
+    let runtime_dir = test_base
+        .join("runtime")
+        .join(format!("m4-fuse-runtime-{}", std::process::id()));
+    let log_dir = test_base.join("logs").join(format!("m4-fuse-daemon-{}", std::process::id()));
+    fs::create_dir_all(&runtime_dir).expect("create daemon runtime dir");
+    fs::create_dir_all(&log_dir).expect("create daemon log dir");
+    let daemon_log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("daemon.log"))
+        .expect("create daemon log");
+    let daemon_stderr = daemon_log.try_clone().expect("clone daemon log");
+    writeln!(
+        log.file,
+        "starting_local_agentfs_daemon socket={} runtime={} log_dir={}",
+        socket,
+        runtime_dir.display(),
+        log_dir.display()
+    )
+    .expect("write daemon startup log");
+
+    let mut child = Command::new(&daemon)
+        .current_dir(repo_root())
+        .arg("--socket-path")
+        .arg(&socket)
+        .arg("--log-dir")
+        .arg(&log_dir)
+        .arg("--log-level")
+        .arg("debug")
+        .env("AGENTFS_FUSE_HOST_BIN", &host)
+        .env("AGENTFS_FUSE_RUNTIME_DIR", &runtime_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(daemon_log))
+        .stderr(Stdio::from(daemon_stderr))
+        .spawn()
+        .expect("spawn local AgentFS daemon");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if Command::new(&daemonctl)
+            .current_dir(repo_root())
+            .args(["--socket-path", &socket, "ping"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return AgentfsDaemonGuard {
+                child: Some(child),
+                daemonctl,
+                socket,
+                runtime_dir: Some(runtime_dir),
+                log_dir: Some(log_dir),
+            };
+        }
+        if let Some(status) = child.try_wait().expect("poll local AgentFS daemon") {
+            panic!(
+                "local AgentFS daemon exited before becoming responsive with {status}; {}",
+                log.failure_hint()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!(
+        "local AgentFS daemon did not become responsive; {}",
+        log.failure_hint()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn mount_agentfs_fuse(daemonctl: &Path, socket: &str, log: &mut TestLog) {
+    let mount_point = agentfs_test_base_dir()
+        .join("mounts")
+        .join(format!("agentfs-m4-{}", std::process::id()))
+        .to_string_lossy()
+        .into_owned();
     let uid = current_numeric_id("-u", log);
     let gid = current_numeric_id("-g", log);
     let mount_output = Command::new(daemonctl)
@@ -562,7 +712,6 @@ fn mount_agentfs_fuse(daemonctl: &Path, socket: &str, log: &mut TestLog) {
             "mount",
             "--mount-point",
             &mount_point,
-            "--allow-other",
             "--backstore",
             "in-memory",
             "--uid",

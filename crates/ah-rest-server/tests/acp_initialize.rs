@@ -72,9 +72,11 @@ async fn acp_initialize_and_auth_scenario_succeeds() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/scenarios/auth/initialize_and_auth.yaml");
     let (acp_url, handle) = spawn_acp_server_with_scenario(fixture).await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     // initialize
     socket
@@ -180,7 +182,10 @@ async fn acp_authenticate_rpc_uses_payload_tokens() {
     )
     .await;
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     socket
         .send(WsMessage::Text(

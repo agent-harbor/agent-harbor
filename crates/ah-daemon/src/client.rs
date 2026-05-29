@@ -17,6 +17,7 @@
 //! `crates/ah-cli/src/acp.rs:forward_uds`.
 
 use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use std::time::Duration;
 
 use ah_ipc::BoxedIpcStream;
 use anyhow::{Context, Result, anyhow, bail};
+use fs2::FileExt;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -147,6 +149,25 @@ async fn ensure_daemon_running_inner<S: Spawner>(
     let deadline = Instant::now() + opts.overall_timeout;
     let no_autospawn = std::env::var_os(NO_AUTOSPAWN_ENV_VAR).is_some();
 
+    if no_autospawn {
+        debug!(
+            pid_file = %opts.pid_file_path.display(),
+            control_sock = %opts.control_sock_path.display(),
+            "daemon auto-spawn disabled; waiting for daemon to publish pid/control socket"
+        );
+        return ensure_daemon_running_after_lock(opts, spawner, deadline, true).await;
+    }
+
+    let _spawn_lock = acquire_daemon_spawn_lock(&opts.pid_file_path, deadline).await?;
+    ensure_daemon_running_after_lock(opts, spawner, deadline, false).await
+}
+
+async fn ensure_daemon_running_after_lock<S: Spawner>(
+    opts: EnsureDaemonOptions,
+    spawner: S,
+    deadline: Instant,
+    no_autospawn: bool,
+) -> Result<BoxedIpcStream> {
     let needs_spawn = match read_pid_file_opt(&opts.pid_file_path) {
         Ok(Some(pf)) => {
             if is_pid_alive(pf.pid) {
@@ -200,18 +221,55 @@ async fn ensure_daemon_running_inner<S: Spawner>(
         }
     }
 
-    if no_autospawn {
-        debug!(
-            pid_file = %opts.pid_file_path.display(),
-            control_sock = %opts.control_sock_path.display(),
-            "daemon auto-spawn disabled; waiting for daemon to publish pid/control socket"
-        );
-    } else {
+    if !no_autospawn {
         spawner.spawn(&opts)?;
     }
 
     wait_for_pid_file(&opts.pid_file_path, deadline).await?;
     connect_with_retry(&opts.control_sock_path, deadline).await
+}
+
+struct DaemonSpawnLock {
+    _file: File,
+}
+
+async fn acquire_daemon_spawn_lock(pid_file: &Path, deadline: Instant) -> Result<DaemonSpawnLock> {
+    let lock_path = pid_file.with_extension("pid.lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create daemon client lock directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open daemon client lock {}", lock_path.display()))?;
+
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(DaemonSpawnLock { _file: file }),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    bail!(
+                        "timed out waiting for daemon client lock {}",
+                        lock_path.display()
+                    );
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to lock daemon client lock {}", lock_path.display())
+                });
+            }
+        }
+    }
 }
 
 async fn cleanup_stale(pid_file: &Path, control_sock: &Path) {
@@ -269,6 +327,8 @@ async fn connect_with_retry(path: &Path, deadline: Instant) -> Result<BoxedIpcSt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
     #[serial_test::serial]
@@ -297,6 +357,72 @@ mod tests {
         assert!(
             msg.contains(INPROC_ENV_VAR),
             "expected INPROC env mention in error, got: {msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn concurrent_clients_spawn_only_one_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        let control_sock = dir.path().join("daemon.sock");
+        let opts = EnsureDaemonOptions {
+            pid_file_path: pid_file.clone(),
+            control_sock_path: control_sock.clone(),
+            spawn_args: vec!["unused-by-inproc-test".into()],
+            spawn_env: Vec::new(),
+            overall_timeout: Duration::from_secs(5),
+        };
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+
+        fn spawner(
+            spawn_count: Arc<AtomicUsize>,
+        ) -> impl FnOnce(
+            EnsureDaemonOptions,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>
+        + Send
+        + 'static {
+            move |opts: EnsureDaemonOptions| {
+                let spawn_count = spawn_count.clone();
+                Box::pin(async move {
+                    spawn_count.fetch_add(1, Ordering::SeqCst);
+                    if let Some(parent) = opts.control_sock_path.parent() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                    let mut listener = ah_ipc::IpcListener::bind(&opts.control_sock_path)?;
+                    tokio::spawn(async move {
+                        while let Ok(stream) = listener.accept().await {
+                            drop(stream);
+                        }
+                    });
+                    crate::pidfile::write_pid_file_atomic(
+                        &opts.pid_file_path,
+                        &crate::pidfile::DaemonPidFile {
+                            pid: std::process::id(),
+                            version: "test".to_string(),
+                            started_at: chrono::Utc::now().to_rfc3339(),
+                            control_sock: opts.control_sock_path,
+                            rest: None,
+                            acp_sock: None,
+                            task_manager_sock: None,
+                        },
+                    )?;
+                    Ok(())
+                })
+            }
+        }
+
+        let first = ensure_daemon_running_for_tests(opts.clone(), spawner(spawn_count.clone()));
+        let second = ensure_daemon_running_for_tests(opts.clone(), spawner(spawn_count.clone()));
+        let (first, second) = tokio::join!(first, second);
+
+        drop(first.expect("first client connects"));
+        drop(second.expect("second client connects"));
+        assert_eq!(
+            spawn_count.load(Ordering::SeqCst),
+            1,
+            "concurrent foreground launchers must converge on one daemon spawn"
         );
     }
 }

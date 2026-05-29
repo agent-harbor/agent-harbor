@@ -13,8 +13,8 @@ use std::{
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
-    CreateAgentFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, OutputConfig, RepoConfig,
-    RepoMode, RuntimeConfig, RuntimeType,
+    CreateAgentFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, FilterQuery, LogQuery,
+    OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionStatus,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -345,6 +345,92 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
             name: Some("head".to_string()),
         })
         .await?;
+
+    let ah_home = temp.path().join("ah-home");
+    fs::create_dir_all(&ah_home)?;
+
+    let session_files = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "files".into(),
+            session_id.clone(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert!(
+        session_files["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["path"] == "story.txt"
+                    && item["status"] == "modified"
+                    && item["sessionId"] == session_id
+            })
+        }),
+        "session files should expose modified session files through the REST-backed CLI: {session_files}"
+    );
+
+    let session_file = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "file".into(),
+            session_id.clone(),
+            "story.txt".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert_eq!(session_file["sessionId"], session_id);
+    assert_eq!(session_file["path"], "story.txt");
+    assert_eq!(session_file["text"], "base\nhead\n");
+
+    let session_diff = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "diff".into(),
+            session_id.clone(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert!(
+        session_diff["filesChanged"].as_u64().unwrap_or_default() > 0,
+        "session diff should expose the snapshot-backed session changes: {session_diff}"
+    );
+    assert!(
+        session_diff["diff"].as_str().unwrap_or_default().contains("+head"),
+        "session diff should include the edited line: {session_diff}"
+    );
+
+    let session_file_diff = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "diff".into(),
+            session_id.clone(),
+            "story.txt".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert_eq!(session_file_diff["sessionId"], session_id);
+    assert_eq!(session_file_diff["path"], "story.txt");
+    assert_eq!(session_file_diff["status"], "modified");
+    assert!(
+        session_file_diff["diff"].as_str().unwrap_or_default().contains("+head"),
+        "session file diff should include the edited line: {session_file_diff}"
+    );
+
     let branch = client
         .create_agentfs_branch(&CreateAgentFsBranchRequest {
             from_snapshot: head.id.clone(),
@@ -380,9 +466,6 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
     let feedback_id = feedback_body["id"].as_str().expect("feedback id").to_string();
     log.record(format!("feedback_id={feedback_id}"));
 
-    let ah_home = temp.path().join("ah-home");
-    fs::create_dir_all(&ah_home)?;
-
     let prompt = run_ah_json(
         &ah_home,
         temp.path(),
@@ -399,6 +482,206 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
     )?;
     assert_eq!(prompt["sessionId"], session_id);
     assert_eq!(prompt["accepted"], true);
+
+    let running_api = client
+        .list_sessions(Some(&FilterQuery {
+            status: Some("running".to_string()),
+            agent: None,
+            project_id: None,
+            tenant_id: None,
+            task_id: None,
+        }))
+        .await?;
+    assert!(
+        running_api.items.iter().any(|session| {
+            session.id == session_id
+                && session.status == SessionStatus::Running
+                && session.links.events == format!("/api/v1/sessions/{session_id}/events")
+                && session.links.logs == format!("/api/v1/sessions/{session_id}/logs")
+        }),
+        "REST API should list the running session with event/log links: {running_api:?}"
+    );
+
+    let running_cli = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "list".into(),
+            "--status".into(),
+            "running".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert!(
+        running_cli["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["id"] == session_id
+                    && item["status"] == "running"
+                    && item["links"]["events"] == format!("/api/v1/sessions/{session_id}/events")
+                    && item["links"]["logs"] == format!("/api/v1/sessions/{session_id}/logs")
+            })
+        }),
+        "ah session list should expose running session metadata from the REST API: {running_cli}"
+    );
+
+    let shown_api = client.get_session(&session_id).await?;
+    assert_eq!(shown_api.id, session_id);
+    assert_eq!(shown_api.status, SessionStatus::Running);
+    assert_eq!(shown_api.task.prompt, "complete REST M18 CLI blackbox");
+    assert_eq!(
+        shown_api.workspace.mount_path,
+        workspace.to_string_lossy().to_string()
+    );
+
+    let shown_cli = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "show".into(),
+            session_id.clone(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert_eq!(shown_cli["id"], session_id);
+    assert_eq!(shown_cli["status"], "running");
+    assert_eq!(
+        shown_cli["task"]["prompt"],
+        "complete REST M18 CLI blackbox"
+    );
+    assert_eq!(
+        shown_cli["workspace"]["mountPath"],
+        workspace.to_string_lossy().to_string()
+    );
+
+    let logs_api = client
+        .get_session_logs(
+            &session_id,
+            Some(&LogQuery {
+                tail: Some(10),
+                level: None,
+                since: None,
+            }),
+        )
+        .await?;
+    assert!(
+        logs_api.items.iter().any(|entry| entry.message == "user: blackbox follow-up"),
+        "REST API should expose the live prompt in session logs: {logs_api:?}"
+    );
+
+    let logs_cli = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "logs".into(),
+            session_id.clone(),
+            "--tail".into(),
+            "10".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert!(
+        logs_cli["items"].as_array().is_some_and(|items| items
+            .iter()
+            .any(|entry| entry["message"] == "user: blackbox follow-up")),
+        "ah session logs should expose live prompt logs from the REST API: {logs_cli}"
+    );
+
+    let timeline_api = client.get_session_timeline(&session_id).await?;
+    assert_eq!(timeline_api.session_id, session_id);
+    assert!(
+        timeline_api.fs_snapshots.iter().any(|snapshot| snapshot.id == base.id)
+            && timeline_api.fs_snapshots.iter().any(|snapshot| snapshot.id == head.id),
+        "REST API timeline should expose session filesystem snapshots: {timeline_api:?}"
+    );
+
+    let timeline_cli = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "timeline".into(),
+            session_id.clone(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert_eq!(timeline_cli["sessionId"], session_id);
+    assert!(
+        timeline_cli["fsSnapshots"].as_array().is_some_and(|items| {
+            items.iter().any(|snapshot| snapshot["id"] == base.id)
+                && items.iter().any(|snapshot| snapshot["id"] == head.id)
+        }),
+        "ah session timeline should expose REST filesystem snapshots: {timeline_cli}"
+    );
+
+    let snapshots_api = client.list_session_fs_snapshots(&session_id, None).await?;
+    assert!(
+        snapshots_api.snapshots.iter().any(|snapshot| snapshot.id == head.id),
+        "REST API should list the session head snapshot: {snapshots_api:?}"
+    );
+
+    let snapshots_cli = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "snapshots".into(),
+            session_id.clone(),
+            "--limit".into(),
+            "10".into(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert!(
+        snapshots_cli["snapshots"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|snapshot| snapshot["id"] == head.id)),
+        "ah session snapshots should expose REST filesystem snapshots: {snapshots_cli}"
+    );
+
+    let recording_api = client.download_session_recording(&session_id, None).await?;
+    assert_eq!(recording_api.format, "ahr-json");
+    assert!(
+        recording_api
+            .events
+            .iter()
+            .any(|event| event.data.contains("blackbox follow-up")),
+        "REST API recording should include live session events: {recording_api:?}"
+    );
+
+    let recording_cli = run_ah_json(
+        &ah_home,
+        temp.path(),
+        vec![
+            "--json".into(),
+            "session".into(),
+            "recording".into(),
+            session_id.clone(),
+            "--remote-server".into(),
+            server.base_url.clone(),
+        ],
+    )?;
+    assert_eq!(recording_cli["format"], "ahr-json");
+    assert!(
+        recording_cli["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|event| event["data"]
+                .as_str()
+                .is_some_and(|data| data.contains("blackbox follow-up")))),
+        "ah session recording should expose live session events from the REST API: {recording_cli}"
+    );
 
     let paused = run_ah_json(
         &ah_home,

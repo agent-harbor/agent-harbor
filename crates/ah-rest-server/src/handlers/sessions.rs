@@ -372,6 +372,30 @@ fn default_session_agent() -> AgentChoice {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct LegacySessionMetadataPayload {
+    agent: Option<AgentChoice>,
+}
+
+fn legacy_session_agent_from_events(events: &[SessionEvent]) -> AgentChoice {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Orchestration(orchestration)
+                if orchestration.kind.as_slice() == b"session_metadata" =>
+            {
+                orchestration.payload.as_deref().and_then(|payload| {
+                    serde_json::from_slice::<LegacySessionMetadataPayload>(payload)
+                        .ok()
+                        .and_then(|metadata| metadata.agent)
+                })
+            }
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or_else(default_session_agent)
+}
+
 async fn require_tenant_session(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -504,7 +528,7 @@ fn legacy_internal_session_from_events(
                 attachments: HashMap::new(),
                 labels: HashMap::new(),
             },
-            agent: default_session_agent(),
+            agent: legacy_session_agent_from_events(events),
             runtime: RuntimeConfig {
                 runtime_type: RuntimeType::Local,
                 devcontainer_path: None,
@@ -2835,6 +2859,44 @@ mod session_logs_tests {
         assert_eq!(session.status, SessionStatus::Running);
         assert!(session.started_at.is_some());
         assert!(session.ended_at.is_none());
+    }
+
+    #[test]
+    fn legacy_session_metadata_reflects_recorded_agent_choice() {
+        let tenant = TenantContext::default();
+        let agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5.4-mini".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+        let payload = serde_json::json!({ "agent": agent });
+
+        let session = legacy_internal_session_from_events(
+            &tenant,
+            "foreground-session",
+            &[
+                SessionEvent::Orchestration(
+                    ah_rest_api_contract::types::SessionOrchestrationEvent {
+                        kind: b"session_metadata".to_vec(),
+                        target_session_id: Some(b"foreground-session".to_vec()),
+                        description: None,
+                        payload: Some(serde_json::to_vec(&payload).unwrap()),
+                        timestamp: 1_700_000_000,
+                    },
+                ),
+                SessionEvent::status(SessionStatus::Running, 1_700_000_001_000),
+            ],
+        )
+        .session;
+
+        assert_eq!(session.agent.agent.software, AgentSoftware::Codex);
+        assert_eq!(session.agent.model, "gpt-5.4-mini");
     }
 }
 

@@ -564,12 +564,18 @@ async fn run_privileged_command(program: &str, args: &[&str]) -> Result<Output, 
     if running_as_root() {
         run_command(program, args).await
     } else {
+        let direct_error = match run_command(program, args).await {
+            Ok(output) => return Ok(output),
+            Err(error) => error,
+        };
         let mut full_args: Vec<String> = Vec::with_capacity(args.len() + 2);
         full_args.push("-n".to_string());
         full_args.push(program.to_string());
         full_args.extend(args.iter().map(|s| s.to_string()));
         let ref_args: Vec<&str> = full_args.iter().map(|s| s.as_str()).collect();
-        run_command("sudo", &ref_args).await
+        run_command("sudo", &ref_args)
+            .await
+            .map_err(|sudo_error| format!("{direct_error}; sudo fallback failed: {sudo_error}"))
     }
 }
 

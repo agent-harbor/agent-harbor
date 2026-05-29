@@ -27,9 +27,11 @@ async fn acp_prompt_scenario_streams_events() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/scenarios/session/prompt_turn_basic.yaml");
     let (acp_url, handle) = spawn_acp_server_with_scenario(fixture).await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     socket
         .send(WsMessage::Text(
@@ -223,9 +225,11 @@ async fn read_response(
 async fn acp_terminal_only_scenario() {
     let controller = TestTaskController::new();
     let (acp_url, handle) = spawn_terminal_test_server(controller.clone()).await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     // Step 1: initialize
     socket

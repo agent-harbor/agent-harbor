@@ -52,6 +52,10 @@ struct Cli {
     #[arg(long)]
     backstore_root: Option<String>,
 
+    /// Prefer native snapshots for HostFs backstores when the backing filesystem supports them
+    #[arg(long, default_value_t = false)]
+    prefer_native_snapshots: bool,
+
     /// Size in MB for RamDisk backstore mode
     #[arg(long, default_value = "64")]
     backstore_size_mb: u64,
@@ -89,7 +93,7 @@ fn main() {
                 .unwrap_or_else(|| PathBuf::from("/tmp/agentfs-backstore"));
             agentfs_core::config::BackstoreMode::HostFs {
                 root,
-                prefer_native_snapshots: true,
+                prefer_native_snapshots: cli.prefer_native_snapshots,
             }
         }
         "RamDisk" => {

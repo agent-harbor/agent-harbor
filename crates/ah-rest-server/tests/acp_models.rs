@@ -32,9 +32,11 @@ async fn read_response(
 async fn acp_session_new_includes_model_catalog() {
     let _guard = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     socket
         .send(WsMessage::Text(

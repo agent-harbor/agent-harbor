@@ -36,9 +36,11 @@ async fn read_response(
 async fn acp_session_catalog_end_to_end() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     // initialize
     socket
@@ -231,9 +233,11 @@ async fn acp_session_new_infers_tenant_from_jwt() {
 async fn acp_session_load_paused_marks_workspace_read_only() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     socket
         .send(WsMessage::Text(
@@ -288,9 +292,11 @@ async fn acp_session_load_paused_marks_workspace_read_only() {
 async fn acp_session_new_respects_context_limit() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     socket
         .send(WsMessage::Text(

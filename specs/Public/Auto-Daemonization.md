@@ -74,6 +74,11 @@ demand, with the same lifecycle that `ah acp` already proves out**.
 - **On-demand spawn**: any `ah` invocation that needs the daemon spawns
   it transparently if the existing PID file/socket is missing or stale.
   No service supervisor (systemd / launchd) is required.
+- **Read-only discovery**: observer commands such as `ah session` discover
+  an already-running local daemon and use its REST endpoint, but do not
+  spawn the daemon themselves. This keeps status inspection side-effect-free
+  while still letting the tray, WebUI, and foreground launchers provide the
+  live source of truth.
 - **Idle shutdown**: daemon exits after a configurable inactivity window
   (default 24 h, matching today's `--idle-timeout` for ACP).
 - **Foreground agents**: agent processes (`ah claude`, `ah codex`,
@@ -243,6 +248,12 @@ This is the same probe→spawn→retry pattern implemented by
 `forward_uds()` in
 [`acp.rs:1015–1130`](../../crates/ah-cli/src/acp.rs); we generalize it
 into a daemon-discovery helper.
+
+The missing/stale probe and spawn step are serialized with a local advisory
+lock derived from the PID-file path. This is required because multiple
+foreground agent launchers may start simultaneously (for example, concurrent
+review panes); they must converge on one per-user daemon instead of racing to
+create duplicate REST and control endpoints.
 
 ## Daemon lifecycle
 

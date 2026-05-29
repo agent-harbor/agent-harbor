@@ -115,9 +115,9 @@ Extends the existing `agent-harbor://` registration ([Handling-AH-URL-Scheme.md]
 ### Path forms
 
 ```
-agent-harbor://fs/branch/<bid>[/<path>][?host=<host>&token=<t>]
-agent-harbor://fs/snapshot/<sid>[/<path>][?host=<host>&token=<t>]
-agent-harbor://fs/task/<task-id>[/<path>][?host=<host>&token=<t>]
+agent-harbor://fs/branch/<bid>[/<path>][?host=<host>]
+agent-harbor://fs/snapshot/<sid>[/<path>][?host=<host>]
+agent-harbor://fs/task/<task-id>[/<path>][?host=<host>]
 ```
 
 - `<bid>` — branch identifier as defined above (`ah1b:...`). Phase 1 may also accept a bare UUIDv7 with `host=` providing the namespace.
@@ -128,7 +128,7 @@ agent-harbor://fs/task/<task-id>[/<path>][?host=<host>&token=<t>]
   - Omitted: assume the local daemon has the branch.
   - `host=<host-id>`: the AH directory-server-issued host identifier (DNS-like). The local daemon performs a lookup via its configured rendezvous (typically the user's organization's AH backend) to find a reachable endpoint.
   - `host=https://example.com:8443`: explicit endpoint URL. Bypasses rendezvous.
-- `token` (query, optional) — a one-time or short-lived bearer token that grants the recipient access without an existing account relationship. Treated as a capability URL.
+- Capability bearer tokens are intentionally not carried in URL query parameters for multi-tenant deployments. When a share token is issued, clients pass it out of band and the receiver attaches it as `Authorization: Bearer <token>` to manifest, AHR, and blob requests. Query-token URLs are legacy single-user compatibility only.
 
 ### Rendezvous directory lookup
 
@@ -286,7 +286,7 @@ The URL omits `token`; the receiver's daemon authenticates to the host using the
 
 ### 2. Capability token
 
-The URL carries `token=<short-lived-bearer>`. The host issued the token with a specific identifier scope (this branch, this snapshot, optionally a path subset) and an expiry. Anyone holding the URL can fetch within that scope until expiry. Use case: bug-report links, "share this snapshot with a non-AH user."
+The share response returns a URL and a separate short-lived bearer token. The host issued the token with a specific identifier scope (this branch, this snapshot, optionally a path subset) and an expiry. A receiver that has both values can fetch within that scope until expiry by sending the token in the `Authorization` header. Use case: bug-report links, "share this snapshot with a non-AH user."
 
 Tokens are issued by `POST /api/v1/agentfs/share` with `{ identifier, scope, ttl }` and returned alongside a shareable URL. Revocable.
 

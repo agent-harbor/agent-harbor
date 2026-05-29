@@ -118,12 +118,12 @@ fn channel_not_found(id: &str) -> ServerError {
     ServerError::NotFound(format!("Channel '{id}' not found"))
 }
 
-/// Mask sensitive config values (tokens, secrets) the same way the CLI does.
+/// Mask sensitive config values (tokens, secrets, credentials) the same way the CLI does.
 fn mask_config(config: &HashMap<String, String>) -> HashMap<String, String> {
     config
         .iter()
         .map(|(key, value)| {
-            let display = if key.contains("token") || key.contains("secret") {
+            let display = if is_sensitive_config_key(key) {
                 if value.len() <= 8 {
                     "****".to_string()
                 } else {
@@ -135,6 +135,21 @@ fn mask_config(config: &HashMap<String, String>) -> HashMap<String, String> {
             (key.clone(), display)
         })
         .collect()
+}
+
+fn is_sensitive_config_key(key: &str) -> bool {
+    let normalized = key.to_ascii_lowercase().replace('-', "_");
+    normalized.contains("token")
+        || normalized.contains("secret")
+        || normalized.contains("password")
+        || normalized.contains("passphrase")
+        || normalized.contains("credential")
+        || normalized.contains("api_key")
+        || normalized.contains("apikey")
+        || normalized.contains("access_key")
+        || normalized.contains("accesskey")
+        || normalized.contains("private_key")
+        || normalized.contains("privatekey")
 }
 
 // =============================================================================
@@ -475,6 +490,12 @@ mod tests {
             "xoxb-1234567890-abcdef".to_string(),
         );
         config.insert("secret".to_string(), "short".to_string());
+        config.insert("api_key".to_string(), "sk-test-1234567890".to_string());
+        config.insert("Password".to_string(), "correct-horse-battery".to_string());
+        config.insert(
+            "privateKey".to_string(),
+            "-----BEGIN PRIVATE KEY-----".to_string(),
+        );
 
         let masked = mask_config(&config);
 
@@ -485,5 +506,8 @@ mod tests {
         assert!(masked["bot_token"].starts_with("xoxb"));
         // secret should be fully masked (short)
         assert_eq!(masked["secret"], "****");
+        assert_ne!(masked["api_key"], "sk-test-1234567890");
+        assert_ne!(masked["Password"], "correct-horse-battery");
+        assert_ne!(masked["privateKey"], "-----BEGIN PRIVATE KEY-----");
     }
 }

@@ -131,7 +131,7 @@
           },
           "token": {
             "type": "string",
-            "description": "Short-lived capability token for public share access.",
+            "description": "Legacy single-user capability token query parameter.\n\nMulti-tenant deployments ignore query-string share tokens and require\n`Authorization: Bearer <token>` so raw bearer tokens are not carried in\nURLs, browser history, or HTTP access logs.",
             "nullable": true
           }
         }
@@ -533,7 +533,7 @@
           },
           "token": {
             "type": "string",
-            "description": "Short-lived capability token for public share access.",
+            "description": "Legacy single-user capability token query parameter.\n\nMulti-tenant deployments ignore query-string share tokens and require\n`Authorization: Bearer <token>` so raw bearer tokens are not carried in\nURLs, browser history, or HTTP access logs.",
             "nullable": true
           }
         }

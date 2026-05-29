@@ -25,18 +25,6 @@ use crate::types::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
 };
 
-// Platform-specific default runtime directory for daemon state (logs, pid, config).
-// IMPORTANT: This MUST be different from the mount point to avoid the FUSE mount
-// shadowing the runtime files (config, logs, pid) when it mounts.
-// - Linux: /run/agentfs-fuse-runtime (standard systemd runtime location)
-// - macOS: /tmp/agentfs-fuse-runtime (since /run doesn't exist on macOS)
-#[cfg(target_os = "linux")]
-const DEFAULT_RUNTIME_DIR: &str = "/run/agentfs-fuse-runtime";
-#[cfg(target_os = "macos")]
-const DEFAULT_RUNTIME_DIR: &str = "/tmp/agentfs-fuse-runtime";
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const DEFAULT_RUNTIME_DIR: &str = "/tmp/agentfs-fuse-runtime";
-
 const DEFAULT_HOST_BIN: &str = "agentfs-fuse-host";
 const DEFAULT_MOUNT_TIMEOUT_MS: u32 = 15_000;
 const UNMOUNT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -593,7 +581,7 @@ impl FuseRuntimePaths {
 fn runtime_dir_from_env() -> PathBuf {
     std::env::var("AGENTFS_FUSE_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_RUNTIME_DIR))
+        .unwrap_or_else(|_| ah_domain_types::get_default_fuse_runtime_dir())
 }
 
 fn host_bin_from_env() -> PathBuf {
@@ -1463,5 +1451,36 @@ while true; do sleep 1; done
             AgentfsFuseState::from_code(status.state),
             AgentfsFuseState::Unmounted
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn default_runtime_dir_uses_workspace_paths() {
+        let _guard = TEST_GUARD.lock().await;
+        let runtime_base = tempdir().unwrap();
+        let old_runtime = std::env::var_os("AGENTFS_FUSE_RUNTIME_DIR");
+        let old_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+        let old_dev_mode = std::env::var_os("AH_DEV_MODE");
+
+        std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR");
+        std::env::set_var("XDG_RUNTIME_DIR", runtime_base.path());
+        std::env::set_var("AH_DEV_MODE", "0");
+
+        assert_eq!(
+            runtime_dir_from_env(),
+            runtime_base.path().join("agentfsd").join("fuse-runtime")
+        );
+
+        match old_runtime {
+            Some(value) => std::env::set_var("AGENTFS_FUSE_RUNTIME_DIR", value),
+            None => std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR"),
+        }
+        match old_xdg {
+            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+        match old_dev_mode {
+            Some(value) => std::env::set_var("AH_DEV_MODE", value),
+            None => std::env::remove_var("AH_DEV_MODE"),
+        }
     }
 }

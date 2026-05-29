@@ -25,6 +25,7 @@ use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
 use ah_core::task_manager::SessionEvent as CoreSessionEvent;
 use ah_core::task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_connect};
 use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_recorder::{
     AhrWriter, InMemoryLineIndex, LineIndex, PtyEvent, PtyRecorder, PtyRecorderConfig,
     RecordingSession, TerminalState, WriterConfig,
@@ -290,6 +291,47 @@ fn write_monitoring_capabilities_event(
         EVENT_TAG_SESSION_INFO,
         record_payload,
     )))
+}
+
+fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
+    let software = args
+        .agent_software
+        .as_deref()
+        .and_then(|value| value.parse::<AgentSoftware>().ok())?;
+    let model = args
+        .agent_model
+        .as_ref()
+        .filter(|value| !value.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "default".to_string());
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software,
+            version: "latest".to_string(),
+        },
+        model,
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+    };
+    let payload = serde_json::json!({ "agent": agent });
+    Some(SessionEvent::Orchestration(
+        ah_rest_api_contract::types::SessionOrchestrationEvent {
+            kind: b"session_metadata".to_vec(),
+            target_session_id: args.session_id.as_ref().map(|id| id.as_bytes().to_vec()),
+            description: Some(b"Agent Harbor foreground session metadata".to_vec()),
+            payload: serde_json::to_vec(&payload).ok(),
+            timestamp: chrono::Utc::now().timestamp() as u64,
+        },
+    ))
+}
+
+fn write_session_metadata_event(session: &RecordingSession, args: &RecordArgs) -> Result<()> {
+    if let Some(event) = session_metadata_event(args) {
+        write_session_event_record(session, &event, 0, EVENT_TAG_SESSION_INFO)?;
+    }
+    Ok(())
 }
 
 fn write_session_event_record(
@@ -1410,6 +1452,14 @@ pub struct RecordArgs {
     #[arg(long)]
     pub session_id: Option<String>,
 
+    /// Agent software metadata for daemon-recorded foreground sessions.
+    #[arg(long = "agent-software", value_name = "AGENT", hide = true)]
+    pub agent_software: Option<String>,
+
+    /// Agent model metadata for daemon-recorded foreground sessions.
+    #[arg(long = "agent-model", value_name = "MODEL", hide = true)]
+    pub agent_model: Option<String>,
+
     /// Terminal rows (default: current terminal height)
     #[arg(long)]
     pub rows: Option<u16>,
@@ -1545,6 +1595,10 @@ fn daemon_spawn_args_for_recording() -> (
         let _ = std::fs::create_dir_all(parent);
     }
 
+    let pid_file = daemon_pid_file_path_for_recording();
+    let control_sock = daemon_control_socket_path_for_recording();
+    let task_manager_sock = ah_core::task_manager_wire::task_manager_socket_path();
+
     (
         vec![
             exe.into(),
@@ -1553,14 +1607,34 @@ fn daemon_spawn_args_for_recording() -> (
             "daemon".into(),
             "serve".into(),
             "--daemon-child".into(),
+            "--pid-file".into(),
+            pid_file.into(),
+            "--control-sock".into(),
+            control_sock.into(),
+            "--task-manager-sock".into(),
+            task_manager_sock.into(),
+            "--rest-port".into(),
+            "0".into(),
         ],
         std::env::vars_os().collect(),
     )
 }
 
+fn daemon_pid_file_path_for_recording() -> PathBuf {
+    std::env::var_os("AH_DAEMON_PID_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(ah_daemon::paths::default_pid_file_path)
+}
+
+fn daemon_control_socket_path_for_recording() -> PathBuf {
+    std::env::var_os("AH_DAEMON_CONTROL_SOCK")
+        .map(PathBuf::from)
+        .unwrap_or_else(ah_daemon::paths::default_control_socket_path)
+}
+
 fn open_daemon_session_client(session_id: &str) -> ah_daemon::recorder::DaemonSessionClient {
-    let pid_file_path = ah_daemon::paths::default_pid_file_path();
-    let control_sock_path = ah_daemon::paths::default_control_socket_path();
+    let pid_file_path = daemon_pid_file_path_for_recording();
+    let control_sock_path = daemon_control_socket_path_for_recording();
     let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
     ah_daemon::recorder::DaemonSessionClient::open(
         session_id.to_string(),
@@ -2549,6 +2623,14 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             None
         };
 
+    if let Some(ref mut client) = daemon_client {
+        if let Some(event) = session_metadata_event(&args) {
+            if let Err(e) = client.send(event).await {
+                warn!("Failed to send session metadata event: {}", e);
+            }
+        }
+    }
+
     // Send "running" status event
     if let Some(ref mut client) = daemon_client {
         let event = SessionEvent::status(
@@ -3064,7 +3146,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     );
 
     // Determine output file path
-    let out_file = args.out_file;
+    let out_file = args.out_file.clone();
 
     // Parse environment variables
     let env_vars = args
@@ -3430,6 +3512,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         } else {
             None
         };
+
+    if let Some(event) = session_metadata_event(&args) {
+        if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+            warn!("Failed to send session metadata event: {}", error);
+        }
+    }
 
     let mut events_sender: Option<OwnedWriteHalf> = if let Some(task_manager_socket) =
         args.task_manager_socket.as_ref()
@@ -4178,6 +4266,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         Some(recording_terminal_state.clone()),
     );
     debug!("RecordingSession created");
+    if let Err(error) = write_session_metadata_event(&session, &args) {
+        warn!(%error, "Failed to write session metadata event to AHR");
+    }
     if let Err(error) = write_monitoring_capabilities_event(
         &session,
         args.session_id.as_deref(),
@@ -7650,6 +7741,24 @@ mod daemon_session_client_migration_tests {
         assert!(
             args.windows(2).any(|window| window[0] == "--log-file" && !window[1].is_empty()),
             "daemon child spawn args should include a log file"
+        );
+        assert!(
+            args.windows(2).any(|window| window[0] == "--rest-port" && window[1] == "0"),
+            "recording auto-daemons should use an OS-assigned REST port, got {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|window| window[0] == "--pid-file" && !window[1].is_empty()),
+            "daemon child spawn args should pin the PID file path"
+        );
+        assert!(
+            args.windows(2)
+                .any(|window| window[0] == "--control-sock" && !window[1].is_empty()),
+            "daemon child spawn args should pin the control socket path"
+        );
+        assert!(
+            args.windows(2)
+                .any(|window| window[0] == "--task-manager-sock" && !window[1].is_empty()),
+            "daemon child spawn args should pin the task-manager socket path"
         );
     }
 

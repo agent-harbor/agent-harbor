@@ -27,6 +27,34 @@ fn run_workspace_prepare(args: &[&str], cwd: Option<&PathBuf>) -> Output {
     cmd.output().expect("Failed to execute command")
 }
 
+fn cleanup_workspace(json: &serde_json::Value) {
+    let Some(cleanup_token) = json.get("cleanup_token").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Some(exec_path) = json.get("exec_path").and_then(|v| v.as_str()) else {
+        return;
+    };
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ah"))
+        .args([
+            "agent",
+            "workspace",
+            "cleanup",
+            "--cleanup-token",
+            cleanup_token,
+            "--exec-path",
+            exec_path,
+        ])
+        .output()
+        .expect("Failed to execute workspace cleanup");
+    assert!(
+        output.status.success(),
+        "workspace cleanup failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Helper to create a temporary git repository for testing.
 fn create_temp_git_repo() -> TempDir {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
@@ -498,10 +526,43 @@ fn test_workspace_prepare_git_provider_selected() {
             json.get("cleanup_token").is_some(),
             "Should have a cleanup token"
         );
+        cleanup_workspace(&json);
     } else {
         // Git worktree mode may fail in some environments (e.g., shallow clones, bare repos).
         // This is expected behavior - we're just verifying the command handles it gracefully.
     }
+}
+
+/// Verifies --working-copy worktree defaults to the git provider even when
+/// filesystem auto-detection would otherwise prefer a CoW-capable provider.
+#[test]
+fn test_workspace_prepare_worktree_auto_provider_selects_git() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    let output = run_workspace_prepare(&["--working-copy", "worktree", "--json"], Some(&repo_path));
+
+    assert!(
+        output.status.success(),
+        "worktree auto provider should succeed via git\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("Output should be JSON");
+    assert_eq!(
+        json.get("provider").and_then(|v| v.as_str()),
+        Some("git"),
+        "worktree mode should force git provider by default"
+    );
+    assert_eq!(
+        json.get("working_copy").and_then(|v| v.as_str()),
+        Some("worktree"),
+        "prepared workspace should use worktree mode"
+    );
+
+    cleanup_workspace(&json);
 }
 
 /// Verifies that --fs-snapshots disable with in-place mode works.

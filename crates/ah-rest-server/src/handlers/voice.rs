@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{ServerError, ServerResult};
-use ah_local_db::TenantContext;
+use ah_local_db::{TaskId, TaskStore, TenantContext};
 use ah_rest_api_contract::{ContextFile, FilterQuery};
 use chrono::Utc;
 
@@ -1012,40 +1012,48 @@ async fn build_context_snapshot(
 
     let mut memory = Vec::new();
     if let Some(task_id) = focus.task_id.as_deref() {
-        if let Some(files) = state.task_context_files.get(task_id).await {
-            for file in files.into_iter().take(CONTEXT_SOURCE_ITEMS_MAX) {
-                let item = context_file_resource(task_id, &file, &generated_at);
-                memory.push(item.clone());
-                resources.push(item);
-            }
-        }
-        let sessions = state
-            .session_store
-            .list_sessions_for_tenant(
-                &FilterQuery {
-                    status: None,
-                    agent: None,
-                    project_id: None,
-                    tenant_id: None,
-                    task_id: Some(task_id.to_string()),
-                },
-                tenant_ctx.tenant_id().as_ref(),
-                false,
-            )
+        let task_exists = TaskStore::new(state.db.pool(), tenant_ctx)
+            .get(&TaskId(task_id.to_string()))
             .await
-            .unwrap_or_default();
-        for session in sessions.into_iter().take(8) {
-            resources.push(context_resource(ContextResourceInput {
-                kind: "session",
-                resource_uri: format!("ah://sessions/{}", session.id),
-                summary: format!("{} session for task {task_id}", session.status),
-                source: "rest",
-                collected_via: "session-store",
-                captured_at: &generated_at,
-                redacted: false,
-                redaction_reason: None,
-                update_permission: Some("read-only".to_string()),
-            }));
+            .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
+            .is_some();
+
+        if task_exists {
+            if let Some(files) = state.task_context_files.get(task_id).await {
+                for file in files.into_iter().take(CONTEXT_SOURCE_ITEMS_MAX) {
+                    let item = context_file_resource(task_id, &file, &generated_at);
+                    memory.push(item.clone());
+                    resources.push(item);
+                }
+            }
+            let sessions = state
+                .session_store
+                .list_sessions_for_tenant(
+                    &FilterQuery {
+                        status: None,
+                        agent: None,
+                        project_id: None,
+                        tenant_id: None,
+                        task_id: Some(task_id.to_string()),
+                    },
+                    tenant_ctx.tenant_id().as_ref(),
+                    false,
+                )
+                .await
+                .unwrap_or_default();
+            for session in sessions.into_iter().take(8) {
+                resources.push(context_resource(ContextResourceInput {
+                    kind: "session",
+                    resource_uri: format!("ah://sessions/{}", session.id),
+                    summary: format!("{} session for task {task_id}", session.status),
+                    source: "rest",
+                    collected_via: "session-store",
+                    captured_at: &generated_at,
+                    redacted: false,
+                    redaction_reason: None,
+                    update_permission: Some("read-only".to_string()),
+                }));
+            }
         }
     }
 

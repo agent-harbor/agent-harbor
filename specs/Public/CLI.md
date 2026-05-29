@@ -872,6 +872,12 @@ OPTIONS
   --remote-server <NAME|URL>  Target remote server
 ```
 
+When `--remote-server` and REST target configuration are omitted, REST-backed
+`ah session` commands discover an already-running local daemon from
+`daemon.pid` and use its advertised REST endpoint. They do not auto-start the
+daemon; foreground agent launchers and `ah webui` are responsible for bringing
+the daemon up.
+
 SESSION IDENTIFIERS:
 
 - REST-backed session commands require an explicit `SESSION_ID`; use
@@ -4518,9 +4524,10 @@ COMMANDS
 
   cleanup <RUN_DIR>
       Clean up reviewer workspaces recorded in <RUN_DIR>/parallel-reviewers.json.
+      Also closes tmux review windows whose title matches the review run ID.
       This is normally automatic after a review run reaches its cleanup phase.
       Use it for interrupted or killed review runs, or after a run kept
-      workspaces for debugging with --keep-workspaces.
+      workspaces/windows for debugging with --keep-workspaces.
 
 OPTIONS
   --reviewers <LIST>      Comma-separated reviewer types to run (default: all
@@ -4573,6 +4580,10 @@ OPTIONS
                            Values above the reviewer count are capped. Values
                            above 1 with --working-copy in-place intentionally
                            launch multiple reviewers in the same checkout.
+  --reviewer-timeout-seconds <SECONDS>
+                          Maximum wall-clock time for each reviewer session
+                          before ah terminates it and records status 124
+                          (default: 1800).
   --multiplexer <TYPE>    Multiplexer for concurrent panes: auto, tmux, zellij,
                            screen, or ah. When omitted for concurrent review,
                            ah auto-detects the active multiplexer environment
@@ -4580,9 +4591,15 @@ OPTIONS
   --working-copy <MODE>   Reviewer working copy mode. Defaults to in-place for
                            normal review.
   --fs-snapshots <TYPE>   Snapshot provider for isolated reviewer workspaces.
+  --home-isolation <MODE> Controls whether reviewers use an Agent Harbor
+                           managed HOME (`isolated`, default) or the caller's
+                           existing HOME (`host`). Use `host` when the selected
+                           agent must use an existing local login rather than a
+                           configured credential account.
   --keep-workspaces       Leave prepared reviewer workspaces and temporary
-                           review branches behind for debugging. By default,
-                           ah review cleans prepared workspaces after reports
+                           review branches and multiplexer windows behind for
+                           debugging. By default, ah review cleans prepared
+                           workspaces and closes review windows after reports
                            are archived. Use `ah review cleanup <RUN_DIR>` to
                            remove them later.
   --output-dir <DIR>      Directory for review prompts and JSON outputs

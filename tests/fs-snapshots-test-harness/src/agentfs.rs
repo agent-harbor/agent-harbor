@@ -34,8 +34,7 @@ use std::process::{Child, Command, Stdio};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ah_fs_snapshots_daemon::client::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
-    AgentfsHostFsBackstore, AgentfsRamDiskBackstore, DaemonClient, get_default_fuse_runtime_dir,
-    get_default_mount_point, get_default_socket_path,
+    AgentfsHostFsBackstore, AgentfsRamDiskBackstore, DaemonClient,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use uuid::Uuid;
@@ -148,6 +147,7 @@ pub struct FuseHarness {
     socket_path: PathBuf,
     mount_point: PathBuf,
     repo_root: PathBuf,
+    env_socket_override: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -156,6 +156,8 @@ pub struct FuseDaemonGuard {
     child: Option<Child>,
     socket_path: PathBuf,
     log_path: PathBuf,
+    runtime_dir: Option<PathBuf>,
+    log_dir: Option<PathBuf>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -173,6 +175,15 @@ impl Drop for FuseDaemonGuard {
             let _ = client.unmount_agentfs_fuse();
             let _ = child.kill();
             let _ = child.wait();
+            let _ = std::fs::remove_file(&self.socket_path);
+            let _ = std::fs::remove_file(self.socket_path.with_extension("pid"));
+            let _ = std::fs::remove_file(self.socket_path.with_extension("unit"));
+        }
+        if let Some(runtime_dir) = &self.runtime_dir {
+            let _ = std::fs::remove_dir_all(runtime_dir);
+        }
+        if let Some(log_dir) = &self.log_dir {
+            let _ = std::fs::remove_dir_all(log_dir);
         }
     }
 }
@@ -180,9 +191,10 @@ impl Drop for FuseDaemonGuard {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FuseHarness {
     pub fn new() -> Result<Self> {
+        let env_socket_override = std::env::var_os(ENV_SOCKET_PATH).is_some();
         let socket_path = std::env::var_os(ENV_SOCKET_PATH)
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(get_default_socket_path()));
+            .unwrap_or_else(test_fuse_socket_path);
         let mount_point = std::env::var_os(ENV_MOUNT_POINT)
             .map(PathBuf::from)
             .unwrap_or_else(default_mount_point);
@@ -194,6 +206,7 @@ impl FuseHarness {
             socket_path,
             mount_point,
             repo_root,
+            env_socket_override,
         })
     }
 
@@ -203,16 +216,26 @@ impl FuseHarness {
     }
 
     pub fn ensure_daemon_running(&self) -> Result<FuseDaemonGuard> {
-        if self.daemon_socket_exists() {
+        if self.env_socket_override && self.daemon_socket_exists() {
             return Ok(FuseDaemonGuard {
                 child: None,
                 socket_path: self.socket_path.clone(),
                 log_path: PathBuf::new(),
+                runtime_dir: None,
+                log_dir: None,
             });
         }
 
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
+        }
+        for sidecar in [
+            self.socket_path.with_extension("pid"),
+            self.socket_path.with_extension("unit"),
+        ] {
+            if sidecar.exists() {
+                let _ = std::fs::remove_file(sidecar);
+            }
         }
 
         let socket_dir = self
@@ -228,7 +251,7 @@ impl FuseHarness {
 
         let base_runtime_dir = std::env::var_os("AGENTFS_FUSE_RUNTIME_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(get_default_fuse_runtime_dir()));
+            .unwrap_or_else(|| test_agentfs_base_dir().join("runtime"));
         let runtime_dir = base_runtime_dir.join(format!("agentfs-fuse-runtime-{}", Uuid::new_v4()));
         create_dir_resilient(&runtime_dir).with_context(|| {
             format!(
@@ -239,7 +262,7 @@ impl FuseHarness {
 
         let base_log_dir = std::env::var_os("AH_FS_SNAPSHOTS_LOG_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| socket_dir.join("logs"));
+            .unwrap_or_else(|| test_agentfs_base_dir().join("logs"));
         let log_dir = base_log_dir.join(format!("agentfs-fuse-daemon-{}", Uuid::new_v4()));
         create_dir_resilient(&log_dir).with_context(|| {
             format!(
@@ -316,6 +339,8 @@ impl FuseHarness {
                         child: Some(child),
                         socket_path: self.socket_path.clone(),
                         log_path,
+                        runtime_dir: Some(runtime_dir),
+                        log_dir: Some(log_dir),
                     });
                 }
                 Err(err) => {
@@ -358,6 +383,7 @@ impl FuseHarness {
                 }
             }
         }
+        unmount_exact_stale_mount_point(&self.mount_point)?;
 
         // `allow_other` requires `user_allow_other` to be set in `/etc/fuse.conf`.
         // Keep the default single-user so ordinary developer machines and CI runners
@@ -542,18 +568,119 @@ impl FuseHarness {
     }
 }
 
-/// Returns the platform-specific default mount point for AgentFS FUSE.
+/// Returns a test-owned mount point for AgentFS FUSE.
 ///
-/// Delegates to `ah_fs_snapshots_daemon::client::get_default_mount_point()` which
-/// handles worktree isolation automatically. When running inside a git worktree,
-/// the mount point includes a worktree-specific suffix to prevent conflicts between
-/// multiple worktrees that have their own daemon instances running.
-///
-/// - Linux: XDG_RUNTIME_DIR/agentfs[-worktree-<hash>] or /run/user/<uid>/agentfs[-worktree-<hash>]
-/// - macOS: /tmp/agentfs-fuse[-worktree-<hash>]
+/// Production defaults live in `XDG_RUNTIME_DIR` on Linux, but that tmpfs is
+/// shared with desktop services and can be full for reasons unrelated to the
+/// test. The harness keeps its mount points under `target/` unless the caller
+/// explicitly sets `AGENTFS_FUSE_MOUNT_POINT`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn default_mount_point() -> PathBuf {
-    PathBuf::from(get_default_mount_point())
+    test_agentfs_base_dir()
+        .join("mounts")
+        .join(format!("agentfs-fuse-{}", Uuid::new_v4()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn test_fuse_socket_path() -> PathBuf {
+    PathBuf::from("/tmp").join(format!("ah-afs-fuse-{}.sock", Uuid::new_v4()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn test_agentfs_base_dir() -> PathBuf {
+    let workspace =
+        std::env::var_os("AH_TEST_WORKTREE_ROOT").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        });
+    workspace.join("target").join("agentfs-test-runtime")
+}
+
+#[cfg(target_os = "linux")]
+fn unmount_exact_stale_mount_point(mount_point: &Path) -> Result<()> {
+    if !is_exact_mount_point(mount_point) {
+        return Ok(());
+    }
+
+    for (program, args) in [
+        ("fusermount3", &["-u"][..]),
+        ("fusermount", &["-u"][..]),
+        ("umount", &[][..]),
+    ] {
+        match Command::new(program).args(args).arg(mount_point).output() {
+            Ok(output) if output.status.success() => {
+                if !is_exact_mount_point(mount_point) {
+                    return Ok(());
+                }
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("not mounted") && !is_exact_mount_point(mount_point) {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to run {program} for stale AgentFS mount {}",
+                        mount_point.display()
+                    )
+                });
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "failed to unmount stale AgentFS mount point {}",
+        mount_point.display()
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unmount_exact_stale_mount_point(_mount_point: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_exact_mount_point(mount_point: &Path) -> bool {
+    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let target = mount_point.to_string_lossy();
+    mountinfo.lines().any(|line| {
+        line.split_whitespace()
+            .nth(4)
+            .map(unescape_mountinfo_path)
+            .is_some_and(|candidate| candidate == target)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\\'
+            && idx + 3 < bytes.len()
+            && bytes[idx + 1].is_ascii_digit()
+            && bytes[idx + 2].is_ascii_digit()
+            && bytes[idx + 3].is_ascii_digit()
+        {
+            if let Ok(value) = u8::from_str_radix(&raw[idx + 1..idx + 4], 8) {
+                out.push(value as char);
+                idx += 4;
+                continue;
+            }
+        }
+        out.push(bytes[idx] as char);
+        idx += 1;
+    }
+    out
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -32,6 +32,7 @@
 
 use crate::agent_types::AgentType;
 use ah_cli::test_config;
+use ah_fs_snapshots_daemon::client::DaemonClient;
 use std::path::PathBuf;
 use std::process::Command;
 use tracing::{debug, info};
@@ -170,6 +171,7 @@ impl TestFilesystemCapabilities {
         } else {
             Self::probe_existing_agentfs_socket()
         };
+        let privileged_daemon_available = Self::privileged_agentfs_daemon_available();
 
         // Detect ZFS availability
         // ZFS operations can be performed via daemon (no root needed) or directly (root needed)
@@ -180,7 +182,7 @@ impl TestFilesystemCapabilities {
         // ZFS is ready if tools are available, dataset exists, and either:
         // - Running as root (direct operations)
         // - Daemon is available (privileged operations via socket)
-        let zfs_has_privileges = zfs_is_root || daemon_available;
+        let zfs_has_privileges = zfs_is_root || privileged_daemon_available;
         let zfs_ready = zfs_tools_available && zfs_has_privileges && zfs_dataset_exists;
 
         if !zfs_tools_available {
@@ -195,8 +197,8 @@ impl TestFilesystemCapabilities {
                     .to_string(),
             );
         } else {
-            let method = if daemon_available {
-                "via daemon"
+            let method = if privileged_daemon_available {
+                "via privileged daemon"
             } else {
                 "as root"
             };
@@ -210,7 +212,7 @@ impl TestFilesystemCapabilities {
         // Check for Btrfs test mount using standard cache location or environment override
         let btrfs_mount_exists = Self::check_btrfs_test_mount();
 
-        let btrfs_has_privileges = btrfs_is_root || daemon_available;
+        let btrfs_has_privileges = btrfs_is_root || privileged_daemon_available;
         let btrfs_ready = btrfs_tools_available && btrfs_has_privileges && btrfs_mount_exists;
 
         if !btrfs_tools_available {
@@ -225,8 +227,8 @@ impl TestFilesystemCapabilities {
                     .to_string(),
             );
         } else {
-            let method = if daemon_available {
-                "via daemon"
+            let method = if privileged_daemon_available {
+                "via privileged daemon"
             } else {
                 "as root"
             };
@@ -410,30 +412,33 @@ impl TestFilesystemCapabilities {
 
     /// Probe for an already-running daemon socket without attempting to start one.
     fn probe_existing_agentfs_socket() -> bool {
+        for path in Self::current_worktree_agentfs_socket_candidates() {
+            if Self::agentfs_socket_responds(&path) {
+                debug!("Found AgentFS socket at: {}", path);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn current_worktree_agentfs_socket_candidates() -> Vec<String> {
+        let mut socket_paths = Vec::new();
+
         // First, try using the daemonctl to get the worktree-specific socket path.
         if let Some(path) = Self::worktree_agentfs_socket_path() {
-            if std::path::Path::new(&path).exists() {
-                debug!("Found AgentFS socket via daemonctl: {}", path);
-                return true;
+            push_socket_candidate(&mut socket_paths, path);
+        }
+
+        // Also check environment variables for explicit socket overrides.
+        for var in [DaemonClient::SOCKET_ENV_VAR, "AGENTFS_SOCKET"] {
+            if let Ok(socket_path) = std::env::var(var) {
+                push_socket_candidate(&mut socket_paths, socket_path);
             }
         }
 
-        // Also check environment variable for custom socket path
-        if let Ok(socket_path) = std::env::var("AGENTFS_SOCKET") {
-            if std::path::Path::new(&socket_path).exists() {
-                debug!(
-                    "Found AgentFS socket via AGENTFS_SOCKET env: {}",
-                    socket_path
-                );
-                return true;
-            }
-        }
-
-        // Fall back to checking standard socket locations
-        let mut socket_paths = vec![
-            "/run/agentfs/daemon.sock".to_string(),
-            "/tmp/agentfs/daemon.sock".to_string(),
-        ];
+        // Fall back to checking standard socket locations.
+        push_socket_candidate(&mut socket_paths, "/run/agentfs/daemon.sock");
+        push_socket_candidate(&mut socket_paths, "/tmp/agentfs/daemon.sock");
         if let Ok(uid) = std::env::var("UID").or_else(|_| {
             Command::new("id")
                 .arg("-u")
@@ -443,18 +448,49 @@ impl TestFilesystemCapabilities {
                 .map(|s| s.trim().to_string())
                 .ok_or(std::env::VarError::NotPresent)
         }) {
-            socket_paths.push(format!("/run/user/{}/agentfsd/ah-fs-snapshots-daemon", uid));
+            push_socket_candidate(
+                &mut socket_paths,
+                format!("/run/user/{}/agentfsd/ah-fs-snapshots-daemon", uid),
+            );
         }
         if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            socket_paths.push(format!("{}/agentfsd/ah-fs-snapshots-daemon", runtime_dir));
+            push_socket_candidate(
+                &mut socket_paths,
+                format!("{}/agentfsd/ah-fs-snapshots-daemon", runtime_dir),
+            );
         }
-        for path in &socket_paths {
-            if std::path::Path::new(path).exists() {
-                debug!("Found AgentFS socket at: {}", path);
-                return true;
-            }
+        socket_paths
+    }
+
+    fn privileged_agentfs_socket_candidates() -> Vec<String> {
+        let mut socket_paths = Self::current_worktree_agentfs_socket_candidates();
+
+        if let Ok(uid) = std::env::var("UID").or_else(|_| {
+            Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .ok_or(std::env::VarError::NotPresent)
+        }) {
+            push_agentfsd_directory_socket_candidates(
+                &mut socket_paths,
+                std::path::Path::new("/run/user").join(uid).join("agentfsd"),
+            );
         }
-        false
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            push_agentfsd_directory_socket_candidates(
+                &mut socket_paths,
+                std::path::Path::new(&runtime_dir).join("agentfsd"),
+            );
+        }
+
+        socket_paths
+    }
+
+    fn agentfs_socket_responds(path: &str) -> bool {
+        std::path::Path::new(path).exists() && DaemonClient::with_socket_path(path).ping().is_ok()
     }
 
     /// Resolve the worktree-specific AgentFS socket path via the daemonctl
@@ -511,7 +547,7 @@ impl TestFilesystemCapabilities {
                 return false;
             }
         };
-        if std::path::Path::new(&socket_path).exists() {
+        if Self::agentfs_socket_responds(&socket_path) {
             return true;
         }
 
@@ -544,9 +580,12 @@ impl TestFilesystemCapabilities {
 
         // Re-check after acquiring the lock — another process may have spawned
         // the daemon while we were waiting.
-        if std::path::Path::new(&socket_path).exists() {
+        if Self::agentfs_socket_responds(&socket_path) {
             let _ = fs2::FileExt::unlock(&lock_file);
             return true;
+        }
+        if std::path::Path::new(&socket_path).exists() {
+            let _ = std::fs::remove_file(&socket_path);
         }
 
         let daemon_bin = Self::workspace_target_binary("ah-fs-snapshots-daemon");
@@ -592,13 +631,15 @@ impl TestFilesystemCapabilities {
         let spawn_result = {
             use std::os::unix::process::CommandExt;
             let mut cmd = Command::new(&bin);
-            cmd.arg("--socket-path")
-                .arg(&socket_path)
-                .arg("--log-level")
-                .arg("warn")
-                .stdin(std::process::Stdio::null())
-                .stdout(log_file)
-                .stderr(log_dup);
+            cmd.arg("--socket-path").arg(&socket_path).arg("--log-level").arg("warn");
+            let zfs_dataset = test_config::zfs::dataset_path();
+            if !zfs_dataset.is_empty() {
+                cmd.arg("--allowed-zfs-dataset").arg(zfs_dataset);
+            }
+            if let Ok(btrfs_path) = test_config::get_btrfs_test_mount_point() {
+                cmd.arg("--allowed-btrfs-path").arg(btrfs_path);
+            }
+            cmd.stdin(std::process::Stdio::null()).stdout(log_file).stderr(log_dup);
             unsafe {
                 cmd.pre_exec(|| {
                     // Detach from the test process group so SIGINT in the
@@ -640,21 +681,23 @@ impl TestFilesystemCapabilities {
         false
     }
 
-    /// Returns `true` if the worktree's AgentFS daemon socket exists *and*
-    /// looks like the privileged daemon started by
-    /// `just start-ah-fs-snapshots-daemon` (i.e. **not** the unprivileged
-    /// auto-spawn that overlay tests boot for themselves).
+    /// Returns the socket path for an AgentFS daemon that exists *and* can
+    /// handle privileged/delegated filesystem operations for the configured test
+    /// filesystems.
     ///
-    /// Tests that need privileged daemon RPCs (ZFS / Btrfs subvolume ops,
-    /// FUSE mount management) should gate on this rather than the bare
-    /// `DaemonClient::socket_exists()`, so that an auto-spawned daemon
-    /// (which can't run `sudo`) doesn't make them try and fail.
+    /// Snapshot tests must not set `AH_FS_SNAPSHOTS_DAEMON_SOCKET` globally:
+    /// that leaks into unrelated AgentFS sandbox tests.  Instead, callers use
+    /// the returned socket with `DaemonClient::with_socket_path`.
+    pub fn privileged_agentfs_daemon_socket_path() -> Option<String> {
+        Self::privileged_agentfs_socket_candidates().into_iter().find(|path| {
+            Self::agentfs_socket_responds(path)
+                && Self::socket_path_looks_privileged(std::path::Path::new(path))
+        })
+    }
+
+    /// Returns `true` if a privileged AgentFS daemon is discoverable.
     pub fn privileged_agentfs_daemon_available() -> bool {
-        let socket_path = match Self::worktree_agentfs_socket_path() {
-            Some(p) => p,
-            None => return false,
-        };
-        Self::socket_path_looks_privileged(std::path::Path::new(&socket_path))
+        Self::privileged_agentfs_daemon_socket_path().is_some()
     }
 
     fn socket_path_looks_privileged(socket_path: &std::path::Path) -> bool {
@@ -965,6 +1008,30 @@ impl TestFilesystemCapabilities {
     }
 }
 
+fn push_socket_candidate(socket_paths: &mut Vec<String>, path: impl Into<String>) {
+    let path = path.into();
+    if path.is_empty() || socket_paths.iter().any(|candidate| candidate == &path) {
+        return;
+    }
+    socket_paths.push(path);
+}
+
+fn push_agentfsd_directory_socket_candidates(
+    socket_paths: &mut Vec<String>,
+    agentfsd_dir: std::path::PathBuf,
+) {
+    let entries = match std::fs::read_dir(agentfsd_dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let socket_path = entry.path().join("ah-fs-snapshots-daemon");
+        if socket_path.exists() {
+            push_socket_candidate(socket_paths, socket_path.to_string_lossy().into_owned());
+        }
+    }
+}
+
 fn privileged_daemon_available_from_parts(
     socket_exists: bool,
     autospawn_marker_exists: bool,
@@ -975,7 +1042,11 @@ fn privileged_daemon_available_from_parts(
         return false;
     }
 
-    !autospawn_marker_exists || socket_owner_uid == Some(0) || process_owner_uid == Some(0)
+    if socket_owner_uid == Some(0) || process_owner_uid == Some(0) {
+        return true;
+    }
+
+    !autospawn_marker_exists && socket_owner_uid.is_none() && process_owner_uid.is_none()
 }
 
 fn owner_uid(path: &std::path::Path) -> Option<u32> {
@@ -1139,6 +1210,16 @@ mod tests {
         assert!(!privileged_daemon_available_from_parts(
             true,
             true,
+            Some(1000),
+            Some(1000),
+        ));
+    }
+
+    #[test]
+    fn privileged_daemon_detection_rejects_user_owned_daemon_without_marker() {
+        assert!(!privileged_daemon_available_from_parts(
+            true,
+            false,
             Some(1000),
             Some(1000),
         ));

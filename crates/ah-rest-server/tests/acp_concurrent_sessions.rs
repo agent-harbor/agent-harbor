@@ -63,10 +63,15 @@ async fn expect_session_log(
 async fn acp_clients_isolate_sessions() {
     let _guard = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut c1, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect c1");
-    let (mut c2, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect c2");
+    let (mut c1, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect c1");
+    let (mut c2, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect c2");
 
     // Initialize both clients
     for (id, sock) in [(1, &mut c1), (101, &mut c2)] {

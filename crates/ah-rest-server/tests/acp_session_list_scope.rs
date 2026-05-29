@@ -7,7 +7,6 @@ use futures::{SinkExt, StreamExt};
 use jsonwebtoken::{EncodingKey, Header};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use url::form_urlencoded;
 
 mod common;
 
@@ -43,14 +42,15 @@ async fn acp_session_list_scopes_to_jwt_tenant() {
     .await;
 
     // helper to connect with optional bearer
-    let connect_with_bearer = |token: Option<String>| async {
-        let mut url = format!("{acp_url}?api_key=secret");
-        if let Some(tok) = token {
-            let encoded: String = form_urlencoded::byte_serialize(tok.as_bytes()).collect();
-            url.push_str("&token=");
-            url.push_str(&encoded);
+    let connect_with_bearer = |token: Option<String>| {
+        let acp_url = acp_url.clone();
+        async move {
+            let request = token
+                .as_deref()
+                .map(|token| common::acp::acp_request_with_bearer(&acp_url, token))
+                .unwrap_or_else(|| common::acp::acp_request_with_api_key(&acp_url));
+            tokio_tungstenite::connect_async(request).await.expect("connect").0
         }
-        tokio_tungstenite::connect_async(url).await.expect("connect").0
     };
 
     // anonymous creates session with no tenant

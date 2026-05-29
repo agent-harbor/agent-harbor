@@ -10,7 +10,7 @@ use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
 
 /// Minimal ACP scenario driver that replays client/server frames described in a YAML file.
 ///
@@ -26,7 +26,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 /// earlier responses (any JSON value assigned to a key is stored in the context).
 pub async fn run_acp_scenario(acp_url: &str, fixture: std::path::PathBuf) -> Result<()> {
     let spec: Scenario = serde_yaml::from_reader(std::fs::File::open(&fixture)?)?;
-    let (mut socket, _) = tokio_tungstenite::connect_async(acp_url).await?;
+    let mut request = acp_url.into_client_request()?;
+    request.headers_mut().insert("Authorization", "ApiKey secret".parse()?);
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
 
     let mut ctx = ContextVars::default();
 

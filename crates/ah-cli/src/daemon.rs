@@ -542,6 +542,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             Some(tray_metrics.clone()),
             uploader,
         );
+        if should_reconcile_stale_recordings_on_startup(upgrade_from.as_deref()) {
+            aggregator.spawn_startup_stale_recording_reconciliation();
+        }
         info!(
             path = %tm_pre.socket_path.display(),
             "daemon recording aggregator listening"
@@ -692,6 +695,46 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     drop(webui_cleanup);
     drop(cleanup);
     result
+}
+
+fn should_reconcile_stale_recordings_on_startup(upgrade_from: Option<&Path>) -> bool {
+    if upgrade_from.is_some() {
+        return false;
+    }
+
+    let Some(store_path) = std::env::var_os("AH_ACTIVATION_STORE").map(PathBuf::from) else {
+        return true;
+    };
+
+    let store = match ah_activation_store::ActivationStore::open(&store_path) {
+        Ok(store) => store,
+        Err(error) => {
+            warn!(
+                path = %store_path.display(),
+                %error,
+                "failed to open activation store while checking live runners; keeping startup stale-session reconciliation enabled"
+            );
+            return true;
+        }
+    };
+    let references = match store.live_references() {
+        Ok(references) => references,
+        Err(error) => {
+            warn!(
+                path = %store_path.display(),
+                %error,
+                "failed to read activation live references; keeping startup stale-session reconciliation enabled"
+            );
+            return true;
+        }
+    };
+
+    !references.iter().any(|reference| {
+        matches!(
+            &reference.kind,
+            ah_activation_store::LiveReferenceKind::Runner
+        ) && reference.pid.is_none_or(is_pid_alive)
+    })
 }
 
 #[cfg(unix)]

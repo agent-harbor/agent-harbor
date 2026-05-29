@@ -113,8 +113,10 @@ async fn command_chunk_and_pty_broadcast_to_acp_and_rest() {
     let (acp_url, rest_url, handle) = spawn_test_server(controller.clone()).await;
 
     // Connect ACP
-    let acp_url = format!("{}?api_key=secret", acp_url);
-    let (mut ws, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     ws.send(WsMessage::Text(
         json!({"id":1,"method":"initialize","params":{"protocolVersion":"1.0"}}).to_string(),

@@ -118,9 +118,11 @@ async fn wait_for_status(
 async fn test_prompt_to_paused_session_returns_error() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     // Initialize
     socket
@@ -245,9 +247,11 @@ async fn test_prompt_to_paused_session_returns_error() {
 async fn test_prompt_to_cancelled_session_returns_error() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     // Initialize
     socket
@@ -362,9 +366,11 @@ async fn test_prompt_to_cancelled_session_returns_error() {
 async fn test_prompt_to_active_session_succeeds() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     // Initialize
     socket
@@ -451,9 +457,11 @@ async fn test_prompt_to_active_session_succeeds() {
 async fn test_prompt_to_pausing_session_returns_error() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     // Initialize
     socket

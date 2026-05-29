@@ -214,8 +214,19 @@ impl WorkspacePrepareArgs {
             repo_path.display()
         );
 
+        let effective_fs_snapshots =
+            effective_workspace_prepare_fs_snapshots(self.fs_snapshots, self.working_copy);
+        if effective_fs_snapshots != self.fs_snapshots {
+            tracing::info!(
+                requested_provider = ?self.fs_snapshots,
+                effective_provider = ?effective_fs_snapshots,
+                working_copy = ?self.working_copy,
+                "Using provider required by requested working-copy mode"
+            );
+        }
+
         // Select the snapshot provider based on fs_snapshots setting
-        let provider: Box<dyn FsSnapshotProvider> = match self.fs_snapshots {
+        let provider: Box<dyn FsSnapshotProvider> = match effective_fs_snapshots {
             FsSnapshotsType::Git => {
                 tracing::debug!("Selected Git provider");
                 Box::new(ah_fs_snapshots::GitProvider::new())
@@ -367,7 +378,7 @@ impl WorkspacePrepareArgs {
             Err(e) => {
                 tracing::error!("Failed to prepare isolated workspace: {}", e);
                 return Err(workspace_prepare_provider_error(
-                    &self.fs_snapshots,
+                    &effective_fs_snapshots,
                     self.working_copy,
                     &e,
                 ));
@@ -438,6 +449,17 @@ impl WorkspacePrepareArgs {
         // Note: Structured output now goes to stdout, tracing provides additional context
 
         Ok(())
+    }
+}
+
+fn effective_workspace_prepare_fs_snapshots(
+    fs_snapshots: FsSnapshotsType,
+    working_copy: WorkingCopyMode,
+) -> FsSnapshotsType {
+    if fs_snapshots == FsSnapshotsType::Auto && working_copy == WorkingCopyMode::Worktree {
+        FsSnapshotsType::Git
+    } else {
+        fs_snapshots
     }
 }
 

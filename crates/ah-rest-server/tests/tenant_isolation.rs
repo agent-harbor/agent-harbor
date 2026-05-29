@@ -23,17 +23,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_core::EventStoragePolicy;
-use ah_domain_types::{AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_domain_types::{
+    AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild, OperatingSystem,
+};
 use ah_local_db::DEFAULT_TENANT_ID;
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_rest_api_contract::{
-    CreateTaskRequest, LogEntry, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-    Session, SessionEvent, SessionLinks, SessionStatus, TaskInfo, VcsInfo, WorkspaceInfo,
+    ContextFile, ContextFileSource, CreateTaskRequest, FleetConfig, LogEntry, OutputConfig,
+    RepoConfig, RepoMode, RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks,
+    SessionStatus, TaskInfo, VcsInfo, WorkspaceInfo,
 };
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig,
     agentfs_snapshots::CreateAgentFsBranch,
     ahr_events::{AhrEventWriterRegistry, events_ahr_path},
+    fleet_assignment::AvailableHost,
     mock_dependencies::MockServerDependencies,
     mock_dependencies::RealAgentDependencies,
     models::InternalSession,
@@ -2976,6 +2980,88 @@ async fn test_voice_call_state_is_isolated_by_authenticated_tenant() {
 }
 
 #[tokio::test]
+#[serial(api_test)]
+async fn test_manager_context_snapshot_does_not_leak_cross_tenant_task_context_files() {
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle, _state) = spawn_server_with_state(config).await;
+    let tenant_a = "11111111-1111-1111-1111-111111111111";
+    let tenant_b = "22222222-2222-2222-2222-222222222222";
+    let temp = tempfile::tempdir().expect("context file tempdir");
+    let context_path = temp.path().join("tenant-a-context.md");
+    fs::write(&context_path, "tenant A private context\n").expect("write tenant A context");
+
+    let mut request = sample_task_request(tenant_a, "tenant A context snapshot task");
+    request.task_context_files = Some(vec![ContextFile {
+        name: "tenant-a-plan".to_string(),
+        path: context_path.to_string_lossy().to_string(),
+        purpose: "tenant A private launch plan".to_string(),
+        editable: true,
+        append_only: false,
+        last_modified: String::new(),
+        size: None,
+        etag: String::new(),
+        source: ContextFileSource::Registered,
+    }]);
+
+    let client = Client::new();
+    let token_a = create_jwt_token(Some(tenant_a));
+    let create_response = client
+        .post(format!("{}/api/v1/tasks", base_url))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .json(&request)
+        .send()
+        .await
+        .expect("tenant A create task with context file");
+    assert_eq!(
+        create_response.status().as_u16(),
+        200,
+        "tenant A task creation with context file should succeed"
+    );
+    let created: serde_json::Value = create_response.json().await.expect("create task json");
+    let task_id = created["task_id"].as_str().expect("created task id");
+
+    let token_b = create_jwt_token(Some(tenant_b));
+    let snapshot_response = client
+        .get(format!("{}/api/v1/manager/context-snapshot", base_url))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .query(&[
+            ("source", "webUi"),
+            ("taskId", task_id),
+            ("route", "/tasks/cross-tenant"),
+        ])
+        .send()
+        .await
+        .expect("tenant B context snapshot request");
+    assert_eq!(
+        snapshot_response.status().as_u16(),
+        200,
+        "context snapshots should still return caller-visible context"
+    );
+    let snapshot_text = snapshot_response.text().await.expect("snapshot body");
+
+    assert!(
+        !snapshot_text.contains("tenant-a-plan"),
+        "tenant B must not learn tenant A context file names: {snapshot_text}"
+    );
+    assert!(
+        !snapshot_text.contains("tenant A private launch plan"),
+        "tenant B must not learn tenant A context file purpose: {snapshot_text}"
+    );
+    assert!(
+        !snapshot_text.contains("tenant-a-context.md"),
+        "tenant B must not learn tenant A context file paths: {snapshot_text}"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
 async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     let mut log = TestLog::new("agentfs-rest-isolation");
     let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
@@ -3373,6 +3459,11 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         .and_then(|value| value.as_str())
         .expect("share token id")
         .to_string();
+    let share_url = share.get("url").and_then(|value| value.as_str()).expect("share url");
+    assert!(
+        !share_url.contains("token=") && !share_url.contains(share_token),
+        "multi-tenant AgentFS share URLs must not expose the bearer token in the URL: {share_url}"
+    );
 
     let tenant_b_revoke_share = client
         .delete(format!(
@@ -3389,7 +3480,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         "tenant B must not revoke tenant A AgentFS share token by id"
     );
 
-    let shared_manifest = client
+    let query_token_manifest = client
         .get(format!(
             "{}/api/v1/agentfs/branches/{}/manifest?token={}",
             base_url, branch_id, share_token
@@ -3397,14 +3488,29 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
-        .expect("tenant B shared branch manifest");
+        .expect("tenant B query-token branch manifest");
+    assert_eq!(
+        query_token_manifest.status().as_u16(),
+        404,
+        "multi-tenant AgentFS share tokens in query strings must not authorize cross-tenant manifest access"
+    );
+
+    let shared_manifest = client
+        .get(format!(
+            "{}/api/v1/agentfs/branches/{}/manifest",
+            base_url, branch_id
+        ))
+        .header("Authorization", format!("Bearer {}", share_token))
+        .send()
+        .await
+        .expect("share-token branch manifest");
     assert_eq!(
         shared_manifest.status().as_u16(),
         200,
-        "branch share token should authorize explicit cross-tenant manifest access"
+        "branch share token in Authorization header should authorize explicit manifest access"
     );
 
-    let shared_blob = client
+    let query_token_blob = client
         .get(format!(
             "{}/api/v1/agentfs/blobs/b3/{}?token={}",
             base_url, secret_hash, share_token
@@ -3412,11 +3518,26 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
-        .expect("tenant B shared blob read");
+        .expect("tenant B query-token blob read");
+    assert_eq!(
+        query_token_blob.status().as_u16(),
+        404,
+        "multi-tenant AgentFS share tokens in query strings must not authorize cross-tenant blob access"
+    );
+
+    let shared_blob = client
+        .get(format!(
+            "{}/api/v1/agentfs/blobs/b3/{}",
+            base_url, secret_hash
+        ))
+        .header("Authorization", format!("Bearer {}", share_token))
+        .send()
+        .await
+        .expect("share-token blob read");
     assert_eq!(
         shared_blob.status().as_u16(),
         200,
-        "branch share token should authorize explicit cross-tenant blob access"
+        "branch share token in Authorization header should authorize explicit blob access"
     );
     let shared_blob = shared_blob.bytes().await.expect("shared blob bytes");
     assert_eq!(&shared_blob[..], b"tenant A updated\n");
@@ -3604,10 +3725,10 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     );
     let revoked_manifest = client
         .get(format!(
-            "{}/api/v1/agentfs/branches/{}/manifest?token={}",
-            base_url, branch_id, share_token
+            "{}/api/v1/agentfs/branches/{}/manifest",
+            base_url, branch_id
         ))
-        .header("Authorization", format!("Bearer {}", token_b))
+        .header("Authorization", format!("Bearer {}", share_token))
         .send()
         .await
         .expect("tenant B revoked shared branch manifest");
@@ -4442,6 +4563,157 @@ async fn test_executor_list_returns_tenant_id() {
             assert!(tid.is_string(), "tenantId should be a string when present");
         }
     }
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(api_test)]
+async fn test_executor_inventory_is_scoped_to_authenticated_tenant() {
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle, state) = spawn_server_with_state(config).await;
+    let tenant_a = "11111111-1111-1111-1111-111111111111";
+    let tenant_b = "22222222-2222-2222-2222-222222222222";
+    state.host_registry.register(
+        AvailableHost::new("tenant-a-linux", OperatingSystem::Linux).with_tenant_id(tenant_a),
+    );
+    state.host_registry.register(
+        AvailableHost::new("tenant-b-linux", OperatingSystem::Linux).with_tenant_id(tenant_b),
+    );
+
+    let client = Client::new();
+    let token_a = create_jwt_token(Some(tenant_a));
+
+    let list_response = client
+        .get(format!("{}/api/v1/executors", base_url))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .expect("tenant A list executors");
+    assert_eq!(list_response.status().as_u16(), 200);
+    let body: serde_json::Value = list_response.json().await.expect("list executors json");
+    let executor_names: Vec<&str> = body["items"]
+        .as_array()
+        .expect("executor items")
+        .iter()
+        .filter_map(|executor| executor["id"].as_str())
+        .collect();
+    assert!(
+        executor_names.contains(&"tenant-a-linux"),
+        "tenant A must see its own executor inventory: {body}"
+    );
+    assert!(
+        !executor_names.contains(&"tenant-b-linux"),
+        "tenant A must not see tenant B executor inventory: {body}"
+    );
+    assert!(
+        !executor_names.contains(&"linux-01"),
+        "unscoped legacy hosts must not leak in multi-tenant executor inventory: {body}"
+    );
+
+    let availability_response = client
+        .get(format!("{}/api/v1/executors/fleet-availability", base_url))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .expect("tenant A fleet availability");
+    assert_eq!(availability_response.status().as_u16(), 200);
+    let availability_text = availability_response.text().await.expect("availability body");
+    assert!(availability_text.contains("tenant-a-linux"));
+    assert!(!availability_text.contains("tenant-b-linux"));
+    assert!(!availability_text.contains("linux-01"));
+
+    let check_response = client
+        .post(format!(
+            "{}/api/v1/executors/fleet-availability/check",
+            base_url
+        ))
+        .bearer_auth(&token_a)
+        .json(&serde_json::json!({
+            "fleet": {
+                "requiredHosts": ["tenant-b-linux"]
+            }
+        }))
+        .send()
+        .await
+        .expect("tenant A fleet availability check");
+    assert_eq!(check_response.status().as_u16(), 200);
+    let check_body: serde_json::Value = check_response.json().await.expect("check json");
+    assert_eq!(
+        check_body["satisfied"], false,
+        "tenant B executor must not be assignable"
+    );
+    assert!(
+        check_body["proposedAssignment"].is_null(),
+        "cross-tenant executor must not produce an assignment: {check_body}"
+    );
+
+    handle.abort();
+}
+
+/// Verifies that task creation cannot assign an executor owned by another tenant.
+///
+/// The task creation endpoint is the authorization boundary that feeds the fleet
+/// assignment engine. Even when inventory endpoints are tenant-scoped, a tenant
+/// must not be able to submit a `requiredHosts` entry for another tenant's host.
+#[tokio::test]
+#[serial(api_test)]
+async fn test_task_creation_rejects_cross_tenant_required_host() {
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle, state) = spawn_server_with_state(config).await;
+    let tenant_a = "11111111-1111-1111-1111-111111111111";
+    let tenant_b = "22222222-2222-2222-2222-222222222222";
+    state.host_registry.register(
+        AvailableHost::new("tenant-a-linux", OperatingSystem::Linux).with_tenant_id(tenant_a),
+    );
+    state.host_registry.register(
+        AvailableHost::new("tenant-b-linux", OperatingSystem::Linux).with_tenant_id(tenant_b),
+    );
+
+    let workspace = tempfile::tempdir().expect("task workspace tempdir");
+    let mut request = sample_task_request(tenant_a, "cross-tenant fleet assignment attempt");
+    request.workspace_path = Some(workspace.path().to_string_lossy().to_string());
+    request.fleet =
+        Some(FleetConfig::single().with_required_hosts(vec!["tenant-b-linux".to_string()]));
+
+    let client = Client::new();
+    let token_a = create_jwt_token(Some(tenant_a));
+    let response = client
+        .post(format!("{}/api/v1/tasks", base_url))
+        .bearer_auth(&token_a)
+        .json(&request)
+        .send()
+        .await
+        .expect("cross-tenant task request");
+
+    let status = response.status().as_u16();
+    let body_text = response.text().await.expect("cross-tenant task response");
+    let body: serde_json::Value = serde_json::from_str(&body_text)
+        .unwrap_or_else(|_| serde_json::json!({ "detail": body_text }));
+
+    assert_eq!(
+        status,
+        409,
+        "tenant A must not be assigned tenant B's executor; body: {}",
+        serde_json::to_string_pretty(&body).unwrap()
+    );
+    let detail = body.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        detail.contains("tenant-b-linux") || detail.to_lowercase().contains("unavailable"),
+        "error detail should report the required host as unavailable: {detail}"
+    );
 
     handle.abort();
 }

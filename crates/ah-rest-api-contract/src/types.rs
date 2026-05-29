@@ -4992,7 +4992,11 @@ pub struct AgentFsManifestQuery {
     /// Opaque pagination cursor returned by the previous page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
-    /// Short-lived capability token for public share access.
+    /// Legacy single-user capability token query parameter.
+    ///
+    /// Multi-tenant deployments ignore query-string share tokens and require
+    /// `Authorization: Bearer <token>` so raw bearer tokens are not carried in
+    /// URLs, browser history, or HTTP access logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
 }
@@ -5028,7 +5032,11 @@ pub struct AgentFsAhrExportQuery {
     /// Snapshot payload mode. Defaults to `full`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_snapshot: Option<AgentFsAhrIncludeSnapshot>,
-    /// Short-lived capability token for public share access.
+    /// Legacy single-user capability token query parameter.
+    ///
+    /// Multi-tenant deployments ignore query-string share tokens and require
+    /// `Authorization: Bearer <token>` so raw bearer tokens are not carried in
+    /// URLs, browser history, or HTTP access logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
 }
@@ -5247,7 +5255,13 @@ pub struct CreateAgentFsShareResponse {
     pub identifier: String,
     pub scope: String,
     pub expires_at: DateTime<Utc>,
-    /// Share URL containing the token query parameter.
+    /// Share URL for the resource.
+    ///
+    /// In multi-tenant deployments this URL intentionally omits the raw bearer
+    /// token; callers must use the separate `token` field as
+    /// `Authorization: Bearer <token>` when fetching shared AgentFS resources.
+    /// Single-user compatibility deployments may still embed the token in the
+    /// URL for older local workflows.
     pub url: String,
 }
 

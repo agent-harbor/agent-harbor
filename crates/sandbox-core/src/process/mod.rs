@@ -105,9 +105,10 @@ pub struct ProcessConfig {
     /// Host directory containing the AgentFS interpose driver's per-session
     /// socket (e.g. `$XDG_RUNTIME_DIR/agentfs-interpose-sessions/agentfs-driver-XYZ`).
     /// When set, the sandbox preserves this path across any tmpfs shadow
-    /// applied to its parent (typically `/run` when init_files target
-    /// `/run/ah/...`), so the LD_PRELOAD shim inside the sandbox can still
-    /// reach the unix socket and forward path syscalls to the daemon.
+    /// applied to its parent (`/tmp` for the isolated temp filesystem, or
+    /// typically `/run` when init_files target `/run/ah/...`), so the
+    /// LD_PRELOAD shim inside the sandbox can still reach the unix socket and
+    /// forward path syscalls to the daemon.
     pub agentfs_interpose_runtime_dir: Option<String>,
     /// Whether container workloads (e.g., nested Docker, Podman) are allowed.
     /// When `false` (default), `/dev/fuse` is hidden in addition to the always-prohibited
@@ -1283,6 +1284,12 @@ impl ProcessManager {
             .map(|overlay| overlay.fuse_mount_path.starts_with("/tmp/"))
             .unwrap_or(false);
 
+        let tmp_interpose_preserve = if has_tmp_bind_mounts || has_tmp_agentfs {
+            None
+        } else {
+            self.preserve_tmp_agentfs_interpose_runtime()?
+        };
+
         if has_tmp_bind_mounts || has_tmp_agentfs {
             if has_tmp_agentfs {
                 debug!(
@@ -1295,6 +1302,9 @@ impl ProcessManager {
         } else {
             // Normal case: mount tmpfs to isolate /tmp
             self.mount_isolated_tmp()?;
+            if let Some((rescue, original)) = tmp_interpose_preserve {
+                self.restore_preserved_path_after_tmpfs(&rescue, &original)?;
+            }
 
             // Override TMPDIR-related environment variables to point to the fresh /tmp.
             // The inherited TMPDIR (e.g. from nix dev shells) may reference a subdirectory
@@ -1498,6 +1508,122 @@ impl ProcessManager {
             }
         }
 
+        Ok(())
+    }
+
+    /// Preserve an AgentFS interpose runtime under `/tmp` across the isolated
+    /// `/tmp` tmpfs mount.
+    ///
+    /// The interpose daemon exposes a Unix socket from its runtime directory.
+    /// If that directory lives under host `/tmp`, mounting the sandbox's fresh
+    /// `/tmp` would hide the socket from the LD_PRELOAD shim.  Rescue the
+    /// runtime with a recursive bind before `/tmp` is shadowed; the caller
+    /// moves it back to the same path after the tmpfs is mounted.
+    fn preserve_tmp_agentfs_interpose_runtime(
+        &self,
+    ) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
+        let Some(runtime_dir) = self
+            .config
+            .agentfs_interpose_runtime_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+        else {
+            return Ok(None);
+        };
+
+        if runtime_dir == std::path::Path::new("/tmp") || !runtime_dir.starts_with("/tmp/") {
+            return Ok(None);
+        }
+        if !runtime_dir.exists() {
+            return Err(Error::Execution(format!(
+                "AgentFS interpose runtime directory does not exist: {}",
+                runtime_dir.display()
+            )));
+        }
+
+        let basename = runtime_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("agentfs-interpose");
+        let rescue = self
+            .tmp_preserve_rescue_root()?
+            .join(format!(".ah-preserve-{basename}-{}", std::process::id()));
+        if rescue.exists() {
+            std::fs::remove_dir_all(&rescue).map_err(|err| {
+                Error::Execution(format!(
+                    "Failed to clear stale AgentFS interpose preserve dir {}: {}",
+                    rescue.display(),
+                    err
+                ))
+            })?;
+        }
+        std::fs::create_dir_all(&rescue).map_err(|err| {
+            Error::Execution(format!(
+                "Failed to create AgentFS interpose preserve dir {}: {}",
+                rescue.display(),
+                err
+            ))
+        })?;
+
+        mount(
+            Some(runtime_dir.as_path()),
+            rescue.as_path(),
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
+        )
+        .map_err(|err| {
+            let _ = std::fs::remove_dir_all(&rescue);
+            Error::Execution(format!(
+                "Failed to preserve AgentFS interpose runtime {} before mounting isolated /tmp: {}",
+                runtime_dir.display(),
+                err
+            ))
+        })?;
+
+        Ok(Some((rescue, runtime_dir)))
+    }
+
+    fn tmp_preserve_rescue_root(&self) -> Result<std::path::PathBuf> {
+        for candidate in ["/var/tmp", "/dev/shm", "/run"] {
+            let path = std::path::PathBuf::from(candidate);
+            if path.is_dir() {
+                return Ok(path);
+            }
+        }
+        Err(Error::Execution(
+            "No usable non-/tmp directory is available to preserve AgentFS interpose runtime"
+                .to_string(),
+        ))
+    }
+
+    fn restore_preserved_path_after_tmpfs(
+        &self,
+        rescue: &std::path::Path,
+        original: &std::path::Path,
+    ) -> Result<()> {
+        std::fs::create_dir_all(original).map_err(|err| {
+            Error::Execution(format!(
+                "Failed to recreate AgentFS interpose runtime mountpoint {} after isolated /tmp: {}",
+                original.display(),
+                err
+            ))
+        })?;
+        mount(
+            Some(rescue),
+            original,
+            None::<&str>,
+            MsFlags::MS_MOVE,
+            None::<&str>,
+        )
+        .map_err(|err| {
+            Error::Execution(format!(
+                "Failed to restore AgentFS interpose runtime {} after isolated /tmp: {}",
+                original.display(),
+                err
+            ))
+        })?;
+        let _ = std::fs::remove_dir(rescue);
         Ok(())
     }
 

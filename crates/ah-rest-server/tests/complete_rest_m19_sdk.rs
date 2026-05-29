@@ -84,6 +84,24 @@ impl Drop for EnvGuard {
     }
 }
 
+struct CurrentDirGuard {
+    previous: PathBuf,
+}
+
+impl CurrentDirGuard {
+    fn set(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let previous = env::current_dir()?;
+        env::set_current_dir(path.as_ref())?;
+        Ok(Self { previous })
+    }
+}
+
+impl Drop for CurrentDirGuard {
+    fn drop(&mut self) {
+        let _ = env::set_current_dir(&self.previous);
+    }
+}
+
 struct RunningServer {
     base_url: String,
     sdk_issuer: Arc<SdkTokenIssuer>,
@@ -506,6 +524,92 @@ const fs = require('node:fs');
     assert_eq!(
         ah_env_keys.as_slice(),
         &[json!("AH_SDK_BASE_URL"), json!("AH_SDK_TOKEN")]
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
+async fn e2e_complete_rest_m19_manager_harness_requires_workspace_path() -> anyhow::Result<()> {
+    let mut log = TestLog::new("manager-harness-requires-workspace-path");
+    let temp = tempfile::tempdir()?;
+    let daemon_root = temp.path().join("daemon-root");
+    fs::create_dir_all(&daemon_root)?;
+    fs::write(daemon_root.join("daemon-secret.txt"), "server-cwd-secret\n")?;
+    let _cwd_guard = CurrentDirGuard::set(&daemon_root)?;
+
+    let result_path = temp.path().join("manager-cwd-result.json");
+    let script_path = temp.path().join("manager-harness-cwd-leak.js");
+    fs::write(
+        &script_path,
+        r#"
+const fs = require('node:fs');
+
+(async () => {
+  const resultPath = process.env.M19_CWD_RESULT;
+  const cwd = process.cwd();
+  let secret = null;
+  try {
+    secret = fs.readFileSync('daemon-secret.txt', 'utf8').trim();
+  } catch (error) {
+    secret = `missing:${error.code || error.message}`;
+  }
+  fs.writeFileSync(resultPath, JSON.stringify({ cwd, secret }, null, 2));
+})().catch((error) => {
+  fs.writeFileSync(process.env.M19_CWD_RESULT, JSON.stringify({ error: String(error), stack: error.stack }, null, 2));
+  process.exit(1);
+});
+"#,
+    )?;
+    let _script_guard = EnvGuard::set("AH_MANAGER_HARNESS_SCRIPT", script_path.to_string_lossy());
+    let _result_guard = EnvGuard::set("M19_CWD_RESULT", result_path.to_string_lossy());
+
+    let server = create_m19_server(temp.path(), true).await?;
+
+    let mut request = sample_task_request(&temp.path().join("workspace"), "missing workspace path");
+    request.workspace_path = None;
+    request.task_executor = Some(TaskExecutorRequest::manager_harness());
+
+    let client = Client::builder().no_proxy().timeout(Duration::from_secs(10)).build()?;
+    let response = client
+        .post(format!("{}/api/v1/tasks", server.base_url))
+        .json(&request)
+        .send()
+        .await
+        .expect("manager harness create task");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!("manager-harness status: {status}, body: {body}"));
+
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "manager-harness task creation without workspace_path must be rejected"
+    );
+    assert!(
+        body.contains("workspace_path"),
+        "rejection should mention the missing workspace_path"
+    );
+
+    let result_observed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if result_path.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+
+    assert!(
+        result_observed.is_err(),
+        "manager harness should not have been spawned when workspace_path is omitted"
+    );
+    assert!(
+        !result_path.exists(),
+        "attack result file should not be created when the request is rejected"
     );
 
     server.stop().await;

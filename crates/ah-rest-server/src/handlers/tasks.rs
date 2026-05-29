@@ -20,7 +20,9 @@
 
 use crate::config::{DeploymentMode, ExecutionConfig};
 use crate::error::{ServerError, ServerResult};
-use crate::fleet_assignment::{FleetAssignmentError, assign_fleet};
+use crate::fleet_assignment::{
+    AvailableHost, FleetAssignmentError, HostRegistry, MockHostRegistry, assign_fleet,
+};
 use crate::handlers::agentfs::require_agentfs_branch_access;
 use crate::sandbox_defaults::resolve_sandbox_defaults_for_host;
 use crate::state::AppState;
@@ -166,8 +168,13 @@ async fn require_tenant_parent_session(
 /// Returns a reference to the dynamic host registry, which is pre-populated
 /// with standard multi-OS hosts by default and can be updated at runtime
 /// via register/unregister calls (e.g., from QUIC enrollment or E2E tests).
-fn get_host_registry(state: &AppState) -> &dyn crate::fleet_assignment::HostRegistry {
+fn get_host_registry(state: &AppState) -> &dyn HostRegistry {
     state.host_registry.as_ref()
+}
+
+fn tenant_visible_host(host: &AvailableHost, state: &AppState, tenant_ctx: &TenantContext) -> bool {
+    state.config.deployment_mode == DeploymentMode::SingleUser
+        || host.tenant_id.as_deref() == Some(tenant_ctx.tenant_id().as_str())
 }
 
 // =============================================================================
@@ -271,6 +278,26 @@ pub async fn create_task(
         request.sandbox = Some(sandbox);
     }
 
+    // Determine the execution mode before any task side effects. Foreground
+    // agent executors use `workspace_path` as their working directory; falling
+    // back to the server process cwd would expose daemon-local files to tenant
+    // supplied commands.
+    let executor_engine = request
+        .task_executor
+        .as_ref()
+        .map(|te| te.engine)
+        .unwrap_or(TaskExecutorEngineConfig::Native);
+
+    if matches!(
+        executor_engine,
+        TaskExecutorEngineConfig::AgentHarbor | TaskExecutorEngineConfig::ManagerHarness
+    ) && request.workspace_path.is_none()
+    {
+        return Err(ServerError::BadRequest(
+            "workspace_path is required when task_executor.engine is 'agent-harbor' or 'manager-harness'".to_string(),
+        ));
+    }
+
     // Validate workspace path if provided
     if let Some(ref ws_path) = request.workspace_path {
         validate_workspace_path(ws_path, &state.config.execution).map_err(|e| {
@@ -298,10 +325,19 @@ pub async fn create_task(
             ServerError::BadRequest(format!("Invalid fleet configuration: {}", e))
         })?;
 
-        // Get or create host registry for fleet assignment
-        // In production, this would come from the executor registry service.
-        // For now, use a mock registry that can be configured via tests.
-        let registry = get_host_registry(&state);
+        let scoped_registry;
+        let registry: &dyn HostRegistry =
+            if state.config.deployment_mode == DeploymentMode::SingleUser {
+                get_host_registry(&state)
+            } else {
+                let visible_hosts = get_host_registry(&state)
+                    .get_available_hosts()
+                    .into_iter()
+                    .filter(|host| tenant_visible_host(host, &state, &tenant_ctx))
+                    .collect();
+                scoped_registry = MockHostRegistry::new(visible_hosts);
+                &scoped_registry
+            };
 
         // Perform fleet assignment
         let assignment = assign_fleet(fleet_config, registry).map_err(|e| {
@@ -337,13 +373,6 @@ pub async fn create_task(
     } else {
         None
     };
-
-    // Determine the execution mode
-    let executor_engine = request
-        .task_executor
-        .as_ref()
-        .map(|te| te.engine)
-        .unwrap_or(TaskExecutorEngineConfig::Native);
 
     // Generate a unique task ID (used as a logical grouping for sessions)
     let task_id = uuid::Uuid::new_v4().to_string();

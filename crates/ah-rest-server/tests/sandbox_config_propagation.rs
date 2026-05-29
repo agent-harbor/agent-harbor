@@ -65,9 +65,11 @@ async fn initialize_connection(
 async fn test_session_created_with_sandbox_config_retains_config() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, _handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
     initialize_connection(&mut socket).await;
 
     // Create a session with sandbox configuration
@@ -122,9 +124,11 @@ async fn test_session_created_with_sandbox_config_retains_config() {
 async fn test_comprehensive_sandbox_config_preserved() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, _handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
     initialize_connection(&mut socket).await;
 
     // Create a session with comprehensive sandbox configuration
@@ -188,9 +192,11 @@ async fn test_comprehensive_sandbox_config_preserved() {
 async fn test_session_without_sandbox_config_works() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, _handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
     initialize_connection(&mut socket).await;
 
     // Create a session without sandbox configuration
@@ -231,9 +237,11 @@ async fn test_session_without_sandbox_config_works() {
 async fn test_sandbox_config_network_only() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, _handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
     initialize_connection(&mut socket).await;
 
     // Create a session with only network access enabled
@@ -272,9 +280,11 @@ async fn test_sandbox_config_network_only() {
 async fn test_sandbox_config_containers_enabled() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, _handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
     initialize_connection(&mut socket).await;
 
     // Create a session with container support
@@ -313,9 +323,11 @@ async fn test_sandbox_config_containers_enabled() {
 async fn test_sandbox_config_vm_enabled() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, _handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
     initialize_connection(&mut socket).await;
 
     // Create a session with VM support
@@ -355,9 +367,11 @@ async fn test_sandbox_config_vm_enabled() {
 async fn test_sandbox_config_resource_limits() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, _handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
     initialize_connection(&mut socket).await;
 
     // Create a session with resource limits
@@ -400,9 +414,11 @@ async fn test_sandbox_config_resource_limits() {
 async fn test_sandbox_config_path_lists() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, _handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
     initialize_connection(&mut socket).await;
 
     // Create a session with path configurations
@@ -443,9 +459,11 @@ async fn test_sandbox_config_path_lists() {
 async fn test_sandbox_config_static_mode() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, _handle) = spawn_acp_server_basic().await;
-    let acp_url = format!("{}?api_key=secret", acp_url);
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
     initialize_connection(&mut socket).await;
 
     // Create a session with static sandbox mode

@@ -99,9 +99,10 @@ async fn read_response(
 async fn terminal_follow_replays_backlog_and_live_to_transport() {
     let controller = TestTaskController::new();
     let (acp_url, handle) = spawn_test_server(controller.clone()).await;
-
-    let acp_url = format!("{}?api_key=secret", acp_url);
-    let (mut ws, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
+            .await
+            .expect("connect");
 
     // initialize + create session
     ws.send(WsMessage::Text(

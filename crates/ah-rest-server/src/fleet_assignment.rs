@@ -96,6 +96,11 @@ pub struct AvailableHost {
     pub os: OperatingSystem,
     /// Whether the host is currently available for assignment.
     pub available: bool,
+    /// Tenant that owns this executor host.
+    ///
+    /// `None` is used for legacy single-user or unscoped test hosts. Multi-tenant
+    /// API handlers must hide unscoped hosts rather than treating them as shared.
+    pub tenant_id: Option<String>,
 }
 
 impl AvailableHost {
@@ -105,7 +110,14 @@ impl AvailableHost {
             name: name.into(),
             os,
             available: true,
+            tenant_id: None,
         }
+    }
+
+    /// Bind this host to a tenant.
+    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
+        self.tenant_id = Some(tenant_id.into());
+        self
     }
 
     /// Create from a FleetHost.
@@ -114,6 +126,7 @@ impl AvailableHost {
             name: host.name.clone(),
             os: host.os,
             available: true,
+            tenant_id: None,
         }
     }
 }

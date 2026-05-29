@@ -13,9 +13,10 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use std::process::{ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use ah_domain_types::WorkspacePrepareOutput;
 use anyhow::Context as _;
@@ -28,6 +29,8 @@ use ah_domain_types::AgentSoftware;
 use ah_fs_snapshots::WorkingCopyMode;
 use ah_lib_loader::AhLib;
 use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
+
+use crate::agent::start::HomeIsolationMode;
 
 const DEFAULT_REVIEWERS: &[&str] = &[
     "goal-adherence",
@@ -51,6 +54,19 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
 ];
 
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
+const DEFAULT_REVIEWER_TIMEOUT_SECONDS: u64 = 30 * 60;
+const REVIEWER_STATUS_GRACE_SECONDS: u64 = 5;
+const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "CODEX_API_KEY",
+    "COPILOT_GITHUB_TOKEN",
+    "CURSOR_API_KEY",
+    "GEMINI_API_KEY",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GOOGLE_API_KEY",
+    "OPENAI_API_KEY",
+];
 
 /// Review code changes or a full codebase using automated review agents.
 #[derive(Args, Clone, Debug)]
@@ -242,6 +258,14 @@ pub struct ReviewCommonArgs {
     #[arg(long, short = 'j', value_name = "N")]
     pub jobs: Option<usize>,
 
+    /// Maximum wall-clock time allowed for each reviewer session.
+    #[arg(
+        long = "reviewer-timeout-seconds",
+        value_name = "SECONDS",
+        default_value_t = DEFAULT_REVIEWER_TIMEOUT_SECONDS
+    )]
+    pub reviewer_timeout_seconds: u64,
+
     /// Multiplexer to use for concurrent review panes.
     #[arg(long, value_enum)]
     pub multiplexer: Option<crate::tui::TerminalMultiplexer>,
@@ -255,6 +279,12 @@ pub struct ReviewCommonArgs {
     /// Filesystem snapshot provider for isolated reviewer workspaces.
     #[arg(long = "fs-snapshots", value_enum, default_value = "auto")]
     pub fs_snapshots: crate::tui::FsSnapshotsType,
+
+    /// Controls whether review agents run with an Agent Harbor managed HOME.
+    ///
+    /// Use `host` when reviewers must use the caller's existing agent login.
+    #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
+    pub home_isolation: HomeIsolationMode,
 
     /// Directory for review prompts and JSON output files.
     #[arg(long = "output-dir")]
@@ -321,6 +351,7 @@ impl ReviewInvocation {
         let reviewers = resolve_reviewers(&self.common);
         validate_reviewers(&reviewers)?;
         let execution = resolve_review_execution(&self.common, reviewers.len())?;
+        validate_review_timeout(self.common.reviewer_timeout_seconds)?;
         let run_dir = review_run_dir(&self.common, &repo_root);
         fs::create_dir_all(&run_dir)
             .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
@@ -464,25 +495,30 @@ impl ReviewInvocation {
         println!("{}", format_command_for_display(&args));
 
         let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
-        let status = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .args(&args)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .await
-            .with_context(|| format!("failed to launch {} reviewer", run.reviewer))?;
+            .stderr(Stdio::inherit());
+        let status = run_reviewer_process_with_timeout(
+            &mut command,
+            self.common.reviewer_timeout_seconds,
+            &run.reviewer,
+        )
+        .await?;
 
         if !status.success() {
             anyhow::bail!(
                 "{} reviewer exited with status {}",
                 run.reviewer,
-                status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
+                status.display_code()
             );
         }
 
         let report = read_review_report(&run.output_file)
             .with_context(|| format!("{} reviewer did not produce a valid report", run.reviewer))?;
+        validate_review_report(&run.reviewer, &report)?;
         println!(
             "{} reviewer verdict: {} ({})",
             run.reviewer,
@@ -559,28 +595,34 @@ impl ReviewInvocation {
         let run_result = if let Err(error) = setup_result {
             Err(error)
         } else if execution.concurrent_sessions <= 1 {
-            run_prepared_reviewers_directly(&plans).await
+            run_prepared_reviewers_directly(&plans, self.common.reviewer_timeout_seconds).await
         } else {
             let mux = build_review_multiplexer(self.common.multiplexer.as_ref())?;
-            let mut result = Ok(());
+            let mut failures = Vec::new();
             for chunk in plans.chunks(execution.concurrent_sessions) {
                 if let Err(error) =
                     launch_parallel_review_panes(mux.as_ref(), run_dir, repo_root, chunk)
                 {
-                    result = Err(error);
-                    break;
+                    failures.push(format!("{error:#}"));
+                    continue;
                 }
-                if let Err(error) = wait_for_parallel_reviewers(chunk).await {
-                    result = Err(error);
-                    break;
+                if let Err(error) =
+                    wait_for_parallel_reviewers(chunk, self.common.reviewer_timeout_seconds).await
+                {
+                    failures.push(format!("{error:#}"));
                 }
             }
-            result
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                anyhow::bail!("{}", failures.join("\n"));
+            }
         };
         let archive_result = archive_review_reports(&plans);
-        let cleanup_result = cleanup_review_workspaces(
+        let cleanup_result = cleanup_review_run_resources(
             &review_cleanup_targets_from_plans(&plans),
             repo_root,
+            run_dir,
             self.common.keep_workspaces,
             false,
         )
@@ -656,13 +698,18 @@ impl ReviewInvocation {
             })?;
 
             let output_file = workspace_run_dir.join(format!("ah-review-{reviewer}.json"));
-            let prompt = build_reviewer_prompt(
+            let prompt_output_file = output_file
+                .strip_prefix(&workspace.exec_path)
+                .unwrap_or(&output_file)
+                .to_path_buf();
+            let prompt = build_reviewer_prompt_with_report_path(
                 ah_lib,
                 subject,
                 &self.common,
                 &self.paths,
                 reviewer,
                 &output_file,
+                &prompt_output_file,
             )?;
             let prompt_file =
                 workspace_run_dir.join("prompts").join(format!("{reviewer}.prompt.md"));
@@ -688,8 +735,14 @@ impl ReviewInvocation {
                 &workspace.exec_path,
                 WorkingCopyMode::InPlace,
             )?;
-            let command =
-                build_review_shell_command(&args, &workspace.exec_path, &status_file, repo_root)?;
+            let command = build_review_shell_command(
+                &args,
+                &workspace.exec_path,
+                &output_file,
+                &status_file,
+                repo_root,
+                self.common.reviewer_timeout_seconds,
+            )?;
             plans.push(ParallelReviewerRun {
                 reviewer: reviewer.clone(),
                 workspace,
@@ -735,22 +788,11 @@ fn build_prompt_package(
     run_dir: &Path,
     reviewers: &[String],
 ) -> anyhow::Result<Vec<ReviewerPrompt>> {
-    let harness = ah_lib
-        .review_harness()
-        .context("failed to load shared review harness from ah-lib")?;
-    let dynamic_context = dynamic_prompt_context(subject, common, paths);
-
     reviewers
         .iter()
         .map(|reviewer| {
             let output_file = run_dir.join(format!("ah-review-{reviewer}.json"));
-            build_reviewer_prompt_with_context(
-                ah_lib,
-                &harness,
-                &dynamic_context,
-                reviewer,
-                &output_file,
-            )
+            build_reviewer_prompt(ah_lib, subject, common, paths, reviewer, &output_file)
         })
         .collect()
 }
@@ -763,11 +805,38 @@ fn build_reviewer_prompt(
     reviewer: &str,
     output_file: &Path,
 ) -> anyhow::Result<ReviewerPrompt> {
+    build_reviewer_prompt_with_report_path(
+        ah_lib,
+        subject,
+        common,
+        paths,
+        reviewer,
+        output_file,
+        output_file,
+    )
+}
+
+fn build_reviewer_prompt_with_report_path(
+    ah_lib: &AhLib,
+    subject: &ReviewSubject,
+    common: &ReviewCommonArgs,
+    paths: &[PathBuf],
+    reviewer: &str,
+    output_file: &Path,
+    output_file_for_prompt: &Path,
+) -> anyhow::Result<ReviewerPrompt> {
     let harness = ah_lib
         .review_harness()
         .context("failed to load shared review harness from ah-lib")?;
     let dynamic_context = dynamic_prompt_context(subject, common, paths);
-    build_reviewer_prompt_with_context(ah_lib, &harness, &dynamic_context, reviewer, output_file)
+    build_reviewer_prompt_with_context(
+        ah_lib,
+        &harness,
+        &dynamic_context,
+        reviewer,
+        output_file,
+        output_file_for_prompt,
+    )
 }
 
 fn build_reviewer_prompt_with_context(
@@ -776,6 +845,7 @@ fn build_reviewer_prompt_with_context(
     dynamic_context: &str,
     reviewer: &str,
     output_file: &Path,
+    output_file_for_prompt: &Path,
 ) -> anyhow::Result<ReviewerPrompt> {
     let prompt_names = reviewer_prompt_names(reviewer).ok_or_else(|| {
         anyhow::anyhow!(
@@ -792,7 +862,10 @@ fn build_reviewer_prompt_with_context(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut parts = vec![
-        harness.replace("${output_file}", &output_file.display().to_string()),
+        harness.replace(
+            "${output_file}",
+            &output_file_for_prompt.display().to_string(),
+        ),
         dynamic_context.to_string(),
     ];
     parts.extend(role_prompts);
@@ -823,6 +896,14 @@ fn dynamic_prompt_context(
         context.push_str("## Path Filter\n");
         context.push_str(&format_path_filter(paths));
         context.push('\n');
+        context.push_str(
+            "\nTreat the path filter as the authoritative review target. Keep findings, \
+             fixes, and report entries inside these paths unless a file outside the \
+             filter is a direct caller, callee, test, generated contract, or \
+             configuration boundary needed to prove or fix a scoped issue. Do not \
+             expand into unrelated subsystems just because they match a generic \
+             checklist item.\n",
+        );
     }
 
     if !common.focus.is_empty() {
@@ -1009,6 +1090,13 @@ fn resolve_review_execution(
     })
 }
 
+fn validate_review_timeout(timeout_seconds: u64) -> anyhow::Result<()> {
+    if timeout_seconds == 0 {
+        anyhow::bail!("--reviewer-timeout-seconds must be at least 1");
+    }
+    Ok(())
+}
+
 fn build_launcher_args(
     common: &ReviewCommonArgs,
     prompt_file: &Path,
@@ -1028,6 +1116,8 @@ fn build_launcher_args(
         repo_root.display().to_string(),
         "--prompt-file".to_string(),
         prompt_file.display().to_string(),
+        "--home-isolation".to_string(),
+        home_isolation_arg(common.home_isolation).to_string(),
     ]);
 
     if let Some(model) = &common.model {
@@ -1054,6 +1144,13 @@ fn build_launcher_args(
     }
 
     Ok(args)
+}
+
+fn home_isolation_arg(mode: HomeIsolationMode) -> &'static str {
+    match mode {
+        HomeIsolationMode::Isolated => "isolated",
+        HomeIsolationMode::Host => "host",
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1212,6 +1309,14 @@ async fn prepare_review_workspace(
         .with_context(|| format!("workspace prepare output for {reviewer} was not UTF-8"))?;
     let prepared: WorkspacePrepareOutput = serde_json::from_str(&stdout)
         .with_context(|| format!("workspace prepare output for {reviewer} was not valid JSON"))?;
+    if prepared.working_copy == WorkingCopyMode::Worktree.as_str() {
+        sync_dirty_worktree_into_prepared_workspace(repo_root, &prepared.exec_path)
+            .with_context(|| {
+                format!(
+                    "failed to mirror tracked working-copy changes into isolated workspace for {reviewer}"
+                )
+            })?;
+    }
     Ok(PreparedReviewWorkspace {
         exec_path: prepared.exec_path,
         cleanup_token: prepared.cleanup_token,
@@ -1219,6 +1324,66 @@ async fn prepare_review_workspace(
         provider: prepared.provider,
         task_branch: prepared.task_branch,
     })
+}
+
+fn sync_dirty_worktree_into_prepared_workspace(
+    repo_root: &Path,
+    prepared_workspace: &Path,
+) -> anyhow::Result<()> {
+    let diff = std::process::Command::new("git")
+        .args(["diff", "--binary", "HEAD", "--"])
+        .current_dir(repo_root)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to capture tracked working-copy diff from {}",
+                repo_root.display()
+            )
+        })?;
+    if !diff.status.success() {
+        anyhow::bail!(
+            "git diff failed while preparing review workspace: {}",
+            String::from_utf8_lossy(&diff.stderr).trim()
+        );
+    }
+    if diff.stdout.is_empty() {
+        return Ok(());
+    }
+
+    let mut child = std::process::Command::new("git")
+        .args(["apply", "--whitespace=nowarn", "--binary"])
+        .current_dir(prepared_workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| {
+            format!(
+                "failed to start git apply in prepared review workspace {}",
+                prepared_workspace.display()
+            )
+        })?;
+    child
+        .stdin
+        .take()
+        .context("git apply stdin was not available")?
+        .write_all(&diff.stdout)
+        .context("failed to pass working-copy diff to git apply")?;
+    let applied = child.wait_with_output().with_context(|| {
+        format!(
+            "failed to wait for git apply in prepared review workspace {}",
+            prepared_workspace.display()
+        )
+    })?;
+    if !applied.status.success() {
+        anyhow::bail!(
+            "git apply failed in prepared review workspace {}: {}",
+            prepared_workspace.display(),
+            String::from_utf8_lossy(&applied.stderr).trim()
+        );
+    }
+
+    Ok(())
 }
 
 fn build_review_multiplexer(
@@ -1251,10 +1416,7 @@ fn launch_parallel_review_panes(
     let Some(first) = plans.first() else {
         return Ok(());
     };
-    let title = format!(
-        "ah-review-{}",
-        run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("security")
-    );
+    let title = review_window_title(run_dir);
     let window_id = mux
         .open_window(&WindowOptions {
             title: Some(&title),
@@ -1309,7 +1471,14 @@ fn launch_parallel_review_panes(
     Ok(())
 }
 
-async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
+async fn wait_for_parallel_reviewers(
+    plans: &[ParallelReviewerRun],
+    reviewer_timeout_seconds: u64,
+) -> anyhow::Result<()> {
+    let wait_deadline = Instant::now()
+        + Duration::from_secs(
+            reviewer_timeout_seconds.saturating_add(REVIEWER_STATUS_GRACE_SECONDS),
+        );
     let mut completed = BTreeSet::new();
     let mut failures = Vec::new();
     while completed.len() < plans.len() {
@@ -1317,9 +1486,18 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
             if completed.contains(&plan.reviewer) || !plan.status_file.exists() {
                 continue;
             }
-            let status_text = fs::read_to_string(&plan.status_file).with_context(|| {
-                format!("failed to read status file {}", plan.status_file.display())
-            })?;
+            let status_text = match fs::read_to_string(&plan.status_file) {
+                Ok(status_text) => status_text,
+                Err(error) => {
+                    failures.push(format!(
+                        "{} reviewer status could not be read from {}: {error}",
+                        plan.reviewer,
+                        plan.status_file.display()
+                    ));
+                    completed.insert(plan.reviewer.clone());
+                    continue;
+                }
+            };
             let status_code = status_text.trim().parse::<i32>().unwrap_or(1);
             completed.insert(plan.reviewer.clone());
 
@@ -1334,13 +1512,24 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
                 continue;
             }
 
-            let report = read_review_report(&plan.output_file).with_context(|| {
-                format!(
-                    "{} reviewer did not produce a valid report at {}",
-                    plan.reviewer,
-                    plan.output_file.display()
-                )
-            })?;
+            let report = match read_review_report(&plan.output_file) {
+                Ok(report) => report,
+                Err(error) => {
+                    failures.push(format!(
+                        "{} reviewer did not produce a valid report at {}: {error:#}",
+                        plan.reviewer,
+                        plan.output_file.display()
+                    ));
+                    continue;
+                }
+            };
+            if let Err(error) = validate_review_report(&plan.reviewer, &report) {
+                failures.push(format!(
+                    "{} reviewer report rejected: {error}",
+                    plan.reviewer
+                ));
+                continue;
+            }
             println!(
                 "{} reviewer verdict: {} ({})",
                 plan.reviewer,
@@ -1357,6 +1546,20 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
             }
         }
         if completed.len() < plans.len() {
+            if Instant::now() >= wait_deadline {
+                for plan in plans {
+                    if !completed.contains(&plan.reviewer) {
+                        failures.push(format!(
+                            "{} reviewer timed out after {}s without producing status {}",
+                            plan.reviewer,
+                            reviewer_timeout_seconds,
+                            plan.status_file.display()
+                        ));
+                        completed.insert(plan.reviewer.clone());
+                    }
+                }
+                break;
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
@@ -1368,22 +1571,29 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
     }
 }
 
-async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
+async fn run_prepared_reviewers_directly(
+    plans: &[ParallelReviewerRun],
+    reviewer_timeout_seconds: u64,
+) -> anyhow::Result<()> {
     let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
     for plan in plans {
         println!("\n--- {} reviewer ---", plan.reviewer);
         println!("{}", format_command_for_display(&plan.args));
 
-        let status = Command::new(&executable)
+        let mut command = Command::new(&executable);
+        command
             .args(&plan.args)
             .current_dir(&plan.workspace.exec_path)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .await
-            .with_context(|| format!("failed to launch {} reviewer", plan.reviewer))?;
-        let status_code = status.code().unwrap_or(1);
+            .stderr(Stdio::inherit());
+        let status = run_reviewer_process_with_timeout(
+            &mut command,
+            reviewer_timeout_seconds,
+            &plan.reviewer,
+        )
+        .await?;
+        let status_code = status.status_code();
         fs::write(&plan.status_file, format!("{status_code}\n")).with_context(|| {
             format!("failed to write status file {}", plan.status_file.display())
         })?;
@@ -1392,7 +1602,7 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
             anyhow::bail!(
                 "{} reviewer exited with status {}",
                 plan.reviewer,
-                status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
+                status.display_code()
             );
         }
 
@@ -1403,6 +1613,7 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
                 plan.output_file.display()
             )
         })?;
+        validate_review_report(&plan.reviewer, &report)?;
         println!(
             "{} reviewer verdict: {} ({})",
             plan.reviewer,
@@ -1420,6 +1631,60 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
     }
 
     Ok(())
+}
+
+#[derive(Debug)]
+enum ReviewerProcessStatus {
+    Exited(ExitStatus),
+    TimedOut,
+}
+
+impl ReviewerProcessStatus {
+    fn success(&self) -> bool {
+        matches!(self, Self::Exited(status) if status.success())
+    }
+
+    fn status_code(&self) -> i32 {
+        match self {
+            Self::Exited(status) => status.code().unwrap_or(1),
+            Self::TimedOut => 124,
+        }
+    }
+
+    fn display_code(&self) -> String {
+        match self {
+            Self::Exited(status) => {
+                status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
+            }
+            Self::TimedOut => "timeout".to_string(),
+        }
+    }
+}
+
+async fn run_reviewer_process_with_timeout(
+    command: &mut Command,
+    timeout_seconds: u64,
+    reviewer: &str,
+) -> anyhow::Result<ReviewerProcessStatus> {
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("failed to launch {reviewer} reviewer"))?;
+
+    match tokio::time::timeout(Duration::from_secs(timeout_seconds), child.wait()).await {
+        Ok(status) => Ok(ReviewerProcessStatus::Exited(
+            status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?,
+        )),
+        Err(_) => {
+            tracing::warn!(
+                reviewer,
+                timeout_seconds,
+                "reviewer exceeded timeout; terminating"
+            );
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            Ok(ReviewerProcessStatus::TimedOut)
+        }
+    }
 }
 
 fn archive_review_reports(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
@@ -1482,7 +1747,76 @@ async fn cleanup_review_run(args: ReviewCleanupArgs) -> anyhow::Result<()> {
             )
         })?;
 
-    cleanup_review_workspaces(&targets, &repo_root, false, args.dry_run).await
+    cleanup_review_run_resources(&targets, &repo_root, &args.run_dir, false, args.dry_run).await
+}
+
+async fn cleanup_review_run_resources(
+    targets: &[ReviewWorkspaceCleanupTarget],
+    repo_root: &Path,
+    run_dir: &Path,
+    keep_workspaces: bool,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    if keep_workspaces {
+        println!(
+            "Keeping reviewer workspaces and multiplexer windows because --keep-workspaces is set."
+        );
+        return Ok(());
+    }
+
+    cleanup_review_multiplexer_windows(run_dir, dry_run).await?;
+    cleanup_review_workspaces(targets, repo_root, false, dry_run).await
+}
+
+fn review_window_title(run_dir: &Path) -> String {
+    format!(
+        "ah-review-{}",
+        run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("security")
+    )
+}
+
+async fn cleanup_review_multiplexer_windows(run_dir: &Path, dry_run: bool) -> anyhow::Result<()> {
+    let title = review_window_title(run_dir);
+    let tmux = match ah_mux::tmux::TmuxMultiplexer::new() {
+        Ok(tmux) => tmux,
+        Err(error) => {
+            tracing::debug!("tmux unavailable while cleaning review windows: {error}");
+            return Ok(());
+        }
+    };
+    let windows = match tmux.list_windows(Some(&title)) {
+        Ok(windows) => windows,
+        Err(error) => {
+            tracing::debug!("failed to list tmux review windows for cleanup: {error}");
+            return Ok(());
+        }
+    };
+
+    let mut failures = Vec::new();
+    for window in windows {
+        if dry_run {
+            println!("Would close review tmux window: {window}");
+            continue;
+        }
+        let output = ah_mux::tmux::tmux_command()
+            .args(["kill-window", "-t", &window])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| format!("failed to close review tmux window {window}"))?;
+        if !output.status.success() {
+            failures.push(format!(
+                "failed to close review tmux window {window}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{}", failures.join("\n"));
+    }
 }
 
 async fn cleanup_review_workspaces(
@@ -1542,6 +1876,17 @@ async fn cleanup_review_workspaces(
                 if dry_run {
                     println!("Would delete temporary review branch: {branch}");
                 } else {
+                    let exists = Command::new("git")
+                        .arg("-C")
+                        .arg(repo_root)
+                        .args(["show-ref", "--verify", "--quiet"])
+                        .arg(format!("refs/heads/{branch}"))
+                        .status()
+                        .await
+                        .with_context(|| format!("failed to check review branch {branch}"))?;
+                    if !exists.success() {
+                        continue;
+                    }
                     let output = Command::new("git")
                         .arg("-C")
                         .arg(repo_root)
@@ -1572,21 +1917,64 @@ async fn cleanup_review_workspaces(
 fn build_review_shell_command(
     args: &[String],
     cwd: &Path,
+    output_file: &Path,
     status_file: &Path,
     return_cwd: &Path,
+    reviewer_timeout_seconds: u64,
 ) -> anyhow::Result<String> {
     let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
     let command = format_executable_command(&executable, args);
+    let script = build_review_shell_script(
+        &command,
+        cwd,
+        output_file,
+        status_file,
+        return_cwd,
+        reviewer_timeout_seconds,
+        &review_shell_env_unset_prelude(),
+    );
+    Ok(format!("sh -lc {}", shell_escape(&script)))
+}
+
+fn build_review_shell_script(
+    command: &str,
+    cwd: &Path,
+    output_file: &Path,
+    status_file: &Path,
+    return_cwd: &Path,
+    reviewer_timeout_seconds: u64,
+    env_prelude: &str,
+) -> String {
     let status_tmp = status_file.with_extension("status.tmp");
-    let script = format!(
-        "cd {cwd}\n{command}\nstatus=$?\nprintf '%s\\n' \"$status\" > {status_tmp}\nmv {status_tmp} {status_file}\ncd {return_cwd}\necho 'ah review finished with status' \"$status\"\nexec ${{SHELL:-sh}}",
+    format!(
+        "cd {cwd}\n{env_prelude}{command} &\nreview_pid=$!\nstatus=\nstart_time=$(date +%s)\ntimeout_seconds={timeout_seconds}\nwhile kill -0 \"$review_pid\" 2>/dev/null; do\n  now=$(date +%s)\n  if [ $((now - start_time)) -ge \"$timeout_seconds\" ]; then\n    echo 'ah review reviewer timed out after' \"$timeout_seconds\" 'seconds' >&2\n    kill \"$review_pid\" 2>/dev/null || true\n    sleep 1\n    if kill -0 \"$review_pid\" 2>/dev/null; then\n      kill -KILL \"$review_pid\" 2>/dev/null || true\n    fi\n    wait \"$review_pid\" 2>/dev/null || true\n    status=124\n    break\n  fi\n  if [ -s {output_file} ]; then\n    report_size_before=$(wc -c < {output_file} 2>/dev/null || printf '0')\n    sleep 5\n    report_size_after=$(wc -c < {output_file} 2>/dev/null || printf '0')\n    if [ \"$report_size_before\" = \"$report_size_after\" ] && [ \"$report_size_after\" -gt 0 ]; then\n      kill \"$review_pid\" 2>/dev/null || true\n      sleep 1\n      if kill -0 \"$review_pid\" 2>/dev/null; then\n        kill -KILL \"$review_pid\" 2>/dev/null || true\n      fi\n      wait \"$review_pid\" 2>/dev/null || true\n      status=0\n      break\n    fi\n  else\n    sleep 2\n  fi\ndone\nif [ -z \"$status\" ]; then\n  wait \"$review_pid\"\n  status=$?\nfi\nprintf '%s\\n' \"$status\" > {status_tmp}\nmv {status_tmp} {status_file}\ncd {return_cwd}\necho 'ah review finished with status' \"$status\"\nexec ${{SHELL:-sh}}",
         cwd = shell_escape(&cwd.display().to_string()),
+        env_prelude = env_prelude,
         command = command,
+        output_file = shell_escape(&output_file.display().to_string()),
+        timeout_seconds = reviewer_timeout_seconds,
         status_tmp = shell_escape(&status_tmp.display().to_string()),
         status_file = shell_escape(&status_file.display().to_string()),
         return_cwd = shell_escape(&return_cwd.display().to_string()),
-    );
-    Ok(format!("sh -lc {}", shell_escape(&script)))
+    )
+}
+
+fn review_shell_env_unset_prelude() -> String {
+    review_shell_env_unset_prelude_for(REVIEW_CREDENTIAL_ENV_VARS, |key| {
+        std::env::var_os(key).is_some()
+    })
+}
+
+fn review_shell_env_unset_prelude_for(keys: &[&str], is_present: impl Fn(&str) -> bool) -> String {
+    let mut prelude = String::new();
+    for key in keys {
+        if !is_present(key) {
+            prelude.push_str("unset ");
+            prelude.push_str(key);
+            prelude.push('\n');
+        }
+    }
+    prelude
 }
 
 fn format_executable_command(executable: &Path, args: &[String]) -> String {
@@ -1939,6 +2327,81 @@ impl ReviewReport {
     }
 }
 
+fn validate_review_report(reviewer: &str, report: &ReviewReport) -> anyhow::Result<()> {
+    if is_security_reviewer(reviewer) {
+        validate_security_review_report(report)?;
+    }
+    Ok(())
+}
+
+fn is_security_reviewer(reviewer: &str) -> bool {
+    reviewer == "security" || reviewer.starts_with("security-")
+}
+
+fn validate_security_review_report(report: &ReviewReport) -> anyhow::Result<()> {
+    if !report.is_passing() {
+        return Ok(());
+    }
+
+    for (index, fix) in report.fixes_applied.iter().enumerate() {
+        let verification = fix.get("verification").and_then(Value::as_str).unwrap_or("").trim();
+        if !security_fix_verification_is_strong(verification) {
+            let path = fix.get("path").and_then(Value::as_str).unwrap_or("<unknown>");
+            anyhow::bail!(
+                "security fix #{index} for {path} does not cite automated verification; \
+                 security fixes must be proven by a regression test or concrete test command, \
+                 not manual inspection"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn security_fix_verification_is_strong(verification: &str) -> bool {
+    let normalized = verification.to_ascii_lowercase();
+    if normalized.trim().is_empty() {
+        return false;
+    }
+
+    const WEAK_MARKERS: &[&str] = &[
+        "manual inspection",
+        "manually inspected",
+        "manual review",
+        "visual inspection",
+        "not run",
+        "not executed",
+        "could not run",
+        "unable to run",
+        "no test",
+        "without tests",
+        "n/a",
+    ];
+    if WEAK_MARKERS.iter().any(|marker| normalized.contains(marker)) {
+        return false;
+    }
+
+    const STRONG_MARKERS: &[&str] = &[
+        "automated",
+        "regression test",
+        "attack test",
+        "negative test",
+        "integration test",
+        "unit test",
+        "e2e test",
+        "just test",
+        "cargo test",
+        "nextest",
+        "pytest",
+        "npm test",
+        "yarn test",
+        "pnpm test",
+        "go test",
+        "rspec",
+    ];
+    STRONG_MARKERS.iter().any(|marker| normalized.contains(marker))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1974,9 +2437,11 @@ mod tests {
             allow_network: None,
             web: false,
             jobs: None,
+            reviewer_timeout_seconds: DEFAULT_REVIEWER_TIMEOUT_SECONDS,
             multiplexer: None,
             working_copy: None,
             fs_snapshots: crate::tui::FsSnapshotsType::Auto,
+            home_isolation: HomeIsolationMode::Isolated,
             output_dir: None,
             prompt_dir: None,
             keep_workspaces: false,
@@ -2047,6 +2512,37 @@ mod tests {
     }
 
     #[test]
+    fn path_scoped_codebase_prompt_tells_reviewers_not_to_drift() {
+        let mut args = common_args();
+        args.security = true;
+
+        let subject = ReviewSubject {
+            kind: ReviewSubjectKind::Codebase,
+            summary: "Codebase review over services/api\nTracked files: 1".to_string(),
+            file_list: vec!["services/api/src/lib.rs".to_string()],
+            diff: None,
+        };
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let paths = vec![PathBuf::from("services/api")];
+
+        let prompts = build_prompt_package(
+            &AhLib::embedded(),
+            &subject,
+            &args,
+            &paths,
+            run_dir.path(),
+            &resolve_reviewers(&args),
+        )
+        .expect("build prompt package");
+
+        let prompt = &prompts[0].body;
+        assert!(prompt.contains("## Path Filter"));
+        assert!(prompt.contains("services/api"));
+        assert!(prompt.contains("Treat the path filter as the authoritative review target"));
+        assert!(prompt.contains("Do not expand into unrelated subsystems"));
+    }
+
+    #[test]
     fn security_suite_expands_to_focused_reviewers() {
         let mut args = common_args();
         args.security_suite = true;
@@ -2088,6 +2584,42 @@ mod tests {
         assert!(prompt.body.contains("TOPIC: SECURITY REVIEW"));
         assert!(prompt.body.contains("SPECIALIST PASS: AUTHORIZATION, ACCESS CONTROL, AND IDOR"));
         assert!(prompt.body.contains("/tmp/security-access-control.json"));
+        assert!(prompt.body.contains("REQUIRED OUTPUT SCHEMA (STRICT JSON)"));
+        assert!(prompt.body.contains("Do not include comments, trailing commas"));
+        assert!(!prompt.body.contains("// Critical verification failures"));
+    }
+
+    #[test]
+    fn prepared_reviewer_prompt_can_use_workspace_relative_report_path() {
+        let args = common_args();
+        let subject = ReviewSubject {
+            kind: ReviewSubjectKind::Codebase,
+            summary: "Codebase review over all tracked files\nTracked files: 1".to_string(),
+            file_list: vec!["services/api/src/lib.rs".to_string()],
+            diff: None,
+        };
+        let output_file =
+            Path::new("/workspace/repo/target/ah-review/run-123/ah-review-security-auth.json");
+        let prompt_output_file = Path::new("target/ah-review/run-123/ah-review-security-auth.json");
+
+        let prompt = build_reviewer_prompt_with_report_path(
+            &AhLib::embedded(),
+            &subject,
+            &args,
+            &[],
+            "security-auth",
+            output_file,
+            prompt_output_file,
+        )
+        .expect("security prompt");
+
+        assert_eq!(prompt.output_file, output_file);
+        assert!(prompt.body.contains("target/ah-review/run-123/ah-review-security-auth.json"));
+        assert!(
+            !prompt
+                .body
+                .contains("/workspace/repo/target/ah-review/run-123/ah-review-security-auth.json")
+        );
     }
 
     #[test]
@@ -2096,6 +2628,7 @@ mod tests {
         args.agent = AgentSoftware::Codex;
         args.model = Some("gpt-5.2".to_string());
         args.allow_network = Some(false);
+        args.home_isolation = HomeIsolationMode::Host;
         let prompt_file = Path::new("/tmp/review prompt.md");
         let repo_root = Path::new("/workspace/repo");
 
@@ -2109,6 +2642,7 @@ mod tests {
         assert!(command_args.windows(2).any(|w| w == ["--working-copy", "in-place"]));
         assert!(command_args.windows(2).any(|w| w == ["--model", "gpt-5.2"]));
         assert!(command_args.windows(2).any(|w| w == ["--allow-network", "false"]));
+        assert!(command_args.windows(2).any(|w| w == ["--home-isolation", "host"]));
     }
 
     #[test]
@@ -2193,6 +2727,96 @@ mod tests {
             format_executable_command(Path::new("/tmp/ah binary"), &args),
             "'/tmp/ah binary' 'claude' '--prompt-file' '/tmp/review'\\''s prompt; touch nope'"
         );
+    }
+
+    #[test]
+    fn review_shell_env_prelude_unsets_absent_credential_variables() {
+        let prelude =
+            review_shell_env_unset_prelude_for(&["GEMINI_API_KEY", "OPENAI_API_KEY"], |key| {
+                key == "OPENAI_API_KEY"
+            });
+
+        assert!(prelude.contains("unset GEMINI_API_KEY\n"));
+        assert!(!prelude.contains("unset OPENAI_API_KEY\n"));
+    }
+
+    #[test]
+    fn review_shell_command_exits_after_stable_report_file() {
+        let command = build_review_shell_command(
+            &["gemini".to_string(), "--non-interactive".to_string()],
+            Path::new("/workspace/repo"),
+            Path::new("/workspace/repo/target/ah-review/run/ah-review-security.json"),
+            Path::new("/tmp/ah-review/run/ah-review-security.status"),
+            Path::new("/workspace/original"),
+            DEFAULT_REVIEWER_TIMEOUT_SECONDS,
+        )
+        .expect("shell command");
+
+        assert!(command.contains("review_pid=$!"));
+        assert!(command.contains("timeout_seconds=1800"));
+        assert!(command.contains("report_size_before=$(wc -c <"));
+        assert!(command.contains("kill -KILL \"$review_pid\""));
+        assert!(command.contains("ah-review-security.json"));
+    }
+
+    #[test]
+    fn review_window_title_uses_run_directory_name() {
+        assert_eq!(
+            review_window_title(Path::new("/tmp/ah-review/run-123")),
+            "ah-review-run-123"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_shell_script_times_out_when_report_never_appears() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let output_file = dir.path().join("missing-report.json");
+        let status_file = dir.path().join("review.status");
+        let script = build_review_shell_script(
+            "sleep 30",
+            dir.path(),
+            &output_file,
+            &status_file,
+            dir.path(),
+            1,
+            "",
+        );
+
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("SHELL", "true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("run shell script");
+
+        assert!(status.success());
+        assert_eq!(
+            fs::read_to_string(status_file).expect("status").trim(),
+            "124"
+        );
+    }
+
+    #[tokio::test]
+    async fn reviewer_process_timeout_terminates_hung_direct_reviewer() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let started = Instant::now();
+        let status = run_reviewer_process_with_timeout(&mut command, 1, "hung")
+            .await
+            .expect("reviewer process status");
+
+        assert!(!status.success());
+        assert_eq!(status.status_code(), 124);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -2292,6 +2916,166 @@ mod tests {
     }
 
     #[test]
+    fn worktree_review_workspace_receives_tracked_dirty_diff() {
+        fn run_git(dir: &Path, args: &[&str]) {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {:?} failed\nstdout:\n{}\nstderr:\n{}",
+                args,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).expect("repo dir");
+        run_git(&repo, &["init", "-q"]);
+        run_git(
+            &repo,
+            &["config", "user.email", "review-test@example.invalid"],
+        );
+        run_git(&repo, &["config", "user.name", "Review Test"]);
+
+        fs::write(repo.join("tracked.txt"), "committed\n").expect("write tracked file");
+        run_git(&repo, &["add", "tracked.txt"]);
+        run_git(&repo, &["commit", "-qm", "initial"]);
+
+        let worktree = temp.path().join("review-worktree");
+        let output = std::process::Command::new("git")
+            .args(["worktree", "add", "--detach"])
+            .arg(&worktree)
+            .arg("HEAD")
+            .current_dir(&repo)
+            .output()
+            .expect("create worktree");
+        assert!(
+            output.status.success(),
+            "git worktree add failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        fs::write(repo.join("tracked.txt"), "dirty\n").expect("dirty tracked file");
+
+        sync_dirty_worktree_into_prepared_workspace(&repo, &worktree).expect("sync dirty diff");
+
+        assert_eq!(
+            fs::read_to_string(worktree.join("tracked.txt")).expect("worktree file"),
+            "dirty\n"
+        );
+        let diff = std::process::Command::new("git")
+            .args(["diff", "--", "tracked.txt"])
+            .current_dir(&worktree)
+            .output()
+            .expect("worktree diff");
+        assert!(
+            String::from_utf8_lossy(&diff.stdout).contains("+dirty"),
+            "prepared review worktree should contain an uncommitted copy of the dirty tracked change"
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_reviewer_wait_collects_invalid_report_and_other_failures() {
+        fn plan(dir: &Path, reviewer: &str, report: &str) -> ParallelReviewerRun {
+            let output_file = dir.join(format!("{reviewer}.json"));
+            let status_file = dir.join(format!("{reviewer}.status"));
+            fs::write(&output_file, report).expect("report");
+            fs::write(&status_file, "0\n").expect("status");
+            ParallelReviewerRun {
+                reviewer: reviewer.to_string(),
+                workspace: PreparedReviewWorkspace {
+                    exec_path: dir.to_path_buf(),
+                    cleanup_token: None,
+                    working_copy: "worktree".to_string(),
+                    provider: "git".to_string(),
+                    task_branch: None,
+                },
+                prompt_file: dir.join(format!("{reviewer}.prompt.md")),
+                archived_prompt_file: dir.join(format!("{reviewer}.archived.prompt.md")),
+                output_file,
+                archived_output_file: dir.join(format!("{reviewer}.archived.json")),
+                status_file,
+                args: Vec::new(),
+                command: String::new(),
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let plans = vec![
+            plan(
+                dir.path(),
+                "security-invalid",
+                r#"{"summary":"bad","fixes_applied":[],"blocking_issues":[{"evidence":"std::env::var("BAD")"}],"warnings":[],"verdict":"fail"}"#,
+            ),
+            plan(
+                dir.path(),
+                "security-fail",
+                r#"{"summary":"blocked","fixes_applied":[],"blocking_issues":[{"description":"confirmed"}],"warnings":[],"verdict":"fail"}"#,
+            ),
+        ];
+
+        let error = wait_for_parallel_reviewers(&plans, DEFAULT_REVIEWER_TIMEOUT_SECONDS)
+            .await
+            .expect_err("reviewer failures should be aggregated");
+        let message = error.to_string();
+        assert!(message.contains("security-invalid reviewer did not produce a valid report"));
+        assert!(message.contains("security-fail reviewer failed: 1 blocking issue"));
+    }
+
+    #[tokio::test]
+    async fn parallel_reviewer_wait_times_out_missing_status_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let plan = ParallelReviewerRun {
+            reviewer: "security-hung".to_string(),
+            workspace: PreparedReviewWorkspace {
+                exec_path: dir.path().to_path_buf(),
+                cleanup_token: None,
+                working_copy: "worktree".to_string(),
+                provider: "git".to_string(),
+                task_branch: None,
+            },
+            prompt_file: dir.path().join("security-hung.prompt.md"),
+            archived_prompt_file: dir.path().join("security-hung.archived.prompt.md"),
+            output_file: dir.path().join("security-hung.json"),
+            archived_output_file: dir.path().join("security-hung.archived.json"),
+            status_file: dir.path().join("missing.status"),
+            args: Vec::new(),
+            command: String::new(),
+        };
+
+        let started = Instant::now();
+        let error = wait_for_parallel_reviewers(&[plan], 1)
+            .await
+            .expect_err("missing status should time out");
+        let message = error.to_string();
+
+        assert!(message.contains("security-hung reviewer timed out after 1s"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn review_cleanup_ignores_already_deleted_review_branch() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = ReviewWorkspaceCleanupTarget {
+            reviewer: "security-auth".to_string(),
+            exec_path: dir.path().join("missing-worktree"),
+            cleanup_token: None,
+            provider: Some("git".to_string()),
+            task_branch: Some("ah-review-security-auth-missing".to_string()),
+        };
+
+        cleanup_review_workspaces(&[target], Path::new("."), false, false)
+            .await
+            .expect("missing review branch should be treated as already clean");
+    }
+
+    #[test]
     fn passing_report_requires_pass_verdict_and_no_blockers() {
         let report = ReviewReport {
             summary: Some("ok".to_string()),
@@ -2307,5 +3091,61 @@ mod tests {
             ..report
         };
         assert!(!blocked.is_passing());
+    }
+
+    #[test]
+    fn security_report_rejects_manual_fix_verification() {
+        let report = ReviewReport {
+            summary: Some("fixed".to_string()),
+            fixes_applied: vec![serde_json::json!({
+                "path": "src/auth.rs",
+                "description": "Tightened auth check",
+                "verification": "Manual inspection of the modified file"
+            })],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+
+        let error = validate_review_report("security-auth", &report).expect_err("weak report");
+        assert!(
+            error.to_string().contains("does not cite automated verification"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn security_report_accepts_automated_fix_verification() {
+        let report = ReviewReport {
+            summary: Some("fixed".to_string()),
+            fixes_applied: vec![serde_json::json!({
+                "path": "src/auth.rs",
+                "description": "Tightened auth check",
+                "verification": "Added regression test rejects_cross_tenant_access and ran `just test-rust-single rejects_cross_tenant_access`; it passes"
+            })],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+
+        validate_review_report("security-access-control", &report)
+            .expect("automated verification should pass");
+    }
+
+    #[test]
+    fn non_security_report_keeps_existing_pass_verdict_behavior() {
+        let report = ReviewReport {
+            summary: Some("fixed".to_string()),
+            fixes_applied: vec![serde_json::json!({
+                "path": "src/style.rs",
+                "description": "Updated formatting",
+                "verification": "Manual inspection"
+            })],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        };
+
+        validate_review_report("idioms", &report).expect("non-security report");
     }
 }

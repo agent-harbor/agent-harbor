@@ -641,6 +641,7 @@ macro_rules! define_agent_launcher {
                     recording_backend_for(headless, hooks_available, initial_input.as_deref());
         let notification_socket =
             monitoring_enabled.then(|| recording_notification_socket(&session_id));
+                let agent_model = self.common.model.clone();
 
                 let mut env_vars = recording_env_vars_for_agent($agent);
                 if let Some(socket) = notification_socket.as_ref() {
@@ -667,6 +668,8 @@ macro_rules! define_agent_launcher {
                     repo,
                     cols: None,
                     session_id: Some(session_id),
+                    agent_software: Some($agent.cli_arg().to_string()),
+                    agent_model,
                     rows: None,
                     headless,
                     overlay_key: 2,

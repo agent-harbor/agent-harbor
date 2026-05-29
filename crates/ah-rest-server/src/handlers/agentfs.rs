@@ -46,7 +46,11 @@ pub async fn read_blob(
     Query(query): Query<AgentFsBlobQuery>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
+    if let Some(token) = capability_token(
+        query.token.as_deref(),
+        &headers,
+        allow_unscoped_agentfs(&state),
+    )? {
         state.agentfs_snapshots.authorize_share_blob(&token, &algorithm, &hash)?;
     } else {
         require_agentfs_blob_access(&state, &tenant_ctx, &algorithm, &hash)?;
@@ -87,7 +91,11 @@ pub async fn branch_manifest(
     Query(query): Query<AgentFsManifestQuery>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
+    if let Some(token) = capability_token(
+        query.token.as_deref(),
+        &headers,
+        allow_unscoped_agentfs(&state),
+    )? {
         state.agentfs_snapshots.authorize_share_manifest(&token, "branch", &id)?;
     } else {
         require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
@@ -102,7 +110,11 @@ pub async fn snapshot_manifest(
     Query(query): Query<AgentFsManifestQuery>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
+    if let Some(token) = capability_token(
+        query.token.as_deref(),
+        &headers,
+        allow_unscoped_agentfs(&state),
+    )? {
         state.agentfs_snapshots.authorize_share_manifest(&token, "snapshot", &id)?;
     } else {
         require_agentfs_snapshot_access(&state, &tenant_ctx, &id)?;
@@ -117,7 +129,11 @@ pub async fn branch_ahr(
     Query(query): Query<AgentFsAhrExportQuery>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
+    if let Some(token) = capability_token(
+        query.token.as_deref(),
+        &headers,
+        allow_unscoped_agentfs(&state),
+    )? {
         state.agentfs_snapshots.authorize_share_manifest(&token, "branch", &id)?;
     } else {
         require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
@@ -140,7 +156,11 @@ pub async fn snapshot_ahr(
     Query(query): Query<AgentFsAhrExportQuery>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    if let Some(token) = capability_token(query.token.as_deref(), &headers)? {
+    if let Some(token) = capability_token(
+        query.token.as_deref(),
+        &headers,
+        allow_unscoped_agentfs(&state),
+    )? {
         state.agentfs_snapshots.authorize_share_manifest(&token, "snapshot", &id)?;
     } else {
         require_agentfs_snapshot_access(&state, &tenant_ctx, &id)?;
@@ -172,9 +192,12 @@ pub async fn create_import(
 ) -> ServerResult<Json<CreateAgentFsImportResponse>> {
     let snapshots = state.agentfs_snapshots.clone();
     let tenant_id = (!allow_unscoped_agentfs(&state)).then(|| tenant_id_string(&tenant_ctx));
-    let response = tokio::task::spawn_blocking(move || snapshots.create_import(request, tenant_id))
-        .await
-        .map_err(|err| ServerError::Internal(format!("AgentFS import task failed: {err}")))??;
+    let allow_token_in_url = allow_unscoped_agentfs(&state);
+    let response = tokio::task::spawn_blocking(move || {
+        snapshots.create_import(request, tenant_id, allow_token_in_url)
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("AgentFS import task failed: {err}")))??;
     Ok(Json(response))
 }
 
@@ -238,10 +261,12 @@ pub async fn create_share(
     }
     let public_base_url = public_base_url_from_headers(&headers)?;
     let tenant_id = (!allow_unscoped_agentfs(&state)).then(|| tenant_id_string(&tenant_ctx));
+    let include_bearer_token_in_url = allow_unscoped_agentfs(&state);
     Ok(Json(state.agentfs_snapshots.create_share(
         request,
         &public_base_url,
         tenant_id,
+        include_bearer_token_in_url,
     )?))
 }
 
@@ -333,9 +358,12 @@ fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) -> Se
 fn capability_token(
     query_token: Option<&str>,
     headers: &HeaderMap,
+    allow_query_token: bool,
 ) -> ServerResult<Option<String>> {
-    if let Some(token) = query_token.filter(|token| !token.is_empty()) {
-        return Ok(Some(token.to_string()));
+    if allow_query_token {
+        if let Some(token) = query_token.filter(|token| !token.is_empty()) {
+            return Ok(Some(token.to_string()));
+        }
     }
     let Some(value) = headers.get(AUTHORIZATION) else {
         return Ok(None);

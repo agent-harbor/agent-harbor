@@ -179,6 +179,7 @@ pub trait AgentFsSnapshotManager: Send + Sync {
         &self,
         request: CreateAgentFsImportRequest,
         tenant_id: Option<String>,
+        allow_token_in_url: bool,
     ) -> ServerResult<CreateAgentFsImportResponse>;
     fn create_import_from_ahr_payload(
         &self,
@@ -211,6 +212,7 @@ pub trait AgentFsSnapshotManager: Send + Sync {
         request: CreateAgentFsShareRequest,
         public_base_url: &Url,
         tenant_id: Option<String>,
+        include_bearer_token_in_url: bool,
     ) -> ServerResult<CreateAgentFsShareResponse>;
     fn revoke_share(
         &self,
@@ -1146,6 +1148,32 @@ impl AgentFsSnapshotService {
         }
         Ok(record.clone())
     }
+
+    fn remove_share_tokens_for_resource(
+        state: &mut SnapshotServiceState,
+        scope: ShareScope,
+        identifier: &str,
+    ) {
+        let token_hashes = state
+            .share_tokens_by_hash
+            .iter()
+            .filter(|&(_hash, record)| record.scope == scope && record.identifier == identifier)
+            .map(|(hash, _record)| hash.clone())
+            .collect::<Vec<_>>();
+
+        for token_hash in token_hashes {
+            state.share_tokens_by_hash.remove(&token_hash);
+            let token_id = share_token_id_from_hash(&token_hash);
+            state.share_token_hashes_by_id.remove(&token_id);
+            tracing::info!(
+                audit_event = "agentfs.share_token_revoked",
+                token_id = %token_id,
+                identifier = %identifier,
+                scope = %scope.as_str(),
+                "revoked AgentFS share capability token for deleted resource"
+            );
+        }
+    }
 }
 
 impl SnapshotServiceState {
@@ -1438,6 +1466,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         remove_file_if_exists(self.record_path(&record.local_id))?;
         remove_dir_all_if_exists(self.content_path(&record.local_id))?;
         state.records.remove(&local_id);
+        Self::remove_share_tokens_for_resource(&mut state, ShareScope::Snapshot, &record.local_id);
 
         if let Some(local_ids) = state.content_index.get_mut(&record.content_id) {
             local_ids.retain(|stored| stored != &record.local_id);
@@ -1738,6 +1767,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             .remove(id)
             .ok_or_else(|| ServerError::NotFound(format!("branch '{}' not found", id)))?;
         remove_file_if_exists(self.branch_path(&record.local_id))?;
+        Self::remove_share_tokens_for_resource(&mut state, ShareScope::Branch, &record.local_id);
         Ok(DeleteAgentFsBranchResponse {
             id: record.local_id,
             deleted: true,
@@ -2031,6 +2061,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         &self,
         request: CreateAgentFsImportRequest,
         tenant_id: Option<String>,
+        allow_token_in_url: bool,
     ) -> ServerResult<CreateAgentFsImportResponse> {
         let CreateAgentFsImportRequest {
             url,
@@ -2038,7 +2069,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             materialization_mode,
         } = request;
         let mode = materialization_mode.unwrap_or_default();
-        let spec = parse_import_url(&url, self.rendezvous_url.as_ref())?;
+        let spec = parse_import_url(&url, self.rendezvous_url.as_ref(), allow_token_in_url)?;
         let token = token.or_else(|| spec.token.clone());
         match mode {
             AgentFsImportMaterializationMode::Lazy => {
@@ -2142,6 +2173,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         request: CreateAgentFsShareRequest,
         public_base_url: &Url,
         tenant_id: Option<String>,
+        include_bearer_token_in_url: bool,
     ) -> ServerResult<CreateAgentFsShareResponse> {
         let scope = ShareScope::parse(request.scope.trim())?;
         let identifier = request.identifier.trim();
@@ -2174,7 +2206,12 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
             Utc.timestamp_millis_opt(expires_at_unix_ms as i64).single().ok_or_else(|| {
                 ServerError::Internal("failed to construct share token expiration".to_string())
             })?;
-        let url = build_agentfs_share_url(public_base_url, scope.as_str(), identifier, &token)?;
+        let url = build_agentfs_share_url(
+            public_base_url,
+            scope.as_str(),
+            identifier,
+            include_bearer_token_in_url.then_some(token.as_str()),
+        )?;
         let record = ShareTokenRecord {
             scope: scope.clone(),
             identifier: identifier.to_string(),
@@ -2653,7 +2690,11 @@ struct ResolvedImportHost {
     proxy_mode: Option<String>,
 }
 
-fn parse_import_url(value: &str, rendezvous_url: Option<&Url>) -> ServerResult<ParsedImportUrl> {
+fn parse_import_url(
+    value: &str,
+    rendezvous_url: Option<&Url>,
+    allow_token_in_url: bool,
+) -> ServerResult<ParsedImportUrl> {
     let url = Url::parse(value)
         .map_err(|err| ServerError::BadRequest(format!("invalid AgentFS import URL: {err}")))?;
     if url.scheme() != "agent-harbor" || url.host_str() != Some("fs") {
@@ -2695,10 +2736,13 @@ fn parse_import_url(value: &str, rendezvous_url: Option<&Url>) -> ServerResult<P
             )
         })?;
     let resolved_host = resolve_import_host(&source_base, rendezvous_url)?;
-    let token = url
-        .query_pairs()
-        .find_map(|(key, value)| (key == "token").then(|| value.into_owned()))
-        .or(resolved_host.token);
+    let url_token = allow_token_in_url
+        .then(|| {
+            url.query_pairs()
+                .find_map(|(key, value)| (key == "token").then(|| value.into_owned()))
+        })
+        .flatten();
+    let token = url_token.or(resolved_host.token);
 
     let local_branch_id = match source_kind {
         ImportSourceKind::Branch => source_id.clone(),
@@ -4547,13 +4591,17 @@ fn build_agentfs_share_url(
     public_base_url: &Url,
     scope: &str,
     identifier: &str,
-    token: &str,
+    token: Option<&str>,
 ) -> ServerResult<String> {
     let mut url = Url::parse(&format!("agent-harbor://fs/{scope}/{identifier}"))
         .map_err(|err| ServerError::Internal(format!("failed to build share URL: {err}")))?;
-    url.query_pairs_mut()
-        .append_pair("host", public_base_url.as_str().trim_end_matches('/'))
-        .append_pair("token", token);
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("host", public_base_url.as_str().trim_end_matches('/'));
+        if let Some(token) = token {
+            pairs.append_pair("token", token);
+        }
+    }
     Ok(url.to_string())
 }
 
@@ -5189,11 +5237,120 @@ mod tests {
         let err = parse_import_url(
             "agent-harbor://fs/branch/branch-1?host=acme.ah.example.com",
             None,
+            false,
         )
         .expect_err("host id imports require rendezvous.url");
         assert!(
             err.to_string().contains("ah config set rendezvous.url"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn import_url_query_tokens_are_policy_controlled() {
+        let url = "agent-harbor://fs/branch/branch-1?host=http://127.0.0.1:3000&token=url-token";
+        let hardened = parse_import_url(url, None, false)
+            .expect("loopback import URL should parse without query token support");
+        assert_eq!(
+            hardened.token, None,
+            "multi-tenant imports must ignore bearer tokens embedded in URLs"
+        );
+
+        let legacy = parse_import_url(url, None, true)
+            .expect("single-user compatibility still accepts tokenized import URLs");
+        assert_eq!(legacy.token.as_deref(), Some("url-token"));
+    }
+
+    #[test]
+    fn deleting_branch_revokes_share_tokens_for_deleted_branch() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        fs::write(workspace.path().join("secret.txt"), b"tenant secret\n")
+            .expect("write workspace file");
+        let service = AgentFsSnapshotService::new();
+        let snapshot = service
+            .create_snapshot(CreateAgentFsSnapshot {
+                workspace_path: workspace.path().to_string_lossy().to_string(),
+                session_id: None,
+                branch_id: None,
+                name: Some("base".to_string()),
+                tenant_id: Some("tenant-a".to_string()),
+            })
+            .expect("create snapshot");
+        let branch = service
+            .create_branch(CreateAgentFsBranch {
+                from_snapshot: snapshot.id.clone(),
+                session_id: None,
+                name: Some("shared branch".to_string()),
+                workspace_path: None,
+                tenant_id: Some("tenant-a".to_string()),
+            })
+            .expect("create branch");
+        let public_base_url = Url::parse("https://agent-harbor.example/").expect("base URL");
+        let share = service
+            .create_share(
+                CreateAgentFsShareRequest {
+                    identifier: branch.id.clone(),
+                    scope: "branch".to_string(),
+                    ttl: "5m".to_string(),
+                },
+                &public_base_url,
+                Some("tenant-a".to_string()),
+                false,
+            )
+            .expect("create share");
+
+        service
+            .authorize_share_manifest(&share.token, "branch", &branch.id)
+            .expect("fresh share token should authorize branch manifest");
+        service.delete_branch(&branch.id).expect("delete branch");
+        let err = service
+            .authorize_share_manifest(&share.token, "branch", &branch.id)
+            .expect_err("deleted branch must revoke existing share token");
+        assert!(
+            matches!(err, ServerError::Forbidden(_)),
+            "deleted branch share token should fail at the capability boundary, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn deleting_snapshot_revokes_share_tokens_for_deleted_snapshot() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        fs::write(workspace.path().join("secret.txt"), b"tenant secret\n")
+            .expect("write workspace file");
+        let service = AgentFsSnapshotService::new();
+        let snapshot = service
+            .create_snapshot(CreateAgentFsSnapshot {
+                workspace_path: workspace.path().to_string_lossy().to_string(),
+                session_id: None,
+                branch_id: None,
+                name: Some("base".to_string()),
+                tenant_id: Some("tenant-a".to_string()),
+            })
+            .expect("create snapshot");
+        let public_base_url = Url::parse("https://agent-harbor.example/").expect("base URL");
+        let share = service
+            .create_share(
+                CreateAgentFsShareRequest {
+                    identifier: snapshot.id.clone(),
+                    scope: "snapshot".to_string(),
+                    ttl: "5m".to_string(),
+                },
+                &public_base_url,
+                Some("tenant-a".to_string()),
+                false,
+            )
+            .expect("create share");
+
+        service
+            .authorize_share_manifest(&share.token, "snapshot", &snapshot.id)
+            .expect("fresh share token should authorize snapshot manifest");
+        service.delete_snapshot(&snapshot.id).expect("delete snapshot");
+        let err = service
+            .authorize_share_manifest(&share.token, "snapshot", &snapshot.id)
+            .expect_err("deleted snapshot must revoke existing share token");
+        assert!(
+            matches!(err, ServerError::Forbidden(_)),
+            "deleted snapshot share token should fail at the capability boundary, got {err:?}"
         );
     }
 

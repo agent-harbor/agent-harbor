@@ -11,6 +11,7 @@ use ah_rest_server::{
 };
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, handshake::client::Request};
 
 /// Set a unique socket directory for this test process to avoid cross-test UDS collisions.
 pub fn set_unique_socket_dir() -> TempDir {
@@ -88,4 +89,21 @@ pub async fn spawn_acp_server_with_scenario(fixture: PathBuf) -> (String, JoinHa
         }),
     )
     .await
+}
+
+pub fn acp_request_with_api_key(acp_url: &str) -> Request {
+    acp_request_with_authorization(acp_url, "ApiKey secret")
+}
+
+pub fn acp_request_with_bearer(acp_url: &str, token: &str) -> Request {
+    acp_request_with_authorization(acp_url, &format!("Bearer {token}"))
+}
+
+fn acp_request_with_authorization(acp_url: &str, authorization: &str) -> Request {
+    let mut request = acp_url.into_client_request().expect("valid ACP WebSocket URL");
+    request.headers_mut().insert(
+        "Authorization",
+        authorization.parse().expect("valid Authorization header"),
+    );
+    request
 }

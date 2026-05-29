@@ -22,17 +22,19 @@
 //!
 //! See: specs/Public/Multi-OS-Testing.md
 
+use crate::config::DeploymentMode;
 use crate::error::{ServerError, ServerResult};
-use crate::fleet_assignment::{AvailableHost, HostRegistry, assign_fleet};
+use crate::fleet_assignment::{AvailableHost, HostRegistry, MockHostRegistry, assign_fleet};
 use crate::state::AppState;
 use ah_domain_types::OperatingSystem;
+use ah_local_db::TenantContext;
 use ah_rest_api_contract::{
     ExecutorSummaryResponse, FleetAvailabilityCheckRequest, FleetAvailabilityCheckResponse,
     FleetAvailabilityQuery, FleetAvailabilityResponse, OsAvailability, OsExecutorCount,
 };
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{Extension, Query, State},
 };
 use std::collections::HashMap;
 use tracing::debug;
@@ -47,6 +49,28 @@ use tracing::debug;
 /// with standard multi-OS hosts by default and can be updated at runtime.
 fn get_host_registry(state: &AppState) -> &dyn HostRegistry {
     state.host_registry.as_ref()
+}
+
+fn tenant_visible_host(host: &AvailableHost, state: &AppState, tenant_ctx: &TenantContext) -> bool {
+    state.config.deployment_mode == DeploymentMode::SingleUser
+        || host.tenant_id.as_deref() == Some(tenant_ctx.tenant_id().as_str())
+}
+
+fn available_hosts_for_request(state: &AppState, tenant_ctx: &TenantContext) -> Vec<AvailableHost> {
+    get_host_registry(state)
+        .get_available_hosts()
+        .into_iter()
+        .filter(|host| tenant_visible_host(host, state, tenant_ctx))
+        .collect()
+}
+
+fn all_hosts_for_request(state: &AppState, tenant_ctx: &TenantContext) -> Vec<AvailableHost> {
+    state
+        .host_registry
+        .get_all_hosts()
+        .into_iter()
+        .filter(|host| tenant_visible_host(host, state, tenant_ctx))
+        .collect()
 }
 
 // =============================================================================
@@ -182,6 +206,7 @@ pub fn aggregate_availability(
     )
 )]
 pub async fn get_fleet_availability(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Query(query): Query<FleetAvailabilityQuery>,
 ) -> ServerResult<Json<FleetAvailabilityResponse>> {
@@ -192,14 +217,11 @@ pub async fn get_fleet_availability(
         "Querying fleet availability"
     );
 
-    // Get the host registry
-    let registry = get_host_registry(&state);
-
     // Get all hosts (including unavailable ones for total counts)
     // Note: MockHostRegistry.get_available_hosts() only returns available hosts,
     // so we need to get the full list for accurate statistics.
     // For now, we work with available hosts only.
-    let available_hosts = registry.get_available_hosts();
+    let available_hosts = available_hosts_for_request(&state, &tenant_ctx);
 
     // Aggregate availability by OS
     let response = aggregate_availability(&available_hosts, &query);
@@ -243,6 +265,7 @@ pub async fn get_fleet_availability(
     )
 )]
 pub async fn check_fleet_availability(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Json(request): Json<FleetAvailabilityCheckRequest>,
 ) -> ServerResult<Json<FleetAvailabilityCheckResponse>> {
@@ -257,11 +280,11 @@ pub async fn check_fleet_availability(
         ServerError::BadRequest(format!("Invalid fleet configuration: {}", e))
     })?;
 
-    // Get the host registry
-    let registry = get_host_registry(&state);
+    let available_hosts = available_hosts_for_request(&state, &tenant_ctx);
+    let registry = MockHostRegistry::new(available_hosts);
 
     // Attempt fleet assignment
-    match assign_fleet(&request.fleet, registry) {
+    match assign_fleet(&request.fleet, &registry) {
         Ok(assignment) => {
             debug!(
                 leader = %assignment.leader.name,
@@ -309,9 +332,10 @@ pub async fn check_fleet_availability(
     )
 )]
 pub async fn get_executor_summary(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
 ) -> ServerResult<Json<ExecutorSummaryResponse>> {
-    let all_hosts = state.host_registry.get_all_hosts();
+    let all_hosts = all_hosts_for_request(&state, &tenant_ctx);
 
     let mut total = 0usize;
     let mut available = 0usize;

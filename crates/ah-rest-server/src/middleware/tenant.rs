@@ -125,6 +125,17 @@ pub async fn tenant_middleware(
         return next.run(req).await;
     }
 
+    if matches!(config.deployment_mode, DeploymentMode::MultiTenant)
+        && is_agentfs_share_bearer_request(
+            req.method(),
+            path,
+            req.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()),
+        )
+    {
+        req.extensions_mut().insert(TenantContext::default());
+        return next.run(req).await;
+    }
+
     let credentials = TenantRequestCredentials::from_request(&req);
 
     // Resolve tenant based on deployment mode
@@ -188,6 +199,38 @@ fn is_public_sso_path(path: &str) -> bool {
         || rest.ends_with("/oidc/callback")
         || rest.ends_with("/saml/start")
         || rest.ends_with("/saml/acs")
+}
+
+fn is_agentfs_share_bearer_request(
+    method: &Method,
+    path: &str,
+    authorization: Option<&str>,
+) -> bool {
+    if !matches!(method, &Method::GET | &Method::HEAD) {
+        return false;
+    }
+    if !is_agentfs_share_capability_path(path) {
+        return false;
+    }
+    let Some(token) = authorization.and_then(|value| value.strip_prefix("Bearer ")).map(str::trim)
+    else {
+        return false;
+    };
+    token.starts_with("ahct_")
+}
+
+fn is_agentfs_share_capability_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/agentfs/") else {
+        return false;
+    };
+    let parts: Vec<_> = rest.split('/').collect();
+    match parts.as_slice() {
+        ["blobs", algorithm, hash] => !algorithm.is_empty() && !hash.is_empty(),
+        ["branches", id, endpoint] | ["snapshots", id, endpoint] => {
+            !id.is_empty() && matches!(*endpoint, "manifest" | "ahr")
+        }
+        _ => false,
+    }
 }
 
 /// Resolve TenantContext from request based on deployment mode.
@@ -614,6 +657,41 @@ mod tests {
         // API endpoints require tenant context
         assert!(!is_tenant_exempt_path("/api/v1/tasks"));
         assert!(!is_tenant_exempt_path("/api/v1/sessions"));
+    }
+
+    #[test]
+    fn test_agentfs_share_bearer_exemption_is_narrow() {
+        assert!(is_agentfs_share_bearer_request(
+            &Method::GET,
+            "/api/v1/agentfs/branches/branch-1/manifest",
+            Some("Bearer ahct_share-token")
+        ));
+        assert!(is_agentfs_share_bearer_request(
+            &Method::HEAD,
+            "/api/v1/agentfs/blobs/b3/abc123",
+            Some("Bearer ahct_share-token")
+        ));
+
+        assert!(!is_agentfs_share_bearer_request(
+            &Method::POST,
+            "/api/v1/agentfs/branches/branch-1/manifest",
+            Some("Bearer ahct_share-token")
+        ));
+        assert!(!is_agentfs_share_bearer_request(
+            &Method::GET,
+            "/api/v1/tasks",
+            Some("Bearer ahct_share-token")
+        ));
+        assert!(!is_agentfs_share_bearer_request(
+            &Method::GET,
+            "/api/v1/agentfs/branches/branch-1/status",
+            Some("Bearer ahct_share-token")
+        ));
+        assert!(!is_agentfs_share_bearer_request(
+            &Method::GET,
+            "/api/v1/agentfs/branches/branch-1/manifest",
+            Some("Bearer regular-jwt")
+        ));
     }
 
     #[test]

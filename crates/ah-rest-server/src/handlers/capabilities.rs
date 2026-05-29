@@ -4,13 +4,15 @@
 //! Capability discovery endpoints
 
 use crate::ServerResult;
+use crate::config::DeploymentMode;
 use crate::fleet_assignment::HostRegistry;
 use crate::state::AppState;
+use ah_local_db::TenantContext;
 use ah_rest_api_contract::{
     AgentCapability, Executor, PaginationQuery, RuntimeCapability, RuntimeType,
 };
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use serde::Serialize;
 
 /// Response wrapper for list endpoints to match client expectations.
@@ -92,12 +94,18 @@ pub async fn list_runtimes() -> ServerResult<Json<RuntimesListResponse>> {
 /// 2. Validate task assignments match executor tenant binding
 /// 3. Ensure fleet homogeneity (all fleet members same tenant)
 pub async fn list_executors(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Query(pagination): Query<PaginationQuery>,
 ) -> ServerResult<Json<ExecutorsListResponse>> {
+    let tenant_id = tenant_ctx.tenant_id().as_str();
     let hosts = state.host_registry.get_available_hosts();
     let all_executors: Vec<Executor> = hosts
-        .iter()
+        .into_iter()
+        .filter(|host| {
+            state.config.deployment_mode == DeploymentMode::SingleUser
+                || host.tenant_id.as_deref() == Some(tenant_id)
+        })
         .map(|h| Executor {
             id: h.name.clone(),
             os: format!("{:?}", h.os).to_lowercase(),
@@ -105,7 +113,7 @@ pub async fn list_executors(
             snapshot_capabilities: vec![],
             health: "healthy".to_string(),
             overlay: None,
-            tenant_id: None,
+            tenant_id: h.tenant_id.clone(),
         })
         .collect();
 

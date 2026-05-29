@@ -14,15 +14,20 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ah_cli::daemon::{DaemonPidFile, ServeArgs};
 use ah_cli::webui::{WebuiArgs, run_thin};
+use ah_core::task_manager_wire::{RegisterSessionPayload, TaskManagerMessage};
 use ah_daemon::client::{EnsureDaemonOptions, ensure_daemon_running_for_tests};
 use ah_daemon::pidfile::WebuiPidShim;
-use anyhow::Result;
+use ah_rest_api_contract::{SessionEvent, SessionStatus};
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
 struct TestEnv {
@@ -86,6 +91,111 @@ async fn wait_for_pid_file_with_rest(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     None
+}
+
+async fn wait_for_rest_health(
+    rest: &ah_cli::daemon::RestEndpoint,
+    timeout: Duration,
+) -> Result<()> {
+    let url = format!("http://{}:{}/api/v1/healthz", rest.host, rest.port);
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(response) = reqwest::get(&url).await {
+            if response.status().is_success() {
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    bail!("timed out waiting for REST health endpoint at {url}")
+}
+
+fn session_list_command(ah_home: &std::path::Path, pid_file: &std::path::Path) -> Command {
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("ah"));
+    cmd.args(["--json", "session", "list"])
+        .env("AH_HOME", ah_home)
+        .env("HOME", ah_home)
+        .env("AH_DAEMON_PID_FILE", pid_file)
+        // If the command accidentally takes an auto-spawn path, this env var
+        // makes the production helper fail instead of fork-spawning a daemon.
+        .env("AH_DAEMON_INPROC", "1")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .env_remove("AH_API_KEY")
+        .env_remove("AH_JWT")
+        .env_remove("AH_BEARER")
+        .env_remove("AH_REST_TOKEN")
+        .env_remove("AH_REST_BEARER");
+    cmd
+}
+
+async fn wait_for_pid_file_removed(path: &std::path::Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn terminate_daemon_from_pid_file(path: &std::path::Path) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(pid_file) = serde_json::from_str::<DaemonPidFile>(&raw) else {
+        return;
+    };
+    let _ = Command::new("kill").arg(pid_file.pid.to_string()).status();
+    wait_for_pid_file_removed(path, Duration::from_secs(3)).await;
+}
+
+async fn wait_for_session_status(
+    ah_home: &std::path::Path,
+    pid_file: &std::path::Path,
+    session_id: &str,
+    expected_status: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    let deadline = Instant::now() + timeout;
+    let mut last_json: Option<Value> = None;
+    let mut last_error: Option<String> = None;
+
+    while Instant::now() < deadline {
+        let output = session_list_command(ah_home, pid_file)
+            .output()
+            .context("run ah session list while waiting for session status")?;
+        if output.status.success() {
+            let json: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+                format!(
+                    "parse session list JSON\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })?;
+            if json["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|item| item["id"] == session_id && item["status"] == expected_status)
+            {
+                return Ok(json);
+            }
+            last_json = Some(json);
+        } else {
+            last_error = Some(format!(
+                "status {:?}\nstdout:\n{}\nstderr:\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    bail!(
+        "timed out waiting for session {session_id} to be {expected_status}; last_json={last_json:?}; last_error={last_error:?}"
+    )
 }
 
 /// E1: HTTP-GET /api/v1/healthz against the daemon-hosted REST server
@@ -348,4 +458,463 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
     let _ = std::fs::remove_file(&env.pid_file);
     let _ = std::fs::remove_file(&env.control_sock);
     let _ = std::fs::remove_file(&env.webui_pid_file);
+}
+
+/// `ah session` is a read-only observer: without explicit remote config it
+/// discovers a running local daemon's REST endpoint from daemon.pid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn session_list_discovers_running_local_daemon_without_remote_flag() -> Result<()> {
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home");
+    std::fs::create_dir_all(&ah_home)?;
+    let pid_file = ah_home.join("daemon.pid");
+    let control_sock = ah_home.join("daemon.sock");
+    let webui_pid_file = ah_home.join("webui.pid");
+
+    let handle = tokio::spawn(
+        ServeArgs {
+            pid_file: Some(pid_file.clone()),
+            control_sock: Some(control_sock.clone()),
+            webui_pid_file: Some(webui_pid_file.clone()),
+            ..env.serve_args_with_rest(60)
+        }
+        .run(),
+    );
+
+    let pid = wait_for_pid_file_with_rest(&pid_file, Duration::from_secs(5))
+        .await
+        .context("daemon should advertise REST endpoint")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    wait_for_rest_health(&rest, Duration::from_secs(5)).await?;
+
+    let output = session_list_command(&ah_home, &pid_file)
+        .output()
+        .context("run ah session list")?;
+    if !output.status.success() {
+        bail!(
+            "ah session list failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let json: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "parse session list JSON\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    assert!(
+        json["items"].as_array().is_some(),
+        "session list should return REST JSON from the local daemon: {json}"
+    );
+
+    handle.abort();
+    let _ = handle.await;
+    let _ = std::fs::remove_file(&pid_file);
+    let _ = std::fs::remove_file(&control_sock);
+    let _ = std::fs::remove_file(&webui_pid_file);
+    Ok(())
+}
+
+/// Foreground recording commands auto-start the unified daemon and publish
+/// a REST endpoint that `ah session` can discover without --remote-server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn agent_record_autostarts_daemon_rest_for_session_discovery() -> Result<()> {
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home");
+    let runtime_dir = env._tmp.path().join("runtime");
+    let data_home = env._tmp.path().join("data");
+    let socket_dir = env._tmp.path().join("sockets");
+    let recordings_dir = env._tmp.path().join("recordings");
+    std::fs::create_dir_all(&ah_home)?;
+    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(&data_home)?;
+    std::fs::create_dir_all(&socket_dir)?;
+    std::fs::create_dir_all(&recordings_dir)?;
+
+    let pid_file = ah_home.join("daemon.pid");
+    let control_sock = runtime_dir.join("agentharbor").join("daemon.sock");
+    let task_manager_sock = socket_dir.join("task-manager.sock");
+    let recording_file = env._tmp.path().join("recording.ahr");
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
+        .args([
+            "agent",
+            "record",
+            "--headless",
+            "--session-id",
+            "record-autospawn-session",
+            "--agent-software",
+            "codex",
+            "--agent-model",
+            "gpt-test-model",
+            "--task-manager-socket",
+        ])
+        .arg(&task_manager_sock)
+        .args(["-o"])
+        .arg(&recording_file)
+        .arg("true")
+        .env("AH_HOME", &ah_home)
+        .env("HOME", &ah_home)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_DATA_HOME", &data_home)
+        .env("AH_SOCKET_DIR", &socket_dir)
+        .env("AH_DAEMON_PID_FILE", &pid_file)
+        .env("AH_DAEMON_CONTROL_SOCK", &control_sock)
+        .env("AH_RECORDINGS_DIR", &recordings_dir)
+        .env_remove("AH_REST_PORT")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .output()
+        .context("run ah agent record")?;
+
+    if !output.status.success() {
+        bail!(
+            "ah agent record failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let pid = wait_for_pid_file_with_rest(&pid_file, Duration::from_secs(5))
+        .await
+        .context("recording should auto-start daemon with REST endpoint")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    assert!(
+        rest.port > 0,
+        "daemon should advertise a concrete REST port"
+    );
+    wait_for_rest_health(&rest, Duration::from_secs(5)).await?;
+
+    let output = session_list_command(&ah_home, &pid_file)
+        .output()
+        .context("run ah session list after record autostart")?;
+    terminate_daemon_from_pid_file(&pid_file).await;
+
+    if !output.status.success() {
+        bail!(
+            "ah session list failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let json: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "parse session list JSON\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    let items = json["items"].as_array().context("session list should return items array")?;
+    assert!(
+        items.iter().any(|item| item["id"] == "record-autospawn-session"),
+        "session list should include the foreground recording session: {json}"
+    );
+    let item = items
+        .iter()
+        .find(|item| item["id"] == "record-autospawn-session")
+        .context("record-autospawn-session should be present")?;
+    assert_eq!(
+        item["agent"]["agent"]["software"], "Codex",
+        "session list should preserve recorded agent software metadata: {json}"
+    );
+    assert_eq!(
+        item["agent"]["model"], "gpt-test-model",
+        "session list should preserve recorded agent model metadata: {json}"
+    );
+    Ok(())
+}
+
+/// Recorder connections that disappear without a terminal status must not leave
+/// `ah session list --status running` polluted with forever-running sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn session_list_reconciles_disconnected_recorder_status() -> Result<()> {
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home");
+    let runtime_dir = env._tmp.path().join("runtime");
+    let data_home = env._tmp.path().join("data");
+    let socket_dir = env._tmp.path().join("sockets");
+    let recordings_dir = env._tmp.path().join("recordings");
+    std::fs::create_dir_all(&ah_home)?;
+    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(&data_home)?;
+    std::fs::create_dir_all(&socket_dir)?;
+    std::fs::create_dir_all(&recordings_dir)?;
+
+    let pid_file = ah_home.join("daemon.pid");
+    let control_sock = runtime_dir.join("agentharbor").join("daemon.sock");
+    let task_manager_sock = socket_dir.join("task-manager.sock");
+    let webui_pid_file = ah_home.join("webui.pid");
+
+    let mut args = env.serve_args_with_rest(30);
+    args.pid_file = Some(pid_file.clone());
+    args.control_sock = Some(control_sock.clone());
+    args.webui_pid_file = Some(webui_pid_file.clone());
+    args.no_recording = false;
+    args.task_manager_sock = Some(task_manager_sock.clone());
+    args.recordings_dir = Some(recordings_dir.clone());
+
+    let handle = tokio::spawn(args.run());
+    let pid = wait_for_pid_file_with_rest(&pid_file, Duration::from_secs(5))
+        .await
+        .context("daemon should advertise REST endpoint")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    wait_for_rest_health(&rest, Duration::from_secs(5)).await?;
+
+    let advertised_tm_sock = pid
+        .task_manager_sock
+        .clone()
+        .context("daemon should advertise task manager socket")?;
+    let mut stream = ah_ipc::connect(&advertised_tm_sock)
+        .await
+        .with_context(|| format!("connect {}", advertised_tm_sock.display()))?;
+    let session_id = "disconnected-recorder-session";
+    TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+        session_id: session_id.as_bytes().to_vec(),
+        last_event_seq: 0,
+    })
+    .write_to(&mut stream)
+    .await
+    .context("send RegisterSession")?;
+    TaskManagerMessage::SessionEvent(SessionEvent::status(
+        SessionStatus::Running,
+        chrono::Utc::now().timestamp_millis() as u64,
+    ))
+    .write_to(&mut stream)
+    .await
+    .context("send running status")?;
+
+    wait_for_session_status(
+        &ah_home,
+        &pid_file,
+        session_id,
+        "running",
+        Duration::from_secs(5),
+    )
+    .await?;
+
+    stream.shutdown().await.ok();
+    drop(stream);
+
+    wait_for_session_status(
+        &ah_home,
+        &pid_file,
+        session_id,
+        "stopped",
+        Duration::from_secs(8),
+    )
+    .await?;
+
+    let running = session_list_command(&ah_home, &pid_file)
+        .arg("--status")
+        .arg("running")
+        .output()
+        .context("run ah session list --status running")?;
+    assert!(
+        running.status.success(),
+        "running session list failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+        running.status.code(),
+        String::from_utf8_lossy(&running.stdout),
+        String::from_utf8_lossy(&running.stderr)
+    );
+    let running_json: Value = serde_json::from_slice(&running.stdout).with_context(|| {
+        format!(
+            "parse running session list JSON\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&running.stdout),
+            String::from_utf8_lossy(&running.stderr)
+        )
+    })?;
+    assert!(
+        !running_json["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| item["id"] == session_id),
+        "disconnected recorder session must not remain in running list: {running_json}"
+    );
+
+    terminate_daemon_from_pid_file(&pid_file).await;
+    handle.abort();
+    let _ = handle.await;
+    let _ = std::fs::remove_file(&control_sock);
+    let _ = std::fs::remove_file(&task_manager_sock);
+    let _ = std::fs::remove_file(&webui_pid_file);
+    Ok(())
+}
+
+/// If the daemon dies before it can observe recorder disconnects, the next
+/// daemon startup must reconcile old non-terminal AHR sessions so tray/session
+/// observers do not report dead sessions as running forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Result<()> {
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home");
+    let runtime_dir = env._tmp.path().join("runtime");
+    let data_home = env._tmp.path().join("data");
+    let socket_dir = env._tmp.path().join("sockets");
+    let recordings_dir = env._tmp.path().join("recordings");
+    std::fs::create_dir_all(&ah_home)?;
+    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::create_dir_all(&data_home)?;
+    std::fs::create_dir_all(&socket_dir)?;
+    std::fs::create_dir_all(&recordings_dir)?;
+
+    let pid_file = ah_home.join("daemon.pid");
+    let control_sock = runtime_dir.join("agentharbor").join("daemon.sock");
+    let task_manager_sock = socket_dir.join("task-manager.sock");
+    let webui_pid_file = ah_home.join("webui.pid");
+
+    let mut args = env.serve_args_with_rest(30);
+    args.pid_file = Some(pid_file.clone());
+    args.control_sock = Some(control_sock.clone());
+    args.webui_pid_file = Some(webui_pid_file.clone());
+    args.no_recording = false;
+    args.task_manager_sock = Some(task_manager_sock.clone());
+    args.recordings_dir = Some(recordings_dir.clone());
+
+    let handle = tokio::spawn(args.run());
+    let pid = wait_for_pid_file_with_rest(&pid_file, Duration::from_secs(5))
+        .await
+        .context("daemon should advertise REST endpoint")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    wait_for_rest_health(&rest, Duration::from_secs(5)).await?;
+
+    let advertised_tm_sock = pid
+        .task_manager_sock
+        .clone()
+        .context("daemon should advertise task manager socket")?;
+    let mut stream = ah_ipc::connect(&advertised_tm_sock)
+        .await
+        .with_context(|| format!("connect {}", advertised_tm_sock.display()))?;
+    let session_id = "daemon-restart-stale-session";
+    TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+        session_id: session_id.as_bytes().to_vec(),
+        last_event_seq: 0,
+    })
+    .write_to(&mut stream)
+    .await
+    .context("send RegisterSession")?;
+    TaskManagerMessage::SessionEvent(SessionEvent::status(
+        SessionStatus::Running,
+        chrono::Utc::now().timestamp_millis() as u64,
+    ))
+    .write_to(&mut stream)
+    .await
+    .context("send running status")?;
+
+    wait_for_session_status(
+        &ah_home,
+        &pid_file,
+        session_id,
+        "running",
+        Duration::from_secs(5),
+    )
+    .await?;
+
+    terminate_daemon_from_pid_file(&pid_file).await;
+    handle.abort();
+    let _ = handle.await;
+    drop(stream);
+    let _ = std::fs::remove_file(&control_sock);
+    let _ = std::fs::remove_file(&task_manager_sock);
+
+    let mut restarted_args = env.serve_args_with_rest(30);
+    restarted_args.pid_file = Some(pid_file.clone());
+    restarted_args.control_sock = Some(control_sock.clone());
+    restarted_args.webui_pid_file = Some(webui_pid_file.clone());
+    restarted_args.no_recording = false;
+    restarted_args.task_manager_sock = Some(task_manager_sock.clone());
+    restarted_args.recordings_dir = Some(recordings_dir.clone());
+
+    let restarted = tokio::spawn(restarted_args.run());
+    let restarted_pid = wait_for_pid_file_with_rest(&pid_file, Duration::from_secs(5))
+        .await
+        .context("restarted daemon should advertise REST endpoint")?;
+    let restarted_rest = restarted_pid.rest.clone().context("restarted REST endpoint")?;
+    wait_for_rest_health(&restarted_rest, Duration::from_secs(5)).await?;
+
+    wait_for_session_status(
+        &ah_home,
+        &pid_file,
+        session_id,
+        "stopped",
+        Duration::from_secs(8),
+    )
+    .await?;
+
+    let running = session_list_command(&ah_home, &pid_file)
+        .arg("--status")
+        .arg("running")
+        .output()
+        .context("run ah session list --status running after daemon restart")?;
+    assert!(
+        running.status.success(),
+        "running session list failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+        running.status.code(),
+        String::from_utf8_lossy(&running.stdout),
+        String::from_utf8_lossy(&running.stderr)
+    );
+    let running_json: Value = serde_json::from_slice(&running.stdout).with_context(|| {
+        format!(
+            "parse running session list JSON\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&running.stdout),
+            String::from_utf8_lossy(&running.stderr)
+        )
+    })?;
+    assert!(
+        !running_json["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| item["id"] == session_id),
+        "session left running by previous daemon must not remain in running list after restart: {running_json}"
+    );
+
+    terminate_daemon_from_pid_file(&pid_file).await;
+    restarted.abort();
+    let _ = restarted.await;
+    let _ = std::fs::remove_file(&control_sock);
+    let _ = std::fs::remove_file(&task_manager_sock);
+    let _ = std::fs::remove_file(&webui_pid_file);
+    Ok(())
+}
+
+/// `ah session` must not start the daemon just because no REST target was
+/// configured. This preserves inspection as a side-effect-free operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn session_list_without_daemon_does_not_autostart() -> Result<()> {
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home");
+    std::fs::create_dir_all(&ah_home)?;
+    let pid_file = ah_home.join("daemon.pid");
+
+    let output = session_list_command(&ah_home, &pid_file)
+        .output()
+        .context("run ah session list without daemon")?;
+
+    assert!(
+        !output.status.success(),
+        "session list without a daemon should fail, stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no running local daemon found") || stderr.contains("does not start one"),
+        "error should explain that ah session observes but does not start the local daemon: {stderr}"
+    );
+    assert!(
+        !pid_file.exists(),
+        "ah session list must not create daemon.pid when no daemon is running"
+    );
+    Ok(())
 }

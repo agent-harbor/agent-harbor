@@ -306,6 +306,7 @@ mod platform {
                     }
                 }
             }
+            self.runtime.clear_backstore();
             Ok(())
         }
     }
@@ -347,6 +348,7 @@ mod platform {
     struct InterposeRuntimePaths {
         root: PathBuf,
         socket_path: PathBuf,
+        backstore_root: PathBuf,
         pid_path: PathBuf,
         status_path: PathBuf,
         log_path: PathBuf,
@@ -385,10 +387,13 @@ mod platform {
             } else {
                 root.join("agentfs.sock")
             };
+            let backstore_root = root.join(unique_backstore_dir_name());
+            std::fs::create_dir_all(&backstore_root)?;
 
             let runtime = Self {
                 root: root.clone(),
                 socket_path,
+                backstore_root,
                 pid_path: root.join("agentfs-daemon.pid"),
                 status_path: root.join("status.json"),
                 log_path: root.join("agentfs-daemon.log"),
@@ -456,8 +461,17 @@ mod platform {
             }
         }
 
+        fn clear_backstore(&self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.backstore_root) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(error = %err, path = %self.backstore_root.display(), "failed to remove interpose backstore");
+                }
+            }
+        }
+
         fn ensure_runtime_perms(&self) {
             self.fix_path_perms(&self.root);
+            self.fix_path_perms(&self.backstore_root);
         }
 
         fn fix_path_perms(&self, path: &Path) {
@@ -713,6 +727,10 @@ mod platform {
         cmd.arg(&runtime.socket_path)
             .arg("--lower-dir")
             .arg(repo_root)
+            .arg("--backstore-mode")
+            .arg("HostFs")
+            .arg("--backstore-root")
+            .arg(&runtime.backstore_root)
             .arg("--owner-uid")
             .arg(uid.to_string())
             .arg("--owner-gid")
@@ -734,11 +752,25 @@ mod platform {
         info!(
             repo = %repo_root.display(),
             socket = %runtime.socket_path.display(),
+            backstore = %runtime.backstore_root.display(),
             binary = %binary.display(),
             "spawning agentfs-daemon via supervisor",
         );
 
         cmd.spawn().map_err(|err| InterposeError::Spawn(err.to_string()))
+    }
+
+    fn unique_backstore_dir_name() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let counter = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        format!("backstore-{}-{nanos}-{counter}", std::process::id())
     }
 
     async fn update_status(
@@ -868,6 +900,8 @@ mod platform {
 set -euo pipefail
 socket="$1"
 lower_dir=""
+backstore_mode=""
+backstore_root=""
 shift
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -875,11 +909,27 @@ while [[ $# -gt 0 ]]; do
       lower_dir="$2"
       shift 2
       ;;
+    --backstore-mode)
+      backstore_mode="$2"
+      shift 2
+      ;;
+    --backstore-root)
+      backstore_root="$2"
+      shift 2
+      ;;
     *)
       shift
       ;;
   esac
 done
+if [[ "$backstore_mode" != "HostFs" ]]; then
+  echo "expected --backstore-mode HostFs, got '$backstore_mode'" >&2
+  exit 42
+fi
+if [[ -z "$backstore_root" || ! -d "$backstore_root" ]]; then
+  echo "expected --backstore-root to name an existing directory, got '$backstore_root'" >&2
+  exit 43
+fi
 mkdir -p "$(dirname "$socket")"
 touch "$socket"
 trap 'rm -f "$socket"; exit 0' SIGTERM SIGINT

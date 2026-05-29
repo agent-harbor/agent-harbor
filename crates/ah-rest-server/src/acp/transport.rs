@@ -4,7 +4,7 @@
 //! Transport layer for ACP (SDK-backed).
 //!
 //! WebSocket transport authenticates using the REST auth config (API key or JWT)
-//! passed via `?api_key=` query param or `Authorization` header, applies a
+//! passed via `Authorization` header, applies a
 //! connection-limit guard/idle timeout, and delegates JSON-RPC handling to the
 //! ACP runtime via the vendored SDK dispatcher. UDS and stdio transports reuse
 //! the same dispatcher with line-delimited JSON framing.
@@ -260,12 +260,17 @@ impl Side for HarborAgentSide {
 }
 
 /// Query params accepted by the WebSocket endpoint.
+///
+/// Credentials are intentionally not accepted here. Capability-bearing values
+/// in URLs are routinely captured by proxies, logs, browser history, and
+/// referrer headers; ACP handshakes must authenticate with headers instead.
 #[derive(Debug, Deserialize)]
-pub struct AcpQuery {
-    #[serde(rename = "api_key")]
-    pub api_key: Option<String>,
-    #[serde(rename = "token")]
-    pub bearer_token: Option<String>,
+pub struct AcpQuery {}
+
+#[derive(Debug, Default)]
+struct AcpCredentials {
+    api_key: Option<String>,
+    bearer_token: Option<String>,
 }
 
 pub fn router(state: AcpTransportState) -> Router {
@@ -522,7 +527,7 @@ async fn handle_uds_stream(
 
 async fn acp_connect(
     State(state): State<Arc<AcpTransportState>>,
-    Query(query): Query<AcpQuery>,
+    Query(_query): Query<AcpQuery>,
     ws: WebSocketUpgrade,
     headers: HeaderMap,
 ) -> impl IntoResponse {
@@ -539,7 +544,12 @@ async fn acp_connect(
     };
 
     // Authenticate
-    let claims = match authenticate(&state.auth, state.config.auth_policy, &query, &headers) {
+    let claims = match authenticate(
+        &state.auth,
+        state.config.auth_policy,
+        &AcpCredentials::default(),
+        &headers,
+    ) {
         Ok(claims) => claims,
         Err(err) => {
             drop(permit);
@@ -555,15 +565,11 @@ async fn acp_connect(
 fn authenticate(
     auth: &AuthConfig,
     policy: AcpAuthPolicy,
-    query: &AcpQuery,
+    credentials: &AcpCredentials,
     headers: &HeaderMap,
 ) -> Result<Option<Claims>, ServerError> {
     if matches!(policy, AcpAuthPolicy::Anonymous) {
         return Ok(None);
-    }
-    // Query bearer token takes precedence for test harness convenience
-    if let Some(token) = &query.bearer_token {
-        return auth.validate_jwt(token).map(Some);
     }
 
     // Prefer Authorization header
@@ -578,8 +584,11 @@ fn authenticate(
         }
     }
 
-    // Fallback to query param for convenience in tests
-    if let Some(key) = &query.api_key {
+    if let Some(token) = &credentials.bearer_token {
+        return auth.validate_jwt(token).map(Some);
+    }
+
+    if let Some(key) = &credentials.api_key {
         return auth.validate_api_key(key).map(|_| None);
     }
 
@@ -1122,7 +1131,7 @@ async fn handle_authenticate_with_raw(
 ) -> ServerResult<Value> {
     let req: AuthenticateLite = serde_json::from_value(raw.clone()).unwrap_or_default();
     let meta = req.meta.unwrap_or_default();
-    let query = AcpQuery {
+    let credentials = AcpCredentials {
         api_key: meta
             .get("apiKey")
             .or_else(|| raw.get("apiKey"))
@@ -1135,7 +1144,7 @@ async fn handle_authenticate_with_raw(
             .map(|s| s.to_string()),
     };
 
-    let claims = authenticate(&state.auth, state.config.auth_policy, &query, headers)?;
+    let claims = authenticate(&state.auth, state.config.auth_policy, &credentials, headers)?;
     ctx.auth_claims = claims.clone();
 
     Ok(json!({

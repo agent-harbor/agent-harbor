@@ -544,12 +544,13 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     // Connect to daemon for privileged operations. ZFS snapshot/clone needs
     // an actual privileged daemon (started via `sudo`), not the unprivileged
     // auto-spawn the overlay-test bootstrap creates for socket-only callers.
-    let daemon_client = DaemonClient::new();
-    if !acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities::privileged_agentfs_daemon_available() {
-        panic!(
-            "ah-fs-snapshots-daemon not running with privileges. Run 'just start-ah-fs-snapshots-daemon' to start it"
-        );
-    }
+    let daemon_socket = acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities::privileged_agentfs_daemon_socket_path()
+        .unwrap_or_else(|| {
+            panic!(
+                "ah-fs-snapshots-daemon not running with privileges. Run 'just start-ah-fs-snapshots-daemon' to start it"
+            )
+        });
+    let daemon_client = DaemonClient::with_socket_path(&daemon_socket);
 
     // Create snapshot using daemon
     let snapshot_name = format!("{}@{}", source_dataset, test_name);
@@ -656,12 +657,12 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
     // unprivileged auto-spawned daemon (dropped by the overlay-test bootstrap)
     // here, since Btrfs subvolume snapshot needs CAP_SYS_ADMIN which an
     // auto-spawned daemon cannot reach without passwordless `sudo`.
-    let daemon_client = DaemonClient::new();
-    if !acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities::privileged_agentfs_daemon_available() {
+    let Some(daemon_socket) = acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities::privileged_agentfs_daemon_socket_path() else {
         skip!(
             "ah-fs-snapshots-daemon not running with privileges - run 'just start-ah-fs-snapshots-daemon' to start it"
         );
-    }
+    };
+    let daemon_client = DaemonClient::with_socket_path(&daemon_socket);
 
     // Use the existing test_subvol as source (we have write permission)
     let source_file = btrfs_base.join("source.txt");

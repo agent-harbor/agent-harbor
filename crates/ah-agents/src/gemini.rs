@@ -249,9 +249,14 @@ impl GeminiAgent {
                         *auth = serde_json::json!({});
                     }
                     if let Some(auth_obj) = auth.as_object_mut() {
-                        auth_obj
-                            .entry("selectedType".to_string())
-                            .or_insert_with(|| serde_json::Value::String(auth_type.to_string()));
+                        let selected_type =
+                            auth_obj.get("selectedType").and_then(|value| value.as_str());
+                        if selected_type.is_none() || selected_type == Some("oauth-personal") {
+                            auth_obj.insert(
+                                "selectedType".to_string(),
+                                serde_json::Value::String(auth_type.to_string()),
+                            );
+                        }
                     }
                 }
             }
@@ -577,6 +582,10 @@ impl AgentExecutor for GeminiAgent {
             cmd.env("HOME", &config.home_dir);
         }
 
+        if !config.interactive {
+            cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+        }
+
         cmd.current_dir(&config.working_dir);
 
         // Set custom API server via GOOGLE_GEMINI_BASE_URL env var.
@@ -647,11 +656,9 @@ impl AgentExecutor for GeminiAgent {
         if let Some(prompt) = &config.prompt {
             if !prompt.is_empty() {
                 if config.interactive {
-                    cmd.arg("--prompt-interactive");
-                    cmd.arg(prompt);
+                    cmd.arg(format!("--prompt-interactive={prompt}"));
                 } else {
-                    cmd.arg("--prompt");
-                    cmd.arg(prompt);
+                    cmd.arg(format!("--prompt={prompt}"));
                 }
             }
         }
@@ -2057,15 +2064,71 @@ mod tests {
         let args_vec: Vec<String> =
             cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
 
-        assert!(args_vec.contains(&"--prompt".to_string()));
-        assert!(!args_vec.contains(&"--prompt-interactive".to_string()));
-        let prompt_flag = args_vec
-            .iter()
-            .position(|arg| arg == "--prompt")
-            .expect("--prompt flag should be present");
+        assert!(args_vec.contains(&"--prompt=test prompt".to_string()));
+        assert!(
+            !args_vec.iter().any(
+                |arg| arg == "--prompt-interactive" || arg.starts_with("--prompt-interactive=")
+            )
+        );
+    }
+
+    /// Verifies dash-prefixed prompts are passed as option values, not parsed as flags.
+    #[tokio::test]
+    async fn test_prepare_launch_keeps_dash_prefixed_prompt_as_prompt_value() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+        let prompt = "---\ntitle: Review Prompt\n---\nRun the review.";
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .working_dir(temp_dir.path())
+            .prompt(prompt)
+            .interactive(false);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args_vec: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+
+        assert!(
+            args_vec.iter().any(|arg| arg == &format!("--prompt={prompt}")),
+            "dash-prefixed prompt should be attached to --prompt=, got {args_vec:?}"
+        );
+        assert!(
+            !args_vec
+                .windows(2)
+                .any(|window| window[0] == "--prompt" && window[1].starts_with('-')),
+            "dash-prefixed prompts must not be passed as a separate option-looking argument: {args_vec:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_trusts_workspace_for_non_interactive_mode() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .working_dir(temp_dir.path())
+            .prompt("test prompt")
+            .interactive(false);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let envs: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| {
+                    (
+                        key.to_string_lossy().to_string(),
+                        value.to_string_lossy().to_string(),
+                    )
+                })
+            })
+            .collect();
+
         assert_eq!(
-            args_vec.get(prompt_flag + 1).map(String::as_str),
-            Some("test prompt")
+            envs.get("GEMINI_CLI_TRUST_WORKSPACE").map(String::as_str),
+            Some("true")
         );
     }
 
@@ -2084,16 +2147,8 @@ mod tests {
         let args_vec: Vec<String> =
             cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
 
-        assert!(args_vec.contains(&"--prompt-interactive".to_string()));
-        assert!(!args_vec.contains(&"--prompt".to_string()));
-        let prompt_flag = args_vec
-            .iter()
-            .position(|arg| arg == "--prompt-interactive")
-            .expect("--prompt-interactive flag should be present");
-        assert_eq!(
-            args_vec.get(prompt_flag + 1).map(String::as_str),
-            Some("test prompt")
-        );
+        assert!(args_vec.contains(&"--prompt-interactive=test prompt".to_string()));
+        assert!(!args_vec.iter().any(|arg| arg == "--prompt" || arg.starts_with("--prompt=")));
     }
 
     #[tokio::test]
@@ -2154,6 +2209,47 @@ mod tests {
         .unwrap();
 
         assert_eq!(settings["security"]["auth"]["selectedType"], "vertex-ai");
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_replaces_oauth_selection_when_api_key_is_available() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+        let gemini_dir = home_dir.join(".gemini");
+        tokio::fs::create_dir_all(&gemini_dir).await.unwrap();
+        tokio::fs::write(
+            gemini_dir.join("settings.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "security": {
+                    "auth": {
+                        "selectedType": "oauth-personal"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let _gemini_api_key_guard = EnvVarGuard::set("GEMINI_API_KEY", "test-key");
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .working_dir(temp_dir.path())
+            .copy_credentials(false);
+
+        let _cmd = agent.prepare_launch(config).await.unwrap();
+
+        let settings: serde_json::Value = serde_json::from_str(
+            &tokio::fs::read_to_string(gemini_dir.join("settings.json")).await.unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            settings["security"]["auth"]["selectedType"],
+            "gemini-api-key"
+        );
     }
 
     /// Verifies prepare_launch includes --allowed-mcp-server-names flag.

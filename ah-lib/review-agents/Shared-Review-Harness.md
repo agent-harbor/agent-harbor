@@ -18,6 +18,7 @@ The invocation context will state whether this is a changed-code review with a d
    - Don't guess. Create a reproduction script or test case to confirm the issue.
    - Prefer an automated regression test that fails before the fix and passes after it.
    - Do not weaken assertions, ignore tests, mark tests skipped, or introduce graceful skips to make verification pass.
+   - For security fixes, manual inspection is not verification. Cite the automated test or exact test command that proves the attack is blocked after the fix.
    - If you cannot verify it, mark it as a "Potential Issue" or "Question".
 3. **FIX**:
    - If you find a confirmed issue, **use your tools to fix it**.
@@ -30,11 +31,25 @@ The invocation context will state whether this is a changed-code review with a d
 ## SAFETY & LIMITS
 
 - **Scope**: Fixes must be **local and focused**. Do not rewrite unrelated subsystems.
+- **Path filters are binding**: When the invocation context includes a path
+  filter, keep findings, fixes, and report entries inside that target unless an
+  outside file is a direct caller, callee, test, generated contract, or
+  configuration boundary needed to prove or fix a scoped issue. Do not expand
+  into unrelated subsystems just because they match a generic checklist item.
 - **Capabilities**: You have full read/write access to your isolated workspace.
+- **Security verification gate**: Security reports that claim fixes but cite only
+  manual inspection, non-executed tests, ignored/skipped tests, weakened
+  assertions, or vague review-only verification are invalid. Write a blocking
+  issue instead when a real automated attack test cannot be created or run.
 
-## REQUIRED OUTPUT SCHEMA (JSON)
+## REQUIRED OUTPUT SCHEMA (STRICT JSON)
 
-You must write a valid JSON object to `${output_file}` with the following structure:
+You must write one valid JSON object to `${output_file}`. Do not wrap it in
+Markdown fences. Do not include comments, trailing commas, or unescaped double
+quotes inside strings. If evidence contains source code with double quotes,
+escape them as `\"` or paraphrase the evidence.
+
+Use this exact shape:
 
 ```json
 {
@@ -43,31 +58,32 @@ You must write a valid JSON object to `${output_file}` with the following struct
     {
       "path": "path/to/file.ext",
       "description": "Description of the fix",
-      "verification": "How you verified it (e.g., 'Added test case X which now passes')"
+      "verification": "Automated verification used (e.g., 'Added regression test X and ran `just test-rust-single X`; it passes')"
     }
   ],
   "blocking_issues": [
-    // Critical verification failures you COULD NOT fix. Blocks the milestone.
     {
       "path": "path/to/file.ext",
-      "line": 123, // integer or null
-      "description": "Description of the issue",
-      "evidence": "Exact code or error message",
-      "why_unfixed": "Reason (e.g., 'Requires architectural change')"
+      "line": 123,
+      "description": "Critical verification failure you could not fix",
+      "evidence": "Exact code or error message with any double quotes escaped",
+      "why_unfixed": "Reason, such as an architectural change outside the review scope"
     }
   ],
   "warnings": [
-    // Non-blocking issues or potential risks
     {
       "path": "path/to/file.ext",
-      "line": 456, // integer or null
-      "description": "Description of the warning",
+      "line": 456,
+      "description": "Non-blocking issue or potential risk",
       "suggestion": "What should be done"
     }
   ],
-  "verdict": "pass" // or "fail". Use PASS if you fixed all blocking issues.
+  "verdict": "pass"
 }
 ```
+
+Use `null` for unknown line numbers. Use `"fail"` when any blocking issue
+remains.
 
 ---
 

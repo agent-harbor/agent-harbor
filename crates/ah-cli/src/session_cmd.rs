@@ -349,7 +349,7 @@ pub async fn handle_session_command(
 ) -> Result<()> {
     match cmd {
         SessionCommands::List(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target
                 .rest_client()
                 .list_sessions(Some(&FilterQuery {
@@ -370,7 +370,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Show(args) | SessionCommands::Get(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target.rest_client().get_session(&args.session_id).await?;
             if json {
                 print_json(&response)
@@ -387,7 +387,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Prompt(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let prompt = read_prompt(args.message, args.message_file.as_ref())?;
             let response = target
                 .rest_client()
@@ -406,7 +406,7 @@ pub async fn handle_session_command(
         SessionCommands::Pause(args) => post_session_control(config, json, args, "pause").await,
         SessionCommands::Stop(args) => post_session_control(config, json, args, "stop").await,
         SessionCommands::Cancel(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response =
                 target.delete_empty_ok(&format!("/api/v1/sessions/{}", args.session_id)).await?;
             if json {
@@ -422,7 +422,7 @@ pub async fn handle_session_command(
                     args.session_id
                 );
             }
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target
                 .post_empty(&format!("/api/v1/sessions/{}/resume", args.session_id))
                 .await?;
@@ -433,7 +433,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Files(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target
                 .rest_client()
                 .list_session_files(
@@ -457,7 +457,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::File(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let raw = target
                 .get_raw(&session_file_content_path(
                     &args.session_id,
@@ -479,7 +479,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Diff(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             if let Some(path) = args.path {
                 let response = target
                     .rest_client()
@@ -507,7 +507,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Timeline(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target.rest_client().get_session_timeline(&args.session_id).await?;
             if json {
                 print_json(&response)
@@ -521,7 +521,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Snapshots(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target
                 .rest_client()
                 .list_session_fs_snapshots(
@@ -542,7 +542,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Snapshot(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target
                 .rest_client()
                 .create_session_fs_snapshot(
@@ -560,7 +560,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Moment(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target
                 .rest_client()
                 .create_session_moment(
@@ -579,7 +579,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Seek(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target
                 .rest_client()
                 .seek_session(
@@ -601,7 +601,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Branch(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target
                 .rest_client()
                 .branch_session(
@@ -621,7 +621,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::BranchFromSession(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target
                 .rest_client()
                 .branch_session_from_moment(
@@ -644,7 +644,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Branches(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target.rest_client().list_session_branches(&args.session_id).await?;
             if json {
                 print_json(&response)
@@ -656,7 +656,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Summarize(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target
                 .rest_client()
                 .summarize_session(
@@ -675,7 +675,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Recording(args) => {
-            let target = args.rest.client(config)?;
+            let target = args.rest.client_or_local_daemon(config)?;
             let response = target
                 .rest_client()
                 .download_session_recording(
@@ -735,7 +735,7 @@ async fn fetch_session_logs(
     tail: Option<u32>,
     since: Option<DateTime<Utc>>,
 ) -> Result<SessionLogsResponse> {
-    let target = args.rest.client(config)?;
+    let target = args.rest.client_or_local_daemon(config)?;
     let query = if tail.is_some() || since.is_some() {
         Some(ah_rest_api_contract::LogQuery {
             tail,
@@ -795,7 +795,7 @@ async fn post_session_control(
     args: SessionControlArgs,
     operation: &str,
 ) -> Result<()> {
-    let target = args.rest.client(config)?;
+    let target = args.rest.client_or_local_daemon(config)?;
     let path = format!("/api/v1/sessions/{}/{}", args.session_id, operation);
     let response = if let Some(reason) = args.reason {
         target

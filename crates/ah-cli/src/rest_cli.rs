@@ -49,6 +49,12 @@ impl RestTargetArgs {
     pub fn client(&self, config: &Config) -> Result<RestTarget> {
         RestTarget::from_args(self, config)
     }
+
+    /// Resolve an explicit REST target, or fall back to an already-running
+    /// local daemon without spawning one.
+    pub fn client_or_local_daemon(&self, config: &Config) -> Result<RestTarget> {
+        RestTarget::from_args_or_local_daemon(self, config)
+    }
 }
 
 impl RestTarget {
@@ -57,9 +63,21 @@ impl RestTarget {
             bail!("cannot specify both --api-key and --bearer-token");
         }
 
-        let base_url = resolve_base_url(args, config)?;
-        let auth = resolve_auth(args);
-        let client = RestClient::from_url(&base_url, auth.clone())
+        let base_url = resolve_base_url(args, config, false)?;
+        Self::from_base_url(&base_url, resolve_auth(args))
+    }
+
+    pub fn from_args_or_local_daemon(args: &RestTargetArgs, config: &Config) -> Result<Self> {
+        if args.api_key.is_some() && args.bearer_token.is_some() {
+            bail!("cannot specify both --api-key and --bearer-token");
+        }
+
+        let base_url = resolve_base_url(args, config, true)?;
+        Self::from_base_url(&base_url, resolve_auth(args))
+    }
+
+    fn from_base_url(base_url: &str, auth: AuthConfig) -> Result<Self> {
+        let client = RestClient::from_url(base_url, auth.clone())
             .with_context(|| format!("invalid REST base URL: {base_url}"))?;
         let base_url = client.base_url().clone();
         let http = reqwest::Client::builder()
@@ -233,7 +251,11 @@ pub fn encode_path_segment_path(path: &str) -> String {
     encoded
 }
 
-fn resolve_base_url(args: &RestTargetArgs, config: &Config) -> Result<String> {
+fn resolve_base_url(
+    args: &RestTargetArgs,
+    config: &Config,
+    allow_local_daemon: bool,
+) -> Result<String> {
     let configured = args
         .remote_server
         .clone()
@@ -242,12 +264,20 @@ fn resolve_base_url(args: &RestTargetArgs, config: &Config) -> Result<String> {
         .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
         .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.is_empty()));
 
-    let Some(base) = configured else {
-        bail!(
-            "REST command requires --remote-server, AH_REMOTE_SERVER, AH_REST_BASE_URL, or configured remote-server"
-        );
-    };
+    if let Some(base) = configured {
+        return validate_http_base_url(base);
+    }
 
+    if allow_local_daemon {
+        return discover_local_daemon_rest_base_url();
+    }
+
+    bail!(
+        "REST command requires --remote-server, AH_REMOTE_SERVER, AH_REST_BASE_URL, or configured remote-server"
+    );
+}
+
+fn validate_http_base_url(base: String) -> Result<String> {
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         bail!(
             "remote server names are not wired in this checkout; provide a raw http(s) URL instead of '{base}'"
@@ -255,6 +285,52 @@ fn resolve_base_url(args: &RestTargetArgs, config: &Config) -> Result<String> {
     }
 
     Ok(base)
+}
+
+fn discover_local_daemon_rest_base_url() -> Result<String> {
+    let pid_file_path = crate::daemon::resolve_pid_file_path(None);
+    let Some(pid_file) = crate::daemon::read_pid_file_opt(&pid_file_path)? else {
+        bail!(
+            "no REST target configured and no running local daemon found; \
+             expected PID file at {}. Start a daemon-producing command such as \
+             `ah webui` or an `ah <agent>` launcher first, or pass --remote-server.",
+            pid_file_path.display()
+        );
+    };
+
+    if !crate::daemon::is_pid_alive(pid_file.pid) {
+        bail!(
+            "no REST target configured and local daemon PID file {} points to non-running pid {}; \
+             `ah session` observes running daemons but does not start one",
+            pid_file_path.display(),
+            pid_file.pid
+        );
+    }
+
+    let Some(rest) = pid_file.rest else {
+        bail!(
+            "no REST target configured and local daemon PID file {} does not advertise a REST endpoint; \
+             was the daemon started with --no-rest?",
+            pid_file_path.display()
+        );
+    };
+
+    if rest.host.trim().is_empty() || rest.port == 0 {
+        bail!(
+            "local daemon PID file {} advertises an invalid REST endpoint: host='{}' port={}",
+            pid_file_path.display(),
+            rest.host,
+            rest.port
+        );
+    }
+
+    let host = rest.host.trim();
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    Ok(format!("http://{host}:{}", rest.port))
 }
 
 fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
