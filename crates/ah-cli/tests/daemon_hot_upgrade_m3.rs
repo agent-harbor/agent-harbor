@@ -18,7 +18,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ah_activation_store::{ActivationStore, LiveReference, VersionId};
@@ -36,7 +35,6 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 const PORTABLE_UNIX_SOCKET_PATH_LIMIT: usize = 100;
-static NEXT_M3_ENV_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 struct M3Env {
