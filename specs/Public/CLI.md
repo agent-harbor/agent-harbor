@@ -4529,6 +4529,17 @@ COMMANDS
       Use it for interrupted or killed review runs, or after a run kept
       workspaces/windows for debugging with --keep-workspaces.
 
+  cleanup-orphans [--root <DIR>] [--dry-run]
+      Sweep abandoned reviewer worktrees and branches left behind by previous
+      review runs. Walks every direct child of <DIR> (default:
+      <repo-root>/target/ah-review/) looking for parallel-reviewers.json
+      manifests and runs the same cleanup path as `ah review cleanup` for
+      each. After that, scans `git worktree list` for any worktree whose
+      branch starts with `ah-review-` and removes it with
+      `git worktree remove --force` followed by `git branch -D`. Use this
+      after killed or crashed `ah review` runs leave orphans on disk. Do not
+      run while a concurrent `ah review` invocation is in progress.
+
 OPTIONS
   --reviewers <LIST>      Comma-separated reviewer types to run (default: all
                            non-conditional reviewers)
@@ -4646,6 +4657,10 @@ EXAMPLES
 
   # Clean up workspaces from an interrupted review run
   ah review cleanup target/ah-review/<RUN_ID>
+
+  # Sweep all abandoned reviewer worktrees and branches under the default root
+  ah review cleanup-orphans
+  ah review cleanup-orphans --dry-run
 
   # Inspect generated prompts and launcher commands without running agents
   ah review codebase --security --focus "process execution boundaries" --dry-run --print-prompts

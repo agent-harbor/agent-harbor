@@ -83,6 +83,8 @@ pub enum ReviewCommand {
     Codebase(ReviewCodebaseArgs),
     /// Clean up reviewer workspaces recorded in a review run manifest.
     Cleanup(ReviewCleanupArgs),
+    /// Sweep abandoned reviewer worktrees and branches from previous runs.
+    CleanupOrphans(ReviewCleanupOrphansArgs),
 }
 
 /// Review a git diff, commit, branch, or revision range.
@@ -121,6 +123,23 @@ pub struct ReviewCleanupArgs {
     /// Review run directory containing `parallel-reviewers.json`.
     #[arg(value_name = "RUN_DIR")]
     pub run_dir: PathBuf,
+
+    /// Print cleanup actions without running them.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Sweep abandoned reviewer worktrees and branches from previous review runs.
+#[derive(Args, Clone, Debug)]
+pub struct ReviewCleanupOrphansArgs {
+    /// Directory containing review run manifests to sweep.
+    ///
+    /// Defaults to `<repo-root>/target/ah-review/`. Each direct child that
+    /// contains a `parallel-reviewers.json` manifest is treated as a candidate
+    /// review run and its recorded workspaces are cleaned up using the same
+    /// path as `ah review cleanup`.
+    #[arg(long, value_name = "DIR")]
+    pub root: Option<PathBuf>,
 
     /// Print cleanup actions without running them.
     #[arg(long)]
@@ -314,6 +333,7 @@ impl ReviewArgs {
     pub async fn run(self, ah_lib: &AhLib) -> anyhow::Result<()> {
         match self.command {
             ReviewCommand::Cleanup(args) => cleanup_review_run(args).await,
+            ReviewCommand::CleanupOrphans(args) => cleanup_review_orphans(args).await,
             command => {
                 let invocation = ReviewInvocation::from(command);
                 invocation.run(ah_lib).await
@@ -790,6 +810,9 @@ impl From<ReviewCommand> for ReviewInvocation {
                 common: args.common,
             },
             ReviewCommand::Cleanup(_) => unreachable!("cleanup is handled before ReviewInvocation"),
+            ReviewCommand::CleanupOrphans(_) => {
+                unreachable!("cleanup-orphans is handled before ReviewInvocation")
+            }
         }
     }
 }
@@ -1762,6 +1785,438 @@ async fn cleanup_review_run(args: ReviewCleanupArgs) -> anyhow::Result<()> {
         })?;
 
     cleanup_review_run_resources(&targets, &repo_root, &args.run_dir, false, args.dry_run).await
+}
+
+/// Sweep abandoned reviewer worktrees and branches from previous review runs.
+///
+/// This runs a two-phase sweep:
+///
+/// 1. For every direct child of `--root` that holds a `parallel-reviewers.json`
+///    manifest, call the same cleanup path as `ah review cleanup <RUN_DIR>`.
+///    Errors from individual manifests are collected and reported but do not
+///    abort the sweep — a single broken manifest must not block cleanup of
+///    every other orphan.
+/// 2. Re-scan `git worktree list` for any worktree whose branch is prefixed
+///    with `ah-review-` and is NOT referenced by any manifest we just
+///    processed. These are runs whose manifest is missing, was never written,
+///    or whose `ah agent workspace cleanup` failed in phase 1 (for example
+///    because the original snapshot daemon is no longer reachable). For each
+///    such worktree we force-remove the worktree and delete the branch.
+///
+/// The two-phase design exists because the manifest-driven path is the
+/// canonical cleanup contract (it knows the snapshot provider, cleanup token,
+/// and the exact filesystem layout), but historically — and any time an
+/// `ah review` run is killed before it writes `parallel-reviewers.json` —
+/// worktrees and branches survive on disk without a manifest. Phase 2 is the
+/// belt-and-braces sweep for those orphans; it intentionally only touches
+/// worktrees whose branch starts with `ah-review-` so it never disturbs
+/// unrelated checkouts.
+async fn cleanup_review_orphans(args: ReviewCleanupOrphansArgs) -> anyhow::Result<()> {
+    let repo_root = git_repo_root()?;
+    let root = args.root.unwrap_or_else(|| repo_root.join("target").join("ah-review"));
+    cleanup_review_orphans_with_root(&root, &repo_root, args.dry_run).await
+}
+
+async fn cleanup_review_orphans_with_root(
+    root: &Path,
+    repo_root: &Path,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    if !root.exists() {
+        println!(
+            "No review root to sweep: {} does not exist.",
+            root.display()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "Sweeping orphan reviewer workspaces under {}{}",
+        root.display(),
+        if dry_run { " (dry-run)" } else { "" }
+    );
+
+    // Phase 1: process every manifest under `root`.
+    //
+    // `manifest_errors` collects hard manifest-level failures (unreadable
+    // file, invalid JSON). Those are always surfaced because the user needs
+    // to know their manifest is corrupted — phase 2 cannot recover the
+    // information that was lost.
+    //
+    // `cleanup_errors` collects downstream failures from
+    // `cleanup_review_run_resources` (e.g. `git branch -D` rejecting a
+    // checked-out branch). These are commonly recovered by phase 2, so we
+    // do not bail on them when the post-sweep state ends up clean.
+    let mut manifest_errors: Vec<String> = Vec::new();
+    let mut cleanup_errors: Vec<String> = Vec::new();
+
+    let entries = fs::read_dir(root)
+        .with_context(|| format!("failed to list review root {}", root.display()))?;
+    let mut run_dirs: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() && path.join("parallel-reviewers.json").is_file() {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .collect();
+    run_dirs.sort();
+
+    for run_dir in &run_dirs {
+        let manifest_path = run_dir.join("parallel-reviewers.json");
+        let content = match fs::read_to_string(&manifest_path) {
+            Ok(content) => content,
+            Err(err) => {
+                manifest_errors.push(format!("failed to read {}: {err}", manifest_path.display()));
+                continue;
+            }
+        };
+        let targets: Vec<ReviewWorkspaceCleanupTarget> = match serde_json::from_str(&content) {
+            Ok(targets) => targets,
+            Err(err) => {
+                manifest_errors.push(format!(
+                    "failed to parse {}: {err}",
+                    manifest_path.display()
+                ));
+                continue;
+            }
+        };
+
+        println!(
+            "Cleaning manifest {} ({} target(s))",
+            manifest_path.display(),
+            targets.len()
+        );
+        if let Err(err) =
+            cleanup_review_run_resources(&targets, repo_root, run_dir, false, dry_run).await
+        {
+            cleanup_errors.push(format!("{}: {err:#}", manifest_path.display()));
+        }
+    }
+
+    // Phase 2: belt-and-braces sweep of every `ah-review-*` worktree AND
+    // bare branch still on disk. After phase 1 ran the manifest-driven
+    // cleanup for every manifest under `root`, anything still bearing the
+    // `ah-review-` prefix is either: (a) a manifest target whose phase-1
+    // teardown failed (e.g. snapshot daemon unreachable), (b) a worktree
+    // whose manifest was never written or has since been deleted, or (c)
+    // a branch left dangling by a prior cleanup that removed the worktree
+    // but failed to delete the branch. All three are orphans for our
+    // purposes; the sweep removes them with `git worktree remove --force`
+    // followed by `git branch -D`. See the comment above
+    // `cleanup_review_orphans` for the rationale.
+    let worktrees = list_review_orphan_worktrees(repo_root).await?;
+
+    let mut phase2_errors: Vec<String> = Vec::new();
+    for entry in &worktrees {
+        if dry_run {
+            println!(
+                "Would remove orphan reviewer worktree {} (branch {})",
+                entry.path.display(),
+                entry.branch
+            );
+            continue;
+        }
+        println!(
+            "Removing orphan reviewer worktree {} (branch {})",
+            entry.path.display(),
+            entry.branch
+        );
+        if let Err(err) = remove_review_worktree_and_branch(repo_root, entry).await {
+            phase2_errors.push(format!("{}: {err:#}", entry.path.display()));
+        }
+    }
+
+    // Bare-branch sweep: branches with the `ah-review-` prefix whose worktree
+    // is already gone (or never existed). These accumulate when a prior run's
+    // worktree-remove succeeded but the branch-delete failed, or when a phase
+    // 1 cleanup left behind a stranded branch.
+    let bare_branches = list_review_orphan_bare_branches(repo_root).await?;
+    for branch in &bare_branches {
+        if dry_run {
+            println!("Would delete bare orphan review branch {branch}");
+            continue;
+        }
+        println!("Deleting bare orphan review branch {branch}");
+        if let Err(err) = delete_review_branch(repo_root, branch).await {
+            phase2_errors.push(format!("branch {branch}: {err:#}"));
+        }
+    }
+
+    if dry_run {
+        // No actual mutations to verify; phase-1/phase-2 errors at this
+        // point would all be "would-fail" projections that haven't been
+        // re-validated. Surface unreadable/unparsable manifests but stay
+        // quiet about would-be cleanup errors.
+        if !manifest_errors.is_empty() {
+            anyhow::bail!(
+                "review orphan dry-run surfaced {} manifest issue(s):\n{}",
+                manifest_errors.len(),
+                manifest_errors.join("\n")
+            );
+        }
+        println!(
+            "Orphan sweep dry-run finished. Saw {} manifest(s); {} phase-2 worktree(s).",
+            run_dirs.len(),
+            worktrees.len()
+        );
+        return Ok(());
+    }
+
+    // Recompute the post-sweep state. Cleanup errors in phase 1 commonly
+    // resolve themselves once phase 2 runs (e.g. `git branch -D` rejecting a
+    // branch that is still checked out in a worktree that phase 2 removes).
+    // We always surface manifest-level errors (unreadable/unparsable JSON)
+    // because no later phase can recover them.
+    let residual_worktrees = list_review_orphan_worktrees(repo_root).await?;
+    let residual_branches = list_review_branches(repo_root).await?;
+
+    let has_residue = !residual_worktrees.is_empty() || !residual_branches.is_empty();
+    if !manifest_errors.is_empty() || has_residue {
+        let mut combined = manifest_errors;
+        if has_residue {
+            combined.extend(cleanup_errors);
+            combined.extend(phase2_errors);
+            for entry in &residual_worktrees {
+                combined.push(format!(
+                    "residual worktree: {} (branch {})",
+                    entry.path.display(),
+                    entry.branch
+                ));
+            }
+            for branch in &residual_branches {
+                combined.push(format!("residual branch: {branch}"));
+            }
+        }
+        anyhow::bail!(
+            "review orphan cleanup completed with {} issue(s):\n{}",
+            combined.len(),
+            combined.join("\n")
+        );
+    }
+
+    println!(
+        "Orphan sweep finished. Processed {} manifest(s); removed {} worktree(s) in phase 2.",
+        run_dirs.len(),
+        worktrees.len()
+    );
+    if !cleanup_errors.is_empty() || !phase2_errors.is_empty() {
+        println!(
+            "Note: {} non-fatal cleanup error(s) and {} phase-2 error(s) were recovered.",
+            cleanup_errors.len(),
+            phase2_errors.len()
+        );
+    }
+    Ok(())
+}
+
+/// List branches prefixed with `ah-review-` that are NOT currently checked
+/// out in any worktree. After phase 2 has removed the orphan worktrees, any
+/// such surviving branches are bare leftovers from an earlier failed cleanup.
+async fn list_review_orphan_bare_branches(repo_root: &Path) -> anyhow::Result<Vec<String>> {
+    let worktree_output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .await
+        .context("failed to run git worktree list --porcelain")?;
+    if !worktree_output.status.success() {
+        anyhow::bail!(
+            "git worktree list failed: {}",
+            String::from_utf8_lossy(&worktree_output.stderr).trim()
+        );
+    }
+    let mut active_branches: BTreeSet<String> = BTreeSet::new();
+    for line in String::from_utf8_lossy(&worktree_output.stdout).lines() {
+        if let Some(rest) = line.strip_prefix("branch ") {
+            active_branches.insert(rest.trim_start_matches("refs/heads/").to_string());
+        }
+    }
+
+    let branches = list_review_branches(repo_root).await?;
+    Ok(branches
+        .into_iter()
+        .filter(|branch| !active_branches.contains(branch))
+        .collect())
+}
+
+async fn delete_review_branch(repo_root: &Path, branch: &str) -> anyhow::Result<()> {
+    let exists = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["show-ref", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}"))
+        .status()
+        .await
+        .with_context(|| format!("failed to check review branch {branch}"))?;
+    if !exists.success() {
+        return Ok(());
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["branch", "-D", branch])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .with_context(|| format!("failed to delete review branch {branch}"))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git branch -D failed for {branch}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+async fn list_review_branches(repo_root: &Path) -> anyhow::Result<Vec<String>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["branch", "--format=%(refname:short)"])
+        .output()
+        .await
+        .context("failed to list git branches")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git branch failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| line.starts_with("ah-review-"))
+        .collect())
+}
+
+#[derive(Clone, Debug)]
+struct ReviewOrphanWorktree {
+    path: PathBuf,
+    branch: String,
+}
+
+/// List every git worktree whose branch starts with `ah-review-`. Used by
+/// phase 2 of the orphan sweep — after phase 1 has driven the per-manifest
+/// cleanup, anything still listed here is an orphan to be torn down. The
+/// function intentionally has no filter parameter: phase 2 must catch
+/// worktrees whose manifest is missing as well as worktrees whose manifest
+/// just failed phase-1 teardown.
+async fn list_review_orphan_worktrees(
+    repo_root: &Path,
+) -> anyhow::Result<Vec<ReviewOrphanWorktree>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .await
+        .context("failed to run git worktree list --porcelain")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git worktree list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut current_path: Option<PathBuf> = None;
+    let mut current_branch: Option<String> = None;
+    let mut orphans = Vec::new();
+
+    let mut commit_entry = |path: &mut Option<PathBuf>, branch: &mut Option<String>| {
+        if let (Some(path), Some(branch)) = (path.take(), branch.take()) {
+            if branch.starts_with("ah-review-") {
+                orphans.push(ReviewOrphanWorktree { path, branch });
+            }
+        } else {
+            // Entries without a branch (detached HEAD) are ignored.
+            *path = None;
+            *branch = None;
+        }
+    };
+
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            commit_entry(&mut current_path, &mut current_branch);
+            current_path = Some(PathBuf::from(rest));
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            current_branch = Some(rest.trim_start_matches("refs/heads/").to_string());
+        } else if line.is_empty() {
+            commit_entry(&mut current_path, &mut current_branch);
+        }
+    }
+    commit_entry(&mut current_path, &mut current_branch);
+
+    Ok(orphans)
+}
+
+async fn remove_review_worktree_and_branch(
+    repo_root: &Path,
+    entry: &ReviewOrphanWorktree,
+) -> anyhow::Result<()> {
+    let remove = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["worktree", "remove", "--force"])
+        .arg(&entry.path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .with_context(|| {
+            format!(
+                "failed to run git worktree remove for {}",
+                entry.path.display()
+            )
+        })?;
+    if !remove.status.success() {
+        let stderr = String::from_utf8_lossy(&remove.stderr);
+        // If git no longer recognises the worktree, fall through to branch
+        // deletion — the worktree directory may already be gone.
+        if !stderr.contains("is not a working tree") && !stderr.contains("No such file") {
+            anyhow::bail!(
+                "git worktree remove failed for {}: {}",
+                entry.path.display(),
+                stderr.trim()
+            );
+        }
+    }
+
+    let exists = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["show-ref", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{}", entry.branch))
+        .status()
+        .await
+        .with_context(|| format!("failed to check review branch {}", entry.branch))?;
+    if !exists.success() {
+        return Ok(());
+    }
+
+    let delete = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["branch", "-D", &entry.branch])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .with_context(|| format!("failed to delete review branch {}", entry.branch))?;
+    if !delete.status.success() {
+        anyhow::bail!(
+            "git branch -D failed for {}: {}",
+            entry.branch,
+            String::from_utf8_lossy(&delete.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 async fn cleanup_review_run_resources(
@@ -3218,6 +3673,319 @@ mod tests {
 
         validate_review_report("security-access-control", &report)
             .expect("automated verification should pass");
+    }
+
+    /// Helper for cleanup-orphan tests: run a git command in `dir`, panic on
+    /// failure with rich diagnostics.
+    fn run_git_sync(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} in {} failed\nstdout:\n{}\nstderr:\n{}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_orphan_repo(repo: &Path) {
+        fs::create_dir_all(repo).expect("repo dir");
+        run_git_sync(repo, &["init", "-q", "-b", "main"]);
+        run_git_sync(
+            repo,
+            &["config", "user.email", "review-orphans@example.invalid"],
+        );
+        run_git_sync(repo, &["config", "user.name", "Review Orphans"]);
+        fs::write(repo.join("tracked.txt"), "committed\n").expect("write tracked file");
+        run_git_sync(repo, &["add", "tracked.txt"]);
+        run_git_sync(repo, &["commit", "-qm", "initial"]);
+    }
+
+    /// Provision a synthetic review run dir: create one worktree per reviewer
+    /// with branch `ah-review-<reviewer>-<id>`, then write a
+    /// `parallel-reviewers.json` manifest that points at those worktrees.
+    fn provision_orphan_run(
+        root: &Path,
+        repo: &Path,
+        run_id: &str,
+        reviewers: &[&str],
+    ) -> (PathBuf, Vec<PathBuf>, Vec<String>) {
+        let run_dir = root.join(run_id);
+        fs::create_dir_all(&run_dir).expect("run dir");
+
+        let mut worktrees = Vec::new();
+        let mut branches = Vec::new();
+        let mut manifest_entries = Vec::new();
+        for (idx, reviewer) in reviewers.iter().enumerate() {
+            let branch = format!("ah-review-{}-{}-{}", reviewer, run_id, idx);
+            let worktree = root.join(format!("worktrees/{run_id}-{reviewer}-{idx}"));
+            fs::create_dir_all(worktree.parent().expect("parent")).expect("worktree parent");
+
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(repo)
+                .args(["worktree", "add", "-b", &branch])
+                .arg(&worktree)
+                .arg("HEAD");
+            let output = cmd.output().expect("git worktree add");
+            assert!(
+                output.status.success(),
+                "git worktree add failed\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            worktrees.push(worktree.clone());
+            branches.push(branch.clone());
+            manifest_entries.push(serde_json::json!({
+                "reviewer": reviewer,
+                "workspace": worktree,
+                // No cleanup_token: the agent workspace cleanup helper would
+                // call a snapshot daemon that doesn't exist in this test. The
+                // two-phase sweep removes the worktree in phase 2 instead.
+                "cleanupToken": null,
+                "workingCopy": "worktree",
+                "provider": "git",
+                "taskBranch": branch,
+                "promptFile": run_dir.join(format!("{reviewer}.prompt.md")),
+                "promptArchiveFile": run_dir.join(format!("{reviewer}.prompt.md")),
+                "reportFile": run_dir.join(format!("{reviewer}.json")),
+                "reportArchiveFile": run_dir.join(format!("{reviewer}.json")),
+                "statusFile": run_dir.join(format!("{reviewer}.status")),
+            }));
+        }
+
+        let manifest = serde_json::to_string_pretty(&manifest_entries).expect("manifest");
+        fs::write(run_dir.join("parallel-reviewers.json"), manifest).expect("write manifest");
+
+        (run_dir, worktrees, branches)
+    }
+
+    fn list_branches(repo: &Path) -> Vec<String> {
+        let output = std::process::Command::new("git")
+            .args(["branch", "--format=%(refname:short)"])
+            .current_dir(repo)
+            .output()
+            .expect("git branch");
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cleanup_orphans_removes_worktrees_and_branches_for_each_manifest() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        init_orphan_repo(&repo);
+
+        let root = temp.path().join("review-root");
+        fs::create_dir_all(&root).expect("review root");
+
+        let (_run1, run1_worktrees, run1_branches) =
+            provision_orphan_run(&root, &repo, "run-a", &["security", "architecture"]);
+        let (_run2, run2_worktrees, run2_branches) =
+            provision_orphan_run(&root, &repo, "run-b", &["goal-adherence"]);
+
+        for path in run1_worktrees.iter().chain(run2_worktrees.iter()) {
+            assert!(
+                path.exists(),
+                "worktree {} should exist pre-sweep",
+                path.display()
+            );
+        }
+        let branches_before = list_branches(&repo);
+        for branch in run1_branches.iter().chain(run2_branches.iter()) {
+            assert!(
+                branches_before.contains(branch),
+                "branch {branch} should exist pre-sweep; have {branches_before:?}"
+            );
+        }
+
+        cleanup_review_orphans_with_root(&root, &repo, false)
+            .await
+            .expect("cleanup-orphans should succeed");
+
+        for path in run1_worktrees.iter().chain(run2_worktrees.iter()) {
+            assert!(
+                !path.exists(),
+                "worktree {} should be removed post-sweep",
+                path.display()
+            );
+        }
+
+        let branches_after = list_branches(&repo);
+        for branch in run1_branches.iter().chain(run2_branches.iter()) {
+            assert!(
+                !branches_after.contains(branch),
+                "branch {branch} should be deleted post-sweep; have {branches_after:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_orphans_dry_run_does_not_touch_anything() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        init_orphan_repo(&repo);
+
+        let root = temp.path().join("review-root");
+        fs::create_dir_all(&root).expect("review root");
+
+        let (_run, worktrees, branches) =
+            provision_orphan_run(&root, &repo, "run-dry", &["security"]);
+
+        cleanup_review_orphans_with_root(&root, &repo, true)
+            .await
+            .expect("cleanup-orphans --dry-run should succeed");
+
+        for path in &worktrees {
+            assert!(
+                path.exists(),
+                "worktree {} should be untouched in dry-run",
+                path.display()
+            );
+        }
+        let branches_after = list_branches(&repo);
+        for branch in &branches {
+            assert!(
+                branches_after.contains(branch),
+                "branch {branch} should be untouched in dry-run; have {branches_after:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_orphans_sweeps_worktrees_without_manifest() {
+        // Phase-2 coverage: a worktree on an `ah-review-*` branch exists, but
+        // no manifest under `root` references it. The sweep must still remove
+        // it.
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        init_orphan_repo(&repo);
+
+        let root = temp.path().join("review-root");
+        fs::create_dir_all(&root).expect("review root");
+
+        let orphan = root.join("phase2-orphan");
+        run_git_sync(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "ah-review-security-no-manifest",
+                orphan.to_str().expect("utf8 path"),
+                "HEAD",
+            ],
+        );
+        assert!(orphan.exists());
+
+        cleanup_review_orphans_with_root(&root, &repo, false)
+            .await
+            .expect("phase-2 sweep should succeed");
+
+        assert!(!orphan.exists(), "phase-2 orphan worktree should be gone");
+        let branches_after = list_branches(&repo);
+        assert!(
+            !branches_after.contains(&"ah-review-security-no-manifest".to_string()),
+            "phase-2 orphan branch should be deleted; have {branches_after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_orphans_phase1_failure_does_not_block_phase2() {
+        // Manifest A has a worktree whose path is correct, but the manifest is
+        // for a different (still-managed) worktree set; manifest B is broken
+        // JSON. The sweep should still remove an unrelated phase-2 orphan.
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        init_orphan_repo(&repo);
+
+        let root = temp.path().join("review-root");
+        fs::create_dir_all(&root).expect("review root");
+
+        // Broken manifest: invalid JSON.
+        let broken_dir = root.join("broken");
+        fs::create_dir_all(&broken_dir).expect("broken dir");
+        fs::write(broken_dir.join("parallel-reviewers.json"), "{not json}")
+            .expect("write broken manifest");
+
+        // Phase-2 orphan with no manifest.
+        let orphan = root.join("orphan-worktree");
+        run_git_sync(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "ah-review-architecture-stranded",
+                orphan.to_str().expect("utf8 path"),
+                "HEAD",
+            ],
+        );
+
+        let err = cleanup_review_orphans_with_root(&root, &repo, false)
+            .await
+            .expect_err("broken manifest should surface as error");
+        let message = err.to_string();
+        assert!(
+            message.contains("broken/parallel-reviewers.json"),
+            "error should mention broken manifest, got: {message}"
+        );
+
+        // Phase 2 must still have run.
+        assert!(
+            !orphan.exists(),
+            "phase-2 orphan should be removed even when phase 1 has errors"
+        );
+        let branches_after = list_branches(&repo);
+        assert!(
+            !branches_after.contains(&"ah-review-architecture-stranded".to_string()),
+            "phase-2 branch should be deleted; have {branches_after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_orphans_skips_unrelated_branches() {
+        // A worktree on a branch NOT prefixed with `ah-review-` must never be
+        // touched, even if it lives under the review root.
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        init_orphan_repo(&repo);
+
+        let root = temp.path().join("review-root");
+        fs::create_dir_all(&root).expect("review root");
+
+        let unrelated = root.join("feature-branch-worktree");
+        run_git_sync(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/important-work",
+                unrelated.to_str().expect("utf8 path"),
+                "HEAD",
+            ],
+        );
+
+        cleanup_review_orphans_with_root(&root, &repo, false)
+            .await
+            .expect("sweep over empty root should succeed");
+
+        assert!(unrelated.exists(), "unrelated worktree must not be removed");
+        let branches_after = list_branches(&repo);
+        assert!(
+            branches_after.contains(&"feature/important-work".to_string()),
+            "unrelated branch must not be deleted; have {branches_after:?}"
+        );
     }
 
     #[test]
