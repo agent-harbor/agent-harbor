@@ -7176,12 +7176,12 @@ impl FsCore {
         };
 
         // Permission check for read access
-        if self.config.security.enforce_posix_permissions && node_id.is_some() {
+        if let (true, Some(node_id)) = (self.config.security.enforce_posix_permissions, node_id) {
             let Some(user) = self.user_for_process(pid) else {
                 return Err(FsError::AccessDenied);
             };
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&node_id.expect("checked above")).ok_or(FsError::NotFound)?;
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
             let allow = self.allowed_for_user(node, &user, true, false, false);
             self.log_permission_event(
                 "opendir",
