@@ -817,6 +817,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "test-incus-native-linux-deb-upgrade:",
             "run-incus-deb-upgrade-test.sh",
             "test-incus-native-linux-deb-rollback-upgrade:",
+            "test-incus-native-linux-deb-post-takeover-rollback-upgrade:",
             "run-incus-deb-rollback-upgrade-test.sh",
         ],
         &log,
@@ -901,7 +902,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         &incus_deb_rollback_design,
         &[
             "second real Incus package-manager workload proof",
-            "before-adoption activation fault only",
+            "`before-adoption`",
+            "`after-successor-before-publication`",
             "real version N and N+1 `.deb` packages",
             "`agent-harbor-fs`",
             "`agent-harbor-cli`",
@@ -920,19 +922,26 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "disposable Incus clone",
             "AH_DEB_ROLLBACK_UPGRADE_FAULT_MODE=before-adoption",
             "`AH_DAEMON_UPGRADE_FAULT=before-adoption`",
+            "AH_INCUS_DEB_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication",
+            "AH_DEB_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication",
+            "`AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`",
+            "after the successor N+1 daemon takes",
+            "restored to N from a new process",
             "`dpkg --configure -a`",
             "post-failure runner that still resolves to N",
             "new runner resolves to N+1",
             "deletes the disposable clone before success",
             "target/test-logs/incus-native-linux-deb-rollback-upgrade/<run-id>/",
+            "target/test-logs/incus-native-linux-deb-post-takeover-rollback-upgrade/<run-id>/",
             "`rollback_fault_mode=before-adoption`",
+            "`post_takeover_fault_restored_daemon_from_new_n_process=true`",
+            "`post_takeover_fault_logs_reported_takeover_and_rollback_success=true`",
             "pulled guest evidence",
             "generated base/network cleanup",
-            "RPM/dnf",
+            "Incus RPM/dnf",
             "APK/apk",
             "Pacman/Arch",
-            "post-takeover rollback",
-            "`agent-harbor-ai-tools`",
+            "Incus `agent-harbor-ai-tools`",
             "real-adapter sessions",
             "VM package workloads",
             "macOS package workloads",
@@ -1284,7 +1293,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`cleanup_refusal=true`",
         "`cleanup_success=true`",
         "`clone_deleted_before_success=true`",
-        "does not claim RPM/dnf",
+        "does not claim Incus RPM/dnf",
         "rollback or post-takeover rollback",
         "`agent-harbor-ai-tools`",
         "VM/macOS/Windows package workloads",
@@ -1350,7 +1359,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`guest_evidence_pulled=true`",
         "`clone_deleted_before_success=true`",
         "generated base/network cleanup confirmed",
-        "does not claim RPM/dnf",
+        "does not claim Incus RPM/dnf",
         "post-takeover rollback",
         "`agent-harbor-ai-tools`",
         "real-adapter package-manager sessions",
@@ -1370,6 +1379,85 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             log.failure_hint()
         );
     }
+
+    let incus_deb_post_takeover_rollback = m6_verifications
+        .get("incus_native_linux_deb_post_takeover_rollback_upgrade_restores_previous_daemon")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Incus DEB/apt post-takeover rollback workload separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        incus_deb_post_takeover_rollback.status,
+        "completed",
+        "Incus DEB/apt post-takeover rollback workload proof must be marked completed after the real Incus target passed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-incus-native-linux-deb-post-takeover-rollback-upgrade`",
+        "`tests/native-linux-package-upgrade/Incus-DEB-Rollback-Upgrade-Test-Design.md`",
+        "`test-incus-deb-package-base`",
+        "`ah-incus-deb-clone-*`",
+        "`ahdeb*`",
+        "real N/N+1 nFPM `agent-harbor-fs` and `agent-harbor-cli` `.deb` packages",
+        "`guest-deb-rollback-upgrade-driver.sh`",
+        "real `apt` and `dpkg`",
+        "`AH_DAEMON_ACTIVATION_FAULT=after-successor-before-publication`",
+        "successor N+1 daemon takes over",
+        "current metadata remains on N",
+        "restored N daemon from a new process",
+        "post-failure runner uses N",
+        "`dpkg --configure -a`",
+        "N+1 activation and daemon handoff after repair",
+        "new runner uses N+1",
+        "cleanup refuses live old runners",
+        "succeeds after they exit",
+        "`target/test-logs/incus-native-linux-deb-post-takeover-rollback-upgrade/",
+        "`status=passed`",
+        "`package_manager=apt`",
+        "`rollback_fault_mode=after-successor-before-publication`",
+        "`post_failure_runner_on_n=true`",
+        "`repair_activated_n_plus_one=true`",
+        "`new_runner_on_n_plus_one=true`",
+        "`post_takeover_fault_restored_daemon_from_new_n_process=true`",
+        "`post_takeover_fault_logs_reported_takeover_and_rollback_success=true`",
+        "`cleanup_refusal=true`",
+        "`cleanup_success=true`",
+        "`guest_evidence_pulled=true`",
+        "`clone_deleted_before_success=true`",
+        "generated base/network cleanup confirmed",
+        "does not claim Incus RPM/dnf",
+        "Incus `agent-harbor-ai-tools`",
+        "real-adapter package-manager sessions",
+        "VM/macOS/Windows package workloads",
+        "Linux package release-gate integration",
+        "full M6/M7 completion",
+    ] {
+        assert!(
+            incus_deb_post_takeover_rollback.description.contains(term)
+                || incus_deb_post_takeover_rollback
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Incus DEB/apt post-takeover rollback workload proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            incus_deb_post_takeover_rollback.description,
+            incus_deb_post_takeover_rollback.evidence,
+            log.failure_hint()
+        );
+    }
+    assert!(
+        !m6.contains("Incus DEB post-takeover rollback remains outstanding"),
+        "M6 must not keep the Incus DEB post-takeover rollback proof listed as outstanding after the proof was added; {}",
+        log.failure_hint()
+    );
+    assert!(
+        !m6.contains(
+            "Remaining Incus package-manager workloads, rollback/post-takeover rollback coverage"
+        ),
+        "M6 must not keep the old broad Incus rollback/post-takeover wording after the DEB post-takeover proof was added; {}",
+        log.failure_hint()
+    );
 
     let linux_package_activation_gate = m6_verifications
         .get("linux_package_activation_coverage_gate_enforces_completed_linux_slices")
@@ -1418,7 +1506,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "portable tarball, AppImage upgrade, AppImage rollback, and AppImage post-takeover rollback",
         "`appimage_post_takeover_rollback`",
         "does not claim full M6/M7 completion",
-        "Incus package-manager workloads",
+        "remaining non-DEB Incus package-manager workloads",
         "non-Docker portable/AppImage platform coverage",
         "VM/macOS/Windows package workloads",
         "full cross-platform release-gate orchestration",
@@ -1463,13 +1551,14 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "machine-readable summary/assertion JSON",
         "completed Incus DEB upgrade and rollback workload scripts",
         "`just test-incus-native-linux-deb-rollback-upgrade`",
+        "`test-incus-native-linux-deb-post-takeover-rollback-upgrade`",
         "controlled passing/failing runtime fixtures",
         "`just test-linux-package-activation-gate-self-test`",
         "`just test-prepared-guest-lease-maintenance`",
         "source-contracts.json",
         "`assertions.json`",
         "does not claim the full host-side package harness",
-        "Incus package-manager workloads",
+        "remaining non-DEB Incus package-manager workloads",
         "VM/macOS/Windows package workloads",
         "full M6/M7 release gates",
     ] {
@@ -2139,10 +2228,11 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "developer-mode capability-aware non-release summaries",
         "`just test-incus-native-linux-deb-upgrade`",
         "`just test-incus-native-linux-deb-rollback-upgrade`",
+        "`just test-incus-native-linux-deb-post-takeover-rollback-upgrade`",
         "`just test-native-linux-package-post-takeover-rollback-evidence-gate`",
         "eight nested DEB/RPM/APK/Pacman core and AI-tools publication-failure rollback proof evidence directories",
         "Decoded real third-party adapter session events with mocked LLM",
-        "remaining Incus package-manager workloads",
+        "remaining non-DEB Incus package-manager workloads",
         "VM package workloads",
         "macOS",
         "Windows",
@@ -2197,7 +2287,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "does not claim AppImage auto-update, Incus restore, VM snapshot restore, macOS, Windows, real adapter AppImage sessions, non-Docker portable gates",
             "The completed Linux-slice coverage policy is covered by `just test-linux-package-activation-gate`",
             "release-mode fail-closed validation and developer-mode capability-aware non-release summaries",
-            "Incus package-manager workloads",
+            "remaining non-DEB Incus package-manager workloads",
             "VM package workloads",
             "The log-hygiene gate satisfies the per-test log file and concise",
             "slow native package matrices",

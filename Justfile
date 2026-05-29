@@ -531,6 +531,12 @@ test-incus-native-linux-deb-upgrade:
 test-incus-native-linux-deb-rollback-upgrade:
     @./tests/native-linux-package-upgrade/run-incus-deb-rollback-upgrade-test.sh
 
+# Run the Incus-backed DEB/apt post-takeover publication-failure rollback proof for M6.
+test-incus-native-linux-deb-post-takeover-rollback-upgrade:
+    @AH_INCUS_DEB_ROLLBACK_UPGRADE_FAULT_MODE=after-successor-before-publication \
+    AH_INCUS_DEB_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=incus-native-linux-deb-post-takeover-rollback-upgrade \
+    ./tests/native-linux-package-upgrade/run-incus-deb-rollback-upgrade-test.sh
+
 # Run the Docker-backed DEB/apt package-manager rollback fault-injection proof.
 test-native-linux-deb-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-rollback-upgrade-test.sh

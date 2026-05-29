@@ -12,6 +12,8 @@ GUEST_DRIVER="$SCRIPT_DIR/guest-deb-rollback-upgrade-driver.sh"
 VERSION_N=${AH_INCUS_DEB_ROLLBACK_UPGRADE_VERSION_N:-${AH_DEB_ROLLBACK_UPGRADE_VERSION_N:-0.0.100}}
 VERSION_N_PLUS_ONE=${AH_INCUS_DEB_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-${AH_DEB_ROLLBACK_UPGRADE_VERSION_N_PLUS_ONE:-0.0.101}}
 FAULT_MODE=${AH_INCUS_DEB_ROLLBACK_UPGRADE_FAULT_MODE:-${AH_DEB_ROLLBACK_UPGRADE_FAULT_MODE:-before-adoption}}
+DEFAULT_EVIDENCE_NAMESPACE=incus-native-linux-deb-rollback-upgrade
+EVIDENCE_NAMESPACE=${AH_INCUS_DEB_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE:-$DEFAULT_EVIDENCE_NAMESPACE}
 
 run_id="${AH_INCUS_DEB_ROLLBACK_UPGRADE_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 run_tag_component=$(printf '%s' "$run_id" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | sed 's/^-*//; s/-*$//')
@@ -20,7 +22,9 @@ if [ -z "$run_tag_component" ]; then
   exit 2
 fi
 
-EVIDENCE_DIR="$REPO_ROOT/target/test-logs/incus-native-linux-deb-rollback-upgrade/$run_id"
+# source-contract: target/test-logs/incus-native-linux-deb-rollback-upgrade/$run_id
+# source-contract: target/test-logs/incus-native-linux-deb-post-takeover-rollback-upgrade/$run_id
+EVIDENCE_DIR="$REPO_ROOT/target/test-logs/$EVIDENCE_NAMESPACE/$run_id"
 HOST_LOG="$EVIDENCE_DIR/host.log"
 PORTABLE_LOG="$EVIDENCE_DIR/build-portable-binaries.log"
 PREPARE_STDOUT="$EVIDENCE_DIR/prepare-base.stdout.log"
@@ -70,6 +74,20 @@ run_incus_capture() {
 
 print_log_summary() {
   find "$EVIDENCE_DIR" -maxdepth 6 -type f -printf 'log: %p (%s bytes)\n' 2>/dev/null | sort >&2 || true
+}
+
+proof_label() {
+  case "$FAULT_MODE" in
+  before-adoption)
+    printf 'incus_native_linux_deb_rollback_upgrade_preserves_old_generation\n'
+    ;;
+  after-successor-before-publication)
+    printf 'incus_native_linux_deb_post_takeover_rollback_upgrade_restores_previous_daemon\n'
+    ;;
+  *)
+    printf 'incus_native_linux_deb_rollback_upgrade_unknown_fault_mode\n'
+    ;;
+  esac
 }
 
 host_arch_to_deb_arch() {
@@ -430,7 +448,7 @@ failure_report() {
   fi
   capture_failure_evidence
   cleanup_on_exit
-  printf 'incus_native_linux_deb_rollback_upgrade_preserves_old_generation failed\n' >&2
+  printf '%s failed\n' "$(proof_label)" >&2
   printf 'evidence: %s\n' "$EVIDENCE_DIR" >&2
   print_log_summary
 }
@@ -524,8 +542,35 @@ base_cleanup = load_json(Path(base_cleanup_path), {})
 network_cleanup = load_json(Path(network_cleanup_path), {})
 created_base = prepared_base_created == "1"
 guest_evidence_path = Path(guest_assertions_path).parent
+evidence_path = Path(evidence_dir)
 post_failure_root = f"/var/lib/agent-harbor/versions/{version_n}"
 new_runner_root = f"/var/lib/agent-harbor/versions/{version_n_plus_one}"
+packages_txt = evidence_path / "packages.txt"
+package_inventory = packages_txt.read_text(encoding="utf-8") if packages_txt.is_file() else ""
+real_nfpm_packages_built = all(
+    needle in package_inventory
+    for needle in [
+        f"agent-harbor-fs_{version_n}",
+        f"agent-harbor-cli_{version_n}",
+        f"agent-harbor-fs_{version_n_plus_one}",
+        f"agent-harbor-cli_{version_n_plus_one}",
+    ]
+) and package_inventory.count(".deb") >= 4
+dpkg_audit_after_repair = guest_evidence_path / "dpkg-audit-after-repair.txt"
+dpkg_repair_left_no_incomplete_packages = (
+    dpkg_audit_after_repair.is_file() and dpkg_audit_after_repair.stat().st_size == 0
+)
+fault_mode_before_adoption = (
+    fault_mode == "before-adoption"
+    and guest.get("fault_mode") == "before-adoption"
+    and guest.get("daemon_pid_unchanged_after_fault") is True
+)
+fault_mode_after_successor_before_publication = (
+    fault_mode == "after-successor-before-publication"
+    and guest.get("fault_mode") == "after-successor-before-publication"
+    and guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
+    and guest.get("post_takeover_fault_logs_reported_takeover_and_rollback_success") is True
+)
 checks = {
     "guest_assertions_passed": guest.get("old_runner_survived_faulted_apt_upgrade") is True
     and guest.get("current_metadata_stayed_on_n_after_fault") is True
@@ -538,9 +583,17 @@ checks = {
     "base_artifact_id_incus_snapshot": str(base_artifact_id).startswith("incus-snapshot:"),
     "package_manager_apt": guest.get("deb_rollback_upgrade_used_apt_for_faulted_attempt") is True
     and guest.get("deb_rollback_upgrade_used_dpkg_configure_for_repair") is True,
-    "fault_mode_before_adoption": fault_mode == "before-adoption"
-    and guest.get("fault_mode") == "before-adoption"
-    and guest.get("daemon_pid_unchanged_after_fault") is True,
+    "fault_mode_supported_by_guest": guest.get("fault_mode") == fault_mode,
+    "fault_mode_before_adoption": (
+        fault_mode_before_adoption
+        if fault_mode == "before-adoption"
+        else True
+    ),
+    "fault_mode_after_successor_before_publication": (
+        fault_mode_after_successor_before_publication
+        if fault_mode == "after-successor-before-publication"
+        else True
+    ),
     "versions_match": guest.get("version_n") == version_n
     and guest.get("version_n_plus_one") == version_n_plus_one,
     "old_runner_survived_faulted_apt_upgrade": guest.get("old_runner_survived_faulted_apt_upgrade") is True,
@@ -551,6 +604,11 @@ checks = {
     "new_runner_on_n_plus_one": guest.get("new_runner_payload_root") == new_runner_root,
     "cleanup_refused_live_old_runners": guest.get("cleanup_refused_live_old_runners") is True,
     "cleanup_removed_old_after_runners_exit": guest.get("cleanup_removed_old_after_runners_exit") is True,
+    "dpkg_repair_left_no_incomplete_packages": dpkg_repair_left_no_incomplete_packages,
+    "real_nfpm_deb_packages_built": real_nfpm_packages_built,
+    "no_simulator_shortcuts": guest.get("deb_rollback_upgrade_used_apt_for_faulted_attempt") is True
+    and guest.get("deb_rollback_upgrade_used_dpkg_configure_for_repair") is True
+    and real_nfpm_packages_built,
     "guest_evidence_pulled": Path(guest_assertions_path).is_file()
     and any(guest_evidence_path.iterdir()),
     "clone_deleted_before_success": clone_cleanup.get("exists_after_cleanup") is False,
@@ -588,6 +646,12 @@ payload = {
     "new_runner_on_n_plus_one": guest.get("new_runner_payload_root") == new_runner_root,
     "cleanup_refusal": guest.get("cleanup_refused_live_old_runners") is True,
     "cleanup_success": guest.get("cleanup_removed_old_after_runners_exit") is True,
+    "dpkg_repair_left_no_incomplete_packages": dpkg_repair_left_no_incomplete_packages,
+    "real_nfpm_deb_packages_built": real_nfpm_packages_built,
+    "no_simulator_shortcuts": checks["no_simulator_shortcuts"],
+    "daemon_pid_unchanged_after_fault": guest.get("daemon_pid_unchanged_after_fault") is True,
+    "post_takeover_fault_restored_daemon_from_new_n_process": guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True,
+    "post_takeover_fault_logs_reported_takeover_and_rollback_success": guest.get("post_takeover_fault_logs_reported_takeover_and_rollback_success") is True,
     "guest_evidence_pulled": Path(guest_assertions_path).is_file(),
     "generated_base_created_by_runner": created_base,
     "failures": failures,
@@ -603,14 +667,17 @@ PY
 }
 
 main() {
-  if [ "$FAULT_MODE" != "before-adoption" ]; then
-    printf 'unsupported Incus DEB rollback fault mode for this slice: %s\n' "$FAULT_MODE" >&2
-    printf 'this target intentionally proves only before-adoption rollback; post-takeover rollback is a separate milestone\n' >&2
+  case "$FAULT_MODE" in
+  before-adoption | after-successor-before-publication) ;;
+  *)
+    printf 'unsupported Incus DEB rollback fault mode: %s\n' "$FAULT_MODE" >&2
     exit 1
-  fi
+    ;;
+  esac
 
   log "repo_root=$REPO_ROOT"
   log "evidence_dir=$EVIDENCE_DIR"
+  log "evidence_namespace=$EVIDENCE_NAMESPACE"
   log "version_n=$VERSION_N"
   log "version_n_plus_one=$VERSION_N_PLUS_ONE"
   log "fault_mode=$FAULT_MODE"
@@ -695,7 +762,7 @@ main() {
   write_host_assertions
 
   trap - EXIT
-  printf 'incus_native_linux_deb_rollback_upgrade_preserves_old_generation passed\n'
+  printf '%s passed\n' "$(proof_label)"
   printf 'evidence: %s\n' "$EVIDENCE_DIR"
 }
 

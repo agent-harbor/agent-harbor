@@ -18,8 +18,9 @@ bundling, Incus lifecycle tests, or slow package-manager upgrade workloads.
 The source-contract check covers the Just-facing package/prepared test
 entrypoints that represent completed Linux-verifiable slices:
 
-- Native Linux package upgrade, rollback, matrix, prepared-matrix, base-image,
-  Incus DEB upgrade/rollback workload, and evidence-gate entrypoints under
+- Native Linux package upgrade, rollback, post-takeover rollback, matrix,
+  prepared-matrix, base-image, Incus DEB upgrade/rollback workload,
+  Incus DEB post-takeover rollback workload, and evidence-gate entrypoints under
   `tests/native-linux-package-upgrade/`.
 - Portable tarball and portable/AppImage evidence-gate entrypoints under
   `tests/portable-linux-upgrade/`.
@@ -103,7 +104,9 @@ post-takeover publication-failure rollback evidence.
 These targets are deliberately lightweight. The gate must not run the native
 package matrix, rollback matrix, package-manager post-takeover rollback
 proofs, AI-tools package-manager post-takeover rollback proofs, Docker
-base-image builders, AppImage bundler, Incus lifecycle proof, Incus DEB package workloads, or slow evidence-bundle producers.
+base-image builders, AppImage bundler, Incus lifecycle proof, Incus DEB
+package workloads including `test-incus-native-linux-deb-post-takeover-rollback-upgrade`,
+or slow evidence-bundle producers.
 
 The prepared-matrix evidence-export self-test uses explicit wrapper self-test
 environment variables to replace only the prepare, validate, and matrix
@@ -152,7 +155,7 @@ This gate does not claim:
 
 - Full host-side package-upgrade harness completion.
 - Remaining Incus package-manager workloads beyond the completed DEB/apt
-  upgrade and before-adoption rollback slices.
+  upgrade, before-adoption rollback, and post-takeover rollback slices.
 - QEMU/libvirt VM package workloads or restore executors.
 - macOS or Windows package workloads.
 - AppImage auto-update behavior.

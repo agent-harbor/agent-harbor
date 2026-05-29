@@ -219,6 +219,7 @@ SLOW_TARGETS_NOT_RUN = [
     "test-incus-deb-package-base",
     "test-incus-native-linux-deb-upgrade",
     "test-incus-native-linux-deb-rollback-upgrade",
+    "test-incus-native-linux-deb-post-takeover-rollback-upgrade",
     "test-package-activation-release-gate",
 ]
 
@@ -331,6 +332,7 @@ def machine_json_source(script: SourceScript, text: str) -> tuple[bool, str | No
 
 def validate_source_contracts() -> None:
     namespace_records: dict[str, list[dict[str, Any]]] = {}
+    justfile_text = (repo_root / "Justfile").read_text(encoding="utf-8")
 
     for script in SOURCE_SCRIPTS:
         path = repo_root / script.rel
@@ -385,9 +387,28 @@ def validate_source_contracts() -> None:
         else:
             record["status"] = "passed"
 
+    slow_target_records = [
+        {
+            "target": target,
+            "declared_in_justfile": re.search(
+                rf"^{re.escape(target)}(?:\s|:)", justfile_text, re.MULTILINE
+            )
+            is not None,
+        }
+        for target in SLOW_TARGETS_NOT_RUN
+    ]
+    for target in SLOW_TARGETS_NOT_RUN:
+        require(
+            re.search(rf"^{re.escape(target)}(?:\s|:)", justfile_text, re.MULTILINE) is not None,
+            f"{target}: slow target is not declared in Justfile",
+        )
     payload = {
-        "status": "passed" if not any(record["status"] != "passed" for record in source_records) else "failed",
+        "status": "passed"
+        if not any(record["status"] != "passed" for record in source_records)
+        and all(record["declared_in_justfile"] for record in slow_target_records)
+        else "failed",
         "script_count": len(source_records),
+        "slow_targets_not_run": slow_target_records,
         "scripts": source_records,
     }
     write_json(source_contracts_path, payload)
