@@ -1,0 +1,11 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Clippy configuration for the sandbox-modes matrix test crate.
+#
+# The `claude-uid-check-shim` binary intentionally uses println!/eprintln! to
+# mirror upstream Claude Code's stdout/stderr contract; tests assert on the
+# resulting output. Override the workspace-level disallowed-methods list so
+# this stub binary can model that contract faithfully.
+
+disallowed-methods = []

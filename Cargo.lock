@@ -198,6 +198,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-matrix-sandbox-modes"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ci-skip-tracker",
+ "nix 0.29.0",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "agent-matrix-stuck-commands"
 version = "0.1.0"
 dependencies = [

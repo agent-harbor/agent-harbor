@@ -153,6 +153,8 @@ members = [
   "crates/sbx-helper",
   "crates/stackable-hooks",
   "crates/tui-testing",
+  # Matrix tests covering sandbox modes for direct launcher commands
+  "tests/agent-matrix/sandbox-modes",
   # Agent matrix tests for anti-halting stuck-command scenarios (M34)
   "tests/agent-matrix/stuck-commands",
   "tests/agentfs-daemon-backstore-integration",

@@ -1445,6 +1445,18 @@ impl AgentExecutor for ClaudeAgent {
         if config.unrestricted {
             // For interactive mode with unrestricted flag, bypass permission prompts
             cmd.arg("--dangerously-skip-permissions");
+
+            // Claude Code refuses `--dangerously-skip-permissions` when running as
+            // UID 0 unless `IS_SANDBOX=1` or `CLAUDE_CODE_BUBBLEWRAP=1` is set
+            // (see Claude Code's cli.js: the root check is bypassed for these env
+            // vars). Our Linux user-namespace sandbox maps the caller's real UID
+            // to namespace-UID 0 (see `crates/ah-cli/src/sandbox.rs::create_sandbox`),
+            // so without this hint claude exits with code 1 within ~2 seconds when
+            // invoked under the default `ah claude` sandbox. Setting the var here
+            // is safe because `unrestricted` already implies the caller wants
+            // permission prompts skipped — if there is no sandbox, the host UID
+            // is unprivileged and the kernel check never triggers anyway.
+            cmd.env("CLAUDE_CODE_BUBBLEWRAP", "1");
         }
 
         // Add model specification if provided
@@ -2299,6 +2311,140 @@ mod tests {
             .get_envs()
             .any(|(k, _)| k == std::ffi::OsStr::new("CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(!injected);
+    }
+
+    /// Verifies `--dangerously-skip-permissions` is paired with `CLAUDE_CODE_BUBBLEWRAP=1`.
+    ///
+    /// Regression test for the default `ah claude --non-interactive` sandbox path:
+    /// the Linux user-namespace sandbox maps the caller's real UID to namespace-UID 0
+    /// (single-UID identity mapping in `crates/ah-cli/src/sandbox.rs::create_sandbox`),
+    /// so claude's cli.js root check fires and exits with code 1 unless we tell it the
+    /// host is a sandbox. claude recognizes `IS_SANDBOX=1` and `CLAUDE_CODE_BUBBLEWRAP=1`
+    /// as opt-outs of that guard; we set the bubblewrap one whenever we add
+    /// `--dangerously-skip-permissions`, since the flag without the env var is unusable
+    /// under our default sandbox.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_launch_unrestricted_sets_bubblewrap_env() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        // Provide minimal credentials so prepare_launch doesn't bail on auth preflight.
+        let claude_dir = temp_home.path().join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
+        let credentials_path = claude_dir.join(".credentials.json");
+        let test_creds = r#"{"claudeAiOauth":{"accessToken":"test-token","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
+        tokio::fs::write(&credentials_path, test_creds).await.unwrap();
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: None,
+            api_server: None,
+            model: None,
+            interactive: false,
+            unrestricted: true, // The launcher commands default to unrestricted=true.
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: ah_domain_types::AgentOutputConfig::default(),
+            task_manager_socket: None,
+            skill_files: vec![],
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        // The dangerous flag must always pair with the sandbox hint.
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+        assert!(
+            args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "expected --dangerously-skip-permissions in args, got: {:?}",
+            args
+        );
+
+        let bubblewrap_value = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| k == &std::ffi::OsStr::new("CLAUDE_CODE_BUBBLEWRAP"))
+            .and_then(|(_, v)| v.map(|s| s.to_string_lossy().to_string()));
+
+        assert_eq!(
+            bubblewrap_value.as_deref(),
+            Some("1"),
+            "expected CLAUDE_CODE_BUBBLEWRAP=1 to accompany --dangerously-skip-permissions \
+             so claude does not refuse to run under our user-namespace sandbox (which presents \
+             the process as UID 0 inside the namespace)"
+        );
+    }
+
+    /// Verifies that the bubblewrap hint is NOT injected when `unrestricted=false`,
+    /// since the dangerous flag is not being added.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_launch_restricted_does_not_set_bubblewrap_env() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let claude_dir = temp_home.path().join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
+        let credentials_path = claude_dir.join(".credentials.json");
+        let test_creds = r#"{"claudeAiOauth":{"accessToken":"test-token","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
+        tokio::fs::write(&credentials_path, test_creds).await.unwrap();
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: None,
+            api_server: None,
+            model: None,
+            interactive: false,
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: ah_domain_types::AgentOutputConfig::default(),
+            task_manager_socket: None,
+            skill_files: vec![],
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        let has_bubblewrap = cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, _)| k == std::ffi::OsStr::new("CLAUDE_CODE_BUBBLEWRAP"));
+        assert!(
+            !has_bubblewrap,
+            "CLAUDE_CODE_BUBBLEWRAP should only be injected alongside \
+             --dangerously-skip-permissions"
+        );
     }
 
     /// Verifies explicit Anthropic auth keeps isolated Claude config local.

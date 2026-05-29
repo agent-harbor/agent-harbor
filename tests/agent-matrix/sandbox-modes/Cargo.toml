@@ -1,0 +1,35 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agent-matrix-sandbox-modes"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+description = """
+Matrix tests that exercise `ah claude --non-interactive` across the
+user-facing sandbox modes (default, no-sandbox, allow-network) and verify
+the wrapping behaves correctly. Designed around a stub claude binary that
+faithfully mimics the upstream UID-0 check, so the tests do not need real
+Claude credentials or network access.
+"""
+
+[[bin]]
+name = "claude-uid-check-shim"
+path = "src/bin/claude_uid_check_shim.rs"
+
+[[test]]
+name = "claude_sandbox_modes"
+path = "tests/claude_sandbox_modes.rs"
+harness = true
+
+[dependencies]
+nix = { version = "0.29", features = ["user"] }
+
+[dev-dependencies]
+anyhow = "1"
+ci-skip-tracker = { workspace = true }
+tempfile = "3"
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
