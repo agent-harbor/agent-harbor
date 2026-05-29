@@ -155,7 +155,7 @@ async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
     // ah-recorder), so the AHR monitoring-capability assertions below hold
     // identically.
     let (shell, shell_flag, shell_cmd): (&str, &str, &str) = if cfg!(windows) {
-        ("cmd", "/c", "echo|set /p=no-monitoring")
+        ("cmd", "/c", "echo no-monitoring")
     } else {
         ("/bin/sh", "-c", "printf no-monitoring")
     };

@@ -53,6 +53,10 @@ async fn test_codex_basic_launcher() -> Result<()> {
 
     let tmp = tempfile::tempdir()?;
     let workspace = tmp.path();
+    let fake_home = workspace.join(".test-home");
+    let ah_home = workspace.join(".test-ah-home");
+    std::fs::create_dir_all(&fake_home)?;
+    std::fs::create_dir_all(&ah_home)?;
 
     // Initialize a git repo with an initial commit (needed for git worktree)
     let git_init = Command::new("git").args(["init"]).current_dir(workspace).output()?;
@@ -106,6 +110,8 @@ async fn test_codex_basic_launcher() -> Result<()> {
             "Write a greeting file",
         ])
         .env("NO_COLOR", "1")
+        .env("_AH_TEST_HOME", &fake_home)
+        .env("AH_HOME", &ah_home)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)

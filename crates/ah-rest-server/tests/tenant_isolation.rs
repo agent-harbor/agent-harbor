@@ -3578,6 +3578,15 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         .send()
         .await
         .expect("tenant A import snapshot AHR");
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert_eq!(
+            import_response.status().as_u16(),
+            501,
+            "AgentFS import filesystem mounts are not implemented on this platform"
+        );
+        handle.abort();
+        return;
+    }
     assert_eq!(
         import_response.status().as_u16(),
         200,

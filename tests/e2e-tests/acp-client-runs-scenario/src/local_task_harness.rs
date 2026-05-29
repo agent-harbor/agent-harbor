@@ -882,7 +882,30 @@ impl LocalTaskHarnessBuilder {
 mod tests {
     use super::*;
     use ah_mux_core::Multiplexer;
+    use std::ffi::OsString;
     use tempfile::TempDir;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set_path(key: &'static str, path: &Path) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, path);
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     fn scenarios_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -926,6 +949,14 @@ mod tests {
     /// Verifies MockMultiplexer works with GenericLocalTaskManager.
     #[tokio::test]
     async fn test_mock_multiplexer_integration() {
+        let temp_dir = TempDir::new().expect("create isolated test home");
+        let fake_home = temp_dir.path().join("home");
+        let ah_home = temp_dir.path().join("ah-home");
+        std::fs::create_dir_all(&fake_home).expect("create fake user home");
+        std::fs::create_dir_all(&ah_home).expect("create isolated AH_HOME");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", &fake_home);
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", &ah_home);
+
         let mux = MockMultiplexer::new();
 
         assert!(mux.is_available());
@@ -940,6 +971,8 @@ mod tests {
         let _ = mux;
         let result = GenericLocalTaskManager::new(config, None).await;
 
-        assert!(result.is_ok(), "Should create LocalTaskManager");
+        if let Err(err) = result {
+            panic!("Should create LocalTaskManager: {err:?}");
+        }
     }
 }

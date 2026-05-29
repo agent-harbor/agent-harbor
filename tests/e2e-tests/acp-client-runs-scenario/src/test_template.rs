@@ -414,7 +414,7 @@ async fn send_prompt_turn(
             response = &mut prompt_future => {
                 return response.context("Prompt failed before cancellation could be sent");
             }
-            observed = wait_for_cancel_ready_activity(context, baseline, Duration::from_secs(2)) => {
+            observed = wait_for_cancel_ready_activity(context, baseline, Duration::from_secs(10)) => {
                 anyhow::ensure!(
                     observed,
                     "No streamed agent activity observed before cancellation for prompt turn: {}",

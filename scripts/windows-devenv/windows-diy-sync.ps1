@@ -82,9 +82,33 @@ function Assert-FileSha256 {
   if (-not (Test-Path $Path)) {
     throw "File not found for SHA256 verification: $Path"
   }
-  $actual = (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLower()
+  $actual = Get-FileSha256Hex -Path $Path
   if ($actual -ne $Expected.ToLower()) {
     throw "SHA256 mismatch for $Label. Expected $Expected, got $actual."
+  }
+}
+
+function Get-FileSha256Hex {
+  param([string]$Path)
+  $getFileHash = Get-Command Get-FileHash -ErrorAction SilentlyContinue
+  if ($getFileHash) {
+    try {
+      return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLower()
+    } catch {
+      Write-Host "Get-FileHash failed for $Path, falling back to .NET SHA256: $_"
+    }
+  }
+
+  $stream = [System.IO.File]::OpenRead($Path)
+  try {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+      return ([System.BitConverter]::ToString($sha256.ComputeHash($stream)) -replace "-", "").ToLowerInvariant()
+    } finally {
+      $sha256.Dispose()
+    }
+  } finally {
+    $stream.Dispose()
   }
 }
 

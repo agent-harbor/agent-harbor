@@ -48,10 +48,19 @@ pub fn validate_test_filesystem_path(workspace: &Path) -> Result<()> {
     // Build list of allowed prefixes
     let mut allowed_prefixes = vec![PathBuf::from("/AH_test_zfs"), PathBuf::from("/tmp")];
 
-    // Add TMPDIR if set
-    if let Ok(tmpdir) = std::env::var("TMPDIR") {
-        if !tmpdir.is_empty() {
-            allowed_prefixes.push(PathBuf::from(tmpdir));
+    // Add platform temp locations. On Windows, `tempfile` follows
+    // `TEMP`/`TMP`/`std::env::temp_dir()`, while MSYS-based test wrappers
+    // commonly set `TMPDIR` to a Unix-style path. Accept all of them so the
+    // safety guard matches the standard temp-directory resolver.
+    allowed_prefixes.push(std::env::temp_dir());
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                let prefix = PathBuf::from(value);
+                if !allowed_prefixes.contains(&prefix) {
+                    allowed_prefixes.push(prefix);
+                }
+            }
         }
     }
 
