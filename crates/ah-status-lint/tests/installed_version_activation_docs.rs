@@ -830,6 +830,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "prepare-incus-rpm-package-base.sh",
             "test-incus-native-linux-rpm-upgrade:",
             "run-incus-rpm-upgrade-test.sh",
+            "test-incus-native-linux-rpm-rollback-upgrade:",
+            "run-incus-rpm-rollback-upgrade-test.sh",
         ],
         &log,
     );
@@ -1554,7 +1556,8 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`real_nfpm_rpm_packages_built=true`",
         "`no_simulator_shortcuts=true`",
         "generated base/network cleanup confirmed",
-        "does not claim RPM rollback or post-takeover rollback",
+        "the Incus RPM before-adoption rollback proof is tracked separately",
+        "does not claim Incus RPM post-takeover rollback",
         "APK/apk",
         "Pacman/Arch",
         "Incus `agent-harbor-ai-tools`",
@@ -1590,6 +1593,84 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "Remaining Incus package-manager workloads, rollback/post-takeover rollback coverage"
         ),
         "M6 must not keep the old broad Incus rollback/post-takeover wording after the DEB post-takeover proof was added; {}",
+        log.failure_hint()
+    );
+
+    let incus_rpm_rollback = m6_verifications
+        .get("incus_native_linux_rpm_rollback_upgrade_recovers_runner")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Incus RPM/dnf before-adoption rollback workload separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        incus_rpm_rollback.status,
+        "completed",
+        "Incus RPM/dnf rollback workload proof must be marked completed after the real Incus target passed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-incus-native-linux-rpm-rollback-upgrade`",
+        "`tests/native-linux-package-upgrade/Incus-RPM-Rollback-Upgrade-Test-Design.md`",
+        "`test-incus-rpm-package-base`",
+        "`ah-incus-rpm-clone-*`",
+        "`ahrpm*`",
+        "real N/N+1 nFPM `agent-harbor-fs` and `agent-harbor-cli` `.rpm` packages",
+        "`guest-rpm-rollback-upgrade-driver.sh`",
+        "real `dnf` and `rpm`",
+        "`AH_DAEMON_UPGRADE_FAULT=before-adoption`",
+        "old `ah agent record` runner survives the failed dnf upgrade",
+        "current metadata remains on N",
+        "post-failure runner uses N",
+        "`rpm -Uvh --replacepkgs`",
+        "N+1 activation and daemon handoff after repair",
+        "new runner uses N+1",
+        "cleanup refuses live old runners",
+        "succeeds after they exit",
+        "`target/test-logs/incus-native-linux-rpm-rollback-upgrade/",
+        "`status=passed`",
+        "`package_manager_dnf=true`",
+        "`rollback_fault_mode=before-adoption`",
+        "`old_runner_survived=true`",
+        "`daemon_remains_on_n=true`",
+        "`daemon_pid_unchanged_after_fault=true`",
+        "`post_failure_runner_on_n=true`",
+        "`repair_activated_n_plus_one=true`",
+        "`new_runner_on_n_plus_one=true`",
+        "`cleanup_refused_live_old_runner=true`",
+        "`cleanup_removed_old_after_runner_exit=true`",
+        "`guest_assertions_passed=true`",
+        "`scriptlet_failure_evidence_recorded=true`",
+        "`real_nfpm_rpm_packages_built=true`",
+        "`no_simulator_shortcuts=true`",
+        "`clone_deleted_before_success=true`",
+        "`generated_base_deleted_or_external=true`",
+        "`generated_network_deleted_or_external=true`",
+        "Incus RPM post-takeover publication-failure rollback",
+        "APK/apk",
+        "Pacman/Arch",
+        "Incus `agent-harbor-ai-tools`",
+        "real-adapter package-manager sessions",
+        "VM/macOS/Windows package workloads",
+        "Linux package release-gate integration",
+        "full M6/M7 completion",
+    ] {
+        assert!(
+            incus_rpm_rollback.description.contains(term)
+                || incus_rpm_rollback
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Incus RPM/dnf rollback workload proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            incus_rpm_rollback.description,
+            incus_rpm_rollback.evidence,
+            log.failure_hint()
+        );
+    }
+    assert!(
+        !m6.contains("RPM rollback/post-takeover rollback"),
+        "M6 must not keep the old broad Incus RPM rollback/post-takeover wording after the RPM rollback proof was added; {}",
         log.failure_hint()
     );
 
@@ -1683,11 +1764,13 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "log path byte-size summaries",
         "compact success output",
         "machine-readable summary/assertion JSON",
-        "completed Incus DEB upgrade and rollback workload scripts plus the Incus RPM upgrade workload scripts",
+        "completed Incus DEB upgrade and rollback workload scripts plus the Incus RPM upgrade and rollback workload scripts",
         "`just test-incus-native-linux-deb-rollback-upgrade`",
         "`test-incus-native-linux-deb-post-takeover-rollback-upgrade`",
         "`just test-incus-rpm-package-base`",
         "`just test-incus-native-linux-rpm-upgrade`",
+        "`just test-incus-native-linux-rpm-rollback-upgrade`",
+        "`test-incus-native-linux-rpm-rollback-upgrade`",
         "controlled passing/failing runtime fixtures",
         "`just test-linux-package-activation-gate-self-test`",
         "`just test-prepared-guest-lease-maintenance`",
@@ -2366,6 +2449,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`just test-incus-native-linux-deb-rollback-upgrade`",
         "`just test-incus-native-linux-deb-post-takeover-rollback-upgrade`",
         "`just test-incus-native-linux-rpm-upgrade`",
+        "`just test-incus-native-linux-rpm-rollback-upgrade`",
         "`just test-native-linux-package-post-takeover-rollback-evidence-gate`",
         "eight nested DEB/RPM/APK/Pacman core and AI-tools publication-failure rollback proof evidence directories",
         "Decoded real third-party adapter session events with mocked LLM",
