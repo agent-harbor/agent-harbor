@@ -254,10 +254,24 @@ assert_proc_exe_under_version() {
 assert_live_reference_for_runner() {
   local version=$1
   local session_id=$2
-  jq -e --arg version "$version" --arg session_id "$session_id" \
-    'select(.kind == "runner" and .runtime_root.root == ("/var/lib/agent-harbor/versions/" + $version) and .metadata.session_id == $session_id)' \
-    "$ACTIVATION_STORE"/live-references/*.json >/dev/null ||
-    fail "missing runner live reference for $session_id on version $version"
+  local timeout=${3:-30}
+  local waited=0
+  local live_reference
+  while [ "$waited" -lt "$timeout" ]; do
+    for live_reference in "$ACTIVATION_STORE"/live-references/*.json; do
+      [ -e "$live_reference" ] || break
+      if jq -e --arg version "$version" --arg session_id "$session_id" \
+        '.kind == "runner" and .runtime_root.root == ("/var/lib/agent-harbor/versions/" + $version) and .metadata.session_id == $session_id' \
+        "$live_reference" >/dev/null 2>&1; then
+        return 0
+      fi
+    done
+    sleep 1
+    waited=$((waited + 1))
+  done
+  mkdir -p "$EVIDENCE_DIR/live-references-timeout"
+  cp "$ACTIVATION_STORE"/live-references/*.json "$EVIDENCE_DIR/live-references-timeout/" 2>/dev/null || true
+  fail "missing runner live reference for $session_id on version $version"
 }
 
 pacman_installed_upstream_version() {

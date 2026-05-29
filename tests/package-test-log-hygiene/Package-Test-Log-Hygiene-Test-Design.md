@@ -23,9 +23,9 @@ entrypoints that represent completed Linux-verifiable slices:
   Incus DEB post-takeover rollback workload, Incus RPM upgrade workload,
   Incus RPM rollback workload, Incus RPM post-takeover rollback workload,
   Incus APK upgrade workload, Incus APK rollback workload, Incus APK
-  post-takeover rollback workload, Incus Pacman upgrade workload, and
-  evidence-gate entrypoints under
-  `tests/native-linux-package-upgrade/`.
+  post-takeover rollback workload, Incus Pacman upgrade workload, Incus
+  Pacman before-adoption rollback workload, and evidence-gate entrypoints
+  under `tests/native-linux-package-upgrade/`.
 - Portable tarball and portable/AppImage evidence-gate entrypoints under
   `tests/portable-linux-upgrade/`.
 - AppImage upgrade and rollback entrypoints under
@@ -117,8 +117,9 @@ package workloads including `test-incus-apk-package-base`,
 `test-incus-native-linux-apk-upgrade`,
 `test-incus-native-linux-apk-rollback-upgrade`, and
 `test-incus-native-linux-apk-post-takeover-rollback-upgrade`, Incus
-Pacman package workloads including `test-incus-pacman-package-base`
-and `test-incus-native-linux-pacman-upgrade`, or slow
+Pacman package workloads including `test-incus-pacman-package-base`,
+`test-incus-native-linux-pacman-upgrade`, and
+`test-incus-native-linux-pacman-rollback-upgrade`, or slow
 evidence-bundle producers.
 
 The prepared-matrix evidence-export self-test uses explicit wrapper self-test
@@ -170,8 +171,9 @@ This gate does not claim:
 - Remaining Incus package-manager workloads beyond the completed DEB/apt
   upgrade, before-adoption rollback, post-takeover rollback, RPM/dnf upgrade,
   RPM/dnf before-adoption rollback, RPM/dnf post-takeover rollback,
-  APK/apk upgrade, APK/apk before-adoption rollback, and APK/apk
-  post-takeover rollback slices.
+  APK/apk upgrade, APK/apk before-adoption rollback, APK/apk
+  post-takeover rollback, Pacman/Arch upgrade, and Pacman/Arch
+  before-adoption rollback slices.
 - QEMU/libvirt VM package workloads or restore executors.
 - macOS or Windows package workloads.
 - AppImage auto-update behavior.

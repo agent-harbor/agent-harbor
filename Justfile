@@ -581,6 +581,10 @@ test-incus-pacman-package-base:
 test-incus-native-linux-pacman-upgrade:
     @./tests/native-linux-package-upgrade/run-incus-pacman-upgrade-test.sh
 
+# Run the Incus-backed Pacman/Arch before-adoption rollback fault-injection proof for M6.
+test-incus-native-linux-pacman-rollback-upgrade:
+    @./tests/native-linux-package-upgrade/run-incus-pacman-rollback-upgrade-test.sh
+
 # Run the Docker-backed DEB/apt package-manager rollback fault-injection proof.
 test-native-linux-deb-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-rollback-upgrade-test.sh

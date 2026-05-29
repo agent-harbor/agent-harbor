@@ -113,6 +113,7 @@ SOURCE_SCRIPTS = [
     SourceScript("tests/native-linux-package-upgrade/run-incus-apk-rollback-upgrade-test.sh", "tests/native-linux-package-upgrade/guest-apk-rollback-upgrade-driver.sh"),
     SourceScript("tests/native-linux-package-upgrade/prepare-incus-pacman-package-base.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-incus-pacman-upgrade-test.sh", "tests/native-linux-package-upgrade/guest-pacman-upgrade-driver.sh"),
+    SourceScript("tests/native-linux-package-upgrade/run-incus-pacman-rollback-upgrade-test.sh", "tests/native-linux-package-upgrade/guest-pacman-rollback-upgrade-driver.sh"),
     SourceScript("tests/portable-linux-upgrade/run-portable-tarball-upgrade-test.sh", "tests/portable-linux-upgrade/guest-portable-tarball-upgrade-driver.sh"),
     SourceScript("tests/portable-linux-upgrade/run-portable-linux-evidence-gate.sh"),
     SourceScript("tests/appimage-linux-upgrade/run-appimage-upgrade-test.sh", "tests/appimage-linux-upgrade/guest-appimage-upgrade-driver.sh"),
@@ -238,6 +239,7 @@ SLOW_TARGETS_NOT_RUN = [
     "test-incus-native-linux-apk-post-takeover-rollback-upgrade",
     "test-incus-pacman-package-base",
     "test-incus-native-linux-pacman-upgrade",
+    "test-incus-native-linux-pacman-rollback-upgrade",
     "test-package-activation-release-gate",
 ]
 
