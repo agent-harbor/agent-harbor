@@ -106,6 +106,28 @@ fn interpose_preload_configured() -> bool {
     std::env::var_os(ENV_INTERPOSE_PRELOADED).is_some() || std::env::var_os("LD_PRELOAD").is_some()
 }
 
+// Phase 1 of Auto-Daemonization.md (Windows): the WinFsp host that owns
+// the per-user AgentFS mount is held as a process-singleton so a single
+// `ah` invocation that touches AgentFS more than once reuses one mount.
+// The `Drop` impl on `WinFspHost` terminates the host on process exit.
+// Phase 2 lifts this ownership into `ah daemon serve`'s Windows path so
+// the host persists across `ah` invocations under the unified daemon's
+// idle-timeout.
+#[cfg(target_os = "windows")]
+fn ensure_process_winfsp_host() -> anyhow::Result<()> {
+    use std::sync::OnceLock;
+    static WINFSP_HOST: OnceLock<std::sync::Mutex<Option<crate::winfsp_host::WinFspHost>>> =
+        OnceLock::new();
+    let slot = WINFSP_HOST.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = slot.lock().expect("WinFsp host singleton poisoned");
+    if guard.is_some() {
+        return Ok(());
+    }
+    let host = crate::winfsp_host::WinFspHost::start_at_default()?;
+    *guard = Some(host);
+    Ok(())
+}
+
 /// AgentFS operation mode.
 ///
 /// On macOS, AgentFS supports three modes:
@@ -797,6 +819,26 @@ impl FsSnapshotProvider for AgentFsProvider {
                 control_path = %control_path.display(),
                 "AgentFS Windows: using control endpoint (override via AGENTFS_CONTROL_PATH)"
             );
+            // If the control file is not present, lazily spawn an
+            // `agentfs-winfsp-host.exe` for the canonical default mount
+            // point.  The host is held by a process-singleton
+            // `OnceLock<WinFspHost>` so subsequent AgentFS workspace
+            // requests reuse the same mount; its Drop kills the child
+            // on process exit.  This is the Phase 1 plumbing per
+            // Auto-Daemonization.md; Phase 2 moves ownership into
+            // `ah daemon serve`'s Windows path so the host outlives a
+            // single CLI invocation.  When AGENTFS_CONTROL_PATH is
+            // set the override is honored as-is — tests and manual
+            // bench runs that point at a foreign mount must continue
+            // to work without spawning a competing host.
+            if !control_path.exists()
+                && std::env::var_os("AGENTFS_CONTROL_PATH").is_none()
+            {
+                ensure_process_winfsp_host()
+                    .map_err(|e| Error::provider(format!(
+                        "starting agentfs-winfsp-host: {e}"
+                    )))?;
+            }
             return self.prepare_writable_workspace_with_socket(repo, mode, &control_path);
         }
 
