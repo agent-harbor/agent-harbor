@@ -14,6 +14,9 @@ pub mod fs_snapshots_config;
 
 mod agentfs;
 
+#[cfg(target_os = "windows")]
+pub mod winfsp_host;
+
 #[cfg(all(feature = "zfs", unix))]
 mod zfs;
 #[cfg(all(feature = "zfs", not(unix)))]
