@@ -1470,9 +1470,18 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
-        // Add the prompt as argument if provided
+        // Add the prompt as argument if provided.
+        //
+        // The `--` separator is mandatory: review-agent prompts begin with YAML
+        // frontmatter (`---\ntitle: ...\n---`), and Claude Code's CLI parser
+        // treats any argument starting with `--` (or `---`) as a flag and exits
+        // with "unknown option" before the prompt is ever sent to the model.
+        // The separator forces the next argv element to be parsed as a
+        // positional argument, which is what every `ah review` reviewer
+        // depends on.
         if let Some(prompt) = &config.prompt {
             if !prompt.is_empty() {
+                cmd.arg("--");
                 cmd.arg(prompt);
             }
         }
@@ -2160,6 +2169,83 @@ mod tests {
                 assert!(msg.contains("non-interactive"));
             }
             _ => panic!("Expected CredentialCopyFailed error, got: {:?}", err),
+        }
+    }
+
+    /// Regression: ensure prompts that start with `---` (YAML frontmatter,
+    /// e.g. every generated `ah review` reviewer prompt) are passed after a
+    /// `--` end-of-options separator. Without the separator Claude Code's CLI
+    /// parser interprets the prompt's leading `---` as an unknown option and
+    /// exits with status 1 before the model is ever invoked — see the failure
+    /// reproduced during the platform security campaign on 2026-05-29.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_prepare_launch_separates_prompt_from_flags_with_double_dash() {
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        // Plant credentials so prepare_launch passes the auth preflight.
+        let claude_dir = temp_home.path().join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
+        let credentials_path = claude_dir.join(".credentials.json");
+        let test_creds = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
+        tokio::fs::write(&credentials_path, test_creds).await.unwrap();
+
+        let yaml_prompt = "---\ntitle: Shared Review Harness\n---\n\nDo the review.";
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some(yaml_prompt.to_string()),
+            api_key: None,
+            api_server: None,
+            model: None,
+            interactive: false,
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: ah_domain_types::AgentOutputConfig::default(),
+            task_manager_socket: None,
+            skill_files: vec![],
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+
+        let prompt_idx = args
+            .iter()
+            .position(|a| a == yaml_prompt)
+            .unwrap_or_else(|| panic!("prompt argument not found in argv: {args:?}"));
+        assert!(
+            prompt_idx > 0,
+            "prompt is the very first argument: {args:?}"
+        );
+        assert_eq!(
+            args[prompt_idx - 1],
+            "--",
+            "expected `--` to immediately precede the prompt argument; argv={args:?}"
+        );
+
+        // Sanity: every preceding token must be either a recognised flag or
+        // its associated value, never another positional argument, otherwise
+        // Claude Code would still treat them as flags before reaching the
+        // separator.
+        for arg in &args[..prompt_idx - 1] {
+            assert!(
+                arg.starts_with('-') || arg == "json" || arg == "stream-json" || !arg.is_empty(),
+                "unexpected positional argument before separator: {arg:?} in {args:?}"
+            );
         }
     }
 
