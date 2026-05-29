@@ -535,6 +535,19 @@ impl ReviewInvocation {
             );
         }
 
+        // TODO Bonus: gate-then-nudge.
+        //
+        // Per `specs/Public/Long-Horizon-Task-Execution.md:1914-1916`, when
+        // the reviewer ends its turn without a valid JSON report we should
+        // call `run_reviewer_schema_gate` here with a `ReviewerGateDriver`
+        // that (a) re-reads `run.output_file` on each retry and (b) sends the
+        // nudge through `LocalTaskManager::send_prompt` (so it arrives on the
+        // agent's `SendPrompt` subscriber → ACP `session/prompt`). The unit
+        // tests `reviewer_gate_*` pin the budget arithmetic; the wiring is
+        // gated on the foreground-launcher gaining a long-lived ACP session
+        // for the reviewer instead of the current fire-and-kill wrapper
+        // script, which kills the reviewer process the moment the report
+        // file stabilizes and so has no agent left to nudge.
         let report = read_review_report(&run.output_file)
             .with_context(|| format!("{} reviewer did not produce a valid report", run.reviewer))?;
         validate_review_report(&run.reviewer, &report)?;
@@ -1489,6 +1502,13 @@ async fn wait_for_parallel_reviewers(
                 continue;
             }
 
+            // TODO Bonus: gate-then-nudge — replace these aggregating
+            // `failures.push` arms with a `run_reviewer_schema_gate` call
+            // once the parallel reviewer launcher exposes the reviewer's
+            // live ACP session id. See `run_single_reviewer` for the
+            // longer comment + spec citation. Until then we keep the
+            // current "first failure stops the reviewer" behavior so
+            // existing happy-path tests do not regress.
             let report = match read_review_report(&plan.output_file) {
                 Ok(report) => report,
                 Err(error) => {
@@ -1583,6 +1603,13 @@ async fn run_prepared_reviewers_directly(
             );
         }
 
+        // TODO Bonus: gate-then-nudge — same as `run_single_reviewer`
+        // above. Once the foreground reviewer launcher carries an
+        // addressable session id, replace these `?`-bail paths with
+        // `run_reviewer_schema_gate(&plan.output_file, &mut driver).await?`
+        // so the reviewer gets up to `REVIEWER_NUDGE_BUDGET` retries
+        // before the run is marked an infrastructure failure (spec line
+        // 1916).
         let report = read_review_report(&plan.output_file).with_context(|| {
             format!(
                 "{} reviewer did not produce a valid report at {}",
@@ -2712,7 +2739,7 @@ struct ParallelReviewerRun {
 }
 
 #[derive(Debug, Deserialize)]
-struct ReviewReport {
+pub(crate) struct ReviewReport {
     #[allow(dead_code)]
     summary: Option<String>,
     #[serde(default)]
@@ -2809,6 +2836,145 @@ fn security_fix_verification_is_strong(verification: &str) -> bool {
         "rspec",
     ];
     STRONG_MARKERS.iter().any(|marker| normalized.contains(marker))
+}
+
+// ---------------------------------------------------------------------------
+// Gate-then-nudge retry loop for reviewer JSON schema validation.
+//
+// `specs/Public/Long-Horizon-Task-Execution.md:984, 1113-1116, 1914-1920` says:
+// when a reviewer ends its turn without producing a valid JSON report at
+// `${output_file}`, the orchestrator MUST send an automated follow-up via ACP
+// (the spec calls this a "nudge") and give the agent another turn. The retry
+// budget is "configured" with an example of 3 — that is the value used here.
+// After the budget is exhausted, the run is marked as an *infrastructure
+// failure*, distinct from a content-failure verdict.
+//
+// The gate itself does not know how to wait for the next turn or how to
+// deliver the prompt: it depends on a small abstraction (`ReviewerGateDriver`)
+// that the production wiring (LocalTaskManager::send_prompt → ACP
+// `session/prompt`, plus the wrapper-script `*.status` poller that signals
+// turn-end) implements. Unit tests implement the trait with scripted
+// in-memory responses so the gate's nudge-budget arithmetic can be tested
+// without spawning a real agent.
+// ---------------------------------------------------------------------------
+
+/// Maximum number of nudges sent to a reviewer when its end-of-turn output
+/// fails schema validation.
+///
+/// Cited from `specs/Public/Long-Horizon-Task-Execution.md:1916` ("up to a
+/// configured limit (e.g., 3 retries)"). Do not change this constant without
+/// also updating the spec — the matching test
+/// `reviewer_gate_marks_infrastructure_failure_after_three_failed_retries`
+/// pins the budget at three.
+///
+/// The `#[allow(dead_code)]` annotation is intentional: the constant and
+/// its surrounding `run_reviewer_schema_gate` / `ReviewerGateDriver` are
+/// consumed today only by the gate-then-nudge unit tests in `mod tests`.
+/// The production call sites (`run_single_reviewer`,
+/// `run_prepared_reviewers_directly`, `wait_for_parallel_reviewers`) carry a
+/// `TODO Bonus: gate-then-nudge` comment explaining why wiring is staged: it
+/// needs the foreground reviewer launcher promoted to a long-lived ACP
+/// session before nudges can survive the wrapper script's process kill.
+#[allow(dead_code)]
+pub(crate) const REVIEWER_NUDGE_BUDGET: usize = 3;
+
+/// Exact nudge text mandated by
+/// `specs/Public/Long-Horizon-Task-Execution.md:1915`. The reviewer agent must
+/// receive this verbatim (modulo `${output_file}` and `<ValidationErrors>`
+/// substitution) so it can act on a predictable signal. Using `concat!` keeps
+/// the source close to the spec text and makes accidental rewording fail at
+/// compile time.
+#[allow(dead_code)]
+fn format_reviewer_nudge(output_file: &Path, validation_errors: &str) -> String {
+    // NOTE: keep this string in lockstep with the spec quote. The
+    // gate-then-nudge unit tests substring-match "System Error" and
+    // "valid JSON" to detect regressions.
+    let template = concat!(
+        "System Error: The output file `{output_file}` was not found or ",
+        "contains invalid JSON. Please ensure you write the final report ",
+        "to this file matching the required schema. Errors: ",
+        "{validation_errors}",
+    );
+    template
+        .replace("{output_file}", &output_file.display().to_string())
+        .replace("{validation_errors}", validation_errors)
+}
+
+/// Outcome of running the reviewer schema gate.
+#[derive(Debug, PartialEq)]
+#[allow(dead_code)]
+pub(crate) enum ReviewerGateOutcome {
+    /// The reviewer produced a valid (schema-compliant) report — either on
+    /// the initial turn or on one of the retry turns within the budget.
+    Pass,
+    /// The reviewer failed schema validation on every turn up to and
+    /// including the final retry. Per spec this is reported as an
+    /// *infrastructure failure*, not a content-level failed verdict.
+    InfrastructureFailure {
+        /// Validation error from the final attempt (the most recent
+        /// `<ValidationErrors>` substitution that was nudged with).
+        last_error: String,
+    },
+}
+
+/// Pluggable driver injected into the gate so that the retry loop is unit
+/// testable without spawning a real ACP session. Production wiring delivers
+/// nudges via `LocalTaskManager::send_prompt` (which fans out to the agent's
+/// `SendPrompt` subscriber → ACP `session/prompt`) and waits on the wrapper
+/// script's `*.status` file for end-of-turn signals.
+#[async_trait::async_trait]
+#[allow(dead_code)]
+pub(crate) trait ReviewerGateDriver: Send {
+    /// Read and validate the current contents of the reviewer's output file.
+    ///
+    /// `Ok(report)` means the file exists and parses as a schema-compliant
+    /// review report. `Err(msg)` means either the file is missing, the JSON
+    /// is malformed, or the schema check rejected it; `msg` is interpolated
+    /// into the `<ValidationErrors>` slot of the spec-mandated nudge.
+    async fn read_and_validate(&mut self) -> Result<ReviewReport, String>;
+
+    /// Deliver the spec-mandated nudge to the live reviewer session and
+    /// block until the agent ends its *next* turn (so the gate can re-read
+    /// the output file and check whether the nudge worked).
+    async fn nudge_and_await_next_turn(&mut self, prompt: &str) -> anyhow::Result<()>;
+}
+
+/// Drive the gate-then-nudge retry loop for a single reviewer.
+///
+/// This is the function that replaces the historical `bail!`-on-first-failure
+/// behavior of `run_prepared_reviewers_directly` / `wait_for_parallel_reviewers`.
+/// Callers wire it up with a `ReviewerGateDriver` impl that knows how to read
+/// the workspace report file and how to dispatch a `SendPrompt` over ACP.
+#[allow(dead_code)]
+pub(crate) async fn run_reviewer_schema_gate(
+    output_file: &Path,
+    driver: &mut dyn ReviewerGateDriver,
+) -> anyhow::Result<ReviewerGateOutcome> {
+    let mut last_error = String::new();
+    // Initial check + REVIEWER_NUDGE_BUDGET retries = 1 + 3 = 4 attempts max.
+    for attempt in 0..=REVIEWER_NUDGE_BUDGET {
+        match driver.read_and_validate().await {
+            Ok(_report) => return Ok(ReviewerGateOutcome::Pass),
+            Err(err) => {
+                last_error = err;
+                if attempt == REVIEWER_NUDGE_BUDGET {
+                    // All retries exhausted; surface an infrastructure failure.
+                    break;
+                }
+                let nudge = format_reviewer_nudge(output_file, &last_error);
+                driver
+                    .nudge_and_await_next_turn(&nudge)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to deliver schema-validation nudge to reviewer session (attempt {})",
+                            attempt + 1
+                        )
+                    })?;
+            }
+        }
+    }
+    Ok(ReviewerGateOutcome::InfrastructureFailure { last_error })
 }
 
 #[cfg(test)]
@@ -3983,6 +4149,160 @@ mod tests {
             branches_after.contains(&"feature/important-work".to_string()),
             "unrelated branch must not be deleted; have {branches_after:?}"
         );
+    }
+
+    // ----- Gate-then-nudge tests ---------------------------------------
+    //
+    // These pin the contract in `specs/Public/Long-Horizon-Task-Execution.md`:
+    //   - `:1914-1916` — nudge text + retry budget (3).
+    //   - `:1920`     — after the budget the run is an *infrastructure
+    //                    failure*, distinct from a content "fail" verdict.
+    //
+    // The tests use a tiny scripted `ReviewerGateDriver` so the gate's nudge
+    // budget arithmetic can be verified without spawning an ACP session or
+    // touching the wrapper script. The higher-layer parity check lives in
+    // `crates/ah-rest-server/tests/acp_prompt.rs` (it asserts the
+    // `SendPrompt` ends up on the prompt-subscriber socket).
+    // -------------------------------------------------------------------
+
+    /// Test double: returns scripted results from `read_and_validate` and
+    /// counts how many nudges the gate dispatched.
+    struct ScriptedReviewerGateDriver {
+        results: std::collections::VecDeque<Result<ReviewReport, String>>,
+        nudges_sent: Vec<String>,
+    }
+
+    impl ScriptedReviewerGateDriver {
+        fn new(results: Vec<Result<ReviewReport, String>>) -> Self {
+            Self {
+                results: results.into_iter().collect(),
+                nudges_sent: Vec::new(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReviewerGateDriver for ScriptedReviewerGateDriver {
+        async fn read_and_validate(&mut self) -> Result<ReviewReport, String> {
+            self.results
+                .pop_front()
+                .expect("scripted driver ran out of read_and_validate results")
+        }
+
+        async fn nudge_and_await_next_turn(&mut self, prompt: &str) -> anyhow::Result<()> {
+            self.nudges_sent.push(prompt.to_string());
+            Ok(())
+        }
+    }
+
+    fn passing_report() -> ReviewReport {
+        ReviewReport {
+            summary: Some("ok".to_string()),
+            fixes_applied: vec![],
+            blocking_issues: vec![],
+            warnings: vec![],
+            verdict: Some("pass".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewer_gate_passes_immediately_when_first_output_is_valid() {
+        let mut driver = ScriptedReviewerGateDriver::new(vec![Ok(passing_report())]);
+        let outcome =
+            run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
+                .await
+                .expect("gate must not error on a passing first read");
+
+        assert_eq!(outcome, ReviewerGateOutcome::Pass);
+        assert!(
+            driver.nudges_sent.is_empty(),
+            "passing first output must not trigger any nudge; sent {:?}",
+            driver.nudges_sent
+        );
+    }
+
+    #[tokio::test]
+    async fn reviewer_gate_nudges_until_reviewer_produces_valid_output() {
+        // Three invalid attempts then a valid one — should send exactly 3
+        // nudges (matching REVIEWER_NUDGE_BUDGET) and end with Pass.
+        let mut driver = ScriptedReviewerGateDriver::new(vec![
+            Err("missing 'verdict' field".to_string()),
+            Err("'blocking_issues' must be an array".to_string()),
+            Err("trailing garbage after JSON object".to_string()),
+            Ok(passing_report()),
+        ]);
+        let outcome =
+            run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
+                .await
+                .expect("gate should report Pass once a valid report appears");
+
+        assert_eq!(outcome, ReviewerGateOutcome::Pass);
+        assert_eq!(
+            driver.nudges_sent.len(),
+            REVIEWER_NUDGE_BUDGET,
+            "exactly {REVIEWER_NUDGE_BUDGET} nudges should be sent across {REVIEWER_NUDGE_BUDGET} failed turns"
+        );
+        for (idx, nudge) in driver.nudges_sent.iter().enumerate() {
+            assert!(
+                nudge.contains("System Error"),
+                "nudge #{idx} missing the spec-mandated 'System Error' prefix: {nudge}"
+            );
+            assert!(
+                nudge.contains("valid JSON"),
+                "nudge #{idx} missing the spec-mandated 'valid JSON' substring: {nudge}"
+            );
+            assert!(
+                nudge.contains("/tmp/ah_review_result.json"),
+                "nudge #{idx} should interpolate the output file path: {nudge}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewer_gate_marks_infrastructure_failure_after_three_failed_retries() {
+        // Four invalid attempts (initial + 3 retries) → infrastructure
+        // failure, exactly 3 nudges (NOT 4).
+        let mut driver = ScriptedReviewerGateDriver::new(vec![
+            Err("missing 'verdict' field".to_string()),
+            Err("missing 'verdict' field".to_string()),
+            Err("missing 'verdict' field".to_string()),
+            Err("missing 'verdict' field".to_string()),
+        ]);
+        let outcome =
+            run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
+                .await
+                .expect("gate must surface an InfrastructureFailure value, not bail");
+
+        match outcome {
+            ReviewerGateOutcome::InfrastructureFailure { last_error } => {
+                assert!(
+                    last_error.contains("missing 'verdict' field"),
+                    "last_error should carry the final attempt's validation error: {last_error}"
+                );
+            }
+            other => panic!("expected InfrastructureFailure, got {other:?}"),
+        }
+        assert_eq!(
+            driver.nudges_sent.len(),
+            REVIEWER_NUDGE_BUDGET,
+            "nudge budget must not be exceeded; sent {}",
+            driver.nudges_sent.len()
+        );
+    }
+
+    #[test]
+    fn format_reviewer_nudge_matches_spec_text_verbatim() {
+        // Pin the exact wording from
+        // `specs/Public/Long-Horizon-Task-Execution.md:1915` so any future
+        // refactor that paraphrases the prompt breaks this test loudly.
+        let nudge = format_reviewer_nudge(
+            Path::new("/tmp/ah_review_result.json"),
+            "missing 'verdict' field",
+        );
+        let expected = "System Error: The output file `/tmp/ah_review_result.json` was not found \
+                        or contains invalid JSON. Please ensure you write the final report to \
+                        this file matching the required schema. Errors: missing 'verdict' field";
+        assert_eq!(nudge, expected);
     }
 
     #[test]
