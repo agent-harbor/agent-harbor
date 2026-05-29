@@ -105,6 +105,8 @@ SOURCE_SCRIPTS = [
     SourceScript("tests/native-linux-package-upgrade/prepare-incus-deb-package-base.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-incus-deb-upgrade-test.sh", "tests/native-linux-package-upgrade/guest-deb-upgrade-driver.sh"),
     SourceScript("tests/native-linux-package-upgrade/run-incus-deb-rollback-upgrade-test.sh", "tests/native-linux-package-upgrade/guest-deb-rollback-upgrade-driver.sh"),
+    SourceScript("tests/native-linux-package-upgrade/prepare-incus-rpm-package-base.sh"),
+    SourceScript("tests/native-linux-package-upgrade/run-incus-rpm-upgrade-test.sh", "tests/native-linux-package-upgrade/guest-rpm-upgrade-driver.sh"),
     SourceScript("tests/portable-linux-upgrade/run-portable-tarball-upgrade-test.sh", "tests/portable-linux-upgrade/guest-portable-tarball-upgrade-driver.sh"),
     SourceScript("tests/portable-linux-upgrade/run-portable-linux-evidence-gate.sh"),
     SourceScript("tests/appimage-linux-upgrade/run-appimage-upgrade-test.sh", "tests/appimage-linux-upgrade/guest-appimage-upgrade-driver.sh"),
@@ -220,6 +222,8 @@ SLOW_TARGETS_NOT_RUN = [
     "test-incus-native-linux-deb-upgrade",
     "test-incus-native-linux-deb-rollback-upgrade",
     "test-incus-native-linux-deb-post-takeover-rollback-upgrade",
+    "test-incus-rpm-package-base",
+    "test-incus-native-linux-rpm-upgrade",
     "test-package-activation-release-gate",
 ]
 

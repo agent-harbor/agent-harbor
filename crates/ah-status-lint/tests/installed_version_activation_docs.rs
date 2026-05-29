@@ -822,6 +822,17 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    assert_all_present(
+        "Incus RPM package workload Just targets",
+        &justfile,
+        &[
+            "test-incus-rpm-package-base:",
+            "prepare-incus-rpm-package-base.sh",
+            "test-incus-native-linux-rpm-upgrade:",
+            "run-incus-rpm-upgrade-test.sh",
+        ],
+        &log,
+    );
     let linux_package_activation_gate_design = read_repo(
         "tests/package-activation-gate/Linux-Package-Activation-Gate-Test-Design.md",
         &log,
@@ -951,6 +962,48 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    let incus_rpm_design = read_repo(
+        "tests/native-linux-package-upgrade/Incus-RPM-Upgrade-Test-Design.md",
+        &log,
+    );
+    assert_all_present(
+        "Incus RPM upgrade design",
+        &incus_rpm_design,
+        &[
+            "core RPM/dnf upgrade path only",
+            "real version N and N+1 `.rpm` packages",
+            "`agent-harbor-fs`",
+            "`agent-harbor-cli`",
+            "production nFPM",
+            "real `dnf` and `rpm`",
+            "`guest-rpm-upgrade-driver.sh`",
+            "`prepare-incus-rpm-package-base.sh`",
+            "target/test-logs/incus-rpm-package-base/<run-id>/",
+            "`images:rockylinux/9`",
+            "`ah-incus-rpm-base-*`",
+            "`ah-incus-rpm-clone-*`",
+            "`ahrpm*`",
+            "`createrepo_c`",
+            "`file:///opt/agent-harbor-rpm-prereq-repo`",
+            "does not depend on guest-side remote dnf metadata",
+            "`AH_INCUS_RPM_BASE_ENV_FILE`",
+            "`run-incus-rpm-upgrade-test.sh`",
+            "package_manager=dnf",
+            "old-runner survival",
+            "daemon handoff",
+            "cleanup refusal/success",
+            "no-simulator",
+            "RPM rollback or post-takeover rollback",
+            "APK/apk",
+            "Pacman/Arch",
+            "Incus `agent-harbor-ai-tools`",
+            "VM package workloads",
+            "macOS package workloads",
+            "Windows package workloads",
+            "full M6/M7 completion",
+        ],
+        &log,
+    );
     let package_test_log_hygiene_design = read_repo(
         "tests/package-test-log-hygiene/Package-Test-Log-Hygiene-Test-Design.md",
         &log,
@@ -978,6 +1031,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "`just test-native-linux-package-post-takeover-rollback-evidence-gate-self-test`",
             "must not run the native package matrix",
             "Incus DEB package",
+            "Incus RPM package",
         ],
         &log,
     );
@@ -1446,9 +1500,89 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             log.failure_hint()
         );
     }
+
+    let incus_rpm_upgrade = m6_verifications
+        .get("incus_native_linux_rpm_upgrade_preserves_live_sessions")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the Incus RPM/dnf package-manager workload separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        incus_rpm_upgrade.status,
+        "completed",
+        "Incus RPM/dnf workload proof must be marked completed after the real Incus target passed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-incus-rpm-package-base`",
+        "`just test-incus-native-linux-rpm-upgrade`",
+        "`tests/native-linux-package-upgrade/Incus-RPM-Upgrade-Test-Design.md`",
+        "`ah-incus-rpm-base-*`",
+        "`ah-incus-rpm-clone-*`",
+        "`ahrpm*`",
+        "`AH_INCUS_RPM_IMAGE_REF`",
+        "`images:rockylinux/9`",
+        "`createrepo_c`",
+        "`file:///opt/agent-harbor-rpm-prereq-repo`",
+        "`AH_INCUS_RPM_BASE_INSTANCE`",
+        "`AH_INCUS_RPM_SNAPSHOT_NAME`",
+        "`AH_INCUS_RPM_PROJECT`",
+        "`AH_INCUS_RPM_BASE_ARTIFACT_ID`",
+        "`AH_INCUS_RPM_NETWORK_NAME`",
+        "real N/N+1 nFPM `agent-harbor-fs` and `agent-harbor-cli` `.rpm` packages",
+        "`guest-rpm-upgrade-driver.sh`",
+        "real `dnf` and `rpm`",
+        "old `ah agent record` runner survives",
+        "daemon handoff",
+        "new runner uses N+1",
+        "cleanup refuses the live old runner",
+        "succeeds after it exits",
+        "`target/test-logs/incus-rpm-package-base/20260529T043406Z-815594`",
+        "`target/test-logs/incus-native-linux-rpm-upgrade/20260529T043913Z-825428`",
+        "`target/test-logs/incus-rpm-package-base/20260529T043913Z-825428-base`",
+        "`status=passed`",
+        "`package_manager=dnf`",
+        "`old_runner_survived=true`",
+        "`daemon_handoff=true`",
+        "`new_runner_on_n_plus_one=true`",
+        "`cleanup_refusal=true`",
+        "`cleanup_success=true`",
+        "`guest_evidence_pulled=true`",
+        "`clone_deleted_before_success=true`",
+        "`real_nfpm_rpm_packages_built=true`",
+        "`no_simulator_shortcuts=true`",
+        "generated base/network cleanup confirmed",
+        "does not claim RPM rollback or post-takeover rollback",
+        "APK/apk",
+        "Pacman/Arch",
+        "Incus `agent-harbor-ai-tools`",
+        "real-adapter package-manager sessions",
+        "VM/macOS/Windows package workloads",
+        "Linux package release-gate integration",
+        "full M6/M7 completion",
+    ] {
+        assert!(
+            incus_rpm_upgrade.description.contains(term)
+                || incus_rpm_upgrade
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Incus RPM/dnf workload proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            incus_rpm_upgrade.description,
+            incus_rpm_upgrade.evidence,
+            log.failure_hint()
+        );
+    }
     assert!(
         !m6.contains("Incus DEB post-takeover rollback remains outstanding"),
         "M6 must not keep the Incus DEB post-takeover rollback proof listed as outstanding after the proof was added; {}",
+        log.failure_hint()
+    );
+    assert!(
+        !m6.contains("remaining non-DEB Incus package-manager workloads"),
+        "M6 must narrow non-DEB Incus wording after the RPM/dnf upgrade proof was added; {}",
         log.failure_hint()
     );
     assert!(
@@ -1506,7 +1640,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "portable tarball, AppImage upgrade, AppImage rollback, and AppImage post-takeover rollback",
         "`appimage_post_takeover_rollback`",
         "does not claim full M6/M7 completion",
-        "remaining non-DEB Incus package-manager workloads",
+        "remaining APK/apk and Pacman/Arch Incus package-manager workloads",
         "non-Docker portable/AppImage platform coverage",
         "VM/macOS/Windows package workloads",
         "full cross-platform release-gate orchestration",
@@ -1549,16 +1683,18 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "log path byte-size summaries",
         "compact success output",
         "machine-readable summary/assertion JSON",
-        "completed Incus DEB upgrade and rollback workload scripts",
+        "completed Incus DEB upgrade and rollback workload scripts plus the Incus RPM upgrade workload scripts",
         "`just test-incus-native-linux-deb-rollback-upgrade`",
         "`test-incus-native-linux-deb-post-takeover-rollback-upgrade`",
+        "`just test-incus-rpm-package-base`",
+        "`just test-incus-native-linux-rpm-upgrade`",
         "controlled passing/failing runtime fixtures",
         "`just test-linux-package-activation-gate-self-test`",
         "`just test-prepared-guest-lease-maintenance`",
         "source-contracts.json",
         "`assertions.json`",
         "does not claim the full host-side package harness",
-        "remaining non-DEB Incus package-manager workloads",
+        "remaining APK/apk and Pacman/Arch Incus package-manager workloads",
         "VM/macOS/Windows package workloads",
         "full M6/M7 release gates",
     ] {
@@ -2229,10 +2365,11 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`just test-incus-native-linux-deb-upgrade`",
         "`just test-incus-native-linux-deb-rollback-upgrade`",
         "`just test-incus-native-linux-deb-post-takeover-rollback-upgrade`",
+        "`just test-incus-native-linux-rpm-upgrade`",
         "`just test-native-linux-package-post-takeover-rollback-evidence-gate`",
         "eight nested DEB/RPM/APK/Pacman core and AI-tools publication-failure rollback proof evidence directories",
         "Decoded real third-party adapter session events with mocked LLM",
-        "remaining non-DEB Incus package-manager workloads",
+        "remaining APK/apk and Pacman/Arch Incus package-manager workloads",
         "VM package workloads",
         "macOS",
         "Windows",
@@ -2287,7 +2424,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "does not claim AppImage auto-update, Incus restore, VM snapshot restore, macOS, Windows, real adapter AppImage sessions, non-Docker portable gates",
             "The completed Linux-slice coverage policy is covered by `just test-linux-package-activation-gate`",
             "release-mode fail-closed validation and developer-mode capability-aware non-release summaries",
-            "remaining non-DEB Incus package-manager workloads",
+            "remaining APK/apk and Pacman/Arch Incus package-manager workloads",
             "VM package workloads",
             "The log-hygiene gate satisfies the per-test log file and concise",
             "slow native package matrices",

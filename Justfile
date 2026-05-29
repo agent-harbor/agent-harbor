@@ -527,6 +527,14 @@ test-incus-deb-package-base:
 test-incus-native-linux-deb-upgrade:
     @./tests/native-linux-package-upgrade/run-incus-deb-upgrade-test.sh
 
+# Build and validate a Linux-only Rocky/RHEL-family Incus prepared base snapshot for the RPM workload.
+test-incus-rpm-package-base:
+    @./tests/native-linux-package-upgrade/prepare-incus-rpm-package-base.sh
+
+# Run the Incus-backed RPM/dnf package-manager upgrade proof for M6.
+test-incus-native-linux-rpm-upgrade:
+    @./tests/native-linux-package-upgrade/run-incus-rpm-upgrade-test.sh
+
 # Run the Incus-backed DEB/apt rollback fault-injection proof for M6.
 test-incus-native-linux-deb-rollback-upgrade:
     @./tests/native-linux-package-upgrade/run-incus-deb-rollback-upgrade-test.sh
