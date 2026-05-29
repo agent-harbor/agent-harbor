@@ -81,9 +81,7 @@ impl WinFspHost {
             .with_context(|| format!("creating WinFsp host log at {}", log_path.display()))?;
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(stderr_file));
 
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("spawning {}", host_exe.display()))?;
+        let child = cmd.spawn().with_context(|| format!("spawning {}", host_exe.display()))?;
 
         wait_for_control_file(mount_point, ready_timeout, child.id()).map_err(|e| {
             // Best-effort cleanup if the mount never came up.
@@ -249,7 +247,10 @@ fn prepare_mount_point(mount_point: &Path) -> Result<()> {
             // Empty leftover dir from a prior unclean shutdown — remove
             // it so WinFsp can claim the path.
             std::fs::remove_dir(mount_point).with_context(|| {
-                format!("removing stale empty mount-point dir {}", mount_point.display())
+                format!(
+                    "removing stale empty mount-point dir {}",
+                    mount_point.display()
+                )
             })?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => { /* expected */ }

@@ -831,13 +831,9 @@ impl FsSnapshotProvider for AgentFsProvider {
             // set the override is honored as-is — tests and manual
             // bench runs that point at a foreign mount must continue
             // to work without spawning a competing host.
-            if !control_path.exists()
-                && std::env::var_os("AGENTFS_CONTROL_PATH").is_none()
-            {
+            if !control_path.exists() && std::env::var_os("AGENTFS_CONTROL_PATH").is_none() {
                 ensure_process_winfsp_host()
-                    .map_err(|e| Error::provider(format!(
-                        "starting agentfs-winfsp-host: {e}"
-                    )))?;
+                    .map_err(|e| Error::provider(format!("starting agentfs-winfsp-host: {e}")))?;
             }
             return self.prepare_writable_workspace_with_socket(repo, mode, &control_path);
         }
