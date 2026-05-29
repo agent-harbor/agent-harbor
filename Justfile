@@ -519,6 +519,14 @@ test-native-linux-nfpm-activation:
 test-native-linux-deb-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-upgrade-test.sh
 
+# Build and validate a Linux-only Ubuntu Incus prepared base snapshot for the DEB workload.
+test-incus-deb-package-base:
+    @./tests/native-linux-package-upgrade/prepare-incus-deb-package-base.sh
+
+# Run the Incus-backed DEB/apt package-manager upgrade proof for M6.
+test-incus-native-linux-deb-upgrade:
+    @./tests/native-linux-package-upgrade/run-incus-deb-upgrade-test.sh
+
 # Run the Docker-backed DEB/apt package-manager rollback fault-injection proof.
 test-native-linux-deb-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-rollback-upgrade-test.sh

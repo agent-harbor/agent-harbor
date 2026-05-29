@@ -6,12 +6,12 @@ Add a Linux-verifiable gate for the completed uninterrupted-upgrade package
 and prepared-guest test harness slices that prevents verbose inline logs from
 returning to host output. The gate closes the M6 checklist item for per-test
 log files and concise failure summaries without claiming the full host-side
-package harness, Incus package workloads, VM restore executors, macOS,
-Windows, AppImage auto-update, or full release gates.
+package harness, remaining Incus package workloads, VM restore executors,
+macOS, Windows, AppImage auto-update, or full release gates.
 
 The gate is intentionally about evidence hygiene, not package behavior. It
 does not rerun slow package matrices, Docker base-image builds, AppImage
-bundling, Incus lifecycle tests, or package-manager upgrade workloads.
+bundling, Incus lifecycle tests, or slow package-manager upgrade workloads.
 
 ## Scope
 
@@ -19,7 +19,8 @@ The source-contract check covers the Just-facing package/prepared test
 entrypoints that represent completed Linux-verifiable slices:
 
 - Native Linux package upgrade, rollback, matrix, prepared-matrix, base-image,
-  and evidence-gate entrypoints under `tests/native-linux-package-upgrade/`.
+  Incus DEB workload, and evidence-gate entrypoints under
+  `tests/native-linux-package-upgrade/`.
 - Portable tarball and portable/AppImage evidence-gate entrypoints under
   `tests/portable-linux-upgrade/`.
 - AppImage upgrade and rollback entrypoints under
@@ -102,8 +103,8 @@ post-takeover publication-failure rollback evidence.
 These targets are deliberately lightweight. The gate must not run the native
 package matrix, rollback matrix, package-manager post-takeover rollback
 proofs, AI-tools package-manager post-takeover rollback proofs, Docker
-base-image builders, AppImage bundler, Incus lifecycle proof, or slow
-evidence-bundle producers.
+base-image builders, AppImage bundler, Incus lifecycle proof, Incus DEB
+package workload, or slow evidence-bundle producers.
 
 The prepared-matrix evidence-export self-test uses explicit wrapper self-test
 environment variables to replace only the prepare, validate, and matrix
@@ -151,7 +152,8 @@ sizes. Full logs remain in evidence files.
 This gate does not claim:
 
 - Full host-side package-upgrade harness completion.
-- Incus package-manager upgrade or rollback workloads.
+- Remaining Incus package-manager workloads beyond the completed DEB/apt
+  upgrade slice, including rollback coverage.
 - QEMU/libvirt VM package workloads or restore executors.
 - macOS or Windows package workloads.
 - AppImage auto-update behavior.

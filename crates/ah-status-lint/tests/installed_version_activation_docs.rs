@@ -808,6 +808,17 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    assert_all_present(
+        "Incus DEB package workload Just targets",
+        &justfile,
+        &[
+            "test-incus-deb-package-base:",
+            "prepare-incus-deb-package-base.sh",
+            "test-incus-native-linux-deb-upgrade:",
+            "run-incus-deb-upgrade-test.sh",
+        ],
+        &log,
+    );
     let linux_package_activation_gate_design = read_repo(
         "tests/package-activation-gate/Linux-Package-Activation-Gate-Test-Design.md",
         &log,
@@ -839,6 +850,46 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         ],
         &log,
     );
+    let incus_deb_design = read_repo(
+        "tests/native-linux-package-upgrade/Incus-DEB-Upgrade-Test-Design.md",
+        &log,
+    );
+    assert_all_present(
+        "Incus DEB upgrade design",
+        &incus_deb_design,
+        &[
+            "first real Incus package-manager workload proof",
+            "core DEB/apt upgrade path only",
+            "real version N and N+1 `.deb` packages",
+            "`agent-harbor-fs`",
+            "`agent-harbor-cli`",
+            "`apt`",
+            "`ah agent record`",
+            "prepared Ubuntu Incus snapshot recipe is a separate maintained artifact",
+            "target/test-logs/incus-deb-package-base/<run-id>/",
+            "`ah-incus-deb-base-*`",
+            "`ah-incus-deb-clone-*`",
+            "`ahdeb*`",
+            "`AH_INCUS_DEB_IMAGE_REF`",
+            "`images:ubuntu/24.04`",
+            "AH_INCUS_DEB_BASE_ARTIFACT_ID",
+            "AH_INCUS_DEB_NETWORK_NAME",
+            "guest network/DNS failure",
+            "`run-incus-deb-upgrade-test.sh`",
+            "`guest-deb-upgrade-driver.sh`",
+            "deletes the clone before reporting success",
+            "generated `ahdeb*` networks",
+            "RPM/dnf",
+            "rollback or post-takeover rollback",
+            "`agent-harbor-ai-tools`",
+            "VM package workloads",
+            "macOS package workloads",
+            "Windows package workloads",
+            "Linux package release-gate integration",
+            "full M6/M7 completion",
+        ],
+        &log,
+    );
     let package_test_log_hygiene_design = read_repo(
         "tests/package-test-log-hygiene/Package-Test-Log-Hygiene-Test-Design.md",
         &log,
@@ -849,6 +900,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         &[
             "source-contract check covers",
             "completed Linux-verifiable slices",
+            "Incus DEB workload",
             "`target/test-logs/<test-name>/<run-id>`",
             "The `<test-name>` evidence namespace is not reused",
             "failure trap or equivalent `on_exit` path",
@@ -864,6 +916,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "`just test-prepared-guest-lease-maintenance`",
             "`just test-native-linux-package-post-takeover-rollback-evidence-gate-self-test`",
             "must not run the native package matrix",
+            "Incus DEB package workload",
         ],
         &log,
     );
@@ -1130,6 +1183,71 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             "Incus prepared snapshot recipe must mention `{term}`; description={:?}; evidence={:?}; {}",
             incus_snapshot_recipe.description,
             incus_snapshot_recipe.evidence,
+            log.failure_hint()
+        );
+    }
+
+    let incus_deb_upgrade = m6_verifications
+        .get("incus_native_linux_deb_upgrade_preserves_live_sessions")
+        .unwrap_or_else(|| {
+            panic!(
+                "M6 must track the first Incus DEB/apt package-manager workload separately; {}",
+                log.failure_hint()
+            )
+        });
+    assert_eq!(
+        incus_deb_upgrade.status,
+        "completed",
+        "Incus DEB/apt workload proof must be marked completed after the real Incus target passed; {}",
+        log.failure_hint()
+    );
+    for term in [
+        "`just test-incus-deb-package-base`",
+        "`just test-incus-native-linux-deb-upgrade`",
+        "`tests/native-linux-package-upgrade/Incus-DEB-Upgrade-Test-Design.md`",
+        "`ah-incus-deb-base-*`",
+        "`ah-incus-deb-clone-*`",
+        "`ahdeb*`",
+        "`AH_INCUS_DEB_IMAGE_REF`",
+        "`images:ubuntu/24.04`",
+        "`AH_INCUS_DEB_BASE_INSTANCE`",
+        "`AH_INCUS_DEB_SNAPSHOT_NAME`",
+        "`AH_INCUS_DEB_PROJECT`",
+        "`AH_INCUS_DEB_BASE_ARTIFACT_ID`",
+        "`AH_INCUS_DEB_NETWORK_NAME`",
+        "real N/N+1 nFPM `agent-harbor-fs` and `agent-harbor-cli` `.deb` packages",
+        "`guest-deb-upgrade-driver.sh`",
+        "real `apt`",
+        "old `ah agent record` runner survives",
+        "daemon handoff",
+        "new runners use N+1",
+        "cleanup refuses the live old runner",
+        "succeeds after it exits",
+        "`target/test-logs/incus-deb-package-base/20260529T010235Z-1639916`",
+        "`target/test-logs/incus-native-linux-deb-upgrade/20260529T010402Z-1791037`",
+        "`status=passed`",
+        "`package_manager=apt`",
+        "`old_runner_survived=true`",
+        "`daemon_handoff=true`",
+        "`cleanup_refusal=true`",
+        "`cleanup_success=true`",
+        "`clone_deleted_before_success=true`",
+        "does not claim RPM/dnf",
+        "rollback or post-takeover rollback",
+        "`agent-harbor-ai-tools`",
+        "VM/macOS/Windows package workloads",
+        "Linux package release-gate integration",
+        "full M6/M7 completion",
+    ] {
+        assert!(
+            incus_deb_upgrade.description.contains(term)
+                || incus_deb_upgrade
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.contains(term)),
+            "Incus DEB/apt workload proof must mention `{term}`; description={:?}; evidence={:?}; {}",
+            incus_deb_upgrade.description,
+            incus_deb_upgrade.evidence,
             log.failure_hint()
         );
     }
@@ -1862,10 +1980,11 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
     for term in [
         "`just test-native-linux-package-base-images`",
         "`just test-prepared-incus-snapshot-recipe`",
-        "Incus package-workload images",
+        "`just test-incus-deb-package-base`",
+        "remaining Incus package-workload images",
         "VM base-snapshot recipes",
         "macOS/Windows disposable-host profiles",
-        "package-manager workload prerequisites outside Docker are not implemented",
+        "package-manager workload prerequisites outside Docker are not fully implemented",
     ] {
         assert!(
             broad_base_recipe_gate.description.contains(term)
@@ -1897,10 +2016,11 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         "`just test-linux-package-activation-gate`",
         "release-mode fail-closed validation",
         "developer-mode capability-aware non-release summaries",
+        "`just test-incus-native-linux-deb-upgrade`",
         "`just test-native-linux-package-post-takeover-rollback-evidence-gate`",
         "eight nested DEB/RPM/APK/Pacman core and AI-tools publication-failure rollback proof evidence directories",
         "Decoded real third-party adapter session events with mocked LLM",
-        "Incus package-manager workloads",
+        "remaining Incus package-manager workloads",
         "VM package workloads",
         "macOS",
         "Windows",
