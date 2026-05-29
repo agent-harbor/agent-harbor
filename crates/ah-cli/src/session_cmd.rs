@@ -9,9 +9,9 @@ use std::time::Duration;
 use ah_rest_api_contract::SessionLogsResponse;
 use ah_rest_api_contract::{
     CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, FilterQuery, ListSessionFilesQuery,
-    ListSessionFsSnapshotsQuery, SessionBranchFromMomentRequest, SessionBranchRequest,
+    ListSessionFsSnapshotsQuery, Session, SessionBranchFromMomentRequest, SessionBranchRequest,
     SessionFileDiffQuery, SessionPromptRequest, SessionRecordingQuery, SessionSeekRequest,
-    SessionSummarizeRequest,
+    SessionSummarizeRequest, SessionTimelineResponse,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -375,7 +375,7 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
-                write_stdout_line(format!("{}\t{:?}", response.id, response.status))
+                write_stdout(format_session_detail(&response))
             }
         }
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
@@ -512,12 +512,7 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)
             } else {
-                write_stdout_line(format!(
-                    "{}\t{} moments\t{} snapshots",
-                    response.session_id,
-                    response.moments.len(),
-                    response.fs_snapshots.len()
-                ))
+                write_stdout(format_session_timeline(&response))
             }
         }
         SessionCommands::Snapshots(args) => {
@@ -756,10 +751,7 @@ fn print_session_logs_response(json: bool, response: SessionLogsResponse) -> Res
     if json {
         print_json(&response)
     } else {
-        for entry in response.items {
-            write_stdout_line(entry.message)?;
-        }
-        Ok(())
+        write_stdout(format_session_logs(&response))
     }
 }
 
@@ -782,7 +774,7 @@ async fn follow_session_logs(config: &Config, json: bool, args: SessionLogsArgs)
             );
             since = Some(since.map_or(entry.ts, |current| current.max(entry.ts)));
             if seen.insert(key) {
-                write_stdout_line(entry.message)?;
+                write_stdout_line(format_log_entry(&entry))?;
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -846,4 +838,404 @@ fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&
         url.push_str(snapshot_id);
     }
     url
+}
+
+/// Render a session detail block for `ah session show`.
+///
+/// Returns a multi-line string (terminated by a trailing newline) that surfaces
+/// the key fields a user expects when inspecting a live session: identity,
+/// status, agent software/model, workspace mount, VCS branch/commit, timestamps,
+/// and the REST links used to drill into events and logs.
+fn format_session_detail(session: &Session) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("ID:        {}\n", session.id));
+    out.push_str(&format!("Status:    {}\n", session.status));
+    if let Some(tenant) = &session.tenant_id {
+        out.push_str(&format!("Tenant:    {}\n", tenant));
+    }
+    if let Some(project) = &session.project_id {
+        out.push_str(&format!("Project:   {}\n", project));
+    }
+    out.push_str(&format!(
+        "Agent:     {} {} (model: {}, count: {})\n",
+        session.agent.agent.software,
+        session.agent.agent.version,
+        session.agent.model,
+        session.agent.count,
+    ));
+    out.push_str(&format!("Runtime:   {:?}\n", session.runtime.runtime_type));
+    out.push_str(&format!(
+        "Workspace: {} (provider: {})\n",
+        session.workspace.mount_path, session.workspace.snapshot_provider,
+    ));
+    if let Some(host) = &session.workspace.host {
+        out.push_str(&format!("Host:      {}\n", host));
+    }
+    if let Some(repo) = &session.vcs.repo_url {
+        out.push_str(&format!("Repo:      {}\n", repo));
+    }
+    if let Some(branch) = &session.vcs.branch {
+        out.push_str(&format!("Branch:    {}\n", branch));
+    }
+    if let Some(commit) = &session.vcs.commit {
+        out.push_str(&format!("Commit:    {}\n", commit));
+    }
+    if !session.task.prompt.is_empty() {
+        out.push_str(&format!("Prompt:    {}\n", session.task.prompt));
+    }
+    if let Some(started) = session.started_at {
+        out.push_str(&format!("Started:   {}\n", started.to_rfc3339()));
+    }
+    if let Some(ended) = session.ended_at {
+        out.push_str(&format!("Ended:     {}\n", ended.to_rfc3339()));
+    }
+    if !session.parent_session_ids.is_empty() {
+        out.push_str(&format!(
+            "Parents:   {}\n",
+            session.parent_session_ids.join(", ")
+        ));
+    }
+    if let Some(continues) = &session.continues_from {
+        out.push_str(&format!("Continues: {}\n", continues));
+    }
+    if let Some(agentfs) = &session.agentfs_branch_id {
+        out.push_str(&format!("AgentFS:   branch {}\n", agentfs));
+    }
+    if let Some(base) = &session.base_snapshot {
+        out.push_str(&format!("Base snap: {}\n", base.id));
+    }
+    if let Some(head) = &session.head_snapshot {
+        out.push_str(&format!("Head snap: {}\n", head.id));
+    }
+    out.push_str(&format!("Self:      {}\n", session.links.self_link));
+    out.push_str(&format!("Events:    {}\n", session.links.events));
+    out.push_str(&format!("Logs:      {}\n", session.links.logs));
+    out
+}
+
+/// Render a single log entry as `<timestamp> <LEVEL> <message>`.
+fn format_log_entry(entry: &ah_rest_api_contract::LogEntry) -> String {
+    format!(
+        "{} {:<5} {}",
+        entry.ts.to_rfc3339(),
+        entry.level.to_string().to_uppercase(),
+        entry.message,
+    )
+}
+
+/// Render the full `SessionLogsResponse` body, one line per entry.
+///
+/// Each line includes the timestamp, the upper-cased log level, and the raw
+/// message. A trailing newline terminates the last entry so subsequent prompt
+/// output starts on its own line; an empty response produces no output.
+fn format_session_logs(response: &SessionLogsResponse) -> String {
+    let mut out = String::new();
+    for entry in &response.items {
+        out.push_str(&format_log_entry(entry));
+        out.push('\n');
+    }
+    out
+}
+
+/// Render the timeline for `ah session timeline`.
+///
+/// Prints a header line with the session id, duration, and the current
+/// playback position, then one line per moment (kind/type/ts/label) and one
+/// line per filesystem snapshot (ts/label/id/branchable). Returns a single
+/// multi-line string ending in a newline.
+fn format_session_timeline(response: &SessionTimelineResponse) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Session:  {}\n", response.session_id));
+    out.push_str(&format!(
+        "Duration: {:.3}s (current: {:.3}s)\n",
+        response.duration_sec, response.current_time,
+    ));
+    if let Some(rec) = &response.recording {
+        out.push_str(&format!(
+            "Recording: format={} input={}{}\n",
+            rec.format,
+            rec.has_input,
+            rec.uri.as_deref().map(|u| format!(" uri={}", u)).unwrap_or_default(),
+        ));
+    }
+
+    out.push_str(&format!("Moments ({}):\n", response.moments.len()));
+    for moment in &response.moments {
+        out.push_str(&format!(
+            "  [{:>8.3}s] {:<8} {:<12} {}{}{}\n",
+            moment.ts,
+            moment.kind,
+            moment.type_,
+            moment.label,
+            moment.description.as_deref().map(|d| format!(" — {}", d)).unwrap_or_default(),
+            moment
+                .fs_snapshot_id
+                .as_deref()
+                .map(|id| format!(" (snap {})", id))
+                .unwrap_or_default(),
+        ));
+    }
+
+    out.push_str(&format!(
+        "Filesystem snapshots ({}):\n",
+        response.fs_snapshots.len()
+    ));
+    for snap in &response.fs_snapshots {
+        out.push_str(&format!(
+            "  [{:>8.3}s] {} {} {} ({} bytes, branchable={})\n",
+            snap.ts, snap.id, snap.label, snap.provider, snap.snapshot.size_bytes, snap.branchable,
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for the human-readable session formatters.
+    //!
+    //! These tests pin the bug fix for Issue B (`ah session show / logs /
+    //! timeline` returning near-empty output): each formatter is exercised
+    //! with a synthetic REST response payload and asserted to surface every
+    //! load-bearing field. Construct the payloads via the public REST contract
+    //! structs so the test fails if the schema changes underneath us.
+    //!
+    //! @tag cli
+    //! @tag session
+    //! @spec specs/Public/CLI.md#ah-session-show
+    //! @spec specs/Public/CLI.md#ah-session-logs
+    //! @spec specs/Public/CLI.md#ah-session-timeline
+    use super::*;
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, LogLevel};
+    use ah_rest_api_contract::{
+        LogEntry, RuntimeConfig, RuntimeType, Session, SessionFsSnapshot, SessionFsSnapshotRef,
+        SessionLinks, SessionLogsResponse, SessionMoment, SessionStatus, SessionTimelineResponse,
+        TaskInfo, VcsInfo, WorkspaceInfo,
+    };
+    use chrono::TimeZone;
+
+    fn sample_session() -> Session {
+        Session {
+            id: "demo-repo/feature".to_string(),
+            tenant_id: Some("tenant-alpha".to_string()),
+            project_id: Some("proj-1".to_string()),
+            task: TaskInfo {
+                prompt: "refactor the parser".to_string(),
+                attachments: Default::default(),
+                labels: Default::default(),
+            },
+            agent: AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: Default::default(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Devcontainer,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: WorkspaceInfo {
+                snapshot_provider: "agentfs".to_string(),
+                mount_path: "/var/ah/workspaces/demo".to_string(),
+                host: Some("executor-7".to_string()),
+                devcontainer_details: None,
+            },
+            vcs: VcsInfo {
+                repo_url: Some("https://github.com/demo/repo".to_string()),
+                branch: Some("feature/parser".to_string()),
+                commit: Some("deadbeef".to_string()),
+            },
+            sandbox: None,
+            llm_provider: None,
+            status: SessionStatus::Running,
+            started_at: Some(chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
+            ended_at: None,
+            parent_session_ids: vec![],
+            continues_from: None,
+            forked_from: None,
+            agentfs_branch_id: Some("branch-42".to_string()),
+            base_snapshot: None,
+            head_snapshot: None,
+            links: SessionLinks {
+                self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
+                events: "/api/v1/sessions/demo-repo/feature/events".to_string(),
+                logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn format_session_detail_surfaces_every_user_visible_field() {
+        let session = sample_session();
+        let rendered = format_session_detail(&session);
+
+        // Identity + status (the bug: previously only these were shown).
+        assert!(rendered.contains("demo-repo/feature"));
+        assert!(rendered.contains("running"));
+
+        // Agent identity must not just be `{:?}` debug output.
+        assert!(
+            rendered.contains("claude"),
+            "agent software should render via Display: {rendered}"
+        );
+        assert!(rendered.contains("sonnet"));
+
+        // Workspace, vcs, and links must all be present.
+        assert!(rendered.contains("/var/ah/workspaces/demo"));
+        assert!(rendered.contains("agentfs"));
+        assert!(rendered.contains("feature/parser"));
+        assert!(rendered.contains("deadbeef"));
+        assert!(rendered.contains("https://github.com/demo/repo"));
+        assert!(rendered.contains("/api/v1/sessions/demo-repo/feature/events"));
+        assert!(rendered.contains("/api/v1/sessions/demo-repo/feature/logs"));
+
+        // Tenant/project/host/agentfs branch — all metadata the REST payload
+        // already carries.
+        assert!(rendered.contains("tenant-alpha"));
+        assert!(rendered.contains("proj-1"));
+        assert!(rendered.contains("executor-7"));
+        assert!(rendered.contains("branch-42"));
+
+        // Prompt and timestamps surface so users can correlate with `ah task`.
+        assert!(rendered.contains("refactor the parser"));
+        assert!(
+            rendered.contains("2023-11-14"),
+            "started_at should render as rfc3339: {rendered}"
+        );
+    }
+
+    #[test]
+    fn format_session_logs_prints_each_entry_with_timestamp_and_level() {
+        let response = SessionLogsResponse {
+            items: vec![
+                LogEntry {
+                    level: LogLevel::Info,
+                    message: "boot complete".to_string(),
+                    ts: chrono::Utc.timestamp_opt(1_700_000_001, 0).unwrap(),
+                },
+                LogEntry {
+                    level: LogLevel::Warn,
+                    message: "model retry".to_string(),
+                    ts: chrono::Utc.timestamp_opt(1_700_000_002, 0).unwrap(),
+                },
+            ],
+            next_page: None,
+        };
+
+        let rendered = format_session_logs(&response);
+
+        // Each message must appear.
+        assert!(rendered.contains("boot complete"));
+        assert!(rendered.contains("model retry"));
+
+        // Timestamp + level must appear (this is what was missing — previously
+        // empty for live sessions because messages were the only field shown
+        // and the formatter was effectively unused).
+        assert!(rendered.contains("INFO"));
+        assert!(rendered.contains("WARN"));
+        assert!(rendered.contains("2023-11-14"));
+
+        // One line per entry plus a trailing newline.
+        assert_eq!(rendered.lines().count(), 2);
+        assert!(rendered.ends_with('\n'));
+    }
+
+    #[test]
+    fn format_session_logs_is_empty_for_empty_response() {
+        let response = SessionLogsResponse {
+            items: vec![],
+            next_page: None,
+        };
+        assert!(format_session_logs(&response).is_empty());
+    }
+
+    #[test]
+    fn format_session_timeline_surfaces_moments_and_snapshots() {
+        let response = SessionTimelineResponse {
+            session_id: "demo-repo/feature".to_string(),
+            duration_sec: 12.5,
+            current_time: 7.0,
+            recording: None,
+            moments: vec![
+                SessionMoment {
+                    id: "moment-1".to_string(),
+                    ts: 0.0,
+                    label: "session start".to_string(),
+                    kind: "event".to_string(),
+                    type_: "lifecycle".to_string(),
+                    description: Some("agent launched".to_string()),
+                    fs_snapshot_id: None,
+                    snapshot_id: None,
+                    event_index: Some(0),
+                    event_timestamp: Some(1_700_000_000),
+                },
+                SessionMoment {
+                    id: "moment-2".to_string(),
+                    ts: 6.5,
+                    label: "first edit".to_string(),
+                    kind: "user".to_string(),
+                    type_: "checkpoint".to_string(),
+                    description: None,
+                    fs_snapshot_id: Some("snap-1".to_string()),
+                    snapshot_id: None,
+                    event_index: Some(7),
+                    event_timestamp: Some(1_700_000_006),
+                },
+            ],
+            fs_snapshots: vec![SessionFsSnapshot {
+                id: "snap-1".to_string(),
+                ts: 6.5,
+                label: "auto".to_string(),
+                provider: "agentfs".to_string(),
+                snapshot: SessionFsSnapshotRef {
+                    id: "snap-1".to_string(),
+                    content_id: "ah1s:abc".to_string(),
+                    mount: None,
+                    size_bytes: 4096,
+                    created_at: chrono::Utc.timestamp_opt(1_700_000_006, 0).unwrap(),
+                },
+                branchable: true,
+                used_in_branches: vec![],
+                description: None,
+                kind: Some("snapshot".to_string()),
+                moment_id: Some("moment-2".to_string()),
+                event_index: None,
+                event_timestamp: None,
+            }],
+        };
+
+        let rendered = format_session_timeline(&response);
+
+        // Session id and duration header (the bug: previously only id + counts
+        // were shown — moments and snapshots themselves were hidden).
+        assert!(rendered.contains("demo-repo/feature"));
+        assert!(rendered.contains("12.5"));
+        assert!(rendered.contains("7.0"));
+
+        // Every moment surfaces its label, kind, type, and description.
+        assert!(rendered.contains("session start"));
+        assert!(rendered.contains("agent launched"));
+        assert!(rendered.contains("lifecycle"));
+        assert!(rendered.contains("first edit"));
+        assert!(rendered.contains("checkpoint"));
+
+        // The fs-snapshot link from the second moment is visible.
+        assert!(rendered.contains("snap-1"));
+
+        // Snapshot label, provider, size and branchability surface.
+        assert!(rendered.contains("auto"));
+        assert!(rendered.contains("agentfs"));
+        assert!(rendered.contains("4096"));
+        assert!(rendered.contains("branchable=true"));
+
+        // The summary line still exists (counts are informative even with
+        // detail expanded).
+        assert!(rendered.contains("Moments (2)"));
+        assert!(rendered.contains("Filesystem snapshots (1)"));
+    }
 }
