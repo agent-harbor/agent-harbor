@@ -23,7 +23,8 @@ entrypoints that represent completed Linux-verifiable slices:
   Incus DEB post-takeover rollback workload, Incus RPM upgrade workload,
   Incus RPM rollback workload, Incus RPM post-takeover rollback workload,
   Incus APK upgrade workload, Incus APK rollback workload, Incus APK
-  post-takeover rollback workload, and evidence-gate entrypoints under
+  post-takeover rollback workload, Incus Pacman upgrade workload, and
+  evidence-gate entrypoints under
   `tests/native-linux-package-upgrade/`.
 - Portable tarball and portable/AppImage evidence-gate entrypoints under
   `tests/portable-linux-upgrade/`.
@@ -115,7 +116,9 @@ Incus RPM package workloads including `test-incus-native-linux-rpm-upgrade`,
 package workloads including `test-incus-apk-package-base`,
 `test-incus-native-linux-apk-upgrade`,
 `test-incus-native-linux-apk-rollback-upgrade`, and
-`test-incus-native-linux-apk-post-takeover-rollback-upgrade`, or slow
+`test-incus-native-linux-apk-post-takeover-rollback-upgrade`, Incus
+Pacman package workloads including `test-incus-pacman-package-base`
+and `test-incus-native-linux-pacman-upgrade`, or slow
 evidence-bundle producers.
 
 The prepared-matrix evidence-export self-test uses explicit wrapper self-test

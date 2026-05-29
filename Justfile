@@ -573,6 +573,14 @@ test-incus-native-linux-apk-post-takeover-rollback-upgrade:
     AH_INCUS_APK_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=incus-native-linux-apk-post-takeover-rollback-upgrade \
     ./tests/native-linux-package-upgrade/run-incus-apk-rollback-upgrade-test.sh
 
+# Build and validate a Linux-only Arch Incus prepared base snapshot for the Pacman workload.
+test-incus-pacman-package-base:
+    @./tests/native-linux-package-upgrade/prepare-incus-pacman-package-base.sh
+
+# Run the Incus-backed Pacman/Arch package-manager upgrade proof for M6.
+test-incus-native-linux-pacman-upgrade:
+    @./tests/native-linux-package-upgrade/run-incus-pacman-upgrade-test.sh
+
 # Run the Docker-backed DEB/apt package-manager rollback fault-injection proof.
 test-native-linux-deb-rollback-upgrade:
     ./tests/native-linux-package-upgrade/run-deb-rollback-upgrade-test.sh
