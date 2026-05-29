@@ -23,6 +23,7 @@ if [ -z "$run_tag_component" ]; then
 fi
 
 # source-contract: target/test-logs/incus-native-linux-rpm-rollback-upgrade/$run_id
+# source-contract: target/test-logs/incus-native-linux-rpm-post-takeover-rollback-upgrade/$run_id
 EVIDENCE_DIR="$REPO_ROOT/target/test-logs/$EVIDENCE_NAMESPACE/$run_id"
 HOST_LOG="$EVIDENCE_DIR/host.log"
 PORTABLE_LOG="$EVIDENCE_DIR/build-portable-binaries.log"
@@ -81,6 +82,9 @@ proof_label() {
   case "$FAULT_MODE" in
   before-adoption)
     printf 'incus_native_linux_rpm_rollback_upgrade_recovers_runner\n'
+    ;;
+  after-successor-before-publication)
+    printf 'incus_native_linux_rpm_post_takeover_rollback_upgrade_restores_previous_daemon\n'
     ;;
   *)
     printf 'incus_native_linux_rpm_rollback_upgrade_unknown_fault_mode\n'
@@ -537,6 +541,16 @@ fault_mode_before_adoption = (
     and guest.get("fault_mode") == "before-adoption"
     and guest.get("daemon_pid_unchanged_after_fault") is True
 )
+fault_mode_after_successor_before_publication = (
+    fault_mode == "after-successor-before-publication"
+    and guest.get("fault_mode") == "after-successor-before-publication"
+    and guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
+    and guest.get("post_takeover_fault_logs_reported_takeover_and_rollback_success") is True
+)
+rpm_verify_after_repair = guest_evidence_path / "rpm-verify-after-repair.txt"
+rpm_repair_left_no_incomplete_packages = (
+    rpm_verify_after_repair.is_file() and rpm_verify_after_repair.stat().st_size == 0
+)
 checks = {
     "guest_assertions_passed": guest.get("old_runner_survived_faulted_dnf_upgrade") is True
     and guest.get("current_metadata_stayed_on_n_after_fault") is True
@@ -553,12 +567,36 @@ checks = {
     and guest.get("rpm_rollback_upgrade_used_rpm_replacepkgs_for_repair") is True,
     "fault_mode_supported_by_guest": guest.get("fault_mode") == fault_mode,
     "rollback_fault_mode": fault_mode,
-    "fault_mode_before_adoption": fault_mode_before_adoption,
+    "fault_mode_before_adoption": (
+        fault_mode_before_adoption
+        if fault_mode == "before-adoption"
+        else True
+    ),
+    "fault_mode_after_successor_before_publication": (
+        fault_mode_after_successor_before_publication
+        if fault_mode == "after-successor-before-publication"
+        else True
+    ),
+    "post_takeover_fault_restored_daemon_from_new_n_process": (
+        guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
+        if fault_mode == "after-successor-before-publication"
+        else True
+    ),
+    "post_takeover_fault_logs_reported_takeover_and_rollback_success": (
+        guest.get("post_takeover_fault_logs_reported_takeover_and_rollback_success") is True
+        if fault_mode == "after-successor-before-publication"
+        else True
+    ),
+    "rpm_repair_left_no_incomplete_packages": rpm_repair_left_no_incomplete_packages,
     "versions_match": guest.get("version_n") == version_n
     and guest.get("version_n_plus_one") == version_n_plus_one,
     "old_runner_survived": guest.get("old_runner_survived_faulted_dnf_upgrade") is True,
     "daemon_remains_on_n": guest.get("daemon_version_n_after_fault") is True
-    and guest.get("daemon_pid_unchanged_after_fault") is True,
+    and (
+        guest.get("daemon_pid_unchanged_after_fault") is True
+        if fault_mode == "before-adoption"
+        else guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
+    ),
     "post_failure_runner_on_n": guest.get("post_failure_runner_payload_root") == post_failure_root,
     "repair_activated_n_plus_one": guest.get("rpm_replacepkgs_repair_succeeded") is True
     and guest.get("current_metadata_advanced_to_n_plus_one_after_repair") is True
@@ -603,8 +641,21 @@ payload = {
     },
     "old_runner_survived": guest.get("old_runner_survived_faulted_dnf_upgrade") is True,
     "daemon_remains_on_n": guest.get("daemon_version_n_after_fault") is True
-    and guest.get("daemon_pid_unchanged_after_fault") is True,
+    and (
+        guest.get("daemon_pid_unchanged_after_fault") is True
+        if fault_mode == "before-adoption"
+        else guest.get("post_takeover_fault_restored_daemon_from_new_n_process") is True
+    ),
     "daemon_pid_unchanged_after_fault": guest.get("daemon_pid_unchanged_after_fault") is True,
+    "post_takeover_fault_restored_daemon_from_new_n_process": guest.get(
+        "post_takeover_fault_restored_daemon_from_new_n_process"
+    )
+    is True,
+    "post_takeover_fault_logs_reported_takeover_and_rollback_success": guest.get(
+        "post_takeover_fault_logs_reported_takeover_and_rollback_success"
+    )
+    is True,
+    "rpm_repair_left_no_incomplete_packages": rpm_repair_left_no_incomplete_packages,
     "post_failure_runner_on_n": guest.get("post_failure_runner_payload_root") == post_failure_root,
     "repair_activated_n_plus_one": guest.get("rpm_replacepkgs_repair_succeeded") is True
     and guest.get("current_metadata_advanced_to_n_plus_one_after_repair") is True,
@@ -633,7 +684,7 @@ PY
 
 main() {
   case "$FAULT_MODE" in
-  before-adoption) ;;
+  before-adoption | after-successor-before-publication) ;;
   *)
     printf 'unsupported Incus RPM rollback fault mode: %s\n' "$FAULT_MODE" >&2
     exit 1

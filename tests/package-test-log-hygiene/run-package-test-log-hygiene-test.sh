@@ -226,6 +226,7 @@ SLOW_TARGETS_NOT_RUN = [
     "test-incus-rpm-package-base",
     "test-incus-native-linux-rpm-upgrade",
     "test-incus-native-linux-rpm-rollback-upgrade",
+    "test-incus-native-linux-rpm-post-takeover-rollback-upgrade",
     "test-package-activation-release-gate",
 ]
 

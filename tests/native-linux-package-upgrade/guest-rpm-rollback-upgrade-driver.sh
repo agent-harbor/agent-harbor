@@ -407,6 +407,12 @@ rpm_repair_after_fault() {
     "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-fs-*.rpm \
     "$PACKAGES_DIR/$VERSION_N_PLUS_ONE"/agent-harbor-cli-*.rpm
   copy_package_logs after-repair-command
+  # rpm-verify analog of dpkg --audit: filter to lines indicating missing
+  # files (`missing`) so that successful repair leaves an empty report.
+  rpm -V agent-harbor-fs agent-harbor-cli 2>/dev/null |
+    grep -E '^missing ' >"$EVIDENCE_DIR/rpm-verify-after-repair.txt" || true
+  [ ! -s "$EVIDENCE_DIR/rpm-verify-after-repair.txt" ] ||
+    fail "rpm-verify still reports missing files after repair"
 }
 
 start_daemon() {
