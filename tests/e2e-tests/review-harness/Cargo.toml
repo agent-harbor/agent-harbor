@@ -1,0 +1,36 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "review-harness"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+description = """
+End-to-end review-system tests built around a fake-claude shim that scripts
+the three reviewer outcomes the gate machinery needs to recognise: success
+(reviewer commits and writes a valid report), missing-commit (reviewer
+reports fixes but never commits), and hallucination (reviewer reports a
+path that is not in the diff). The shim does not need real Claude
+credentials or network access.
+"""
+
+[[bin]]
+name = "fake-claude-reviewer"
+path = "src/bin/fake_claude_reviewer.rs"
+
+[[test]]
+name = "review_gate_cells"
+path = "tests/review_gate_cells.rs"
+harness = true
+
+[dependencies]
+serde_json = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+ci-skip-tracker = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
