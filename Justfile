@@ -5415,7 +5415,7 @@ bench-nim *args:
       --projects nim-bootstrap \
       --run-script bench/scripts/builtin/bench-nim-bootstrap.sh \
       --sandbox both \
-      --fs disable,agentfs,agentfs-interpose \
+      --fs disable,zfs,btrfs,agentfs-fuse,agentfs-fskit,agentfs-interpose \
       --snapshot-modes none,taken \
       --warmup-level none \
       --output bench-nim-bootstrap.json \

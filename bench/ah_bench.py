@@ -511,13 +511,20 @@ def clone_project(project: ProjectDef, cache_dir: Path, reference: Path | None =
                     pass
         _run_quiet(["git", "-C", str(dest), "checkout", target_sha, "--force"])
         # Clean untracked files so the cached repo matches a fresh clone.
+        # `-ffdx` (double-f) recurses into nested git repositories — by
+        # default `-fdx` SKIPS subdirs with their own `.git`, leaving
+        # stale build artifacts inside e.g. `csources_v3/` or `dist/*`
+        # from a previous interrupted run. Those stale `.o` files cause
+        # the first cell to produce a non-functional binary even though
+        # every phase reports success (observed as bench-nim's in-place
+        # cell exit=1 after all phases completed).
         # Retry up to 3 times: AgentFS-FUSE occasionally returns ENOTEMPTY
         # for rmdir() after concurrent unlink+readdir, which trips git-clean
         # on the first pass. A re-run reliably finishes the cleanup.
         last_err: subprocess.CalledProcessError | None = None
         for _ in range(3):
             try:
-                _run_quiet(["git", "-C", str(dest), "clean", "-fdx"])
+                _run_quiet(["git", "-C", str(dest), "clean", "-ffdx"])
                 last_err = None
                 break
             except subprocess.CalledProcessError as e:
@@ -847,6 +854,10 @@ def run_ah_sandbox(
 
     cmd: list[str] = [str(ah_binary), "agent", "sandbox"]
     cmd += ["--fs-snapshots", config.fs_snapshots]
+    # Mirror run_custom_script: benchmark projects (pip install, cargo fetch,
+    # autotools configure, etc.) need network. The sandbox-vs-vanilla
+    # comparison is only meaningful when both arms can finish their setup.
+    cmd += ["--allow-network", "yes"]
     cmd += ["--"]
     cmd += ["sh", "-c", full_cmd]
 
@@ -1089,6 +1100,12 @@ def run_custom_script(
     assert config.fs_snapshots is not None
     cmd: list[str] = [str(ah_binary), "agent", "sandbox"]
     cmd += ["--fs-snapshots", config.fs_snapshots]
+    # The bench measures FS overhead, not network isolation. The benchmark
+    # scripts pull csources, submodules, depot_tools, cargo deps, etc. — all
+    # of which the production agent workflow has access to. Without network
+    # the build scripts halt at the first git/curl/pip step and the cell's
+    # numbers stop being a meaningful FS-overhead measurement.
+    cmd += ["--allow-network", "yes"]
     cmd += ["--"]
     cmd += ["bash", str(script_abs)]
 
@@ -1801,24 +1818,44 @@ def _find_zfs_test_dataset() -> Path | None:
 def _find_fuse_mount() -> Path | None:
     """Find the AgentFS FUSE mount point.
 
-    Prefers the worktree-specific mount (discovered via daemonctl) over
-    the persistent test mount at ~/.cache/agent-harbor/fuse_mount.
+    Prefers the live mount reported by `daemonctl fuse status` (the daemon
+    can choose a path other than the default — e.g. `/tmp/agentfs` —
+    depending on its config), then falls back to the configured default
+    via `print-mount-point`, then to the persistent test mount at
+    `~/.cache/agent-harbor/fuse_mount`.
     """
-    # Try daemonctl print-mount-point first.
-    for bin_name in ["ah-fs-snapshots-daemonctl"]:
-        daemonctl = find_binary(bin_name)
-        if daemonctl:
-            try:
-                result = subprocess.run(
-                    [str(daemonctl), "print-mount-point"],
-                    capture_output=True, text=True, timeout=5,
-                )
-                if result.returncode == 0:
-                    path = Path(result.stdout.strip())
+    daemonctl = find_binary("ah-fs-snapshots-daemonctl")
+    if daemonctl:
+        # Live mount reported by the running daemon. This is authoritative
+        # whenever the daemon mounted at a path other than the
+        # `print-mount-point` default (e.g. tests that pin a tmpfs path).
+        try:
+            result = subprocess.run(
+                [str(daemonctl), "fuse", "status", "--json"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode == 0:
+                import json as _json
+                doc = _json.loads(result.stdout)
+                mp = doc.get("mount_point") or ""
+                if mp:
+                    path = Path(mp)
                     if path.is_dir() and (path / ".agentfs" / "control").exists():
                         return path
-            except (subprocess.TimeoutExpired, Exception):
-                pass
+        except (subprocess.TimeoutExpired, Exception):
+            pass
+
+        try:
+            result = subprocess.run(
+                [str(daemonctl), "print-mount-point"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode == 0:
+                path = Path(result.stdout.strip())
+                if path.is_dir() and (path / ".agentfs" / "control").exists():
+                    return path
+        except (subprocess.TimeoutExpired, Exception):
+            pass
 
     # Fallback: search for worktree-specific mounts in XDG_RUNTIME_DIR.
     # Linux/macOS only — Windows AgentFS uses WinFsp via ioctl, not a
@@ -1848,6 +1885,21 @@ def _find_fuse_mount() -> Path | None:
     return None
 
 
+def _zfs_available() -> bool:
+    """Return True if the `zfs` userland is installed on this host.
+
+    On Linux ZFS is always considered available (the bench-host
+    invariant — if `zfs` is missing the cell skips on its own via
+    `_detect_test_fs_roots`). On macOS OpenZFS is a separate install,
+    so probe for the binary before advertising the config as runnable.
+    """
+    if IS_LINUX:
+        return True
+    if IS_MACOS:
+        return shutil.which("zfs") is not None
+    return False
+
+
 def _is_config_available(config: BenchConfig) -> bool:
     """Check whether a config can run on this platform."""
     if config.fs_snapshots is None:
@@ -1855,22 +1907,30 @@ def _is_config_available(config: BenchConfig) -> bool:
     if config.fs_snapshots in ("disable", "git"):
         return True
     if config.fs_snapshots == "zfs":
-        return IS_LINUX
+        # ZFS works on Linux unconditionally and on macOS when OpenZFS
+        # is installed. Windows has no first-class ZFS support.
+        return _zfs_available()
     if config.fs_snapshots == "btrfs":
+        # Btrfs is a Linux-only kernel filesystem.
         return IS_LINUX
     if config.fs_snapshots == "agentfs-fuse":
         # FUSE-style mount via libfuse (Linux), macFUSE (macOS), or
         # WinFsp on Windows. agentfs.rs::effective_mode() picks Fuse
         # for the Windows Auto path, so this is functional there too.
         return IS_LINUX or IS_MACOS or IS_WINDOWS
+    if config.fs_snapshots == "agentfs-fskit":
+        # Apple's native filesystem framework — macOS 15.4+ only.
+        # ah-cli's workspace.rs bails on other platforms, but the
+        # bench filters early to avoid spawning doomed cells.
+        return IS_MACOS
     if config.fs_snapshots == "agentfs-interpose":
         # Interpose hooks syscalls in the sandboxed process and forwards
-        # to the daemon. Linux: LD_PRELOAD. Windows: Detours DLL
-        # injection via agentfs-interpose-shim. macOS: infrastructure
-        # exists (DYLD_INSERT_LIBRARIES) but the provider isn't wired
-        # up yet (workspace.rs bails).
-        return IS_LINUX or IS_WINDOWS
+        # to the daemon. Linux: LD_PRELOAD. macOS: DYLD_INSERT_LIBRARIES.
+        # Windows: Detours DLL injection via agentfs-interpose-shim.
+        return IS_LINUX or IS_MACOS or IS_WINDOWS
     if config.fs_snapshots == "agentfs":
+        # Auto-select per platform — every supported OS has at least
+        # one viable mode (FUSE/FSKit/Interpose).
         return IS_LINUX or IS_MACOS or IS_WINDOWS
     return True
 
@@ -1886,7 +1946,13 @@ def _fs_key_for_config(config: BenchConfig) -> str | None:
         return "zfs"
     if config.fs_snapshots == "btrfs":
         return "btrfs"
-    # AgentFS (fuse/interpose) creates overlays internally — source repo on any FS.
+    if config.fs_snapshots in ("agentfs", "agentfs-fuse"):
+        # FUSE mode requires the source repo to reside inside the AgentFS
+        # mount so the provider can walk up to find `.agentfs/control`
+        # (see FuseWorkspace::discover in crates/ah-fs-snapshots).
+        return "fuse"
+    # agentfs-interpose hooks syscalls in the child process and forwards
+    # them to the daemon — the source repo can live on any filesystem.
     return None
 
 
@@ -2104,9 +2170,21 @@ class WarmupVariant:
     script: Path | None     # Optional custom warmup script to run after project warmup
 
 
-# Note: agentfs-fuse is excluded — it requires the repo to reside inside the
-# FUSE mount, which the harness cannot set up automatically yet.
-_ALL_FS_PROVIDERS = ["disable", "git", "zfs", "btrfs", "agentfs-interpose"]
+# Every fs-snapshot provider the bench knows how to drive. `_is_config_available`
+# filters this list per platform at run time, so a single entry like `zfs` covers
+# Linux unconditionally + macOS-when-OpenZFS-is-installed. `agentfs` is the
+# auto-select variant; the explicit `agentfs-fuse`/`agentfs-fskit`/
+# `agentfs-interpose` entries pin a specific transport so a cross-platform
+# matrix run records each transport's overhead separately.
+_ALL_FS_PROVIDERS = [
+    "disable",
+    "git",
+    "zfs",
+    "btrfs",
+    "agentfs-fuse",
+    "agentfs-fskit",
+    "agentfs-interpose",
+]
 
 
 def _build_script_matrix(
@@ -2612,7 +2690,30 @@ def main() -> None:
                         # double-force tells git to descend and clean them too.
                         if result.workspace_dirty or config.in_place:
                             _run_quiet(["git", "-C", str(repo_dir), "checkout", ".", "--force"])
-                            _run_quiet(["git", "-C", str(repo_dir), "clean", "-ffdx"])
+                            # Retry git clean: on AgentFS-FUSE, concurrent
+                            # readdir+unlink during the clean can leave a
+                            # directory not-yet-empty for the first rmdir
+                            # call (the daemon settles the readdir cache
+                            # within a beat). A re-run reliably finishes.
+                            last_err: subprocess.CalledProcessError | None = None
+                            for _ in range(3):
+                                try:
+                                    _run_quiet(["git", "-C", str(repo_dir), "clean", "-ffdx"])
+                                    last_err = None
+                                    break
+                                except subprocess.CalledProcessError as e:
+                                    last_err = e
+                            if last_err is not None:
+                                # Fall back to rm -rf on whatever git left
+                                # behind so the next cell still starts clean;
+                                # raise only if even that fails.
+                                _run_quiet([
+                                    "find", str(repo_dir),
+                                    "-mindepth", "1", "-maxdepth", "1",
+                                    "!", "-name", ".git",
+                                    "-exec", "rm", "-rf", "{}", "+",
+                                ])
+                                _run_quiet(["git", "-C", str(repo_dir), "checkout", ".", "--force"])
 
             print()
 
