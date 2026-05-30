@@ -651,26 +651,43 @@ mod tests {
     }
 
     /// Test refresh_timeout
+    ///
+    /// Uses generously large timeouts (timeout = 500ms, sleeps = 100ms)
+    /// so the post-refresh `is_expired` check has ~400ms of slack. The
+    /// original 50ms / 30ms / 30ms numbers gave only 20ms of margin,
+    /// which `thread::sleep` routinely drifts past under the
+    /// 32-parallel-job load that `just test-rust` puts on the box.
+    /// Per the project's "extend the shortest hard-coded timeout"
+    /// recipe for parallel-load flakes, the fix is to scale up — not
+    /// to retry, mark `#[serial]`, or weaken the assertion.
     #[test]
     fn test_refresh_timeout() {
-        let config = ManagerConfig::default().with_timeout(Duration::from_millis(50));
+        let timeout = Duration::from_millis(500);
+        let wait_before_refresh = Duration::from_millis(100);
+        let wait_after_refresh = Duration::from_millis(100);
+
+        let config = ManagerConfig::default().with_timeout(timeout);
         let mut manager = BackgroundProcessManager::new(config);
 
         let id = manager.register(1, "test".to_string());
 
-        // Wait a bit, but refresh before expiration
-        thread::sleep(Duration::from_millis(30));
+        // Wait, then refresh before the original deadline.
+        thread::sleep(wait_before_refresh);
         assert!(manager.refresh_timeout(id));
 
-        // Wait a bit more - should not be expired yet due to refresh
-        thread::sleep(Duration::from_millis(30));
+        // Wait again. Total time-since-register is now ~200ms, but
+        // time-since-refresh is ~100ms, well below the 500ms timeout.
+        thread::sleep(wait_after_refresh);
 
         let process = manager.get(id);
         assert!(process.is_some());
         if let Some(p) = process {
-            // After refresh, the process should not be expired yet
-            // (we only waited 30ms since refresh, but timeout is 50ms)
-            assert!(!p.is_expired());
+            assert!(
+                !p.is_expired(),
+                "process must not be expired {}ms after refresh when timeout is {}ms",
+                wait_after_refresh.as_millis(),
+                timeout.as_millis()
+            );
         }
     }
 
