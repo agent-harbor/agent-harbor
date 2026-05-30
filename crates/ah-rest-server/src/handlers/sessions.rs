@@ -414,7 +414,18 @@ async fn require_tenant_session(
     }
 
     if legacy_session_material_exists(state, tenant_ctx, session_id).await? {
-        return Ok(legacy_internal_session(tenant_ctx, session_id));
+        // Bug A in the 2026-05-30 platform security campaign findings:
+        // pre-fix this called `legacy_internal_session(...)` which
+        // delegated to `legacy_internal_session_from_events(.., &[])`.
+        // With no events the helper defaults to status=Completed and
+        // started_at=ended_at=now, so `ah session show <id>` reported
+        // a session as completed-at-this-instant while `ah session list`
+        // (which loads the events) still showed it Running. Load the
+        // events and reuse the same constructor so both endpoints agree.
+        let events = load_session_events(state, session_id).await;
+        return Ok(legacy_internal_session_from_events(
+            tenant_ctx, session_id, &events,
+        ));
     }
 
     Err(ServerError::SessionNotFound(session_id.to_string()))
@@ -485,10 +496,6 @@ async fn legacy_session_material_exists(
         true,
     )?;
     Ok(!snapshots.snapshots.is_empty())
-}
-
-fn legacy_internal_session(tenant_ctx: &TenantContext, session_id: &str) -> InternalSession {
-    legacy_internal_session_from_events(tenant_ctx, session_id, &[])
 }
 
 fn legacy_internal_session_from_events(
@@ -2836,6 +2843,30 @@ mod session_logs_tests {
 
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].message, "latest warn");
+    }
+
+    /// Bug A regression (2026-05-30 platform security campaign):
+    /// `legacy_internal_session_from_events` with NO events synthesises a
+    /// fully-completed session whose `started_at == ended_at == now`. This
+    /// is intentionally documented here so future callers don't accidentally
+    /// reach for the empty-events shortcut — `require_tenant_session` used
+    /// to do exactly that, which made `ah session show <id>` report a live
+    /// reviewer as "completed" while `ah session list` (which loads the
+    /// events) still showed it Running. `require_tenant_session` now loads
+    /// events via `load_session_events` before calling this constructor.
+    #[test]
+    fn legacy_session_with_empty_events_returns_completed_now_placeholder() {
+        let tenant = TenantContext::default();
+        let session = legacy_internal_session_from_events(&tenant, "stub-session", &[]).session;
+        assert_eq!(
+            session.status,
+            SessionStatus::Completed,
+            "empty-events placeholder must remain Completed so callers know to load events first"
+        );
+        assert_eq!(
+            session.started_at, session.ended_at,
+            "empty-events placeholder collapses start == end to make the bug obvious"
+        );
     }
 
     #[test]
