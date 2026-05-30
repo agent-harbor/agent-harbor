@@ -6738,16 +6738,60 @@ impl FsCore {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
                 PathCategory::WritableCarveout => {
                     use std::os::unix::fs::PermissionsExt;
+                    // The daemon runs as root, so an unqualified
+                    // `std::fs::create_dir` produces a root-owned directory.
+                    // Sandboxed processes that subsequently try to write
+                    // *into* that directory (gcc/as emitting .o files into
+                    // nim's `$XDG_CACHE_HOME/nim/<proj>_d/` cache is the
+                    // bench-nim canonical case) hit EACCES because they
+                    // run as the caller's uid, not root.
+                    //
+                    // Chown the new directory to the process owner the
+                    // caller passed at daemon start (--owner-uid /
+                    // --owner-gid). Also chown when the entry *already*
+                    // exists with the wrong owner — leftover state from a
+                    // prior daemon run that didn't chown blocks every
+                    // subsequent run from writing into the same cache.
+                    let (target_uid, target_gid) =
+                        self.user_for_process(pid).map(|u| (u.uid, u.gid)).unwrap_or((
+                            self.config.security.default_uid,
+                            self.config.security.default_gid,
+                        ));
+                    let chown_path = |p: &Path| {
+                        if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) {
+                            unsafe {
+                                libc::chown(
+                                    c.as_ptr(),
+                                    target_uid as libc::uid_t,
+                                    target_gid as libc::gid_t,
+                                );
+                            }
+                        }
+                    };
                     return match std::fs::create_dir(path) {
                         Ok(()) => {
                             let _ = std::fs::set_permissions(
                                 path,
                                 std::fs::Permissions::from_mode(mode & 0o7777),
                             );
+                            chown_path(path);
                             Ok(())
                         }
                         Err(e) => match e.kind() {
-                            std::io::ErrorKind::AlreadyExists => Err(FsError::AlreadyExists),
+                            std::io::ErrorKind::AlreadyExists => {
+                                // POSIX mkdir on existing returns EEXIST,
+                                // but if the daemon previously created the
+                                // dir as root, the caller can't write into
+                                // it. Re-chown to the current owner uid so
+                                // subsequent writes succeed. Idempotent.
+                                if let Ok(meta) = std::fs::symlink_metadata(path) {
+                                    use std::os::unix::fs::MetadataExt;
+                                    if meta.uid() != target_uid {
+                                        chown_path(path);
+                                    }
+                                }
+                                Err(FsError::AlreadyExists)
+                            }
                             std::io::ErrorKind::NotFound => Err(FsError::NotFound),
                             std::io::ErrorKind::PermissionDenied => Err(FsError::AccessDenied),
                             _ => Err(FsError::Io(e)),
@@ -6755,7 +6799,31 @@ impl FsCore {
                     };
                 }
                 PathCategory::ReadOnlyPassthrough => {
-                    // Outside-workspace path not in a writable carve-out: refuse.
+                    // Outside-workspace path not in a writable carve-out.
+                    // For an mkdir, POSIX semantics demand that *existing*
+                    // directories surface as EEXIST rather than EACCES,
+                    // because every standard `mkdir -p`-style loop (and
+                    // every language stdlib `createDir`/`makedirs`/`os.MkdirAll`)
+                    // climbs the path from `/` downward, calls mkdir on
+                    // each component, and treats EEXIST as success-keep-
+                    // going. Returning EACCES on the first hit (i.e. `/`
+                    // itself, or `/home`) makes those loops bail out as
+                    // "cannot create directory", killing nim's koch cache
+                    // setup, cargo's `~/.cargo/registry/` creation, and
+                    // any other tool that walks down through unmanaged
+                    // parents into a writable carve-out leaf.
+                    //
+                    // Probe the host filesystem: if it's already a
+                    // directory, surface EEXIST; if it's a non-directory
+                    // entry (file/symlink), surface ENOTDIR so the caller
+                    // can react properly; only return AccessDenied for
+                    // genuinely missing entries that we refuse to create.
+                    if let Ok(meta) = std::fs::symlink_metadata(path) {
+                        if meta.is_dir() {
+                            return Err(FsError::AlreadyExists);
+                        }
+                        return Err(FsError::NotADirectory);
+                    }
                     return Err(FsError::AccessDenied);
                 }
                 PathCategory::Workspace => {

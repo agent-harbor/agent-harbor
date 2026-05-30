@@ -1465,6 +1465,7 @@ in
 }
 "#;
 
+#[cfg(target_os = "macos")]
 const DARWIN_EVAL_EXPR: &str = r#"
 let
   module = import ./nix/darwin-module.nix;
