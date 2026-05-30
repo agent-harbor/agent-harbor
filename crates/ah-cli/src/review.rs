@@ -4412,6 +4412,14 @@ mod tests {
         );
     }
 
+    // The script under test is a POSIX shell snippet (sleep + tee +
+    // timeout wrappers) executed via `sh -c`.  On Windows `sh` may be
+    // present via Git Bash but the script body relies on coreutils
+    // tools/timeout behaviour that only round-trip cleanly on Unix.
+    // Gate to unix; the production code path that builds the script
+    // is itself Linux/macOS-oriented (reviewer process runs inside a
+    // Unix sandbox).
+    #[cfg(unix)]
     #[tokio::test]
     async fn review_shell_script_times_out_when_report_never_appears() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -5182,8 +5190,12 @@ mod tests {
             .await
             .expect_err("broken manifest should surface as error");
         let message = err.to_string();
+        // Match the manifest's logical path regardless of the host's
+        // native path separator; on Windows the formatter renders it
+        // with backslashes (`broken\parallel-reviewers.json`).
         assert!(
-            message.contains("broken/parallel-reviewers.json"),
+            (message.contains("broken/parallel-reviewers.json")
+                || message.contains("broken\\parallel-reviewers.json")),
             "error should mention broken manifest, got: {message}"
         );
 

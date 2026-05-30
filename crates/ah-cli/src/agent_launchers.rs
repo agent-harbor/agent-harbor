@@ -1174,6 +1174,12 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--shim"));
     }
 
+    // wrap_command_with_transparent_request_capture short-circuits to
+    // `None` on non-Unix targets (see L446-448 — only macOS/Linux are
+    // wired today), so the `.expect("wrapper should be configured")`
+    // assertion below would panic on Windows.  Mirror the cfg gate the
+    // surrounding tests in this module already use.
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_keeps_native_redirect_for_claude_wrapper_chain() {

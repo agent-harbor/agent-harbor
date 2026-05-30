@@ -630,6 +630,14 @@ fn ide_editor_e2e_group_covers_all_real_editor_harness_binaries() {
     }
 }
 
+// The cleanup script under test is a bash shell script
+// (`scripts/cleanup-agent-harbor-test-tempdirs.sh`).  Windows cannot
+// execute `.sh` files via `Command::new` directly — the OS responds
+// with "%1 is not a valid Win32 application" (ERROR_BAD_EXE_FORMAT).
+// The cleanup behaviour the script tests is meaningful only on the
+// Unix side anyway: it relies on `find -mmin -N` and on the Unix temp
+// layout under `/tmp` vs `$TMPDIR`.  Cfg-gate to unix.
+#[cfg(unix)]
 #[test]
 fn stale_temp_cleanup_removes_only_agent_harbor_owned_dirs() {
     let root = workspace_root();

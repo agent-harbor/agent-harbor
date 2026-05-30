@@ -212,6 +212,17 @@ fn run_cell(mode: SandboxMode) {
 /// Before the fix this cell exited 1 within ~2 seconds with the upstream
 /// claude error
 /// `--dangerously-skip-permissions cannot be used with root/sudo privileges`.
+// All three cell_claude_* tests exercise the `ah claude` launcher under
+// the Linux user-namespace sandbox (default/no-sandbox/allow-network via
+// slirp4netns).  They depend on the `claude-uid-check-shim` binary
+// (built from this same crate via a Linux-targeted build path) and on
+// the kernel features the namespace sandbox uses.  Neither is meaningful
+// on Windows — the shim crate is not in the Windows build's
+// `CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS` list, so the binary isn't
+// present and the tests panic with "claude-uid-check-shim missing".
+// Cfg-gate the whole sandbox-mode cell trio to unix so the Windows
+// build can stay green; they continue to run on Linux/macOS.
+#[cfg(unix)]
 #[test]
 fn cell_claude_default_sandbox() {
     run_cell(SandboxMode::Default);
@@ -219,6 +230,7 @@ fn cell_claude_default_sandbox() {
 
 /// Control cell: with `--no-sandbox` the wrapping is a no-op, so this must
 /// keep working both before and after the fix.
+#[cfg(unix)]
 #[test]
 fn cell_claude_no_sandbox() {
     run_cell(SandboxMode::NoSandbox);
@@ -226,6 +238,7 @@ fn cell_claude_no_sandbox() {
 
 /// Reviewer-style cell: sandbox on, network allowed via slirp4netns. Verifies
 /// the network-allow path still wraps claude correctly.
+#[cfg(unix)]
 #[test]
 fn cell_claude_allow_network() {
     run_cell(SandboxMode::AllowNetwork);

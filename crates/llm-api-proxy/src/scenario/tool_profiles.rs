@@ -2887,6 +2887,17 @@ mod tests {
         );
     }
 
+    // The fixture root `/var/folders/...` is Unix-specific (macOS temp
+    // layout) and the assertion expects forward-slash path joining.
+    // On Windows, `Path::join` rewrites that into drive-anchored
+    // `D:\var\folders\...` form, breaking the string-equality
+    // assertion.  The test's intent — that the tool-profile mapper
+    // preserves the caller's exact spelling for native file paths —
+    // is platform-agnostic, but the chosen fixture only round-trips
+    // cleanly on Unix.  Cfg-gate accordingly; a future
+    // Windows-flavoured variant would use a fixture like
+    // `C:\\AgentHarbor\\workspace`.
+    #[cfg(unix)]
     #[test]
     fn test_tool_profiles_preserve_workspace_root_spelling_for_native_file_paths() {
         let profiles =
