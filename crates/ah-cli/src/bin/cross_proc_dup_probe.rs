@@ -78,8 +78,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetCurrentProcess, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW,
-    WaitForSingleObject,
+    CREATE_SUSPENDED, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, PROCESS_INFORMATION,
+    ResumeThread, STARTUPINFOW, WaitForSingleObject,
 };
 
 #[cfg(target_os = "windows")]
@@ -290,6 +290,18 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
     }
 
     // Respawn the child with the duplicated handle value in argv.
+    //
+    // Spawn SUSPENDED so the child cannot run any user code (and
+    // therefore cannot reach its `ResolveUnknownHandle` close-site)
+    // until AFTER we have called `DuplicateHandle` and waited for
+    // the M3.10 announce to round-trip to the daemon.  Without
+    // SUSPENDED the child's shim races the parent's announce: the
+    // child can load dozens of system DLLs and reach main() in
+    // microseconds, while CreateProcessW + DuplicateHandle on the
+    // parent side takes much longer — the gate in the child gets
+    // wedged at `false` from an empty init-time query and the
+    // `CrossProcessHandle[resolved]` path never fires.  SUSPENDED
+    // + ResumeThread eliminates the race deterministically.
     let cmd_line_real = format!("{child_cmd} child {handle_in_child_u64}");
     let mut cmd_wide_real = to_wide(&cmd_line_real);
     let mut si2: STARTUPINFOW = unsafe { std::mem::zeroed() };
@@ -303,7 +315,7 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
             std::ptr::null(),
             std::ptr::null(),
             1,
-            0,
+            CREATE_SUSPENDED,
             std::ptr::null(),
             std::ptr::null(),
             &si2,
@@ -318,7 +330,10 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
         return std::process::ExitCode::from(9);
     }
 
-    // Re-dup into the real child's process.
+    // Re-dup into the real (still-suspended) child's process.
+    // Because the child is suspended, no shim hook can fire inside
+    // it yet — so the daemon will record our announce BEFORE the
+    // child ever runs its init-time query.
     let mut handle_in_child2: HANDLE = std::ptr::null_mut();
     let dup_ok2 = unsafe {
         DuplicateHandle(
@@ -367,6 +382,23 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
              HANDLE; this is a known limitation of the spawn-then-dup pattern.",
             actual_handle_in_child2, handle_in_child_u64
         );
+    }
+
+    // Resume the child — its shim init-time query will now see our
+    // announce in the daemon's cross-process handle table.
+    let resume_result = unsafe { ResumeThread(pi2.hThread) };
+    if resume_result == u32::MAX {
+        eprintln!(
+            "ResumeThread(child main thread) failed: GLE={}",
+            unsafe { GetLastError() }
+        );
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(pi2.hProcess, 1);
+            CloseHandle(pi2.hThread);
+            CloseHandle(pi2.hProcess);
+            CloseHandle(handle_a);
+        }
+        return std::process::ExitCode::from(12);
     }
 
     // Wait for child to exit.
