@@ -123,6 +123,43 @@ fn ensure_process_winfsp_host() -> anyhow::Result<()> {
     if guard.is_some() {
         return Ok(());
     }
+
+    // Cross-process serialization: when `just test-rust` runs many
+    // AgentFS-touching tests concurrently, each test's `ah.exe` reaches
+    // `ensure_process_winfsp_host` at nearly the same moment.  The
+    // existence check at the call site (`!control_path.exists()`) is
+    // racy — two processes can both observe "no host" and try to mount
+    // the same per-user path, with one losing to
+    // STATUS_OBJECT_NAME_COLLISION (NTSTATUS 0xD0000035) and tearing
+    // down the directory the winning process is already mid-mount on.
+    // Take an exclusive `fslock` on a per-user sentinel before
+    // re-checking the control file and spawning, so only one process
+    // is inside the spawn critical section at a time.  The first to
+    // acquire creates the mount; subsequent acquirers see the control
+    // file present and skip the spawn entirely.  `fslock` releases on
+    // Drop, so a process crash inside the section never deadlocks.
+    let mount_point = ah_domain_types::get_default_mount_point();
+    let control_path = mount_point.join(".agentfs").join("control");
+    let lock_path = mount_point
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("agentfs-spawn.lock");
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut spawn_lock = fslock::LockFile::open(&lock_path)
+        .map_err(|e| anyhow::anyhow!("opening WinFsp spawn lock {}: {e}", lock_path.display()))?;
+    spawn_lock
+        .lock()
+        .map_err(|e| anyhow::anyhow!("acquiring WinFsp spawn lock: {e}"))?;
+
+    // Re-check: another process may have spawned the host while we
+    // were waiting for the lock.  In that case its `WinFspHost`
+    // singleton holds the child; we just need a working mount.
+    if control_path.exists() {
+        return Ok(());
+    }
+
     let host = crate::winfsp_host::WinFspHost::start_at_default()?;
     *guard = Some(host);
     Ok(())

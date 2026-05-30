@@ -6737,27 +6737,31 @@ impl FsCore {
             match self.classify_path(path) {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
                 PathCategory::WritableCarveout => {
-                    use std::os::unix::fs::PermissionsExt;
-                    // The daemon runs as root, so an unqualified
-                    // `std::fs::create_dir` produces a root-owned directory.
-                    // Sandboxed processes that subsequently try to write
-                    // *into* that directory (gcc/as emitting .o files into
-                    // nim's `$XDG_CACHE_HOME/nim/<proj>_d/` cache is the
-                    // bench-nim canonical case) hit EACCES because they
-                    // run as the caller's uid, not root.
-                    //
-                    // Chown the new directory to the process owner the
-                    // caller passed at daemon start (--owner-uid /
-                    // --owner-gid). Also chown when the entry *already*
-                    // exists with the wrong owner — leftover state from a
-                    // prior daemon run that didn't chown blocks every
-                    // subsequent run from writing into the same cache.
+                    // POSIX-only ownership/perm setup.  On Windows the
+                    // carveout directory inherits its ACL from the
+                    // parent and the interpose shim never asks the
+                    // daemon to chown new dirs (uid/gid have no
+                    // meaning), so we route through a `cfg(unix)` block
+                    // and leave the Windows path to plain
+                    // `std::fs::create_dir`.
+                    #[cfg(unix)]
                     let (target_uid, target_gid) =
                         self.user_for_process(pid).map(|u| (u.uid, u.gid)).unwrap_or((
                             self.config.security.default_uid,
                             self.config.security.default_gid,
                         ));
+                    #[cfg(unix)]
                     let chown_path = |p: &Path| {
+                        // The daemon runs as root, so an unqualified
+                        // `std::fs::create_dir` produces a root-owned
+                        // directory.  Sandboxed processes that
+                        // subsequently try to write *into* that
+                        // directory (gcc/as emitting .o files into
+                        // nim's `$XDG_CACHE_HOME/nim/<proj>_d/` cache is
+                        // the bench-nim canonical case) hit EACCES
+                        // because they run as the caller's uid, not
+                        // root.  Chown the new dir to the
+                        // process-owner uid/gid passed at daemon start.
                         if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) {
                             unsafe {
                                 libc::chown(
@@ -6770,20 +6774,31 @@ impl FsCore {
                     };
                     return match std::fs::create_dir(path) {
                         Ok(()) => {
-                            let _ = std::fs::set_permissions(
-                                path,
-                                std::fs::Permissions::from_mode(mode & 0o7777),
-                            );
-                            chown_path(path);
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    path,
+                                    std::fs::Permissions::from_mode(mode & 0o7777),
+                                );
+                                chown_path(path);
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = mode;
+                            }
                             Ok(())
                         }
                         Err(e) => match e.kind() {
                             std::io::ErrorKind::AlreadyExists => {
-                                // POSIX mkdir on existing returns EEXIST,
-                                // but if the daemon previously created the
-                                // dir as root, the caller can't write into
-                                // it. Re-chown to the current owner uid so
-                                // subsequent writes succeed. Idempotent.
+                                // POSIX mkdir on existing returns
+                                // EEXIST, but if the daemon previously
+                                // created the dir as root, the caller
+                                // can't write into it.  Re-chown to
+                                // the current owner uid so subsequent
+                                // writes succeed.  Idempotent.  No
+                                // analogue on Windows.
+                                #[cfg(unix)]
                                 if let Ok(meta) = std::fs::symlink_metadata(path) {
                                     use std::os::unix::fs::MetadataExt;
                                     if meta.uid() != target_uid {
@@ -8675,6 +8690,11 @@ impl FsCore {
         // Restrict the propagation to interpose mode + when the path
         // exists on the host so non-interpose VFS callers keep their
         // pure in-memory semantics.
+        // Mode-bit propagation to the host is only meaningful on Unix
+        // (where `access(_, X_OK)` reads st_mode directly). Windows
+        // interpose carries its own NtSetInformationFile/SACL plumbing
+        // and never consults POSIX bits.
+        #[cfg(unix)]
         if self.config.interpose.enabled {
             use std::os::unix::fs::PermissionsExt;
             if let Ok(metadata) = std::fs::symlink_metadata(path) {
@@ -8683,6 +8703,8 @@ impl FsCore {
                 let _ = std::fs::set_permissions(path, perms);
             }
         }
+        #[cfg(not(unix))]
+        let _ = new_mode;
 
         Ok(())
     }
