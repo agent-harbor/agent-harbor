@@ -165,7 +165,13 @@ fn default_writable_carveouts() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         // Per-user temp directory (/var/folders/xx/xxx.../T/)
+        // Both the symlinked and canonical forms are listed so the prefix
+        // check matches regardless of whether the caller's path was resolved
+        // through realpath() before reaching the daemon. The interpose shim
+        // canonicalizes paths, so /private/var/folders is what actually
+        // arrives in production traffic.
         carveouts.push(PathBuf::from("/var/folders"));
+        carveouts.push(PathBuf::from("/private/var/folders"));
         // System temp (symlink to /private/tmp)
         carveouts.push(PathBuf::from("/tmp"));
         carveouts.push(PathBuf::from("/private/tmp"));

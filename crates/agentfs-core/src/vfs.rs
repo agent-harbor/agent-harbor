@@ -5561,7 +5561,12 @@ impl FsCore {
                         }
                     }
                     PathCategory::WritableCarveout => {
-                        // Writable carve-out: open directly from host filesystem (allow writes)
+                        // Writable carve-out: open directly from host filesystem (allow writes).
+                        // Carry the full open-mode set so semantics like O_TRUNC, O_APPEND, and
+                        // O_EXCL match what the caller's libc open() would have done; without
+                        // them, e.g. an O_TRUNC write would leave trailing bytes from the
+                        // previous contents in place and silently corrupt overlay-style
+                        // workloads in /var/folders or /tmp.
                         let mut open_options = std::fs::OpenOptions::new();
                         open_options.read(read);
                         if write {
@@ -5569,6 +5574,15 @@ impl FsCore {
                         }
                         if create {
                             open_options.create(true);
+                        }
+                        if truncate {
+                            open_options.truncate(true);
+                        }
+                        if append {
+                            open_options.append(true);
+                        }
+                        if excl {
+                            open_options.create_new(true);
                         }
 
                         match open_options.open(path) {
