@@ -2141,8 +2141,20 @@ pub(super) fn resolve_unknown_handle_via_daemon(handle: HANDLE) -> bool {
     // Fix-2: gate the daemon round-trip on the process-wide opt-in
     // flag.  Single relaxed atomic load; false-by-default for the
     // common no-cross-process case.
+    //
+    // Fix-3 (2026-05-30): when the gate says "no cross-process
+    // HANDLEs", do a single lazy re-validation before short-
+    // circuiting.  This closes the init-time TOCTOU race where the
+    // parent's `DuplicateHandle[cross-process-announce]` lands at
+    // the daemon AFTER the child's shim ran its init query.  The
+    // revalidate is at-most-once per PID (guarded by
+    // `CROSS_PROCESS_REVALIDATE_PID`), so the steady-state cost of
+    // the gate remains a single relaxed load.
     if !super::cross_process_handle_resolve_enabled() {
-        return false;
+        super::revalidate_cross_process_handles_lazy();
+        if !super::cross_process_handle_resolve_enabled() {
+            return false;
+        }
     }
     let req = Request::resolve_unknown_handle(handle as usize as u64);
     match send_daemon_request(req) {

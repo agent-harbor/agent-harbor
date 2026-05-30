@@ -388,6 +388,20 @@ activate_env() {
   local wt_bin
   wt_bin="$(dirname "${wt_matches[0]}")"
 
+  # Hoisted yarn workspace `.bin` for the repo root. With
+  # `nodeLinker: node-modules` and hoisting, package-local
+  # `node_modules/.bin` directories don't exist for workspaces
+  # whose deps are all hoisted (e.g. `@agent-harbor/loop-driver`'s
+  # `tsc`). When `just build-loop-driver` invokes
+  # `yarn workspace … run build`, yarn's "exec script in cmd.exe"
+  # path inherits OUR PATH and cmd searches it for the script
+  # binary. Without the root `node_modules/.bin` on PATH, cmd
+  # cannot find `tsc.cmd` and the recipe fails with
+  # `'tsc' is not recognized as an internal or external command`.
+  # Adding the dir unconditionally is safe: it is .gitignored,
+  # populated by `yarn install`, and missing is a benign
+  # PATH-search miss.
+  local repo_node_modules_bin="$repo_root/node_modules/.bin"
   local path_entries=()
   if [[ -n "$mingw_gcc_bin" ]]; then
     path_entries+=("$mingw_gcc_bin")
@@ -395,6 +409,7 @@ activate_env() {
   path_entries+=(
     "$custom_tools_dir"
     "$node_tools_bin"
+    "$repo_node_modules_bin"
     "$CARGO_HOME/bin"
     "$node_dir"
     "$python_tools_bin"

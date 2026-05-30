@@ -729,9 +729,18 @@ $llvmBin = Join-Path $clangDir.FullName "bin"
 $neovimBin = Split-Path -Parent $neovimExe.FullName
 $wtBin = Split-Path -Parent $wtExe.FullName
 $playwrightBrowsersDir = Join-Path $worktreeEnvDir "playwright-browsers"
+# Hoisted yarn workspace `.bin` for the repo root.  With
+# `nodeLinker: node-modules` and hoisting, package-local
+# `node_modules/.bin` dirs don't exist for workspaces whose deps
+# are all hoisted (e.g. `@agent-harbor/loop-driver`'s `tsc`).
+# `yarn workspace ... run build` invokes the script via cmd.exe
+# which searches PATH for the binary — without the root
+# `node_modules/.bin` on PATH the recipe fails with
+# `'tsc' is not recognized as an internal or external command`.
+$repoNodeModulesBin = Join-Path $repoRoot "node_modules\.bin"
 $pathDirs = @()
 if ($mingwGccBinDir) { $pathDirs += $mingwGccBinDir }
-$pathDirs += @($customToolsDir, $nodeToolsBinDir, $cargoBin, $nodeDir, $pythonToolsBin, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin, $tmuxBinDir, $wixBinDir)
+$pathDirs += @($customToolsDir, $nodeToolsBinDir, $repoNodeModulesBin, $cargoBin, $nodeDir, $pythonToolsBin, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin, $tmuxBinDir, $wixBinDir)
 if ($piperBinDir) { $pathDirs += $piperBinDir }
 if ($winfspBinDir) { $pathDirs += $winfspBinDir }
 $env:PATH = ($pathDirs -join ";") + ";" + $env:PATH
