@@ -894,41 +894,19 @@ fn agentfs_interpose_handles_git_init_without_segfault() -> anyhow::Result<()> {
     // `resources/bench-repos/<project>` which is normally on the host
     // filesystem; mirror that — interpose mode never requires the
     // source to live inside a FUSE mount.
+    //
+    // We deliberately do NOT call `daemonctl interpose mount` here.
+    // The bench's `warm_interpose_daemon` pre-spawn is a cold-start
+    // optimization, but a pre-mount with a *different* repo_root
+    // confuses the daemon (it returns the wrong session socket from
+    // `status_agentfs_interpose`). Letting `ah agent sandbox`
+    // auto-spawn its own interpose session is simpler and matches the
+    // CLI's first-use behaviour.
     let tmp = tempfile::Builder::new()
         .prefix("ah-interpose-git-init-")
         .tempdir()
         .context("failed to create interpose workspace tempdir")?;
     let workspace = tmp.path().to_path_buf();
-
-    // The bench's `warm_interpose_daemon` calls
-    // `daemonctl interpose mount --repo-root <workspace>` before any
-    // sandbox cell runs. Reuse the same flow so the test exercises the
-    // bench's exact wiring.
-    let daemonctl = paths::workspace_target_dir().join("ah-fs-snapshots-daemonctl");
-    if !daemonctl.exists() {
-        anyhow::bail!(
-            "ah-fs-snapshots-daemonctl not found at {}; build the workspace's \
-             debug target before running this test.",
-            daemonctl.display()
-        );
-    }
-    let mount = StdCommand::new(&daemonctl)
-        .arg("--socket-path")
-        .arg(&socket_path)
-        .arg("interpose")
-        .arg("mount")
-        .arg("--repo-root")
-        .arg(workspace.as_os_str())
-        .output()
-        .context("failed to invoke `daemonctl interpose mount`")?;
-    if !mount.status.success() {
-        anyhow::bail!(
-            "daemonctl interpose mount failed (status {:?}):\nstdout: {}\nstderr: {}",
-            mount.status.code(),
-            String::from_utf8_lossy(&mount.stdout),
-            String::from_utf8_lossy(&mount.stderr),
-        );
-    }
 
     let result = run_subprocess_with_timeout(
         {

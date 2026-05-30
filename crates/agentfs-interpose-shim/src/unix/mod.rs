@@ -3256,8 +3256,23 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(dirname) };
             log_message(&format!("interposing opendir({})", c_path.to_string_lossy()));
 
+            // The daemon resolves paths against its own namespace and has no
+            // notion of the calling process's cwd. Convert relative paths
+            // here (cwd is tracked by the shim's chdir/fchdir hooks). Same
+            // root cause as the stat/lstat fix above — applies to every
+            // path-based op the shim forwards to the daemon.
+            let abs_path = absolutize_path_for_daemon(c_path);
+            let abs_cpath = match std::ffi::CString::new(abs_path.as_bytes()) {
+                Ok(c) => c,
+                Err(_) => {
+                    log_message("opendir: path contains interior NUL — cannot send to daemon");
+                    unsafe { set_errno(libc::EINVAL) };
+                    return std::ptr::null_mut();
+                }
+            };
+
             // Try to create directory handle with AgentFS entries
-            match send_dir_open_request(c_path) {
+            match send_dir_open_request(abs_cpath.as_c_str()) {
                 Ok(fscore_handle) => {
                     log_message(&format!("FsCore returned directory handle {}", fscore_handle));
                     let dir_ptr = allocate_dir_handle(fscore_handle);
@@ -3452,6 +3467,101 @@ mod interpose {
                 dir.fscore_handle
             ));
             std::ptr::null_mut()
+        }
+    }
+
+    /// Interposed `readdir64` function.
+    ///
+    /// On Linux with `_FILE_OFFSET_BITS=64` (default for nearly every
+    /// distro since glibc 2.32), `readdir` and `readdir64` are the same
+    /// underlying symbol — but the explicit name is still part of the
+    /// glibc ABI and some programs (older builds of git, anything built
+    /// with `-D_LARGEFILE64_SOURCE`) call it directly. Without this
+    /// hook, libc's own `readdir64` body would dereference our
+    /// AgentFsDirHandle as if it were a libc `DIR` struct and hang
+    /// (or crash, depending on the magic bits at the right offset).
+    /// Delegate to the same body as `readdir`.
+    stackable_hooks::hook! {
+        unsafe fn readdir64(dirp: *mut libc::DIR) -> *mut libc::dirent64 => my_readdir64 {
+            // `libc::dirent64` is layout-identical to `libc::dirent` on
+            // every Linux ABI we care about (glibc/musl, x86_64/arm64),
+            // so we can safely reuse the readdir buffer and just
+            // cast the returned pointer.
+            let dir = match unsafe { dir_handle_from_ptr(dirp) } {
+                Some(d) => d,
+                None => {
+                    log_message(&format!(
+                        "readdir64({:?}) - not an AgentFS DIR handle, calling next hook",
+                        dirp
+                    ));
+                    return stackable_hooks::call_next!(dirp);
+                }
+            };
+            if !dir.fetched {
+                match send_dir_read_request(dir.fscore_handle) {
+                    Ok(entries) => {
+                        log_message(&format!(
+                            "readdir64: cached {} entries for handle {}",
+                            entries.len(),
+                            dir.fscore_handle
+                        ));
+                        dir.entries = entries;
+                        dir.fetched = true;
+                    }
+                    Err(err) => {
+                        if is_inherited_fd_error(&err) {
+                            return stackable_hooks::call_next!(dirp);
+                        }
+                        let errno = daemon_error_to_errno(&err);
+                        unsafe { set_errno(errno) };
+                        return std::ptr::null_mut();
+                    }
+                }
+            }
+            while dir.position < dir.entries.len() {
+                let pos = dir.position;
+                let name = dir.entries[pos].name.clone();
+                let kind = dir.entries[pos].kind;
+                dir.position += 1;
+                if fill_dirent_from_daemon_entry(
+                    &mut dir.dirent_buf,
+                    &DirEntry { name, kind },
+                    pos,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                return (&mut dir.dirent_buf as *mut libc::dirent) as *mut libc::dirent64;
+            }
+            std::ptr::null_mut()
+        }
+    }
+
+    /// Interposed `dirfd` function.
+    ///
+    /// glibc's body literally `return dirp->fd;`. With our heap
+    /// wrapper at `dirp`, the kernel-side fd at that offset is the
+    /// magic constant (0x00A6_E7F5…) and any subsequent kernel call
+    /// that consumed it would either silently fail with EBADF or
+    /// hang waiting for I/O on a nonexistent fd. Programs that probe
+    /// `dirfd` (git's template-copy path, tar, find) deserve a
+    /// definite EBADF rather than corrupted-pointer derived garbage.
+    /// We return `-1` with EBADF for AgentFS-owned DIR handles —
+    /// inherited DIR* fall through to the real libc function so
+    /// behaviour is preserved for non-shim-owned descriptors.
+    stackable_hooks::hook! {
+        unsafe fn dirfd(dirp: *mut libc::DIR) -> c_int => my_dirfd {
+            if let Some(_dir) = unsafe { dir_handle_from_ptr(dirp) } {
+                log_message(&format!(
+                    "dirfd({:?}) on AgentFS DIR handle - returning EBADF \
+                     (daemon-backed directories have no kernel fd)",
+                    dirp
+                ));
+                unsafe { set_errno(libc::EBADF) };
+                return -1;
+            }
+            stackable_hooks::call_next!(dirp)
         }
     }
 
