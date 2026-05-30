@@ -1,0 +1,172 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Higher-layer cells for Bug F from the 2026-05-30 platform security
+//! campaign findings: `ah review codebase --security-suite --agent claude
+//! --working-copy isolated` must default `--jobs` to a value that doesn't
+//! exhaust the Claude account's rate limit. The unit-layer coverage lives
+//! in `crates/ah-cli/src/review.rs::tests` (`isolated_review_caps_default_concurrency_for_claude_agent`,
+//! `isolated_review_claude_jobs_override_bypasses_cap`); the cells here
+//! drive the actual `ah` binary in dry-run mode and assert that the
+//! concurrency value printed to stdout matches the cap (or the override).
+//!
+//! Dry-run is used because it goes through `resolve_review_execution` and
+//! prints the resolved concurrency before any reviewer would be launched,
+//! so no real or fake `claude` binary is required.
+
+#![cfg(unix)]
+
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+fn ah_bin() -> std::path::PathBuf {
+    std::path::PathBuf::from(option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah"))
+}
+
+/// Build a minimal tempdir git repo with a tracked `platform/` subtree so
+/// `ah review codebase --path platform` has at least one file to inventory.
+fn seed_repo() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path();
+    run_git(path, &["init", "-q"]);
+    run_git(path, &["config", "user.email", "reviewer@test.invalid"]);
+    run_git(path, &["config", "user.name", "Test"]);
+    run_git(path, &["config", "commit.gpgsign", "false"]);
+    std::fs::create_dir_all(path.join("platform/src")).expect("mkdir platform/src");
+    std::fs::write(path.join("platform/src/lib.rs"), "// review me\n").expect("write source");
+    run_git(path, &["add", "."]);
+    run_git(path, &["commit", "-q", "-m", "seed"]);
+    dir
+}
+
+fn run_git(cwd: &Path, args: &[&str]) {
+    let out = Command::new("git").arg("-C").arg(cwd).args(args).output().expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn run_dry_run(repo: &Path, extra: &[&str]) -> String {
+    let mut cmd = Command::new(ah_bin());
+    cmd.current_dir(repo);
+    cmd.args([
+        "review",
+        "codebase",
+        "--security-suite",
+        "--agent",
+        "claude",
+        "--working-copy",
+        "isolated",
+        "--fs-snapshots",
+        "git",
+        "--path",
+        "platform",
+        "--dry-run",
+    ]);
+    cmd.args(extra);
+    let output = cmd.output().expect("spawn ah");
+    // Combined stream — the "Running … concurrency …" line goes to stdout
+    // but tracing diagnostics may land on stderr; concatenate both for
+    // robustness against future log reroutings.
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "ah review codebase --dry-run failed (status={:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    combined
+}
+
+fn extract_concurrency(output: &str) -> u64 {
+    let line = output
+        .lines()
+        .find(|line| line.contains("Running") && line.contains("concurrency"))
+        .unwrap_or_else(|| {
+            panic!("could not find 'Running ... concurrency ...' line in dry-run output:\n{output}")
+        });
+    // Expected shape:
+    // "Running 6 reviewer(s) with concurrency 2 via ah claude: ..."
+    let tail = line.split("concurrency").nth(1).expect("split concurrency");
+    tail.split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("could not parse concurrency from line: {line:?}"))
+}
+
+/// Bug F (default cap): `--agent claude --working-copy isolated` without
+/// `--jobs` must resolve to at most 2 concurrent reviewers, even though 6
+/// security reviewers are scheduled. Pre-fix this would have resolved to
+/// 6, exhausting the Claude account rate limit.
+#[test]
+fn dry_run_caps_default_concurrency_for_claude_isolated() {
+    let repo = seed_repo();
+    let output = run_dry_run(repo.path(), &[]);
+    let concurrency = extract_concurrency(&output);
+    assert!(
+        concurrency <= 2,
+        "Bug F: default concurrency for --agent claude --working-copy isolated \
+         must be capped (<=2); got {concurrency} from dry-run output:\n{output}"
+    );
+    assert!(
+        concurrency >= 1,
+        "concurrency must always be at least 1; got {concurrency}"
+    );
+}
+
+/// Bug F (override): an explicit `--jobs N` must win over the per-agent
+/// cap so users with quota headroom can opt back in to full parallelism.
+#[test]
+fn dry_run_explicit_jobs_override_bypasses_claude_cap() {
+    let repo = seed_repo();
+    let output = run_dry_run(repo.path(), &["--jobs", "6"]);
+    let concurrency = extract_concurrency(&output);
+    assert_eq!(
+        concurrency, 6,
+        "Bug F: explicit --jobs 6 must override the per-agent cap; \
+         got {concurrency} from dry-run output:\n{output}"
+    );
+}
+
+/// Negative parity: a non-Claude agent (codex) on the same working-copy
+/// mode must NOT be capped, so the per-agent cap doesn't regress to a
+/// global default that hurts agents without rate-limit issues.
+#[test]
+fn dry_run_default_concurrency_for_codex_is_not_capped() {
+    let repo = seed_repo();
+    let mut cmd = Command::new(ah_bin());
+    cmd.current_dir(repo.path());
+    cmd.args([
+        "review",
+        "codebase",
+        "--security-suite",
+        "--agent",
+        "codex",
+        "--working-copy",
+        "isolated",
+        "--fs-snapshots",
+        "git",
+        "--path",
+        "platform",
+        "--dry-run",
+    ]);
+    let output = cmd.output().expect("spawn ah");
+    assert!(
+        output.status.success(),
+        "ah review codebase --dry-run (codex) failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    let concurrency = extract_concurrency(&combined);
+    assert!(
+        concurrency >= 6,
+        "Bug F parity: --agent codex must not inherit the Claude cap; \
+         got {concurrency} from dry-run output:\n{combined}"
+    );
+}
