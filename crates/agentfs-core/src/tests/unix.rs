@@ -1490,3 +1490,120 @@ fn test_fd_open_write_readonly_passthrough_denied() {
         "Outside file should remain unchanged"
     );
 }
+
+/// Regression test for the bench-nim interpose cell.
+///
+/// The Nim csources build does `gcc -o ../bin/nim *.o` from inside
+/// `csources_v3/`. `bin/` already exists on the lower (workspace) but
+/// has never been opened through the VFS in this session, so its
+/// in-memory upper-VFS counterpart has no children map populated yet.
+/// Creating a new file in such an unmaterialized parent must
+/// (a) succeed, and (b) leave the new file visible to subsequent
+/// readdir of the parent — otherwise the bench script's
+/// `[ ! -x bin/nim ]` check fires "FATAL: stage0 nim binary missing"
+/// and the cell fails even though the binary is sitting on the host
+/// filesystem.
+///
+/// This test models that flow: pre-create `bin/empty.txt` in the
+/// workspace (no fd_open of bin/ yet), then create `bin/nim` via
+/// fd_open, then list bin/. Both entries must come back.
+#[test]
+fn test_fd_create_new_file_in_lower_only_dir_visible_in_readdir() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    let backstore_dir = temp_dir.path().join("backstore");
+    let bin_dir = lower_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::write(bin_dir.join("empty.txt"), b"placeholder").unwrap();
+    std::fs::create_dir_all(&backstore_dir).unwrap();
+
+    let config = FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy::default(),
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy::default(),
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: false,
+        security: crate::config::SecurityPolicy {
+            enforce_posix_permissions: false,
+            ..Default::default()
+        },
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir.clone(),
+            prefer_native_snapshots: false,
+        },
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(lower_dir.clone()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            path_policy: crate::config::PathPolicyConfig {
+                workspace_roots: vec![lower_dir.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 64 * 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+            safety_net_subst: true,
+        },
+    };
+
+    let core = FsCore::new(config).unwrap();
+    let pid = core.register_process(4242, 0, 1000, 100);
+
+    // Create bin/nim via fd_open. This is what `gcc -o ../bin/nim` does.
+    let nim_path = bin_dir.join("nim");
+    let fd = core
+        .fd_open(
+            4242,
+            &nim_path,
+            (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as u32,
+            0o755,
+        )
+        .expect("fd_open of bin/nim must succeed even though bin/ is only in the lower layer");
+    let raw_fd = fd as libc::c_int;
+    let content = b"#!fake nim binary";
+    let written = unsafe { libc::write(raw_fd, content.as_ptr() as *const _, content.len()) };
+    assert_eq!(written as usize, content.len(), "write to new bin/nim fd");
+    unsafe { libc::close(raw_fd) };
+
+    // Listing bin/ must include BOTH the pre-existing lower entry and the
+    // freshly created nim binary — that is what the bench script's `ls`
+    // and `[ -x ]` checks rely on.
+    let entries = core.readdir_plus(&pid, &bin_dir).expect("readdir_plus of bin/ must succeed");
+    let names: Vec<String> = entries.iter().map(|(e, _)| e.name.clone()).collect();
+
+    assert!(
+        names.iter().any(|n| n == "empty.txt"),
+        "bin/ readdir must still surface the lower-layer entry empty.txt, got: {:?}",
+        names
+    );
+    assert!(
+        names.iter().any(|n| n == "nim"),
+        "bin/ readdir must surface the newly-created upper-layer entry nim, got: {:?}",
+        names
+    );
+
+    // The mode the caller asked for (0o755 — executable) must come back
+    // from stat/readdir; without this, the bench script's `[ -x bin/nim ]`
+    // returns false and the build aborts even though the file is on disk.
+    let nim_attrs = entries
+        .iter()
+        .find(|(e, _)| e.name == "nim")
+        .map(|(_, a)| a)
+        .expect("nim entry present");
+    assert!(
+        nim_attrs.mode_user.exec,
+        "bin/nim must report execute bit per the caller-supplied 0o755 mode, got mode_bits={:#o}",
+        nim_attrs.mode_bits
+    );
+}

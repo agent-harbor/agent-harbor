@@ -5384,14 +5384,58 @@ impl FsCore {
                                 let parent_host_path = path.parent().unwrap_or(Path::new("/"));
                                 let file_name = vfs_path.file_name().ok_or("Invalid file name")?;
 
-                                // Resolve parent directory using original host path
-                                let (parent_node_id, _) = match self
+                                // Resolve parent directory using original host path.
+                                // If the parent exists only on the lower layer (e.g.
+                                // `nim-bootstrap/bin/` pre-exists on the workspace but
+                                // no in-session op has touched it yet), `resolve_path`
+                                // returns `NotFound` because the upper-VFS tree is
+                                // populated lazily. Without recovery the create here
+                                // fails with `Parent directory does not exist`, the
+                                // shim propagates ENOENT, and the toolchain — gcc/ld
+                                // writing `../bin/nim` after the csources build is
+                                // the bench-nim canonical case — sees the open fail.
+                                // Materialise the parent from lower via
+                                // `register_fd_copyup_node` (which recurses up the
+                                // chain) and retry.
+                                let parent_node_id = match self
                                     .resolve_path(&pid_struct, parent_host_path)
                                 {
-                                    Ok(info) => info,
+                                    Ok((id, _)) => id,
                                     Err(FsError::NotFound) => {
-                                        // Parent doesn't exist, create it
-                                        return Err("Parent directory does not exist".to_string());
+                                        let parent_vfs = vfs_path
+                                            .parent()
+                                            .ok_or("Cannot derive parent for create path")?;
+                                        let materialised = self
+                                            .lower_fs
+                                            .as_ref()
+                                            .and_then(|lower| lower.stat(parent_vfs).ok())
+                                            .filter(|attrs| attrs.is_dir);
+                                        let Some(parent_attrs) = materialised else {
+                                            return Err(
+                                                "Parent directory does not exist".to_string()
+                                            );
+                                        };
+                                        if let Err(e) = self.register_fd_copyup_node(
+                                            &pid_struct,
+                                            parent_host_path,
+                                            parent_vfs,
+                                            &parent_attrs,
+                                        ) {
+                                            return Err(format!(
+                                                "Failed to materialise parent {} from lower: {:?}",
+                                                parent_host_path.display(),
+                                                e
+                                            ));
+                                        }
+                                        match self.resolve_path(&pid_struct, parent_host_path) {
+                                            Ok((id, _)) => id,
+                                            Err(e) => {
+                                                return Err(format!(
+                                                    "Parent still unresolvable after materialising from lower: {:?}",
+                                                    e
+                                                ));
+                                            }
+                                        }
                                     }
                                     Err(e) => {
                                         return Err(format!("Failed to resolve parent: {:?}", e));
@@ -5434,6 +5478,14 @@ impl FsCore {
                                         )
                                     };
 
+                                // Honour the caller-supplied creation mode (open(2)'s
+                                // `mode_t` argument, passed to `fd_open` as `_mode`).
+                                // Falling back to 0o644 was masking the executable bit
+                                // that gcc/ld passes when writing a binary, so the
+                                // bench-nim script's `[ -x bin/nim ]` check would
+                                // fail even when ld had successfully produced an
+                                // ELF executable.
+                                let create_mode = if _mode == 0 { 0o644 } else { _mode & 0o7777 };
                                 let file_node = Node {
                                     id: file_node_id,
                                     kind: NodeKind::File {
@@ -5449,7 +5501,7 @@ impl FsCore {
                                         birthtime: now_sec,
                                         birthtime_nsec: now_nsec,
                                     },
-                                    mode: 0o644,
+                                    mode: create_mode,
                                     uid: file_uid,
                                     gid: file_gid,
                                     special_kind: None,
