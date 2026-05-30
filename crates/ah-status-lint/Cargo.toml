@@ -23,3 +23,15 @@ walkdir = "2.5"
 
 [dev-dependencies]
 tempfile = "3.0"
+
+# Rename test target so the produced .exe filename does not contain
+# `installed` — Windows' loader applies an installer-detection UAC
+# heuristic to any test binary whose filename matches `install*`,
+# `setup*`, `update*`, `patch*`, etc.  Without an embedded manifest
+# declaring `asInvoker`, an unelevated `cargo nextest list` fails
+# with `os error 740: The requested operation requires elevation`.
+# Keep the source file name to preserve git history; only the Cargo
+# target name (which becomes the .exe basename) changes.
+[[test]]
+name = "deployed_version_activation_docs"
+path = "tests/installed_version_activation_docs.rs"

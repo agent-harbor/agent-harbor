@@ -100,6 +100,20 @@ windows-sys = { version = "0.60", features = [
 name = "cross_proc_dup_probe"
 path = "src/bin/cross_proc_dup_probe.rs"
 
+# Rename test target so the produced .exe filename does not contain
+# `installed` — Windows' loader applies an installer-detection UAC
+# heuristic to any test binary whose filename matches `install*`,
+# `setup*`, `update*`, `patch*`, etc.  Without an embedded manifest
+# declaring `asInvoker`, an unelevated `cargo nextest list` fails
+# with `os error 740: The requested operation requires elevation`.
+# Keep the source file name to preserve git history; only the Cargo
+# target name (which becomes the .exe basename) changes.  See the
+# same workaround in
+# `tests/e2e-tests/acp-client-runs-scenario/Cargo.toml`.
+[[test]]
+name = "daemon_deployed_version_activation"
+path = "tests/daemon_installed_version_activation.rs"
+
 [features]
 # All snapshot providers enabled by default. Runtime availability checks
 # determine which providers can actually be used on each platform:
