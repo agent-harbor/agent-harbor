@@ -4030,8 +4030,17 @@ test-vault-pki: identity-services-start
 
 # Build the TypeScript loop driver package
 # This is the M13 verification target - verifies the project compiles without errors
+# Don't go through `yarn workspace … run build`. Under Windows
+# cmd.exe (the shell yarn uses to execute the `tsc` script) PATH
+# does not consistently include the hoisted root
+# `node_modules/.bin` when invoked deep in a recipe chain, so
+# tsc.cmd is intermittently not found and the recipe fails with
+# `'tsc' is not recognized as an internal or external command`.
+# Invoke the TypeScript compiler directly via Node against the
+# workspace's `tsconfig.json` (cwd = the workspace dir) — no
+# PATH dependency, no yarn shell wrapper.
 build-loop-driver:
-    yarn workspace @agent-harbor/loop-driver run build
+    cd packages/loop-driver && node ../../node_modules/typescript/bin/tsc
 
 # Run loop driver tests
 test-loop-driver:
