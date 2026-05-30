@@ -7316,6 +7316,36 @@ impl FsCore {
         }
     }
 
+    /// Drain every remaining entry from a directory handle in one call.
+    ///
+    /// The agentfs-interpose shim's `dir_read` protocol round-trips once
+    /// per `opendir` and expects the full entry list back — `opendir`
+    /// already cached every merged upper/lower entry, so streaming them
+    /// one at a time across the IPC boundary is pure overhead and was
+    /// also the source of the readdir-returns-only-one-entry bug when
+    /// the daemon's `handle_dir_read` wrapped a single `readdir` result
+    /// in a `Vec` of length 1.
+    ///
+    /// Advances the handle's position to the end so a subsequent call
+    /// returns an empty Vec, matching POSIX `readdir` end-of-stream
+    /// semantics.
+    pub fn readdir_all(&self, _pid: &PID, handle_id: HandleId) -> FsResult<Vec<DirEntry>> {
+        let mut handles = self.handles.lock().unwrap();
+        let handle = handles.get_mut(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+        match &mut handle.kind {
+            HandleType::Directory { position, entries } => {
+                if *position >= entries.len() {
+                    return Ok(Vec::new());
+                }
+                let remaining = entries[*position..].to_vec();
+                *position = entries.len();
+                Ok(remaining)
+            }
+            HandleType::File { .. } => Err(FsError::InvalidArgument),
+        }
+    }
+
     /// Close a directory handle
     pub fn closedir(&self, _pid: &PID, handle_id: HandleId) -> FsResult<()> {
         let mut handles = self.handles.lock().unwrap();

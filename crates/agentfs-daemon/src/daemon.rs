@@ -1252,32 +1252,43 @@ impl AgentFsDaemon {
         let pid = agentfs_core::PID::new(client_pid);
         let handle_id = agentfs_core::HandleId(handle);
 
-        match self.core.lock().unwrap().readdir(&pid, handle_id) {
-            Ok(Some(entry)) => {
+        // The agentfs-interpose shim's `dir_read` protocol round-trips
+        // once per `opendir` and expects the full entry list back in a
+        // single response (see `send_dir_read_request` in
+        // crates/agentfs-interpose-shim/src/unix/mod.rs — it caches the
+        // returned Vec and serves it to the caller's `readdir()` one
+        // entry at a time). Wrapping a single FsCore `readdir` call in
+        // `vec![entry]` here meant the shim saw exactly one entry per
+        // `opendir`, then "end of directory" — so every overlay test
+        // that listed a workspace dir with more than one merged entry
+        // failed (test_overlay_readdir_merge / test_overlay_recreate /
+        // test_overlay_comprehensive, and the bench-nim
+        // `[ -x bin/nim ]` check after gcc/ld wrote the binary).
+        //
+        // Use `readdir_all` so a single dir_read RPC returns the full
+        // remaining entry list at once.
+        match self.core.lock().unwrap().readdir_all(&pid, handle_id) {
+            Ok(entries) => {
                 debug!(
                     component = COMPONENT,
-                    "AgentFsDaemon: dir_read succeeded, got entry: {}", entry.name
+                    "AgentFsDaemon: dir_read returning {} entries",
+                    entries.len()
                 );
-                // Convert from agentfs_core::DirEntry to agentfs_proto::messages::DirEntry
-                let proto_entry = DirEntry {
-                    name: entry.name.into_bytes(),
-                    kind: match entry.is_dir {
-                        true => 1, // directory
-                        false => match entry.is_symlink {
-                            true => 2,  // symlink
-                            false => 0, // file
+                let proto_entries: Vec<DirEntry> = entries
+                    .into_iter()
+                    .map(|entry| DirEntry {
+                        name: entry.name.into_bytes(),
+                        kind: if entry.is_dir {
+                            1 // directory
+                        } else if entry.is_symlink {
+                            2 // symlink
+                        } else {
+                            0 // file
                         },
-                    },
-                    len: entry.len,
-                };
-                Ok(vec![proto_entry])
-            }
-            Ok(None) => {
-                debug!(
-                    component = COMPONENT,
-                    "AgentFsDaemon: dir_read reached end of directory"
-                );
-                Ok(Vec::new()) // End of directory
+                        len: entry.len,
+                    })
+                    .collect();
+                Ok(proto_entries)
             }
             Err(e) => {
                 warn!(
