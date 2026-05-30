@@ -1110,6 +1110,16 @@ impl TaskExecutor {
                 llm_provider,
                 &mut env_vars,
             );
+            // Pass --llm-api so the launcher skips stored credential resolution
+            // (see `should_skip_stored_credentials_for_custom_llm_api` in
+            // crates/ah-cli/src/agent/start.rs). Without this, `ah <agent>` would
+            // try to load the user's registry account (e.g. ~/Library/Application
+            // Support/agent-harbor/credentials/keys/<account>/<agent>.json) and
+            // fail when the user's environment is unrelated to the REST session.
+            extra_cli_args.push("--llm-api".to_string());
+            extra_cli_args.push(llm_provider.base_url.as_str().to_string());
+            extra_cli_args.push("--llm-api-key".to_string());
+            extra_cli_args.push(llm_provider.api_key.clone());
             info!(
                 session_id = %session_id,
                 base_url = %llm_provider.base_url,
