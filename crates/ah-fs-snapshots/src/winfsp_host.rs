@@ -25,8 +25,8 @@
 
 #![cfg(target_os = "windows")]
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -41,8 +41,27 @@ pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// the child on drop releases the WinFsp mount; the operating system
 /// then reclaims the mount point.
 pub struct WinFspHost {
-    child: Option<Child>,
+    child: Option<ChildHandle>,
     mount_point: PathBuf,
+}
+
+/// We hold the child by PID instead of `std::process::Child` because
+/// the isolated spawn path uses raw `CreateProcessW` and we deliberately
+/// close the process+thread handles in the parent right away (we
+/// don't need to wait on it from the calling thread — Drop terminates
+/// via `OpenProcess(PROCESS_TERMINATE) + TerminateProcess`).  Carrying
+/// the PID is enough for the Drop guard's responsibilities.
+pub(crate) struct ChildHandle {
+    pid: u32,
+}
+
+impl ChildHandle {
+    fn from_pid(pid: u32) -> Self {
+        Self { pid }
+    }
+    pub(crate) fn id(&self) -> u32 {
+        self.pid
+    }
 }
 
 impl WinFspHost {
@@ -64,37 +83,32 @@ impl WinFspHost {
 
         let winfsp_bin = locate_winfsp_bin_dir()?;
 
-        let mount_arg = mount_point_argument(mount_point);
-        let mut cmd = Command::new(&host_exe);
-        cmd.arg(&mount_arg);
-        // WinFsp's user-mode host load-time-links `winfsp-x64.dll` from
-        // its installed `bin\` directory via the standard DLL search
-        // order. Inherit our PATH but prepend the WinFsp bin dir so the
-        // child does not depend on the caller having sourced env.ps1.
-        prepend_winfsp_bin_to_path(&mut cmd, &winfsp_bin);
-        // Capture host stderr to a known log file so startup failures
-        // can be diagnosed without the user re-running under a wrapper.
-        // The log lives next to the host binary so a single workspace
-        // has one canonical "what did the host say last time" record.
+        // Build PATH for the child: prepend the WinFsp bin dir so the
+        // load-time link to `winfsp-x64.dll` resolves without the caller
+        // having sourced env.ps1.
+        let child_path = compose_child_path(&winfsp_bin);
         let log_path = host_log_path(&host_exe);
-        let stderr_file = std::fs::File::create(&log_path)
-            .with_context(|| format!("creating WinFsp host log at {}", log_path.display()))?;
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(stderr_file));
-
-        // The host is meant to outlive its immediate caller (the `ah`
-        // invocation that auto-spawned it) and become a long-lived
-        // per-user background process — see Auto-Daemonization.md.
-        // Detach from the parent's console and process group so it
-        // doesn't pick up Ctrl+C delivered to whatever shell ran `ah`,
-        // and so its lifetime isn't tied to the parent's console.
-        // Matches the flag pair used by `ah-daemon::spawn::spawn_detached`
-        // for the same reason.
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
-
-        let child = cmd.spawn().with_context(|| format!("spawning {}", host_exe.display()))?;
+        // Spawn the host using the raw CreateProcessW path so we can
+        // pass STARTUPINFOEX with PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
+        // The default Rust `Command::spawn` on Windows calls
+        // `CreateProcessW(..., bInheritHandles=TRUE, ...)`, which causes
+        // the child to inherit **every** inheritable handle in our
+        // process — most importantly any pipe handles set up by an
+        // outer harness's `subprocess.run(..., stdout=PIPE, stderr=PIPE)`.
+        // Because this host outlives its immediate caller (the `ah`
+        // invocation that auto-spawned it), the harness's pipe write
+        // ends would stay open after `ah` exits, hanging
+        // `communicate()` indefinitely.  By explicitly listing only the
+        // three std-handle replacements in PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+        // we cap the inheritance to exactly those handles.
+        let child_pid = spawn_host_isolated(
+            &host_exe,
+            mount_point.as_os_str(),
+            &log_path,
+            child_path.as_deref(),
+        )
+        .with_context(|| format!("spawning {}", host_exe.display()))?;
+        let child = ChildHandle::from_pid(child_pid);
 
         wait_for_control_file(mount_point, ready_timeout, child.id()).map_err(|e| {
             // Best-effort cleanup if the mount never came up.
@@ -137,11 +151,10 @@ impl WinFspHost {
 
 impl Drop for WinFspHost {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            // SIGTERM-equivalent on Windows is just `TerminateProcess`
-            // via `Child::kill`. The host's Drop unmounts via WinFsp.
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = self.child.take() {
+            // SIGTERM-equivalent on Windows is `TerminateProcess`. The
+            // host's own Drop unmounts via WinFsp.
+            let _ = kill_child_silent(child.id());
         }
     }
 }
@@ -207,23 +220,18 @@ fn locate_winfsp_bin_dir() -> Result<PathBuf> {
     )
 }
 
-fn prepend_winfsp_bin_to_path(cmd: &mut Command, winfsp_bin: &Path) {
-    let separator = ";";
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut new_path = std::ffi::OsString::new();
-    new_path.push(winfsp_bin);
-    if !existing.is_empty() {
-        new_path.push(separator);
-        new_path.push(&existing);
-    }
-    cmd.env("PATH", new_path);
-}
-
-fn mount_point_argument(mount_point: &Path) -> std::ffi::OsString {
-    // The host CLI accepts either a drive letter ("Z:") or an
-    // absolute NTFS directory path.  Pass it through unmodified — the
-    // CLI itself does no parsing beyond `clap`'s string capture.
-    mount_point.as_os_str().to_os_string()
+fn compose_child_path(winfsp_bin: &Path) -> Option<OsString> {
+    // Prepend WinFsp's bin dir to PATH for the child so the load-time
+    // link to `winfsp-x64.dll` resolves even when the caller did not
+    // source env.ps1.  Returns None when there is no existing PATH at
+    // all (then the spawn inherits nothing PATH-related, which is fine
+    // for the host).
+    let existing = std::env::var_os("PATH")?;
+    let mut combined = OsString::new();
+    combined.push(winfsp_bin);
+    combined.push(";");
+    combined.push(&existing);
+    Some(combined)
 }
 
 fn prepare_mount_point(mount_point: &Path) -> Result<()> {
@@ -332,3 +340,224 @@ fn kill_child_silent(pid: u32) -> Result<()> {
     }
     Ok(())
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// Raw CreateProcessW spawn that limits handle inheritance to exactly
+// the three std-handle replacements (NUL, NUL, log-file).
+//
+// Why this exists: `std::process::Command::spawn` on Windows calls
+// `CreateProcessW(..., bInheritHandles=TRUE, ...)`, which inherits
+// **every** inheritable handle in the parent process.  This host is
+// auto-spawned from `ah agent sandbox` whose parent may be a Python
+// harness running `subprocess.run(..., stdout=PIPE, stderr=PIPE)`.
+// Those pipe handles are inheritable and reach us through `ah.exe`'s
+// process.  If the host inherits them, the harness's
+// `communicate()` never sees EOF on the pipes after `ah.exe` exits
+// (the host still holds the write ends), and the entire harness
+// hangs.  The bench's `sandbox-agentfs-interpose` cell exhibited
+// this — bash sat with the cell's `cat`-pipe wedged because the
+// long-lived host held its write side.
+//
+// The fix is `STARTUPINFOEX` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+// listing only the three handles we actually want the child to see.
+// All other inheritable handles in the parent are filtered out by the
+// kernel during process creation.
+fn spawn_host_isolated(
+    host_exe: &Path,
+    mount_point_arg: &OsStr,
+    stderr_log: &Path,
+    child_path_override: Option<&OsStr>,
+) -> Result<u32> {
+    use std::iter::once;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    };
+
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST is defined in winbase.h; not
+    // re-exported by all `windows-sys` feature combos, so spell it
+    // out.  See processthreadsapi.h for the formula.
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+
+    fn to_wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(once(0)).collect()
+    }
+    fn open_nul(write: bool) -> Result<HANDLE> {
+        let path = to_wide(OsStr::new("NUL"));
+        let access = if write { GENERIC_WRITE } else { FILE_GENERIC_READ };
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        unsafe {
+            let h = CreateFileW(
+                path.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &mut sa,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if h == INVALID_HANDLE_VALUE {
+                bail!("CreateFileW(NUL) failed: {}", std::io::Error::last_os_error());
+            }
+            Ok(h)
+        }
+    }
+    fn open_log(path: &Path) -> Result<HANDLE> {
+        // Create+truncate the log file, inheritable, share-with-readers
+        // so the operator can tail it while the host is running.
+        let wide = to_wide(path.as_os_str());
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        unsafe {
+            let h = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                &mut sa,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if h == INVALID_HANDLE_VALUE {
+                bail!(
+                    "CreateFileW({}) failed: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                );
+            }
+            Ok(h)
+        }
+    }
+
+    // Build command line: quote the exe + mount arg.  WinFsp's host
+    // CLI is parsed by clap with positional args; quoting is enough.
+    let mut cmdline: OsString = OsString::new();
+    cmdline.push("\"");
+    cmdline.push(host_exe.as_os_str());
+    cmdline.push("\" \"");
+    cmdline.push(mount_point_arg);
+    cmdline.push("\"");
+    let mut cmdline_w = to_wide(&cmdline);
+
+    // Build environment block (UTF-16, NUL-separated, double-NUL terminated)
+    // inheriting our env minus PATH, then injecting the augmented PATH.
+    let env_block_w: Vec<u16> = {
+        let mut entries: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(k, _)| {
+                let k_str = k.to_string_lossy();
+                !k_str.eq_ignore_ascii_case("PATH")
+            })
+            .collect();
+        if let Some(path) = child_path_override {
+            entries.push((OsString::from("PATH"), path.to_os_string()));
+        }
+        entries.sort_by(|a, b| {
+            a.0.to_string_lossy()
+                .to_ascii_uppercase()
+                .cmp(&b.0.to_string_lossy().to_ascii_uppercase())
+        });
+        let mut out: Vec<u16> = Vec::new();
+        for (k, v) in entries {
+            out.extend(k.encode_wide());
+            out.push(b'=' as u16);
+            out.extend(v.encode_wide());
+            out.push(0);
+        }
+        out.push(0);
+        out
+    };
+
+    unsafe {
+        let h_in = open_nul(false)?;
+        let h_out = open_nul(true)?;
+        let h_err = open_log(stderr_log)?;
+        // Close handles on early exit.
+        let cleanup = |h_in: HANDLE, h_out: HANDLE, h_err: HANDLE| {
+            CloseHandle(h_in);
+            CloseHandle(h_out);
+            CloseHandle(h_err);
+        };
+
+        // Allocate the proc-thread attribute list (one attribute: handle list).
+        let mut attr_size: usize = 0;
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+        let mut attr_buf: Vec<u8> = vec![0u8; attr_size];
+        let attr_list: LPPROC_THREAD_ATTRIBUTE_LIST = attr_buf.as_mut_ptr() as _;
+        if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
+            let err = std::io::Error::last_os_error();
+            cleanup(h_in, h_out, h_err);
+            bail!("InitializeProcThreadAttributeList failed: {err}");
+        }
+        let handles_to_inherit: [HANDLE; 3] = [h_in, h_out, h_err];
+        if UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handles_to_inherit.as_ptr() as _,
+            std::mem::size_of::<[HANDLE; 3]>(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            let err = std::io::Error::last_os_error();
+            DeleteProcThreadAttributeList(attr_list);
+            cleanup(h_in, h_out, h_err);
+            bail!("UpdateProcThreadAttribute failed: {err}");
+        }
+
+        let mut sinfo: STARTUPINFOEXW = std::mem::zeroed();
+        sinfo.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        sinfo.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        sinfo.StartupInfo.hStdInput = h_in;
+        sinfo.StartupInfo.hStdOutput = h_out;
+        sinfo.StartupInfo.hStdError = h_err;
+        sinfo.lpAttributeList = attr_list;
+
+        let mut pinfo: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            std::ptr::null(),
+            cmdline_w.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            // bInheritHandles must be TRUE for the handle-list filter
+            // to take effect — see the PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+            // documentation.  The list, not this flag, decides which
+            // handles cross over.
+            1,
+            CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_UNICODE_ENVIRONMENT,
+            env_block_w.as_ptr() as _,
+            std::ptr::null(),
+            &mut sinfo as *mut _ as _,
+            &mut pinfo,
+        );
+        DeleteProcThreadAttributeList(attr_list);
+        cleanup(h_in, h_out, h_err);
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("CreateProcessW failed: {err}");
+        }
+        // We don't need the process or thread handles in the parent.
+        // The PID is enough; Drop kills via OpenProcess.
+        CloseHandle(pinfo.hProcess);
+        CloseHandle(pinfo.hThread);
+        Ok(pinfo.dwProcessId)
+    }
+}
+
