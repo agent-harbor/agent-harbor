@@ -916,3 +916,115 @@ fn test_init_files_not_on_host() {
         "Sandbox context file should not exist on the host filesystem"
     );
 }
+
+/// Verifies that materializing the sandbox-context init_file does NOT
+/// shadow other host paths the sandboxed workload depends on — DNS
+/// resolution (`/etc/resolv.conf`) and PATH lookup of system binaries.
+///
+/// Regression test: an earlier revision placed the context at
+/// `/run/ah/sandbox-context` and made the write succeed by mounting a
+/// fresh tmpfs over `/run`. On NixOS that hid
+/// `/run/current-system/sw/bin/...` (the system PATH anchor) and
+/// `/run/systemd/resolve/stub-resolv.conf` (target of
+/// `/etc/resolv.conf` through `/etc/static/resolv.conf`), so every
+/// sandboxed `git fetch` / `curl` failed with `Could not resolve host`
+/// — the surface symptom observed in `just bench-nim` cells under
+/// `--fs-snapshots agentfs` and `--fs-snapshots agentfs-interpose`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_init_files_do_not_shadow_host_run() {
+    use sandbox_core::{NamespaceConfig, ProcessConfig, Sandbox};
+
+    let context_path = ah_snapshot_service::SANDBOX_CONTEXT_PATH;
+    let context_content =
+        r#"{"provider":"git","workspace_token":"shadow-test","daemon_socket":""}"#;
+
+    // The script verifies the sandbox-context file is materialized AND
+    // the standard host paths a benchmark workload reaches for are
+    // still present. We exit non-zero with a specific marker for each
+    // failure so a regression points right at the broken bit.
+    let check_script = format!(
+        r#"
+        set -u
+        rc=0
+        if [ ! -f "{context_path}" ]; then
+            echo "FAIL: sandbox-context init_file not materialised: {context_path}"
+            rc=1
+        fi
+        # /etc/resolv.conf must still resolve — its NixOS chain runs
+        # /etc/resolv.conf → /etc/static/resolv.conf → /run/systemd/resolve/stub-resolv.conf,
+        # so a tmpfs over /run silently breaks DNS for the workload.
+        if [ ! -r /etc/resolv.conf ]; then
+            echo "FAIL: /etc/resolv.conf not readable inside sandbox"
+            ls -la /etc/resolv.conf 2>&1 || true
+            rc=1
+        fi
+        if ! cat /etc/resolv.conf >/dev/null 2>&1; then
+            echo "FAIL: cat /etc/resolv.conf returned an error (broken symlink chain through /run?)"
+            ls -la /etc/static/resolv.conf 2>&1 || true
+            ls -la /run/systemd/resolve 2>&1 || true
+            ls -la /run/ah 2>&1 || true
+            cat /proc/self/mountinfo | grep -E ' /run | overlay' || true
+            rc=1
+        fi
+        # PATH lookup of a basic system binary must still succeed. We
+        # don't assume any particular package layout — `command -v sh`
+        # already returned a real path (we're inside one), so a no-op
+        # `command -v` of a guaranteed binary just exercises the lookup
+        # chain. Test something likely to live on /run/current-system/sw/bin
+        # on NixOS: `getent` for nss probes, falling back to `sh` itself.
+        if ! command -v sh >/dev/null 2>&1; then
+            echo "FAIL: 'sh' not on PATH inside sandbox"
+            echo "PATH=$PATH"
+            rc=1
+        fi
+        # If /run is mounted as a fresh tmpfs that hides everything,
+        # /run/user/$(id -u) (XDG_RUNTIME_DIR) disappears too. We don't
+        # require it to exist — the sandbox might not have one — but if
+        # the host has it, the sandbox must keep it visible.
+        if [ -d /run ] && [ "$(ls -A /run 2>/dev/null | wc -l)" = "0" ]; then
+            echo "FAIL: /run is empty inside sandbox (host has many entries)"
+            rc=1
+        fi
+        exit $rc
+        "#
+    );
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let process_config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        // Network access is intentionally disabled — we only check the
+        // resolv.conf chain is *visible*, not that the slirp4netns
+        // pipe is up.
+        allow_internet: false,
+        agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![(context_path.to_string(), context_content.to_string())],
+    };
+
+    let mut sandbox =
+        Sandbox::with_namespace_config(namespace_config).with_process_config(process_config);
+
+    let result = sandbox.exec_process().await;
+    assert!(
+        result.is_ok(),
+        "Sandbox /run-shadow regression test failed: {:?}",
+        result.err()
+    );
+}

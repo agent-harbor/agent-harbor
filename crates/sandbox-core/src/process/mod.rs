@@ -1414,88 +1414,119 @@ impl ProcessManager {
         // (e.g. `/run/ah/sandbox-context`). In a user namespace we cannot
         // create directories there, even though we hold CAP_SYS_ADMIN inside
         // the namespace, because the underlying inode owner is the host's
-        // root which is unmapped. To make these writes succeed and stay
-        // private to the sandbox, mount a fresh tmpfs over each top-level
-        // ancestor we need to write into, then materialize the path inside it.
+        // root which is unmapped. To make these writes succeed AND keep
+        // host-visible entries under that ancestor (NixOS's
+        // `/run/current-system/sw/bin` for PATH lookup, `/run/systemd/...`
+        // for the `/etc/resolv.conf` DNS chain, the AgentFS FUSE mount
+        // under `$XDG_RUNTIME_DIR/agentfs-*`) reachable inside the sandbox,
+        // we:
+        //
+        //   1. Snapshot the host-side state of each ancestor: capture
+        //      every top-level entry as either a symlink (record its
+        //      target) or a directory (recursive bind-mount to a rescue
+        //      path under `/tmp`). Regular files / sockets are dropped —
+        //      none of `/run`'s docker/greetd/zed-style sockets are
+        //      useful to the sandboxed workload.
+        //   2. Mount a fresh tmpfs over the ancestor — this gives the
+        //      sandbox a writable upper for our init-file writes.
+        //   3. Replay: recreate symlinks via `symlinkat`, then
+        //      recursively bind-mount each preserved subtree back at its
+        //      original path. The recursive bind preserves any submounts
+        //      we captured (FUSE mount, per-user tmpfs, credential
+        //      tmpfs, etc.) — overlayfs over the ancestor wouldn't work
+        //      because it can't carry submounts in its lower layer.
+        //   4. Write the init_files into the now-writable upper.
+        //
+        // Earlier revisions either skipped step 1 (leaving NixOS PATH
+        // and DNS broken inside the sandbox — observed in `just bench-nim`
+        // under `--fs-snapshots agentfs`) or used overlayfs (which fails
+        // with EINVAL on `/run` because the lower contains
+        // ramfs/tmpfs/fuse submounts).
         if !self.config.init_files.is_empty() {
             let mut tmpfs_roots: std::collections::BTreeSet<std::path::PathBuf> =
                 std::collections::BTreeSet::new();
             for (path, _) in &self.config.init_files {
                 let p = std::path::Path::new(path);
-                // The first component after the root, e.g. "/run" for "/run/ah/foo".
-                // /tmp already gets a tmpfs in mount_isolated_tmp() above, so we
-                // skip it here to avoid double-mounting.
                 if let Some(top) = p.components().nth(1) {
                     let root = std::path::PathBuf::from("/").join(top.as_os_str());
+                    // `/tmp` already gets its own tmpfs from
+                    // `mount_isolated_tmp()` (when no bind target
+                    // shadows it). Skip it here to avoid double-mount.
                     if root != std::path::Path::new("/tmp") && root.exists() {
                         tmpfs_roots.insert(root);
                     }
                 }
             }
-            // Paths we must keep visible even after the tmpfs covers their
-            // ancestor — most importantly the AgentFS FUSE mount, which
-            // typically lives under `$XDG_RUNTIME_DIR` (i.e. /run/user/<uid>)
-            // and would otherwise be shadowed by the /run tmpfs below.
-            //
-            // Strategy: mount-move each submount to a rescue dir under /tmp
-            // (already a tmpfs from `mount_isolated_tmp`) *before* the tmpfs
-            // hides it, then mount-move it back to its original path *after*
-            // the tmpfs is mounted.  A simple bind would re-bind from the
-            // (now empty) tmpfs and miss the FUSE data underneath.
-            let mut preserve_moves: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-            // Collect every host path we need to keep visible across the
-            // upcoming tmpfs shadows: the AgentFS-FUSE mount root (when set)
-            // and the agentfs-interpose driver runtime dir (when set).  Each
-            // entry is the path on the *outer* filesystem we must re-expose
-            // inside the sandbox at the same path.
-            let mut paths_to_preserve: Vec<std::path::PathBuf> = Vec::new();
-            if let Some(overlay) = &self.config.agentfs_overlay {
-                paths_to_preserve.push(std::path::PathBuf::from(&overlay.fuse_mount_path));
-            }
-            if let Some(interpose_dir) = &self.config.agentfs_interpose_runtime_dir {
-                paths_to_preserve.push(std::path::PathBuf::from(interpose_dir));
-            }
-            for target in &paths_to_preserve {
-                for root in &tmpfs_roots {
-                    if target.starts_with(root) && target != root {
-                        // Rescue path lives in /tmp which already has its own
-                        // private tmpfs.  Use the target's basename plus
-                        // the process PID to avoid collisions with anything
-                        // the sandboxed program might create.
-                        let rescue = std::path::PathBuf::from(format!(
-                            "/tmp/.ah-preserve-{}-{}",
-                            target.file_name().and_then(|s| s.to_str()).unwrap_or("preserve"),
-                            std::process::id()
-                        ));
-                        if let Err(e) = std::fs::create_dir_all(&rescue) {
-                            warn!(
-                                "Failed to create rescue dir {} for preserved submount: {}",
-                                rescue.display(),
-                                e
-                            );
-                            continue;
-                        }
-                        // Recursive bind-mount the source into our rescue dir.
-                        // MS_MOVE on the FUSE itself fails with EINVAL inside
-                        // a user namespace; bind+move via our own mount works.
-                        if let Err(e) = mount(
-                            Some(target.as_path()),
-                            rescue.as_path(),
-                            None::<&str>,
-                            MsFlags::MS_BIND | MsFlags::MS_REC,
-                            None::<&str>,
-                        ) {
-                            warn!(
-                                "Failed to rbind {} -> {} (preserve): {}",
-                                target.display(),
-                                rescue.display(),
-                                e
-                            );
-                            continue;
-                        }
-                        preserve_moves.push((rescue, target.clone()));
-                        break;
+            let mut preserve_binds: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+            let mut preserve_symlinks: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+            for root in &tmpfs_roots {
+                let entries = match std::fs::read_dir(root) {
+                    Ok(it) => it,
+                    Err(e) => {
+                        warn!(
+                            "Failed to enumerate {} before tmpfs shadow: {}",
+                            root.display(),
+                            e
+                        );
+                        continue;
                     }
+                };
+                for entry in entries.flatten() {
+                    let target = entry.path();
+                    let file_type = match entry.file_type() {
+                        Ok(ft) => ft,
+                        Err(e) => {
+                            warn!("Failed to stat {} for preserve: {}", target.display(), e);
+                            continue;
+                        }
+                    };
+                    if file_type.is_symlink() {
+                        match std::fs::read_link(&target) {
+                            Ok(link_target) => {
+                                preserve_symlinks.push((target.clone(), link_target));
+                            }
+                            Err(e) => warn!(
+                                "Failed to readlink {} for preserve: {}",
+                                target.display(),
+                                e
+                            ),
+                        }
+                        continue;
+                    }
+                    if !file_type.is_dir() {
+                        continue;
+                    }
+                    let rescue = std::path::PathBuf::from(format!(
+                        "/tmp/.ah-preserve-{}-{}-{}",
+                        root.file_name().and_then(|s| s.to_str()).unwrap_or("root"),
+                        target.file_name().and_then(|s| s.to_str()).unwrap_or("entry"),
+                        std::process::id()
+                    ));
+                    if let Err(e) = std::fs::create_dir_all(&rescue) {
+                        warn!(
+                            "Failed to create rescue dir {} for preserved entry: {}",
+                            rescue.display(),
+                            e
+                        );
+                        continue;
+                    }
+                    if let Err(e) = mount(
+                        Some(target.as_path()),
+                        rescue.as_path(),
+                        None::<&str>,
+                        MsFlags::MS_BIND | MsFlags::MS_REC,
+                        None::<&str>,
+                    ) {
+                        warn!(
+                            "Failed to rbind {} -> {} (preserve): {}",
+                            target.display(),
+                            rescue.display(),
+                            e
+                        );
+                        let _ = std::fs::remove_dir(&rescue);
+                        continue;
+                    }
+                    preserve_binds.push((rescue, target));
                 }
             }
             for root in &tmpfs_roots {
@@ -1513,9 +1544,28 @@ impl ProcessManager {
                     );
                 }
             }
-            // Move the preserved submounts back to their original paths on
-            // top of the freshly mounted tmpfs.
-            for (rescue, original) in &preserve_moves {
+            // Recreate symlinks first — `/run/current-system` resolves
+            // PATH on NixOS and must look like a symlink (not a
+            // bind-mounted directory) for `readlink` and recursive
+            // resolvers to follow it correctly.
+            for (original, link_target) in &preserve_symlinks {
+                if let Err(e) = std::os::unix::fs::symlink(link_target, original) {
+                    warn!(
+                        "Failed to recreate symlink {} -> {}: {}",
+                        original.display(),
+                        link_target.display(),
+                        e
+                    );
+                }
+            }
+            // Restore directories via recursive bind — MS_MOVE on a
+            // rescue mount only relocates the top-level vfsmount, so
+            // any submounts under it (e.g. the per-user tmpfs at
+            // `/run/user/<uid>` containing the AgentFS FUSE mount)
+            // would be left behind at the rescue path and the original
+            // location would appear empty. `MS_BIND | MS_REC` from the
+            // already-mirrored rescue projects the full subtree back.
+            for (rescue, original) in &preserve_binds {
                 if let Err(e) = std::fs::create_dir_all(original) {
                     warn!(
                         "Failed to recreate mountpoint {} after tmpfs: {}",
@@ -1528,19 +1578,20 @@ impl ProcessManager {
                     Some(rescue.as_path()),
                     original.as_path(),
                     None::<&str>,
-                    MsFlags::MS_MOVE,
+                    MsFlags::MS_BIND | MsFlags::MS_REC,
                     None::<&str>,
                 ) {
                     warn!(
-                        "Failed to mount-move {} -> {} (restore): {}",
+                        "Failed to rbind {} -> {} (restore): {}",
                         rescue.display(),
                         original.display(),
                         e
                     );
                 }
-                // The rescue dir is now an empty mountpoint on the /tmp
-                // tmpfs; remove it to keep the sandbox /tmp tidy.
-                let _ = std::fs::remove_dir(rescue);
+                // Leave the rescue mount in place — `umount` could
+                // tear down the freshly restored original-side bind.
+                // The rescue paths live in `/tmp` (private tmpfs) and
+                // disappear when the sandbox exits.
             }
             for (path, content) in &self.config.init_files {
                 let p = std::path::Path::new(path);

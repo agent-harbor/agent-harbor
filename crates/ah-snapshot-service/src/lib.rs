@@ -25,8 +25,16 @@ use ah_fs_snapshots::{
 ///
 /// Uses `/run/ah/sandbox-context` rather than `/tmp/` because the sandbox
 /// may skip the `/tmp` tmpfs mount when bind-mount targets exist under
-/// `/tmp`, which would cause the file to leak onto the host filesystem.
-/// `/run` is always a tmpfs on Linux, so this is safe.
+/// `/tmp` (e.g. an AgentFS FUSE mount at `/tmp/agentfs`), which would
+/// cause the file to leak onto the host filesystem. `/run` is always a
+/// tmpfs on Linux, so the sandbox can mount a fresh per-session tmpfs
+/// over `/run` to make this write succeed without touching host state.
+/// See `init_files` materialization in
+/// `crates/sandbox-core/src/process/mod.rs` — the shadow logic also
+/// rbinds host `/run` entries back into place so NixOS's
+/// `/run/current-system` (PATH anchor) and `/run/systemd/resolve/...`
+/// (DNS resolver chain via `/etc/resolv.conf`) stay reachable inside
+/// the sandbox.
 pub const SANDBOX_CONTEXT_PATH: &str = "/run/ah/sandbox-context";
 use ah_recorder::IpcClient;
 use anyhow::{Context, Result};
