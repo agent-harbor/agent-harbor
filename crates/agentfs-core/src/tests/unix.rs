@@ -1609,3 +1609,259 @@ fn test_fd_create_new_file_in_lower_only_dir_visible_in_readdir() {
         nim_attrs.mode_bits
     );
 }
+
+/// Shared interpose-mode FsConfig builder for the bench-nim regression
+/// tests in this module. Mirrors the daemon's `new_with_backstore`
+/// `InMemory` config, including writable carve-outs that include the
+/// caller's own HOME so the daemon-side check for outside-workspace
+/// writable paths matches what the real bench cell exercises.
+fn bench_nim_like_config(
+    lower_dir: &std::path::Path,
+    writable_carveouts: Vec<std::path::PathBuf>,
+) -> FsConfig {
+    FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy::default(),
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy::default(),
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: false,
+        security: crate::config::SecurityPolicy {
+            enforce_posix_permissions: false,
+            ..Default::default()
+        },
+        backstore: BackstoreMode::InMemory,
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(lower_dir.to_path_buf()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            path_policy: crate::config::PathPolicyConfig {
+                workspace_roots: vec![lower_dir.to_path_buf()],
+                writable_carveouts,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 64 * 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+            safety_net_subst: true,
+        },
+    }
+}
+
+/// Regression test for the bench-nim koch-compile mkdir_p loop.
+///
+/// nim's `os.createDir` walks the path from `/` downward and calls
+/// `mkdir(component, 0o777)` on every component. Standard POSIX
+/// semantics: `mkdir` of an existing directory returns `EEXIST`, and
+/// `mkdir_p` loops treat that as "fine, keep going". An earlier
+/// version of agentfs-core's `mkdir` returned `AccessDenied` (→ EACCES)
+/// for every `ReadOnlyPassthrough` path including `/` and `/home`,
+/// collapsing the loop before nim ever reached its
+/// `$XDG_CACHE_HOME/nim/<proj>_d/` cache leaf.
+#[test]
+fn test_mkdir_readonly_passthrough_existing_dir_returns_eexist() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    // Set up a real directory on the host that's outside the workspace.
+    // This is what `/`, `/home`, `/home/<user>` look like to the daemon
+    // — read-only-passthrough territory that mkdir_p will probe.
+    let outside_existing_dir = temp_dir.path().join("outside_dir");
+    std::fs::create_dir(&outside_existing_dir).unwrap();
+    // And a regular file at another outside path (mkdir_p should see ENOTDIR for these).
+    let outside_existing_file = temp_dir.path().join("outside_file");
+    std::fs::write(&outside_existing_file, b"hi").unwrap();
+    // And a definitely-missing outside path (mkdir_p should see EACCES — refusal).
+    let outside_missing = temp_dir.path().join("outside_missing");
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    core.register_process(4242, 0, 1000, 100);
+    let pid = PID::new(4242);
+
+    // Existing outside directory → EEXIST (so mkdir_p keeps going).
+    match core.mkdir(&pid, &outside_existing_dir, 0o777) {
+        Err(crate::error::FsError::AlreadyExists) => (),
+        other => panic!(
+            "mkdir of existing outside-workspace dir must return AlreadyExists, got {:?}",
+            other
+        ),
+    }
+
+    // Existing outside non-directory → NotADirectory (POSIX ENOTDIR).
+    match core.mkdir(&pid, &outside_existing_file, 0o777) {
+        Err(crate::error::FsError::NotADirectory) => (),
+        other => panic!(
+            "mkdir of existing outside-workspace regular file must return NotADirectory, got {:?}",
+            other
+        ),
+    }
+
+    // Missing outside path → AccessDenied (we refuse to create entries
+    // outside the workspace+carveouts on purpose).
+    match core.mkdir(&pid, &outside_missing, 0o777) {
+        Err(crate::error::FsError::AccessDenied) => (),
+        other => panic!(
+            "mkdir of missing outside-workspace path must return AccessDenied, got {:?}",
+            other
+        ),
+    }
+}
+
+/// Regression test for the bench-nim koch-compile cache directory:
+/// new writable-carveout dirs must be created owned by the caller's uid
+/// (not by the root-running daemon) so subsequent writes from the same
+/// caller succeed. Existing dirs with a stale owner must also be
+/// re-chowned, otherwise leftover state from prior daemon runs blocks
+/// every new run.
+#[test]
+fn test_mkdir_writable_carveout_chowns_to_owner_uid() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    // Use a per-test outside-workspace directory as the writable carve-out
+    // root; the test will mkdir into a subdir of it.
+    let carveout_root = temp_dir.path().join("cache");
+    std::fs::create_dir(&carveout_root).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(
+        &lower_dir,
+        vec![carveout_root.clone()],
+    ))
+    .unwrap();
+    // Choose a user the test process actually IS — chown(2) to a foreign
+    // uid would require CAP_CHOWN and we don't want this test to require
+    // root. With (uid, gid) == our own, the chown is observably a no-op
+    // when it works, and an EPERM bail if the code path takes some
+    // wrong branch. (When the daemon really runs as root in production,
+    // the chown changes ownership to the requested uid; that's already
+    // covered by the bench-nim end-to-end test.)
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    let leaf = carveout_root.join("nim_d");
+    core.mkdir(&pid, &leaf, 0o755).expect("mkdir leaf carveout dir");
+
+    // Newly-created dir exists on host and is owned by the caller.
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(&leaf).expect("stat leaf");
+    assert!(meta.is_dir(), "leaf must be a directory after mkdir");
+    assert_eq!(
+        meta.uid(),
+        my_uid,
+        "leaf carveout dir must be chowned to owner uid {}, got {}",
+        my_uid,
+        meta.uid()
+    );
+
+    // Calling mkdir again on the existing dir returns AlreadyExists
+    // (the EEXIST path); ownership is preserved.
+    match core.mkdir(&pid, &leaf, 0o755) {
+        Err(crate::error::FsError::AlreadyExists) => (),
+        other => panic!("repeat mkdir must return AlreadyExists, got {:?}", other),
+    }
+    let meta2 = std::fs::metadata(&leaf).expect("stat leaf again");
+    assert_eq!(
+        meta2.uid(),
+        my_uid,
+        "ownership must remain owner uid after repeat mkdir"
+    );
+}
+
+/// Regression test for the bench-nim koch-boot `git clone` config-lock
+/// path: `readlink` on a non-symlink path that's only on the lower
+/// filesystem must return `InvalidArgument` (→ EINVAL), not `NotFound`
+/// (→ ENOENT). Returning the wrong errno makes libc `realpath` and
+/// git's lockfile.c treat the call as "real I/O error, abort cleanup",
+/// leaking a `config.lock` and breaking every subsequent
+/// `open(O_CREAT|O_EXCL)` with EEXIST.
+#[test]
+fn test_readlink_on_non_symlink_returns_einval_not_enoent() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    // Workspace-side non-symlink (lower-only file)
+    let lower_regular = lower_dir.join("regular_file.txt");
+    std::fs::write(&lower_regular, b"hello").unwrap();
+    let lower_dir_entry = lower_dir.join("subdir");
+    std::fs::create_dir(&lower_dir_entry).unwrap();
+    // Workspace-side real symlink (lower-only)
+    let lower_link = lower_dir.join("link_to_regular");
+    std::os::unix::fs::symlink("regular_file.txt", &lower_link).unwrap();
+    // Outside-workspace non-symlink
+    let outside_regular = temp_dir.path().join("outside_regular.txt");
+    std::fs::write(&outside_regular, b"outside").unwrap();
+    // Outside-workspace real symlink
+    let outside_link = temp_dir.path().join("outside_link");
+    std::os::unix::fs::symlink("outside_regular.txt", &outside_link).unwrap();
+    // Outside-workspace missing path
+    let missing = temp_dir.path().join("missing_outside");
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    core.register_process(4242, 0, 1000, 100);
+    let pid = PID::new(4242);
+
+    // Workspace lower-only non-symlinks must surface InvalidArgument.
+    match core.readlink(&pid, &lower_regular) {
+        Err(crate::error::FsError::InvalidArgument) => (),
+        other => panic!(
+            "readlink of workspace lower-only regular file must return InvalidArgument, got {:?}",
+            other
+        ),
+    }
+    match core.readlink(&pid, &lower_dir_entry) {
+        Err(crate::error::FsError::InvalidArgument) => (),
+        other => panic!(
+            "readlink of workspace lower-only directory must return InvalidArgument, got {:?}",
+            other
+        ),
+    }
+
+    // Workspace lower-only symlink must surface the target verbatim.
+    let target = core.readlink(&pid, &lower_link).expect("readlink lower symlink");
+    assert_eq!(
+        target, "regular_file.txt",
+        "readlink of workspace lower-only symlink must return the original target"
+    );
+
+    // Outside-workspace existing non-symlink → InvalidArgument too
+    // (previously surfaced as PathOutsideWorkspace, which the shim
+    // translated to an errno that git treated as a fatal I/O error
+    // instead of "not a symlink, keep going").
+    match core.readlink(&pid, &outside_regular) {
+        Err(crate::error::FsError::InvalidArgument) => (),
+        other => panic!(
+            "readlink of outside-workspace regular file must return InvalidArgument, got {:?}",
+            other
+        ),
+    }
+
+    // Outside-workspace real symlink → real target.
+    let outside_target = core.readlink(&pid, &outside_link).expect("readlink outside symlink");
+    assert_eq!(
+        outside_target, "outside_regular.txt",
+        "readlink of outside-workspace symlink must surface the original target"
+    );
+
+    // Missing outside path → NotFound (ENOENT). Only genuinely missing
+    // entries get this; the bug we're fixing is that existing-but-not-a-
+    // symlink entries used to surface as NotFound too.
+    match core.readlink(&pid, &missing) {
+        Err(crate::error::FsError::NotFound) => (),
+        other => panic!(
+            "readlink of genuinely missing outside path must return NotFound, got {:?}",
+            other
+        ),
+    }
+}
