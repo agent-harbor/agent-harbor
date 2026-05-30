@@ -2392,8 +2392,23 @@ def main() -> None:
     # full-build self-host bench spools many GB through tmp_root;
     # when it lands in /tmp, rootfs hits ENOSPC and *other* tests
     # mid-run start failing with "No space left on device".
+    #
+    # If REPO_ROOT/tmp is not writable by the current user (for example
+    # because a previous sudoed bench/test run left behind a root-owned
+    # directory tree that we cannot reclaim), fall back to the system
+    # tempdir so the bench still produces results instead of dying with
+    # PermissionError before any project even clones.
     _bench_tmp_parent = REPO_ROOT / "tmp" / "bench-runtime"
-    _bench_tmp_parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _bench_tmp_parent.mkdir(parents=True, exist_ok=True)
+    except PermissionError:
+        fallback = Path(tempfile.gettempdir()) / "ah-bench-runtime"
+        fallback.mkdir(parents=True, exist_ok=True)
+        print(
+            f"WARNING: {_bench_tmp_parent} not writable; "
+            f"using fallback tempdir {fallback}"
+        )
+        _bench_tmp_parent = fallback
     tmp_root = Path(tempfile.mkdtemp(prefix="ah-bench-", dir=str(_bench_tmp_parent)))
     # Repo cache: default to resources/bench-repos/ in the main checkout.
     # This persists across runs and is shared with worktrees.
