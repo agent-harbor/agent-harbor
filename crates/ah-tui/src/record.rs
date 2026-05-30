@@ -309,6 +309,21 @@ fn write_monitoring_capabilities_event(
     )))
 }
 
+/// Map the inner agent's exit success/failure to the terminal session
+/// status the launcher must emit. Pulled out so both the Windows
+/// (`std::process::Command`) and the Unix (PTY recorder) branches can
+/// share the same mapping, and so the rule is unit-testable without
+/// having to mock the daemon client. Bug B in the 2026-05-30 platform
+/// security campaign findings — pre-fix, the Unix branch always emitted
+/// `Completed`.
+fn terminal_status_for_exit_success(success: bool) -> ah_rest_api_contract::types::SessionStatus {
+    if success {
+        ah_rest_api_contract::types::SessionStatus::Completed
+    } else {
+        ah_rest_api_contract::types::SessionStatus::Failed
+    }
+}
+
 fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     let software = args
         .agent_software
@@ -356,6 +371,124 @@ fn write_session_metadata_event(session: &RecordingSession, args: &RecordArgs) -
         write_session_event_record(session, &event, 0, EVENT_TAG_SESSION_INFO)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod session_metadata_tests {
+    use super::{
+        CliGutterPosition, RecordArgs, SessionEvent, session_metadata_event,
+        terminal_status_for_exit_success,
+    };
+    use ah_rest_api_contract::types::SessionStatus;
+
+    /// Bare-minimum `RecordArgs` factory: every field at its parser default,
+    /// `command` set to a placeholder so the struct can be constructed.
+    /// Tests override only the fields they care about.
+    fn minimal_record_args() -> RecordArgs {
+        RecordArgs {
+            command: "echo".to_string(),
+            args: Vec::new(),
+            env_vars: Vec::new(),
+            out_file: None,
+            brotli_q: 4,
+            repo: None,
+            cols: None,
+            session_id: None,
+            agent_software: None,
+            agent_model: None,
+            rows: None,
+            headless: false,
+            overlay_key: 2,
+            gutter: CliGutterPosition::Left,
+            line_numbers: false,
+            agent_activity_ui: false,
+            hooks_available: false,
+            no_monitoring: false,
+            task_manager_socket: None,
+            passthrough: false,
+            cmd: None,
+            session_socket: None,
+            parent_recorder_socket: None,
+            runner_manifest: None,
+            notification_socket: None,
+            initial_input: None,
+            initial_input_delay_ms: 750,
+        }
+    }
+
+    /// Bug B regression: the launcher's terminal status event MUST mirror
+    /// the child process's exit code. Pre-fix the Unix branch hardcoded
+    /// `Completed` regardless of exit, so failed reviewers (claude exit
+    /// 1 on the 2026-05-30 platform security campaign) were filed as
+    /// successes.
+    #[test]
+    fn terminal_status_helper_maps_success_to_completed_and_failure_to_failed() {
+        assert!(matches!(
+            terminal_status_for_exit_success(true),
+            SessionStatus::Completed
+        ));
+        assert!(matches!(
+            terminal_status_for_exit_success(false),
+            SessionStatus::Failed
+        ));
+    }
+
+    /// Bug C: `session_metadata_event` must carry `workspace_path` in the
+    /// payload whenever the launcher supplies one (`RecordArgs.repo`).
+    /// Without this the REST consumer falls back to the `/tmp/workspace`
+    /// placeholder for every legacy/event-only session — exactly the
+    /// symptom an external observer hit on the 2026-05-30 campaign.
+    #[test]
+    fn session_metadata_event_emits_workspace_path_when_repo_set() {
+        let mut args = minimal_record_args();
+        args.agent_software = Some("claude".to_string());
+        args.agent_model = Some("default".to_string());
+        args.repo = Some("/home/me/.cache/ah/git-worktrees/ah_123_456_0_main".to_string());
+
+        let event = session_metadata_event(&args).expect("metadata event must be emitted");
+        let SessionEvent::Orchestration(orchestration) = event else {
+            panic!("expected an Orchestration event");
+        };
+        assert_eq!(orchestration.kind, b"session_metadata".to_vec());
+        let raw = orchestration.payload.expect("payload must be set");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&raw).expect("payload must be valid JSON");
+        assert_eq!(
+            payload["workspace_path"].as_str(),
+            Some("/home/me/.cache/ah/git-worktrees/ah_123_456_0_main"),
+            "payload must carry workspace_path: {payload}"
+        );
+        // The pre-existing agent field must still be present so downstream
+        // `legacy_session_agent_from_events` continues to extract it.
+        assert!(
+            payload["agent"].is_object(),
+            "payload must still carry agent: {payload}"
+        );
+    }
+
+    /// Backward-compat: when the launcher has no `repo` (older code paths,
+    /// or recordings created before this commit), the event must still be
+    /// emitted and must NOT carry an empty `workspace_path` string —
+    /// otherwise the consumer would think a real value was provided.
+    #[test]
+    fn session_metadata_event_omits_workspace_path_when_repo_absent_or_blank() {
+        for repo in [None, Some(String::new()), Some("   ".to_string())] {
+            let mut args = minimal_record_args();
+            args.agent_software = Some("claude".to_string());
+            args.repo = repo.clone();
+
+            let event = session_metadata_event(&args).expect("event still emitted");
+            let SessionEvent::Orchestration(orchestration) = event else {
+                panic!("expected an Orchestration event for repo={repo:?}");
+            };
+            let raw = orchestration.payload.expect("payload set");
+            let payload: serde_json::Value = serde_json::from_slice(&raw).expect("payload JSON");
+            assert!(
+                payload.get("workspace_path").is_none(),
+                "workspace_path must be omitted for repo={repo:?}, got payload={payload}"
+            );
+        }
+    }
 }
 
 fn write_session_event_record(
@@ -2848,13 +2981,8 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
 
         // Send terminal status event
         if let Some(ref mut client) = daemon_client {
-            let terminal_status = if status.success() {
-                ah_rest_api_contract::types::SessionStatus::Completed
-            } else {
-                ah_rest_api_contract::types::SessionStatus::Failed
-            };
             let event = SessionEvent::status(
-                terminal_status,
+                terminal_status_for_exit_success(status.success()),
                 chrono::Utc::now().timestamp_millis() as u64,
             );
             if let Err(e) = client.send(event).await {
@@ -2931,13 +3059,8 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         // inside the `--no-record` child — but at minimum the terminal
         // status should be truthful.
         if let Some(ref mut client) = daemon_client {
-            let terminal_status = if result.exit_status.success() {
-                ah_rest_api_contract::types::SessionStatus::Completed
-            } else {
-                ah_rest_api_contract::types::SessionStatus::Failed
-            };
             let event = SessionEvent::status(
-                terminal_status,
+                terminal_status_for_exit_success(result.exit_status.success()),
                 chrono::Utc::now().timestamp_millis() as u64,
             );
             if let Err(e) = client.send(event).await {

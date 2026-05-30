@@ -3380,6 +3380,106 @@ esac
         );
     }
 
+    /// Bug D regression: `balance_panes` must issue
+    /// `tmux select-layout -t <window> tiled` so callers like
+    /// `ah review codebase --multiplexer tmux` can re-balance the recursive
+    /// 50/50 splits that otherwise leave reviewer panes 2 cols wide and
+    /// unreadable. Verified at the multiplexer layer via the fake-tmux
+    /// harness — no real tmux server required, no CI gate.
+    #[cfg(unix)]
+    #[test]
+    fn balance_panes_emits_select_layout_tiled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut log = TestLog::new("balance_panes_emits_select_layout_tiled");
+        let _lock = ENV_MUTEX.lock().expect("ENV mutex poisoned");
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("valid system time")
+            .as_nanos();
+        let temp_root =
+            std::path::PathBuf::from(format!("/tmp/ahmux-bp-{}-{}", std::process::id(), unique));
+        let bin_dir = temp_root.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+
+        let fake_tmux_log = temp_root.join("fake-tmux.log");
+        let fake_tmux = bin_dir.join("tmux");
+        // Minimal fake tmux that handles version probes and logs every
+        // invocation. `balance_panes` only calls `select-layout`, but the
+        // multiplexer's `is_available()` check probes with `-V` first.
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "${AH_TEST_TMUX_LOG}"
+args=("$@")
+if [[ "${#args[@]}" -ge 2 && "${args[0]}" == "-L" ]]; then
+  args=("${args[@]:2}")
+fi
+case "${args[0]:-}" in
+  -V)
+    echo "tmux 9.9"
+    ;;
+esac
+exit 0
+"#;
+        std::fs::write(&fake_tmux, script).expect("write fake tmux script");
+        let mut perms =
+            std::fs::metadata(&fake_tmux).expect("read fake tmux metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_tmux, perms).expect("chmod fake tmux script");
+
+        let path_os = std::env::var_os("PATH").unwrap_or_default();
+        let mut path_entries: Vec<std::path::PathBuf> = vec![bin_dir.clone()];
+        path_entries.extend(std::env::split_paths(&path_os));
+        let merged_path = std::env::join_paths(path_entries).expect("join PATH entries");
+
+        let _path_guard = EnvVarGuard::set("PATH", &merged_path);
+        let _tmux_tmpdir_guard = EnvVarGuard::set("TMUX_TMPDIR", &temp_root);
+        let _tmux_guard = EnvVarGuard::unset("TMUX");
+        let _fake_log_guard = EnvVarGuard::set("AH_TEST_TMUX_LOG", &fake_tmux_log);
+
+        let tmux = TmuxMultiplexer::with_session_name("balance-panes-session".to_string());
+        let window_id: WindowId = "balance-panes-session:1".to_string();
+        let result = tmux.balance_panes(&window_id);
+        assert!(
+            result.is_ok(),
+            "balance_panes should succeed; got {result:?}"
+        );
+
+        let fake_log_contents = std::fs::read_to_string(&fake_tmux_log)
+            .unwrap_or_else(|_| "<missing fake tmux log>".to_string());
+        let _ = writeln!(
+            log.file,
+            "fake_tmux_log={}\n{}",
+            fake_tmux_log.display(),
+            fake_log_contents
+        );
+
+        // The actual command the fix must emit. If this ever fails because
+        // tmux's `select-layout` switched argument order, the bundled tmux
+        // docs in this repo's specs are the source of truth.
+        let select_layout_line = fake_log_contents
+            .lines()
+            .find(|line| line.contains("select-layout"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "fake tmux log should contain a select-layout invocation:\n{fake_log_contents}"
+                )
+            });
+        assert!(
+            select_layout_line.contains("-t"),
+            "select-layout must scope to the window via -t: {select_layout_line:?}"
+        );
+        assert!(
+            select_layout_line.contains(&window_id),
+            "select-layout must target window {window_id:?}: {select_layout_line:?}"
+        );
+        assert!(
+            select_layout_line.contains("tiled"),
+            "select-layout must request the tiled preset: {select_layout_line:?}"
+        );
+    }
+
     /// Regression: `open_window` must recover from a stale `agent-harbor` tmux
     /// socket the same way `start_session` does. Without recovery,
     /// `ah review --multiplexer tmux` (which calls `open_window` per reviewer)
