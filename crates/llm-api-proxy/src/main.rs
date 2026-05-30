@@ -1797,6 +1797,7 @@ async fn run_proxy_server(
     let proxy_for_chat = proxy.clone();
     let proxy_for_responses = proxy.clone();
     let proxy_for_responses_ws = proxy.clone();
+    let proxy_for_responses_ws_alias = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
@@ -1805,6 +1806,7 @@ async fn run_proxy_server(
     let proxy_for_end_session = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
     let event_tx_responses = notification_event_tx.clone();
+    let event_tx_responses_ws_alias = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
     let capture_all_chat = capture_all;
@@ -1842,6 +1844,39 @@ async fn run_proxy_server(
                 .get({
                     let p = proxy_for_responses_ws.clone();
                     let tx = notification_event_tx.clone();
+                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+                        let request_headers = extract_headers_for_proxy(&headers);
+                        let event_tx = tx.clone();
+                        async move {
+                            ws.on_upgrade(move |socket| {
+                                handle_openai_responses_websocket(
+                                    p,
+                                    socket,
+                                    request_headers,
+                                    event_tx,
+                                )
+                            })
+                        }
+                    }
+                }),
+            )
+            // Codex's `wire_api = "responses"` mode constructs the
+            // WebSocket URL by stripping the path component from
+            // `base_url` and appending `/responses` — so a `base_url`
+            // of `http://host:port/v1` yields a WS target of
+            // `ws://host:port/responses` (no `/v1`).  Without an alias
+            // here every codex websocket open returns 404 and the
+            // agent eventually fails (see
+            // tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs
+            // `session_file_agreement_codex`).  Mirror the GET
+            // upgrade onto `/responses`; the POST stays on
+            // `/v1/responses` because HTTP requests use the full
+            // base_url unmodified.
+            .route(
+                "/responses",
+                get({
+                    let p = proxy_for_responses_ws_alias.clone();
+                    let tx = event_tx_responses_ws_alias.clone();
                     move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
                         let request_headers = extract_headers_for_proxy(&headers);
                         let event_tx = tx.clone();
@@ -2053,12 +2088,14 @@ async fn run_test_server(
     let proxy_for_chat = proxy.clone();
     let proxy_for_responses = proxy.clone();
     let proxy_for_responses_ws = proxy.clone();
+    let proxy_for_responses_ws_alias = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
     let event_tx_responses = notification_event_tx.clone();
+    let event_tx_responses_ws_alias = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
     let cursor_state = CursorMockState::new(proxy.clone(), notification_event_tx.clone());
@@ -2091,6 +2128,29 @@ async fn run_test_server(
                 .get({
                     let p = proxy_for_responses_ws.clone();
                     let tx = notification_event_tx.clone();
+                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+                        let request_headers = extract_headers_for_proxy(&headers);
+                        let event_tx = tx.clone();
+                        async move {
+                            ws.on_upgrade(move |socket| {
+                                handle_openai_responses_websocket(
+                                    p,
+                                    socket,
+                                    request_headers,
+                                    event_tx,
+                                )
+                            })
+                        }
+                    }
+                }),
+            )
+            // Codex wire_api=responses alias — see comment above the
+            // sibling `/responses` route in the first router block.
+            .route(
+                "/responses",
+                get({
+                    let p = proxy_for_responses_ws_alias.clone();
+                    let tx = event_tx_responses_ws_alias.clone();
                     move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
                         let request_headers = extract_headers_for_proxy(&headers);
                         let event_tx = tx.clone();
