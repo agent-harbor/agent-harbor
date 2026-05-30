@@ -2980,64 +2980,94 @@ mod interpose {
     /// Interposed open function (fd_open + fd tracking)
     ///
     /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
-    stackable_hooks::hook! {
-        unsafe fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open {
-            if path.is_null() {
-                return -1;
-            }
+    /// Shared open(2) implementation used by both the LD_PRELOAD `open`
+    /// hook and helpers such as `my_fopen`/`my_freopen` that need to
+    /// open files through the daemon without re-entering the hook
+    /// chain (the per-thread `HookGuard` would short-circuit a
+    /// nested `libc::open` straight to real libc, bypassing the
+    /// overlay). Returns -1 with errno set on failure, mirroring
+    /// libc semantics. `socket_fallback` is invoked only when the
+    /// daemon socket was never configured; the open hook supplies a
+    /// `call_next!` thunk so the syscall transparently falls through
+    /// to real libc in degraded mode.
+    unsafe fn do_open_via_daemon(
+        path: *const c_char,
+        flags: c_int,
+        mode: mode_t,
+        socket_fallback: impl FnOnce() -> c_int,
+    ) -> c_int {
+        if path.is_null() {
+            return -1;
+        }
 
-            let c_path = unsafe { CStr::from_ptr(path) };
-            if let Some(errno) = invalid_path_argument_errno(c_path) {
-                log_message("open: empty path argument, failing before daemon forwarding");
-                unsafe { set_errno(errno) };
-                return -1;
-            }
+        let c_path = unsafe { CStr::from_ptr(path) };
+        if let Some(errno) = invalid_path_argument_errno(c_path) {
+            log_message("open: empty path argument, failing before daemon forwarding");
+            unsafe { set_errno(errno) };
+            return -1;
+        }
 
-            // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may
-            // still receive a zeroed mode. Default to a sane create mask to mirror libc semantics
-            // when O_CREAT is present but the provided mode is zero.
-            let mode = if (flags & libc::O_CREAT) != 0 && mode == 0 {
-                0o644
-            } else {
-                mode
+        // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may
+        // still receive a zeroed mode. Default to a sane create mask to mirror libc semantics
+        // when O_CREAT is present but the provided mode is zero.
+        let mode = if (flags & libc::O_CREAT) != 0 && mode == 0 {
+            0o644
+        } else {
+            mode
+        };
+
+        log_message(&format!(
+            "interposing open({}, {:#x}, {:#o})",
+            c_path.to_string_lossy(),
+            flags,
+            mode
+        ));
+
+        let (resolved_path, resolved_cpath) =
+            match resolve_fd_open_path(libc::AT_FDCWD, c_path, "open") {
+                Ok(resolved) => resolved,
+                Err(errno) => {
+                    unsafe { set_errno(errno) };
+                    return -1;
+                }
             };
 
-            log_message(&format!("interposing open({}, {:#x}, {:#o})", c_path.to_string_lossy(), flags, mode));
-
-            let (resolved_path, resolved_cpath) =
-                match resolve_fd_open_path(libc::AT_FDCWD, c_path, "open") {
-                    Ok(resolved) => resolved,
-                    Err(errno) => {
-                        unsafe { set_errno(errno) };
-                        return -1;
-                    }
-                };
-
-            // Send fd_open request to daemon - NO FALLBACK on errors
-            match send_fd_open_request(&resolved_cpath, flags, mode) {
-                Ok(fd) => {
-                    // Track directory fd if needed
-                    if (flags & libc::O_DIRECTORY) != 0 {
-                        with_dirfd_mapping(|mapping| {
-                            mapping.set_path(fd, resolved_path.clone());
-                            log_message(&format!("tracked directory fd {} -> {:?}", fd, resolved_path));
-                        });
-                    }
-                    log_message(&format!("fd_open succeeded, returning fd {}", fd));
-                    fd as c_int
+        match send_fd_open_request(&resolved_cpath, flags, mode) {
+            Ok(fd) => {
+                if (flags & libc::O_DIRECTORY) != 0 {
+                    with_dirfd_mapping(|mapping| {
+                        mapping.set_path(fd, resolved_path.clone());
+                        log_message(&format!(
+                            "tracked directory fd {} -> {:?}",
+                            fd, resolved_path
+                        ));
+                    });
                 }
-                Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("open: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(path, flags, mode)
-                    } else {
-                        // open is path-based - NEVER fall back to real syscall
-                        log_message(&format!("open failed: {} - propagating error (no fallback)", err));
-                        unsafe { set_errno(daemon_error_to_errno(&err)) };
-                        -1
-                    }
+                log_message(&format!("fd_open succeeded, returning fd {}", fd));
+                fd as c_int
+            }
+            Err(err) => {
+                if !is_socket_configured() {
+                    log_message("open: socket not configured, falling back to native syscall");
+                    socket_fallback()
+                } else {
+                    log_message(&format!(
+                        "open failed: {} - propagating error (no fallback)",
+                        err
+                    ));
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
                 }
+            }
+        }
+    }
+
+    stackable_hooks::hook! {
+        unsafe fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open {
+            unsafe {
+                do_open_via_daemon(path, flags, mode, || {
+                    stackable_hooks::call_next!(path, flags, mode)
+                })
             }
         }
     }
@@ -3147,31 +3177,138 @@ mod interpose {
         }
     }
 
-    /// Interposed fopen function
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
-    /// fopen is not yet fully implemented, so we fail with ENOSYS.
+    /// Translate an fopen mode string ("r", "w+", "ab", "wxe", ...) into
+    /// the equivalent open(2) flag set. Mirrors glibc semantics including
+    /// the `e` (O_CLOEXEC) and `x` (O_EXCL) extensions. `b` and `m` are
+    /// recognised but have no syscall effect on POSIX. Unknown trailing
+    /// characters (e.g. the `,ccs=…` charset suffix) are ignored.
+    fn fopen_mode_to_open_flags(mode: &str) -> Option<c_int> {
+        let mut chars = mode.chars();
+        let base = match chars.next()? {
+            'r' => libc::O_RDONLY,
+            'w' => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+            'a' => libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+            _ => return None,
+        };
+        let mut flags = base;
+        for c in chars {
+            match c {
+                '+' => {
+                    flags = (flags & !(libc::O_RDONLY | libc::O_WRONLY)) | libc::O_RDWR;
+                }
+                'e' => flags |= libc::O_CLOEXEC,
+                'x' => flags |= libc::O_EXCL,
+                'b' | 'm' => {}
+                ',' => break,
+                _ => {}
+            }
+        }
+        Some(flags)
+    }
+
+    /// Open `filename` through the daemon-aware `open` hook and wrap the
+    /// resulting fd in a `FILE*` via libc's `fdopen`. Routing fopen through
+    /// our own `my_open` ensures the daemon decides how to service the
+    /// path — daemon-managed paths get the overlay handle, while paths
+    /// under writable carve-outs (`/tmp`, `/var/tmp`, `/dev`) are
+    /// transparently passed through to the host filesystem. Returning
+    /// ENOSYS unconditionally (as the previous stub did) broke any
+    /// program that uses `fopen` for temp files — most notably gcc's cc1,
+    /// which writes its intermediate `.s` to `/tmp/ccXXXXXX.s` and
+    /// aborts compilation if that fopen fails.
     stackable_hooks::hook! {
         unsafe fn fopen(filename: *const c_char, mode: *const c_char) -> *mut libc::FILE => my_fopen {
-            log_message("interposing fopen() - not yet implemented, failing with ENOSYS (no fallback)");
+            if filename.is_null() || mode.is_null() {
+                unsafe { set_errno(libc::EINVAL) };
+                return std::ptr::null_mut();
+            }
 
-            // Per critical requirements: fail rather than fall back
-            unsafe { set_errno(libc::ENOSYS) };
-            std::ptr::null_mut()
+            let mode_cstr = unsafe { CStr::from_ptr(mode) };
+            let mode_str = mode_cstr.to_string_lossy();
+            let Some(flags) = fopen_mode_to_open_flags(&mode_str) else {
+                log_message(&format!("fopen: invalid mode string {:?}", mode_str));
+                unsafe { set_errno(libc::EINVAL) };
+                return std::ptr::null_mut();
+            };
+
+            log_message(&format!(
+                "interposing fopen({}, {:?}) -> open flags {:#x}",
+                unsafe { CStr::from_ptr(filename) }.to_string_lossy(),
+                mode_str,
+                flags
+            ));
+
+            // Standard fopen creates new files with 0666 (subject to umask).
+            let fd = unsafe {
+                do_open_via_daemon(filename, flags, 0o666, || {
+                    libc::open(filename, flags, 0o666)
+                })
+            };
+            if fd < 0 {
+                return std::ptr::null_mut();
+            }
+
+            let fp = unsafe { libc::fdopen(fd, mode) };
+            if fp.is_null() {
+                let saved = unsafe { *libc::__errno_location() };
+                unsafe { libc::close(fd) };
+                unsafe { set_errno(saved) };
+            }
+            fp
         }
     }
 
-    /// Interposed freopen function
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
-    /// freopen is not yet fully implemented, so we fail with ENOSYS.
+    /// freopen reopens `stream` against `filename`. Implement on top of
+    /// our `my_open` + libc's `freopen`-via-fd contract: close the
+    /// existing FILE* without touching the underlying fd (so we don't
+    /// race with the daemon's handle table), then call libc's
+    /// `freopen("/dev/fd/N", mode, stream)` so libc rewires the stream's
+    /// buffer onto our newly-opened fd. Falling back to ENOSYS broke
+    /// programs that redirect stdio, e.g. shells running
+    /// `freopen("/dev/null", "w", stderr)`.
     stackable_hooks::hook! {
         unsafe fn freopen(filename: *const c_char, mode: *const c_char, stream: *mut libc::FILE) -> *mut libc::FILE => my_freopen {
-            log_message("interposing freopen() - not yet implemented, failing with ENOSYS (no fallback)");
+            if filename.is_null() || mode.is_null() || stream.is_null() {
+                unsafe { set_errno(libc::EINVAL) };
+                return std::ptr::null_mut();
+            }
 
-            // Per critical requirements: fail rather than fall back
-            unsafe { set_errno(libc::ENOSYS) };
-            std::ptr::null_mut()
+            let mode_cstr = unsafe { CStr::from_ptr(mode) };
+            let mode_str = mode_cstr.to_string_lossy();
+            let Some(flags) = fopen_mode_to_open_flags(&mode_str) else {
+                log_message(&format!("freopen: invalid mode string {:?}", mode_str));
+                unsafe { set_errno(libc::EINVAL) };
+                return std::ptr::null_mut();
+            };
+
+            log_message(&format!(
+                "interposing freopen({}, {:?})",
+                unsafe { CStr::from_ptr(filename) }.to_string_lossy(),
+                mode_str
+            ));
+
+            let fd = unsafe {
+                do_open_via_daemon(filename, flags, 0o666, || {
+                    libc::open(filename, flags, 0o666)
+                })
+            };
+            if fd < 0 {
+                return std::ptr::null_mut();
+            }
+
+            let proc_path = format!("/dev/fd/{}\0", fd);
+            let proc_cstr = unsafe { CStr::from_bytes_with_nul_unchecked(proc_path.as_bytes()) };
+            let fp = unsafe { libc::freopen(proc_cstr.as_ptr(), mode, stream) };
+            if fp.is_null() {
+                let saved = unsafe { *libc::__errno_location() };
+                unsafe { libc::close(fd) };
+                unsafe { set_errno(saved) };
+            } else {
+                // freopen's /dev/fd path opens its own fd referring to the
+                // same description; we no longer need ours.
+                unsafe { libc::close(fd) };
+            }
+            fp
         }
     }
 

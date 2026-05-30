@@ -5562,18 +5562,30 @@ impl FsCore {
                     }
                     PathCategory::WritableCarveout => {
                         // Writable carve-out: open directly from host filesystem (allow writes).
+                        //
                         // Carry the full open-mode set so semantics like O_TRUNC, O_APPEND, and
                         // O_EXCL match what the caller's libc open() would have done; without
                         // them, e.g. an O_TRUNC write would leave trailing bytes from the
                         // previous contents in place and silently corrupt overlay-style
                         // workloads in /var/folders or /tmp.
+                        //
+                        // Additional wrinkle: the daemon runs as root, but the kernel's
+                        // `fs.protected_regular=1` hardening (enabled by default on
+                        // most distros, including NixOS) blocks root from opening a
+                        // file in a sticky directory like `/tmp` if it's owned by
+                        // another user and the open carries `O_CREAT` without
+                        // `O_EXCL`. cc1's flow (gcc → mkstemps in libc internal
+                        // __openat creates `/tmp/ccXXXXXX.s` as uid 1000, then `as`
+                        // re-opens with `O_WRONLY|O_CREAT|O_TRUNC`) hits exactly
+                        // this case and surfaces as EACCES from the kernel,
+                        // breaking essentially any toolchain that uses temp files.
+                        // Detect the file's existence and only set `create(true)`
+                        // when we actually need to create it.
+                        let file_exists = path.exists();
                         let mut open_options = std::fs::OpenOptions::new();
                         open_options.read(read);
                         if write {
                             open_options.write(true);
-                        }
-                        if create {
-                            open_options.create(true);
                         }
                         if truncate {
                             open_options.truncate(true);
@@ -5581,8 +5593,15 @@ impl FsCore {
                         if append {
                             open_options.append(true);
                         }
-                        if excl {
-                            open_options.create_new(true);
+                        if create {
+                            if excl {
+                                open_options.create_new(true);
+                            } else if !file_exists {
+                                open_options.create(true);
+                            }
+                            // else: file_exists && create && !excl — skip
+                            // create() to dodge protected_regular; the file is
+                            // already there to open.
                         }
 
                         match open_options.open(path) {
