@@ -331,7 +331,15 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
         display_name: None,
         acp_stdio_launch_command: None,
     };
-    let payload = serde_json::json!({ "agent": agent });
+    // Include the launcher's working directory (set via `--cwd`) so the REST
+    // session view can show where the session is actually operating, instead
+    // of falling back to the `/tmp/workspace` placeholder. Bug C in the
+    // 2026-05-30 platform security campaign findings. `args.repo` is the
+    // cwd string the launcher built from `CommonAgentFlags::cwd`.
+    let mut payload = serde_json::json!({ "agent": agent });
+    if let Some(workspace) = args.repo.as_ref().filter(|s| !s.trim().is_empty()) {
+        payload["workspace_path"] = serde_json::json!(workspace);
+    }
     Some(SessionEvent::Orchestration(
         ah_rest_api_contract::types::SessionOrchestrationEvent {
             kind: b"session_metadata".to_vec(),

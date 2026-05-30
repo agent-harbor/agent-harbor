@@ -375,6 +375,30 @@ fn default_session_agent() -> AgentChoice {
 #[derive(serde::Deserialize)]
 struct LegacySessionMetadataPayload {
     agent: Option<AgentChoice>,
+    /// The launcher's `--cwd`. Bug C in the 2026-05-30 platform security
+    /// campaign findings: pre-fix this was missing so the REST session view
+    /// fell back to the `/tmp/workspace` placeholder for every legacy /
+    /// event-only session.
+    #[serde(default)]
+    workspace_path: Option<String>,
+}
+
+fn legacy_session_workspace_path_from_events(events: &[SessionEvent]) -> Option<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Orchestration(orchestration)
+                if orchestration.kind.as_slice() == b"session_metadata" =>
+            {
+                orchestration.payload.as_deref().and_then(|payload| {
+                    serde_json::from_slice::<LegacySessionMetadataPayload>(payload)
+                        .ok()
+                        .and_then(|metadata| metadata.workspace_path)
+                })
+            }
+            _ => None,
+        })
+        .next_back()
 }
 
 fn legacy_session_agent_from_events(events: &[SessionEvent]) -> AgentChoice {
@@ -543,7 +567,8 @@ fn legacy_internal_session_from_events(
             },
             workspace: WorkspaceInfo {
                 snapshot_provider: "in_place".to_string(),
-                mount_path: "/tmp/workspace".to_string(),
+                mount_path: legacy_session_workspace_path_from_events(events)
+                    .unwrap_or_else(|| "/tmp/workspace".to_string()),
                 host: None,
                 devcontainer_details: None,
             },
@@ -2928,6 +2953,72 @@ mod session_logs_tests {
 
         assert_eq!(session.agent.agent.software, AgentSoftware::Codex);
         assert_eq!(session.agent.model, "gpt-5.4-mini");
+    }
+
+    /// Bug C regression (2026-05-30 platform security campaign):
+    /// `legacy_internal_session_from_events` used to hardcode
+    /// `workspace.mount_path = "/tmp/workspace"`, so every reviewer session
+    /// in the campaign reported its workspace as `/tmp/workspace` regardless
+    /// of the actual cwd. The launcher now puts `workspace_path` in the
+    /// session_metadata payload, and the consumer reads it.
+    #[test]
+    fn legacy_session_metadata_reflects_launcher_workspace_path() {
+        let tenant = TenantContext::default();
+        let agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "default".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+        let payload = serde_json::json!({
+            "agent": agent,
+            "workspace_path": "/home/me/.cache/ah/git-worktrees/ah_123_456_0_main",
+        });
+        let session = legacy_internal_session_from_events(
+            &tenant,
+            "reviewer-session",
+            &[
+                SessionEvent::Orchestration(
+                    ah_rest_api_contract::types::SessionOrchestrationEvent {
+                        kind: b"session_metadata".to_vec(),
+                        target_session_id: Some(b"reviewer-session".to_vec()),
+                        description: None,
+                        payload: Some(serde_json::to_vec(&payload).unwrap()),
+                        timestamp: 1_700_000_000,
+                    },
+                ),
+                SessionEvent::status(SessionStatus::Running, 1_700_000_001_000),
+            ],
+        )
+        .session;
+
+        assert_eq!(
+            session.workspace.mount_path, "/home/me/.cache/ah/git-worktrees/ah_123_456_0_main",
+            "session.workspace.mount_path must reflect the launcher's --cwd, not the /tmp/workspace placeholder"
+        );
+    }
+
+    /// When the session_metadata event is missing `workspace_path` (older
+    /// sessions emitted before the Bug C fix), the constructor still falls
+    /// back to the `/tmp/workspace` placeholder. Verifies backward compat.
+    #[test]
+    fn legacy_session_metadata_falls_back_when_workspace_path_absent() {
+        let tenant = TenantContext::default();
+        let session = legacy_internal_session_from_events(
+            &tenant,
+            "legacy-session",
+            &[SessionEvent::status(
+                SessionStatus::Running,
+                1_700_000_001_000,
+            )],
+        )
+        .session;
+        assert_eq!(session.workspace.mount_path, "/tmp/workspace");
     }
 }
 
