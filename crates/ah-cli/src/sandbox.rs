@@ -2874,6 +2874,12 @@ pub fn configure_macos_launcher(
         // and other internal operations that use temp directories.
         .allow_write("/var/folders")
         .allow_write("/private/var/folders")
+        // Allow writes to /dev so basic shell I/O (>/dev/null redirection,
+        // `cat ... > /dev/tty`, openpty etc.) does not fail with EPERM
+        // inside the sandbox. Without this every wrapper script that uses
+        // `command -v foo >/dev/null 2>&1` — i.e. almost every build script
+        // — exits before its first real command runs.
+        .allow_write("/dev")
         .allow_exec("/bin")
         .allow_exec("/usr/bin")
         .allow_exec("/usr/local/bin")
