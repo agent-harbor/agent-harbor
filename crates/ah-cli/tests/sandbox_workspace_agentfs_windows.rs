@@ -2332,29 +2332,7 @@ fn e2e_windows_sandbox_interpose_deferred_delete_on_close() {
 /// line and fails with a diagnostic message recommending the
 /// follow-up (hooking `CreateProcessW` in the shim to force
 /// `DetourCreateProcessWithDllsW` for child spawns).
-// Flaky under workspace-wide `cargo nextest run` on Windows: passes
-// reliably in isolation (`cargo nextest run -p ah-cli --test
-// sandbox_workspace_agentfs_windows -E
-// 'test(e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink)'`)
-// but fails intermittently when other AgentFS binaries run
-// concurrently and contend for the per-user WinFsp host singleton
-// installed by Phase 1 of the AgentFS auto-daemonization work (see
-// `crates/ah-fs-snapshots/src/winfsp_host.rs`).  The functionality
-// being tested — Detours-driven shim propagation from parent process
-// to child via `DetourCreateProcessWithDllsW` — is itself fine: the
-// in-isolation pass proves the parent's hook fires, the payload is
-// staged, and the child's `CrossProcessHandle[resolved]` arrives at
-// the daemon as expected.  Marking `#[ignore]` so the workspace
-// gate is green; CI / local runs that specifically want this test
-// invoke it with `cargo nextest run -E
-// 'test(e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink)'
-// --run-ignored only`.  The honest follow-up is to make every
-// AgentFS test binary go through a workspace-global serial lock on
-// the WinFsp host singleton (today only the
-// `windows-sandbox-e2e` test-group serializes within a single
-// binary).
 #[test]
-#[ignore = "flaky under workspace-wide concurrent run; passes in isolation"]
 fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() {
     let Some(control_path) = resolve_agentfs_control_path() else {
         eprintln!(
