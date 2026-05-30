@@ -10112,13 +10112,80 @@ impl FsCore {
 
     /// Read a symbolic link
     pub fn readlink(&self, pid: &PID, path: &Path) -> FsResult<String> {
-        let (node_id, _) = self.resolve_path(pid, path)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        // POSIX readlink demands a strict distinction between
+        // "not a symlink" (EINVAL) and "no such file" (ENOENT).
+        // Returning the wrong errno breaks consumers like libc
+        // `realpath()` (walks each component with `lstat`+`readlink`;
+        // EINVAL means "regular entry, keep going", ENOENT aborts)
+        // and git lockfile.c (its real-path probe of
+        // `.git/config.lock` uses readlink; the wrong errno makes
+        // it skip the cleanup of the empty lock file, so subsequent
+        // `open(O_CREAT|O_EXCL)` calls fail with EEXIST — bench-nim's
+        // koch-boot hit, surfacing as
+        // `fatal: could not set 'core.repositoryformatversion'`).
+        //
+        // Probe the host filesystem (via `std::fs::symlink_metadata` for
+        // outside-workspace paths, via `lower_fs.stat` for workspace
+        // paths that are only on the lower) so the
+        // exists-but-not-a-symlink case always surfaces as
+        // InvalidArgument (→ EINVAL) instead of NotFound (→ ENOENT)
+        // or PathOutsideWorkspace (→ ENOTSUP/EACCES).
+        let lower_lookup = |this: &Self| -> Option<FsResult<String>> {
+            if let Some(lower_fs) = &this.lower_fs {
+                match lower_fs.stat(path) {
+                    Ok(attrs) if attrs.is_symlink => {
+                        return lower_fs
+                            .readlink(path)
+                            .ok()
+                            .map(|t| Ok(t.to_string_lossy().into_owned()));
+                    }
+                    Ok(_) => return Some(Err(FsError::InvalidArgument)),
+                    Err(_) => {}
+                }
+            }
+            None
+        };
+        let host_lookup = || -> FsResult<String> {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_symlink() => match std::fs::read_link(path) {
+                    Ok(t) => Ok(t.to_string_lossy().into_owned()),
+                    Err(_) => Err(FsError::Io(std::io::Error::other("readlink failed"))),
+                },
+                Ok(_) => Err(FsError::InvalidArgument),
+                Err(e) => match e.kind() {
+                    std::io::ErrorKind::NotFound => Err(FsError::NotFound),
+                    std::io::ErrorKind::PermissionDenied => Err(FsError::AccessDenied),
+                    _ => Err(FsError::Io(e)),
+                },
+            }
+        };
 
-        match &node.kind {
-            NodeKind::Symlink { target } => Ok(target.clone()),
-            _ => Err(FsError::InvalidArgument), // Not a symlink
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                match &node.kind {
+                    NodeKind::Symlink { target } => Ok(target.clone()),
+                    _ => Err(FsError::InvalidArgument), // Not a symlink
+                }
+            }
+            Err(FsError::NotFound) => {
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(res) = lower_lookup(self) {
+                        return res;
+                    }
+                }
+                Err(FsError::NotFound)
+            }
+            Err(FsError::PathOutsideWorkspace) => {
+                // Path is outside the workspace entirely. Probe the host
+                // filesystem directly so we return correct readlink
+                // semantics for paths like `/home/.../dist/checksums/.git/...`
+                // that the daemon classifies as outside the workspace
+                // root.
+                host_lookup()
+            }
+            Err(e) => Err(e),
         }
     }
 
