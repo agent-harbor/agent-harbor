@@ -190,6 +190,32 @@ fn default_writable_carveouts() -> Vec<PathBuf> {
         // the shim surfaces as EIO and breaks essentially any
         // build that uses shell redirection.
         carveouts.push(PathBuf::from("/dev"));
+        // Per-user XDG runtime + cache dirs. Build toolchains routinely
+        // stash auxiliary state outside the project: nim's compiler
+        // writes intermediate C to `$XDG_CACHE_HOME/nim/<proj>_d/`
+        // (bench-nim's koch-compile phase hits this; the cell aborts
+        // with "cannot create directory: /home/.../.cache/nim/koch_d"
+        // when the dir is read-only-passthrough), cargo writes to
+        // `~/.cargo/{registry,git}/`, npm to `~/.npm/`, etc. Treating
+        // the host user's cache and runtime trees as writable carve-
+        // outs matches the production expectation that interpose mode
+        // sandboxes the *workspace*, not unrelated per-user tooling
+        // state. `XDG_RUNTIME_DIR` is necessary so e.g. dbus, gpg-
+        // agent, and the agentfs daemon's own socket dir remain
+        // writable to processes inside the sandbox.
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            carveouts.push(home.join(".cache"));
+            carveouts.push(home.join(".cargo"));
+            carveouts.push(home.join(".npm"));
+            carveouts.push(home.join(".nimble"));
+        }
+        if let Some(xdg_cache) = std::env::var_os("XDG_CACHE_HOME") {
+            carveouts.push(PathBuf::from(xdg_cache));
+        }
+        if let Some(xdg_runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+            carveouts.push(PathBuf::from(xdg_runtime));
+        }
     }
 
     carveouts

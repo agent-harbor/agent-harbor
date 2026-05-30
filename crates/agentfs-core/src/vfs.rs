@@ -6723,6 +6723,47 @@ impl FsCore {
             return Err(FsError::NameTooLong);
         }
 
+        // Interpose mode: writable carve-outs (`/tmp`, `~/.cache`, `~/.cargo`
+        // etc. — see `default_writable_carveouts` in agentfs-daemon) sit
+        // outside the workspace VFS tree but must accept writes. The
+        // VFS-tree-based parent-resolution path below would fail for
+        // these paths with `Parent directory does not exist` because
+        // nothing in the VFS tracks `/home/<user>` either; route
+        // carveouts directly to the host filesystem instead so e.g.
+        // nim's `mkdir($XDG_CACHE_HOME/nim/<proj>_d)`, cargo's
+        // registry mkdir, etc. work the same as they do without
+        // interpose.
+        if self.config.interpose.enabled {
+            match self.classify_path(path) {
+                PathCategory::Blacklisted => return Err(FsError::AccessDenied),
+                PathCategory::WritableCarveout => {
+                    use std::os::unix::fs::PermissionsExt;
+                    return match std::fs::create_dir(path) {
+                        Ok(()) => {
+                            let _ = std::fs::set_permissions(
+                                path,
+                                std::fs::Permissions::from_mode(mode & 0o7777),
+                            );
+                            Ok(())
+                        }
+                        Err(e) => match e.kind() {
+                            std::io::ErrorKind::AlreadyExists => Err(FsError::AlreadyExists),
+                            std::io::ErrorKind::NotFound => Err(FsError::NotFound),
+                            std::io::ErrorKind::PermissionDenied => Err(FsError::AccessDenied),
+                            _ => Err(FsError::Io(e)),
+                        },
+                    };
+                }
+                PathCategory::ReadOnlyPassthrough => {
+                    // Outside-workspace path not in a writable carve-out: refuse.
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below.
+                }
+            }
+        }
+
         // Check if the path already exists
         if self.path_exists(pid, path)? {
             return Err(FsError::AlreadyExists);
@@ -8549,6 +8590,31 @@ impl FsCore {
         self.emit_event(EventKind::Modified {
             path: path.to_string_lossy().to_string(),
         });
+
+        // Interpose mode: when the file physically lives on the host
+        // filesystem (e.g. an `InMemory` backstore on Linux, where
+        // `Backstore::root_path()` returns an empty `PathBuf` and the
+        // daemon's `OpenOptions::open(<relative>)` ends up writing the
+        // file to the daemon-process CWD == workspace lower-dir), the
+        // chmod must propagate to the on-disk inode too. Otherwise
+        // `access(file, X_OK)` from a process inside the sandbox bypasses
+        // our hooks (the shim does not interpose `access`), and the
+        // kernel reads the stale on-disk mode — the symptom is
+        // `[ ! -x bin/nim ]` returning false after gcc/ld did
+        // `fchmod(fd, 0o755)`, breaking every toolchain that uses an
+        // open-write-fchmod-exec pattern.
+        //
+        // Restrict the propagation to interpose mode + when the path
+        // exists on the host so non-interpose VFS callers keep their
+        // pure in-memory semantics.
+        if self.config.interpose.enabled {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(metadata) = std::fs::symlink_metadata(path) {
+                let mut perms = metadata.permissions();
+                perms.set_mode(new_mode & 0o7777);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
 
         Ok(())
     }

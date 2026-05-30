@@ -111,6 +111,35 @@ fn main() {
 
     let socket_path = cli.socket_path.clone();
 
+    // Resolve the owner's HOME so `default_writable_carveouts()` (called
+    // inside `new_with_backstore`) can derive per-user cache directories
+    // (`~/.cache`, `~/.cargo`, `~/.npm`, `~/.nimble`). The daemon runs as
+    // root via systemd-run with `Environment=` strictly listing PATH and
+    // XDG_RUNTIME_DIR — there's no inherited HOME — so without this lookup
+    // the carve-out list silently omits per-user dirs and any toolchain
+    // that scribbles to its cache (nim writing
+    // `$XDG_CACHE_HOME/nim/<proj>_d/`, cargo writing
+    // `~/.cargo/registry/`, etc.) hits the daemon's ReadOnlyPassthrough
+    // and fails with EACCES on the very first mkdir.
+    #[cfg(unix)]
+    if let Some(uid) = cli.owner_uid {
+        if std::env::var_os("HOME").is_none() {
+            if let Some(home) = lookup_home_for_uid(uid) {
+                // SAFETY: set_var is safe in a single-threaded context (we're
+                // pre-`new_with_backstore`, before any threads spawn).
+                unsafe {
+                    std::env::set_var("HOME", &home);
+                }
+                info!(
+                    component = COMPONENT,
+                    uid,
+                    home = %home.display(),
+                    "resolved owner HOME from /etc/passwd for writable-carveout derivation"
+                );
+            }
+        }
+    }
+
     // Create the daemon instance
     let daemon = match AgentFsDaemon::new_with_backstore(
         cli.lower_dir.as_ref().map(PathBuf::from),
@@ -197,6 +226,46 @@ fn accept_loop(
 }
 
 /// Accept loop for Windows named pipes.
+/// Resolve the home directory for `uid` from /etc/passwd. Returns `None`
+/// if the user isn't in passwd or the home field is empty. Used by the
+/// daemon's CLI to set `HOME` so writable-carveout derivation can find
+/// per-user cache dirs (the systemd-run unit deliberately does not
+/// inherit HOME).
+#[cfg(unix)]
+fn lookup_home_for_uid(uid: u32) -> Option<PathBuf> {
+    // SAFETY: getpwuid_r is the thread-safe variant; the buffer must
+    // outlive the returned pointer. We size the buffer per the sysconf
+    // recommendation, falling back to a generous default.
+    let bufsize = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let bufsize = if bufsize <= 0 {
+        16 * 1024
+    } else {
+        bufsize as usize
+    };
+    let mut buf = vec![0u8; bufsize];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid as libc::uid_t,
+            &mut pwd,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) };
+    let dir = dir.to_string_lossy();
+    if dir.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(dir.into_owned()))
+    }
+}
+
 #[cfg(windows)]
 fn accept_loop(
     incoming: impl Iterator<Item = std::io::Result<agentfs_daemon::named_pipe::SyncNamedPipeStream>>,
