@@ -1533,10 +1533,10 @@ fn test_fd_create_new_file_in_lower_only_dir_visible_in_readdir() {
             enforce_posix_permissions: false,
             ..Default::default()
         },
-        backstore: BackstoreMode::HostFs {
-            root: backstore_dir.clone(),
-            prefer_native_snapshots: false,
-        },
+        // The bench-nim sandbox spawns its daemon without --backstore-mode,
+        // so the agentfs-daemon default kicks in: BackstoreMode::InMemory.
+        // The fix must work for that path, not just HostFs.
+        backstore: BackstoreMode::InMemory,
         overlay: OverlayConfig {
             enabled: true,
             lower_root: Some(lower_dir.clone()),
@@ -1556,6 +1556,8 @@ fn test_fd_create_new_file_in_lower_only_dir_visible_in_readdir() {
             safety_net_subst: true,
         },
     };
+    // Avoid `unused_variables` now that we no longer point HostFs at it.
+    let _ = backstore_dir;
 
     let core = FsCore::new(config).unwrap();
     let pid = core.register_process(4242, 0, 1000, 100);
