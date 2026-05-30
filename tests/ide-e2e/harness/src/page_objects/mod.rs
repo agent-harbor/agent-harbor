@@ -376,7 +376,40 @@ impl ActivityTimeline {
                 .map(|(index, _)| index);
             match found {
                 Some(index) => next_index = index + 1,
-                None => bail!("missing timeline snippet {snippet:?} after card index {next_index}"),
+                None => {
+                    // Dump the timeline so a failure under parallel-load is
+                    // diagnosable from CI logs rather than requiring a local
+                    // repro (the assertion otherwise hides the actual card
+                    // order behind a one-line error and the test is a
+                    // hour-long compile to reproduce).
+                    let summary = self
+                        .cards
+                        .iter()
+                        .enumerate()
+                        .map(|(i, card)| {
+                            let body_snip = card
+                                .expanded_body
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(80)
+                                .collect::<String>();
+                            let summary_snip =
+                                card.summary.chars().take(80).collect::<String>();
+                            format!(
+                                "  [{i:3}] session={:?} kind={:?} type={:?} summary={summary_snip:?} body={body_snip:?}",
+                                card.session_id, card.kind, card.event_type
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    bail!(
+                        "missing timeline snippet {snippet:?} after card index {next_index}\n\
+                         timeline cards ({} total):\n{summary}",
+                        self.cards.len(),
+                    );
+                }
             }
         }
         Ok(())
