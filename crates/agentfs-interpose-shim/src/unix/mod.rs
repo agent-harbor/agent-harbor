@@ -3032,6 +3032,45 @@ mod interpose {
                 }
             };
 
+        // Bypass the daemon for read-only opens of system-immutable
+        // paths (Nix store, runtime system, package profiles). These
+        // paths are world-readable, never modified by the workload,
+        // and routing them through the daemon (a) round-trips every
+        // dynamic library / header lookup through an IPC channel and
+        // (b) returns SCM_RIGHTS-passed fds whose state has caused
+        // ELF readers (notably binutils ld processing libc.so.6's
+        // DT_NEEDED ld-linux.so.2) to silently miss the dynamic
+        // symbol table, surfacing as `undefined reference to
+        // *_dl_audit_preinit@GLIBC_PRIVATE`-style link errors.
+        // Falling through to libc gives the kernel the exact file
+        // the sandbox's mount namespace exposes, which is the same
+        // host inode the daemon would have opened anyway — just
+        // without the IPC round-trip.
+        let path_str = resolved_path.to_string_lossy();
+        let is_readonly_only = (flags
+            & (libc::O_WRONLY
+                | libc::O_RDWR
+                | libc::O_CREAT
+                | libc::O_TRUNC
+                | libc::O_APPEND
+                | libc::O_EXCL))
+            == 0;
+        if is_readonly_only
+            && (path_str.starts_with("/nix/store/")
+                || path_str.starts_with("/run/current-system/")
+                || path_str.starts_with("/run/booted-system/")
+                || path_str.starts_with("/etc/static/")
+                || path_str == "/etc/resolv.conf"
+                || path_str.starts_with("/proc/")
+                || path_str.starts_with("/sys/"))
+        {
+            log_message(&format!(
+                "fast-path: passing through read-only system open of {} to libc",
+                path_str
+            ));
+            return socket_fallback();
+        }
+
         match send_fd_open_request(&resolved_cpath, flags, mode) {
             Ok(fd) => {
                 if (flags & libc::O_DIRECTORY) != 0 {
