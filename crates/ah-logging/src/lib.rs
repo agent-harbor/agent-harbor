@@ -547,15 +547,8 @@ pub fn init_with_writer<W>(
 where
     W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
 {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        // Suppress noisy debug logs from third-party crates.
-        // sqlx emits very verbose query logs at DEBUG level that clutter CLI output.
-        // globset can be noisy during file matching operations.
-        EnvFilter::new(format!(
-            "{},{}={},globset=info,sqlx=info",
-            default_level, component, default_level
-        ))
-    });
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(default_env_filter_directive(default_level, component)));
 
     match format {
         LogFormat::Json => {
@@ -575,6 +568,41 @@ where
     }
 
     Ok(())
+}
+
+/// Build the default `EnvFilter` directive used when `RUST_LOG` is unset.
+///
+/// We pin a list of well-known noisy third-party crates to INFO regardless
+/// of the global default level so a debug build of the CLI doesn't dump
+/// hyper/reqwest connection internals or sqlx query plans onto stderr when
+/// the user runs short commands like `ah session list`. Users who actually
+/// want DEBUG from those crates can still set `RUST_LOG` explicitly.
+///
+/// `default_level` is the global default; `component` is the binary/library
+/// name (kept at the same level so its own DEBUG events still surface).
+pub fn default_env_filter_directive(default_level: Level, component: &str) -> String {
+    // Crates we explicitly pin to INFO. Order matters only for readability.
+    const NOISY_AT_DEBUG: &[&str] = &[
+        // Originally suppressed (pre-2026-05-30):
+        "globset",
+        "sqlx",
+        // Added 2026-05-30 after the platform security campaign Bug E:
+        // `ah session list` in a debug build was prefixing real output with
+        // multiple lines of hyper/reqwest/h2 DEBUG noise per request.
+        "hyper",
+        "hyper_util",
+        "reqwest",
+        "h2",
+        "tower",
+        "rustls",
+    ];
+    let mut directive = format!("{level},{component}={level}", level = default_level);
+    for noisy in NOISY_AT_DEBUG {
+        directive.push(',');
+        directive.push_str(noisy);
+        directive.push_str("=info");
+    }
+    directive
 }
 
 /// Initialize logging for testing with a buffer
@@ -821,6 +849,35 @@ mod tests {
         assert_eq!(format!("{}", CliLogLevel::Info), "info");
         assert_eq!(format!("{}", CliLogLevel::Debug), "debug");
         assert_eq!(format!("{}", CliLogLevel::Trace), "trace");
+    }
+
+    /// Bug E: in a debug build, the default EnvFilter directive used to be
+    /// `DEBUG,agent-harbor=DEBUG,globset=info,sqlx=info`, which let hyper /
+    /// hyper_util / reqwest / h2 spam stderr with TCP-connect and pool-pool
+    /// noise on every `ah session list` invocation. They must be pinned to
+    /// INFO by default; users who want them at DEBUG can still set RUST_LOG.
+    #[test]
+    fn default_env_filter_suppresses_http_transport_crates_in_debug_builds() {
+        let directive = default_env_filter_directive(Level::DEBUG, "agent-harbor");
+        // Global default + component are at DEBUG so `ah_*` instrumentation
+        // still surfaces.
+        assert!(
+            directive.starts_with("DEBUG,agent-harbor=DEBUG,"),
+            "global + component must stay at DEBUG; got `{directive}`"
+        );
+        // Every well-known noisy crate is forced down to INFO.
+        for noisy in ["hyper", "hyper_util", "reqwest", "h2", "tower", "rustls"] {
+            let needle = format!("{noisy}=info");
+            assert!(
+                directive.contains(&needle),
+                "default filter must suppress {noisy} at DEBUG (looking for `{needle}` in `{directive}`)"
+            );
+        }
+        // Pre-existing suppressions still in place.
+        assert!(directive.contains("globset=info"), "{directive}");
+        assert!(directive.contains("sqlx=info"), "{directive}");
+        // The directive parses cleanly with EnvFilter (catches typos).
+        EnvFilter::new(&directive);
     }
 
     /// Verifies that CliLogLevel defaults to Info.
