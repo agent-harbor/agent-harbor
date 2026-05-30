@@ -2922,14 +2922,26 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         // Run until completion
         let result = recorder.run().await?;
 
-        // Send "completed" status event
+        // Send a terminal status event reflecting the actual exit. Bug B in
+        // the 2026-05-30 platform security campaign findings: the launcher
+        // previously emitted `Completed` even when the inner agent exited
+        // non-zero, so the daemon's session timeline / `ah session list`
+        // reported failed reviewers as `Completed`. We can't (yet) stream
+        // the inner agent's tool calls back to the daemon — those happen
+        // inside the `--no-record` child — but at minimum the terminal
+        // status should be truthful.
         if let Some(ref mut client) = daemon_client {
+            let terminal_status = if result.exit_status.success() {
+                ah_rest_api_contract::types::SessionStatus::Completed
+            } else {
+                ah_rest_api_contract::types::SessionStatus::Failed
+            };
             let event = SessionEvent::status(
-                ah_rest_api_contract::types::SessionStatus::Completed,
+                terminal_status,
                 chrono::Utc::now().timestamp_millis() as u64,
             );
             if let Err(e) = client.send(event).await {
-                warn!("Failed to send completed status event: {}", e);
+                warn!("Failed to send terminal status event: {}", e);
             }
         }
         if let Some(client) = daemon_client.take() {
