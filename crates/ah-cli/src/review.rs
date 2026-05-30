@@ -2704,12 +2704,22 @@ async fn merge_review_branches_from_plans(
 /// branched from. Each branch in `targets` is merged in order with
 /// `git merge --no-ff`. On the first conflict, returns
 /// `ReviewMergeOutcome::Conflict` with the partial state preserved.
+///
+/// On success the user's original branch (or detached HEAD commit) is
+/// restored so the coordinator's `git switch -C` doesn't silently take
+/// over the user's checkout. On conflict we leave the user on the
+/// coordinator branch in `MERGING` state — they need it to resolve.
 async fn merge_review_branches(
     repo_root: &Path,
     branch: &str,
     base: &str,
     targets: &[ReviewMergeBranch],
 ) -> anyhow::Result<ReviewMergeOutcome> {
+    // Capture where the user was BEFORE we move HEAD. We need this to
+    // restore them on success (Bug G in the 2026-05-30 platform security
+    // campaign findings).
+    let original_head = capture_original_head(repo_root);
+
     // Refuse to operate when the merge would be unsafe: the parent repo
     // must not be mid-rebase/merge already, and we must be allowed to
     // create or reset `branch`. We use `git switch -C` to (re)create the
@@ -2857,18 +2867,39 @@ async fn merge_review_branches(
                 None
             }
         });
-    if let Some(commit) = head_commit.as_deref() {
-        println!(
-            "Coordinator branch {branch} now at {commit}. Next step: `git -C {} switch <your-branch> && git -C {} merge {branch}`.",
-            repo_root.display(),
-            repo_root.display()
-        );
-    } else {
-        println!(
-            "Coordinator branch {branch} created. Next step: `git -C {} switch <your-branch> && git -C {} merge {branch}`.",
-            repo_root.display(),
-            repo_root.display()
-        );
+    // Restore the user's original HEAD before printing the next-step
+    // message. If we can't restore (no branch captured, restore command
+    // fails), leave them where they are and print a self-recovery hint.
+    let restored = restore_original_head(repo_root, original_head.as_ref());
+    if let RestoreOutcome::Failed(err) = &restored {
+        tracing::warn!("failed to restore your original checkout after coordinator merge: {err}");
+    }
+    let display = repo_root.display();
+    match (head_commit.as_deref(), &restored) {
+        (Some(commit), RestoreOutcome::Restored(target)) => {
+            println!(
+                "Coordinator branch {branch} now at {commit}; restored your checkout to {target}. \
+                 Next step: `git -C {display} merge {branch}`."
+            );
+        }
+        (None, RestoreOutcome::Restored(target)) => {
+            println!(
+                "Coordinator branch {branch} created; restored your checkout to {target}. \
+                 Next step: `git -C {display} merge {branch}`."
+            );
+        }
+        (Some(commit), _) => {
+            println!(
+                "Coordinator branch {branch} now at {commit}. \
+                 Next step: `git -C {display} switch <your-branch> && git -C {display} merge {branch}`."
+            );
+        }
+        (None, _) => {
+            println!(
+                "Coordinator branch {branch} created. \
+                 Next step: `git -C {display} switch <your-branch> && git -C {display} merge {branch}`."
+            );
+        }
     }
 
     Ok(ReviewMergeOutcome::Success {
@@ -2876,6 +2907,71 @@ async fn merge_review_branches(
         head_commit,
         merged,
     })
+}
+
+/// Snapshot the user's HEAD before the coordinator merge moves it. We
+/// prefer the branch name (so `git switch` lands the user back on the
+/// same logical branch); fall back to the raw commit hash when HEAD is
+/// detached.
+#[derive(Debug, Clone)]
+enum OriginalHead {
+    Branch(String),
+    DetachedCommit(String),
+}
+
+fn capture_original_head(repo_root: &Path) -> Option<OriginalHead> {
+    let sym = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    if sym.status.success() {
+        let name = String::from_utf8_lossy(&sym.stdout).trim().to_string();
+        if !name.is_empty() {
+            return Some(OriginalHead::Branch(name));
+        }
+    }
+    // Detached HEAD: record the commit so we can `git switch --detach <sha>`.
+    let rev = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !rev.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+    if sha.is_empty() {
+        None
+    } else {
+        Some(OriginalHead::DetachedCommit(sha))
+    }
+}
+
+enum RestoreOutcome {
+    Restored(String),
+    NoOriginalCaptured,
+    Failed(String),
+}
+
+fn restore_original_head(repo_root: &Path, original: Option<&OriginalHead>) -> RestoreOutcome {
+    let Some(original) = original else {
+        return RestoreOutcome::NoOriginalCaptured;
+    };
+    let (args, label): (Vec<&str>, String) = match original {
+        OriginalHead::Branch(name) => (vec!["switch", name.as_str()], name.clone()),
+        OriginalHead::DetachedCommit(sha) => (
+            vec!["switch", "--detach", sha.as_str()],
+            format!("detached @ {sha}"),
+        ),
+    };
+    match std::process::Command::new("git").arg("-C").arg(repo_root).args(&args).output() {
+        Ok(out) if out.status.success() => RestoreOutcome::Restored(label),
+        Ok(out) => RestoreOutcome::Failed(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Err(err) => RestoreOutcome::Failed(err.to_string()),
+    }
 }
 
 /// Manifest-driven merge: read `parallel-reviewers.json` under `run_dir` and
@@ -6230,5 +6326,93 @@ mod tests {
             ReviewMergeOutcome::Success { merged, .. } => assert!(merged.is_empty()),
             other => panic!("expected Success with empty merged list, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn merge_review_branches_restores_original_branch_on_success() {
+        // Bug G: pre-fix, `merge_review_branches` did `git switch -C
+        // ah-review/<run-id>` and never switched back, leaving the user's
+        // checkout on the coordinator branch they never asked for.
+        // Observed during the 2026-05-30 platform security campaign — even
+        // when all reviewers failed and produced no commits, the user's
+        // checkout was on `ah-review/<run-id>` afterward.
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let base = init_one_commit_repo(&repo);
+
+        // The user is on a feature branch, not main.
+        run_git_sync(&repo, &["switch", "-C", "feature/my-work", &base]);
+
+        create_reviewer_branch(&repo, &base, "ah-review-r1", "fix-1.txt", "one\n");
+        create_reviewer_branch(&repo, &base, "ah-review-r2", "fix-2.txt", "two\n");
+        run_git_sync(&repo, &["switch", "feature/my-work"]);
+
+        let targets = vec![
+            ReviewMergeBranch {
+                reviewer: "r1".to_string(),
+                task_branch: "ah-review-r1".to_string(),
+            },
+            ReviewMergeBranch {
+                reviewer: "r2".to_string(),
+                task_branch: "ah-review-r2".to_string(),
+            },
+        ];
+
+        let _outcome = merge_review_branches(&repo, "ah-review/run-RESTORE", &base, &targets)
+            .await
+            .expect("merge must succeed");
+
+        // After the merge, the user must be back on their original branch.
+        let head_branch = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .expect("rev-parse --abbrev-ref HEAD");
+        assert!(head_branch.status.success());
+        let current = String::from_utf8_lossy(&head_branch.stdout).trim().to_string();
+        assert_eq!(
+            current, "feature/my-work",
+            "user's branch must be restored after a successful coordinator merge"
+        );
+
+        // And the coordinator branch must still exist with its merge work.
+        let coord_exists = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--verify", "ah-review/run-RESTORE"])
+            .status()
+            .expect("rev-parse --verify");
+        assert!(
+            coord_exists.success(),
+            "coordinator branch must still exist for the user to merge later"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_review_branches_restores_original_branch_when_targets_empty() {
+        // Even with no reviewer task branches (e.g. every reviewer failed
+        // before producing commits), the user's checkout must not be
+        // hijacked onto the coordinator branch.
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let base = init_one_commit_repo(&repo);
+        run_git_sync(&repo, &["switch", "-C", "security-review", &base]);
+
+        let _outcome = merge_review_branches(&repo, "ah-review/empty-restore", &base, &[])
+            .await
+            .expect("empty target list must not error");
+
+        let head_branch = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .expect("rev-parse --abbrev-ref HEAD");
+        let current = String::from_utf8_lossy(&head_branch.stdout).trim().to_string();
+        assert_eq!(
+            current, "security-review",
+            "user's branch must be restored even when no reviewer commits exist"
+        );
     }
 }
