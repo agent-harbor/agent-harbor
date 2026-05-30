@@ -1656,9 +1656,25 @@ impl SandboxRunArgs {
             // would silently leak writes, violating
             // `AgentFS.md`:127-134's no-passthrough invariant.
             let mut _interpose_daemon: Option<WindowsInterposeDaemon> = None;
-            if provider_kind == SnapshotProviderKind::AgentFs
-                && fs_snapshots == FsSnapshotsType::AgentfsInterpose
-            {
+            // The interpose daemon + AGENTFS_INTERPOSE_* env vars must be
+            // set up for BOTH `--fs-snapshots agentfs` and
+            // `--fs-snapshots agentfs-interpose` whenever the workspace is
+            // outside the AgentFS mount (i.e. `workspace_path != exec_dir`).
+            // On Windows the bind-mount approach Linux uses is not
+            // available, so the shim DLL — which is unconditionally
+            // injected above for both modes — is the only path-redirection
+            // mechanism we have.  Without the env vars the shim's `init()`
+            // bails out with CONFIGURED=false and every hook falls through
+            // to NTFS (AgentFS.md:127-134 no-passthrough invariant), which
+            // is exactly the leak `windows_sandbox_agentfs_auto_does_not_leak_writes`
+            // catches when only the AgentfsInterpose branch was wired here.
+            let needs_interpose_plumbing = provider_kind == SnapshotProviderKind::AgentFs
+                && matches!(
+                    fs_snapshots,
+                    FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
+                )
+                && workspace_path != prepared_workspace.exec_path;
+            if needs_interpose_plumbing {
                 let daemon = match spawn_windows_interpose_daemon(&workspace_path, &cleanup_token) {
                     Ok(d) => d,
                     Err(e) => {
@@ -1740,9 +1756,12 @@ impl SandboxRunArgs {
             // `agentfs-interpose` sessions; tests disable it via the
             // `AGENTFS_INTERPOSE_SAFETY_NET=0` env var to confirm the
             // shim's hook coverage alone provides isolation.
-            let safety_net = if provider_kind == SnapshotProviderKind::AgentFs
-                && fs_snapshots == FsSnapshotsType::AgentfsInterpose
-            {
+            // Install the safety-net device map whenever interpose
+            // plumbing is active — same condition we use to spawn the
+            // daemon above.  The shim's hook coverage is the primary
+            // isolation, but the safety-net's unreachable target
+            // catches paths a future regression might miss.
+            let safety_net = if needs_interpose_plumbing {
                 build_interpose_safety_net(&workspace_path, &cleanup_token)
             } else {
                 None
