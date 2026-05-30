@@ -560,6 +560,14 @@ fn e2e_homebrew_cleanup_cannot_delete_live_runner_payload() {
     );
 }
 
+// All three `e2e_nix_*_gc_root_*` tests below call `create_symlink_gc_root`,
+// which is defined `#[cfg(unix)]` because Windows has no native
+// `symlink_to_dir` story for unprivileged users in the Nix GC-root
+// model these tests assert against.  Gate the tests to unix so the
+// Windows build can compile (the production code being tested is
+// Linux/macOS-only in any case — see the `cfg(target_os = "linux")`
+// fixture at L203).
+#[cfg(unix)]
 #[test]
 fn e2e_nix_runner_gc_root_preserves_live_closure() {
     let log = TestLog::new("e2e_nix_runner_gc_root_preserves_live_closure");
