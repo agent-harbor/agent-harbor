@@ -983,12 +983,54 @@ async fn run_emacs_side_panel_state(
     let tmp_dir = repo.join(".tmp").join("codex-tmp");
     std::fs::create_dir_all(&tmp_dir).with_context(|| format!("creating {}", tmp_dir.display()))?;
 
+    // The Emacs side-panel parser asserts a card-sequence that includes the
+    // reviewer's "Review approved" and the supervisor's "Supervisor marked …"
+    // outputs. `agent-harbor-e2e-wait-single` only blocks until
+    // `focusedStatus == "completed"` — which can flip as soon as the very
+    // first session-level "completed" status lands, well before all of the
+    // expected timeline cards have been rendered. Use the more general
+    // `agent-harbor-e2e--wait-state` (the same primitive the page-object
+    // Neovim variant uses) and require the same timeline snippets that
+    // `assert_page_objects_match_daemon` later checks for, so this fetch
+    // returns only after the panel has converged on the full event stream.
+    let required_texts: &[&str] = &["Review approved", "Supervisor marked ide-task-single-001"];
+    let required_texts_lisp = format!(
+        "'({})",
+        required_texts
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<serde_json::Result<Vec<_>>>()?
+            .join(" ")
+    );
     let expression = format!(
         r#"
 (progn
   (require 'agent-harbor-e2e)
-  (agent-harbor-e2e-print-json
-   (agent-harbor-e2e-wait-single {task_id_json} {file_json} 15.0)))
+  (agent-harbor-e2e--configure)
+  (let ((state nil)
+        (required-texts {required_texts_lisp})
+        (expected-file {file_json}))
+    (unwind-protect
+        (progn
+          (agent-harbor-e2e--open-without-timers)
+          (setq agent-harbor-sidebar--selected-task-id {task_id_json})
+          (setq state
+                (agent-harbor-e2e--wait-state
+                 20.0
+                 (lambda (candidate)
+                   (and (equal (alist-get 'selectedTaskId candidate) {task_id_json})
+                        (equal (alist-get 'focusedStatus candidate) "completed")
+                        (> (or (alist-get 'timelineEventCount candidate) 0) 0)
+                        (> (or (alist-get 'sseEventCount candidate) 0) 0)
+                        (member expected-file
+                                (append (alist-get 'modifiedFiles candidate) nil))
+                        (cl-every
+                         (lambda (text)
+                           (agent-harbor-e2e--state-has-timeline-text-p candidate text))
+                         required-texts)))))
+          (agent-harbor-e2e-print-json state))
+      (agent-harbor-sidebar-stop-refresh)
+      (agent-harbor-daemon-stop-monitor))))
 "#,
         task_id_json = serde_json::to_string(task_id)?,
         file_json = serde_json::to_string(expected_file)?,
