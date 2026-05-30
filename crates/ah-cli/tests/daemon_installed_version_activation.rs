@@ -131,6 +131,13 @@ fn daemon_cleanup_installed_version_cli_parses_contract_flags() {
     );
 }
 
+// All `daemon_activate_*` and platform-specific activation tests below
+// drive `run_activate_installed_version` end-to-end, which on Linux/macOS
+// invokes systemd/launchd/Nix-store wiring that does not exist on
+// Windows.  Gate them to `cfg(unix)` so the Windows build can run the
+// CLI-parser tests and cleanup tests while skipping the activation
+// path.
+#[cfg(unix)]
 #[test]
 fn daemon_activate_installed_version_rejects_invalid_payload() {
     let mut log = TestLog::new("daemon_activate_installed_version_rejects_invalid_payload");
@@ -194,6 +201,7 @@ fn daemon_activate_installed_version_rejects_invalid_payload() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn daemon_activate_installed_version_external_immutable_updates_current() {
     let mut log =
@@ -247,6 +255,7 @@ fn daemon_activate_installed_version_external_immutable_updates_current() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn daemon_activate_installed_version_managed_updates_current_version() {
     let mut log = TestLog::new("daemon_activate_installed_version_managed_updates_current_version");
@@ -601,6 +610,7 @@ fn daemon_cleanup_external_immutable_reports_not_managed_without_deleting_files(
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn daemon_activate_root_hidden_alias_remains_compatible() {
     let mut log = TestLog::new("daemon_activate_root_hidden_alias_remains_compatible");
@@ -669,6 +679,7 @@ fn daemon_activate_root_hidden_alias_remains_compatible() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn home_manager_module_orchestrates_nix_activate_installed_version() {
     let mut log = TestLog::new("home_manager_module_orchestrates_nix_activate_installed_version");
@@ -800,6 +811,7 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn nixos_module_switch_does_not_restart_live_user_daemon() {
     let mut log = TestLog::new("nixos_module_switch_does_not_restart_live_user_daemon");
@@ -912,6 +924,7 @@ fn nixos_module_switch_does_not_restart_live_user_daemon() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
     let mut log = TestLog::new("darwin_activation_uses_launch_agent_without_rust_nix_logic");
@@ -1066,6 +1079,7 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn nix_wrapper_creates_runner_runtime_pin() {
     let mut log = TestLog::new("nix_wrapper_creates_runner_runtime_pin");
@@ -1117,6 +1131,7 @@ fn nix_wrapper_creates_runner_runtime_pin() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn nixpkgs_package_exports_same_activation_contract() {
     let mut log = TestLog::new("nixpkgs_package_exports_same_activation_contract");

@@ -460,6 +460,17 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 filter = 'package(ah-sandbox-windows-e2e-tests)'
 test-group = 'windows-sandbox-e2e'
 
+# Serialize the ah-cli sandbox_workspace_agentfs_windows integration tests
+# under the same group.  Without this, two tests in this binary can run in
+# parallel and share the per-process WinFsp host singleton spawned by Phase 1
+# of the AgentFS auto-daemonization work — interfering with each other's
+# Detours payload state in the parent-spawned-child path.  Manifested as
+# intermittent failure of `e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink`
+# (passes in isolation, fails under concurrent run).
+[[profile.default.overrides]]
+filter = 'package(ah-cli) & binary(sandbox_workspace_agentfs_windows)'
+test-group = 'windows-sandbox-e2e'
+
 [[profile.default.overrides]]
 # PTY and terminal-session tests allocate scarce host PTY devices and often
 # spawn terminal multiplexer/GUI control processes. The in-crate serial
