@@ -81,6 +81,19 @@ impl WinFspHost {
             .with_context(|| format!("creating WinFsp host log at {}", log_path.display()))?;
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(stderr_file));
 
+        // The host is meant to outlive its immediate caller (the `ah`
+        // invocation that auto-spawned it) and become a long-lived
+        // per-user background process — see Auto-Daemonization.md.
+        // Detach from the parent's console and process group so it
+        // doesn't pick up Ctrl+C delivered to whatever shell ran `ah`,
+        // and so its lifetime isn't tied to the parent's console.
+        // Matches the flag pair used by `ah-daemon::spawn::spawn_detached`
+        // for the same reason.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+
         let child = cmd.spawn().with_context(|| format!("spawning {}", host_exe.display()))?;
 
         wait_for_control_file(mount_point, ready_timeout, child.id()).map_err(|e| {
