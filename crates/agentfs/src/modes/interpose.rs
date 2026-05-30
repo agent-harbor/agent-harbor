@@ -234,9 +234,14 @@ mod unix_impl {
             config.backstore.label()
         );
 
+        // Discarding daemon stdio is safer than `Stdio::piped()` here: nothing
+        // in this crate drains the pipes, so any verbose daemon logging would
+        // eventually fill the ~64 KiB kernel pipe buffer and block the daemon
+        // mid-response. That manifests downstream as `recvmsg` / `read response
+        // length` timeouts in the shim and looks identical to a daemon hang.
         let daemon = cmd
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| AgentFsError::DaemonError(format!("Failed to spawn daemon: {}", e)))?;
 
@@ -589,9 +594,14 @@ mod windows_impl {
             config.backstore.label()
         );
 
+        // Discarding daemon stdio is safer than `Stdio::piped()` here: nothing
+        // in this crate drains the pipes, so any verbose daemon logging would
+        // eventually fill the ~64 KiB kernel pipe buffer and block the daemon
+        // mid-response. That manifests downstream as `recvmsg` / `read response
+        // length` timeouts in the shim and looks identical to a daemon hang.
         let daemon = cmd
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| AgentFsError::DaemonError(format!("Failed to spawn daemon: {}", e)))?;
 
