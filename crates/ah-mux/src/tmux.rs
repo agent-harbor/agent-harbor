@@ -1109,6 +1109,16 @@ impl Multiplexer for TmuxMultiplexer {
         Ok(pane_id)
     }
 
+    fn balance_panes(&self, window: &WindowId) -> Result<(), MuxError> {
+        // The recursive 50/50 default splits in callers like
+        // `ah review codebase --multiplexer tmux` shrink later panes
+        // exponentially — with 6 panes the last few end up 2 cols wide
+        // and unreadable. `select-layout tiled` rebalances the window so
+        // every pane gets a usable share of the screen.
+        self.run_tmux_command(&["select-layout", "-t", window, "tiled"])?;
+        Ok(())
+    }
+
     fn run_command(
         &self,
         pane: &PaneId,

@@ -98,6 +98,17 @@ pub trait Multiplexer {
     /// Discover panes within a window (best effort).
     fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError>;
 
+    /// Re-balance all panes in a window so each gets a usable share of the
+    /// available screen space. The default no-op is fine for terminal
+    /// emulators that already lay panes out automatically; backends like
+    /// tmux that allow callers to drive 50/50 recursive splits should
+    /// override this to apply an even/tiled layout once the caller has
+    /// finished creating panes.
+    fn balance_panes(&self, window: &WindowId) -> Result<(), MuxError> {
+        let _ = window;
+        Ok(())
+    }
+
     /// Get the current pane ID that this process is running in (best effort).
     /// Returns None if not in a multiplexer or if detection fails.
     fn current_pane(&self) -> Result<Option<PaneId>, MuxError> {
@@ -189,6 +200,9 @@ impl<M: Multiplexer + ?Sized> Multiplexer for Box<M> {
     }
     fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
         (**self).list_panes(window)
+    }
+    fn balance_panes(&self, window: &WindowId) -> Result<(), MuxError> {
+        (**self).balance_panes(window)
     }
     fn current_pane(&self) -> Result<Option<PaneId>, MuxError> {
         (**self).current_pane()

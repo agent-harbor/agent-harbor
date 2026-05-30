@@ -1584,6 +1584,20 @@ fn launch_parallel_review_panes(
         );
         split_source = pane;
     }
+    // Rebalance panes so the recursive 50/50 splits above don't leave the
+    // last few reviewers in 2-col wide panes (observed during the
+    // 2026-05-30 platform security campaign, Bug D in
+    // review-system-findings.md). For backends that already lay panes
+    // out automatically this is a default no-op.
+    if plans.len() > 1 {
+        if let Err(err) = mux.balance_panes(&window_id) {
+            tracing::warn!(
+                "failed to rebalance reviewer panes in {} window {}: {err}",
+                mux.id(),
+                window_id
+            );
+        }
+    }
     println!(
         "Parallel review manifest: {}",
         run_dir.join("parallel-reviewers.json").display()
@@ -4435,6 +4449,149 @@ mod tests {
                 working_copy: WorkingCopyMode::Isolated,
                 concurrent_sessions: 4
             }
+        );
+    }
+
+    /// Minimal `Multiplexer` impl that records the calls
+    /// `launch_parallel_review_panes` makes. We only need the calls in the
+    /// happy path: `open_window`, `list_panes`, `split_pane`,
+    /// `balance_panes`.
+    #[derive(Default)]
+    struct RecordingMux {
+        windows: std::sync::Mutex<u32>,
+        panes: std::sync::Mutex<u32>,
+        balanced: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ah_mux_core::Multiplexer for RecordingMux {
+        fn id(&self) -> &'static str {
+            "recording"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn version(&self) -> Option<String> {
+            None
+        }
+        fn open_window(
+            &self,
+            _opts: &ah_mux_core::WindowOptions,
+        ) -> Result<ah_mux_core::WindowId, ah_mux_core::MuxError> {
+            let mut n = self.windows.lock().unwrap();
+            *n += 1;
+            Ok(format!("recording:{n}"))
+        }
+        fn split_pane(
+            &self,
+            _window: Option<&ah_mux_core::WindowId>,
+            _target: Option<&ah_mux_core::PaneId>,
+            _dir: ah_mux_core::SplitDirection,
+            _percent: Option<u8>,
+            _opts: &ah_mux_core::CommandOptions,
+            _initial_cmd: Option<&str>,
+        ) -> Result<ah_mux_core::PaneId, ah_mux_core::MuxError> {
+            let mut n = self.panes.lock().unwrap();
+            *n += 1;
+            Ok(format!("recording-pane-{n}"))
+        }
+        fn balance_panes(
+            &self,
+            window: &ah_mux_core::WindowId,
+        ) -> Result<(), ah_mux_core::MuxError> {
+            self.balanced.lock().unwrap().push(window.clone());
+            Ok(())
+        }
+        fn run_command(
+            &self,
+            _pane: &ah_mux_core::PaneId,
+            _cmd: &str,
+            _opts: &ah_mux_core::CommandOptions,
+        ) -> Result<(), ah_mux_core::MuxError> {
+            Ok(())
+        }
+        fn focus_window(
+            &self,
+            _window: &ah_mux_core::WindowId,
+        ) -> Result<(), ah_mux_core::MuxError> {
+            Ok(())
+        }
+        fn focus_pane(&self, _pane: &ah_mux_core::PaneId) -> Result<(), ah_mux_core::MuxError> {
+            Ok(())
+        }
+        fn list_windows(
+            &self,
+            _title_substr: Option<&str>,
+        ) -> Result<Vec<ah_mux_core::WindowId>, ah_mux_core::MuxError> {
+            Ok(Vec::new())
+        }
+        fn list_panes(
+            &self,
+            window: &ah_mux_core::WindowId,
+        ) -> Result<Vec<ah_mux_core::PaneId>, ah_mux_core::MuxError> {
+            // Pretend the freshly-opened window starts with one pane.
+            Ok(vec![format!("{window}.0")])
+        }
+    }
+
+    fn make_plan(reviewer: &str, idx: usize) -> ParallelReviewerRun {
+        ParallelReviewerRun {
+            reviewer: reviewer.to_string(),
+            workspace: PreparedReviewWorkspace {
+                exec_path: PathBuf::from(format!("/tmp/ws-{idx}")),
+                cleanup_token: None,
+                working_copy: "in-place".to_string(),
+                provider: "git".to_string(),
+                task_branch: None,
+                base_commit: None,
+            },
+            prompt_file: PathBuf::from(format!("/tmp/p-{idx}.md")),
+            archived_prompt_file: PathBuf::from(format!("/tmp/arch-p-{idx}.md")),
+            output_file: PathBuf::from(format!("/tmp/o-{idx}.json")),
+            archived_output_file: PathBuf::from(format!("/tmp/arch-o-{idx}.json")),
+            status_file: PathBuf::from(format!("/tmp/s-{idx}.status")),
+            args: Vec::new(),
+            command: format!("echo {reviewer}"),
+        }
+    }
+
+    #[test]
+    fn launch_parallel_review_panes_rebalances_after_creating_multiple_panes() {
+        // Bug D: pre-fix, the recursive 50/50 splits left later panes too
+        // narrow to observe (`tmux capture-pane` returned blanks for the
+        // 2-col panes). After all panes are created the launcher must
+        // call `balance_panes` so multiplexers like tmux can apply a
+        // tiled layout.
+        let mux = RecordingMux::default();
+        let run_dir = PathBuf::from("/tmp/rev-run");
+        let repo_root = PathBuf::from("/tmp/rev-repo");
+        let plans = [
+            make_plan("security-access-control", 0),
+            make_plan("security-auth", 1),
+            make_plan("security-injection", 2),
+        ];
+        launch_parallel_review_panes(&mux, &run_dir, &repo_root, &plans).expect("launch");
+
+        let balanced = mux.balanced.lock().unwrap().clone();
+        assert_eq!(
+            balanced,
+            vec!["recording:1".to_string()],
+            "balance_panes must be called exactly once on the launched window"
+        );
+    }
+
+    #[test]
+    fn launch_parallel_review_panes_skips_rebalance_for_single_reviewer() {
+        // When there's only one reviewer there's only one pane in the
+        // window and nothing to rebalance; we shouldn't waste an mux call.
+        let mux = RecordingMux::default();
+        let run_dir = PathBuf::from("/tmp/rev-run");
+        let repo_root = PathBuf::from("/tmp/rev-repo");
+        let plans = [make_plan("security-auth", 0)];
+        launch_parallel_review_panes(&mux, &run_dir, &repo_root, &plans).expect("launch");
+
+        assert!(
+            mux.balanced.lock().unwrap().is_empty(),
+            "balance_panes must not be called when only one reviewer pane exists"
         );
     }
 
