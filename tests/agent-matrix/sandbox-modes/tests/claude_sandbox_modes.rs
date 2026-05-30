@@ -244,6 +244,15 @@ fn cell_claude_allow_network() {
 /// cell asserts that contract is observable end-to-end: a future revert to
 /// `0 real_uid 1` would make `expected_marker` not appear in the shim's
 /// `OK (euid=…)` line, and the test would fail.
+// The default-sandbox UID-mapping test asserts a Linux user-namespace
+// invariant (`real_uid real_uid 1` identity mapping vs the older
+// `0 real_uid 1` flip).  That mapping concept does not exist on
+// Windows, and `nix::unistd::getuid()` does not compile in the
+// Windows build of the `nix` crate.  Gate the cell to `cfg(unix)` so
+// the Windows build is green; the cell continues to exercise the
+// invariant on the Linux/macOS paths that actually have user
+// namespaces.
+#[cfg(unix)]
 #[test]
 fn cell_claude_default_sandbox_runs_as_real_uid() {
     let Some(stdout) = run_cell_capturing_opt(SandboxMode::Default) else {
