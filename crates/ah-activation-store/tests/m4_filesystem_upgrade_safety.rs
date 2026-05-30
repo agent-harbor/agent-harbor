@@ -8,6 +8,10 @@ use ah_activation_store::{
 use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+// `std::os::fd::AsRawFd` only exists on Unix targets.  All uses in this
+// test file are inside `cfg(unix)` blocks; the import itself was
+// causing E0432 on Windows where `std::os::fd` is absent.
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
