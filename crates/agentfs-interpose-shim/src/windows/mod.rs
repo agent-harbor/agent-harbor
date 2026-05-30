@@ -122,23 +122,32 @@ pub static KNOWN_CROSS_PROCESS_HANDLES_EXIST: AtomicBool = AtomicBool::new(false
 /// parent's completed-query flag.
 static CROSS_PROCESS_INIT_QUERY_PID: AtomicU32 = AtomicU32::new(0);
 
-/// PID for which the **second** `ListCrossProcessHandlesForPid` query
-/// (the "revalidation" pass) has been issued.  Fix-3 (2026-05-30):
-/// patches the TOCTOU race where the init-time query (Fix-2) returns
-/// an empty list because the parent's
-/// `DuplicateHandle[cross-process-announce]` was issued AFTER
-/// `CreateProcessW` returned but BEFORE the child's shim ran its
-/// init-time query.  When that happens, the gate is wedged at
-/// `false` for the lifetime of the process and the child silently
-/// skips every `ResolveUnknownHandle` even after its parent's
-/// announce reaches the daemon.
+/// Counter of `ResolveUnknownHandle` calls that observed the gate at
+/// `false`.  Fix-3 (2026-05-30) revalidate scheduler reads this and
+/// re-issues the daemon `ListCrossProcessHandlesForPid` query on a
+/// sparse exponential-ish schedule (close #1, #4, #16, #64, #256,
+/// #1024 …) until either the gate flips to `true` or the cap is
+/// reached.  This closes the TOCTOU race where the parent's
+/// `DuplicateHandle[cross-process-announce]` is issued AFTER
+/// `CreateProcessW` returned — by the time of the child's first
+/// unknown CloseHandle (which fires on system-DLL handles during the
+/// loader's earliest pass), the announce may not have reached the
+/// daemon yet.  Single-shot revalidation (the original Fix-3) loses
+/// this race; a sparse re-query schedule wins it without paying a
+/// round-trip per close.
 ///
-/// The revalidation pass is issued lazily — at the first unknown
-/// HANDLE close that observes `KNOWN_CROSS_PROCESS_HANDLES_EXIST =
-/// false`.  At-most-once per PID so we don't pay the round-trip on
-/// every system-DLL close.  This matches the cost profile of Fix-2
-/// (one extra round-trip per process) while closing the race.
-static CROSS_PROCESS_REVALIDATE_PID: AtomicU32 = AtomicU32::new(0);
+/// The schedule is bounded (≤ ~10 round-trips per PID) so the
+/// Fix-2 perf win is preserved for processes with truly no
+/// cross-process HANDLEs — they pay ~10 extra round-trips on top of
+/// the original init query, vs ~150+ without any optimisation.
+static CROSS_PROCESS_UNKNOWN_CLOSE_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// PID for which the revalidation pass has been EXHAUSTED (gate
+/// stayed `false` after all scheduled re-queries).  Prevents further
+/// re-queries from this process so the steady-state cost remains a
+/// single relaxed atomic load per unknown close.
+static CROSS_PROCESS_REVALIDATE_EXHAUSTED_PID: AtomicU32 = AtomicU32::new(0);
 
 /// Initialize the interpose shim configuration.
 ///
@@ -1043,35 +1052,50 @@ pub fn cross_process_handle_resolve_enabled() -> bool {
     KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed)
 }
 
-/// Fix-3 (2026-05-30): lazy revalidation of the Fix-2 gate to close
-/// the TOCTOU race described on `CROSS_PROCESS_REVALIDATE_PID`.  When
-/// the per-close hook observes `KNOWN_CROSS_PROCESS_HANDLES_EXIST =
-/// false` AND we have not yet revalidated for this PID, re-issue
-/// `Request::ListCrossProcessHandlesForPid` exactly once.  If the
-/// parent's `DuplicateHandle[cross-process-announce]` arrived at the
-/// daemon in the window between init and the first unknown-HANDLE
-/// close, the revalidation will see a non-empty list and flip the
-/// gate to `true` for the rest of the process lifetime.  If still
-/// empty, the gate stays `false` and subsequent close hooks
-/// short-circuit the same as before.
+/// Fix-3 (2026-05-30): sparse revalidation of the Fix-2 gate to
+/// close the TOCTOU race where the parent's
+/// `DuplicateHandle[cross-process-announce]` lands at the daemon
+/// well AFTER the child's first unknown CloseHandle.  Each
+/// invocation increments
+/// `CROSS_PROCESS_UNKNOWN_CLOSE_COUNTER`; if the new value is a
+/// member of {1, 4, 16, 64, 256, 1024, 4096, 16384, 65536,
+/// 262144}, re-issue `ListCrossProcessHandlesForPid` exactly once.
+/// The schedule is bounded — at most ~10 round-trips per PID for
+/// the entire process lifetime — and once `EXHAUSTED_PID` is set
+/// the re-query path is permanently short-circuited.
 ///
-/// Cost: exactly one extra pipe round-trip per process, at the
-/// first observed unknown-HANDLE close (NOT per close).  The PID
-/// guard mirrors `CROSS_PROCESS_INIT_QUERY_PID` so we never re-pay
-/// it.
+/// The first re-query (close #1) closes the common case where the
+/// announce arrives microseconds after init.  The sparse schedule
+/// after that covers the long-tail case where the announce arrives
+/// after the child has loaded thousands of system DLLs (a typical
+/// signal of a slow daemon or a heavy parent).
 pub fn revalidate_cross_process_handles_lazy() {
     use agentfs_proto::messages::Request;
 
     let current_pid = std::process::id();
 
-    // At-most-once-per-PID guard.  The shim's PID can change under
-    // MSYS2 fork emulation, so we use the same swap-then-compare
-    // pattern as the init-time guard.
+    // If this PID has already exhausted its revalidation budget,
+    // bail immediately — steady-state cost stays a single relaxed
+    // atomic load.
     if pid_scoped_once_already_done(
-        CROSS_PROCESS_REVALIDATE_PID.swap(current_pid, Ordering::AcqRel),
+        CROSS_PROCESS_REVALIDATE_EXHAUSTED_PID.load(Ordering::Relaxed),
         current_pid,
     ) {
         return;
+    }
+
+    let n = CROSS_PROCESS_UNKNOWN_CLOSE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    let is_schedule_tick = matches!(
+        n,
+        1 | 4 | 16 | 64 | 256 | 1024 | 4096 | 16384 | 65536 | 262144
+    );
+    if !is_schedule_tick {
+        return;
+    }
+    if n >= 262144 {
+        // Final tick — mark this PID exhausted so future closes
+        // short-circuit completely.
+        CROSS_PROCESS_REVALIDATE_EXHAUSTED_PID.store(current_pid, Ordering::Relaxed);
     }
 
     let log_enabled = log::is_enabled();
@@ -1079,9 +1103,12 @@ pub fn revalidate_cross_process_handles_lazy() {
     let conn = match CONNECTION.get() {
         Some(c) => c,
         None => {
-            // No daemon connection — leave the gate as-is.  The
-            // per-close hook will continue short-circuiting because
-            // we cannot do anything useful without a connection.
+            // No daemon connection yet — don't burn the schedule
+            // tick; let the next unknown close pick up the next
+            // tick.  We've already incremented the counter, so the
+            // schedule effectively re-tries on the next eligible
+            // close.  Acceptable: at worst we miss a few early
+            // re-queries that wouldn't have worked anyway.
             return;
         }
     };
@@ -1095,11 +1122,15 @@ pub fn revalidate_cross_process_handles_lazy() {
     if log_enabled {
         eprintln!(
             "[agentfs-interpose-shim] cross-process-revalidate: \
-             re-querying ListCrossProcessHandlesForPid to close \
-             init-time TOCTOU race"
+             tick #{n} re-querying ListCrossProcessHandlesForPid"
         );
     }
     apply_cross_process_init_response(response, log_enabled);
+    // If the revalidate flipped the gate to `true`, mark this PID
+    // exhausted — no further re-queries needed.
+    if KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed) {
+        CROSS_PROCESS_REVALIDATE_EXHAUSTED_PID.store(current_pid, Ordering::Relaxed);
+    }
 }
 
 /// Returns true if `AGENTFS_INTERPOSE_LOG=1` was set when `init()` ran.
