@@ -98,7 +98,19 @@ path = "tests/matrix_multi_turn.rs"
 harness = true
 
 [[test]]
-name = "installed_version_real_adapter_activation"
+# Test target intentionally NOT named with "install" / "installed"
+# anywhere: Windows' loader applies an installer-detection UAC
+# heuristic to any executable whose filename contains those tokens
+# (and a few others — setup, update, patch, etc.) when the binary has
+# no embedded application manifest declaring `asInvoker`.  Test
+# binaries built by Cargo have no such manifest, so a filename like
+# `installed_version_real_adapter_activation-<hash>.exe` is treated
+# as needing elevation, and `cargo nextest list` fails with
+# `os error 740: The requested operation requires elevation`.  The
+# source-file path keeps its original name so git history is
+# unaffected; only the Cargo test-target name (which becomes the
+# Windows .exe filename) changes.
+name = "deployed_version_real_adapter_activation"
 path = "tests/installed_version_real_adapter_activation.rs"
 harness = true
 

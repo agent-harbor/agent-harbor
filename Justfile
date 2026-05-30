@@ -871,7 +871,7 @@ test-llm-proxy-e2e:
 
 # Run the Linux-local installed-version activation proof with real ACP adapters
 test-installed-version-real-adapter-activation:
-    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario --profile single --test installed_version_real_adapter_activation -E 'test(e2e_linux_local_installed_version_real_acp_adapters_survive_activation)'
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario --profile single --test deployed_version_real_adapter_activation -E 'test(e2e_linux_local_installed_version_real_acp_adapters_survive_activation)'
 
 # Run all LLM API Proxy integration tests (unit tests + E2E)
 test-llm-proxy-all:
