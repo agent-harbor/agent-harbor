@@ -5066,7 +5066,8 @@ fn validate_shim_trace_log(
     let skip_pending_assertion = matches!(
         validation,
         ShimTraceValidation::CodexTransparentMainToolResults
-    ) || (matches!(validation, ShimTraceValidation::ToolResult) && expected_min_snapshots > 0);
+    ) || (matches!(validation, ShimTraceValidation::ToolResult)
+        && expected_min_snapshots > 0);
     if !skip_pending_assertion {
         anyhow::ensure!(
             pending_expected_events == 0,

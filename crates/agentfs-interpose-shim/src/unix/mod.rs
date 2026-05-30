@@ -3624,25 +3624,24 @@ mod interpose {
             // surfaces the data loss instead of silently truncating.
             while dir.position < dir.entries.len() {
                 let pos = dir.position;
-                let name = dir.entries[pos].name.clone();
-                let kind = dir.entries[pos].kind;
+                let entry = dir.entries[pos].clone();
                 dir.position += 1;
                 if let Err(why) = fill_dirent_from_daemon_entry(
                     &mut dir.dirent_buf,
-                    &DirEntry { name: name.clone(), kind },
+                    &entry,
                     pos,
                 ) {
                     log_message(&format!(
                         "readdir: skipping entry {:?} ({})",
-                        String::from_utf8_lossy(&name),
+                        String::from_utf8_lossy(&entry.name),
                         why
                     ));
                     continue;
                 }
                 log_message(&format!(
                     "readdir: returning entry {} (kind={})",
-                    String::from_utf8_lossy(&name),
-                    kind
+                    String::from_utf8_lossy(&entry.name),
+                    entry.kind
                 ));
                 return &mut dir.dirent_buf as *mut libc::dirent;
             }
@@ -3705,16 +3704,9 @@ mod interpose {
             }
             while dir.position < dir.entries.len() {
                 let pos = dir.position;
-                let name = dir.entries[pos].name.clone();
-                let kind = dir.entries[pos].kind;
+                let entry = dir.entries[pos].clone();
                 dir.position += 1;
-                if fill_dirent_from_daemon_entry(
-                    &mut dir.dirent_buf,
-                    &DirEntry { name, kind },
-                    pos,
-                )
-                .is_err()
-                {
+                if fill_dirent_from_daemon_entry(&mut dir.dirent_buf, &entry, pos).is_err() {
                     continue;
                 }
                 return (&mut dir.dirent_buf as *mut libc::dirent) as *mut libc::dirent64;
