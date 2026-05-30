@@ -113,7 +113,12 @@ async fn history_matching_panel_snapshot(
         .selected_session_id
         .as_deref()
         .with_context(|| format!("{editor} panel did not expose a selected session"))?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Under full-workspace `just test-rust` load this loop has been observed
+    // to need ~20s for the panel snapshot to catch up to the daemon history;
+    // the 10s window calibrated for isolated runs flakes there. Extending the
+    // shortest hard-coded timeout (per the project's parallel-load flake fix
+    // pattern) restores reliable behavior without retries or serial groups.
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let history = task_history_until(harness, task_id, 3, REQUIRED_HISTORY_SNIPPETS).await?;
         let daemon_count = history
