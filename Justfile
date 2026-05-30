@@ -5407,6 +5407,14 @@ bench-ah-self-host-all *args:
 # sandbox, (c) what does the interpose-style AgentFS cost, and (d) what
 # does taking a per-phase snapshot cost on top of either AgentFS mode.
 
+# Print the per-provider availability matrix for the current host so you
+# can see which cells `just bench-nim` (and the other bench-* recipes)
+# will actually run, with a one-line reason for each available/unavailable
+# entry. Useful for diagnosing "why is zfs/agentfs-fuse/agentfs-fskit
+# being skipped" on a fresh dev machine.
+bench-providers:
+    python3 bench/ah_bench.py --list-providers
+
 # Nim compiler bootstrap (Nim ≈ 5–15 min cold).
 # Recreates upstream's build_all.sh: csources clone, csources build (stage0
 # nim via gcc), koch compile, koch boot -d:release, koch tools.

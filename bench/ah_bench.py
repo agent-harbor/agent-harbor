@@ -1900,39 +1900,167 @@ def _zfs_available() -> bool:
     return False
 
 
+def _agentfs_fuse_available() -> tuple[bool, str]:
+    """Return (available, reason) for the agentfs-fuse provider.
+
+    The FUSE transport is implemented by a different kernel-side stack
+    on each OS:
+      * Linux:   libfuse (always present in a sandboxed dev shell).
+      * macOS:   macFUSE — installed as a kext bundle under
+                 `/Library/Filesystems/macfuse.fs` (or legacy
+                 `osxfuse.fs`). Not present on a stock macOS — many
+                 developer machines have it, others don't.
+      * Windows: WinFsp — installed under `%ProgramFiles%\\WinFsp` and
+                 registers an `winfsp.launcher.exe`.
+
+    The reason string is what gets printed by the new
+    `--list-providers` debug entry so the user can see *why* a
+    config is being filtered out.
+    """
+    if IS_LINUX:
+        return True, "libfuse (always available on Linux dev shells)"
+    if IS_MACOS:
+        for candidate in (
+            "/Library/Filesystems/macfuse.fs",
+            "/Library/Filesystems/osxfuse.fs",
+        ):
+            if Path(candidate).is_dir():
+                return True, f"macFUSE installed ({candidate})"
+        return False, (
+            "macFUSE not installed — install via `brew install --cask macfuse` "
+            "or download from https://osxfuse.github.io/ to enable agentfs-fuse"
+        )
+    if IS_WINDOWS:
+        # WinFsp's installer drops the launcher into Program Files. The
+        # exact path varies (`Program Files` vs `Program Files (x86)`),
+        # so probe a couple of common locations plus the PATH.
+        if shutil.which("winfsp.launcher.exe") is not None:
+            return True, "WinFsp on PATH"
+        for env in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+            base = os.environ.get(env)
+            if base and (Path(base) / "WinFsp" / "bin" / "winfsp.launcher.exe").exists():
+                return True, f"WinFsp installed under {base}\\WinFsp"
+        return False, (
+            "WinFsp not installed — download from https://winfsp.dev/ to "
+            "enable agentfs-fuse on Windows"
+        )
+    return False, f"agentfs-fuse not supported on this platform ({platform.system()})"
+
+
+def _agentfs_fskit_available() -> tuple[bool, str]:
+    """Return (available, reason) for the FSKit transport.
+
+    FSKit is Apple's native filesystem framework, macOS 15.4+ only,
+    and requires the `AgentHarborFS` system extension to be installed
+    and activated. The exact activation check requires querying
+    `systemextensionsctl list` which is heavyweight; for the
+    user-facing matrix we just gate on macOS 15.4+. The real
+    `AgentFsProvider` will surface a clear error if the extension
+    isn't installed when a cell tries to run.
+    """
+    if not IS_MACOS:
+        return False, f"FSKit is macOS-only (current OS: {platform.system()})"
+    try:
+        version = platform.mac_ver()[0]
+        if not version:
+            return False, "could not determine macOS version (platform.mac_ver returned empty)"
+        major, minor = (int(x) for x in version.split(".")[:2])
+        if (major, minor) < (15, 4):
+            return False, f"FSKit requires macOS 15.4+, found {version}"
+        return True, f"macOS {version} supports FSKit (AgentHarborFS extension must be installed)"
+    except (ValueError, IndexError) as e:
+        return False, f"could not parse macOS version: {e}"
+
+
+def _agentfs_interpose_available() -> tuple[bool, str]:
+    """Interpose hooks syscalls in-process via a shared-library shim."""
+    if IS_LINUX:
+        return True, "LD_PRELOAD on Linux"
+    if IS_MACOS:
+        return True, "DYLD_INSERT_LIBRARIES on macOS"
+    if IS_WINDOWS:
+        return True, "Detours DLL injection on Windows"
+    return False, f"interpose not supported on this platform ({platform.system()})"
+
+
+def _provider_availability(name: str) -> tuple[bool, str]:
+    """Return (available, reason) for a snapshot provider name.
+
+    Single source of truth shared by `_is_config_available` and the
+    `--list-providers` debug entry so the bench and the just recipe
+    that prints availability never disagree.
+    """
+    if name in ("disable", "git"):
+        return True, "always available"
+    if name == "zfs":
+        if IS_LINUX:
+            return True, "Linux kernel ZFS"
+        if IS_MACOS:
+            if _zfs_available():
+                return True, "OpenZFS on macOS (`zfs` on PATH)"
+            return False, (
+                "OpenZFS not installed — install via "
+                "`brew install --cask openzfs` to enable zfs on macOS"
+            )
+        return False, f"zfs not supported on this platform ({platform.system()})"
+    if name == "btrfs":
+        if IS_LINUX:
+            return True, "Linux kernel Btrfs"
+        return False, f"btrfs is Linux-only (current OS: {platform.system()})"
+    if name == "agentfs-fuse":
+        return _agentfs_fuse_available()
+    if name == "agentfs-fskit":
+        return _agentfs_fskit_available()
+    if name == "agentfs-interpose":
+        return _agentfs_interpose_available()
+    if name == "agentfs":
+        # Auto-select picks whichever transport is available.
+        for variant in ("agentfs-fuse", "agentfs-fskit", "agentfs-interpose"):
+            ok, reason = _provider_availability(variant)
+            if ok:
+                return True, f"auto-selects {variant}: {reason}"
+        return False, "no agentfs transport available on this platform"
+    return False, f"unknown provider '{name}'"
+
+
 def _is_config_available(config: BenchConfig) -> bool:
     """Check whether a config can run on this platform."""
     if config.fs_snapshots is None:
         return True
-    if config.fs_snapshots in ("disable", "git"):
-        return True
-    if config.fs_snapshots == "zfs":
-        # ZFS works on Linux unconditionally and on macOS when OpenZFS
-        # is installed. Windows has no first-class ZFS support.
-        return _zfs_available()
-    if config.fs_snapshots == "btrfs":
-        # Btrfs is a Linux-only kernel filesystem.
-        return IS_LINUX
-    if config.fs_snapshots == "agentfs-fuse":
-        # FUSE-style mount via libfuse (Linux), macFUSE (macOS), or
-        # WinFsp on Windows. agentfs.rs::effective_mode() picks Fuse
-        # for the Windows Auto path, so this is functional there too.
-        return IS_LINUX or IS_MACOS or IS_WINDOWS
-    if config.fs_snapshots == "agentfs-fskit":
-        # Apple's native filesystem framework — macOS 15.4+ only.
-        # ah-cli's workspace.rs bails on other platforms, but the
-        # bench filters early to avoid spawning doomed cells.
-        return IS_MACOS
-    if config.fs_snapshots == "agentfs-interpose":
-        # Interpose hooks syscalls in the sandboxed process and forwards
-        # to the daemon. Linux: LD_PRELOAD. macOS: DYLD_INSERT_LIBRARIES.
-        # Windows: Detours DLL injection via agentfs-interpose-shim.
-        return IS_LINUX or IS_MACOS or IS_WINDOWS
-    if config.fs_snapshots == "agentfs":
-        # Auto-select per platform — every supported OS has at least
-        # one viable mode (FUSE/FSKit/Interpose).
-        return IS_LINUX or IS_MACOS or IS_WINDOWS
-    return True
+    return _provider_availability(config.fs_snapshots)[0]
+
+
+def _print_provider_availability() -> None:
+    """Pretty-print the per-provider availability matrix for this host.
+
+    Wired up via `--list-providers`. The output is exactly the set the
+    default `just bench-nim` matrix will run on the current host, with
+    a one-line reason for each available/unavailable entry so a user
+    can quickly see what to install to unlock a missing provider.
+    """
+    print(f"Host: {platform.system()} ({platform.release()}, {platform.machine()})")
+    print(f"Provider availability for `just bench-nim`:")
+    print()
+    available: list[str] = []
+    unavailable: list[str] = []
+    for name in _ALL_FS_PROVIDERS:
+        ok, reason = _provider_availability(name)
+        marker = "✓" if ok else "✗"
+        line = f"  {marker} {name:<22} {reason}"
+        if ok:
+            available.append(name)
+        else:
+            unavailable.append(name)
+        print(line)
+    print()
+    # in-place + vanilla-worktree always run regardless of FS provider
+    # — surface them so the printout matches what the user sees in the
+    # actual matrix header line ("Config matrix: [...]").
+    extra_configs = ["in-place", "vanilla-worktree"]
+    sandboxed = [f"sandbox-{p}" if p != "disable" else "sandbox-only" for p in available]
+    print(f"Cells that will run: {extra_configs + sandboxed}")
+    if unavailable:
+        print(f"Cells that will be skipped: {[f'sandbox-{p}' for p in unavailable]}")
 
 
 def _fs_key_for_config(config: BenchConfig) -> str | None:
@@ -2422,7 +2550,22 @@ def main() -> None:
         ),
     )
 
+    parser.add_argument(
+        "--list-providers",
+        action="store_true",
+        help=(
+            "Print the per-provider availability matrix for this host "
+            "and exit. Use this to see which `--fs` providers `just "
+            "bench-nim` will actually run on the current machine, with "
+            "a one-line reason for each available/unavailable entry."
+        ),
+    )
+
     args = parser.parse_args()
+
+    if args.list_providers:
+        _print_provider_availability()
+        return
 
     global _SKIP_REBUILD
     _SKIP_REBUILD = args.no_rebuild
