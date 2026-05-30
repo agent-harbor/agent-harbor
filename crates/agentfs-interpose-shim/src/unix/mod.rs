@@ -144,8 +144,17 @@ fn classify_fd_error(error_msg: String) -> InterposeError {
 /// This maps common daemon error messages to libc errno values so that
 /// applications receive the correct error codes.
 fn daemon_error_to_errno(error_msg: &str) -> c_int {
-    // Match FsError display strings from the daemon (e.g. "stat failed: not found")
-    if error_msg.contains("not found") || error_msg.contains("No such file or directory") {
+    // Match FsError display strings from the daemon (e.g. "stat failed: not found").
+    // The daemon emits both lowercase phrasings ("stat failed: not found") and the
+    // Rust enum's Debug form ("NotFound"); programs care a great deal about the
+    // distinction between ENOENT and EIO (git treats one as "object doesn't exist
+    // yet, continue" and the other as "transient I/O failure, abort the fetch"),
+    // so leaking the unmapped EIO default surfaces as confusing "Input/output
+    // error" failures in `git fetch` / `index-pack` workflows.
+    if error_msg.contains("not found")
+        || error_msg.contains("No such file or directory")
+        || error_msg.contains("NotFound")
+    {
         libc::ENOENT
     } else if error_msg.contains("bad file descriptor") || error_msg.contains("Bad file descriptor")
     {
@@ -2389,7 +2398,7 @@ mod interpose {
             }
         };
 
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::dir_open(path_str);
 
         let ssz_bytes = encode_ssz(&request);
@@ -2622,7 +2631,7 @@ mod interpose {
             }
         };
 
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::readlink(path_str);
 
         let ssz_bytes = encode_ssz(&request);
@@ -2828,7 +2837,7 @@ mod interpose {
             }
         };
 
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::fd_open(path_str, flags as u32, mode as u32);
 
         let ssz_bytes = encode_ssz(&request);
@@ -3930,7 +3939,7 @@ mod interpose {
 
     /// Send chown request to change file owner and group
     fn send_chown_request(path: &CStr, uid: uid_t, gid: gid_t) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::chown(path_str, uid, gid);
 
         send_request(request, |response| match response {
@@ -3949,7 +3958,7 @@ mod interpose {
 
     /// Send lchown request to change file owner and group (without following symlinks)
     fn send_lchown_request(path: &CStr, uid: uid_t, gid: gid_t) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::lchown(path_str, uid, gid);
 
         send_request(request, |response| match response {
@@ -4020,7 +4029,7 @@ mod interpose {
 
     /// Send chmod request to change file mode
     fn send_chmod_request(path: &CStr, mode: mode_t) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::chmod(path_str, mode as u32);
 
         send_request(request, |response| match response {
@@ -4092,7 +4101,7 @@ mod interpose {
 
     /// Send statfs request to get filesystem statistics
     fn send_statfs_request(path: &CStr) -> Result<StatfsData, String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::statfs(path_str);
 
         send_request(request, |response| match response {
@@ -4135,7 +4144,7 @@ mod interpose {
 
     /// Send truncate request to change file size
     fn send_truncate_request(path: &CStr, length: off_t) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::truncate(path_str, length as u64);
 
         send_request(request, |response| match response {
@@ -4155,7 +4164,7 @@ mod interpose {
     /// Send ftruncate request to change file size by file descriptor
     /// Send utimes request to change file access and modification times
     fn send_utimes_request(path: &CStr, times: Option<&[timespec; 2]>) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let times_data = times.map(|t| {
             (
                 TimespecData {
@@ -4926,8 +4935,8 @@ mod interpose {
     }
 
     fn send_rename_request(old_path: &CStr, new_path: &CStr) -> Result<(), String> {
-        let old_path_str = old_path.to_string_lossy().into_owned();
-        let new_path_str = new_path.to_string_lossy().into_owned();
+        let old_path_str = absolutize_path_for_daemon(old_path);
+        let new_path_str = absolutize_path_for_daemon(new_path);
         let request = Request::rename(old_path_str, new_path_str);
 
         send_request(request, |response| match response {
@@ -4979,8 +4988,8 @@ mod interpose {
         new_path: &CStr,
         flags: c_int,
     ) -> Result<(), String> {
-        let old_path_str = old_path.to_string_lossy().into_owned();
-        let new_path_str = new_path.to_string_lossy().into_owned();
+        let old_path_str = absolutize_path_for_daemon(old_path);
+        let new_path_str = absolutize_path_for_daemon(new_path);
         let request = Request::renameatx_np(
             old_dirfd as u32,
             old_path_str,
@@ -5005,8 +5014,8 @@ mod interpose {
 
     /// Send link request
     fn send_link_request(old_path: &CStr, new_path: &CStr) -> Result<(), String> {
-        let old_path_str = old_path.to_string_lossy().into_owned();
-        let new_path_str = new_path.to_string_lossy().into_owned();
+        let old_path_str = absolutize_path_for_daemon(old_path);
+        let new_path_str = absolutize_path_for_daemon(new_path);
         let request = Request::link(old_path_str, new_path_str);
 
         send_request(request, |response| match response {
@@ -5054,7 +5063,7 @@ mod interpose {
     /// Send symlink request
     fn send_symlink_request(target: &CStr, linkpath: &CStr) -> Result<(), String> {
         let target_str = target.to_string_lossy().into_owned();
-        let linkpath_str = linkpath.to_string_lossy().into_owned();
+        let linkpath_str = absolutize_path_for_daemon(linkpath);
         let request = Request::symlink(target_str, linkpath_str);
 
         send_request(request, |response| match response {
@@ -5098,7 +5107,7 @@ mod interpose {
 
     /// Send unlink request
     fn send_unlink_request(path: &CStr) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::unlink(path_str);
 
         send_request(request, |response| match response {
@@ -5137,7 +5146,7 @@ mod interpose {
 
     /// Send remove request (alias for unlink)
     fn send_remove_request(path: &CStr) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::remove(path_str);
 
         send_request(request, |response| match response {
@@ -5156,7 +5165,7 @@ mod interpose {
 
     /// Send rmdir request
     fn send_rmdir_request(path: &CStr) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::rmdir(path_str);
 
         send_request(request, |response| match response {
@@ -5182,7 +5191,7 @@ mod interpose {
 
     /// Send mkdir request
     fn send_mkdir_request(path: &CStr, mode: mode_t) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let effective_mode = mode & !get_umask();
         let request = Request::mkdir(path_str, effective_mode as u32);
 
@@ -5223,7 +5232,7 @@ mod interpose {
 
     /// Send mkfifo request
     fn send_mkfifo_request(path: &CStr, mode: mode_t) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let effective_mode = mode & !get_umask();
         let request = Request::mkfifo(path_str, effective_mode as u32);
 
