@@ -1213,7 +1213,11 @@ fn resolve_review_execution(
         }
         jobs.min(reviewer_count)
     } else if !matches!(working_copy, WorkingCopyMode::InPlace) {
-        reviewer_count
+        let agent_cap = launcher_for_agent(common.agent)
+            .ok()
+            .and_then(|l| l.max_default_concurrent)
+            .unwrap_or(reviewer_count);
+        reviewer_count.min(agent_cap).max(1)
     } else {
         1
     };
@@ -1291,6 +1295,13 @@ fn home_isolation_arg(mode: HomeIsolationMode) -> &'static str {
 struct LauncherCommand {
     subcommand: &'static str,
     extra_args: &'static [&'static str],
+    // Cap applied to the default `--jobs` when `--working-copy` selects
+    // isolation. `None` means "no agent-imposed cap" (use reviewer count).
+    // Claude is capped because the bundled Node binary's API client tends
+    // to wrap upstream 429s as "ConnectionRefused" once a host runs too
+    // many sessions at once (observed during the 2026-05-30 platform
+    // security campaign — see review-system-findings.md Bug F).
+    max_default_concurrent: Option<usize>,
 }
 
 fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
@@ -1298,54 +1309,67 @@ fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
         AgentSoftware::Codex => LauncherCommand {
             subcommand: "codex",
             extra_args: &[],
+            max_default_concurrent: None,
         },
         AgentSoftware::Claude => LauncherCommand {
             subcommand: "claude",
             extra_args: &[],
+            max_default_concurrent: Some(2),
         },
         AgentSoftware::Copilot => LauncherCommand {
             subcommand: "copilot",
             extra_args: &[],
+            max_default_concurrent: None,
         },
         AgentSoftware::Gemini => LauncherCommand {
             subcommand: "gemini",
             extra_args: &[],
+            max_default_concurrent: None,
         },
         AgentSoftware::Opencode => LauncherCommand {
             subcommand: "opencode",
             extra_args: &[],
+            max_default_concurrent: None,
         },
         AgentSoftware::Qwen => LauncherCommand {
             subcommand: "qwen",
             extra_args: &[],
+            max_default_concurrent: None,
         },
         AgentSoftware::CursorCli => LauncherCommand {
             subcommand: "cursor",
             extra_args: &[],
+            max_default_concurrent: None,
         },
         AgentSoftware::Goose => LauncherCommand {
             subcommand: "goose",
             extra_args: &[],
+            max_default_concurrent: None,
         },
         AgentSoftware::Amp => LauncherCommand {
             subcommand: "amp",
             extra_args: &[],
+            max_default_concurrent: None,
         },
         AgentSoftware::CloudCodex => LauncherCommand {
             subcommand: "codex",
             extra_args: &["--cloud"],
+            max_default_concurrent: None,
         },
         AgentSoftware::CloudCopilot => LauncherCommand {
             subcommand: "copilot",
             extra_args: &["--cloud"],
+            max_default_concurrent: None,
         },
         AgentSoftware::CloudCursor => LauncherCommand {
             subcommand: "cursor",
             extra_args: &["--cloud"],
+            max_default_concurrent: None,
         },
         AgentSoftware::CloudJules => LauncherCommand {
             subcommand: "gemini",
             extra_args: &["--cloud"],
+            max_default_concurrent: None,
         },
         AgentSoftware::Acp => {
             anyhow::bail!(
@@ -4304,8 +4328,9 @@ mod tests {
     }
 
     #[test]
-    fn isolated_review_defaults_to_all_reviewers_without_parallel_flag() {
+    fn isolated_review_defaults_to_all_reviewers_for_unrestricted_agent() {
         let mut args = common_args();
+        args.agent = AgentSoftware::Codex;
         args.working_copy = Some(WorkingCopyMode::Isolated);
 
         assert_eq!(
@@ -4315,6 +4340,41 @@ mod tests {
                 concurrent_sessions: 4
             }
         );
+    }
+
+    #[test]
+    fn isolated_review_caps_default_concurrency_for_claude_agent() {
+        // The bundled Claude Code binary, and the OAuth-quota-backed `claude`
+        // launcher in general, falls over (ConnectionRefused / wrapped 429s)
+        // when too many instances run on one host at once. Until a more
+        // dynamic detector lands, the default `--jobs` for Claude is capped
+        // even with `--working-copy isolated`. Users can override with
+        // `--jobs N`.
+        let mut args = common_args();
+        args.agent = AgentSoftware::Claude;
+        args.working_copy = Some(WorkingCopyMode::Isolated);
+
+        let execution = resolve_review_execution(&args, 6).expect("execution");
+        assert_eq!(execution.working_copy, WorkingCopyMode::Isolated);
+        assert!(
+            execution.concurrent_sessions <= 2,
+            "expected Claude default isolated concurrency to be capped (<=2), got {}",
+            execution.concurrent_sessions
+        );
+        assert!(execution.concurrent_sessions >= 1);
+    }
+
+    #[test]
+    fn isolated_review_claude_jobs_override_bypasses_cap() {
+        // Explicit `--jobs N` must be honoured even past the agent cap, so
+        // users with their own quota headroom can still get full parallelism.
+        let mut args = common_args();
+        args.agent = AgentSoftware::Claude;
+        args.working_copy = Some(WorkingCopyMode::Isolated);
+        args.jobs = Some(5);
+
+        let execution = resolve_review_execution(&args, 6).expect("execution");
+        assert_eq!(execution.concurrent_sessions, 5);
     }
 
     #[test]
