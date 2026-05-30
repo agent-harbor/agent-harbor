@@ -370,15 +370,17 @@ fn spawn_host_isolated(
 ) -> Result<u32> {
     use std::iter::once;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
         CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
         STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
     };
@@ -393,7 +395,11 @@ fn spawn_host_isolated(
     }
     fn open_nul(write: bool) -> Result<HANDLE> {
         let path = to_wide(OsStr::new("NUL"));
-        let access = if write { GENERIC_WRITE } else { FILE_GENERIC_READ };
+        let access = if write {
+            GENERIC_WRITE
+        } else {
+            FILE_GENERIC_READ
+        };
         let mut sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: std::ptr::null_mut(),
@@ -410,7 +416,10 @@ fn spawn_host_isolated(
                 std::ptr::null_mut(),
             );
             if h == INVALID_HANDLE_VALUE {
-                bail!("CreateFileW(NUL) failed: {}", std::io::Error::last_os_error());
+                bail!(
+                    "CreateFileW(NUL) failed: {}",
+                    std::io::Error::last_os_error()
+                );
             }
             Ok(h)
         }
@@ -540,7 +549,9 @@ fn spawn_host_isolated(
             // documentation.  The list, not this flag, decides which
             // handles cross over.
             1,
-            CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT
+            CREATE_NEW_PROCESS_GROUP
+                | DETACHED_PROCESS
+                | EXTENDED_STARTUPINFO_PRESENT
                 | CREATE_UNICODE_ENVIRONMENT,
             env_block_w.as_ptr() as _,
             std::ptr::null(),
@@ -560,4 +571,3 @@ fn spawn_host_isolated(
         Ok(pinfo.dwProcessId)
     }
 }
-
