@@ -47,15 +47,25 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    // The real claude binary explicitly bails out of the root-uid check on
+    // Windows (`process.platform !== "win32"` in cli.js), so the shim does
+    // the same — `nix::unistd::geteuid()` does not compile on Windows.
+    #[cfg(unix)]
     let euid = nix::unistd::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let euid: u32 = 0;
+
     let is_sandbox = std::env::var("IS_SANDBOX").ok().as_deref() == Some("1");
     let bubblewrap = std::env::var("CLAUDE_CODE_BUBBLEWRAP").ok().as_deref() == Some("1");
 
-    if euid == 0 && !is_sandbox && !bubblewrap {
-        eprintln!(
-            "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons"
-        );
-        return ExitCode::from(1);
+    #[cfg(unix)]
+    {
+        if euid == 0 && !is_sandbox && !bubblewrap {
+            eprintln!(
+                "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons"
+            );
+            return ExitCode::from(1);
+        }
     }
 
     println!(
