@@ -3166,6 +3166,84 @@ mod interpose {
         }
     }
 
+    /// Heap-allocated wrapper for a daemon-managed directory handle.
+    ///
+    /// Prior to this change, `opendir()` cast the FsCore handle ID
+    /// directly to a `*mut libc::DIR` — a tiny integer like `0xb`. Any
+    /// libc function that introspected the DIR struct (glibc's
+    /// `dirfd()`, internal cleanup paths, even `readdir`'s own struct
+    /// dereferences on some libc variants) crashed with `SIGSEGV` at
+    /// `si_addr=0xc`, since the kernel hadn't mapped page 0.
+    /// Observed in `just bench-nim`'s `sandbox-agentfs-interpose` cell:
+    /// `git init -q` reliably segfaults while reading
+    /// `/usr/share/git-core/templates/`.
+    ///
+    /// Returning a pointer to a real heap allocation gives unhooked
+    /// libc paths something dereferenceable. The struct itself carries
+    /// the daemon handle, a pre-fetched entry buffer (so successive
+    /// `readdir()` calls return one entry at a time without re-asking
+    /// the daemon), and a `libc::dirent` slot the readdir hook fills
+    /// and returns to the caller.
+    #[repr(C)]
+    struct AgentFsDirHandle {
+        /// Magic number so closedir/readdir can sanity-check that the
+        /// pointer was actually allocated by us (vs. an inherited DIR*
+        /// from a process that ran before the shim loaded).
+        magic: u64,
+        fscore_handle: u64,
+        entries: Vec<DirEntry>,
+        position: usize,
+        fetched: bool,
+        /// Storage for the dirent we return from `readdir()`. Lives
+        /// for the lifetime of the DIR handle so the returned pointer
+        /// stays valid until the next `readdir()` call or `closedir()`.
+        dirent_buf: libc::dirent,
+    }
+
+    const AGENTFS_DIR_MAGIC: u64 = 0x00A6_E7F5_00D7_C0DE_u64;
+
+    /// Wrap an FsCore directory handle in an owned [`AgentFsDirHandle`]
+    /// and leak it as `*mut libc::DIR`. The matching `closedir` hook
+    /// reclaims the allocation.
+    fn allocate_dir_handle(fscore_handle: u64) -> *mut libc::DIR {
+        let boxed = Box::new(AgentFsDirHandle {
+            magic: AGENTFS_DIR_MAGIC,
+            fscore_handle,
+            entries: Vec::new(),
+            position: 0,
+            fetched: false,
+            // SAFETY: zero-initialising `libc::dirent` is fine — we
+            // fully overwrite the relevant fields before handing the
+            // pointer to the caller in `readdir`.
+            dirent_buf: unsafe { std::mem::zeroed() },
+        });
+        Box::into_raw(boxed) as *mut libc::DIR
+    }
+
+    /// Recover an [`AgentFsDirHandle`] from a `*mut libc::DIR` that was
+    /// produced by [`allocate_dir_handle`]. Returns `None` for any DIR
+    /// pointer the shim did not allocate (inherited from before the
+    /// shim loaded, opened via a non-hooked codepath, etc.) so the
+    /// caller can fall through to the real libc function.
+    unsafe fn dir_handle_from_ptr<'a>(dirp: *mut libc::DIR) -> Option<&'a mut AgentFsDirHandle> {
+        if dirp.is_null() {
+            return None;
+        }
+        let candidate = dirp as *mut AgentFsDirHandle;
+        // Magic-number check is best-effort but catches the common
+        // mistakes: pre-shim DIRs (random heap pointer, magic doesn't
+        // match) and the old fake-pointer values (≤ 0xffff which point
+        // into unmapped page-zero memory).
+        if (candidate as usize) < 0x1000 {
+            return None;
+        }
+        let r = unsafe { &mut *candidate };
+        if r.magic != AGENTFS_DIR_MAGIC {
+            return None;
+        }
+        Some(r)
+    }
+
     /// Interposed opendir function
     ///
     /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
@@ -3182,10 +3260,11 @@ mod interpose {
             match send_dir_open_request(c_path) {
                 Ok(fscore_handle) => {
                     log_message(&format!("FsCore returned directory handle {}", fscore_handle));
-                    // Return the FsCore handle directly as a DIR pointer
-                    // This is safe because we're intercepting all directory operations
-                    let dir_ptr = fscore_handle as *mut libc::DIR;
-                    log_message(&format!("returning FsCore DIR pointer: {:?}", dir_ptr));
+                    let dir_ptr = allocate_dir_handle(fscore_handle);
+                    log_message(&format!(
+                        "returning AgentFsDirHandle for FsCore handle {} at {:?}",
+                        fscore_handle, dir_ptr
+                    ));
                     dir_ptr
                 }
                 Err(err) => {
@@ -3229,7 +3308,7 @@ mod interpose {
                             log_message(&format!("fdopendir({}) got FsCore directory handle {}", fd, fscore_handle));
                             // Remove the FD from tracking since fdopendir takes ownership of it
                             with_dirfd_mapping(|mapping| { mapping.remove_path(fd); });
-                            fscore_handle as *mut libc::DIR
+                            allocate_dir_handle(fscore_handle)
                         }
                         Err(err) => {
                             log_message(&format!("fdopendir({}) dir_open failed: {} - failing with errno (no fallback)", fd, err));
@@ -3249,43 +3328,130 @@ mod interpose {
         }
     }
 
+    /// Fill a `libc::dirent` from a daemon-supplied [`DirEntry`].
+    ///
+    /// Glibc's `dirent` is a fixed-size struct (256-byte `d_name`).
+    /// We never produce inode numbers (the daemon doesn't expose one),
+    /// so we fabricate a stable hash from the position so anything
+    /// keying off `d_ino` won't see all-zeros and dedupe everything to
+    /// the first entry. `d_off` advances monotonically so `telldir`/
+    /// `seekdir` clients (rare, but glibc itself relies on it for
+    /// rewinddir) get a sensible-looking stream offset.
+    fn fill_dirent_from_daemon_entry(
+        dirent: &mut libc::dirent,
+        entry: &DirEntry,
+        position: usize,
+    ) -> Result<(), &'static str> {
+        let name_len = entry.name.len();
+        // `d_name` has a 256-byte fixed buffer (`char d_name[256]`)
+        // and the contents must be NUL-terminated. Drop entries whose
+        // name overflows — they'd never have survived the kernel path
+        // resolution anyway (NAME_MAX = 255).
+        if name_len >= dirent.d_name.len() {
+            return Err("dirent name overflows libc::dirent::d_name");
+        }
+        dirent.d_ino = (position as u64).wrapping_add(1);
+        dirent.d_off = position as i64 + 1;
+        dirent.d_reclen = std::mem::size_of::<libc::dirent>() as u16;
+        dirent.d_type = match entry.kind {
+            1 => libc::DT_DIR,
+            2 => libc::DT_LNK,
+            _ => libc::DT_REG,
+        };
+        // Copy the name as a C string. `as i8` cast covers the
+        // platforms where `c_char` is signed (Linux x86_64).
+        for (slot, src) in dirent.d_name.iter_mut().zip(entry.name.iter()) {
+            *slot = *src as libc::c_char;
+        }
+        dirent.d_name[name_len] = 0;
+        Ok(())
+    }
+
     /// Interposed readdir function
     stackable_hooks::hook! {
         unsafe fn readdir(dirp: *mut libc::DIR) -> *mut libc::dirent => my_readdir {
-            log_message(&format!("interposing readdir({:?})", dirp));
-
-            // The DIR pointer contains the FsCore handle ID
-            let fscore_handle = dirp as u64;
-
-            // Send DirRead request to get the next entry
-            match send_dir_read_request(fscore_handle) {
-                Ok(entries) => {
-                    if entries.is_empty() {
-                        log_message("readdir: reached end of directory");
-                        return std::ptr::null_mut(); // End of directory
-                    }
-
-                    let entry = &entries[0];
-                    log_message(&format!("readdir: returning entry {}", String::from_utf8_lossy(&entry.name)));
-
-                    // For now, return null since we don't have proper dirent allocation
-                    // In a full implementation, we'd allocate a libc::dirent and fill it
-                    std::ptr::null_mut()
+            // Fall through to libc for any DIR* the shim didn't allocate
+            // (inherited from before LD_PRELOAD, opened via a syscall we
+            // don't hook, etc.). Without this fallback `readdir` on
+            // such a DIR would mis-cast the pointer and crash.
+            let dir = match unsafe { dir_handle_from_ptr(dirp) } {
+                Some(d) => d,
+                None => {
+                    log_message(&format!(
+                        "readdir({:?}) - not an AgentFS DIR handle, calling next hook",
+                        dirp
+                    ));
+                    return stackable_hooks::call_next!(dirp);
                 }
-                Err(err) => {
-                    // CRITICAL: Do NOT fall back - propagate error
-                    // For directory handles, if daemon doesn't recognize it, it may be an inherited handle
-                    if is_inherited_fd_error(&err) {
-                        log_message(&format!("readdir: inherited directory handle ({}), falling back to original", err));
-                        stackable_hooks::call_next!(dirp)
-                    } else {
-                        log_message(&format!("readdir failed: {} - failing with errno (no fallback)", err));
+            };
+
+            // Lazily fetch the full entry list on first call. The
+            // daemon protocol returns all entries at once
+            // (`send_dir_read_request`); serve them one at a time so
+            // standard POSIX iteration patterns work unchanged.
+            if !dir.fetched {
+                match send_dir_read_request(dir.fscore_handle) {
+                    Ok(entries) => {
+                        log_message(&format!(
+                            "readdir: cached {} entries for handle {}",
+                            entries.len(),
+                            dir.fscore_handle
+                        ));
+                        dir.entries = entries;
+                        dir.fetched = true;
+                    }
+                    Err(err) => {
+                        if is_inherited_fd_error(&err) {
+                            log_message(&format!(
+                                "readdir: inherited directory handle ({}), falling back to original",
+                                err
+                            ));
+                            return stackable_hooks::call_next!(dirp);
+                        }
+                        log_message(&format!(
+                            "readdir failed: {} - failing with errno (no fallback)",
+                            err
+                        ));
                         let errno = daemon_error_to_errno(&err);
                         unsafe { set_errno(errno) };
-                        std::ptr::null_mut()
+                        return std::ptr::null_mut();
                     }
                 }
             }
+
+            // Advance past entries whose name doesn't fit in `d_name`
+            // (very unusual — kernel NAME_MAX = 255). Logging the drop
+            // surfaces the data loss instead of silently truncating.
+            while dir.position < dir.entries.len() {
+                let pos = dir.position;
+                let name = dir.entries[pos].name.clone();
+                let kind = dir.entries[pos].kind;
+                dir.position += 1;
+                if let Err(why) = fill_dirent_from_daemon_entry(
+                    &mut dir.dirent_buf,
+                    &DirEntry { name: name.clone(), kind },
+                    pos,
+                ) {
+                    log_message(&format!(
+                        "readdir: skipping entry {:?} ({})",
+                        String::from_utf8_lossy(&name),
+                        why
+                    ));
+                    continue;
+                }
+                log_message(&format!(
+                    "readdir: returning entry {} (kind={})",
+                    String::from_utf8_lossy(&name),
+                    kind
+                ));
+                return &mut dir.dirent_buf as *mut libc::dirent;
+            }
+
+            log_message(&format!(
+                "readdir: end of directory for handle {}",
+                dir.fscore_handle
+            ));
+            std::ptr::null_mut()
         }
     }
 
@@ -3297,28 +3463,45 @@ mod interpose {
         unsafe fn closedir(dirp: *mut libc::DIR) -> c_int => my_closedir {
             log_message(&format!("interposing closedir({:?})", dirp));
 
-            // The DIR pointer contains the FsCore handle ID
-            let fscore_handle = dirp as u64;
+            // If this DIR wasn't allocated by us, let libc tear it down.
+            // dir_handle_from_ptr's magic check distinguishes inherited
+            // DIR* from the wrapper struct `opendir` builds — pass
+            // those straight through to the real `closedir`.
+            let fscore_handle = match unsafe { dir_handle_from_ptr(dirp) } {
+                Some(d) => d.fscore_handle,
+                None => {
+                    log_message(&format!(
+                        "closedir({:?}) - not an AgentFS DIR handle, calling next hook",
+                        dirp
+                    ));
+                    return stackable_hooks::call_next!(dirp);
+                }
+            };
 
-            // Send DirClose request to FsCore
-            match send_dir_close_request(fscore_handle) {
+            // Send DirClose request to FsCore.
+            let close_rc = match send_dir_close_request(fscore_handle) {
                 Ok(()) => {
                     log_message(&format!("FsCore closedir succeeded for handle {}", fscore_handle));
-                    0 // Success
+                    0
                 }
                 Err(err) => {
-                    // For directory handles, if daemon doesn't recognize it, it may be an inherited handle
-                    if is_inherited_fd_error(&err) {
-                        log_message(&format!("closedir: inherited directory handle ({}), falling back to original", err));
-                        stackable_hooks::call_next!(dirp)
-                    } else {
-                        log_message(&format!("closedir failed: {} - failing with errno (no fallback)", err));
-                        let errno = daemon_error_to_errno(&err);
-                        unsafe { set_errno(errno) };
-                        -1
-                    }
+                    log_message(&format!(
+                        "closedir failed: {} - propagating errno (no fallback)",
+                        err
+                    ));
+                    let errno = daemon_error_to_errno(&err);
+                    unsafe { set_errno(errno) };
+                    -1
                 }
-            }
+            };
+
+            // Drop the wrapper allocation regardless of close_rc.
+            // Leaking it would keep the entry cache around forever and
+            // any subsequent `readdir` on a freed pointer would crash
+            // — we already told the kernel-side caller that the dir is
+            // closed.
+            unsafe { drop(Box::from_raw(dirp as *mut AgentFsDirHandle)) };
+            close_rc
         }
     }
 
@@ -3392,6 +3575,26 @@ mod interpose {
         }
     }
 
+    /// Convert a possibly-relative path into the absolute form the daemon
+    /// can resolve against its own namespace.
+    ///
+    /// The daemon has no notion of the calling process's cwd, so a bare
+    /// relative path like `"koch.nim"` from `bash`'s `[ -f koch.nim ]`
+    /// resolves to "not found" no matter how the workspace is configured.
+    /// Path-based hooks (`stat`, `lstat`, …) must always send absolute
+    /// paths. Symlinks and `..` are deliberately *not* canonicalized here
+    /// — `lstat` must observe symlinks at the requested path, and
+    /// canonicalize() also fails for paths that don't exist yet.
+    fn absolutize_path_for_daemon(path: &CStr) -> String {
+        let raw = path.to_string_lossy().into_owned();
+        let p = Path::new(&raw);
+        if p.is_absolute() {
+            return raw;
+        }
+        let cwd = with_dirfd_mapping(|mapping| mapping.cwd.clone());
+        cwd.join(p).to_string_lossy().into_owned()
+    }
+
     /// Send stat request and receive file status.
     ///
     /// This is a PATH-BASED operation. Per AgentFS critical requirements, ALL daemon
@@ -3402,7 +3605,7 @@ mod interpose {
     /// - `Err(InterposeError::DaemonError)` when the daemon returns an error
     /// - `Err(InterposeError::ConnectionFailed)` for connection/communication failures
     fn send_stat_request_typed(path: &CStr) -> Result<StatData, InterposeError> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::stat(path_str);
 
         match send_request(request, |response| match response {
@@ -3434,7 +3637,7 @@ mod interpose {
     /// - `Err(InterposeError::DaemonError)` when the daemon returns an error
     /// - `Err(InterposeError::ConnectionFailed)` for connection/communication failures
     fn send_lstat_request_typed(path: &CStr) -> Result<StatData, InterposeError> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = absolutize_path_for_daemon(path);
         let request = Request::lstat(path_str);
 
         match send_request(request, |response| match response {

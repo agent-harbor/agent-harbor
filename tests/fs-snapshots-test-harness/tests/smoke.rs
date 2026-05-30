@@ -7,7 +7,9 @@ use anyhow::Context;
 use ci_skip_tracker::skip_in_ci_result;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use fs_snapshots_test_harness::assert_interpose_shim_exists;
-use fs_snapshots_test_harness::{assert_driver_exists, scenarios};
+use fs_snapshots_test_harness::{
+    assert_driver_exists, paths, run_subprocess_with_timeout, scenarios,
+};
 #[cfg(feature = "btrfs")]
 use fs_snapshots_test_harness::{btrfs_available, btrfs_is_root};
 #[cfg(feature = "zfs")]
@@ -814,6 +816,164 @@ fn agentfs_fuse_provider_matrix_linux() -> anyhow::Result<()> {
         "driver exited with status {:?}",
         output.status.code()
     );
+
+    Ok(())
+}
+
+/// Regression test for bench-nim's `--fs-snapshots agentfs-interpose` cell.
+///
+/// Reproduces a SIGSEGV that surfaces when any common Unix tool (`git
+/// init`, `tar`, `find`, …) walks a directory through the interpose
+/// shim. The shim's `opendir()` hook returns the AgentFS FsCore handle
+/// directly cast as `*mut libc::DIR` (a small integer like `0xb`). The
+/// `readdir()` hook is not enough — programs reach into the `DIR`
+/// struct via:
+///
+///   - `dirfd(DIR*)`  (not hooked)
+///   - `readdir64(DIR*)` / glibc `readdir_r` (not hooked)
+///   - libc's own internal pointer arithmetic on the `DIR` struct
+///     during dirstream teardown when `closedir` is bypassed
+///
+/// any of which dereferences the small integer and crashes with
+/// `SIGSEGV` at `si_addr=0xc` (offset into address `0xb`). The existing
+/// `agentfs_provider_matrix` codepath works around this by calling
+/// `TempDir::keep()` to skip the recursive removal pass — but real
+/// workloads (git, build systems, language toolchains) can't avoid
+/// directory traversal.
+///
+/// This test runs the smallest reproducer: `git init -q` inside a
+/// fresh interpose-managed workspace. It MUST pass without the
+/// `temp_dir.keep()` workaround in scenarios.rs. When the underlying
+/// shim bug is fixed, this test stays green; if it regresses, this
+/// test fails loudly.
+#[cfg(target_os = "linux")]
+#[test]
+fn agentfs_interpose_handles_git_init_without_segfault() -> anyhow::Result<()> {
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+    use std::time::Duration;
+
+    // Locate the `ah` binary the way every other test in this file
+    // locates its helpers — fail loudly if it isn't built so we don't
+    // mask the regression behind a graceful skip.
+    let ah_binary = {
+        let workspace_target = paths::workspace_target_dir().join("ah");
+        if !workspace_target.exists() {
+            anyhow::bail!(
+                "ah binary not found at {} (build with `just build-rust-test-binaries` \
+                 or `cargo build -p ah-cli` before running this test).",
+                workspace_target.display()
+            );
+        }
+        workspace_target
+    };
+
+    // Need a daemon. Without one the interpose harness can't mount.
+    let client = DaemonClient::new();
+    if !client.socket_exists() {
+        anyhow::bail!(
+            "ah-fs-snapshots-daemon socket missing. Start it with \
+             `just start-ah-fs-snapshots-daemon` — the bench-nim matrix \
+             depends on the interpose codepath this test exercises."
+        );
+    }
+    let daemonctl_socket =
+        StdCommand::new(paths::workspace_target_dir().join("ah-fs-snapshots-daemonctl"))
+            .arg("print-socket-path")
+            .output()
+            .context("failed to query daemonctl print-socket-path")?;
+    if !daemonctl_socket.status.success() {
+        anyhow::bail!(
+            "daemonctl print-socket-path failed (status {:?}): {}",
+            daemonctl_socket.status.code(),
+            String::from_utf8_lossy(&daemonctl_socket.stderr),
+        );
+    }
+    let socket_path = String::from_utf8_lossy(&daemonctl_socket.stdout).trim().to_string();
+
+    // Set up a workspace dir. The bench harness uses
+    // `resources/bench-repos/<project>` which is normally on the host
+    // filesystem; mirror that — interpose mode never requires the
+    // source to live inside a FUSE mount.
+    let tmp = tempfile::Builder::new()
+        .prefix("ah-interpose-git-init-")
+        .tempdir()
+        .context("failed to create interpose workspace tempdir")?;
+    let workspace = tmp.path().to_path_buf();
+
+    // The bench's `warm_interpose_daemon` calls
+    // `daemonctl interpose mount --repo-root <workspace>` before any
+    // sandbox cell runs. Reuse the same flow so the test exercises the
+    // bench's exact wiring.
+    let daemonctl = paths::workspace_target_dir().join("ah-fs-snapshots-daemonctl");
+    if !daemonctl.exists() {
+        anyhow::bail!(
+            "ah-fs-snapshots-daemonctl not found at {}; build the workspace's \
+             debug target before running this test.",
+            daemonctl.display()
+        );
+    }
+    let mount = StdCommand::new(&daemonctl)
+        .arg("--socket-path")
+        .arg(&socket_path)
+        .arg("interpose")
+        .arg("mount")
+        .arg("--repo-root")
+        .arg(workspace.as_os_str())
+        .output()
+        .context("failed to invoke `daemonctl interpose mount`")?;
+    if !mount.status.success() {
+        anyhow::bail!(
+            "daemonctl interpose mount failed (status {:?}):\nstdout: {}\nstderr: {}",
+            mount.status.code(),
+            String::from_utf8_lossy(&mount.stdout),
+            String::from_utf8_lossy(&mount.stderr),
+        );
+    }
+
+    let result = run_subprocess_with_timeout(
+        {
+            let mut cmd = StdCommand::new(&ah_binary);
+            cmd.current_dir(&workspace)
+                .arg("agent")
+                .arg("sandbox")
+                .arg("--fs-snapshots")
+                .arg("agentfs-interpose")
+                .arg("--allow-network")
+                .arg("yes")
+                .arg("--")
+                .arg("bash")
+                .arg("-c")
+                // Mirror what bench-nim's script does at csources-clone:
+                // `mkdir` + `cd` + `git init` walks
+                // `/usr/share/git-core/templates/` via opendir/readdir.
+                .arg("set -e; mkdir testrepo; cd testrepo; git init -q; ls .git >/dev/null")
+                .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &socket_path);
+            cmd
+        },
+        Duration::from_secs(90),
+        "ah agent sandbox --fs-snapshots agentfs-interpose -- bash -c 'git init -q'",
+    )?;
+
+    let exit_code = result.status.as_ref().and_then(|s| s.code()).unwrap_or(-1);
+    if !result.status.as_ref().map(|s| s.success()).unwrap_or(false) {
+        // Exit code 139 = 128 + SIGSEGV(11). Surface that specifically
+        // so a future regression of the readdir/DIR* shim bug is
+        // obvious from the failure message.
+        let label = if exit_code == 139 {
+            "SIGSEGV"
+        } else {
+            "non-zero exit"
+        };
+        anyhow::bail!(
+            "git init under interpose failed with {label} (status {:?}, code {}). \
+             This is the bench-nim sandbox-agentfs-interpose regression. \
+             stdout: {}\nstderr: {}",
+            result.status,
+            exit_code,
+            result.stdout,
+            result.stderr,
+        );
+    }
 
     Ok(())
 }
