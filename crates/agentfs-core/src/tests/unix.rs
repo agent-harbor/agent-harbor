@@ -586,6 +586,67 @@ fn test_cross_directory_permission_checks() {
     );
 }
 
+/// POSIX semantics: once a file is opened for write, subsequent
+/// writes/fsync/fallocate through that handle must succeed even if the
+/// file's mode is later tightened. This mirrors what the kernel does
+/// for every other Unix filesystem and is exercised in the wild by
+/// `git index-pack` (creates pack files with mode 0444 to mark them
+/// immutable, then writes/fsyncs the data) and by tar/cpio extraction
+/// of read-only archive entries.
+///
+/// Regression test for: bench-nim cells under `--fs-snapshots agentfs`
+/// failed with "fatal: write error: Permission denied" / "fatal: fsync
+/// error ...: Permission denied" because AgentFS-core re-checked the
+/// file's current mode on every write/fsync, not the mode at open time.
+#[test]
+fn test_write_through_rdwr_fd_after_mode_tightened() {
+    let (core, root_pid) = test_core_posix();
+    let user_pid = core.register_process(1000, 1, 1000, 1000);
+
+    // Give the user a writable working dir mirroring how git operates
+    // inside its own repo — the file's permission change is what we're
+    // exercising, not the parent directory's.
+    core.mkdir(&root_pid, "/work".as_ref(), 0o777).unwrap();
+
+    // open(O_CREAT|O_RDWR) creating a 0644 file as `user`.
+    let h = core.create(&user_pid, "/work/pack.tmp".as_ref(), &rw_create()).unwrap();
+    // Mark the file immutable to all (read-only mode) — what git does
+    // right after `open` and before the first write to a pack file.
+    core.set_mode(&user_pid, "/work/pack.tmp".as_ref(), 0o444).unwrap();
+
+    // Writes through the still-open RW handle must succeed.
+    let written = core.write(&user_pid, h, 0, b"PACK\0\0\0\x02").unwrap();
+    assert_eq!(written, 8);
+
+    // fsync through the still-open RW handle must succeed.
+    core.fsync(&user_pid, h, false).unwrap();
+
+    // fallocate through the still-open RW handle must succeed.
+    core.fallocate(&user_pid, h, FallocateMode::Allocate, 8, 8).unwrap();
+
+    // ftruncate through the still-open RW handle must succeed.
+    core.ftruncate(&user_pid, h, 16).unwrap();
+
+    core.close(&user_pid, h).unwrap();
+
+    // A *fresh* open for write after the mode tightening must still
+    // fail per POSIX — only the in-flight handle is grandfathered in.
+    let reopen = core.open(&user_pid, "/work/pack.tmp".as_ref(), &rw());
+    assert!(
+        matches!(reopen, Err(FsError::AccessDenied)),
+        "expected new write-open of 0444 file to fail, got {:?}",
+        reopen
+    );
+
+    // Reading through a fresh read-only open is still allowed.
+    let rh = core.open(&user_pid, "/work/pack.tmp".as_ref(), &ro()).unwrap();
+    let mut buf = vec![0u8; 16];
+    let read = core.read(&user_pid, rh, 0, &mut buf).unwrap();
+    assert_eq!(read, 16);
+    assert_eq!(&buf[..8], b"PACK\0\0\0\x02");
+    core.close(&user_pid, rh).unwrap();
+}
+
 // ===== fd_open tests (use libc directly) =====
 
 /// U18. fd_open Control Plane Logic

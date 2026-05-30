@@ -5901,16 +5901,13 @@ impl FsCore {
             HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
         };
 
-        // Permission check for read
-        if self.config.security.enforce_posix_permissions {
-            if let Some(user) = self.user_for_process(pid) {
-                let nodes = self.nodes.lock().unwrap();
-                let node = nodes.get(&handle.node_id).ok_or(FsError::NotFound)?;
-                if !self.allowed_for_user(node, &user, true, false, false) {
-                    return Err(FsError::AccessDenied);
-                }
-            }
-        }
+        // POSIX semantics: open(2) checked the file's mode against the
+        // requested access at open time. Once the handle exists with
+        // `options.read = true`, subsequent reads through it succeed even
+        // if the file's mode is later tightened (this matches the kernel
+        // behaviour every other Unix filesystem provides). The handle's
+        // own read flag below is the authoritative check.
+        let _ = pid;
 
         if !options.read {
             return Err(FsError::AccessDenied);
@@ -5965,14 +5962,16 @@ impl FsCore {
             None
         };
 
-        // Permission check for write
-        if let Some(user_ref) = user.as_ref() {
-            let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-            if !self.allowed_for_user(node, user_ref, false, true, false) {
-                return Err(FsError::AccessDenied);
-            }
-        }
+        // POSIX semantics: once a file is opened for write (handle's
+        // OpenOptions::write check above), subsequent writes through that
+        // handle succeed even if the file's mode no longer permits writes
+        // for the calling user — this is what lets `open(path, O_RDWR|O_CREAT,
+        // 0444)` followed by `write()` work, as git's `index-pack` and
+        // many other tools rely on. Re-checking against the current mode
+        // here causes a write that the kernel would have permitted to fail
+        // with EACCES whenever the file's mode is later tightened (e.g.
+        // git creates pack files with mode 0444 to mark them immutable
+        // after fetch, but writes the data first).
 
         let current_branch_id = self.branch_for_process(pid);
         let _branches = self.branches.lock().unwrap();
@@ -6068,19 +6067,16 @@ impl FsCore {
             }
         };
 
+        // POSIX semantics: fallocate(2) operates on an already-open FD;
+        // the kernel does not re-check file mode for each operation on
+        // a writable handle. See the matching note in `write()` —
+        // the handle's `options.write` check above is the authoritative
+        // gate, in line with what every other Unix filesystem does.
         let user = if self.config.security.enforce_posix_permissions {
             self.user_for_process(pid)
         } else {
             None
         };
-
-        if let Some(user_ref) = user.as_ref() {
-            let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-            if !self.allowed_for_user(node, user_ref, false, true, false) {
-                return Err(FsError::AccessDenied);
-            }
-        }
 
         let content_id = {
             let mut nodes = self.nodes.lock().unwrap();
@@ -6301,21 +6297,17 @@ impl FsCore {
             }
         };
 
-        let user = if self.config.security.enforce_posix_permissions {
-            self.user_for_process(pid)
-        } else {
-            None
-        };
+        // POSIX semantics: fsync(2) on a writable handle only needs to
+        // verify the handle was opened for write (checked above). Re-
+        // checking the current file mode here would reject fsync after
+        // tools like git index-pack mark the just-written file 0444
+        // before flushing the buffered data to disk — and that's a
+        // routine git pattern, not a permission violation.
+        let _ = pid;
 
         let content_id = {
             let nodes = self.nodes.lock().unwrap();
             let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-
-            if let Some(user) = &user {
-                if !self.allowed_for_user(node, user, false, true, false) {
-                    return Err(FsError::AccessDenied);
-                }
-            }
 
             match &node.kind {
                 NodeKind::File { streams } => streams
