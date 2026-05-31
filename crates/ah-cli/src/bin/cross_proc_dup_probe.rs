@@ -387,10 +387,9 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
     // announce in the daemon's cross-process handle table.
     let resume_result = unsafe { ResumeThread(pi2.hThread) };
     if resume_result == u32::MAX {
-        eprintln!(
-            "ResumeThread(child main thread) failed: GLE={}",
-            unsafe { GetLastError() }
-        );
+        eprintln!("ResumeThread(child main thread) failed: GLE={}", unsafe {
+            GetLastError()
+        });
         unsafe {
             windows_sys::Win32::System::Threading::TerminateProcess(pi2.hProcess, 1);
             CloseHandle(pi2.hThread);

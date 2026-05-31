@@ -3583,7 +3583,8 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                         // to_string_lossy + into_bytes).
                                         let s = std::str::from_utf8(&ann_req.original_path)
                                             .unwrap_or("");
-                                        let _ = OsStringExt::from_wide as fn(&[u16]) -> std::ffi::OsString;
+                                        let _ = OsStringExt::from_wide
+                                            as fn(&[u16]) -> std::ffi::OsString;
                                         (std::ffi::OsString::from(s), ann_req.kind)
                                     } else {
                                         daemon_guard
