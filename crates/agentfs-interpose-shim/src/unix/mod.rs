@@ -3612,6 +3612,87 @@ mod interpose {
         }
     }
 
+    /// Interposed `fopen64` — _FILE_OFFSET_BITS=64 variant of fopen.
+    /// nixpkgs git imports `fopen64@GLIBC_2.2.5`; without this hook
+    /// every `fopen` call from git bypasses the shim and reads/writes
+    /// the workspace lower_dir directly, missing daemon-managed
+    /// upper-layer state.
+    stackable_hooks::hook! {
+        unsafe fn fopen64(filename: *const c_char, mode: *const c_char) -> *mut libc::FILE => my_fopen64 {
+            if filename.is_null() || mode.is_null() {
+                unsafe { set_errno(libc::EINVAL) };
+                return std::ptr::null_mut();
+            }
+            let mode_cstr = unsafe { CStr::from_ptr(mode) };
+            let mode_str = mode_cstr.to_string_lossy();
+            let Some(flags) = fopen_mode_to_open_flags(&mode_str) else {
+                unsafe { set_errno(libc::EINVAL) };
+                return std::ptr::null_mut();
+            };
+            log_message(&format!(
+                "interposing fopen64({}, {:?}) -> open flags {:#x}",
+                unsafe { CStr::from_ptr(filename) }.to_string_lossy(),
+                mode_str,
+                flags
+            ));
+            let fd = unsafe {
+                do_open_via_daemon(filename, flags, 0o666, || {
+                    libc::open(filename, flags, 0o666)
+                })
+            };
+            if fd < 0 {
+                return std::ptr::null_mut();
+            }
+            let fp = unsafe { libc::fdopen(fd, mode) };
+            if fp.is_null() {
+                let saved = unsafe { *libc::__errno_location() };
+                unsafe { libc::close(fd) };
+                unsafe { set_errno(saved) };
+            }
+            fp
+        }
+    }
+
+    /// Interposed `freopen64` — _FILE_OFFSET_BITS=64 variant of freopen.
+    stackable_hooks::hook! {
+        unsafe fn freopen64(filename: *const c_char, mode: *const c_char, stream: *mut libc::FILE) -> *mut libc::FILE => my_freopen64 {
+            if filename.is_null() || mode.is_null() || stream.is_null() {
+                unsafe { set_errno(libc::EINVAL) };
+                return std::ptr::null_mut();
+            }
+            let mode_cstr = unsafe { CStr::from_ptr(mode) };
+            let mode_str = mode_cstr.to_string_lossy();
+            let Some(flags) = fopen_mode_to_open_flags(&mode_str) else {
+                unsafe { set_errno(libc::EINVAL) };
+                return std::ptr::null_mut();
+            };
+            log_message(&format!(
+                "interposing freopen64({}, {:?})",
+                unsafe { CStr::from_ptr(filename) }.to_string_lossy(),
+                mode_str
+            ));
+            let fd = unsafe {
+                do_open_via_daemon(filename, flags, 0o666, || {
+                    libc::open(filename, flags, 0o666)
+                })
+            };
+            if fd < 0 {
+                return std::ptr::null_mut();
+            }
+            let proc_path = format!("/dev/fd/{}\0", fd);
+            let proc_cstr = unsafe { CStr::from_bytes_with_nul_unchecked(proc_path.as_bytes()) };
+            let fp = unsafe { libc::freopen(proc_cstr.as_ptr(), mode, stream) };
+            if fp.is_null() {
+                let saved = unsafe { *libc::__errno_location() };
+                unsafe { libc::close(fd) };
+                unsafe { set_errno(saved) };
+            } else {
+                unsafe { libc::close(fd) };
+            }
+            fp
+        }
+    }
+
     /// Heap-allocated wrapper for a daemon-managed directory handle.
     ///
     /// Prior to this change, `opendir()` cast the FsCore handle ID
@@ -4914,6 +4995,264 @@ mod interpose {
         }
     }
 
+    // ---- _FILE_OFFSET_BITS=64 stat variants ----
+    //
+    // Apps compiled with `-D_FILE_OFFSET_BITS=64` (most modern C code,
+    // including nixpkgs `git` and friends) import `stat64`/`lstat64`/
+    // `fstat64`/`fstatat64` from glibc instead of the plain symbols.
+    // LD_PRELOAD only intercepts the exact symbol the caller imports,
+    // so without these hooks every stat from git/etc. goes straight to
+    // the kernel and reads the workspace lower_dir directly — bypassing
+    // the daemon's VFS and the backstore upper layer. The downstream
+    // symptom in bench-nim was git init "succeeding" but ls showing
+    // `.git/config` as `-?????????` because lstat couldn't find it on
+    // the workspace, and git itself bailing out with `invalid config
+    // file` for the same reason on its next stat-based read.
+    //
+    // On x86_64 Linux `libc::stat` and `libc::stat64` are layout-
+    // identical (both 144 bytes, same field order) because there's no
+    // separate 32-bit stat — the kernel always emits the 64-bit form.
+    // So the *64 hooks just reinterpret the buffer pointer and call
+    // through to the existing send_*_request helpers.
+
+    /// Interposed stat64 — _FILE_OFFSET_BITS=64 variant of stat.
+    stackable_hooks::hook! {
+        unsafe fn stat64(path: *const c_char, buf: *mut libc::stat64) -> c_int => my_stat64 {
+            if path.is_null() || buf.is_null() {
+                return -1;
+            }
+            let c_path = unsafe { CStr::from_ptr(path) };
+            log_message(&format!("interposing stat64({})", c_path.to_string_lossy()));
+            match send_stat_request_typed(c_path) {
+                Ok(stat_data) => {
+                    let libc_stat = stat_data_to_libc_stat(&stat_data, None);
+                    // SAFETY: libc::stat and libc::stat64 are layout-identical
+                    // on x86_64 Linux (same size, same field order).
+                    unsafe { *(buf as *mut libc::stat) = libc_stat };
+                    0
+                }
+                Err(InterposeError::DaemonError(err)) => {
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+                Err(InterposeError::InheritedFd(_)) => {
+                    unsafe { set_errno(libc::EIO) };
+                    -1
+                }
+                Err(InterposeError::ConnectionFailed(_)) => {
+                    unsafe { set_errno(libc::EIO) };
+                    -1
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    stackable_hooks::call_next!(path, buf)
+                }
+            }
+        }
+    }
+
+    /// Interposed lstat64 — _FILE_OFFSET_BITS=64 variant of lstat.
+    stackable_hooks::hook! {
+        unsafe fn lstat64(path: *const c_char, buf: *mut libc::stat64) -> c_int => my_lstat64 {
+            if path.is_null() || buf.is_null() {
+                return -1;
+            }
+            let c_path = unsafe { CStr::from_ptr(path) };
+            log_message(&format!("interposing lstat64({})", c_path.to_string_lossy()));
+            match send_lstat_request_typed(c_path) {
+                Ok(stat_data) => {
+                    let libc_stat = stat_data_to_libc_stat(&stat_data, None);
+                    unsafe { *(buf as *mut libc::stat) = libc_stat };
+                    0
+                }
+                Err(InterposeError::DaemonError(err)) => {
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+                Err(InterposeError::InheritedFd(_)) => {
+                    unsafe { set_errno(libc::EIO) };
+                    -1
+                }
+                Err(InterposeError::ConnectionFailed(_)) => {
+                    unsafe { set_errno(libc::EIO) };
+                    -1
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    stackable_hooks::call_next!(path, buf)
+                }
+            }
+        }
+    }
+
+    /// Interposed fstat64 — _FILE_OFFSET_BITS=64 variant of fstat.
+    stackable_hooks::hook! {
+        unsafe fn fstat64(fd: c_int, buf: *mut libc::stat64) -> c_int => my_fstat64 {
+            if buf.is_null() {
+                return -1;
+            }
+            log_message(&format!("interposing fstat64({})", fd));
+            match send_fstat_request_typed(fd) {
+                Ok(stat_data) => {
+                    let real_size = {
+                        let mut real_st: libc::stat64 = unsafe { std::mem::zeroed() };
+                        if stackable_hooks::call_next!(fd, &mut real_st as *mut _) == 0 {
+                            real_st.st_size as u64
+                        } else {
+                            stat_data.st_size
+                        }
+                    };
+                    let libc_stat = stat_data_to_libc_stat(&stat_data, Some(real_size));
+                    unsafe { *(buf as *mut libc::stat) = libc_stat };
+                    0
+                }
+                Err(InterposeError::DaemonError(err)) => {
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+                Err(InterposeError::InheritedFd(_)) => {
+                    stackable_hooks::call_next!(fd, buf)
+                }
+                Err(InterposeError::ConnectionFailed(_)) => {
+                    unsafe { set_errno(libc::EIO) };
+                    -1
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    stackable_hooks::call_next!(fd, buf)
+                }
+            }
+        }
+    }
+
+    /// Interposed fstatat64 — _FILE_OFFSET_BITS=64 variant of fstatat.
+    stackable_hooks::hook! {
+        unsafe fn fstatat64(dirfd: c_int, path: *const c_char, buf: *mut libc::stat64, flags: c_int) -> c_int => my_fstatat64 {
+            if path.is_null() || buf.is_null() {
+                return -1;
+            }
+            let c_path = unsafe { CStr::from_ptr(path) };
+            log_message(&format!("interposing fstatat64({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
+            match send_fstatat_request(dirfd, c_path, flags) {
+                Ok(stat_data) => {
+                    let libc_stat = stat_data_to_libc_stat(&stat_data, None);
+                    unsafe { *(buf as *mut libc::stat) = libc_stat };
+                    0
+                }
+                Err(err) => {
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+            }
+        }
+    }
+
+    /// Interposed __xstat — older glibc ABI helper.
+    /// glibc <2.33 routed `stat()` through `__xstat(version, path, buf)`
+    /// and the linker resolved app-level `stat` to a static inline that
+    /// called `__xstat`. Newer glibc emits a direct `stat`/`stat64`
+    /// import, but binaries built against the older interface still
+    /// import `__xstat`. The version arg disambiguates struct layouts;
+    /// _STAT_VER on x86_64 Linux is 1 for `struct stat` (same layout as
+    /// stat64 on this arch).
+    stackable_hooks::hook! {
+        unsafe fn __xstat(version: c_int, path: *const c_char, buf: *mut libc::stat) -> c_int => my___xstat {
+            let _ = version;
+            if path.is_null() || buf.is_null() {
+                return -1;
+            }
+            let c_path = unsafe { CStr::from_ptr(path) };
+            log_message(&format!("interposing __xstat({}, {})", version, c_path.to_string_lossy()));
+            match send_stat_request_typed(c_path) {
+                Ok(stat_data) => {
+                    unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
+                    0
+                }
+                Err(InterposeError::DaemonError(err)) => {
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+                Err(_) => {
+                    unsafe { set_errno(libc::EIO) };
+                    -1
+                }
+            }
+        }
+    }
+
+    /// Interposed __lxstat — older glibc ABI helper for lstat.
+    stackable_hooks::hook! {
+        unsafe fn __lxstat(version: c_int, path: *const c_char, buf: *mut libc::stat) -> c_int => my___lxstat {
+            let _ = version;
+            if path.is_null() || buf.is_null() {
+                return -1;
+            }
+            let c_path = unsafe { CStr::from_ptr(path) };
+            log_message(&format!("interposing __lxstat({}, {})", version, c_path.to_string_lossy()));
+            match send_lstat_request_typed(c_path) {
+                Ok(stat_data) => {
+                    unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
+                    0
+                }
+                Err(InterposeError::DaemonError(err)) => {
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+                Err(_) => {
+                    unsafe { set_errno(libc::EIO) };
+                    -1
+                }
+            }
+        }
+    }
+
+    /// Interposed __fxstat — older glibc ABI helper for fstat.
+    stackable_hooks::hook! {
+        unsafe fn __fxstat(version: c_int, fd: c_int, buf: *mut libc::stat) -> c_int => my___fxstat {
+            let _ = version;
+            if buf.is_null() {
+                return -1;
+            }
+            log_message(&format!("interposing __fxstat({}, {})", version, fd));
+            match send_fstat_request_typed(fd) {
+                Ok(stat_data) => {
+                    unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
+                    0
+                }
+                Err(InterposeError::InheritedFd(_)) => {
+                    stackable_hooks::call_next!(version, fd, buf)
+                }
+                Err(InterposeError::DaemonError(err)) => {
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+                Err(_) => {
+                    unsafe { set_errno(libc::EIO) };
+                    -1
+                }
+            }
+        }
+    }
+
+    /// Interposed __fxstatat — older glibc ABI helper for fstatat.
+    stackable_hooks::hook! {
+        unsafe fn __fxstatat(version: c_int, dirfd: c_int, path: *const c_char, buf: *mut libc::stat, flags: c_int) -> c_int => my___fxstatat {
+            let _ = version;
+            if path.is_null() || buf.is_null() {
+                return -1;
+            }
+            let c_path = unsafe { CStr::from_ptr(path) };
+            log_message(&format!("interposing __fxstatat({}, {}, {}, {:#x})", version, dirfd, c_path.to_string_lossy(), flags));
+            match send_fstatat_request(dirfd, c_path, flags) {
+                Ok(stat_data) => {
+                    unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
+                    0
+                }
+                Err(err) => {
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+            }
+        }
+    }
+
     /// Interposed statfs function
     ///
     /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
@@ -5999,6 +6338,16 @@ mod interpose {
     }
 
     /// Interposed unlink function
+    ///
+    /// After the daemon-side unlink succeeds we also call through to the
+    /// native unlink. Symmetric with mkdir/rename which already do the
+    /// same: in interpose+HostFs mode the file may have been written
+    /// through to the workspace lower_dir (via fd_open's create branch),
+    /// and the daemon's `remove_interpose_upper_file` only looks at the
+    /// backstore root. Without the call_next!, lockfiles like
+    /// `.git/config.lock` and `.git/shallow.lock` persist on disk forever
+    /// — every subsequent `open(O_CREAT|O_EXCL)` hits EEXIST and the
+    /// caller (git's lockfile.c) treats the operation as fatal.
     stackable_hooks::hook! {
         unsafe fn unlink(path: *const c_char) -> c_int => my_unlink {
             if path.is_null() {
@@ -6010,6 +6359,11 @@ mod interpose {
 
             match send_unlink_request(c_path) {
                 Ok(()) => {
+                    // Also remove from workspace lower_dir to keep the
+                    // kernel's view aligned with the daemon's VFS.
+                    let saved_errno = unsafe { get_errno() };
+                    stackable_hooks::call_next!(path);
+                    unsafe { set_errno(saved_errno) };
                     log_message("unlink succeeded");
                     0 // Success
                 }
@@ -6041,6 +6395,13 @@ mod interpose {
 
             match send_unlinkat_request(dirfd, c_path, flags) {
                 Ok(()) => {
+                    // Symmetric with mkdir/rename hooks: also remove from
+                    // workspace lower_dir so the kernel's view stays
+                    // aligned with the daemon's VFS. See unlink() above
+                    // for the full rationale (lockfile leftovers).
+                    let saved_errno = unsafe { get_errno() };
+                    stackable_hooks::call_next!(dirfd, path, flags);
+                    unsafe { set_errno(saved_errno) };
                     log_message("unlinkat succeeded");
                     0 // Success
                 }
