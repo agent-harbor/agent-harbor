@@ -862,4 +862,124 @@ mod tests {
         daemon.kill()?;
         Ok(())
     }
+
+    /// Regression test: daemon must handle Request::Unlinkat/Mkdirat/Renameat
+    /// rather than falling through to the catch-all "unsupported request (lib)"
+    /// branch. Before the fix, `rm`/`mkdir -p`/`mv` under the interpose shim
+    /// silently failed with EOPNOTSUPP because the shim emits the `at`
+    /// variants for AT_FDCWD calls and the daemon only knew the plain ones.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_daemon_handles_at_variants() -> Result<(), Box<dyn std::error::Error>> {
+        use agentfs_client::{AgentFsClient, ClientConfig};
+
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("agentfs.sock");
+
+        let daemon_path = find_daemon_path();
+        let mut daemon = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("InMemory")
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Wait for the socket file to appear.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !socket_path.exists() {
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "daemon did not create socket at {} within 5s",
+                    socket_path.display()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let client_config = ClientConfig::builder("at-variants-test", "1.0.0")
+            .feature("fs-ops")
+            .read_timeout(Duration::from_secs(5))
+            .write_timeout(Duration::from_secs(5))
+            .build()
+            .expect("build client config");
+        let mut client =
+            AgentFsClient::connect(&socket_path, &client_config).expect("connect to daemon");
+
+        // Verify each `at` variant is handled. We don't care whether the
+        // operation succeeds against the InMemory backstore — we just need
+        // the response variant to be the matching positive variant or a
+        // typed Error (with an errno), NOT the catch-all "unsupported
+        // request (lib)" error that the missing match arm produced before
+        // the fix.
+        let assert_handled = |resp: &Response, op: &str| {
+            if let Response::Error(err) = resp {
+                let message = String::from_utf8_lossy(&err.error);
+                assert!(
+                    !message.contains("unsupported request"),
+                    "{op} returned 'unsupported request' — daemon match arm is missing: {message}"
+                );
+            }
+        };
+
+        // 1. mkdirat: create /at-test (absolute path).
+        let resp = client
+            .send_request(Request::mkdirat("/at-test".to_string(), 0o755))
+            .expect("send mkdirat");
+        assert_handled(&resp, "mkdirat");
+        assert!(
+            matches!(resp, Response::Mkdirat(_) | Response::Error(_)),
+            "unexpected mkdirat response: {:?}",
+            resp
+        );
+
+        // 2. renameat: rename a path. Either succeeds (if InMemory has it)
+        // or returns a typed error — but must not be "unsupported request".
+        let resp = client
+            .send_request(Request::renameat(
+                "/at-test".to_string(),
+                "/at-test-renamed".to_string(),
+            ))
+            .expect("send renameat");
+        assert_handled(&resp, "renameat");
+        assert!(
+            matches!(resp, Response::Renameat(_) | Response::Error(_)),
+            "unexpected renameat response: {:?}",
+            resp
+        );
+
+        // 3. unlinkat without AT_REMOVEDIR routes through unlink.
+        let resp = client
+            .send_request(Request::unlinkat("/at-test-file".to_string(), 0))
+            .expect("send unlinkat(file)");
+        assert_handled(&resp, "unlinkat(file)");
+        assert!(
+            matches!(resp, Response::Unlinkat(_) | Response::Error(_)),
+            "unexpected unlinkat(file) response: {:?}",
+            resp
+        );
+
+        // 4. unlinkat with AT_REMOVEDIR routes through rmdir. Use the
+        // Linux constant — macOS has 0x80 but this test only compiles on
+        // unix; daemon code switches on the same target_os boundary.
+        #[cfg(target_os = "linux")]
+        let at_removedir: u32 = 0x200;
+        #[cfg(target_os = "macos")]
+        let at_removedir: u32 = 0x80;
+        let resp = client
+            .send_request(Request::unlinkat(
+                "/at-test-renamed".to_string(),
+                at_removedir,
+            ))
+            .expect("send unlinkat(dir)");
+        assert_handled(&resp, "unlinkat(dir)");
+        assert!(
+            matches!(resp, Response::Unlinkat(_) | Response::Error(_)),
+            "unexpected unlinkat(dir) response: {:?}",
+            resp
+        );
+
+        drop(client);
+        daemon.kill()?;
+        Ok(())
+    }
 }

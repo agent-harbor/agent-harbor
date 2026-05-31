@@ -402,6 +402,7 @@ dependencies = [
 name = "agentfs-daemon-backstore-integration"
 version = "0.2.0"
 dependencies = [
+ "agentfs-client",
  "agentfs-core",
  "agentfs-daemon",
  "agentfs-e2e-tests",

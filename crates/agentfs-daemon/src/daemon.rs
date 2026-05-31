@@ -3410,6 +3410,38 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                     }
                                 }
                             }
+                            Request::Unlinkat((_version, unlinkat_req)) => {
+                                // Shim resolved AT_FDCWD/dirfd into an absolute path.
+                                // AT_REMOVEDIR (0x200 on Linux, 0x80 on macOS) means rmdir.
+                                #[cfg(target_os = "linux")]
+                                const AT_REMOVEDIR_BIT: u32 = 0x200;
+                                #[cfg(target_os = "macos")]
+                                const AT_REMOVEDIR_BIT: u32 = 0x80;
+                                let pid = get_client_pid_helper(&daemon, client_pid);
+                                let path = String::from_utf8_lossy(&unlinkat_req.path).to_string();
+                                let result = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    if unlinkat_req.flags & AT_REMOVEDIR_BIT != 0 {
+                                        core.rmdir(&pid, path.as_ref())
+                                    } else {
+                                        core.unlink(&pid, path.as_ref())
+                                    }
+                                };
+                                match result {
+                                    Ok(()) => {
+                                        let response = Response::unlinkat();
+                                        send_response(&mut stream, &response);
+                                    }
+                                    Err(e) => {
+                                        let response = Response::error(
+                                            format!("unlinkat failed: {}", e),
+                                            Some(fs_error_to_errno(&e)),
+                                        );
+                                        send_response(&mut stream, &response);
+                                    }
+                                }
+                            }
                             Request::Remove((_version, remove_req)) => {
                                 let pid = get_client_pid_helper(&daemon, client_pid);
                                 let path = String::from_utf8_lossy(&remove_req.path).to_string();
@@ -3477,6 +3509,28 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                     Err(e) => {
                                         let response = Response::error(
                                             format!("mkdir failed: {}", e),
+                                            Some(fs_error_to_errno(&e)),
+                                        );
+                                        send_response(&mut stream, &response);
+                                    }
+                                }
+                            }
+                            Request::Mkdirat((_version, mkdirat_req)) => {
+                                // Shim resolved AT_FDCWD/dirfd into an absolute path.
+                                let pid = get_client_pid_helper(&daemon, client_pid);
+                                let path = String::from_utf8_lossy(&mkdirat_req.path).to_string();
+                                match daemon.lock().unwrap().core.lock().unwrap().mkdir(
+                                    &pid,
+                                    path.as_ref(),
+                                    mkdirat_req.mode,
+                                ) {
+                                    Ok(()) => {
+                                        let response = Response::mkdirat();
+                                        send_response(&mut stream, &response);
+                                    }
+                                    Err(e) => {
+                                        let response = Response::error(
+                                            format!("mkdirat failed: {}", e),
                                             Some(fs_error_to_errno(&e)),
                                         );
                                         send_response(&mut stream, &response);
@@ -3752,6 +3806,48 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                     Err(e) => {
                                         let response = Response::error(
                                             format!("rename failed: {}", e),
+                                            Some(fs_error_to_errno(&e)),
+                                        );
+                                        send_response(&mut stream, &response);
+                                    }
+                                }
+                            }
+                            Request::Renameat((_version, renameat_req)) => {
+                                // Shim resolved AT_FDCWD/dirfd into absolute paths for both.
+                                let pid = get_client_pid_helper(&daemon, client_pid);
+                                let old_path =
+                                    String::from_utf8_lossy(&renameat_req.old_path).to_string();
+                                let new_path =
+                                    String::from_utf8_lossy(&renameat_req.new_path).to_string();
+                                let reject_dot = |p: &str| -> bool {
+                                    let trimmed = p.trim_end_matches('/');
+                                    if let Some(last_sep) = trimmed.rfind('/') {
+                                        let last = &trimmed[last_sep + 1..];
+                                        last == "." || last == ".."
+                                    } else {
+                                        trimmed == "." || trimmed == ".."
+                                    }
+                                };
+                                if reject_dot(&old_path) || reject_dot(&new_path) {
+                                    let response = Response::error(
+                                        "renameat failed: Invalid argument".to_string(),
+                                        Some(posix_errno::EINVAL),
+                                    );
+                                    send_response(&mut stream, &response);
+                                    break 'dispatch;
+                                }
+                                match daemon.lock().unwrap().core.lock().unwrap().rename(
+                                    &pid,
+                                    old_path.as_ref(),
+                                    new_path.as_ref(),
+                                ) {
+                                    Ok(()) => {
+                                        let response = Response::renameat();
+                                        send_response(&mut stream, &response);
+                                    }
+                                    Err(e) => {
+                                        let response = Response::error(
+                                            format!("renameat failed: {}", e),
                                             Some(fs_error_to_errno(&e)),
                                         );
                                         send_response(&mut stream, &response);
