@@ -253,6 +253,7 @@ impl MockServerDependencies {
             }
         };
 
+        let channel_router = crate::dependencies::build_initial_channel_router(&config);
         let state = AppState {
             db,
             config,
@@ -284,6 +285,7 @@ impl MockServerDependencies {
                 crate::state::ManagerThinkingAssistantStore::new(),
             ),
             hosted_platform: Arc::new(crate::state::HostedPlatformStore::new()),
+            channel_router,
         };
 
         Ok(Self {
@@ -1468,6 +1470,7 @@ impl RealAgentDependencies {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = AcpBridgeSessionStore::new(working_dir);
 
+        let channel_router = crate::dependencies::build_initial_channel_router(&config);
         let state = AppState {
             db,
             config,
@@ -1499,6 +1502,7 @@ impl RealAgentDependencies {
                 crate::state::ManagerThinkingAssistantStore::new(),
             ),
             hosted_platform: Arc::new(crate::state::HostedPlatformStore::new()),
+            channel_router,
         };
 
         Ok(Self {

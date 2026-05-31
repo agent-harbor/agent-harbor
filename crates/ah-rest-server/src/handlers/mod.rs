@@ -18,6 +18,7 @@ pub mod hosted_platform;
 pub mod manager_agent;
 pub mod manager_channels;
 pub mod manager_thinking;
+pub mod messages;
 pub mod metrics;
 pub mod milestones;
 pub mod onboard;

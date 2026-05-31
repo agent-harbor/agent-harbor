@@ -67,6 +67,27 @@ impl ChannelRegistry {
     }
 }
 
+impl ChannelRegistration {
+    /// Agent identifier (e.g. `"claude"`, `"codex"`, `"mock-agent"`) that the
+    /// inbound chat dispatcher should spawn when this channel receives a
+    /// message.  Returns `None` when the channel registration didn't pin an
+    /// agent — the dispatcher then falls back to its global default.
+    pub fn agent(&self) -> Option<&str> {
+        self.config.get("agent").map(String::as_str)
+    }
+
+    /// Workspace path the dispatcher should run the agent in.  Returns
+    /// `None` to defer to the server's default.
+    pub fn workspace(&self) -> Option<&str> {
+        self.config.get("workspace").map(String::as_str)
+    }
+
+    /// Model override passed to the agent at spawn time.
+    pub fn model(&self) -> Option<&str> {
+        self.config.get("model").map(String::as_str)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

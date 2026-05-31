@@ -298,6 +298,9 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Commands::Messages(ref args) => {
+            ah_cli::messages::run(args, &config_result.config, cli.json).await
+        }
         Commands::Milestone(ref args) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {

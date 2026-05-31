@@ -11,6 +11,8 @@ use crate::{
     models::{DatabaseSessionStore, SessionStore},
     state::AppState,
 };
+use ah_core::channel_registry::ChannelRegistry;
+use ah_core::communication::ChannelRouter;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_local_db::Database;
 use anyhow::Result;
@@ -203,6 +205,7 @@ impl DefaultServerDependencies {
         // this can be constructed from configuration.
         let agent_catalog = Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog());
         let agentfs_snapshots = Arc::new(AgentFsSnapshotService::for_config(&config)?);
+        let channel_router = build_initial_channel_router(&config);
 
         let state = AppState {
             db,
@@ -233,6 +236,7 @@ impl DefaultServerDependencies {
                 crate::state::ManagerThinkingAssistantStore::new(),
             ),
             hosted_platform: Arc::new(crate::state::HostedPlatformStore::new()),
+            channel_router,
         };
 
         Ok(Self {
@@ -257,6 +261,24 @@ impl DefaultServerDependencies {
     pub fn into_state_with_abort_handles(self) -> (AppState, Vec<tokio::task::AbortHandle>) {
         (self.state, self.executor_abort_handle.into_iter().collect())
     }
+}
+
+/// Build the shared `ChannelRouter` for the workspace at server startup.
+///
+/// Loads `.ah/channels.toml` from the configured `workspace_root` (or cwd
+/// fallback) and constructs the router via
+/// [`ChannelRouter::from_registry`].  An empty registry yields a router
+/// with only the built-in `CliChannel`.
+///
+/// In multi-tenant deployments only the SingleUser registry is used here;
+/// per-tenant channel routing is a follow-up.
+pub(crate) fn build_initial_channel_router(config: &ServerConfig) -> Arc<ChannelRouter> {
+    let workspace_root = config
+        .workspace_root
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let registry = ChannelRegistry::load(&workspace_root);
+    Arc::new(ChannelRouter::from_registry(&registry))
 }
 
 #[cfg(test)]

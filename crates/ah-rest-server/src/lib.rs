@@ -14,6 +14,7 @@ pub mod agentfs_snapshots;
 pub mod ahr_events;
 pub mod auth;
 pub mod auto_snapshot;
+pub mod channel_inbound;
 pub mod config;
 pub mod conversation_export;
 pub mod dependencies;

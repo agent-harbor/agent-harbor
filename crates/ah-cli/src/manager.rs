@@ -60,6 +60,21 @@ pub enum ManagerCommands {
         /// To address (for email)
         #[arg(long)]
         to: Option<String>,
+
+        /// Agent identifier the chat dispatcher should spawn for inbound messages
+        /// (e.g. `claude`, `codex`, `mock-agent`).  When omitted, the dispatcher
+        /// uses the server's default agent.
+        #[arg(long)]
+        agent: Option<String>,
+
+        /// Workspace path the agent should run in.  Defaults to the server's
+        /// workspace root.
+        #[arg(long)]
+        workspace: Option<String>,
+
+        /// Model override passed to the agent at spawn time.
+        #[arg(long)]
+        model: Option<String>,
     },
     /// List registered communication channels
     Channels(ManagerChannelsArgs),
@@ -514,6 +529,9 @@ pub async fn run(
             smtp_host,
             from,
             to,
+            agent,
+            workspace,
+            model,
         } => {
             let mut config = HashMap::new();
             if let Some(url) = webhook_url {
@@ -533,6 +551,15 @@ pub async fn run(
             }
             if let Some(addr) = to {
                 config.insert("to".to_string(), addr.clone());
+            }
+            if let Some(value) = agent {
+                config.insert("agent".to_string(), value.clone());
+            }
+            if let Some(value) = workspace {
+                config.insert("workspace".to_string(), value.clone());
+            }
+            if let Some(value) = model {
+                config.insert("model".to_string(), value.clone());
             }
 
             let mut registry = ChannelRegistry::load(workspace_root);

@@ -65,6 +65,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
             ah_rest_server::state::ManagerThinkingAssistantStore::new(),
         ),
         hosted_platform: Arc::new(ah_rest_server::state::HostedPlatformStore::new()),
+        channel_router: Arc::new(ah_core::communication::ChannelRouter::cli_only()),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

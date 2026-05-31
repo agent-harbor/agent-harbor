@@ -18,10 +18,11 @@ use axum::extract::{Path, State};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
 use utoipa::ToSchema;
 
 use ah_core::channel_registry::ChannelRegistry;
-use ah_core::communication::{ChannelMessage, ChannelRouter, MessageId, Urgency};
+use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 
 // =============================================================================
 // Response / request types
@@ -380,7 +381,9 @@ pub async fn test_channel(
         return Err(channel_not_found(&id));
     }
 
-    let router = ChannelRouter::from_registry(&registry);
+    // Use the shared startup-built router. Channels added via REST after the
+    // server started won't appear here until restart (hot-swap is a follow-up).
+    let router = Arc::clone(&state.channel_router);
 
     let message = ChannelMessage {
         id: MessageId::new(),

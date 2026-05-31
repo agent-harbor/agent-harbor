@@ -45,6 +45,11 @@ pub struct Server {
     config: ServerConfig,
     app: Router,
     acp_gateway: Option<AcpGateway>,
+    /// Optional inbound-chat dispatcher.  Constructed in [`Server::with_state`]
+    /// when the workspace registry has at least one channel registration,
+    /// and run as a third background task by [`BoundServer::serve`].  May
+    /// be replaced with a test handler via [`Server::with_chat_handler`].
+    chat_dispatcher: Option<crate::channel_inbound::ChannelInboundDispatcher>,
 }
 
 /// A server that has been bound to a socket but not yet started serving.
@@ -74,6 +79,7 @@ pub struct BoundServer {
     listener: TcpListener,
     app: Router,
     acp_gateway: Option<AcpGateway>,
+    chat_dispatcher: Option<crate::channel_inbound::ChannelInboundDispatcher>,
 }
 
 impl Server {
@@ -87,12 +93,31 @@ impl Server {
     pub async fn with_state(config: ServerConfig, state: AppState) -> ServerResult<Self> {
         validate_security_config(&config)?;
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
+        let chat_dispatcher = build_default_chat_dispatcher(&config, &state);
         let app = Self::build_app(state, &config);
         Ok(Self {
             config: config.clone(),
             app,
             acp_gateway: config.acp.enabled.then_some(acp_gateway),
+            chat_dispatcher,
         })
+    }
+
+    /// Replace the inbound-chat dispatcher's [`MessageHandler`] with a
+    /// custom one (production deployments use the default `AckHandler`;
+    /// integration tests inject a scripted handler).
+    ///
+    /// Has no effect when there are no channel registrations (no
+    /// dispatcher was constructed).
+    pub fn with_chat_handler(
+        mut self,
+        handler: std::sync::Arc<dyn crate::channel_inbound::MessageHandler>,
+    ) -> Self {
+        if let Some(existing) = self.chat_dispatcher.take() {
+            let rebuilt = existing.replace_handler(handler);
+            self.chat_dispatcher = Some(rebuilt);
+        }
+        self
     }
 
     /// Build the Axum application with routes and middleware
@@ -731,6 +756,8 @@ impl Server {
                 "/manager/channels/:id/test",
                 post(handlers::manager_channels::test_channel),
             )
+            // Channel message history (Telegram-chat dispatcher backing)
+            .route("/messages", get(handlers::messages::list_messages))
             .route(
                 "/manager/notifications",
                 post(handlers::sdk::send_notification),
@@ -934,6 +961,7 @@ impl Server {
             listener,
             app: self.app,
             acp_gateway: self.acp_gateway,
+            chat_dispatcher: self.chat_dispatcher,
         })
     }
 
@@ -1018,6 +1046,21 @@ impl BoundServer {
 
         let rest_server = axum::serve(self.listener, self.app);
 
+        // The chat dispatcher's run-loop completes when no inbound-capable
+        // channels are subscribed; treat it as a long-running task that
+        // joins alongside the REST server and ACP gateway.
+        let chat_future: std::pin::Pin<
+            Box<dyn std::future::Future<Output = ServerResult<()>> + Send>,
+        > = match self.chat_dispatcher {
+            Some(dispatcher) => Box::pin(async move {
+                dispatcher
+                    .run()
+                    .await
+                    .map_err(|e| ServerError::Internal(format!("chat dispatcher: {e}")))
+            }),
+            None => Box::pin(async { Ok(()) }),
+        };
+
         if let Some(acp_gateway) = self.acp_gateway {
             tokio::try_join!(
                 async move {
@@ -1026,15 +1069,51 @@ impl BoundServer {
                         .map_err(|err| ServerError::Internal(format!("REST server error: {err}")))
                 },
                 async move { acp_gateway.run().await.map_err(ServerError::from) },
+                chat_future,
             )?;
         } else {
-            rest_server
-                .await
-                .map_err(|err| ServerError::Internal(format!("REST server error: {err}")))?;
+            tokio::try_join!(
+                async move {
+                    rest_server
+                        .await
+                        .map_err(|err| ServerError::Internal(format!("REST server error: {err}")))
+                },
+                chat_future,
+            )?;
         }
 
         Ok(())
     }
+}
+
+/// Build a default [`ChannelInboundDispatcher`] from app state.
+///
+/// Returns `None` when there are no channel registrations in the
+/// configured workspace's `.ah/channels.toml`.  Defaults to the
+/// bundled [`AckHandler`] which acknowledges every inbound message
+/// with a canned reply.
+fn build_default_chat_dispatcher(
+    config: &ServerConfig,
+    state: &AppState,
+) -> Option<crate::channel_inbound::ChannelInboundDispatcher> {
+    use crate::channel_inbound::{AckHandler, dispatcher_from_state};
+    use ah_core::channel_registry::ChannelRegistry;
+    use ah_local_db::TenantContext;
+    use std::path::PathBuf;
+
+    let workspace_root = config
+        .workspace_root
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let registry = ChannelRegistry::load(&workspace_root);
+
+    dispatcher_from_state(
+        state.db.clone(),
+        state.channel_router.clone(),
+        registry,
+        TenantContext::default(),
+        std::sync::Arc::new(AckHandler),
+    )
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ pub mod health;
 pub mod implement;
 pub mod lint;
 pub mod manager;
+pub mod messages;
 pub mod milestone;
 pub mod onboard;
 pub mod open;
@@ -234,6 +235,8 @@ pub enum Commands {
     Lint(lint::LintArgs),
     /// Manager Agent communication channel commands
     Manager(manager::ManagerArgs),
+    /// Channel message history (Telegram/Slack/email chat tools)
+    Messages(messages::MessagesArgs),
     /// Milestone file management commands
     Milestone(milestone::MilestoneArgs),
     /// Session management commands (export, import, resume)
@@ -423,6 +426,7 @@ impl Cli {
             Commands::Gc(_) => {}
             Commands::Lint(_) => {}
             Commands::Manager(_) => {}
+            Commands::Messages(_) => {}
             Commands::Milestone(_) => {}
             Commands::StartingPoints(_) => {}
             Commands::Session { .. } => {}

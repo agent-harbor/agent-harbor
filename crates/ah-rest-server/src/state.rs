@@ -1644,4 +1644,15 @@ pub struct AppState {
 
     /// Local hosted-platform identity, organization, and MFA readiness state.
     pub hosted_platform: Arc<HostedPlatformStore>,
+
+    /// Shared `ChannelRouter` built from the workspace's `.ah/channels.toml`
+    /// at server startup.  Used by the inbound chat dispatcher to route
+    /// outbound agent replies and by the `manager/channels/:id/test`
+    /// handler instead of rebuilding a router per request.
+    ///
+    /// Currently a single snapshot — mutations to the registry via the
+    /// REST API do **not** rebuild this router; a server restart is
+    /// required for new channel registrations to take effect.  Hot-swap
+    /// is a follow-up.
+    pub channel_router: Arc<ah_core::communication::ChannelRouter>,
 }
