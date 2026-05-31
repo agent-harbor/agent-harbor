@@ -29,6 +29,18 @@ pub enum SelectionStrategy {
     /// Uses cached telemetry data from M6 auto-verification.
     /// Falls back to round-robin when no limit data is available.
     HighestLimit,
+
+    /// Scored-policy selection (see `selection::score_account`): combines
+    /// weekly-pressure (depletion goal), fresh-window bonus, rolling-cap
+    /// risk, failure back-off, and a rotation tie-breaker into a single
+    /// score. Multi-account aware (so callers running N concurrent
+    /// reviewers can round-robin across slots while still respecting the
+    /// per-account concurrency cap). With no telemetry adapter wired for
+    /// an agent the policy degrades to "round-robin + concurrency cap +
+    /// health-probe back-off", strictly stronger than `RoundRobin`.
+    /// Kept side-by-side with `RoundRobin` and `HighestLimit` while we
+    /// collect operational data on which policy to keep.
+    Auto,
 }
 
 /// Credentials-related configuration section

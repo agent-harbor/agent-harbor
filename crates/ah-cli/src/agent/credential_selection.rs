@@ -13,10 +13,11 @@
 //! Strategy 3 (On-the-fly Proxy Switching) is implemented in `llm-api-proxy`.
 
 use ah_credentials::{
-    Account, AccountRegistry, AgentSoftware, CredentialsConfig, RateLimitInfo, SelectionStrategy,
-    advance_and_save, load_rotation_state,
+    Account, AccountCandidate, AccountRegistry, AgentSoftware, CredentialsConfig, PolicyWeights,
+    RateLimitInfo, SelectionStrategy, advance_and_save, load_rotation_state, select_assignments,
 };
 use anyhow::{Context, Result};
+use chrono::Utc;
 use tracing::{debug, info, warn};
 
 /// Result of credential selection.
@@ -41,6 +42,20 @@ pub enum SelectionReason {
     FallbackRoundRobin { index: usize, total: usize },
     /// Fallback to most-recently-used when strategies don't apply.
     MostRecentlyUsed,
+    /// Selected via the scored-policy strategy (`SelectionStrategy::Auto`).
+    /// Surfaces the score relative to the runner-up so the operator can
+    /// see how confident the pick was; `runner_up_score` is `None` when
+    /// the policy was unanimous (single eligible candidate).
+    Policy {
+        score: f64,
+        runner_up_score: Option<f64>,
+    },
+    /// The scored-policy strategy excluded every candidate (back-off,
+    /// concurrency cap, etc.) and we fell back to most-recently-used to
+    /// keep the launcher functional. Surfaced as its own reason so
+    /// operators can distinguish "policy was happy with the choice" from
+    /// "policy gave up and we picked the least-bad option".
+    PolicyFallbackMostRecentlyUsed,
 }
 
 impl std::fmt::Display for SelectionReason {
@@ -57,6 +72,21 @@ impl std::fmt::Display for SelectionReason {
                 write!(f, "fallback round-robin ({}/{})", index + 1, total)
             }
             SelectionReason::MostRecentlyUsed => write!(f, "most recently used"),
+            SelectionReason::Policy {
+                score,
+                runner_up_score,
+            } => match runner_up_score {
+                Some(runner) => {
+                    write!(f, "scored-policy (score {score:.2}, runner-up {runner:.2})")
+                }
+                None => write!(f, "scored-policy (score {score:.2}, sole candidate)"),
+            },
+            SelectionReason::PolicyFallbackMostRecentlyUsed => {
+                write!(
+                    f,
+                    "scored-policy excluded every account; fell back to most-recently-used"
+                )
+            }
         }
     }
 }
@@ -104,9 +134,103 @@ pub async fn select_credential(
                 SelectionStrategy::HighestLimit => {
                     select_highest_limit(config, agent, active_accounts).await
                 }
+                SelectionStrategy::Auto => select_via_policy(config, agent, active_accounts).await,
             }
         }
     }
+}
+
+/// Select an account via the scored-policy strategy
+/// (`SelectionStrategy::Auto`). Wraps `selection::select_assignments` with
+/// `slots_needed=1` and converts the result back into the M9
+/// `SelectedCredential` shape.
+///
+/// `concurrent_sessions` is set to `0` for every candidate because the
+/// per-account concurrent-session count requires daemon visibility that
+/// doesn't yet exist for the single-account `select_credential` path. As
+/// soon as the daemon starts reporting session→account ownership the
+/// caller can populate the real value and the rolling-cap risk term
+/// becomes meaningful.
+async fn select_via_policy(
+    config: &CredentialsConfig,
+    agent: &AgentSoftware,
+    active_accounts: &[Account],
+) -> Result<SelectedCredential> {
+    let weights = PolicyWeights::default();
+    let rotation = load_rotation_state(config)
+        .await
+        .context("Failed to load rotation state for scored-policy selection")?;
+    let candidates: Vec<AccountCandidate> = active_accounts
+        .iter()
+        .map(|account| AccountCandidate {
+            account: account.clone(),
+            concurrent_sessions: 0,
+        })
+        .collect();
+    let now = Utc::now();
+    let assignments = select_assignments(&candidates, 1, &weights, &rotation, agent, now);
+
+    // Re-compute the per-candidate score so we can surface it for
+    // observability. (The pure policy function discards the scores after
+    // assignment; this is cheap and avoids changing its public shape.)
+    let preferred_index = Some(rotation.peek_next_index(agent, candidates.len()));
+    let mut scores: Vec<(String, f64)> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            ah_credentials::score_account(c, &weights, now, preferred_index, idx)
+                .map(|s| (c.account.name.clone(), s))
+        })
+        .collect();
+    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    if let Some(assignment) = assignments.first() {
+        let chosen = active_accounts
+            .iter()
+            .find(|a| a.name == assignment.account_name)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "policy returned unknown account {} not in candidate list",
+                    assignment.account_name
+                )
+            })?;
+        let chosen_score = scores
+            .iter()
+            .find(|(name, _)| name == &chosen.name)
+            .map(|(_, s)| *s)
+            .unwrap_or(0.0);
+        let runner_up_score = scores.iter().find(|(name, _)| name != &chosen.name).map(|(_, s)| *s);
+        info!(
+            account = %chosen.name,
+            agent = %agent.cli_arg(),
+            score = chosen_score,
+            runner_up = ?runner_up_score,
+            "Selected account via scored policy"
+        );
+        return Ok(SelectedCredential {
+            account: chosen,
+            reason: SelectionReason::Policy {
+                score: chosen_score,
+                runner_up_score,
+            },
+        });
+    }
+
+    // Policy excluded every active account (everything is at the
+    // concurrency cap, in back-off, or expired). Fall back to
+    // most-recently-used rather than failing the launch — surface this
+    // distinctly so operators see *why* the chosen account looks unusual.
+    warn!(
+        agent = %agent.cli_arg(),
+        candidate_count = active_accounts.len(),
+        "Scored policy excluded every candidate; falling back to most-recently-used"
+    );
+    let fallback = select_most_recently_used(active_accounts)?;
+    Ok(SelectedCredential {
+        account: fallback.account,
+        reason: SelectionReason::PolicyFallbackMostRecentlyUsed,
+    })
 }
 
 /// Select the most recently used account (default M5 behavior).
@@ -601,5 +725,121 @@ mod tests {
             peek1.as_ref().map(|a| &a.name),
             peek2.as_ref().map(|a| &a.name)
         );
+    }
+
+    // =========================================================================
+    // SelectionStrategy::Auto — scored-policy selection
+    // =========================================================================
+
+    /// Test: Auto strategy picks one of the active accounts when no
+    /// telemetry differentiates them (the no-adapter-yet case that's
+    /// realistic today).
+    #[tokio::test]
+    async fn test_auto_picks_an_active_account_with_no_telemetry() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::Auto;
+
+        let accounts = vec![
+            make_account("a", AgentSoftware::Claude),
+            make_account("b", AgentSoftware::Claude),
+            make_account("c", AgentSoftware::Claude),
+        ];
+        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert!(
+            ["a", "b", "c"].contains(&selected.account.name.as_str()),
+            "Auto must pick one of the active accounts; got {:?}",
+            selected.account.name
+        );
+        // Reason must be the Policy variant with a finite score.
+        match selected.reason {
+            SelectionReason::Policy {
+                score,
+                runner_up_score,
+            } => {
+                assert!(score.is_finite(), "score must be finite, got {score}");
+                if let Some(runner) = runner_up_score {
+                    assert!(
+                        runner.is_finite(),
+                        "runner-up score must be finite, got {runner}"
+                    );
+                }
+            }
+            other => panic!("expected Policy reason, got {other:?}"),
+        }
+    }
+
+    /// Test: Auto strategy prefers an account with rate-limit headroom
+    /// over a low-headroom one when telemetry is present. Mirrors the
+    /// `score_account` unit test for the same property at the integration
+    /// (whole-selector) layer.
+    #[tokio::test]
+    async fn test_auto_prefers_high_headroom_account_when_telemetry_present() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::Auto;
+
+        let mut low = make_account_with_limit("low-headroom", AgentSoftware::Claude, 10);
+        low.telemetry.rate_limits.as_mut().unwrap().reset_at =
+            Some(Utc::now() + chrono::Duration::hours(5));
+        let mut high = make_account_with_limit("high-headroom", AgentSoftware::Claude, 900);
+        high.telemetry.rate_limits.as_mut().unwrap().reset_at =
+            Some(Utc::now() + chrono::Duration::hours(5));
+
+        let accounts = vec![low, high];
+        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert_eq!(
+            selected.account.name, "high-headroom",
+            "Auto must prefer the higher-headroom account when telemetry is present; got {:?}",
+            selected.account.name
+        );
+    }
+
+    /// Test: Auto falls back to most-recently-used when every candidate
+    /// is hard-excluded (e.g. all inside the verification back-off
+    /// window). Surfaces the dedicated `PolicyFallbackMostRecentlyUsed`
+    /// reason so operators can tell the failure mode at a glance.
+    #[tokio::test]
+    async fn test_auto_falls_back_to_mru_when_policy_excludes_every_candidate() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::Auto;
+
+        let future = Utc::now() + chrono::Duration::hours(1);
+        let mut a = make_account("a", AgentSoftware::Claude);
+        a.telemetry.next_verify_after = Some(future);
+        let mut b = make_account("b", AgentSoftware::Claude);
+        b.telemetry.next_verify_after = Some(future);
+
+        let accounts = vec![a, b];
+        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert!(
+            matches!(
+                selected.reason,
+                SelectionReason::PolicyFallbackMostRecentlyUsed
+            ),
+            "Auto must surface the fallback reason when policy excludes every candidate; got {:?}",
+            selected.reason
+        );
+    }
+
+    /// Test: With one active account the function short-circuits in the
+    /// `OnlyAccount` branch BEFORE dispatching to the strategy, so the
+    /// returned reason is `OnlyAccount` regardless of strategy. Pins
+    /// that Auto doesn't change the single-account fast path.
+    #[tokio::test]
+    async fn test_auto_short_circuits_single_account_to_only_account_reason() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::Auto;
+
+        let accounts = vec![make_account("solo", AgentSoftware::Claude)];
+        let selected = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert_eq!(selected.account.name, "solo");
+        assert!(matches!(selected.reason, SelectionReason::OnlyAccount));
     }
 }
