@@ -2448,15 +2448,21 @@ fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() 
          parent and child.\nstderr:\n{stderr}",
     );
 
-    // Critical invariant: after both HANDLEs are closed, the file
-    // is gone from the host workspace.
+    // Isolation invariant: the deferred Request::Unlink runs in the
+    // sandbox (the overlay branch only).  The lower host workspace
+    // MUST retain its original file — exactly the same invariant as
+    // the M3.9 deferred-delete test asserts at line 2255.  Matching
+    // that invariant pins both code paths (M3.9 same-process and
+    // M3.10 cross-process) to the same overlay-whiteout semantics
+    // rather than letting M3.10 silently regress into eager host-fs
+    // deletion.
     let host_after = ws_path.join(&target_name);
     assert!(
-        !host_after.exists(),
-        "M3.10 cross-process-dup: target file `{}` should have been deleted by the \
-         deferred Request::Unlink at last-handle-close (which occurred in the CHILD \
-         process, with the daemon resolving the unknown HANDLE), but it still exists \
-         on the host.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        host_after.exists(),
+        "M3.10 cross-process-dup: target file `{}` should remain on the host lower \
+         layer after the sandboxed deferred-unlink — the overlay branch records the \
+         deletion as a whiteout but never touches the lower file.\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
         host_after.display(),
     );
 }

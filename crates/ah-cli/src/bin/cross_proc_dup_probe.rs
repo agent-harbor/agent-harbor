@@ -329,7 +329,6 @@ fn run_parent(target_rel: &str) -> std::process::ExitCode {
         unsafe { CloseHandle(handle_a) };
         return std::process::ExitCode::from(9);
     }
-
     // Re-dup into the real (still-suspended) child's process.
     // Because the child is suspended, no shim hook can fire inside
     // it yet — so the daemon will record our announce BEFORE the

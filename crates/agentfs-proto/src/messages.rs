@@ -513,6 +513,20 @@ pub struct AnnounceCrossProcessHandleRequest {
     /// table (the value `DuplicateHandle` wrote into `*lpTargetHandle`).
     /// Cast to u64 so the wire format is platform-neutral.
     pub target_handle: u64,
+    /// Fix-3 (2026-05-31): the original_path the source process's
+    /// shim has stored locally for the source HANDLE.  Sent across so
+    /// the daemon's cross_proc_fd_id_paths cache is populated even
+    /// when this is the FIRST announce for the fd_id.  Without this,
+    /// the daemon falls back to an empty path, the target process's
+    /// `Request::Unlink` at last-close goes to "" (no-op), and the
+    /// deferred-delete-on-close invariant breaks — the
+    /// `e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink`
+    /// test fails at the post-close file-existence check.
+    pub original_path: Vec<u8>,
+    /// Fix-3 (2026-05-31): the HandleKind byte (0 = File, 1 = Directory)
+    /// the source process's shim has stored locally.  Paired with
+    /// `original_path` so the daemon's cache always has both fields.
+    pub kind: u8,
 }
 
 /// Acknowledgement response for [`AnnounceCrossProcessHandleRequest`] (M3.10).
@@ -2415,6 +2429,8 @@ impl Request {
         source_fd_id: u64,
         target_pid: u32,
         target_handle: u64,
+        original_path: Vec<u8>,
+        kind: u8,
     ) -> Self {
         Self::AnnounceCrossProcessHandle((
             b"1".to_vec(),
@@ -2422,6 +2438,8 @@ impl Request {
                 source_fd_id,
                 target_pid,
                 target_handle,
+                original_path,
+                kind,
             },
         ))
     }

@@ -2138,6 +2138,22 @@ stackable_hooks::hook! {
 /// this PID; the cross-process branch of our own `DuplicateHandle`
 /// hook also flips it defensively after a successful announce.
 pub(super) fn resolve_unknown_handle_via_daemon(handle: HANDLE) -> bool {
+    // Fix-3 (2026-05-31): break the bootstrap deadlock.  The
+    // Fix-2 gate (`KNOWN_CROSS_PROCESS_HANDLES_EXIST`) defaults to
+    // `false` and is only flipped to `true` by the init-time
+    // `ListCrossProcessHandlesForPid` query — which runs INSIDE
+    // `ensure_connected`, which is only called from
+    // `send_daemon_request` BELOW the gate check.  In a process
+    // whose VERY FIRST workspace-touching hook is `CloseHandle` on
+    // a cross-process-duplicated HANDLE (the M3.10 test case), the
+    // gate is `false`, the revalidate path bails because no
+    // CONNECTION is set, and the resolve silently fails.  Call
+    // `ensure_connected` up-front so the init query has a chance to
+    // populate the gate before we evaluate it.  The call is a
+    // single relaxed atomic load + branch in the steady-state
+    // (already-connected) path, so the cost on the hot path is
+    // unchanged.
+    super::ensure_connected();
     // Fix-2: gate the daemon round-trip on the process-wide opt-in
     // flag.  Single relaxed atomic load; false-by-default for the
     // common no-cross-process case.
@@ -2146,10 +2162,7 @@ pub(super) fn resolve_unknown_handle_via_daemon(handle: HANDLE) -> bool {
     // HANDLEs", do a single lazy re-validation before short-
     // circuiting.  This closes the init-time TOCTOU race where the
     // parent's `DuplicateHandle[cross-process-announce]` lands at
-    // the daemon AFTER the child's shim ran its init query.  The
-    // revalidate is at-most-once per PID (guarded by
-    // `CROSS_PROCESS_REVALIDATE_PID`), so the steady-state cost of
-    // the gate remains a single relaxed load.
+    // the daemon AFTER the child's shim ran its init query.
     if !super::cross_process_handle_resolve_enabled() {
         super::revalidate_cross_process_handles_lazy();
         if !super::cross_process_handle_resolve_enabled() {
@@ -2318,10 +2331,31 @@ stackable_hooks::hook! {
                     GetProcessId(hTargetProcessHandle)
                 };
                 if target_pid != 0 {
+                    // Fix-3 (2026-05-31): pull the original_path and
+                    // kind from THIS process's HandleMap so the
+                    // daemon's cross_proc_fd_id_paths cache is
+                    // populated on the FIRST announce.  Without
+                    // this, the daemon defaults to an empty path
+                    // and the target process's eventual
+                    // `Request::Unlink` at last-close becomes a
+                    // no-op — the deferred-delete-on-close
+                    // invariant breaks.
+                    let (path_bytes, kind_byte) = match super::handle_map::get().lookup(hSourceHandle) {
+                        Some(entry) => (
+                            entry.original_path.as_os_str().to_string_lossy().into_owned().into_bytes(),
+                            match entry.kind {
+                                super::handle_map::HandleKind::Directory => 1u8,
+                                _ => 0u8,
+                            },
+                        ),
+                        None => (Vec::new(), 0u8),
+                    };
                     let req = Request::announce_cross_process_handle(
                         fd_id,
                         target_pid,
                         new_handle as usize as u64,
+                        path_bytes,
+                        kind_byte,
                     );
                     match send_daemon_request(req) {
                         Some(Ok(Response::AnnounceCrossProcessHandleAck(_))) => {

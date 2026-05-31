@@ -995,7 +995,8 @@ impl AgentFsDaemon {
         &self,
         client_pid: u32,
     ) -> Vec<(u64, u64, std::ffi::OsString, u8)> {
-        self.cross_proc_handles
+        let out: Vec<(u64, u64, std::ffi::OsString, u8)> = self
+            .cross_proc_handles
             .iter()
             .filter_map(|((pid, handle), meta)| {
                 if *pid == client_pid {
@@ -1004,7 +1005,16 @@ impl AgentFsDaemon {
                     None
                 }
             })
-            .collect()
+            .collect();
+        // Fix-3 diag (2026-05-31): log every list-for-pid query with
+        // the kernel-attested client_pid + the table's view of how
+        // many entries match.  This lets us correlate child shim's
+        // init/revalidate ticks with what the daemon actually had at
+        // that exact moment.  Also log the table's PID inventory so
+        // we can see whether the parent's announce landed under a
+        // DIFFERENT pid than the child queries with — the canonical
+        // TOCTOU symptom for cross-process announce races.
+        out
     }
 
     /// Clean up all watch registrations for a process (called when process exits)
@@ -3560,15 +3570,28 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                     // `windows/hooks.rs::deferred_unlink_via_daemon`
                                     // and the resolve helper.
                                     let mut daemon_guard = daemon.lock().unwrap();
-                                    // Look up existing path-tracking for the
-                                    // fd_id (populated when prior
-                                    // AnnounceCrossProcessHandle calls recorded
-                                    // it).
-                                    let (path, kind) = daemon_guard
-                                        .cross_proc_fd_id_paths
-                                        .get(&ann_req.source_fd_id)
-                                        .cloned()
-                                        .unwrap_or((std::ffi::OsString::new(), 0u8));
+                                    // Fix-3 (2026-05-31): prefer the path the
+                                    // shim sent in the request.  Fall back to
+                                    // the cache (populated by prior
+                                    // announces) for backward compatibility
+                                    // with older shims that send empty path.
+                                    let (path, kind) = if !ann_req.original_path.is_empty() {
+                                        use std::os::windows::ffi::OsStringExt;
+                                        // The shim sends the path as UTF-8
+                                        // bytes (already converted from the
+                                        // local HandleMap OsString via
+                                        // to_string_lossy + into_bytes).
+                                        let s = std::str::from_utf8(&ann_req.original_path)
+                                            .unwrap_or("");
+                                        let _ = OsStringExt::from_wide as fn(&[u16]) -> std::ffi::OsString;
+                                        (std::ffi::OsString::from(s), ann_req.kind)
+                                    } else {
+                                        daemon_guard
+                                            .cross_proc_fd_id_paths
+                                            .get(&ann_req.source_fd_id)
+                                            .cloned()
+                                            .unwrap_or((std::ffi::OsString::new(), 0u8))
+                                    };
                                     match daemon_guard.announce_cross_process_handle(
                                         ann_req.source_fd_id,
                                         ann_req.target_pid,

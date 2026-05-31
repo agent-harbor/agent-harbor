@@ -226,6 +226,8 @@ fn test_announce_cross_process_handle_request_wire_format() {
         0xDEAD_BEEF_CAFE_BABE,
         0x0000_1234,
         0x0000_0000_FACE_FEEDu64,
+        b"C:\\workspace\\sample.txt".to_vec(),
+        0,
     );
     let bytes = request.as_ssz_bytes();
 
@@ -238,6 +240,8 @@ fn test_announce_cross_process_handle_request_wire_format() {
             assert_eq!(r.source_fd_id, 0xDEAD_BEEF_CAFE_BABE);
             assert_eq!(r.target_pid, 0x0000_1234);
             assert_eq!(r.target_handle, 0x0000_0000_FACE_FEEDu64);
+            assert_eq!(r.original_path, b"C:\\workspace\\sample.txt".to_vec());
+            assert_eq!(r.kind, 0);
         }
         other => panic!("expected AnnounceCrossProcessHandle, got {:?}", other),
     }
