@@ -70,8 +70,19 @@ pub const SKIPPED_TESTS_DIR: &str = ".ci-skipped-tests";
 ///
 /// This checks for the presence of the `CI` environment variable, which is set
 /// by most CI systems including GitHub Actions, GitLab CI, CircleCI, etc.
+///
+/// **Claude Code carve-out.** Claude Code (Anthropic's CLI agent) exports
+/// `CI=1` in the subprocess environment to suppress interactive prompts.
+/// That signal is unrelated to the "this host genuinely lacks tmux/X11/network/
+/// sudo so skip those tests" meaning that `skip_in_ci!` callers care about.
+/// We detect Claude Code via its own `CLAUDECODE=1` marker and ignore the CI
+/// var in that case. Real CI systems (GitHub Actions, GitLab CI, etc.) do not
+/// set `CLAUDECODE`, so they continue to be detected.
 #[inline]
 pub fn is_ci() -> bool {
+    if std::env::var("CLAUDECODE").is_ok() {
+        return false;
+    }
     std::env::var("CI").is_ok()
 }
 
@@ -503,8 +514,13 @@ mod tests {
 
     #[test]
     fn test_is_ci_when_set() {
-        // Save original value
-        let original = env::var("CI").ok();
+        // Save original values
+        let original_ci = env::var("CI").ok();
+        let original_claudecode = env::var("CLAUDECODE").ok();
+        // The carve-out must NOT be active for these assertions to mean what
+        // they used to mean — make sure CLAUDECODE is clear regardless of how
+        // the test runner was launched.
+        env::remove_var("CLAUDECODE");
 
         env::set_var("CI", "true");
         assert!(is_ci());
@@ -516,10 +532,77 @@ mod tests {
         assert!(is_ci());
 
         // Restore
-        if let Some(val) = original {
+        if let Some(val) = original_ci {
             env::set_var("CI", val);
         } else {
             env::remove_var("CI");
+        }
+        if let Some(val) = original_claudecode {
+            env::set_var("CLAUDECODE", val);
+        }
+    }
+
+    /// Regression: Claude Code (Anthropic's CLI agent) exports `CI=1` in its
+    /// subprocess env, which previously triggered every `skip_in_ci!` gate
+    /// silently and made local dev runs of CI-gated tests effectively no-ops.
+    /// With the `CLAUDECODE=1` carve-out, `is_ci()` returns false in that
+    /// environment so the tests actually run on the developer's machine.
+    #[test]
+    fn test_is_ci_ignores_ci_when_claudecode_is_set() {
+        let original_ci = env::var("CI").ok();
+        let original_claudecode = env::var("CLAUDECODE").ok();
+
+        env::set_var("CLAUDECODE", "1");
+        env::set_var("CI", "1");
+        assert!(
+            !is_ci(),
+            "CLAUDECODE=1 must override CI=1 so dev-shell tests don't silently skip"
+        );
+
+        env::set_var("CI", "true");
+        assert!(!is_ci(), "CLAUDECODE carve-out also covers CI=true");
+
+        // Carve-out applies regardless of CLAUDECODE's exact value, matching
+        // the upstream marker's semantics (presence, not value).
+        env::set_var("CLAUDECODE", "");
+        env::set_var("CI", "1");
+        assert!(
+            !is_ci(),
+            "CLAUDECODE presence (even empty) wins the carve-out"
+        );
+
+        // Restore
+        if let Some(val) = original_ci {
+            env::set_var("CI", val);
+        } else {
+            env::remove_var("CI");
+        }
+        if let Some(val) = original_claudecode {
+            env::set_var("CLAUDECODE", val);
+        } else {
+            env::remove_var("CLAUDECODE");
+        }
+    }
+
+    /// Negative parity: a real CI env (GitHub Actions, etc.) does NOT set
+    /// CLAUDECODE, so the carve-out leaves real CI detection alone.
+    #[test]
+    fn test_is_ci_still_detects_real_ci_environments() {
+        let original_ci = env::var("CI").ok();
+        let original_claudecode = env::var("CLAUDECODE").ok();
+        env::remove_var("CLAUDECODE");
+
+        env::set_var("CI", "true");
+        assert!(is_ci(), "real CI without CLAUDECODE must still be detected");
+
+        // Restore
+        if let Some(val) = original_ci {
+            env::set_var("CI", val);
+        } else {
+            env::remove_var("CI");
+        }
+        if let Some(val) = original_claudecode {
+            env::set_var("CLAUDECODE", val);
         }
     }
 
