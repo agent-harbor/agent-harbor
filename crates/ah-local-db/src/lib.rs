@@ -68,6 +68,11 @@ pub use models::{
     BranchCatalogRecord,
     BranchCatalogStore,
     BranchStateDb,
+    // Channel message types (chat history for Telegram/Slack/email dispatch)
+    ChannelMessageDirection,
+    ChannelMessageFilter,
+    ChannelMessageRecord,
+    ChannelMessageStore,
     CreateAuditEventParams,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,

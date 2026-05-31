@@ -5402,3 +5402,221 @@ impl<'a> StartingPointStore<'a> {
         Ok(())
     }
 }
+
+// =============================================================================
+// Channel messages (Telegram / Slack / email chat history)
+// =============================================================================
+
+/// Direction of a channel message relative to the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelMessageDirection {
+    /// Sent by the human user, received by the agent.
+    Inbound,
+    /// Produced by the agent, delivered to the user via the channel.
+    Outbound,
+}
+
+impl ChannelMessageDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbound => "inbound",
+            Self::Outbound => "outbound",
+        }
+    }
+}
+
+impl FromStr for ChannelMessageDirection {
+    type Err = crate::Error;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "inbound" => Ok(Self::Inbound),
+            "outbound" => Ok(Self::Outbound),
+            other => Err(crate::Error::generic(format!(
+                "invalid channel message direction: {other}"
+            ))),
+        }
+    }
+}
+
+/// One persisted message in a channel conversation (e.g. a Telegram chat).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelMessageRecord {
+    /// Auto-assigned row id; 0 prior to insert.
+    pub id: i64,
+    /// Channel type identifier (`"telegram"`, `"slack"`, ...).
+    pub channel_type: String,
+    /// Channel-specific conversation key (Telegram `chat_id`, Slack channel id).
+    pub conversation_id: String,
+    /// Platform-provided message id (Telegram `message_id`, ...). `None` for
+    /// outbound rows the agent generated.
+    pub external_message_id: Option<String>,
+    /// Unix-seconds timestamp from the source platform (or wall clock for
+    /// outbound).  Used for session-boundary detection and history queries.
+    pub timestamp: i64,
+    pub direction: ChannelMessageDirection,
+    /// Platform sender identifier (e.g. Telegram username) or `"agent"`.
+    pub sender: String,
+    pub content: String,
+    /// Soft link to the agent session that "owns" this message.  `None` when
+    /// the row was persisted before a session was resolved.
+    pub session_id: Option<String>,
+    /// RFC3339 wall-clock timestamp recorded when the row was inserted, used
+    /// to disambiguate ordering when `timestamp` collides.
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChannelMessageFilter {
+    pub channel_type: Option<String>,
+    pub conversation_id: Option<String>,
+    pub session_id: Option<String>,
+    /// Inclusive lower bound on `timestamp`.
+    pub since_timestamp: Option<i64>,
+    /// Cap on the number of rows returned (most recent first when used).
+    pub limit: Option<i64>,
+}
+
+/// Tenant-scoped store for channel-message history.
+pub struct ChannelMessageStore<'a> {
+    pool: &'a AnyPool,
+    tenant: &'a crate::tenant::TenantContext,
+}
+
+impl<'a> ChannelMessageStore<'a> {
+    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
+        Self { pool, tenant }
+    }
+
+    /// Insert a message row and return its assigned id.
+    pub async fn insert(&self, record: &ChannelMessageRecord) -> crate::Result<i64> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let created_at = if record.created_at.is_empty() {
+            &now
+        } else {
+            &record.created_at
+        };
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO channel_messages (
+                tenant_id, channel_type, conversation_id, external_message_id,
+                timestamp, direction, sender, content, session_id, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(&record.channel_type)
+        .bind(&record.conversation_id)
+        .bind(&record.external_message_id)
+        .bind(record.timestamp)
+        .bind(record.direction.as_str())
+        .bind(&record.sender)
+        .bind(&record.content)
+        .bind(&record.session_id)
+        .bind(created_at)
+        .fetch_one(self.pool)
+        .await?;
+
+        let id: i64 = row.try_get(0)?;
+        Ok(id)
+    }
+
+    /// List messages matching `filter`, ordered by `timestamp` ascending.
+    pub async fn list(
+        &self,
+        filter: &ChannelMessageFilter,
+    ) -> crate::Result<Vec<ChannelMessageRecord>> {
+        let mut sql = String::from(
+            r#"
+            SELECT id, channel_type, conversation_id, external_message_id,
+                   timestamp, direction, sender, content, session_id, created_at
+            FROM channel_messages
+            WHERE tenant_id = ?
+            "#,
+        );
+        if filter.channel_type.is_some() {
+            sql.push_str(" AND channel_type = ?");
+        }
+        if filter.conversation_id.is_some() {
+            sql.push_str(" AND conversation_id = ?");
+        }
+        if filter.session_id.is_some() {
+            sql.push_str(" AND session_id = ?");
+        }
+        if filter.since_timestamp.is_some() {
+            sql.push_str(" AND timestamp >= ?");
+        }
+        sql.push_str(" ORDER BY timestamp ASC, id ASC");
+        if filter.limit.is_some() {
+            sql.push_str(" LIMIT ?");
+        }
+
+        let mut query = sqlx::query(&sql).bind(self.tenant.tenant_id().as_str());
+        if let Some(ref ct) = filter.channel_type {
+            query = query.bind(ct);
+        }
+        if let Some(ref conv) = filter.conversation_id {
+            query = query.bind(conv);
+        }
+        if let Some(ref sid) = filter.session_id {
+            query = query.bind(sid);
+        }
+        if let Some(ts) = filter.since_timestamp {
+            query = query.bind(ts);
+        }
+        if let Some(limit) = filter.limit {
+            query = query.bind(limit);
+        }
+
+        let rows = query.fetch_all(self.pool).await?;
+        rows.iter().map(Self::map_row).collect()
+    }
+
+    /// Return the most recent message for a `(channel_type, conversation_id)`
+    /// pair, or `None` if the conversation has no history.
+    pub async fn latest_for(
+        &self,
+        channel_type: &str,
+        conversation_id: &str,
+    ) -> crate::Result<Option<ChannelMessageRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, channel_type, conversation_id, external_message_id,
+                   timestamp, direction, sender, content, session_id, created_at
+            FROM channel_messages
+            WHERE tenant_id = ? AND channel_type = ? AND conversation_id = ?
+            ORDER BY timestamp DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(channel_type)
+        .bind(conversation_id)
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<ChannelMessageRecord> {
+        let direction_str: String = row.try_get("direction")?;
+        Ok(ChannelMessageRecord {
+            id: row.try_get("id")?,
+            channel_type: row.try_get("channel_type")?,
+            conversation_id: row.try_get("conversation_id")?,
+            external_message_id: row.try_get("external_message_id")?,
+            timestamp: row.try_get("timestamp")?,
+            direction: ChannelMessageDirection::from_str(&direction_str)?,
+            sender: row.try_get("sender")?,
+            content: row.try_get("content")?,
+            session_id: row.try_get("session_id")?,
+            created_at: row.try_get("created_at")?,
+        })
+    }
+}
