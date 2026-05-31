@@ -2928,6 +2928,83 @@ mod interpose {
             assert_eq!(parse(Some("2500")), 2_500);
             assert_eq!(parse(Some("999999")), 300_000);
         }
+
+        /// Regression test for bench-nim koch-boot's `mkdir -p` chain:
+        /// the chdir hook must compute the new cwd from string ops only,
+        /// not via `Path::canonicalize`. canonicalize re-enters the shim's
+        /// hooked stat/open and silently falls back to the original
+        /// relative path on failure — leaving the shim tracking
+        /// "nim-bootstrap" instead of
+        /// "/home/.../nim-bootstrap". Subsequent `absolutize_path_for_daemon`
+        /// joins a relative-cwd with a relative-path, and the daemon
+        /// resolves the result against its own process cwd, producing
+        /// arbitrary paths outside the workspace.
+        ///
+        /// GNU `mkdir -p /a/b/c/d` walks each component with
+        /// `chdir(/a)` → `chdir(b)` → `chdir(c)` → `mkdir(d)`. The
+        /// shim must reconstruct `/a/b/c` purely from the inputs.
+        #[test]
+        fn compute_chdir_target_absolutises_relative_targets() {
+            let cwd = PathBuf::from("/home");
+            assert_eq!(
+                compute_chdir_target(&cwd, Path::new("zahary")),
+                PathBuf::from("/home/zahary"),
+                "relative target must be joined onto current absolute cwd"
+            );
+        }
+
+        #[test]
+        fn compute_chdir_target_uses_absolute_target_verbatim() {
+            let cwd = PathBuf::from("/home/zahary");
+            assert_eq!(
+                compute_chdir_target(&cwd, Path::new("/tmp")),
+                PathBuf::from("/tmp"),
+                "absolute target must replace cwd entirely"
+            );
+        }
+
+        #[test]
+        fn compute_chdir_target_normalises_dot_components() {
+            let cwd = PathBuf::from("/a/b");
+            assert_eq!(
+                compute_chdir_target(&cwd, Path::new("./c")),
+                PathBuf::from("/a/b/c"),
+                "leading `./` must be dropped"
+            );
+        }
+
+        #[test]
+        fn compute_chdir_target_resolves_parent_components() {
+            let cwd = PathBuf::from("/a/b/c");
+            assert_eq!(
+                compute_chdir_target(&cwd, Path::new("../d")),
+                PathBuf::from("/a/b/d"),
+                "`..` must pop a component from cwd"
+            );
+            assert_eq!(
+                compute_chdir_target(&cwd, Path::new("../../e")),
+                PathBuf::from("/a/e"),
+                "chained `..` must pop multiple components"
+            );
+        }
+
+        #[test]
+        fn compute_chdir_target_walking_mkdir_p() {
+            // Reproduces the mkdir -p strace pattern:
+            //   chdir("/home") chdir("zahary") chdir("blocksense") ...
+            // Each step must produce an absolute path so that the next
+            // chdir's relative join sees the right anchor and the
+            // eventual mkdir of the leaf hits the right absolute path.
+            let mut cwd = PathBuf::from("/start");
+            for component in &["/home", "zahary", "blocksense", "agent-harbor"] {
+                cwd = compute_chdir_target(&cwd, Path::new(component));
+            }
+            assert_eq!(
+                cwd,
+                PathBuf::from("/home/zahary/blocksense/agent-harbor"),
+                "walking chdir chain must build absolute path correctly"
+            );
+        }
     }
 
     /// Send file descriptor via SCM_RIGHTS (for testing/debugging)
@@ -3111,6 +3188,57 @@ mod interpose {
         }
     }
 
+    /// Interposed `open64` — glibc's _FILE_OFFSET_BITS=64 variant.
+    ///
+    /// On Linux with 64-bit off_t (the default on x86_64), apps compiled
+    /// with `-D_FILE_OFFSET_BITS=64` (which is most modern C code,
+    /// including `git` from nixpkgs) link against `open64@GLIBC_2.2.5`
+    /// instead of plain `open@GLIBC_2.2.5`. LD_PRELOAD only intercepts
+    /// the exact symbol the caller imports, so without this hook every
+    /// `open(... O_CREAT|O_EXCL ...)` from git goes straight to the
+    /// kernel and lands on the workspace lower_dir — bypassing the
+    /// daemon's VFS entirely. That's exactly the bench-nim koch-boot
+    /// `dist/checksums` failure: git's lockfile.c creates
+    /// `.git/config.lock` directly on the workspace, the rename hook
+    /// in the shim then has no upper-VFS state to track, and the
+    /// subsequent `unlink` (routed through the daemon) silently
+    /// succeeds against the empty VFS while the real on-disk file
+    /// persists — the next `open(O_CREAT|O_EXCL)` hits EEXIST.
+    stackable_hooks::hook! {
+        unsafe fn open64(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open64 {
+            unsafe {
+                do_open_via_daemon(path, flags, mode, || {
+                    stackable_hooks::call_next!(path, flags, mode)
+                })
+            }
+        }
+    }
+
+    /// Interposed `__open_2` — glibc's FORTIFY-checked open without
+    /// mode (used when O_CREAT is NOT set; the compiler can prove
+    /// safety at compile time and emits a call to `__open_2` instead
+    /// of `open` so glibc can detect missing-mode bugs).
+    stackable_hooks::hook! {
+        unsafe fn __open_2(path: *const c_char, flags: c_int) -> c_int => my___open_2 {
+            unsafe {
+                do_open_via_daemon(path, flags, 0, || {
+                    stackable_hooks::call_next!(path, flags)
+                })
+            }
+        }
+    }
+
+    /// Interposed `__open64_2` — FORTIFY-checked open64 without mode.
+    stackable_hooks::hook! {
+        unsafe fn __open64_2(path: *const c_char, flags: c_int) -> c_int => my___open64_2 {
+            unsafe {
+                do_open_via_daemon(path, flags, 0, || {
+                    stackable_hooks::call_next!(path, flags)
+                })
+            }
+        }
+    }
+
     /// Interposed openat function
     ///
     /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
@@ -3160,6 +3288,139 @@ mod interpose {
                     } else {
                         // openat is path-based - NEVER fall back to real syscall
                         log_message(&format!("openat failed: {} - propagating error (no fallback)", err));
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
+                        -1
+                    }
+                }
+            }
+        }
+    }
+
+    /// Interposed `openat64` — _FILE_OFFSET_BITS=64 variant of openat.
+    /// See the comment on `open64` for why this is required. Delegates
+    /// to the same logic as `openat`.
+    stackable_hooks::hook! {
+        unsafe fn openat64(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_openat64 {
+            if path.is_null() {
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                unsafe { set_errno(errno) };
+                return -1;
+            }
+
+            log_message(&format!("interposing openat64({}, {}, {:#x}, {:#o})", dirfd, c_path.to_string_lossy(), flags, mode));
+
+            let (resolved_path, resolved_cpath) =
+                match resolve_fd_open_path(dirfd, c_path, "openat64") {
+                    Ok(resolved) => resolved,
+                    Err(errno) => {
+                        unsafe { set_errno(errno) };
+                        return -1;
+                    }
+                };
+
+            match send_fd_open_request(&resolved_cpath, flags, mode) {
+                Ok(fd) => {
+                    if (flags & libc::O_DIRECTORY) != 0 {
+                        with_dirfd_mapping(|mapping| {
+                            mapping.set_path(fd, resolved_path.clone());
+                        });
+                    }
+                    fd as c_int
+                }
+                Err(err) => {
+                    if !is_socket_configured() {
+                        stackable_hooks::call_next!(dirfd, path, flags, mode)
+                    } else {
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
+                        -1
+                    }
+                }
+            }
+        }
+    }
+
+    /// Interposed `__openat_2` — FORTIFY-checked openat without mode.
+    stackable_hooks::hook! {
+        unsafe fn __openat_2(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int => my___openat_2 {
+            if path.is_null() {
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                unsafe { set_errno(errno) };
+                return -1;
+            }
+
+            let (resolved_path, resolved_cpath) =
+                match resolve_fd_open_path(dirfd, c_path, "__openat_2") {
+                    Ok(resolved) => resolved,
+                    Err(errno) => {
+                        unsafe { set_errno(errno) };
+                        return -1;
+                    }
+                };
+
+            match send_fd_open_request(&resolved_cpath, flags, 0) {
+                Ok(fd) => {
+                    if (flags & libc::O_DIRECTORY) != 0 {
+                        with_dirfd_mapping(|mapping| {
+                            mapping.set_path(fd, resolved_path.clone());
+                        });
+                    }
+                    fd as c_int
+                }
+                Err(err) => {
+                    if !is_socket_configured() {
+                        stackable_hooks::call_next!(dirfd, path, flags)
+                    } else {
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
+                        -1
+                    }
+                }
+            }
+        }
+    }
+
+    /// Interposed `__openat64_2` — FORTIFY-checked openat64 without mode.
+    stackable_hooks::hook! {
+        unsafe fn __openat64_2(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int => my___openat64_2 {
+            if path.is_null() {
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                unsafe { set_errno(errno) };
+                return -1;
+            }
+
+            let (resolved_path, resolved_cpath) =
+                match resolve_fd_open_path(dirfd, c_path, "__openat64_2") {
+                    Ok(resolved) => resolved,
+                    Err(errno) => {
+                        unsafe { set_errno(errno) };
+                        return -1;
+                    }
+                };
+
+            match send_fd_open_request(&resolved_cpath, flags, 0) {
+                Ok(fd) => {
+                    if (flags & libc::O_DIRECTORY) != 0 {
+                        with_dirfd_mapping(|mapping| {
+                            mapping.set_path(fd, resolved_path.clone());
+                        });
+                    }
+                    fd as c_int
+                }
+                Err(err) => {
+                    if !is_socket_configured() {
+                        stackable_hooks::call_next!(dirfd, path, flags)
+                    } else {
                         unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
@@ -3792,9 +4053,28 @@ mod interpose {
         }
     }
 
+    /// Returns true for kernel virtual filesystems / system-managed paths
+    /// whose contents are per-process or per-host and must NEVER be routed
+    /// through the daemon. The daemon resolves these in *its own* process
+    /// context, which produces wildly wrong answers — e.g. `/proc/self/exe`
+    /// from the daemon points at `agentfs-daemon`, so a sandboxed `koch`'s
+    /// `getAppDir()` ends up at `target/release/` instead of the workspace
+    /// and `cloneDependency("dist", ...)` clones to the wrong place.
+    fn is_system_passthrough_path(p: &str) -> bool {
+        p.starts_with("/proc/")
+            || p.starts_with("/sys/")
+            || p.starts_with("/nix/store/")
+            || p.starts_with("/run/current-system/")
+            || p.starts_with("/run/booted-system/")
+            || p.starts_with("/etc/static/")
+            || p == "/etc/resolv.conf"
+    }
+
     /// Interposed readlink function
     ///
     /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
+    /// EXCEPTION: kernel virtual filesystems (/proc, /sys, …) are per-process
+    /// and must be resolved by the kernel directly, not by the daemon.
     stackable_hooks::hook! {
         unsafe fn readlink(pathname: *const c_char, buf: *mut c_char, bufsiz: libc::size_t) -> libc::ssize_t => my_readlink {
             if pathname.is_null() {
@@ -3802,7 +4082,16 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(pathname) };
-            log_message(&format!("interposing readlink({}, bufsiz={})", c_path.to_string_lossy(), bufsiz));
+            let path_str = c_path.to_string_lossy();
+            log_message(&format!("interposing readlink({}, bufsiz={})", path_str, bufsiz));
+
+            if is_system_passthrough_path(&path_str) {
+                log_message(&format!(
+                    "fast-path: readlink({}) routed to libc (kernel virtual fs)",
+                    path_str
+                ));
+                return stackable_hooks::call_next!(pathname, buf, bufsiz);
+            }
 
             match send_readlink_request(c_path) {
                 Ok(link_target) => {
@@ -3831,7 +4120,8 @@ mod interpose {
     /// Interposed readlinkat function
     ///
     /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
-    /// readlinkat is not yet fully implemented, so we fail with ENOSYS.
+    /// EXCEPTION: kernel virtual filesystems (/proc, /sys, …) are per-process
+    /// and must be resolved by the kernel directly, not by the daemon.
     stackable_hooks::hook! {
         unsafe fn readlinkat(dirfd: c_int, pathname: *const c_char, buf: *mut c_char, bufsiz: libc::size_t) -> libc::ssize_t => my_readlinkat {
             if pathname.is_null() {
@@ -3839,12 +4129,47 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(pathname) };
-            log_message(&format!("interposing readlinkat({}, {}, bufsiz={}) - not yet implemented, failing with ENOSYS (no fallback)", dirfd, c_path.to_string_lossy(), bufsiz));
+            let path_str = c_path.to_string_lossy();
+            log_message(&format!("interposing readlinkat({}, {}, bufsiz={})", dirfd, path_str, bufsiz));
 
-            // Per critical requirements: fail rather than fall back
-            // TODO: Implement proper readlinkat support
-            unsafe { set_errno(libc::ENOSYS) };
-            -1
+            if is_system_passthrough_path(&path_str) {
+                log_message(&format!(
+                    "fast-path: readlinkat({}, {}) routed to libc (kernel virtual fs)",
+                    dirfd, path_str
+                ));
+                return stackable_hooks::call_next!(dirfd, pathname, buf, bufsiz);
+            }
+
+            // For non-/proc paths fall through to readlink by absolutising
+            // through the dirfd map and re-using send_readlink_request.
+            let abs = resolve_at_path(dirfd, c_path);
+            let abs_str = abs.to_string_lossy().into_owned();
+            let c_abs = match std::ffi::CString::new(abs_str) {
+                Ok(s) => s,
+                Err(_) => {
+                    unsafe { set_errno(libc::EINVAL) };
+                    return -1;
+                }
+            };
+            match send_readlink_request(c_abs.as_c_str()) {
+                Ok(link_target) => {
+                    let target_bytes = link_target.as_bytes();
+                    let copy_len = std::cmp::min(target_bytes.len(), bufsiz);
+                    if !buf.is_null() && copy_len > 0 {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(target_bytes.as_ptr() as *const c_char, buf, copy_len);
+                        }
+                    }
+                    log_message(&format!("readlinkat succeeded, returning {} bytes", copy_len));
+                    copy_len as libc::ssize_t
+                }
+                Err(err) => {
+                    log_message(&format!("readlinkat failed: {} - failing with errno (no fallback)", err));
+                    let errno = daemon_error_to_errno(&err);
+                    unsafe { set_errno(errno) };
+                    -1
+                }
+            }
         }
     }
 
@@ -6055,6 +6380,44 @@ mod interpose {
         }
     }
 
+    /// Compute the shim's new tracked cwd from the chdir target, without
+    /// calling back into the filesystem (which would re-enter the shim's
+    /// hooked stat/open and could fail under HookGuard re-entry rules).
+    ///
+    /// - Absolute target → return it normalized.
+    /// - Relative target → join with current tracked cwd, then normalize
+    ///   `./..` components.
+    ///
+    /// We do NOT follow symlinks here. `realpath`-style resolution would
+    /// require traversing the filesystem; the kernel has already done its
+    /// own resolution in the real `chdir` syscall, so all we need is a
+    /// consistent absolute string to use for subsequent
+    /// `absolutize_path_for_daemon` calls.
+    fn compute_chdir_target(current_cwd: &Path, target: &Path) -> PathBuf {
+        let combined = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            current_cwd.join(target)
+        };
+        let mut out = PathBuf::new();
+        for component in combined.components() {
+            use std::path::Component;
+            match component {
+                Component::Prefix(p) => out.push(p.as_os_str()),
+                Component::RootDir => out.push("/"),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::Normal(c) => out.push(c),
+            }
+        }
+        if out.as_os_str().is_empty() {
+            out.push("/");
+        }
+        out
+    }
+
     /// Interposed chdir function (for cwd tracking)
     stackable_hooks::hook! {
         unsafe fn chdir(path: *const c_char) -> c_int => my_chdir_fd_tracking {
@@ -6064,14 +6427,13 @@ mod interpose {
 
             let result = stackable_hooks::call_next!(path);
             if result == 0 {
-                // Update current working directory
                 let c_path = unsafe { CStr::from_ptr(path) };
                 if let Ok(path_str) = c_path.to_str() {
+                    let target = PathBuf::from(path_str);
                     with_dirfd_mapping(|mapping| {
-                        let path_buf = PathBuf::from(path_str);
-                        let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
-                        mapping.set_cwd(canonical_path.clone());
-                        log_message(&format!("updated cwd to {}", canonical_path.display()));
+                        let new_cwd = compute_chdir_target(&mapping.cwd, &target);
+                        mapping.set_cwd(new_cwd.clone());
+                        log_message(&format!("updated cwd to {}", new_cwd.display()));
                     });
                 }
             }
