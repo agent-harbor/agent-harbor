@@ -10157,7 +10157,27 @@ impl FsCore {
             }
         }
 
-        // Create a hard link on the backstore so fd_open can find the file at the new path
+        // Create a hard link on the host fs so fd_open can find the file at
+        // the new path. In interpose+HostFs mode the source file may live on
+        // the workspace lower_dir (via fd_open's create-through, mkdir-to-
+        // disk, etc.) rather than the backstore root, so try BOTH:
+        //
+        //   1. workspace path (the original `old_path`/`new_path` are
+        //      absolute workspace paths) — this is where files written
+        //      through fd_open's create branch end up
+        //   2. backstore root + vfs_path — legacy path-style backstore
+        //      entries, for files that predate the workspace-first writes
+        //
+        // git's index-pack does `link(tmp_pack_XXX, pack-HASH.pack)` then
+        // `unlink(tmp_pack_XXX)`. Without the workspace-side link the
+        // unlink takes the only on-disk copy and the next fd_open of
+        // pack-HASH.pack falls into the backstore-miss-lower-miss path.
+        if self.config.interpose.enabled {
+            if let Some(new_parent) = new_path.parent() {
+                let _ = std::fs::create_dir_all(new_parent);
+            }
+            let _ = std::fs::hard_link(old_path, new_path);
+        }
         if let Some(backstore) = &self.backstore {
             let to_backstore = |p: &Path| -> PathBuf {
                 let vfs_path = if self.config.interpose.enabled {
