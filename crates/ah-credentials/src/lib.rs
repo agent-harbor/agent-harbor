@@ -16,6 +16,7 @@ pub mod error;
 pub mod health;
 pub mod registry;
 pub mod rotation;
+pub mod selection;
 pub mod storage;
 pub mod types;
 pub mod validation;
@@ -33,6 +34,9 @@ pub use health::{
 };
 pub use registry::AccountRegistry;
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
+pub use selection::{
+    AccountAssignment, AccountCandidate, PolicyWeights, score_account, select_assignments,
+};
 pub use types::{
     Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, VerifyResult,
 };
