@@ -541,15 +541,27 @@ dispatch and is unaffected by `Auto`.
   daemon records session→account ownership and exposes it via REST, the rolling-cap risk term
   becomes meaningful.
 
-- **Multi-slot wiring**: `select_assignments` accepts `slots_needed > 1` and is unit-tested for
-  the N-reviewer fan-out case, but `ah review codebase`'s per-reviewer launcher loop still
-  forwards a single `--account` from `ReviewCommonArgs::account`. Wiring N reviewers through
-  `select_assignments` lets them fan out naturally across multiple accounts.
+- **Per-invocation strategy override (shipped)**: every direct launcher
+  (`ah claude`, `ah codex`, …), `ah agent start`, and `ah review`
+  commands accept `--accounts-strategy <STRATEGY>` to override
+  `accounts.toml` for one invocation. Values: `default` |
+  `round-robin` | `highest-limit` | `auto`. Has no effect when
+  `--account NAME` pins a single account.
 
-- **`SelectionStrategy::Auto` activation**: today the strategy is selectable in `accounts.toml`
-  but no command yet defaults to it. The plan is to switch defaults per command as we gain
-  confidence in the policy against each provider; the existing `RoundRobin` and `HighestLimit`
-  strategies remain selectable indefinitely.
+- **Multi-slot wiring in `ah review codebase` (shipped)**: with
+  `--accounts-strategy auto` (or `accounts.toml`'s
+  `selection-strategy = "auto"`) and 2+ active accounts for the agent,
+  the per-reviewer launcher loop calls
+  `select_assignments(slots_needed = reviewer_count)` and forwards a
+  distinct `--account NAME` per reviewer (e.g. 6 reviewers × 3 accounts
+  → 2-2-2). Failures loading the registry are non-fatal and degrade
+  gracefully back to the per-launcher single-account resolver.
+
+- **`SelectionStrategy::Auto` activation defaults**: today no command
+  defaults to `Auto` — users opt in via the new `--accounts-strategy
+auto` flag or `accounts.toml`. The plan is to switch defaults per
+  command as we gain confidence in the policy against each provider;
+  `RoundRobin` and `HighestLimit` remain selectable indefinitely.
 
 ## Runtime Credential Switching
 
