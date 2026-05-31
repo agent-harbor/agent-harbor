@@ -307,16 +307,23 @@ impl SessionSocket {
     fn broadcast_data(&self, data: Vec<u8>) {
         let msg = TaskManagerMessage::PtyData(data);
         let framed = msg.to_length_prefixed_bytes();
+        // Hold the backlog lock across both the push and the tx.send. A
+        // late-joining follower in `serve_follower_inner` acquires the same
+        // lock to atomically subscribe + snapshot, which guarantees every
+        // frame is delivered exactly once (via snapshot or live, never
+        // neither). Releasing the lock before the send re-opens the race
+        // where a frame broadcast between a follower's snapshot and
+        // subscribe is silently lost.
         if let Ok(mut bg) = self.backlog.lock() {
             bg.push(framed.clone());
-        }
-        match self.tx.send(framed) {
-            Ok(n) => {
-                trace!("Broadcast sent to {} receivers", n);
-            }
-            Err(_) => {
-                // No receivers yet, data is in backlog for when they connect
-                trace!("No active receivers, data added to backlog");
+            match self.tx.send(framed) {
+                Ok(n) => {
+                    trace!("Broadcast sent to {} receivers", n);
+                }
+                Err(_) => {
+                    // No receivers yet, data is in backlog for when they connect
+                    trace!("No active receivers, data added to backlog");
+                }
             }
         }
     }
@@ -327,8 +334,8 @@ impl SessionSocket {
         let framed = msg.to_length_prefixed_bytes();
         if let Ok(mut bg) = self.backlog.lock() {
             bg.push(framed.clone());
+            let _ = self.tx.send(framed);
         }
-        let _ = self.tx.send(framed);
     }
 
     /// Broadcast PTY exit event to all connected followers.
@@ -342,8 +349,8 @@ impl SessionSocket {
         let framed = msg.to_length_prefixed_bytes();
         if let Ok(mut bg) = self.backlog.lock() {
             bg.push(framed.clone());
+            let _ = self.tx.send(framed);
         }
-        let _ = self.tx.send(framed);
     }
 }
 
@@ -454,11 +461,33 @@ async fn serve_follower_inner<S>(
     debug!("New follower connected to session socket");
     let (mut reader, mut writer) = tokio::io::split(stream);
 
-    // Send backlog first. Backlog frames are stored as
+    // Subscribe to live frames *and* snapshot the backlog under a single
+    // backlog-lock hold. Broadcasters (`broadcast_data` / `broadcast_resize`
+    // / `broadcast_exit` and the resize rebroadcast below) also hold this
+    // same lock across both their `bg.push` and the `tx.send`. That mutual
+    // exclusion is what guarantees every frame is delivered exactly once to
+    // each follower: any frame committed to the backlog before our snapshot
+    // is in `frames`; any frame committed after our snapshot is sent to
+    // `tx` while we hold the lock, so the subscription created here is
+    // already registered and will receive it. Releasing the lock between
+    // subscribe and snapshot (or between push and send on the broadcaster
+    // side) re-opens the race where a frame is added to the backlog after
+    // our snapshot but its `tx.send` runs before our subscribe — losing it
+    // to late-joining followers. Backlog frames are stored as
     // already-length-prefixed `TaskManagerMessage` bytes, which is exactly
-    // the [`ServerToFollower`] wire encoding — so we can write them as-is
+    // the [`ServerToFollower`] wire encoding, so we can write them as-is
     // without re-encoding.
-    let frames = backlog.lock().ok().map(|bg| bg.snapshot()).unwrap_or_default();
+    let (frames, mut rx) = match backlog.lock() {
+        Ok(bg) => {
+            let rx = tx.subscribe();
+            let frames = bg.snapshot();
+            (frames, rx)
+        }
+        Err(_) => {
+            warn!("Session backlog mutex poisoned; dropping follower");
+            return;
+        }
+    };
     debug!("Sending {} backlog frames to new follower", frames.len());
     for frame in frames {
         if writer.write_all(&frame).await.is_err() {
@@ -468,8 +497,6 @@ async fn serve_follower_inner<S>(
     }
     debug!("All backlog frames sent to follower");
 
-    // Subscribe for live frames
-    let mut rx = tx.subscribe();
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     debug!("Follower subscribed to broadcast channel");
     let _writer_task = tokio::spawn(async move {
@@ -523,11 +550,13 @@ async fn serve_follower_inner<S>(
                 // Re-encode through the typed protocol so the broadcast frame
                 // matches what other followers expect — byte-identical to
                 // `TaskManagerMessage::PtyResize((c, r)).to_length_prefixed_bytes()`.
+                // Same atomicity contract as `broadcast_data` etc.: hold the
+                // backlog lock across both push and `tx.send`.
                 let frame = ServerToFollower::Resize { cols, rows }.to_length_prefixed_bytes();
                 if let Ok(mut bg) = backlog.lock() {
                     bg.push(frame.clone());
+                    let _ = tx.send(frame);
                 }
-                let _ = tx.send(frame);
                 let _ = resize_tx.send((cols, rows));
             }
             Ok(FollowerToServer::Ping(id)) => {

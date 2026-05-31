@@ -191,3 +191,116 @@ async fn serve_follower_full_session_over_duplex() {
     // slack since the writer task may still be alive draining the broadcast.
     let _ = timeout(Duration::from_secs(5), server_task).await;
 }
+
+/// Regression test for a snapshot-vs-subscribe race in `serve_follower`.
+///
+/// The pre-fix sequence inside `serve_follower_inner` was:
+///   1. lock backlog → snapshot → release lock
+///   2. write all backlog frames to the follower stream
+///   3. subscribe to `tx`
+///
+/// Producers (`broadcast_data` and friends) did the symmetric thing:
+///   a. lock backlog → push frame → release lock
+///   b. tx.send(frame)
+///
+/// A frame whose push (a) happened *after* the follower's snapshot (1) but
+/// whose `tx.send` (b) completed *before* the follower's subscribe (3) was
+/// silently lost — it was added to the backlog after we already snapshotted,
+/// and the broadcast send returned `Err(no_receivers)` (the only receiver
+/// was created only at step 3). Under load this exact ordering is what
+/// makes `ah-cli::daemon_hot_upgrade_m3` lose the early `:pre` line of a
+/// runner's PTY output to late-joining followers.
+///
+/// This test forces that ordering deterministically by:
+///   * Pre-seeding the backlog with a frame much larger than the duplex
+///     buffer, so step 2 blocks on back-pressure for a measurable window.
+///   * While step 2 is blocked, broadcasting a small "race-frame" using
+///     the exact lock-around-push-and-send invariant that the production
+///     `broadcast_data` now uses after the fix.
+///   * Asserting the race-frame is observed on the follower stream.
+///
+/// Before the fix, the race-frame is missed (write loop is still working
+/// through the pre-seeded frame, so subscribe has not run yet); after the
+/// fix, `serve_follower_inner` subscribes under the same backlog lock as
+/// the snapshot, so any send that happens after the snapshot is guaranteed
+/// to land in the subscription.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_follower_delivers_frames_broadcast_during_backlog_replay() {
+    let (tx, _rx_seed) = broadcast::channel::<Vec<u8>>(64);
+    let backlog = Arc::new(Mutex::new(SessionBacklog::new(64, 4 * 1024 * 1024)));
+    let (inject_tx, _inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (resize_tx, _resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+
+    // Pre-seed the backlog with a frame large enough to back-pressure the
+    // duplex (small max_buf_size below), so the follower's backlog-replay
+    // write yields the runtime and gives the racing broadcast a window in
+    // which to run.
+    let big = vec![b'A'; 256 * 1024];
+    {
+        let mut bg = backlog.lock().expect("lock backlog");
+        bg.push(ServerToFollower::PtyData(big).to_length_prefixed_bytes());
+    }
+
+    let hub = Arc::new(SessionHub {
+        tx: tx.clone(),
+        backlog: backlog.clone(),
+        inject_tx,
+        resize_tx,
+        send_timeout_ms: 5_000,
+    });
+
+    // Tiny duplex buffer guarantees that writing the pre-seeded 256 KiB
+    // frame in step 2 blocks repeatedly until the client side drains.
+    let (server_side, mut client_side) = duplex(4 * 1024);
+    let server_task = tokio::spawn(serve_follower(server_side, hub.clone()));
+
+    // Yield so `serve_follower` makes progress past its lock acquisition
+    // (snapshot + subscribe in the fixed code; snapshot alone in the buggy
+    // code) and enters the backlog-write loop, where back-pressure will
+    // hold it until the client drains.
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Broadcast a race-frame using the same atomicity contract as
+    // `broadcast_data`: hold the backlog lock across both `push` and
+    // `tx.send` so the fix's lock coupling is exercised.
+    let race_payload = b"race-frame-marker\n".to_vec();
+    let race_framed = ServerToFollower::PtyData(race_payload.clone()).to_length_prefixed_bytes();
+    {
+        let mut bg = backlog.lock().expect("lock backlog for broadcast");
+        bg.push(race_framed.clone());
+        let _ = tx.send(race_framed);
+    }
+
+    // Drain the client side until we see the race-frame or hit a deadline.
+    let saw_race_frame = timeout(Duration::from_secs(10), async {
+        loop {
+            match ServerToFollower::read_from(&mut client_side).await {
+                Ok(ServerToFollower::PtyData(data)) => {
+                    if data == race_payload {
+                        return true;
+                    }
+                    // Otherwise it's part of the pre-seeded big frame —
+                    // keep draining to relieve back-pressure.
+                }
+                Ok(_) => {
+                    // Other frame kinds (resize, exit, pong) — ignore.
+                }
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    assert!(
+        saw_race_frame,
+        "serve_follower dropped a frame broadcast during backlog replay; \
+         this is the snapshot-vs-subscribe race fixed by holding the backlog \
+         lock across subscribe+snapshot on the follower and push+send on the \
+         broadcaster",
+    );
+
+    drop(client_side);
+    let _ = timeout(Duration::from_secs(2), server_task).await;
+}
