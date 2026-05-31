@@ -5228,7 +5228,23 @@ impl FsCore {
                     .as_deref()
                     .ok_or("Path outside workspace unexpectedly resolved in upper layer")?;
 
-                // File exists in upper layer - open directly from backstore
+                // File exists in upper layer - open directly from backstore.
+                //
+                // Interpose mode writes new files/dirs to BOTH the backstore
+                // upper layer (via this fd_open's create branch) AND the
+                // workspace lower_dir (for `mkdir` via the new mkdir-to-disk
+                // fix, and historically for `write_at` flush paths). When the
+                // backstore upper file doesn't exist on disk — e.g. a dir
+                // created by `mkdir` lands only on the lower_dir, not the
+                // backstore — fall back to opening the same path on the
+                // lower_dir host fs. The VFS already vouches for the entry's
+                // existence (resolve_path succeeded); we just need to find
+                // SOMEWHERE on the host that holds the actual file.
+                //
+                // Without this fallback GNU `mkdir -p`'s walk-and-
+                // `open(O_DIRECTORY)` pattern fails because the daemon-
+                // created dir is on lower_dir but the daemon tries backstore
+                // upper first and propagates ENOENT.
                 if let Some(backstore) = &self.backstore {
                     use std::os::unix::io::IntoRawFd;
 
@@ -5252,6 +5268,18 @@ impl FsCore {
 
                     match open_options.open(&upper_path) {
                         Ok(file) => Ok(file.into_raw_fd() as i64),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            // Backstore doesn't have it — try the lower_dir
+                            // host path (the original incoming `path`, which
+                            // is the absolute workspace path).
+                            match open_options.open(path) {
+                                Ok(file) => Ok(file.into_raw_fd() as i64),
+                                Err(e2) => Err(format!(
+                                    "Failed to open upper file: {} (lower fallback: {})",
+                                    e, e2
+                                )),
+                            }
+                        }
                         Err(e) => Err(format!("Failed to open upper file: {}", e)),
                     }
                 } else {
