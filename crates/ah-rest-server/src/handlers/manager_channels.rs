@@ -63,12 +63,16 @@ pub struct TestMessageResponse {
 // Helpers
 // =============================================================================
 
-/// Derive the workspace root from the current working directory.
+/// Derive the workspace root for a SingleUser deployment.
 ///
-/// In production the server is typically started inside a workspace;
-/// the CLI does the same thing (`ah manager channels` uses the cwd).
-fn workspace_root() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+/// Prefers the explicit `ServerConfig::workspace_root` (set by `ah daemon` and
+/// by tests).  Falls back to the process's current working directory for
+/// backward compatibility with callers that haven't been updated yet.
+fn workspace_root(config: &ServerConfig) -> PathBuf {
+    config
+        .workspace_root
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
 fn manager_channel_storage_root(config: &ServerConfig) -> PathBuf {
@@ -76,12 +80,12 @@ fn manager_channel_storage_root(config: &ServerConfig) -> PathBuf {
         .recordings_dir
         .as_ref()
         .map(|recordings_dir| recordings_dir.join("manager-channels"))
-        .unwrap_or_else(|| workspace_root().join(".ah").join("manager-channels"))
+        .unwrap_or_else(|| workspace_root(config).join(".ah").join("manager-channels"))
 }
 
 fn registry_path(config: &ServerConfig, tenant_ctx: &TenantContext) -> PathBuf {
     match config.deployment_mode {
-        DeploymentMode::SingleUser => workspace_root().join(".ah").join("channels.toml"),
+        DeploymentMode::SingleUser => workspace_root(config).join(".ah").join("channels.toml"),
         DeploymentMode::MultiTenant => manager_channel_storage_root(config)
             .join("tenants")
             .join(tenant_ctx.tenant_id().as_str())

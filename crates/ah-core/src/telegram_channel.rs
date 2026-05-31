@@ -55,6 +55,12 @@ impl TelegramChannel {
     }
 
     /// Create from channel registry config.
+    ///
+    /// Honors the `AH_TELEGRAM_BASE_URL` environment variable as a base-URL
+    /// override so integration tests can point the Bot API client at a mock
+    /// server without recording the mock URL in `.ah/channels.toml`.  An
+    /// explicit `base_url` key in the config map takes precedence over the
+    /// env var.
     pub fn from_config(config: &std::collections::HashMap<String, String>) -> Result<Self, String> {
         let bot_token = config
             .get("bot_token")
@@ -64,7 +70,15 @@ impl TelegramChannel {
             .get("chat_id")
             .ok_or("Missing 'chat_id' in Telegram channel config")?
             .clone();
-        Ok(Self::new(bot_token, chat_id))
+        let mut channel = Self::new(bot_token, chat_id);
+        if let Some(base_url) = config.get("base_url") {
+            channel = channel.with_base_url(base_url.clone());
+        } else if let Ok(base_url) = std::env::var("AH_TELEGRAM_BASE_URL") {
+            if !base_url.is_empty() {
+                channel = channel.with_base_url(base_url);
+            }
+        }
+        Ok(channel)
     }
 
     /// Return the urgency emoji prefix for a message.
@@ -196,13 +210,6 @@ impl TelegramChannel {
 
         (rx, handle)
     }
-
-    /// Start polling and store the receiver internally for [`subscribe()`].
-    pub fn enable_inbound(&self) {
-        let (rx, handle) = self.start_polling();
-        *self.inbound_rx.lock().unwrap() = Some(rx);
-        *self.poll_handle.lock().unwrap() = Some(handle);
-    }
 }
 
 impl CommunicationChannel for TelegramChannel {
@@ -261,6 +268,21 @@ impl CommunicationChannel for TelegramChannel {
 
     fn subscribe(&self) -> Option<mpsc::Receiver<InboundMessage>> {
         self.inbound_rx.lock().unwrap().take()
+    }
+
+    /// Start long-poll `getUpdates` if it hasn't already been started.
+    ///
+    /// Idempotent: if [`enable_inbound`](Self::enable_inbound) has already been
+    /// called (or a polling task is already running) this is a no-op so the
+    /// router can safely call it from `from_registry`.
+    fn enable_inbound(&self) {
+        let mut handle_slot = self.poll_handle.lock().unwrap();
+        if handle_slot.is_some() {
+            return;
+        }
+        let (rx, handle) = self.start_polling();
+        *self.inbound_rx.lock().unwrap() = Some(rx);
+        *handle_slot = Some(handle);
     }
 }
 

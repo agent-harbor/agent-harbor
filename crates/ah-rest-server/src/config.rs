@@ -164,6 +164,12 @@ pub struct ServerConfig {
 
     /// AH rendezvous directory URL used to resolve cross-machine AgentFS host IDs.
     pub rendezvous_url: Option<String>,
+
+    /// Workspace root the server treats as "the current workspace" for
+    /// SingleUser deployments.  Used to locate `.ah/channels.toml` and other
+    /// per-workspace state.  When `None`, the process's current working
+    /// directory at request time is used (legacy behavior).
+    pub workspace_root: Option<PathBuf>,
 }
 
 /// Execution environment configuration
@@ -258,6 +264,7 @@ impl Default for ServerConfig {
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
             rendezvous_url: None,
+            workspace_root: None,
         }
     }
 }

@@ -170,6 +170,14 @@ pub trait CommunicationChannel: Send + Sync {
     fn subscribe(&self) -> Option<tokio::sync::mpsc::Receiver<InboundMessage>> {
         None // Default: no inbound support
     }
+
+    /// Start any background work needed to receive inbound messages (e.g. long-polling).
+    ///
+    /// Default is a no-op for outbound-only channels.  Inbound-capable channels override
+    /// this to spawn their polling/listening task and stash the receiver where
+    /// [`subscribe`](Self::subscribe) can hand it out.  `ChannelRouter::from_registry`
+    /// calls this on every channel after construction.
+    fn enable_inbound(&self) {}
 }
 
 /// CLI channel -- the built-in default channel using stdout/stderr.
@@ -270,6 +278,10 @@ impl ChannelRouter {
     }
 
     /// Create a router from the channel registry, constructing channels from stored config.
+    ///
+    /// After construction, calls [`CommunicationChannel::enable_inbound`] on every channel
+    /// so inbound-capable transports (e.g. Telegram long-poll) start their background
+    /// listeners.  Channels that don't support inbound use the trait's default no-op.
     pub fn from_registry(registry: &crate::channel_registry::ChannelRegistry) -> Self {
         let mut channels: Vec<Box<dyn CommunicationChannel>> = vec![Box::new(CliChannel)];
 
@@ -293,6 +305,10 @@ impl ChannelRouter {
             {
                 channels.push(Box::new(email));
             }
+        }
+
+        for channel in &channels {
+            channel.enable_inbound();
         }
 
         Self::new(channels)
