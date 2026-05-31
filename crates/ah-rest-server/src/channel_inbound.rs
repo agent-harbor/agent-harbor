@@ -157,7 +157,10 @@ impl ChannelInboundDispatcher {
             return Ok(());
         };
 
-        info!("channel inbound dispatcher started");
+        info!(
+            channels = ?self.registry.channels.keys().collect::<Vec<_>>(),
+            "channel inbound dispatcher started"
+        );
         while let Some(msg) = inbound.recv().await {
             if let Err(e) = self.handle_one(msg).await {
                 warn!(error = %e, "channel inbound dispatch error");
@@ -169,6 +172,11 @@ impl ChannelInboundDispatcher {
 
     /// Test seam: process a single message synchronously.
     pub async fn handle_one(&self, msg: InboundMessage) -> anyhow::Result<()> {
+        debug!(
+            channel = %msg.channel_type,
+            sender = %msg.sender,
+            "dispatcher received inbound message"
+        );
         let Some(conv) = msg.conversation.clone() else {
             debug!("inbound message has no ConversationContext; dropping");
             return Ok(());
@@ -236,7 +244,7 @@ impl ChannelInboundDispatcher {
             }),
         };
 
-        let routed = self.router.route(&outbound);
+        let routed = self.router.route_to_channel(&msg.channel_type, &outbound);
         let outbound_ts = chrono::Utc::now().timestamp();
         store
             .insert(&ChannelMessageRecord {

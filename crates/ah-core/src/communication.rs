@@ -319,6 +319,27 @@ impl ChannelRouter {
         Self::new(vec![Box::new(CliChannel)])
     }
 
+    /// Route a message to a specific channel type, bypassing the
+    /// urgency-based fanout in [`route`](Self::route).
+    ///
+    /// Used by the inbound chat dispatcher: an agent's reply must land
+    /// on the same transport the user messaged from, not on whichever
+    /// channel happens to be first in the router.
+    pub fn route_to_channel(
+        &self,
+        channel_type: &str,
+        message: &ChannelMessage,
+    ) -> Result<MessageId, ChannelError> {
+        let channel = self
+            .channels
+            .iter()
+            .find(|c| c.channel_type() == channel_type && c.status() == ChannelStatus::Connected)
+            .ok_or_else(|| {
+                ChannelError::NotConnected(format!("no connected channel of type '{channel_type}'"))
+            })?;
+        channel.send(message)
+    }
+
     /// Route a message to the most appropriate channel.
     ///
     /// For Critical urgency, sends to ALL connected channels.

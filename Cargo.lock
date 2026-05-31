@@ -1999,6 +1999,7 @@ dependencies = [
  "utoipa-swagger-ui",
  "uuid",
  "validator 0.20.0",
+ "wiremock",
 ]
 
 [[package]]

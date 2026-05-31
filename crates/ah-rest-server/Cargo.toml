@@ -174,7 +174,9 @@ ci-skip-tracker = { workspace = true }
 mockall = { workspace = true }
 serde_yaml = { workspace = true }
 serial_test = "3"
+tempfile = "3"
 tracing-test = "0.2"
+wiremock = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, features = ["abi-7-40"] }
