@@ -240,6 +240,13 @@ pub struct AgentStartArgs {
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
 
+    /// Strategy for selecting an account when multiple are available
+    /// and `--account` is not given. Overrides `accounts.toml` for this
+    /// invocation. One of: `default` | `round-robin` | `highest-limit`
+    /// | `auto`. Has no effect when `--account` pins a single account.
+    #[arg(long = "accounts-strategy", value_name = "STRATEGY")]
+    pub accounts_strategy: Option<ah_credentials::SelectionStrategy>,
+
     /// Output format: text (default), basic-text, json, or stream-json
     ///
     /// - text: Full animated TUI with human-readable text output
@@ -2746,7 +2753,19 @@ impl AgentStartArgs {
         }
 
         // Load credentials configuration
-        let credentials_config = self.load_credentials_config()?;
+        let mut credentials_config = self.load_credentials_config()?;
+
+        // Per-invocation `--accounts-strategy` overrides the config-file
+        // setting so users can opt into Auto (or RoundRobin, etc.) for a
+        // single launch without editing `accounts.toml`. Has no effect on
+        // the `--account NAME` short-circuit path in `resolve_account`.
+        if let Some(strategy_override) = self.accounts_strategy {
+            tracing::debug!(
+                strategy = %strategy_override.as_cli_str(),
+                "Overriding accounts.toml selection_strategy via --accounts-strategy"
+            );
+            credentials_config.selection_strategy = strategy_override;
+        }
 
         let resolution_config = AccountResolutionConfig {
             explicit_account: self.account.clone(),
@@ -7347,6 +7366,7 @@ mod tests {
         let args = AgentStartArgs {
             agent: AgentSoftware::Claude,
             account: None,
+            accounts_strategy: None,
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
@@ -7450,6 +7470,7 @@ mod tests {
         let args = AgentStartArgs {
             agent: AgentSoftware::Claude,
             account: None,
+            accounts_strategy: None,
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,

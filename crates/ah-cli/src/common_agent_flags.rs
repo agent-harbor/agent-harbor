@@ -191,6 +191,15 @@ pub struct CommonAgentFlags {
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
 
+    /// Strategy for selecting an account when multiple are available and
+    /// `--account` is not given. Overrides `accounts.toml` for this
+    /// invocation. One of: `default` | `round-robin` | `highest-limit` |
+    /// `auto`. See `specs/Public/Credentials-Management.md` for the
+    /// policy description. Has no effect when `--account` pins a single
+    /// account.
+    #[arg(long = "accounts-strategy", value_name = "STRATEGY")]
+    pub accounts_strategy: Option<ah_credentials::SelectionStrategy>,
+
     /// Custom LLM API URI
     #[arg(long, value_name = "URI")]
     pub llm_api: Option<String>,
@@ -364,6 +373,7 @@ impl CommonAgentFlags {
         Ok(AgentStartArgs {
             agent: effective_agent,
             account: self.account,
+            accounts_strategy: self.accounts_strategy,
             output_format: self.output_format,
             non_interactive: self.non_interactive,
             agent_ui_style: self.agent_ui_style,
@@ -441,6 +451,7 @@ mod tests {
             allow_kvm: None,
             mcp_config: None,
             account: None,
+            accounts_strategy: None,
             llm_api: None,
             llm_api_key: None,
             non_interactive: false,

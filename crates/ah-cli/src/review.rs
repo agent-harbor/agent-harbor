@@ -269,8 +269,21 @@ pub struct ReviewCommonArgs {
     pub model: Option<String>,
 
     /// Credential account to use for the selected direct agent launcher.
+    /// When set, every reviewer in the campaign launches with this single
+    /// account (back-compat). To fan out N reviewers across multiple
+    /// accounts, leave `--account` unset and pass
+    /// `--accounts-strategy auto` (or configure `accounts.toml`).
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
+
+    /// Strategy for assigning accounts to reviewer slots when `--account`
+    /// is not given. One of: `default` | `round-robin` | `highest-limit`
+    /// | `auto`. Overrides `accounts.toml` for this invocation. `auto`
+    /// runs the scored policy (see
+    /// `specs/Public/Credentials-Management.md`); with 2+ active
+    /// accounts for the agent it fans out reviewers across accounts.
+    #[arg(long = "accounts-strategy", value_name = "STRATEGY")]
+    pub accounts_strategy: Option<ah_credentials::SelectionStrategy>,
 
     /// Disable the launcher sandbox for review agents.
     #[arg(long)]
@@ -810,7 +823,18 @@ impl ReviewInvocation {
             )
         })?;
 
-        for reviewer in reviewers {
+        // Compute per-reviewer account assignments up-front. With
+        // `--account NAME` every reviewer pins to NAME. Without it AND
+        // with the effective strategy = Auto AND 2+ active accounts for
+        // the agent, `select_assignments` fans the reviewers out across
+        // accounts (this is the multi-slot win that motivates the whole
+        // selection module). For every other strategy this returns a
+        // vector of `None` so each per-reviewer launcher resolves its
+        // own account via the existing M9 single-account path.
+        let per_reviewer_accounts =
+            resolve_per_reviewer_accounts(&self.common, reviewers, chrono::Utc::now()).await?;
+
+        for (reviewer_index, reviewer) in reviewers.iter().enumerate() {
             let workspace =
                 prepare_review_workspace(&self.common, repo_root, reviewer, working_copy).await?;
             let workspace_run_dir = if matches!(working_copy, WorkingCopyMode::InPlace) {
@@ -857,11 +881,21 @@ impl ReviewInvocation {
             let archived_output_file =
                 archive_report_dir.join(format!("ah-review-{reviewer}.json"));
             let status_file = run_dir.join(format!("ah-review-{reviewer}.status"));
-            let args = build_launcher_args(
+            let account_override =
+                per_reviewer_accounts.get(reviewer_index).and_then(|opt| opt.as_deref());
+            if let Some(name) = account_override {
+                tracing::info!(
+                    reviewer = %reviewer,
+                    account = %name,
+                    "Multi-slot fan-out: assigned account to reviewer"
+                );
+            }
+            let args = build_launcher_args_with_account(
                 &self.common,
                 &prompt_file,
                 &workspace.exec_path,
                 WorkingCopyMode::InPlace,
+                account_override,
             )?;
             let command = build_review_shell_command(
                 &args,
@@ -1241,6 +1275,172 @@ fn build_launcher_args(
     repo_root: &Path,
     working_copy: WorkingCopyMode,
 ) -> anyhow::Result<Vec<String>> {
+    build_launcher_args_with_account(common, prompt_file, repo_root, working_copy, None)
+}
+
+/// Compute the per-reviewer account assignment for the campaign.
+///
+/// Returns a vector of length `reviewers.len()`. Each entry is either:
+/// - `Some(name)` — this reviewer should launch with `--account NAME`;
+/// - `None` — this reviewer doesn't get a pre-resolved account; the
+///   per-launcher (M9) resolver will pick one when the reviewer runs.
+///
+/// Resolution order:
+/// 1. `--account NAME` (explicit single account) → every reviewer pinned
+///    to NAME, regardless of how many active accounts the registry has.
+///    Back-compat with the pre-`Auto` behaviour.
+/// 2. Effective strategy = `Auto` (from `--accounts-strategy` or
+///    `accounts.toml`) AND the registry has 2+ active accounts for
+///    `common.agent` → call `select_assignments` with
+///    `slots_needed = reviewers.len()`. The policy fans the reviewers
+///    out across accounts in score order (which, with no telemetry
+///    adapter wired, reduces to round-robin + concurrency cap).
+/// 3. Otherwise → return all `None`s. The per-launcher resolver handles
+///    single-account selection for each reviewer independently.
+///
+/// Registry load failures are logged but do not fail the campaign;
+/// the function returns all `None`s and per-launcher resolution takes
+/// over. This keeps the multi-slot fan-out opt-in via configuration
+/// without making the registry a hard dependency of every review run.
+async fn resolve_per_reviewer_accounts(
+    common: &ReviewCommonArgs,
+    reviewers: &[String],
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Vec<Option<String>>> {
+    // Rule 1: explicit --account pins every reviewer.
+    if let Some(account) = common.account.as_ref() {
+        return Ok(vec![Some(account.clone()); reviewers.len()]);
+    }
+
+    // Determine the effective strategy.
+    let mut credentials_config = match load_credentials_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::debug!(
+                "credentials config unavailable for review fan-out ({err:#}); \
+                 deferring to per-launcher resolution"
+            );
+            return Ok(vec![None; reviewers.len()]);
+        }
+    };
+    if let Some(strategy_override) = common.accounts_strategy {
+        credentials_config.selection_strategy = strategy_override;
+    }
+
+    // Rule 3a: only Auto triggers the multi-slot fan-out path. Other
+    // strategies (Default / RoundRobin / HighestLimit) are designed
+    // around single-account selection and are deferred to the
+    // per-launcher resolver, which will rotate / pick per reviewer
+    // exactly as it does today.
+    if credentials_config.selection_strategy != ah_credentials::SelectionStrategy::Auto {
+        return Ok(vec![None; reviewers.len()]);
+    }
+
+    // Load the registry. Failure here is non-fatal — defer to the
+    // per-launcher path so the campaign isn't blocked on a missing
+    // registry directory in dev environments.
+    let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
+    if let Err(err) = registry.load().await {
+        tracing::debug!(
+            "credentials registry load failed for review fan-out ({err:#}); \
+             deferring to per-launcher resolution"
+        );
+        return Ok(vec![None; reviewers.len()]);
+    }
+
+    let active_accounts = registry.active_accounts_for_agent(&common.agent).await;
+    let rotation = match ah_credentials::load_rotation_state(&credentials_config).await {
+        Ok(state) => state,
+        Err(err) => {
+            tracing::debug!(
+                "rotation state load failed ({err:#}); using fresh RotationState for this run"
+            );
+            ah_credentials::RotationState::new()
+        }
+    };
+    let weights = ah_credentials::PolicyWeights::default();
+    let result = fan_out_accounts_via_policy(
+        &common.agent,
+        reviewers,
+        &active_accounts,
+        &rotation,
+        &weights,
+        now,
+    );
+    tracing::info!(
+        reviewers = reviewers.len(),
+        active_accounts = active_accounts.len(),
+        assigned = result.iter().filter(|x| x.is_some()).count(),
+        "Resolved per-reviewer accounts via SelectionStrategy::Auto fan-out"
+    );
+    Ok(result)
+}
+
+/// Pure helper: given the agent and the *already-loaded* active accounts,
+/// fan reviewers out across accounts via the scored selection policy and
+/// return a per-reviewer assignment vector. Extracted so the policy
+/// branch is unit-testable without setting up an AccountRegistry on disk.
+fn fan_out_accounts_via_policy(
+    agent: &ah_credentials::AgentSoftware,
+    reviewers: &[String],
+    active_accounts: &[ah_credentials::Account],
+    rotation: &ah_credentials::RotationState,
+    weights: &ah_credentials::PolicyWeights,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<Option<String>> {
+    // With 0 or 1 active accounts there's nothing to fan out; single-
+    // account semantics are simpler to reason about via the per-launcher
+    // resolver.
+    if active_accounts.len() < 2 {
+        return vec![None; reviewers.len()];
+    }
+    let candidates: Vec<ah_credentials::AccountCandidate> = active_accounts
+        .iter()
+        .map(|account| ah_credentials::AccountCandidate {
+            account: account.clone(),
+            concurrent_sessions: 0,
+        })
+        .collect();
+    let assignments = ah_credentials::select_assignments(
+        &candidates,
+        reviewers.len(),
+        weights,
+        rotation,
+        agent,
+        now,
+    );
+    let mut result = vec![None; reviewers.len()];
+    for assignment in assignments {
+        if assignment.slot < result.len() {
+            result[assignment.slot] = Some(assignment.account_name);
+        }
+    }
+    result
+}
+
+/// Load `CredentialsConfig` for the running process. Mirrors the helper
+/// in `agent/start.rs::load_credentials_config` (which is private to that
+/// module). Kept local so the review path doesn't have to take a
+/// dependency on the agent-start internals.
+fn load_credentials_config() -> anyhow::Result<ah_credentials::CredentialsConfig> {
+    let base_config_dir = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
+        dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("agent-harbor")
+    });
+    Ok(ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir))
+}
+
+/// Variant of [`build_launcher_args`] that lets the caller supply a
+/// per-reviewer account override (e.g. from `select_assignments`'s
+/// multi-slot fan-out). When `account_override` is `Some`, it wins over
+/// `common.account`; when both are `None`, no `--account` is forwarded
+/// and the per-launcher resolver picks the account itself.
+fn build_launcher_args_with_account(
+    common: &ReviewCommonArgs,
+    prompt_file: &Path,
+    repo_root: &Path,
+    working_copy: WorkingCopyMode,
+    account_override: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
     let launcher = launcher_for_agent(common.agent)?;
     let mut args = Vec::new();
     args.push(launcher.subcommand.to_string());
@@ -1262,9 +1462,13 @@ fn build_launcher_args(
         args.push("--model".to_string());
         args.push(model.clone());
     }
-    if let Some(account) = &common.account {
+    // Account precedence: explicit per-reviewer override (multi-slot
+    // fan-out) > common.account (explicit single-account flag) > None
+    // (let the per-launcher resolver pick).
+    let chosen_account = account_override.map(|s| s.to_string()).or_else(|| common.account.clone());
+    if let Some(account) = chosen_account {
         args.push("--account".to_string());
-        args.push(account.clone());
+        args.push(account);
     }
     if common.no_sandbox {
         args.push("--no-sandbox".to_string());
@@ -4212,6 +4416,7 @@ mod tests {
             agent: AgentSoftware::Claude,
             model: None,
             account: None,
+            accounts_strategy: None,
             no_sandbox: false,
             allow_network: None,
             web: false,
@@ -6570,6 +6775,171 @@ mod tests {
         assert_eq!(
             current, "security-review",
             "user's branch must be restored even when no reviewer commits exist"
+        );
+    }
+
+    // =========================================================================
+    // Multi-account fan-out across reviewers (SelectionStrategy::Auto)
+    // =========================================================================
+
+    fn make_active_account(name: &str) -> ah_credentials::Account {
+        let mut account =
+            ah_credentials::Account::new(name.to_string(), ah_credentials::AgentSoftware::Claude);
+        account.status = ah_credentials::AccountStatus::Active;
+        account
+    }
+
+    fn fan_out_now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z").unwrap().into()
+    }
+
+    #[test]
+    fn fan_out_returns_all_none_when_fewer_than_two_active_accounts() {
+        let reviewers = vec!["r1".to_string(), "r2".to_string(), "r3".to_string()];
+        let weights = ah_credentials::PolicyWeights::default();
+        let rotation = ah_credentials::RotationState::new();
+
+        // Empty registry → all None (per-launcher path handles single-account).
+        let result = fan_out_accounts_via_policy(
+            &ah_credentials::AgentSoftware::Claude,
+            &reviewers,
+            &[],
+            &rotation,
+            &weights,
+            fan_out_now(),
+        );
+        assert_eq!(result, vec![None, None, None]);
+
+        // Single account → still all None (the per-launcher OnlyAccount
+        // fast path will pick it).
+        let one = vec![make_active_account("solo")];
+        let result = fan_out_accounts_via_policy(
+            &ah_credentials::AgentSoftware::Claude,
+            &reviewers,
+            &one,
+            &rotation,
+            &weights,
+            fan_out_now(),
+        );
+        assert_eq!(result, vec![None, None, None]);
+    }
+
+    #[test]
+    fn fan_out_distributes_six_reviewers_across_three_accounts_two_each() {
+        let reviewers: Vec<String> = (0..6).map(|i| format!("reviewer-{i}")).collect();
+        let accounts = vec![
+            make_active_account("a"),
+            make_active_account("b"),
+            make_active_account("c"),
+        ];
+        let weights = ah_credentials::PolicyWeights::default();
+        let rotation = ah_credentials::RotationState::new();
+        let result = fan_out_accounts_via_policy(
+            &ah_credentials::AgentSoftware::Claude,
+            &reviewers,
+            &accounts,
+            &rotation,
+            &weights,
+            fan_out_now(),
+        );
+        assert_eq!(result.len(), 6);
+        // Each named account should receive exactly two slots (cap=2 by
+        // default, three accounts, six slots → 2-2-2).
+        let mut counts: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+        for entry in &result {
+            let name = entry.as_deref().expect("every slot must be assigned in 6/3 case");
+            *counts.entry(name).or_insert(0) += 1;
+        }
+        assert_eq!(counts.get("a"), Some(&2), "{counts:?}");
+        assert_eq!(counts.get("b"), Some(&2), "{counts:?}");
+        assert_eq!(counts.get("c"), Some(&2), "{counts:?}");
+    }
+
+    #[test]
+    fn fan_out_caps_assignment_when_slots_exceed_capacity() {
+        // 8 reviewers, 2 accounts at cap=2 → only 4 assignments; the
+        // remaining 4 slots are None so the per-launcher path will
+        // surface "no eligible account" for them.
+        let reviewers: Vec<String> = (0..8).map(|i| format!("reviewer-{i}")).collect();
+        let accounts = vec![make_active_account("a"), make_active_account("b")];
+        let weights = ah_credentials::PolicyWeights::default();
+        let rotation = ah_credentials::RotationState::new();
+        let result = fan_out_accounts_via_policy(
+            &ah_credentials::AgentSoftware::Claude,
+            &reviewers,
+            &accounts,
+            &rotation,
+            &weights,
+            fan_out_now(),
+        );
+        assert_eq!(result.len(), 8);
+        let assigned = result.iter().filter(|x| x.is_some()).count();
+        assert_eq!(assigned, 4, "max 2 accounts * cap 2 = 4 assignments");
+        let unassigned = result.iter().filter(|x| x.is_none()).count();
+        assert_eq!(unassigned, 4);
+    }
+
+    #[test]
+    fn build_launcher_args_with_account_override_wins_over_common_account() {
+        // common.account = "pinned" but reviewer slot got "from-policy".
+        // The override must win so the multi-slot fan-out actually
+        // controls which account each reviewer launches with.
+        let mut args = common_args();
+        args.account = Some("pinned".to_string());
+        let prompt_file = Path::new("/tmp/p.md");
+        let repo_root = Path::new("/tmp/repo");
+        let command_args = build_launcher_args_with_account(
+            &args,
+            prompt_file,
+            repo_root,
+            WorkingCopyMode::InPlace,
+            Some("from-policy"),
+        )
+        .expect("args");
+        assert!(
+            command_args.windows(2).any(|w| w == ["--account", "from-policy"]),
+            "override must win: {command_args:?}"
+        );
+        assert!(
+            !command_args.windows(2).any(|w| w == ["--account", "pinned"]),
+            "common.account must be replaced by the override: {command_args:?}"
+        );
+    }
+
+    #[test]
+    fn build_launcher_args_with_account_falls_back_to_common_account() {
+        // No per-reviewer override → use common.account (back-compat).
+        let mut args = common_args();
+        args.account = Some("only-one".to_string());
+        let command_args = build_launcher_args_with_account(
+            &args,
+            Path::new("/tmp/p.md"),
+            Path::new("/tmp/repo"),
+            WorkingCopyMode::InPlace,
+            None,
+        )
+        .expect("args");
+        assert!(
+            command_args.windows(2).any(|w| w == ["--account", "only-one"]),
+            "fallback to common.account must work: {command_args:?}"
+        );
+    }
+
+    #[test]
+    fn build_launcher_args_with_no_account_anywhere_omits_the_flag() {
+        let args = common_args();
+        // common_args() default has account: None
+        let command_args = build_launcher_args_with_account(
+            &args,
+            Path::new("/tmp/p.md"),
+            Path::new("/tmp/repo"),
+            WorkingCopyMode::InPlace,
+            None,
+        )
+        .expect("args");
+        assert!(
+            !command_args.iter().any(|a| a == "--account"),
+            "no account anywhere → no --account flag: {command_args:?}"
         );
     }
 }

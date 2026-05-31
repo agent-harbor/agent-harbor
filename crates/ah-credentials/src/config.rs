@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::str::FromStr;
 
 /// Strategy for selecting which credential account to use when multiple are available.
 ///
@@ -41,6 +42,46 @@ pub enum SelectionStrategy {
     /// Kept side-by-side with `RoundRobin` and `HighestLimit` while we
     /// collect operational data on which policy to keep.
     Auto,
+}
+
+impl SelectionStrategy {
+    /// The set of human-readable strategy names accepted by the CLI flag
+    /// parser. Kept here (rather than on the clap side) so the spec, the
+    /// help text, and the parser stay in sync.
+    pub const CLI_VALUES: &'static [&'static str] =
+        &["default", "round-robin", "highest-limit", "auto"];
+
+    /// Render the strategy as the same kebab-case string the CLI parser
+    /// accepts. Useful for `--help` text, log lines, and round-trip tests.
+    pub fn as_cli_str(&self) -> &'static str {
+        match self {
+            SelectionStrategy::Default => "default",
+            SelectionStrategy::RoundRobin => "round-robin",
+            SelectionStrategy::HighestLimit => "highest-limit",
+            SelectionStrategy::Auto => "auto",
+        }
+    }
+}
+
+impl FromStr for SelectionStrategy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Accept both kebab-case (the spec form) and snake_case (handy
+        // when the value lands here via `RUST_LOG`-style env vars).
+        match s.trim() {
+            "default" => Ok(SelectionStrategy::Default),
+            "round-robin" | "round_robin" | "roundrobin" => Ok(SelectionStrategy::RoundRobin),
+            "highest-limit" | "highest_limit" | "highestlimit" => {
+                Ok(SelectionStrategy::HighestLimit)
+            }
+            "auto" => Ok(SelectionStrategy::Auto),
+            other => Err(format!(
+                "unknown selection strategy {other:?}; expected one of {:?}",
+                SelectionStrategy::CLI_VALUES
+            )),
+        }
+    }
 }
 
 /// Credentials-related configuration section
