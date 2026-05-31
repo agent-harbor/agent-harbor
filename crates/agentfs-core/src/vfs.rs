@@ -5561,26 +5561,30 @@ impl FsCore {
                                     }
                                 }
 
-                                // Create the file in backstore and return a real fd
+                                // Create the file and return a real fd. In
+                                // interpose mode with a HostFs backstore, the
+                                // host's workspace lower_dir is the source of
+                                // truth for kernel-level operations (exec,
+                                // chdir, sandboxed binaries that bypass the
+                                // shim). Writing only to the backstore upper
+                                // path leaves the file invisible to those
+                                // ops, which breaks any toolchain that does
+                                // open+write+exec or open+write+stat outside
+                                // the shim's hook chain (gcc -> ld -> exec
+                                // bin/nim is the canonical bench-nim case;
+                                // git init writing .git/{HEAD,config,…} that
+                                // it then re-reads via stat64 is another).
+                                //
+                                // Prefer the workspace `path` directly so the
+                                // new file is observable on the real fs the
+                                // moment fd_open returns. Fall back to the
+                                // backstore upper path if the workspace
+                                // create fails (read-only mount, permissions,
+                                // etc.) so non-workspace paths still work via
+                                // the backstore.
                                 if let Some(backstore) = &self.backstore {
                                     use std::os::unix::io::IntoRawFd;
 
-                                    // Use vfs_path for the backstore path
-                                    let upper_path = backstore
-                                        .root_path()
-                                        .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
-
-                                    // Ensure parent directories exist in backstore
-                                    if let Some(parent) = upper_path.parent() {
-                                        if let Err(e) = std::fs::create_dir_all(parent) {
-                                            return Err(format!(
-                                                "Failed to create parent directories: {}",
-                                                e
-                                            ));
-                                        }
-                                    }
-
-                                    // Create and open the file with appropriate flags
                                     let mut open_options = std::fs::OpenOptions::new();
                                     open_options.read(read);
                                     open_options.create(true);
@@ -5594,14 +5598,65 @@ impl FsCore {
                                         open_options.append(true);
                                     }
 
-                                    match open_options.open(&upper_path) {
-                                        Ok(file) => {
-                                            // Clear any whiteout so the new file is visible
-                                            self.clear_whiteout(&pid_struct, vfs_path);
-                                            Ok(file.into_raw_fd() as i64)
+                                    // Try workspace first (the kernel-visible
+                                    // path). Ensure parent dirs exist on the
+                                    // workspace.
+                                    let workspace_open = if let Some(parent) = path.parent() {
+                                        let parent_created =
+                                            std::fs::create_dir_all(parent).is_ok();
+                                        if parent_created {
+                                            open_options.open(path)
+                                        } else {
+                                            Err(std::io::Error::other(
+                                                "parent unavailable on workspace",
+                                            ))
                                         }
-                                        Err(e) => Err(format!("Failed to create new file: {}", e)),
+                                    } else {
+                                        open_options.open(path)
+                                    };
+
+                                    let file = match workspace_open {
+                                        Ok(file) => file,
+                                        Err(_workspace_err) => {
+                                            // Fall back to backstore upper path.
+                                            let upper_path = backstore.root_path().join(
+                                                vfs_path.strip_prefix("/").unwrap_or(vfs_path),
+                                            );
+                                            if let Some(parent) = upper_path.parent() {
+                                                if let Err(e) = std::fs::create_dir_all(parent) {
+                                                    return Err(format!(
+                                                        "Failed to create parent directories: {}",
+                                                        e
+                                                    ));
+                                                }
+                                            }
+                                            match open_options.open(&upper_path) {
+                                                Ok(f) => f,
+                                                Err(e) => {
+                                                    return Err(format!(
+                                                        "Failed to create new file: {}",
+                                                        e
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    };
+
+                                    // Set the requested creation mode on disk
+                                    // so subsequent kernel-level access(X_OK)
+                                    // and exec see the right bits without
+                                    // needing a separate chmod round-trip.
+                                    {
+                                        use std::os::unix::fs::PermissionsExt;
+                                        let _ = std::fs::set_permissions(
+                                            path,
+                                            std::fs::Permissions::from_mode(create_mode & 0o7777),
+                                        );
                                     }
+
+                                    // Clear any whiteout so the new file is visible
+                                    self.clear_whiteout(&pid_struct, vfs_path);
+                                    Ok(file.into_raw_fd() as i64)
                                 } else {
                                     Err("No backstore configured for interpose mode".to_string())
                                 }
