@@ -1,0 +1,24 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario that drives the mock-agent for the Telegram chat dispatcher
+# integration test (crates/ah-rest-server/tests/chat_telegram_roundtrip.rs).
+#
+# When the dispatcher hands an inbound Telegram message to the agent via an
+# ACP `session/prompt` request, the agent emits a scripted assistant message.
+# The dispatcher captures that text via `AgentMessageChunk` notifications
+# and forwards it to the Telegram bot API as the reply.
+#
+# The exact wording is asserted by the integration test, so don't change it
+# without updating the assertion.
+
+name: telegram_chat_scenario
+initialPrompt: hello agent harbor
+repo:
+  init: true
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: |-
+              ack from the mock agent
+            relativeTime: 0

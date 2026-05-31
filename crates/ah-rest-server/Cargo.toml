@@ -163,6 +163,7 @@ uuid = { workspace = true }
 validator = { workspace = true }
 
 [dev-dependencies]
+agent-client-protocol-schema = { workspace = true }
 ah-access-pointd = { workspace = true }
 ah-cli = { workspace = true }
 ah-config-types = { workspace = true }
@@ -171,7 +172,9 @@ ah-followerd = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ci-skip-tracker = { workspace = true }
+mock-agent = { workspace = true }
 mockall = { workspace = true }
+piper = "0.2"
 serde_yaml = { workspace = true }
 serial_test = "3"
 tempfile = "3"

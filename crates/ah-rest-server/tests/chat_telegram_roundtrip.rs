@@ -30,10 +30,13 @@
 //! serially with respect to any other test that reads the same env var.
 //! `#[serial_test::serial]` enforces that.
 
+use ah_core::communication::InboundMessage;
 use ah_rest_server::Server;
-use ah_rest_server::channel_inbound::{HandlerReply, test_handler::ScriptedHandler};
+use ah_rest_server::channel_inbound::{HandlerContext, HandlerReply, MessageHandler};
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_scenario_format::{Scenario, ScenarioLoader, ScenarioSource};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -44,6 +47,217 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const BOT_TOKEN: &str = "test-token";
 const CHAT_ID: i64 = 42;
 const INBOUND_MESSAGE_ID: i64 = 777;
+
+/// Scenario YAML driven by `mock-agent`'s `ScenarioAgent` for this test.
+/// The assistant reply text in this file is asserted verbatim below.
+const TELEGRAM_CHAT_SCENARIO: &str = "../../tests/scenarios/mock-agent/telegram_chat_scenario.yaml";
+
+/// Load the scenario YAML once at test setup so the handler doesn't pay the
+/// disk-read cost per inbound message.
+fn load_scenario(path: &Path) -> Arc<Scenario> {
+    let loader = ScenarioLoader::from_sources([ScenarioSource::File(path.to_path_buf())])
+        .expect("ScenarioLoader::from_sources");
+    let record = loader
+        .scenarios()
+        .first()
+        .expect("scenario file should contain at least one scenario")
+        .clone();
+    Arc::new(record.scenario)
+}
+
+/// A `MessageHandler` that drives a real `mock_agent::ScenarioAgent` over an
+/// in-process ACP connection for every inbound message.
+///
+/// This is the agent side an end user would hit if they wired the dispatcher
+/// to spawn `mock-agent` (or any other ACP-compliant agent).  The pattern
+/// mirrors `crates/mock-agent/tests/acp_integration.rs`: build a
+/// `ScenarioAgent` from the YAML, wire it to a `ClientSideConnection` via
+/// `piper::pipe`s, send the inbound text as a `session/prompt`, and capture
+/// the agent's `AgentMessageChunk` notifications to reconstruct the reply.
+struct MockAgentScenarioHandler {
+    scenario: Arc<Scenario>,
+}
+
+impl MockAgentScenarioHandler {
+    fn new(scenario_path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            scenario: load_scenario(&scenario_path),
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct CapturingClient {
+    notifications: Arc<tokio::sync::Mutex<Vec<agent_client_protocol_schema::SessionNotification>>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl agent_client_protocol::Client for CapturingClient {
+    async fn request_permission(
+        &self,
+        _args: agent_client_protocol_schema::RequestPermissionRequest,
+    ) -> Result<
+        agent_client_protocol_schema::RequestPermissionResponse,
+        agent_client_protocol_schema::Error,
+    > {
+        Err(agent_client_protocol_schema::Error::method_not_found())
+    }
+
+    async fn session_notification(
+        &self,
+        args: agent_client_protocol_schema::SessionNotification,
+    ) -> Result<(), agent_client_protocol_schema::Error> {
+        self.notifications.lock().await.push(args);
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl MessageHandler for MockAgentScenarioHandler {
+    async fn handle(
+        &self,
+        message: &InboundMessage,
+        _ctx: &HandlerContext,
+    ) -> anyhow::Result<Option<HandlerReply>> {
+        let scenario = self.scenario.clone();
+        let inbound_text = message.content.clone();
+
+        // ACP's `Agent`/`Client` traits are `?Send`, so the connection loop
+        // must run on a single-threaded runtime with a `LocalSet`.  Spawn a
+        // dedicated OS thread per inbound message, host a current-thread
+        // tokio runtime + LocalSet there, and shuttle the reply back via a
+        // oneshot.  Keeps the dispatcher's outer `MessageHandler::handle`
+        // future `Send` as required by the trait.
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current_thread runtime");
+            let result: anyhow::Result<String> = rt.block_on(async move {
+                tokio::task::LocalSet::new()
+                    .run_until(run_scenario_once(scenario, inbound_text))
+                    .await
+            });
+            let _ = reply_tx.send(result);
+        });
+
+        let reply = reply_rx
+            .await
+            .map_err(|e| anyhow::anyhow!("scenario handler thread crashed: {e}"))??;
+        if reply.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(HandlerReply::text(reply)))
+        }
+    }
+}
+
+async fn run_scenario_once(
+    scenario: Arc<Scenario>,
+    inbound_text: String,
+) -> anyhow::Result<String> {
+    use agent_client_protocol::Agent;
+    use agent_client_protocol_schema::{
+        ClientCapabilities, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
+        SessionId, TextContent,
+    };
+    use mock_agent::executor::{ScenarioAgent, ScenarioExecutor};
+    use tokio::sync::mpsc;
+
+    let executor = ScenarioExecutor::new(scenario);
+    let transcript = executor.to_acp_transcript(None, None, None, None);
+    let agent = ScenarioAgent::new(transcript);
+
+    let (client_to_agent_rx, client_to_agent_tx) = piper::pipe(8192);
+    let (agent_to_client_rx, agent_to_client_tx) = piper::pipe(8192);
+
+    let client = CapturingClient::default();
+
+    let (agent_conn, agent_io) = agent_client_protocol::AgentSideConnection::new(
+        agent.clone(),
+        client_to_agent_tx,
+        agent_to_client_rx,
+        |fut| {
+            tokio::task::spawn_local(fut);
+        },
+    );
+
+    let (client_conn, client_io) = agent_client_protocol::ClientSideConnection::new(
+        client.clone(),
+        agent_to_client_tx,
+        client_to_agent_rx,
+        |fut| {
+            tokio::task::spawn_local(fut);
+        },
+    );
+
+    // Pump scenario notifications from the agent into the agent-side
+    // connection so the client sees `session/update` frames.
+    let (note_tx, mut note_rx) = mpsc::unbounded_channel();
+    agent.set_notifier(note_tx).await;
+    tokio::task::spawn_local(async move {
+        while let Some(note) = note_rx.recv().await {
+            let _ = agent_conn.notify(
+                agent_client_protocol::CLIENT_METHOD_NAMES.session_update,
+                Some(agent_client_protocol_schema::AgentNotification::SessionNotification(note)),
+            );
+        }
+    });
+
+    tokio::task::spawn_local(agent_io);
+    tokio::task::spawn_local(client_io);
+
+    client_conn
+        .initialize(InitializeRequest {
+            protocol_version: agent_client_protocol_schema::VERSION,
+            client_capabilities: ClientCapabilities::default(),
+            meta: None,
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ACP initialize failed: {e:?}"))?;
+
+    client_conn
+        .new_session(NewSessionRequest {
+            mcp_servers: vec![],
+            cwd: std::path::PathBuf::from("/tmp"),
+            meta: None,
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ACP new_session failed: {e:?}"))?;
+
+    client_conn
+        .prompt(PromptRequest {
+            session_id: SessionId(Arc::from("mock-session")),
+            prompt: vec![ContentBlock::Text(TextContent {
+                annotations: None,
+                text: inbound_text,
+                meta: None,
+            })],
+            meta: None,
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ACP prompt failed: {e:?}"))?;
+
+    // The scenario agent emits notifications synchronously inside the
+    // prompt response; a few yields let the in-process io tasks drain
+    // them before we read.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+
+    let notes = client.notifications.lock().await;
+    let mut reply = String::new();
+    for note in notes.iter() {
+        if let agent_client_protocol_schema::SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::Text(text),
+        } = &note.update
+        {
+            reply.push_str(&text.text);
+        }
+    }
+    Ok(reply)
+}
 
 fn write_channels_toml(workspace_root: &std::path::Path) {
     let ah_dir = workspace_root.join(".ah");
@@ -182,8 +396,14 @@ async fn telegram_inbound_reaches_agent_and_reply_is_sent() {
 
     let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
-    let (handler, _seen_rx) =
-        ScriptedHandler::new([Some(HandlerReply::text("ack from the integration test"))]);
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let scenario_path = manifest_dir.join(TELEGRAM_CHAT_SCENARIO);
+    assert!(
+        scenario_path.exists(),
+        "missing scenario file: {}",
+        scenario_path.display()
+    );
+    let handler = MockAgentScenarioHandler::new(scenario_path);
 
     let server = Server::with_state(config, state)
         .await
@@ -219,8 +439,8 @@ async fn telegram_inbound_reaches_agent_and_reply_is_sent() {
     );
     let text = body["text"].as_str().unwrap_or_default();
     assert!(
-        text.contains("ack from the integration test"),
-        "outbound text should contain the scripted reply, got: {text}"
+        text.contains("ack from the mock agent"),
+        "outbound text should contain the scenario-scripted reply, got: {text}"
     );
     assert_eq!(
         body["reply_to_message_id"].as_i64(),
