@@ -1096,7 +1096,9 @@ fn build_default_chat_dispatcher(
     config: &ServerConfig,
     state: &AppState,
 ) -> Option<crate::channel_inbound::ChannelInboundDispatcher> {
-    use crate::channel_inbound::{AckHandler, dispatcher_from_state};
+    use crate::channel_inbound::{
+        AckHandler, MessageHandler, RealAgentHandler, dispatcher_from_state,
+    };
     use ah_core::channel_registry::ChannelRegistry;
     use ah_local_db::TenantContext;
     use std::path::PathBuf;
@@ -1107,12 +1109,35 @@ fn build_default_chat_dispatcher(
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let registry = ChannelRegistry::load(&workspace_root);
 
+    // Pick the handler based on the first registration's `agent` field.
+    // Today: one registration → one handler.  Multi-channel-with-different-
+    // agents wiring is a follow-up.
+    let handler: std::sync::Arc<dyn MessageHandler> = registry
+        .channels
+        .values()
+        .find_map(|reg| reg.agent().map(str::to_string))
+        .map(|agent_name| {
+            let agent_workspace = registry
+                .channels
+                .values()
+                .find_map(|reg| reg.workspace().map(PathBuf::from))
+                .unwrap_or_else(|| workspace_root.clone());
+            info!(
+                agent = %agent_name,
+                workspace = %agent_workspace.display(),
+                "chat dispatcher will invoke real agent per message"
+            );
+            std::sync::Arc::new(RealAgentHandler::for_agent(&agent_name, agent_workspace))
+                as std::sync::Arc<dyn MessageHandler>
+        })
+        .unwrap_or_else(|| std::sync::Arc::new(AckHandler) as std::sync::Arc<dyn MessageHandler>);
+
     dispatcher_from_state(
         state.db.clone(),
         state.channel_router.clone(),
         registry,
         TenantContext::default(),
-        std::sync::Arc::new(AckHandler),
+        handler,
     )
 }
 
