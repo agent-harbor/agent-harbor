@@ -6222,6 +6222,20 @@ mod interpose {
 
             match send_link_request(c_old_path, c_new_path) {
                 Ok(()) => {
+                    // Mirror the hardlink on the workspace lower_dir so the
+                    // kernel-visible filesystem stays in sync with the
+                    // daemon's VFS. Without this git's index-pack
+                    // `link(tmp_pack_XXX, pack-HASH.pack)` registers the
+                    // link only in the VFS; the subsequent
+                    // `unlink(tmp_pack_XXX)` (now hooked + call_next!'d to
+                    // workspace) removes the only on-disk copy and
+                    // pack-HASH.pack becomes a phantom entry — the next
+                    // `open(pack-HASH.pack)` hits ENOENT against the
+                    // workspace, and git surfaces "repeatedly vanishing
+                    // file" + "unable to rename temporary".
+                    let saved_errno = unsafe { get_errno() };
+                    stackable_hooks::call_next!(old_path, new_path);
+                    unsafe { set_errno(saved_errno) };
                     log_message("link succeeded");
                     0 // Success
                 }
@@ -6254,6 +6268,9 @@ mod interpose {
 
             match send_linkat_request(old_dirfd, c_old_path, new_dirfd, c_new_path, flags) {
                 Ok(()) => {
+                    let saved_errno = unsafe { get_errno() };
+                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+                    unsafe { set_errno(saved_errno) };
                     log_message("linkat succeeded");
                     0 // Success
                 }
@@ -6286,6 +6303,9 @@ mod interpose {
 
             match send_symlink_request(c_target, c_linkpath) {
                 Ok(()) => {
+                    let saved_errno = unsafe { get_errno() };
+                    stackable_hooks::call_next!(target, linkpath);
+                    unsafe { set_errno(saved_errno) };
                     log_message("symlink succeeded");
                     0 // Success
                 }
@@ -6318,6 +6338,9 @@ mod interpose {
 
             match send_symlinkat_request(c_target, new_dirfd, c_linkpath) {
                 Ok(()) => {
+                    let saved_errno = unsafe { get_errno() };
+                    stackable_hooks::call_next!(target, new_dirfd, linkpath);
+                    unsafe { set_errno(saved_errno) };
                     log_message("symlinkat succeeded");
                     0 // Success
                 }
