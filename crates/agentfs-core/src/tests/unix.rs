@@ -1865,3 +1865,64 @@ fn test_readlink_on_non_symlink_returns_einval_not_enoent() {
         ),
     }
 }
+
+/// Regression test for bench-nim koch-boot's `mkdir -p` race:
+/// GNU `mkdir -p` walks the path with `chdir` + relative `mkdir` at
+/// each level, then immediately opens each newly-created component
+/// with `O_DIRECTORY` to verify and chmod. In interpose mode with a
+/// HostFs backstore, the VFS mkdir used to only update its in-memory
+/// node and let backstore reconciliation eventually persist the dir
+/// to disk. The very next `open(O_DIRECTORY)` would bottom out in
+/// the backstore looking for the upper-layer dir and surface ENOENT
+/// from `Failed to open upper file: No such file or directory`,
+/// breaking the bench's git clone of `dist/checksums` and any other
+/// `mkdir -p` chain.
+///
+/// The fix: mkdir for workspace paths in interpose mode now
+/// synchronously persists the dir to the host fs and chowns it to
+/// the caller's uid (so sandboxed processes can write into it).
+/// This test exercises that path and asserts the dir is visible on
+/// disk *immediately* after the FsCore::mkdir call returns.
+#[test]
+fn test_mkdir_workspace_persists_to_disk_in_interpose() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    let new_dir = lower_dir.join("freshly-created");
+    core.mkdir(&pid, &new_dir, 0o755).expect("mkdir workspace dir");
+
+    // The directory MUST be observable on the real host fs without any
+    // backstore-flush latency — the very next syscall might be a kernel
+    // chdir/open that bypasses our shim.
+    let meta =
+        std::fs::symlink_metadata(&new_dir).expect("mkdir must persist to host fs synchronously");
+    assert!(meta.is_dir(), "host entry must be a directory");
+    assert_eq!(
+        meta.uid(),
+        my_uid,
+        "host dir must be chowned to caller uid {}, got {}",
+        my_uid,
+        meta.uid()
+    );
+    assert_eq!(
+        meta.mode() & 0o777,
+        0o755,
+        "host dir mode must reflect the mkdir mode arg"
+    );
+
+    // A nested mkdir on top of the just-created parent must also work
+    // (this exercises the `mkdir -p` walk-and-open pattern: parent
+    // already on disk, child needs to land there immediately).
+    let nested = new_dir.join("nested");
+    core.mkdir(&pid, &nested, 0o755).expect("nested mkdir");
+    assert!(std::fs::symlink_metadata(&nested).unwrap().is_dir());
+}

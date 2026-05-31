@@ -6902,6 +6902,55 @@ impl FsCore {
         // Clear any whiteout at this path since we're creating a new directory here
         self.clear_whiteout(pid, path);
 
+        // Interpose mode: the host filesystem is the source of truth for
+        // subsequent operations (kernel-level chdir/open/stat from sandboxed
+        // processes that don't hit our shim, or shim-routed ops that bottom
+        // out at the backstore). Async backstore reconciliation has a window
+        // where the VFS knows about the new dir but the disk does not, and
+        // GNU `mkdir -p`'s walk-and-open-each-component pattern hits
+        // `open(O_DIRECTORY)` for a path that mkdir just created — landing
+        // in that window means ENOENT.
+        //
+        // Synchronously persist the directory to the host filesystem so the
+        // next syscall sees it. Also chown to the caller's uid so processes
+        // running as the sandboxed user can write into it (the daemon runs
+        // as root, so std::fs::create_dir produces a root-owned dir
+        // otherwise). Errors are non-fatal because the VFS node already
+        // exists — if the host write fails the VFS state is still correct
+        // and most operations will still work through the shim hooks.
+        if self.config.interpose.enabled {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::create_dir(path) {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    // Log via event — actual error reporting is too aggressive
+                    // here because most failures (EACCES on read-only mount,
+                    // ENOSPC, etc.) don't invalidate the VFS state we just
+                    // built.
+                    #[cfg(feature = "events")]
+                    self.emit_event_lazy(|| EventKind::Created {
+                        path: format!("[mkdir-to-disk failed: {}]", e),
+                    });
+                }
+            } else {
+                let _ =
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777));
+                let (target_uid, target_gid) =
+                    self.user_for_process(pid).map(|u| (u.uid, u.gid)).unwrap_or((
+                        self.config.security.default_uid,
+                        self.config.security.default_gid,
+                    ));
+                if let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+                    unsafe {
+                        libc::chown(
+                            c_path.as_ptr(),
+                            target_uid as libc::uid_t,
+                            target_gid as libc::gid_t,
+                        );
+                    }
+                }
+            }
+        }
+
         // Emit event (lazy — skips the path-to-string allocation when
         // event tracking is disabled).
         #[cfg(feature = "events")]
