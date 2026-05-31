@@ -426,6 +426,131 @@ This design means AH does not need to trust a stale registry snapshot when the t
 already refreshed its own subscription tokens. It also avoids relying on host-home symlinks or
 custom provider configuration, both of which can bypass normal subscription-handling paths.
 
+## Multi-Account Selection Policy
+
+### Problem Statement (stand-alone)
+
+This subsection describes the problem in isolation, without commitment to a particular
+implementation. The selection algorithm described under "Current Policy" below is one solution that
+we expect to evolve as we gather operational data and as each LLM provider's exact accounting
+model gets pinned down.
+
+Operators of Agent Harbor frequently hold multiple credential accounts for the same agent type —
+e.g. several Claude Pro / Claude Max accounts, several Codex Pro accounts, several Cursor seats —
+and want Agent Harbor's session launchers to use those accounts intelligently. The selection
+policy must balance four competing objectives:
+
+1. **Depletion goal.** Most subscription plans bill on a fixed window (commonly weekly). Quota
+   that is _unused_ by the window's reset is lost — money paid, value evaporated. The policy
+   should leave no quota on the table by the window boundary.
+
+2. **Fresh-window-grab goal.** Providers reset quotas at the start of each new window. Every
+   idle minute at the start of a fresh window is wasted capacity that cannot be recovered later
+   in the same window. An account that has just rolled into a new window should be prioritized
+   strongly enough that an early session uses it.
+
+3. **Rolling-cap-risk goal.** Providers also enforce a _rolling_ cap — for Claude this is the
+   well-known 5-hour message cap. Driving too many concurrent sessions through one account
+   trips this cap, surfaces production 429s, and forces credential switching mid-session. The
+   policy should keep per-account concurrent load below the rolling cap with margin to spare.
+
+4. **Robustness under partial information.** The exact window length, reset time, current
+   usage, and rolling-cap residue differ by provider, by plan tier, and by the headers the
+   provider exposes. Agent Harbor must implement provider-specific telemetry adapters
+   gradually. The selection policy must therefore work usefully with _zero_ telemetry (just
+   round-robin + a sane concurrency cap), get better as each adapter lands, and never fail
+   closed because one signal is missing.
+
+These goals interact and sometimes conflict. A naive "highest remaining quota" would over-use
+fresh-window accounts at the expense of accounts about to expire. A naive "round-robin" wastes
+both the depletion and fresh-window opportunities. A naive "always the same account" trips the
+rolling cap immediately. The policy must combine signals, not pick one.
+
+Per-provider variance is real and will continue to grow. Anthropic's Claude Max plan, OpenAI's
+Codex Pro plan, Cursor's seats, and Google's Gemini all bill differently; some use rolling
+windows, some calendar windows, some both; some surface remaining quota in response headers,
+some don't. The problem statement above is intentionally provider-agnostic. Each provider gets a
+telemetry adapter that populates `HealthTelemetry::rate_limits` and friends; the policy reads
+the (optional) fields uniformly.
+
+### Current Policy (subject to change)
+
+The current solution exposes the scoring policy as `SelectionStrategy::Auto` alongside the
+existing `Default`, `RoundRobin`, and `HighestLimit` strategies. All four ship in parallel so
+operators can compare them on real workloads; we'll drop the ones that don't earn their keep
+once we have enough data to pick.
+
+`Auto` evaluates each candidate account with a pure scoring function
+(`ah_credentials::selection::score_account`) and ranks candidates highest-first. The selector
+(`select_assignments`) is multi-slot aware: a caller asking for N concurrent sessions receives
+an assignment that rotates across eligible accounts in score order while respecting a per-account
+concurrency cap, doubling up only after every eligible account has taken at least one slot.
+
+Hard exclusions remove a candidate from consideration entirely:
+
+- `AccountStatus != Active`
+- `concurrent_sessions >= max_concurrent_per_account` (default 2)
+- inside the health-probe back-off window (`telemetry.next_verify_after > now`)
+- past `telemetry.expires_at`
+
+Soft scoring components combine additively:
+
+- **`weekly_pressure`** — `clamp(log2(remaining_quota_fraction / remaining_time_fraction), -2, 5) *
+W_PRESSURE`. The pressure ratio asymptotes high as a window nears reset with quota still on the
+  table, capturing the depletion goal.
+- **`new_window_bonus`** — linear decay from `W_FRESH` at the moment of window reset to zero
+  after `fresh_window_seconds` (default one hour). Captures the fresh-window-grab goal.
+- **`five_hour_risk`** — quadratic in inverse headroom times the current concurrent load.
+  Penalizes low-headroom accounts under load. Drives the rolling-cap-risk goal.
+- **`failure_backoff`** — quadratic in `consecutive_failures` from the health probe. Soft
+  back-off outside the hard back-off window.
+- **`rotation_jitter`** — tiny ε-weight bonus for the `RotationState`-preferred index, so tied
+  candidates rotate deterministically across runs.
+
+Each soft component checks whether its required inputs are present and contributes `0.0` if
+not. With no telemetry adapter wired up for an agent the policy reduces to "round-robin across
+active accounts, capped at `max_concurrent_per_account` per account, with health-probe back-off"
+— strictly stronger than `RoundRobin` because of the concurrency cap and the back-off check.
+As each provider's adapter populates `HealthTelemetry::rate_limits` and friends the policy
+automatically gets sharper for that agent without changes to the policy code.
+
+The full set of weights (`PolicyWeights`) is configurable per agent in `accounts.toml` so an
+operator can tune a single provider without disturbing the others. The current defaults
+(`PolicyWeights::default()`) are the agent-agnostic starting point and are explicitly part of
+"subject to change" — they should be revised once we have operational data on which signals are
+dominant in practice for each provider.
+
+`Auto` falls back to most-recently-used when every candidate is hard-excluded (everything in
+back-off / past expiry / at the concurrency cap), surfaced via
+`SelectionReason::PolicyFallbackMostRecentlyUsed` so operators can distinguish "policy was
+happy" from "policy gave up and we picked the least-bad option".
+
+The single-account fast path (`SelectionReason::OnlyAccount`) short-circuits above the strategy
+dispatch and is unaffected by `Auto`.
+
+### Known Gaps (work in progress)
+
+- **Window-length inference**: `RateLimitInfo` does not yet carry the window length explicitly.
+  Until a `window_seconds` (or equivalent) field lands, both `weekly_pressure` and
+  `new_window_bonus` contribute zero. The framework is in place; the policy stays neutral until
+  adapters supply real data.
+
+- **Daemon-side `concurrent_sessions`**: the per-account concurrent-session count requires
+  daemon visibility into which session is using which account. Today `concurrent_sessions` is
+  hardcoded to `0` for every candidate in the single-account `select_credential` path. Once the
+  daemon records session→account ownership and exposes it via REST, the rolling-cap risk term
+  becomes meaningful.
+
+- **Multi-slot wiring**: `select_assignments` accepts `slots_needed > 1` and is unit-tested for
+  the N-reviewer fan-out case, but `ah review codebase`'s per-reviewer launcher loop still
+  forwards a single `--account` from `ReviewCommonArgs::account`. Wiring N reviewers through
+  `select_assignments` lets them fan out naturally across multiple accounts.
+
+- **`SelectionStrategy::Auto` activation**: today the strategy is selectable in `accounts.toml`
+  but no command yet defaults to it. The plan is to switch defaults per command as we gain
+  confidence in the policy against each provider; the existing `RoundRobin` and `HighestLimit`
+  strategies remain selectable indefinitely.
+
 ## Runtime Credential Switching
 
 As of 2026-05-22, credential selection has four runtime layers:
