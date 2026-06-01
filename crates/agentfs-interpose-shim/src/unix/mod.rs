@@ -4413,7 +4413,33 @@ mod interpose {
     /// - `Err(InterposeError::InheritedFd)` when the fd is an inherited one not known to daemon
     /// - `Err(InterposeError::ConnectionFailed)` for connection/communication failures
     fn send_fstat_request_typed(fd: c_int) -> Result<StatData, InterposeError> {
-        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        // If the fd isn't in FD_HANDLE_MAP, it wasn't allocated by the
+        // daemon — it's either an inherited fd (stdin/stdout/stderr, or
+        // a parent process's fd) or a fast-path fd (read-only opens of
+        // /nix/store, /proc, etc. that bypassed the daemon).
+        //
+        // CRITICAL: do NOT send `fd as u32` as a handle_token. The daemon's
+        // handle space is unrelated to fd numbers, so `fd as u32` will
+        // collide with an unrelated real daemon handle that happens to
+        // have the same numeric value, and the daemon will return stat
+        // data for the wrong file. binutils ld processing libc.so.6 was
+        // the canonical victim: ld fast-path-opened libc.so.6 to fd 212,
+        // then fstat'd it. The shim's "use fd as token" fallback hit
+        // daemon handle 212 (a workspace file from an earlier daemon-
+        // mediated open), the daemon returned its stat, and ld parsed
+        // libc.so.6 against that file's size + offsets — silently
+        // truncating the dynamic symbol table and surfacing as
+        // "undefined reference to _dl_audit_preinit@GLIBC_PRIVATE"
+        // style link errors.
+        let handle_token = match FD_HANDLE_MAP.lock().unwrap().get(&fd).copied() {
+            Some(token) => token,
+            None => {
+                return Err(InterposeError::InheritedFd(format!(
+                    "fd {} not tracked by daemon",
+                    fd
+                )));
+            }
+        };
         let request = Request::fstat(handle_token);
 
         match send_request(request, |response| match response {
@@ -4438,7 +4464,18 @@ mod interpose {
     /// Send ftruncate request to truncate file by file descriptor.
     /// FD-BASED operation: returns InterposeError for inherited fd classification.
     fn send_ftruncate_request_typed(fd: c_int, length: off_t) -> Result<(), InterposeError> {
-        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        // See send_fstat_request_typed for the rationale on rejecting
+        // untracked fds — using `fd as u32` collides with unrelated
+        // daemon handles.
+        let handle_token = match FD_HANDLE_MAP.lock().unwrap().get(&fd).copied() {
+            Some(token) => token,
+            None => {
+                return Err(InterposeError::InheritedFd(format!(
+                    "fd {} not tracked by daemon",
+                    fd
+                )));
+            }
+        };
         let request = Request::ftruncate(handle_token, length as u64);
 
         match send_request(request, |response| match response {
@@ -4465,7 +4502,18 @@ mod interpose {
         fd: c_int,
         times: Option<&[timespec; 2]>,
     ) -> Result<(), InterposeError> {
-        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        // See send_fstat_request_typed for the rationale on rejecting
+        // untracked fds — using `fd as u32` collides with unrelated
+        // daemon handles.
+        let handle_token = match FD_HANDLE_MAP.lock().unwrap().get(&fd).copied() {
+            Some(token) => token,
+            None => {
+                return Err(InterposeError::InheritedFd(format!(
+                    "fd {} not tracked by daemon",
+                    fd
+                )));
+            }
+        };
         let times_data = times.map(|t| {
             (
                 TimespecData {
@@ -4504,7 +4552,18 @@ mod interpose {
         fd: c_int,
         times: Option<&[timespec; 2]>,
     ) -> Result<(), InterposeError> {
-        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        // See send_fstat_request_typed for the rationale on rejecting
+        // untracked fds — using `fd as u32` collides with unrelated
+        // daemon handles.
+        let handle_token = match FD_HANDLE_MAP.lock().unwrap().get(&fd).copied() {
+            Some(token) => token,
+            None => {
+                return Err(InterposeError::InheritedFd(format!(
+                    "fd {} not tracked by daemon",
+                    fd
+                )));
+            }
+        };
         let times_data = times.map(|t| {
             (
                 TimespecData {
@@ -4600,7 +4659,18 @@ mod interpose {
 
     /// Send fchown request to change file owner and group by file descriptor
     fn send_fchown_request(fd: c_int, uid: uid_t, gid: gid_t) -> Result<(), InterposeError> {
-        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        // See send_fstat_request_typed for the rationale on rejecting
+        // untracked fds — using `fd as u32` collides with unrelated
+        // daemon handles.
+        let handle_token = match FD_HANDLE_MAP.lock().unwrap().get(&fd).copied() {
+            Some(token) => token,
+            None => {
+                return Err(InterposeError::InheritedFd(format!(
+                    "fd {} not tracked by daemon",
+                    fd
+                )));
+            }
+        };
         let request = Request::fchown(handle_token, uid, gid);
 
         match send_request(request, |response| match response {
@@ -4672,7 +4742,18 @@ mod interpose {
     /// Send fchmod request to change file mode by file descriptor
     /// Returns Result<(), InterposeError> to properly classify daemon errors for FD-based fallback
     fn send_fchmod_request_typed(fd: c_int, mode: mode_t) -> Result<(), InterposeError> {
-        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        // See send_fstat_request_typed for the rationale on rejecting
+        // untracked fds — using `fd as u32` collides with unrelated
+        // daemon handles.
+        let handle_token = match FD_HANDLE_MAP.lock().unwrap().get(&fd).copied() {
+            Some(token) => token,
+            None => {
+                return Err(InterposeError::InheritedFd(format!(
+                    "fd {} not tracked by daemon",
+                    fd
+                )));
+            }
+        };
         let request = Request::fchmod(handle_token, mode as u32);
 
         match send_request(request, |response| match response {
