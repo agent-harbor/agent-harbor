@@ -669,6 +669,59 @@ impl VmOrchestrator for UtmOrchestrator {
         }
         Ok(ephemeral)
     }
+
+    // -----------------------------------------------------------------------
+    // M30: Snapshot/Restore parity
+    //
+    // UTM does not expose incremental snapshots through `utmctl`. The cross-
+    // backend convention (per the M30 spec) is "snapshot = `utmctl clone <vm>
+    // --name <vm>-snap-<name>`" and "restore = stop+delete working VM, then
+    // clone from the named snap back to `<vm>`". This mirrors the Tart
+    // implementation so consumers see uniform semantics.
+    // -----------------------------------------------------------------------
+
+    fn snapshot(&self, vm: &VmId, name: &str) -> Result<String, VmError> {
+        let snap_id = format!("{vm}-snap-{name}");
+        if self.list_utm_vms().iter().any(|e| e.name == snap_id) {
+            return Err(VmError::AlreadyExists(snap_id));
+        }
+        self.clone_utm_vm(vm, &snap_id)?;
+        Ok(snap_id)
+    }
+
+    fn restore_snapshot(&self, vm: &VmId, snapshot: &str) -> Result<(), VmError> {
+        let derived = format!("{vm}-snap-{snapshot}");
+        let entries = self.list_utm_vms();
+        let snap_id = if entries.iter().any(|e| e.name == snapshot) {
+            snapshot.to_string()
+        } else if entries.iter().any(|e| e.name == derived) {
+            derived
+        } else {
+            return Err(VmError::NotFound(format!(
+                "snapshot '{snapshot}' not found for VM '{vm}'"
+            )));
+        };
+        // Tear down the working clone (best-effort) and re-clone from the snap.
+        self.stop_utm_vm(vm);
+        self.delete_utm_vm(vm);
+        if let Ok(mut ips) = self.ephemeral_ips.lock() {
+            ips.remove(vm);
+        }
+        self.clone_utm_vm(&snap_id, vm)
+    }
+
+    fn list_snapshots(&self, vm: &VmId) -> Result<Vec<String>, VmError> {
+        let prefix = format!("{vm}-snap-");
+        Ok(self
+            .list_utm_vms()
+            .into_iter()
+            .filter_map(|e| {
+                e.name
+                    .strip_prefix(&prefix)
+                    .map(|s| s.to_string())
+            })
+            .collect())
+    }
 }
 
 // ---------------------------------------------------------------------------

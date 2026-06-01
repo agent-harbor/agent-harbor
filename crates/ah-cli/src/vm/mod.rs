@@ -97,6 +97,9 @@ pub enum VmCommands {
 
     /// Delete a VM and its resources
     Delete(VmDeleteArgs),
+
+    /// Manage VM snapshots (M30: create / restore / list).
+    Snapshot(VmSnapshotArgs),
 }
 
 /// Arguments for `ah vm list`.
@@ -134,6 +137,59 @@ pub struct VmDeleteArgs {
     /// attempting to delete a running VM is an error.
     #[arg(long)]
     pub force: bool,
+}
+
+/// Arguments for `ah vm snapshot` (M30).
+///
+/// Provides cross-backend snapshot/restore parity per the Multi-OS VM
+/// Automation campaign milestone M30. Each backend interprets the operation
+/// according to its capability:
+///
+/// - Tart / UTM   : `clone <vm> <vm>-snap-<name>`
+/// - libvirt/QEMU : `qemu-img snapshot -c <name>` (cold)
+/// - Hyper-V      : `Checkpoint-VM`
+/// - Lima         : reset-to-template record (file in `~/.cache/ah-vm/`)
+/// - WSL          : `wsl --export <distro> <name>.tar`
+#[derive(Debug, Clone, Args)]
+pub struct VmSnapshotArgs {
+    #[command(subcommand)]
+    pub action: VmSnapshotAction,
+}
+
+/// Snapshot sub-actions.
+#[derive(Debug, Clone, Subcommand)]
+pub enum VmSnapshotAction {
+    /// Take a named snapshot of the given VM.
+    Create(VmSnapshotCreateArgs),
+    /// Restore the given VM from a previously taken snapshot.
+    Restore(VmSnapshotRestoreArgs),
+    /// List snapshots for the given VM.
+    List(VmSnapshotListArgs),
+}
+
+/// Arguments for `ah vm snapshot create <vm> <name>`.
+#[derive(Debug, Clone, Args)]
+pub struct VmSnapshotCreateArgs {
+    /// Name or ID of the VM to snapshot.
+    pub vm: String,
+    /// Snapshot label.
+    pub name: String,
+}
+
+/// Arguments for `ah vm snapshot restore <vm> <name>`.
+#[derive(Debug, Clone, Args)]
+pub struct VmSnapshotRestoreArgs {
+    /// Name or ID of the VM to restore.
+    pub vm: String,
+    /// Snapshot label.
+    pub name: String,
+}
+
+/// Arguments for `ah vm snapshot list <vm>`.
+#[derive(Debug, Clone, Args)]
+pub struct VmSnapshotListArgs {
+    /// Name or ID of the VM whose snapshots to list.
+    pub vm: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +318,10 @@ impl VmArgs {
             }
             VmCommands::Delete(args) => {
                 let output = run_vm_delete(&orch_refs, &args.vm, args.force)?;
+                print!("{output}");
+            }
+            VmCommands::Snapshot(args) => {
+                let output = run_vm_snapshot(&orch_refs, args.action, self.json)?;
                 print!("{output}");
             }
         }
@@ -405,6 +465,109 @@ pub fn run_vm_delete(
         vm_name_or_id,
         orch.name()
     ))
+}
+
+/// M30: dispatch the `ah vm snapshot create|restore|list` subcommand to the
+/// orchestrator that owns `vm`.
+///
+/// The result string is what the CLI prints to stdout (no trailing newline for
+/// `list` so callers can pipe it). When `json` is set, `list` outputs a JSON
+/// array; `create` outputs the returned opaque snapshot id as JSON; `restore`
+/// outputs an empty JSON object.
+pub fn run_vm_snapshot(
+    orchestrators: &[&dyn VmOrchestrator],
+    action: VmSnapshotAction,
+    json: bool,
+) -> Result<String> {
+    match action {
+        VmSnapshotAction::Create(args) => {
+            let (orch, vm_id) = find_vm(orchestrators, &args.vm)?;
+            let snap_id = orch.snapshot(&vm_id, &args.name).with_context(|| {
+                format!(
+                    "Failed to snapshot VM '{}' on {}",
+                    args.vm,
+                    orch.name()
+                )
+            })?;
+            if json {
+                Ok(serde_json::to_string_pretty(&json!({
+                    "id": snap_id,
+                    "vm": args.vm,
+                    "name": args.name,
+                    "orchestrator": orch.id(),
+                }))? + "\n")
+            } else {
+                Ok(format!(
+                    "Snapshot '{}' created for VM '{}' (orchestrator: {}; id: {})\n",
+                    args.name,
+                    args.vm,
+                    orch.name(),
+                    snap_id
+                ))
+            }
+        }
+        VmSnapshotAction::Restore(args) => {
+            let (orch, vm_id) = find_vm(orchestrators, &args.vm)?;
+            orch.restore_snapshot(&vm_id, &args.name).with_context(|| {
+                format!(
+                    "Failed to restore VM '{}' from snapshot '{}' on {}",
+                    args.vm,
+                    args.name,
+                    orch.name()
+                )
+            })?;
+            if json {
+                Ok(serde_json::to_string_pretty(&json!({
+                    "vm": args.vm,
+                    "name": args.name,
+                    "orchestrator": orch.id(),
+                }))? + "\n")
+            } else {
+                Ok(format!(
+                    "VM '{}' restored from snapshot '{}' (orchestrator: {})\n",
+                    args.vm,
+                    args.name,
+                    orch.name()
+                ))
+            }
+        }
+        VmSnapshotAction::List(args) => {
+            let (orch, vm_id) = find_vm(orchestrators, &args.vm)?;
+            let snaps = orch.list_snapshots(&vm_id).with_context(|| {
+                format!(
+                    "Failed to list snapshots for VM '{}' on {}",
+                    args.vm,
+                    orch.name()
+                )
+            })?;
+            if json {
+                Ok(serde_json::to_string_pretty(&json!({
+                    "vm": args.vm,
+                    "orchestrator": orch.id(),
+                    "snapshots": snaps,
+                    "count": snaps.len(),
+                }))? + "\n")
+            } else if snaps.is_empty() {
+                Ok(format!(
+                    "No snapshots for VM '{}' (orchestrator: {}).\n",
+                    args.vm,
+                    orch.name()
+                ))
+            } else {
+                let mut s = format!(
+                    "Snapshots for VM '{}' (orchestrator: {}):\n",
+                    args.vm,
+                    orch.name()
+                );
+                for snap in &snaps {
+                    s.push_str("  ");
+                    s.push_str(snap);
+                    s.push('\n');
+                }
+                Ok(s)
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -641,5 +804,104 @@ mod tests {
             serde_json::from_str(&json_str).expect("should parse as JSON");
         assert_eq!(parsed["count"], 0);
         assert!(parsed["vms"].as_array().unwrap().is_empty());
+    }
+
+    /// M30: verify the snapshot create/list/restore CLI dispatch round-trips
+    /// against [`MockVmOrchestrator`].
+    #[test]
+    fn test_run_vm_snapshot_roundtrip_via_mock() {
+        use ah_vm::VmCreateOptions;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let mock = MockVmOrchestrator::new();
+        let opts = VmCreateOptions {
+            name: Some("myvm"),
+            image: "ubuntu:22.04",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: Vec::new(),
+            cloud_init: None,
+        };
+        // The mock allocates its own ID; we look the VM up via that ID.
+        let vm_id = mock.create_vm(&opts).expect("create");
+
+        let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
+
+        // Create snapshot.
+        let out = run_vm_snapshot(
+            &orchs,
+            VmSnapshotAction::Create(VmSnapshotCreateArgs {
+                vm: vm_id.clone(),
+                name: "clean".to_string(),
+            }),
+            false,
+        )
+        .expect("snapshot create");
+        assert!(out.contains("Snapshot 'clean' created"));
+
+        // List.
+        let out = run_vm_snapshot(
+            &orchs,
+            VmSnapshotAction::List(VmSnapshotListArgs { vm: vm_id.clone() }),
+            false,
+        )
+        .expect("snapshot list");
+        assert!(out.contains("clean"));
+
+        // Restore.
+        let out = run_vm_snapshot(
+            &orchs,
+            VmSnapshotAction::Restore(VmSnapshotRestoreArgs {
+                vm: vm_id.clone(),
+                name: "clean".to_string(),
+            }),
+            false,
+        )
+        .expect("snapshot restore");
+        assert!(out.contains("restored from snapshot 'clean'"));
+    }
+
+    /// M30: JSON output mode produces parseable JSON for each subcommand.
+    #[test]
+    fn test_run_vm_snapshot_json_output() {
+        use ah_vm::VmCreateOptions;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let mock = MockVmOrchestrator::new();
+        let opts = VmCreateOptions {
+            name: Some("myvm"),
+            image: "ubuntu:22.04",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: Vec::new(),
+            cloud_init: None,
+        };
+        let vm_id = mock.create_vm(&opts).unwrap();
+        let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
+
+        let out = run_vm_snapshot(
+            &orchs,
+            VmSnapshotAction::Create(VmSnapshotCreateArgs {
+                vm: vm_id.clone(),
+                name: "v1".to_string(),
+            }),
+            true,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(parsed["vm"], vm_id);
+        assert_eq!(parsed["name"], "v1");
+
+        let out = run_vm_snapshot(
+            &orchs,
+            VmSnapshotAction::List(VmSnapshotListArgs { vm: vm_id.clone() }),
+            true,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(parsed["count"], 1);
+        assert_eq!(parsed["snapshots"][0], "v1");
     }
 }
