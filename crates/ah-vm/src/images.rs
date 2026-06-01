@@ -8,13 +8,25 @@
 //! never have to spell out the full GHCR path / GitHub Releases URL.
 //!
 //! Each logical name resolves to a (registry-ref, fetch-tool) pair.
-//! Today we wire three images:
+//! Today we wire seven images:
 //!
-//!   - `macos-tahoe` (Tart, OCI on ghcr.io) — M18.
-//!   - `ubuntu-arm`  (Tart, OCI on ghcr.io) — M19.
-//!   - `windows-arm` (Tarball, GitHub Releases) — M20. UTM bundles are
+//!   - `macos-tahoe`         (Tart, OCI on ghcr.io)      — M18.
+//!   - `ubuntu-arm`          (Tart, OCI on ghcr.io)      — M19.
+//!   - `windows-arm`         (Tarball, GitHub Releases)  — M20. UTM bundles are
 //!     not OCI-distributable; we ship a versioned tar.zst instead.
 //!     See `ah-vm-image-templates/docs/windows-arm-distribution.md`.
+//!   - `alpine-zfs-x86_64`   (GhReleaseDisk, QCOW2)      — M21.
+//!   - `alpine-zfs-aarch64`  (GhReleaseDisk, QCOW2)      — M21.
+//!   - `ubuntu-zfs-x86_64`   (GhReleaseDisk, QCOW2)      — M21.
+//!   - `ubuntu-zfs-aarch64`  (GhReleaseDisk, QCOW2)      — M21.
+//!
+//! The M21 ZFS goldens target libvirt/QEMU/Hyper-V/VirtualBox
+//! consumers. They ship as QCOW2 (canonical) + VHD + VMDK on the
+//! agent-harbor GitHub Releases page, with matching `.sha256`
+//! sidecars. The `GhReleaseDisk` fetch tool documents that the
+//! downloaded artifact is a bootable disk image (not a tarball to
+//! extract), so downstream tooling can `cp`/`virsh vol-create-from`
+//! directly without intermediate extraction.
 //!
 //! # Example
 //!
@@ -46,6 +58,21 @@ pub enum FetchTool {
     ///   3. `tar --use-compress-program=unzstd -xf <tarball> -C $UTM_VM_DIR`
     ///   4. `open -a UTM <bundle>` (or `utmctl import` once UTM ships it).
     Tarball,
+
+    /// `gh release download` for a bootable disk image (QCOW2/VHD/VMDK).
+    ///
+    /// Used for the M21 Alpine/Ubuntu ZFS goldens. Same `gh release
+    /// download` mechanics as `Tarball`, but the artifact is a single
+    /// bootable disk file (not an archive to extract). The caller is
+    /// expected to:
+    ///   1. `gh release download <tag> --repo <gh_repo> --pattern '<asset_pattern>'`
+    ///   2. Verify the `.sha256` sidecar.
+    ///   3. Hand the file to the target hypervisor:
+    ///      - libvirt: `virsh vol-create-as` + `virsh vol-upload`.
+    ///      - QEMU: pass `-drive file=<path>,format=qcow2`.
+    ///      - Hyper-V: import the matching `.vhd`.
+    ///      - VirtualBox/VMware: import the matching `.vmdk`.
+    GhReleaseDisk,
 }
 
 /// Resolved image-fetch coordinates.
@@ -106,6 +133,53 @@ fn registry() -> &'static HashMap<&'static str, ImageRef> {
                 gh_repo: "agent-harbor/ah-vm-image-templates",
             },
         );
+        // M21: Generic Alpine/Ubuntu ZFS-enabled goldens (Audience 2,
+        // production AH users on libvirt/QEMU/Hyper-V/VirtualBox).
+        // Distributed as QCOW2 (canonical) + VHD + VMDK via GitHub
+        // Releases on the agent-harbor repo. The asset pattern below
+        // matches the QCOW2 by default; downstream tooling that needs
+        // VHD/VMDK substitutes the extension before calling
+        // `gh release download`.
+        m.insert(
+            "alpine-zfs-x86_64",
+            ImageRef {
+                logical: "alpine-zfs-x86_64",
+                oci_ref: "ah-alpine-zfs-x86_64-*.qcow2",
+                fetch_tool: FetchTool::GhReleaseDisk,
+                description: "AH-branded Alpine 3.20 x86_64 + ZFS workspace pool (libvirt/QEMU).",
+                gh_repo: "agent-harbor/agent-harbor",
+            },
+        );
+        m.insert(
+            "alpine-zfs-aarch64",
+            ImageRef {
+                logical: "alpine-zfs-aarch64",
+                oci_ref: "ah-alpine-zfs-aarch64-*.qcow2",
+                fetch_tool: FetchTool::GhReleaseDisk,
+                description: "AH-branded Alpine 3.20 aarch64 + ZFS workspace pool (libvirt/QEMU).",
+                gh_repo: "agent-harbor/agent-harbor",
+            },
+        );
+        m.insert(
+            "ubuntu-zfs-x86_64",
+            ImageRef {
+                logical: "ubuntu-zfs-x86_64",
+                oci_ref: "ah-ubuntu-zfs-x86_64-*.qcow2",
+                fetch_tool: FetchTool::GhReleaseDisk,
+                description: "AH-branded Ubuntu 24.04 LTS x86_64 + ZFS workspace pool (libvirt/QEMU).",
+                gh_repo: "agent-harbor/agent-harbor",
+            },
+        );
+        m.insert(
+            "ubuntu-zfs-aarch64",
+            ImageRef {
+                logical: "ubuntu-zfs-aarch64",
+                oci_ref: "ah-ubuntu-zfs-aarch64-*.qcow2",
+                fetch_tool: FetchTool::GhReleaseDisk,
+                description: "AH-branded Ubuntu 24.04 LTS aarch64 + ZFS workspace pool (libvirt/QEMU).",
+                gh_repo: "agent-harbor/agent-harbor",
+            },
+        );
         m
     })
 }
@@ -135,7 +209,7 @@ pub fn fetch_command(logical: &str) -> Option<String> {
     Some(match r.fetch_tool {
         FetchTool::Tart => format!("tart pull {}", r.oci_ref),
         FetchTool::Docker => format!("docker pull {}", r.oci_ref),
-        FetchTool::Tarball => format!(
+        FetchTool::Tarball | FetchTool::GhReleaseDisk => format!(
             "gh release download --repo {} --pattern '{}' --pattern '{}.sha256'",
             r.gh_repo, r.oci_ref, r.oci_ref,
         ),
@@ -148,7 +222,7 @@ pub fn fetch_command(logical: &str) -> Option<String> {
 /// from the OCI ref).
 pub fn fetch_command_for_tag(logical: &str, tag: &str) -> Option<String> {
     let r = resolve(logical)?;
-    if !matches!(r.fetch_tool, FetchTool::Tarball) {
+    if !matches!(r.fetch_tool, FetchTool::Tarball | FetchTool::GhReleaseDisk) {
         return None;
     }
     Some(format!(
@@ -224,10 +298,80 @@ mod tests {
     #[test]
     fn ah_vm_images_list_is_sorted_and_nonempty() {
         let v = list();
-        assert!(v.len() >= 3, "expected 3+ entries, got {}", v.len());
+        assert!(v.len() >= 7, "expected 7+ entries, got {}", v.len());
         let names: Vec<_> = v.iter().map(|r| r.logical).collect();
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted);
+    }
+
+    // M21: Generic Alpine/Ubuntu ZFS goldens.
+    #[test]
+    fn ah_vm_images_resolve_alpine_zfs_x86_64() {
+        let r = resolve("alpine-zfs-x86_64").expect("alpine-zfs-x86_64 is registered");
+        assert_eq!(r.fetch_tool, FetchTool::GhReleaseDisk);
+        assert_eq!(r.gh_repo, "agent-harbor/agent-harbor");
+        assert!(r.oci_ref.contains("x86_64"));
+        assert!(r.oci_ref.ends_with(".qcow2"));
+    }
+
+    #[test]
+    fn ah_vm_images_resolve_alpine_zfs_aarch64() {
+        let r = resolve("alpine-zfs-aarch64").expect("alpine-zfs-aarch64 is registered");
+        assert_eq!(r.fetch_tool, FetchTool::GhReleaseDisk);
+        assert!(r.oci_ref.contains("aarch64"));
+    }
+
+    #[test]
+    fn ah_vm_images_resolve_ubuntu_zfs_x86_64() {
+        let r = resolve("ubuntu-zfs-x86_64").expect("ubuntu-zfs-x86_64 is registered");
+        assert_eq!(r.fetch_tool, FetchTool::GhReleaseDisk);
+        assert!(r.oci_ref.contains("ubuntu"));
+        assert!(r.oci_ref.contains("x86_64"));
+    }
+
+    #[test]
+    fn ah_vm_images_resolve_ubuntu_zfs_aarch64() {
+        let r = resolve("ubuntu-zfs-aarch64").expect("ubuntu-zfs-aarch64 is registered");
+        assert_eq!(r.fetch_tool, FetchTool::GhReleaseDisk);
+        assert!(r.oci_ref.contains("aarch64"));
+    }
+
+    #[test]
+    fn ah_vm_images_fetch_command_uses_gh_release_for_zfs_goldens() {
+        for name in [
+            "alpine-zfs-x86_64",
+            "alpine-zfs-aarch64",
+            "ubuntu-zfs-x86_64",
+            "ubuntu-zfs-aarch64",
+        ] {
+            let cmd = fetch_command(name).unwrap_or_else(|| panic!("{} missing fetch command", name));
+            assert!(
+                cmd.starts_with("gh release download --repo agent-harbor/agent-harbor"),
+                "{}: unexpected fetch command: {}",
+                name,
+                cmd
+            );
+            assert!(cmd.contains(".qcow2"));
+            assert!(cmd.contains(".qcow2.sha256"));
+        }
+    }
+
+    #[test]
+    fn ah_vm_images_fetch_command_for_tag_works_on_gh_release_disk() {
+        let cmd = fetch_command_for_tag("alpine-zfs-x86_64", "v0.42.0")
+            .expect("alpine-zfs-x86_64 supports tagged fetch");
+        assert!(cmd.starts_with("gh release download v0.42.0"));
+        assert!(cmd.contains("agent-harbor/agent-harbor"));
+        assert!(cmd.contains("ah-alpine-zfs-x86_64-*.qcow2"));
+    }
+
+    #[test]
+    fn ah_vm_images_list_includes_all_four_zfs_goldens() {
+        let names: Vec<_> = list().iter().map(|r| r.logical).collect();
+        assert!(names.contains(&"alpine-zfs-x86_64"));
+        assert!(names.contains(&"alpine-zfs-aarch64"));
+        assert!(names.contains(&"ubuntu-zfs-x86_64"));
+        assert!(names.contains(&"ubuntu-zfs-aarch64"));
     }
 }
