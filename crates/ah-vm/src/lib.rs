@@ -36,6 +36,7 @@
 
 pub mod backends;
 pub mod bootstrap;
+pub mod images;
 pub mod mock;
 pub mod orchestrator;
 pub mod provision;
