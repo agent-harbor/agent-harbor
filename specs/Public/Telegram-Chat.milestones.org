@@ -1,0 +1,299 @@
+#+TITLE: Telegram Chat Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Cut M1 task #13 (ah-bot-manager crate skeleton); land DB migration + envelope-encryption + ChannelStore behind M1
+  :last_updated: 2026-06-01
+  :current_milestone: M1
+  :executive_summary: Multi-tenant Telegram chat. M0 done. M1-M5: DB registry, shared platform bot via t.me deep-links, multi-bot supervisor, webhooks, branded bots.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Let any Agent Harbor tenant chat with their coding agent via Telegram, with zero @BotFather friction for end users in the default case and an optional per-team branded-bot path for teams that want it.
+  :related_specs: [[file:Communication-Channels.md][Communication-Channels.md]], [[file:Manager-Agent.md][Manager-Agent.md]], [[file:Agent-Memory.md][Agent-Memory.md]]
+  :END:
+
+  Initial wiring (M0) was implemented as a single-workspace chat dispatcher
+  that reads a =.ah/channels.toml= file. That model doesn't scale to a
+  multi-tenant SaaS: tokens shouldn't live on disk, one daemon needs to
+  serve many teams, and end users should not have to DM @BotFather to
+  onboard.
+
+  Research note: OpenClaw — whose Gateway and heartbeat patterns inspired
+  parts of this codebase — does *not* solve the BotFather-friction
+  problem. Its Telegram channel still requires the operator to obtain a
+  token from @BotFather and configure it per-deployment, gating which
+  Telegram users can DM the bot via an out-of-band pairing-code flow
+  (=openclaw pairing list/approve=).
+
+  The friction-free pattern this initiative adopts instead is the
+  canonical multi-tenant Telegram SaaS approach: one shared platform bot
+  operated by Agent Harbor (its token lives in the DB as a special
+  =platform= channel row), and per-user identity established via a
+  signed start-token issued by the AH web UI and round-tripped through a
+  =t.me/<bot>?start=<token>= deep link.  The bot's =/start= handler
+  validates the token, persists a =(telegram_user_id → tenant_id)=
+  binding, and from then on routes every inbound message from that user
+  to their tenant's agent.  Teams that want their own branded bot can
+  still register one (M5), but in that case the team admin (not every
+  end user) is the only person who has to talk to @BotFather.
+
+* Milestones
+
+** M0: Single-workspace chat dispatcher (foundation)
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] ServerConfig::workspace_root + CommunicationChannel::enable_inbound + AH_TELEGRAM_BASE_URL env override
+    - [x] channel_messages SQLite table + ChannelMessageStore (tenant-scoped)
+    - [x] ChannelInboundDispatcher: chat_id authz gate, 30-min idle session window, MessageHandler trait, AckHandler default
+    - [x] /api/v1/messages REST handler + =ah messages list= CLI subcommand
+    - [x] ChannelRouter::route_to_channel: targeted send so replies land on the inbound transport instead of falling through to CliChannel
+    - [x] BoundServer::serve joins the dispatcher in tokio::try_join!; Server::with_chat_handler swap-in for tests
+    - [x] RealAgentHandler shells out to =claude --print= / =codex --prompt= per inbound message
+    - [x] End-to-end integration test against wiremock Telegram + real mock-agent ScenarioAgent over in-process ACP
+
+*** Verification
+    - test_name: insert_and_list_round_trip
+      file: crates/ah-local-db/tests/test_channel_messages.rs
+      description: ChannelMessageStore CRUD + filter round-trip
+      status: passed
+    - test_name: tenant_isolation_blocks_cross_tenant_reads
+      file: crates/ah-local-db/tests/test_channel_messages.rs
+      description: ChannelMessageStore tenant scoping
+      status: passed
+    - test_name: persists_inbound_and_routes_outbound_with_thread_id
+      file: crates/ah-rest-server/tests/channel_inbound_dispatcher.rs
+      description: Dispatcher persists both directions and threads outbound off the inbound message_id
+      status: passed
+    - test_name: gates_out_unauthorized_chat_id
+      file: crates/ah-rest-server/tests/channel_inbound_dispatcher.rs
+      description: Dispatcher refuses messages from chat_ids not in the registration
+      status: passed
+    - test_name: reuses_session_within_idle_window
+      file: crates/ah-rest-server/tests/channel_inbound_dispatcher.rs
+      description: Successive messages within the idle window share one session_id
+      status: passed
+    - test_name: starts_new_session_after_idle_gap
+      file: crates/ah-rest-server/tests/channel_inbound_dispatcher.rs
+      description: A message after the idle window mints a fresh session_id
+      status: passed
+    - test_name: telegram_inbound_reaches_agent_and_reply_is_sent
+      file: crates/ah-rest-server/tests/chat_telegram_roundtrip.rs
+      description: End-to-end test against wiremock Telegram + mock_agent::ScenarioAgent
+      status: passed
+
+*** Implementation Details
+    The dispatcher (=crates/ah-rest-server/src/channel_inbound.rs=)
+    drains =ChannelRouter::subscribe_all()=, persists each
+    =InboundMessage= via =ChannelMessageStore=, hands it to a pluggable
+    =MessageHandler=, and routes the reply via
+    =ChannelRouter::route_to_channel(&msg.channel_type, ...)= so the
+    agent's response lands on the same transport the user messaged from
+    — CliChannel was previously absorbing all non-Critical replies
+    because of the default urgency-based fanout rule.
+
+    Sessions form by clustering inbound messages within a 30-min idle
+    window per =(channel_type, conversation_id)=; subsequent messages
+    in the same window reuse the same =session_id= so =ah messages
+    list= (the agent-facing history tool) returns just the current
+    conversational turn-cluster by default.
+
+    The integration test drives a real =mock_agent::ScenarioAgent= over
+    in-process ACP via =piper= pipes; this proves the dispatch path
+    works against a real ACP agent, not just a stub.
+
+*** Key Source Files
+    - crates/ah-rest-server/src/channel_inbound.rs - Dispatcher + MessageHandler trait + AckHandler/RealAgentHandler/ScriptedHandler
+    - crates/ah-core/src/communication.rs - ChannelRouter, route_to_channel, CommunicationChannel trait
+    - crates/ah-core/src/telegram_channel.rs - TelegramChannel (Bot API send + long-poll getUpdates)
+    - crates/ah-core/src/channel_registry.rs - ChannelRegistry filesystem store (to be retired in M1)
+    - crates/ah-local-db/src/models.rs - ChannelMessageStore + ChannelMessageRecord
+    - crates/ah-local-db/migrations/20260531000001_add_channel_messages.up.sql - channel_messages schema
+    - crates/ah-rest-server/src/handlers/messages.rs - GET /api/v1/messages
+    - crates/ah-rest-server/tests/chat_telegram_roundtrip.rs - End-to-end integration test
+    - tests/scenarios/mock-agent/telegram_chat_scenario.yaml - Mock-agent scenario used by the test
+
+** M1: Multi-tenant DB-backed channel registry
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] =crates/ah-bot-manager= crate skeleton (Cargo.toml, lib.rs, error types) registered as a workspace member
+    - [ ] DB migration: =channels=, =channel_secrets=, =tenant_data_keys= tables; =channels.chat_id= nullable from the start (M2 binds dynamically, not via static config)
+    - [ ] TokenCipher (AES-256-GCM, master key loaded from =ServerConfig::token_encryption_key_path=, rotation helper)
+    - [ ] TenantDataKeyManager: envelope encryption (per-tenant DEK wrapped under server master KEK, lazy DEK creation on first bot, per-tenant rotation API)
+    - [ ] ChannelStore trait + DbChannelStore impl: tenant-scoped CRUD; list/get paths return masked tokens; only privileged =reveal_token()= decrypts (used solely by the per-bot worker at startup)
+    - [ ] Rewrite =/api/v1/manager/channels= handlers onto DbChannelStore; drop =.ah/channels.toml= support entirely (no migration tool — no existing users)
+    - [ ] Dispatcher reads its single bot row from the DB (multi-bot lands in M3)
+    - [ ] =chat_telegram_roundtrip.rs= seeds the DB (tenant_data_keys row + channels row + channel_secrets row) instead of writing =.ah/channels.toml=
+
+*** Verification
+    - test_name: token_cipher_round_trip
+      description: AES-GCM wrap → unwrap returns the plaintext; tampering with the ciphertext or tag returns an auth-failure error
+      status: pending
+    - test_name: token_cipher_rotation
+      description: rotate() with an old key re-wraps existing secrets and the new wrapper unwraps correctly
+      status: pending
+    - test_name: tenant_data_key_isolation
+      description: A wrapper made under tenant A's DEK cannot be decrypted under tenant B's DEK
+      status: pending
+    - test_name: tenant_data_key_rotation_rewraps_all_channel_secrets
+      description: rotate_tenant_key(t) iterates every channel_secret row for tenant t and re-wraps them under a new DEK
+      status: pending
+    - test_name: db_channel_store_crud_round_trip
+      description: ChannelStore create/get/list/update/delete round-trip with tenant scoping
+      status: pending
+    - test_name: db_channel_store_token_never_leaks_in_list
+      description: list() / get() return only masked tokens; reveal_token() is the sole path that exposes plaintext
+      status: pending
+    - test_name: manager_channels_handler_uses_db_store
+      description: POST/GET/PATCH/DELETE /api/v1/manager/channels round-trip the data through DbChannelStore (no filesystem)
+      status: pending
+    - test_name: telegram_inbound_reaches_agent_and_reply_is_sent
+      file: crates/ah-rest-server/tests/chat_telegram_roundtrip.rs
+      description: End-to-end test, now seeded from the DB instead of .ah/channels.toml
+      status: pending
+
+** M2: Shared platform bot with t.me deep-link onboarding
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] Operator-side: one-time @BotFather provisioning of the shared platform bot (e.g. =@AgentHarborBot=); token persisted as a =channels= row with =purpose: "platform"=, no =tenant_id= scope
+    - [ ] StartTokenSigner: signed JWTs with payload =(tenant_id, ah_user_id, scope, exp)=; key rotation support; HS256 or Ed25519
+    - [ ] =telegram_user_bindings= table: =telegram_user_id PK, telegram_chat_id, tenant_id, ah_user_id, bound_at, revoked_at, last_seen_at=
+    - [ ] =/start <token>= command handler in the platform-bot worker: validates the JWT, inserts/updates a binding row, replies with a success confirmation (and a quick "what can you ask me?" hint)
+    - [ ] Dispatcher: when inbound arrives on the platform bot, look up the binding by =telegram_user_id= and route to the bound tenant's agent (replaces the per-channel =chat_id= gate inherited from M0)
+    - [ ] REST: =POST /api/v1/telegram/start-tokens= mints a fresh start-token for the authenticated user; response includes the =t.me/<bot>?start=<token>= URL the web UI can render directly
+    - [ ] REST: =GET /api/v1/telegram/bindings= + =DELETE /api/v1/telegram/bindings/{id}= for user-facing binding management
+    - [ ] Web UI: "Connect Telegram" button on user settings that fetches a start-token and renders the deep link as a clickable URL + QR code
+    - [ ] Inbound from unbound users: bot replies with a "this bot needs to be linked to an account; open <app URL> → Settings → Connect Telegram" hint, no dispatch
+
+*** Verification
+    - test_name: start_token_round_trip_with_expiry
+      description: Signer issues a token, verifier accepts it, rejects an expired one, rejects a wrong-tenant claim
+      status: pending
+    - test_name: start_command_creates_binding
+      description: /start <valid-token> persists a telegram_user_bindings row and replies with success
+      status: pending
+    - test_name: start_command_rejects_expired_token
+      description: /start <expired-token> replies with a "this link expired" hint and creates no binding
+      status: pending
+    - test_name: start_command_rejects_replayed_token
+      description: A start-token consumed once cannot be used again (anti-replay via the nonce table or per-token usage flag)
+      status: pending
+    - test_name: dispatcher_routes_by_binding_lookup
+      description: Inbound from a bound telegram_user_id is dispatched to that user's tenant agent; outbound reply threads off the inbound message_id
+      status: pending
+    - test_name: dispatcher_replies_with_link_hint_for_unbound_user
+      description: Inbound from a stranger gets the "go bind your account" reply and is not dispatched
+      status: pending
+    - test_name: bindings_rest_round_trip
+      description: GET /api/v1/telegram/bindings lists the authed user's bindings; DELETE revokes one; revoked bindings stop routing immediately
+      status: pending
+    - test_name: shared_bot_end_to_end_onboarding
+      description: Integration test: POST start-tokens → wiremock-simulate /start → wiremock-simulate normal message → assert reply reaches the correct tenant agent via the dispatcher
+      status: pending
+
+** M3: Multi-bot supervisor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] ChannelChangeNotifier trait with =LocalBroadcast(tokio::sync::broadcast)= and =PostgresListen(LISTEN/NOTIFY)= implementations
+    - [ ] BackstopPoller: 30s periodic full reconciliation pass (catches anything dropped by either notifier path)
+    - [ ] BotSupervisor: owns =HashMap<channel_id, AbortHandle>=; subscribes to the notifier; spawns/aborts per-bot worker tasks on insert / delete / status-flip events
+    - [ ] Per-bot worker: builds a TelegramChannel from the row, instantiates a tenant-scoped ChannelInboundDispatcher with the right handler, runs until cancelled
+    - [ ] Token-conflict guard: on Telegram returning =409 Conflict= during =getUpdates= (another instance is long-polling the same token), the worker flips =status= to =errored= and exits cleanly
+    - [ ] Server::with_state replaces =build_default_chat_dispatcher= with =BotSupervisor::start=
+    - [ ] Per-tenant observability: per-bot message counts + last error in a stats endpoint
+
+*** Verification
+    - test_name: supervisor_spawns_worker_on_insert
+      description: Inserting an active channels row causes the supervisor to spawn a worker within one notifier tick
+      status: pending
+    - test_name: supervisor_aborts_worker_on_delete
+      description: Deleting (or status=paused) on a channels row aborts the worker; subsequent inbound is dropped
+      status: pending
+    - test_name: supervisor_isolates_two_bots
+      description: Two bots, two chat_ids, two wiremock Telegram servers — each bot's reply lands only on its own wiremock
+      status: pending
+    - test_name: supervisor_restarts_worker_on_status_flip
+      description: Toggling status=errored → status=active triggers a worker respawn
+      status: pending
+    - test_name: token_conflict_marks_row_errored
+      description: getUpdates returning 409 moves the channels row to status=errored and stops the worker
+      status: pending
+
+** M4: Webhook transport
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] =channels.transport= column: =long_poll= | =webhook=; =channels.webhook_secret= random per-bot (unguessable URL component)
+    - [ ] =POST /api/v1/channels/telegram/webhook/{secret}= handler: parses Telegram Update JSON, builds InboundMessage, hands to the same dispatcher path as the long-poll loop
+    - [ ] BotSupervisor honors transport: =long_poll= bots run a polling task; =webhook= bots just have the handler live (no polling)
+    - [ ] Bot API admin client in ah-bot-manager: =setWebhook= / =deleteWebhook= / =getMe= / =getWebhookInfo=
+    - [ ] Transport switch: =PATCH /api/v1/channels/{id} {transport: "webhook"}= calls Telegram's setWebhook with the per-bot URL; reverse switch calls deleteWebhook
+    - [ ] Defense in depth: refuse to start a long-poll worker for a token tagged =production= unless an explicit =AH_ALLOW_PROD_LONGPOLL=1= env is set, so dev environments cannot accidentally knock prod offline
+
+*** Verification
+    - test_name: webhook_endpoint_routes_to_dispatcher
+      description: POST a fake Telegram Update to the webhook URL → reply lands on outbound wiremock through the same code path long-poll uses
+      status: pending
+    - test_name: webhook_secret_unguessable_url
+      description: POSTing to /webhook/<wrong-secret> returns 404 without leaking which channels exist
+      status: pending
+    - test_name: switch_transport_long_poll_to_webhook
+      description: PATCH transport=webhook calls setWebhook with the right URL; afterwards the polling task has stopped and the handler accepts pushes
+      status: pending
+    - test_name: switch_transport_webhook_to_long_poll
+      description: PATCH transport=long_poll calls deleteWebhook; afterwards the polling task is running again
+      status: pending
+    - test_name: prod_token_refuses_longpoll_in_dev
+      description: A channel tagged production fails to start a long-poll worker without AH_ALLOW_PROD_LONGPOLL=1
+
+      status: pending
+
+** M5: Per-team branded bots
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] Web UI: admin-only "Add custom Telegram bot" flow accepting a BotFather token (only the team admin talks to BotFather; end users still onboard via the deep-link flow inside the team's bot)
+    - [ ] =PUT /api/v1/channels/{id}/profile=, =/commands=, =/privacy=: wraps Bot API =setMyName= / =setMyDescription= / =setMyShortDescription= / =setMyCommands= / =setMyDefaultAdministratorRights=
+    - [ ] Per-team start-token issuance: a branded bot uses the same =/start <token>= flow as the platform bot, but tokens are scoped to that bot's =tenant_id= so a token issued by team A's bot cannot bind a user into team B
+    - [ ] Quota / abuse guards: cap branded bots per tenant; flag bots whose tokens fail auth too often (likely revoked at BotFather)
+
+*** Verification
+    - test_name: branded_bot_setup_round_trip
+      description: Admin POSTs token + name + description → supervisor spawns a worker → Bot API admin client configures the bot → end-to-end message round-trip works for an end user who has bound via the team's deep link
+      status: pending
+    - test_name: branded_bot_start_token_scoped_to_tenant
+      description: A start-token issued from team A's branded bot, replayed through team B's branded bot, is rejected
+      status: pending
+    - test_name: branded_bot_quota_enforced
+      description: Attempting to add an N+1th branded bot to a tenant at the quota cap returns 429
+      status: pending
+
+* References
+
+  - OpenClaw Telegram channel docs: https://docs.openclaw.ai/channels/telegram — BotFather + pairing-code flow.  Reference for what *not* to do for the default tenant onboarding, but a useful prior art for per-instance gating mechanisms.
+  - Telegram deep links specification: https://core.telegram.org/api/links — t.me/<bot>?start=<payload> semantics.
+  - Telegram Bot API: https://core.telegram.org/bots/api — setWebhook, getUpdates, setMyName, setMyCommands, etc.
+  - aiogram deep-linking helpers (for reference of the canonical encoding): https://docs.aiogram.dev/en/latest/utils/deep_linking.html
