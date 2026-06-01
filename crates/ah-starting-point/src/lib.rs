@@ -38,6 +38,7 @@ pub mod cost;
 pub mod host_fs;
 pub mod provider;
 pub mod stub_provider;
+pub mod vm_provider;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -45,6 +46,9 @@ pub mod test_support;
 pub use host_fs::HostFsStartingPointProvider;
 pub use provider::StartingPointProvider;
 pub use stub_provider::StubFsSnapshotProvider;
+pub use vm_provider::{
+    BuildOutcome, BuildRunner, GuestVmId, StubBuildRunner, VmSnapshotRef, VmStartingPointProvider,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::InMemoryStartingPointProvider;

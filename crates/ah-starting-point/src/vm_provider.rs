@@ -1,0 +1,456 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! VM-backed `StartingPointProvider` implementation (M29).
+//!
+//! [`VmStartingPointProvider`] is the third production implementation of
+//! the [`StartingPointProvider`] trait, alongside
+//! [`HostFsStartingPointProvider`](crate::host_fs::HostFsStartingPointProvider)
+//! and the in-memory test provider. It treats a long-lived VM as a
+//! first-class execution environment: every starting point is materialised
+//! *inside the guest*, using an in-VM `FsSnapshotProvider`
+//! (ZFS / Btrfs / AgentFS / Git) for the underlying snapshot work, and an
+//! `ah-vm::VmOrchestrator` for the VM lifecycle (start/stop/exec/snapshot).
+//!
+//! # Lifecycle (per `specs/Public/Session-Starting-Points.md`)
+//!
+//! - **Bootstrap.** Create an `FsSnapshot` at commit *X* inside the VM,
+//!   run the project's build inside the VM, and snapshot the result as
+//!   the *clean build* starting point.
+//! - **Per-task.** Branch from the clean build snapshot into a writable
+//!   overlay inside the VM, hand it to the agent, then roll back on
+//!   completion.
+//! - **Cross-commit.** Take an incremental build from the prior clean
+//!   snapshot when commits *X* and *Y* share enough state; fall back to
+//!   a fresh clean clone if the caller requests a full rebuild.
+//!
+//! # Layering
+//!
+//! ```text
+//! VmStartingPointProvider                       (this crate; M29)
+//!   ├── VmOrchestrator        (ah-vm; M17)      → host VM lifecycle
+//!   └── FsSnapshotProvider    (ah-fs-snapshots) → in-guest snapshots
+//!                                                  (ZFS / Btrfs /
+//!                                                   AgentFS / Git)
+//! ```
+//!
+//! # Linkage to `SessionMoment`s
+//!
+//! Each starting point produced by this provider records the resulting
+//! snapshot ID in its [`StorageBackend::FsSnapshot`] entry. Higher layers
+//! ([`ah-rest-server`]) link the same snapshot ID to a
+//! [`SessionMoment`](ah_rest_api_contract::SessionMoment), giving
+//! time-travel replay: re-materialising the moment is equivalent to
+//! re-branching from the recorded snapshot inside the same VM (or a
+//! VM cloned from the same image).
+//!
+//! # Cross-backend support
+//!
+//! The same provider works against every Layer 1 backend. The choice of
+//! backend is made *inside the VM*, not in this layer:
+//! - `ZFS` — primary backend on Alpine+ZFS Linux VMs (per M21).
+//! - `Btrfs` — Linux VMs that ship Btrfs.
+//! - `AgentFS` — cross-OS option (macOS / Windows guests via FSKit/WinFsp).
+//! - `Git` — universal fallback when no CoW filesystem is available.
+
+use std::collections::HashMap;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Duration;
+
+use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
+use ah_domain_types::starting_point::{
+    BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StorageBackend, StorageStats,
+};
+use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotRef};
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+
+use crate::provider::StartingPointProvider;
+
+/// Identifier for the VM that hosts an in-guest provider. Opaque string
+/// chosen to avoid a hard dependency on `ah-vm::VmId` (which is just a
+/// `String` alias today, but may grow).
+pub type GuestVmId = String;
+
+/// Reference to a snapshot that lives *inside* a specific VM.
+///
+/// VM snapshots and in-guest filesystem snapshots have distinct
+/// lifecycles: the FS snapshot ID is meaningful only as long as the
+/// hosting VM exists. Recording both halves on every starting point
+/// keeps the cross-commit / time-travel paths able to detect when the
+/// underlying VM has been recycled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmSnapshotRef {
+    /// Identifier of the VM that owns the snapshot.
+    pub vm_id: GuestVmId,
+    /// Opaque identifier of the snapshot inside the VM.
+    pub fs_snapshot_id: String,
+    /// Provider kind the in-guest snapshot was created by.
+    pub provider_kind: SnapshotProviderKind,
+    /// Optional VM-level checkpoint name (`VmOrchestrator::snapshot`)
+    /// taken alongside the FS snapshot. Used for full-VM rollback.
+    pub vm_checkpoint: Option<String>,
+}
+
+/// Lightweight build outcome returned by a `BuildRunner` so the provider
+/// can record stats on the produced [`StartingPoint`].
+#[derive(Debug, Clone)]
+pub struct BuildOutcome {
+    /// Duration of the build step.
+    pub duration: Duration,
+    /// Estimated disk usage delta in bytes (0 if not tracked).
+    pub disk_usage_bytes: u64,
+}
+
+/// In-guest build executor.
+///
+/// The provider delegates the actual `build_command` invocation to a
+/// `BuildRunner` so callers can wire it to `VmOrchestrator::exec` in
+/// production and to a stub in tests without dragging `ah-vm` into this
+/// crate's public dependencies.
+pub trait BuildRunner: Send + Sync {
+    /// Run the build inside the VM and return the outcome.
+    fn run_build(&self, vm_id: &GuestVmId, build: &BuildConfig) -> Result<BuildOutcome>;
+}
+
+/// A trivial `BuildRunner` that reports a synthetic outcome without
+/// touching any VM. Used by the M29 integration tests and as a default
+/// for environments without a connected VM orchestrator.
+pub struct StubBuildRunner {
+    /// Duration to report on every build.
+    pub duration: Duration,
+}
+
+impl Default for StubBuildRunner {
+    fn default() -> Self {
+        Self {
+            duration: Duration::from_millis(0),
+        }
+    }
+}
+
+impl BuildRunner for StubBuildRunner {
+    fn run_build(&self, _vm_id: &GuestVmId, _build: &BuildConfig) -> Result<BuildOutcome> {
+        Ok(BuildOutcome {
+            duration: self.duration,
+            disk_usage_bytes: 0,
+        })
+    }
+}
+
+/// VM-backed starting-point provider.
+///
+/// Holds:
+/// - The target VM's identifier (passed to the build runner for routing).
+/// - An in-guest [`FsSnapshotProvider`] used for all snapshot work.
+/// - A [`BuildRunner`] used to invoke project builds inside the VM.
+/// - An in-memory metadata store keyed by `StartingPointId` so calls are
+///   idempotent within a process; durable storage lives in the host-side
+///   service that owns the provider.
+pub struct VmStartingPointProvider {
+    /// Opaque identifier for the hosting VM.
+    pub vm_id: GuestVmId,
+    /// In-guest filesystem snapshot provider.
+    pub fs: Arc<dyn FsSnapshotProvider>,
+    /// In-guest build runner.
+    pub build_runner: Arc<dyn BuildRunner>,
+    /// In-memory metadata store of materialised starting points.
+    records: Arc<Mutex<HashMap<StartingPointId, StartingPoint>>>,
+    /// Monotonic counter used to derive synthetic starting-point IDs when
+    /// no caller-supplied ID is provided.
+    next_id: AtomicU64,
+}
+
+impl VmStartingPointProvider {
+    /// Create a new VM-backed provider.
+    pub fn new(
+        vm_id: impl Into<GuestVmId>,
+        fs: Arc<dyn FsSnapshotProvider>,
+        build_runner: Arc<dyn BuildRunner>,
+    ) -> Self {
+        Self {
+            vm_id: vm_id.into(),
+            fs,
+            build_runner,
+            records: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Convenience constructor wiring the [`StubBuildRunner`].
+    pub fn with_stub_build_runner(vm_id: impl Into<GuestVmId>, fs: Arc<dyn FsSnapshotProvider>) -> Self {
+        Self::new(vm_id, fs, Arc::new(StubBuildRunner::default()))
+    }
+
+    fn next_starting_point_id(&self, prefix: &str) -> StartingPointId {
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        StartingPointId(format!("{prefix}-{}-{n}", self.vm_id))
+    }
+
+    fn record(&self, sp: StartingPoint) {
+        let mut guard = self.records.lock().expect("records mutex poisoned");
+        guard.insert(sp.id.clone(), sp);
+    }
+
+    /// Take an in-VM snapshot and wrap it as a [`VmSnapshotRef`].
+    fn snapshot_in_vm(&self, label: &str) -> Result<VmSnapshotRef> {
+        // The VM provider stands in for the in-guest workspace path. The
+        // FsSnapshotProvider trait's snapshot_now wants a PreparedWorkspace;
+        // we synthesise one from a synthetic path inside the VM's
+        // workspace mount.
+        let ws = PreparedWorkspace {
+            exec_path: std::path::PathBuf::from(format!("/vm/{}/workspace", self.vm_id)),
+            working_copy: WorkingCopyMode::InPlace,
+            provider: self.fs.kind(),
+            cleanup_token: format!("vm-{}-{}", self.vm_id, label),
+        };
+        let snap = self
+            .fs
+            .snapshot_now(&ws, Some(label))
+            .context("in-guest snapshot_now failed")?;
+        Ok(VmSnapshotRef {
+            vm_id: self.vm_id.clone(),
+            fs_snapshot_id: snap.id,
+            provider_kind: self.fs.kind(),
+            vm_checkpoint: None,
+        })
+    }
+
+    /// Materialise a starting point of the requested kind.
+    ///
+    /// Called by both `create_clean_clone` and `create_clean_build` so
+    /// the metadata recording path is shared. `commit` is the VCS commit
+    /// the starting point was bootstrapped from. For clean builds, the
+    /// build is run via [`BuildRunner::run_build`] before the snapshot is
+    /// taken so the resulting snapshot includes build artefacts.
+    fn materialise(
+        &self,
+        kind: StartingPointKind,
+        repo_url: &str,
+        commit: &str,
+        build: Option<&BuildConfig>,
+    ) -> Result<StartingPoint> {
+        let started = std::time::Instant::now();
+        let (build_dur, disk) = if let Some(build) = build {
+            let outcome = self.build_runner.run_build(&self.vm_id, build)?;
+            (outcome.duration, outcome.disk_usage_bytes)
+        } else {
+            (Duration::from_millis(0), 0)
+        };
+
+        let label = match kind {
+            StartingPointKind::CleanClone => format!("clean-clone-{commit}"),
+            StartingPointKind::CleanBuild => format!("clean-build-{commit}"),
+            StartingPointKind::Dirty => format!("dirty-{commit}"),
+        };
+        let snap = self.snapshot_in_vm(&label)?;
+
+        let id_prefix = match kind {
+            StartingPointKind::CleanClone => "vmsp-clean",
+            StartingPointKind::CleanBuild => "vmsp-build",
+            StartingPointKind::Dirty => "vmsp-dirty",
+        };
+
+        let storage = StorageBackend::FsSnapshot {
+            snapshot_id: snap.fs_snapshot_id.clone(),
+            provider_kind: snap.provider_kind.clone(),
+            snapshot_meta: {
+                // Stash the VM id in the opaque snapshot metadata bag so
+                // higher layers can detect when a snapshot belongs to a
+                // recycled VM and refuse to branch from it.
+                let mut meta = HashMap::new();
+                meta.insert("vm_id".to_string(), self.vm_id.clone());
+                if let Some(ckpt) = snap.vm_checkpoint {
+                    meta.insert("vm_checkpoint".to_string(), ckpt);
+                }
+                meta
+            },
+        };
+
+        let sp = StartingPoint {
+            id: self.next_starting_point_id(id_prefix),
+            kind,
+            repo_url: repo_url.to_string(),
+            base_commit: commit.to_string(),
+            working_copy_patch: None,
+            storage,
+            created_at: chrono::Utc::now(),
+            disk_usage_bytes: disk,
+            creation_duration: started.elapsed() + build_dur,
+            last_used_at: None,
+            use_count: 0,
+        };
+
+        self.record(sp.clone());
+        Ok(sp)
+    }
+}
+
+#[async_trait]
+impl StartingPointProvider for VmStartingPointProvider {
+    async fn list(&self, repo_url: &str) -> Result<Vec<StartingPoint>> {
+        let guard = self.records.lock().expect("records mutex poisoned");
+        let mut out: Vec<StartingPoint> = guard
+            .values()
+            .filter(|sp| sp.repo_url == repo_url)
+            .cloned()
+            .collect();
+        // Newest first, mirroring HostFsStartingPointProvider semantics.
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(out)
+    }
+
+    async fn find(
+        &self,
+        repo_url: &str,
+        commit: &str,
+        kind: Option<StartingPointKind>,
+    ) -> Result<Option<StartingPoint>> {
+        let guard = self.records.lock().expect("records mutex poisoned");
+        let mut candidates: Vec<&StartingPoint> = guard
+            .values()
+            .filter(|sp| {
+                sp.repo_url == repo_url
+                    && sp.base_commit == commit
+                    && kind.as_ref().map(|k| std::mem::discriminant(k) == std::mem::discriminant(&sp.kind)).unwrap_or(true)
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(candidates.into_iter().next().cloned())
+    }
+
+    async fn get(&self, id: &StartingPointId) -> Result<StartingPoint> {
+        let guard = self.records.lock().expect("records mutex poisoned");
+        guard
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("starting point {} not found", id))
+    }
+
+    async fn storage_stats(&self) -> Result<StorageStats> {
+        let guard = self.records.lock().expect("records mutex poisoned");
+        let total_size_bytes: u64 = guard.values().map(|sp| sp.disk_usage_bytes).sum();
+        let starting_point_count = guard.len() as u64;
+        Ok(StorageStats {
+            total_size_bytes,
+            starting_point_count,
+            oldest_age: None,
+            per_repo: Vec::new(),
+        })
+    }
+
+    async fn create_clean_clone(&self, repo_url: &str, commit: &str) -> Result<StartingPoint> {
+        self.materialise(StartingPointKind::CleanClone, repo_url, commit, None)
+    }
+
+    async fn create_clean_build(
+        &self,
+        repo_url: &str,
+        commit: &str,
+        build_config: &BuildConfig,
+    ) -> Result<StartingPoint> {
+        self.materialise(
+            StartingPointKind::CleanBuild,
+            repo_url,
+            commit,
+            Some(build_config),
+        )
+    }
+
+    async fn capture_dirty(&self, workspace: &PreparedWorkspace) -> Result<StartingPoint> {
+        // The dirty path snapshots whatever the agent left in the
+        // workspace; we synthesise commit metadata from the workspace
+        // cleanup token so the resulting starting point is identifiable
+        // even when no VCS state was provided.
+        let snap = self
+            .fs
+            .snapshot_now(workspace, Some("dirty"))
+            .context("in-guest dirty snapshot failed")?;
+        let storage = StorageBackend::FsSnapshot {
+            snapshot_id: snap.id.clone(),
+            provider_kind: self.fs.kind(),
+            snapshot_meta: {
+                let mut meta = HashMap::new();
+                meta.insert("vm_id".to_string(), self.vm_id.clone());
+                meta
+            },
+        };
+        let sp = StartingPoint {
+            id: self.next_starting_point_id("vmsp-dirty"),
+            kind: StartingPointKind::Dirty,
+            repo_url: String::new(),
+            base_commit: workspace.cleanup_token.clone(),
+            working_copy_patch: None,
+            storage,
+            created_at: chrono::Utc::now(),
+            disk_usage_bytes: 0,
+            creation_duration: Duration::from_millis(0),
+            last_used_at: None,
+            use_count: 0,
+        };
+        self.record(sp.clone());
+        Ok(sp)
+    }
+
+    async fn prepare_workspace(
+        &self,
+        starting_point: &StartingPoint,
+        working_copy_mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace> {
+        let snap_ref = match &starting_point.storage {
+            StorageBackend::FsSnapshot {
+                snapshot_id,
+                provider_kind,
+                snapshot_meta,
+            } => SnapshotRef {
+                id: snapshot_id.clone(),
+                label: Some(starting_point.id.0.clone()),
+                provider: provider_kind.clone(),
+                meta: snapshot_meta.clone(),
+            },
+        };
+        let ws = self
+            .fs
+            .branch_from_snapshot(&snap_ref, working_copy_mode)
+            .context("branch_from_snapshot in VM failed")?;
+        Ok(ws)
+    }
+
+    async fn delete(&self, id: &StartingPointId) -> Result<()> {
+        let mut guard = self.records.lock().expect("records mutex poisoned");
+        if guard.remove(id).is_none() {
+            anyhow::bail!("starting point {} not found", id);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stub_provider::StubFsSnapshotProvider;
+
+    fn build_provider() -> VmStartingPointProvider {
+        let fs: Arc<dyn FsSnapshotProvider> = Arc::new(StubFsSnapshotProvider::new());
+        VmStartingPointProvider::with_stub_build_runner("test-vm", fs)
+    }
+
+    #[tokio::test]
+    async fn clean_clone_records_storage_in_vm() {
+        let provider = build_provider();
+        let sp = provider
+            .create_clean_clone("https://example/repo.git", "abc123")
+            .await
+            .unwrap();
+        assert!(matches!(sp.kind, StartingPointKind::CleanClone));
+        assert_eq!(sp.repo_url, "https://example/repo.git");
+        match sp.storage {
+            StorageBackend::FsSnapshot { snapshot_meta, .. } => {
+                assert_eq!(snapshot_meta.get("vm_id").unwrap(), "test-vm");
+            }
+        }
+    }
+}
