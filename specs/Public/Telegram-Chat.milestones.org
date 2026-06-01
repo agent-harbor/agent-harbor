@@ -26,7 +26,19 @@
   is touched only by the existing =chat_telegram_roundtrip= wiremock
   test and by the production cutover at the end (a single config flip
   to swap =MockTelegramApiClient= for =RealTelegramApiClient= and
-  point at an age-decrypted token).
+  point at a token file or env var populated by the deployment scripts).
+
+  Crypto and secrets in the Rust code: the AH crates accept the
+  platform-bot token as a plaintext file or environment variable.  Age
+  decryption is a deployment concern owned by the
+  =~/blocksense/agent-harbor/infra= repo (the operator decrypts the
+  =.age= file with =age -d= before service start and writes the
+  plaintext where this server can read it).  No =rage= / =age= Rust
+  dependency lives in the AH crates.  Per-team **branded** bot tokens
+  (M5) are a separate concern — they live in the production DB with
+  envelope encryption (the TokenCipher + TenantDataKeyManager design
+  from M1) because dropping every team's token into one infra-repo age
+  file isn't workable at scale.
 
   Research note: OpenClaw — whose Gateway and heartbeat patterns inspired
   parts of this codebase — does *not* solve the BotFather-friction
@@ -182,11 +194,11 @@
     - [ ] =MockTelegramApiClient= — in-process state machine: scriptable inbox (=push_update=), captured outbox (=outbox()=), webhook URL tracker. Used by all L1 tests and by the dev push endpoint below
     - [ ] =TelegramChannel= refactored to take =Arc<dyn TelegramApiClient>= instead of constructing reqwest internally
     - [ ] =POST /api/v1/__test/telegram/push= endpoint, mounted only when the active channel is using =MockTelegramApiClient= (compile-time =cfg(feature = "test-mocks")= + runtime guard). Devs and L1 tests POST a fake Telegram Update here; the mock client surfaces it as if Telegram pushed it
-    - [ ] =PlatformTokenSource= enum in ah-bot-manager: =EnvVar(String)= | =File(PathBuf)= (plaintext, dev) | =AgeFile { path: PathBuf, identity_path: PathBuf }= (prod) — uses the rage crate for in-process decryption
+    - [ ] =PlatformTokenSource= enum in ah-bot-manager: =EnvVar(String)= | =File(PathBuf)= — both read plaintext.  Age decryption is a deployment concern, not an AH-crate concern.  No =rage= / =age= Rust dependency
     - [ ] =ServerConfig::platform_bot_token_source: Option<PlatformTokenSource>=
 
     Deep-link onboarding:
-    - [ ] Operator-side runbook: one-time @BotFather provisioning of =@AgentHarborBot=; token age-encrypted to =~/blocksense/agent-harbor/infra/secrets/agentharborbot.token.age=; deployed servers point =platform_bot_token_source= at it
+    - [ ] Operator-side runbook: one-time @BotFather provisioning of =@AgentHarborBot=; token age-encrypted to =~/blocksense/agent-harbor/infra/secrets/agentharborbot.token.age=; deployment script in the infra repo runs =age -d= and writes the plaintext to a file (or env var) the server reads via =PlatformTokenSource=
     - [ ] Platform-bot DB row representation: =channels= row with =purpose: "platform"=, =tenant_id= unscoped; the token comes from =PlatformTokenSource= at startup rather than =channel_secrets=
     - [ ] =StartTokenSigner=: signed JWTs with payload =(tenant_id, ah_user_id, scope, exp, jti)=; Ed25519 keys; rotation support; replay defense via =jti= seen-set
     - [ ] =telegram_user_bindings= table: =telegram_user_id PK, telegram_chat_id, tenant_id, ah_user_id, bound_at, revoked_at, last_seen_at=
@@ -214,11 +226,11 @@
     - test_name: platform_token_source_envvar_round_trip
       description: PlatformTokenSource::EnvVar resolves to the env value
       status: pending
-    - test_name: platform_token_source_age_file_round_trip
-      description: PlatformTokenSource::AgeFile decrypts a test fixture using rage and returns the plaintext token
+    - test_name: platform_token_source_file_round_trip
+      description: PlatformTokenSource::File reads the plaintext token from a 0600 file
       status: pending
-    - test_name: platform_token_source_age_file_bad_identity
-      description: AgeFile with the wrong identity returns a decryption error at startup, not silently empty
+    - test_name: platform_token_source_missing_file_errors_at_startup
+      description: File pointing at a nonexistent path returns an explicit error at server start, not silently empty
       status: pending
 
     Deep-link onboarding:
@@ -340,28 +352,48 @@
 * Production Cutover Runbook
 
   All M1-M5 development runs against =MockTelegramApiClient= and
-  wiremock.  The single cutover step at the end is:
+  wiremock.  The cutover at the end of the initiative splits cleanly
+  between the AH application repo and the infra repo.
 
-  1. Operator DMs @BotFather once: =/newbot= → =AgentHarborBot= →
-     save the token.  This is the only time anyone associated with
-     Agent Harbor talks to BotFather; end users never do.
-  2. Encrypt the token under the ops team's age recipients:
+  AH operator (one-time, owned by the AH application repo):
+
+  1. DM @BotFather once: =/newbot= → =AgentHarborBot= → save the
+     token.  This is the only time anyone associated with Agent
+     Harbor talks to BotFather; end users never do.
+
+  Infra repo (=~/blocksense/agent-harbor/infra=):
+
+  2. Encrypt the token under the ops team's age recipients and
+     commit the ciphertext:
 
      #+begin_src bash
      echo -n "<botfather token>" \
        | age -r age1... -r age1... \
-       > ~/blocksense/agent-harbor/infra/secrets/agentharborbot.token.age
+       > secrets/agentharborbot.token.age
      #+end_src
 
-     Commit the file to the infra repo.
-  3. Deploy with =ServerConfig::platform_bot_token_source=
-     =AgeFile { path: "...agentharborbot.token.age", identity_path: "..." }=
-     and the runtime decrypts via rage.
-  4. Flip the platform bot's =TelegramApiClient= from
-     =MockTelegramApiClient= to =RealTelegramApiClient= (this is the
-     only "real Telegram" code change — all dispatch, binding, and
-     supervisor logic is unchanged from M1-M5).
-  5. Optional: switch the platform bot's =transport= to =webhook= via
+  3. Add a deployment-script step that, prior to launching the AH
+     server, decrypts the file and either writes plaintext to a
+     0600 file the server reads or exports it as an env var:
+
+     #+begin_src bash
+     age -d -i $AGE_IDENTITY \
+       secrets/agentharborbot.token.age \
+       > /run/agent-harbor/agentharborbot.token
+     chmod 0600 /run/agent-harbor/agentharborbot.token
+     #+end_src
+
+  AH server config (set by the infra repo's deployment manifest):
+
+  4. =ServerConfig::platform_bot_token_source =
+     File(PathBuf::from("/run/agent-harbor/agentharborbot.token"))=
+     (or =EnvVar("AH_PLATFORM_BOT_TOKEN".into())= depending on
+     deployment style).
+  5. Flip the platform bot's =TelegramApiClient= from
+     =MockTelegramApiClient= to =RealTelegramApiClient= — the only
+     "real Telegram" code change.  All dispatch, binding, and
+     supervisor logic is unchanged from M1-M5.
+  6. Optional: switch the platform bot's =transport= to =webhook= via
      =PATCH /api/v1/channels/{id}= once the prod HTTPS endpoint is
      stable (M4 deliverable).
 
@@ -371,4 +403,4 @@
   - Telegram deep links specification: https://core.telegram.org/api/links — =t.me/<bot>?start=<payload>= semantics.
   - Telegram Bot API: https://core.telegram.org/bots/api — setWebhook, getUpdates, setMyName, setMyCommands, etc.
   - aiogram deep-linking helpers (reference for the canonical encoding): https://docs.aiogram.dev/en/latest/utils/deep_linking.html
-  - rage crate (Rust-native age implementation): https://crates.io/crates/rage and https://github.com/str4d/rage
+  - age encryption tool used by the infra repo's deployment scripts (not a Rust dependency of the AH crates): https://age-encryption.org/
