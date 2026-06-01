@@ -192,6 +192,7 @@
 pub mod config;
 pub mod control_master;
 pub mod error;
+pub mod events;
 pub mod executor;
 pub mod mock;
 pub mod ssh;
@@ -200,7 +201,8 @@ pub mod ssh;
 pub use config::{AuthMethod, RemoteHost, RetryConfig, SshConfig};
 pub use control_master::ControlMaster;
 pub use error::{RemoteExecError, Result};
-pub use executor::{ExecOutput, RemoteExecutor};
+pub use events::RemoteExecEvent;
+pub use executor::{ExecOptions, ExecOutput, RemoteExecutor};
 pub use mock::{MockRemoteExecutor, ScriptedResponse};
 pub use ssh::SshRemoteExecutor;
 

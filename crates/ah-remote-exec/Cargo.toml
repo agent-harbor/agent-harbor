@@ -14,17 +14,27 @@ description = "Reusable SSH execution abstraction for remote host management"
 name = "ah_remote_exec"
 path = "src/lib.rs"
 
+# M22: CLI binary `ah-remote-exec` for ad-hoc invocation
+# (`ah-remote-exec --host user@host -- cmd args`). The binary lives in
+# this crate (not its own crate) because it's a thin shim over the
+# library — no separate compile graph, no duplicate dependency wiring.
+[[bin]]
+name = "ah-remote-exec"
+path = "src/bin/ah-remote-exec.rs"
+
 [dependencies]
 # Workspace dependencies
 ah-domain-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
+clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "process", "fs", "io-util"] }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 # Additional dependencies for SSH execution
 uuid = { workspace = true }

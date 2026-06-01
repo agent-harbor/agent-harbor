@@ -35,7 +35,8 @@
 //! ```
 
 use crate::error::{RemoteExecError, Result};
-use crate::executor::{ExecOutput, RemoteExecutor};
+use crate::events::{emit, RemoteExecEvent};
+use crate::executor::{ExecOptions, ExecOutput, RemoteExecutor};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::path::Path;
@@ -403,6 +404,65 @@ impl RemoteExecutor for MockRemoteExecutor {
         // Get and process the response.
         let response = self.get_response(command);
         self.process_response(command, response, timeout_duration)
+    }
+
+    /// Override the default forwarding impl so tests can exercise the
+    /// event stream without spinning up real SSH. We emit a synthetic
+    /// `ConnectStart`/`ConnectOk`/`CommandStart` prefix, replay the
+    /// scripted response's stdout/stderr as line-delimited events,
+    /// then emit `CommandEnd`. This matches the SSH path's event
+    /// grammar 1:1 so harness consumers can treat both executors
+    /// uniformly.
+    async fn exec_with_options(&self, command: &str, opts: ExecOptions) -> Result<ExecOutput> {
+        let event_tx = opts.event_tx;
+        emit(
+            &event_tx,
+            RemoteExecEvent::ConnectStart {
+                host: self.host.clone(),
+                port: 22,
+                username: self.username.clone(),
+            },
+        );
+        emit(
+            &event_tx,
+            RemoteExecEvent::ConnectOk {
+                host: self.host.clone(),
+                control_master: false,
+            },
+        );
+        emit(
+            &event_tx,
+            RemoteExecEvent::CommandStart {
+                command: command.to_string(),
+            },
+        );
+
+        let result = self.exec(command, opts.timeout).await;
+
+        match &result {
+            Ok(output) => {
+                for line in output.stdout_lines() {
+                    emit(
+                        &event_tx,
+                        RemoteExecEvent::CommandStdout { line: line.to_string() },
+                    );
+                }
+                for line in output.stderr_lines() {
+                    emit(
+                        &event_tx,
+                        RemoteExecEvent::CommandStderr { line: line.to_string() },
+                    );
+                }
+                emit(
+                    &event_tx,
+                    RemoteExecEvent::command_end(output.exit_code, output.duration),
+                );
+            }
+            Err(_) => {
+                emit(&event_tx, RemoteExecEvent::command_end(-1, Duration::ZERO));
+            }
+        }
+        result
     }
 
     async fn copy_to(&self, local: &Path, remote: &str) -> Result<()> {
