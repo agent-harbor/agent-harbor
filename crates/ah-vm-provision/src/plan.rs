@@ -22,12 +22,14 @@
 //! The plan continues executing subsequent steps even if earlier steps
 //! are skipped (idempotent behavior).
 
-use crate::config::{EnrollmentConfig, FollowerConfig, FollowerInstallModeConfig};
+use crate::config::{
+    EnrollmentConfig, FollowerConfig, FollowerInstallModeConfig, ZfsSetupConfig,
+};
 use crate::error::{ProvisionError, Result};
 use crate::step::{ProvisionStep, StepResult, StepStatus};
 use crate::steps::{
     BuildPrerequisitesStep, DetectedOs, FleetEnrollStep, FollowerInstallMode, FollowerInstallStep,
-    NixInstallStep, OsDetectionStep, SshKeySetupStep, WorkspaceSetupStep,
+    NixInstallStep, OsDetectionStep, SshKeySetupStep, WorkspaceSetupStep, ZfsSetupStep,
 };
 use ah_remote_exec::RemoteExecutor;
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,8 @@ pub struct ProvisionPlan {
     ssh_key_setup: Option<Arc<SshKeySetupStep>>,
     /// Workspace setup step (needs OS info).
     workspace_setup: Option<Arc<WorkspaceSetupStep>>,
+    /// Optional ZFS / Btrfs workspace pool guard step (step 5b).
+    zfs_setup: Option<Arc<ZfsSetupStep>>,
     /// Follower install step (needs OS and Nix info).
     follower_install: Option<Arc<FollowerInstallStep>>,
     /// Fleet enrollment step (needs OS info).
@@ -67,6 +71,7 @@ impl ProvisionPlan {
             build_prereqs: None,
             ssh_key_setup: None,
             workspace_setup: None,
+            zfs_setup: None,
             follower_install: None,
             fleet_enroll: None,
         }
@@ -84,6 +89,20 @@ impl ProvisionPlan {
     /// Note: This does not include follower install and fleet enrollment steps.
     /// Use [`Self::full`] for a plan that includes those steps.
     pub fn standard(ssh_public_key: impl Into<String>) -> Self {
+        Self::standard_with_options(ssh_public_key, None)
+    }
+
+    /// Create a standard plan with optional extras (e.g. the ZFS setup step).
+    ///
+    /// When `zfs_setup` is `Some`, a `ZfsSetupStep` (step 5b) is inserted
+    /// between workspace setup and where the follower install step would
+    /// be in [`Self::full`]. This is wired up from the CLI via the
+    /// `--setup-zfs` flag and from a config file via
+    /// `options.setup_zfs = true` (plus `provisioning.zfs.*`).
+    pub fn standard_with_options(
+        ssh_public_key: impl Into<String>,
+        zfs_setup: Option<ZfsSetupConfig>,
+    ) -> Self {
         let mut plan = Self::new();
 
         // OS detection step.
@@ -111,6 +130,13 @@ impl ProvisionPlan {
         plan.workspace_setup = Some(Arc::clone(&workspace));
         plan.steps.push(workspace);
 
+        // Optional step 5b: ZFS / Btrfs workspace pool guard.
+        if let Some(cfg) = zfs_setup {
+            let zfs = Arc::new(ZfsSetupStep::new(cfg));
+            plan.zfs_setup = Some(Arc::clone(&zfs));
+            plan.steps.push(zfs);
+        }
+
         plan
     }
 
@@ -130,7 +156,27 @@ impl ProvisionPlan {
         enrollment_config: &EnrollmentConfig,
         target_hostname: &str,
     ) -> Self {
-        let mut plan = Self::standard(ssh_public_key);
+        Self::full_with_options(
+            ssh_public_key,
+            follower_config,
+            enrollment_config,
+            target_hostname,
+            None,
+        )
+    }
+
+    /// Full plan variant that also accepts an optional `ZfsSetupConfig`.
+    ///
+    /// When supplied, the ZFS guard step (5b) is inserted between
+    /// workspace setup and follower install.
+    pub fn full_with_options(
+        ssh_public_key: impl Into<String>,
+        follower_config: &FollowerConfig,
+        enrollment_config: &EnrollmentConfig,
+        target_hostname: &str,
+        zfs_setup: Option<ZfsSetupConfig>,
+    ) -> Self {
+        let mut plan = Self::standard_with_options(ssh_public_key, zfs_setup);
 
         // Follower install step.
         let follower_mode = match follower_config.mode {
@@ -219,6 +265,11 @@ impl ProvisionPlan {
         // Propagate to workspace setup step.
         if let Some(ref workspace) = self.workspace_setup {
             workspace.set_os(os).await;
+        }
+
+        // Propagate to ZFS setup step (skipped silently on non-Linux).
+        if let Some(ref zfs) = self.zfs_setup {
+            zfs.set_os(os).await;
         }
 
         // Propagate to follower install step.
@@ -675,5 +726,47 @@ mod tests {
         assert!(json.contains("\"type\":\"provision_plan\""));
         assert!(json.contains("\"phase\":\"starting\""));
         assert!(json.contains("\"total_steps\":5"));
+    }
+
+    #[test]
+    fn test_standard_with_zfs_inserts_step_5b() {
+        let plan = ProvisionPlan::standard_with_options(
+            "ssh-ed25519 AAAA... test@example.com",
+            Some(ZfsSetupConfig::default()),
+        );
+        assert_eq!(plan.step_count(), 6);
+        let names = plan.step_names();
+        assert_eq!(names[5], "ZfsSetup");
+    }
+
+    #[test]
+    fn test_standard_without_zfs_keeps_5_steps() {
+        let plan = ProvisionPlan::standard_with_options(
+            "ssh-ed25519 AAAA... test@example.com",
+            None,
+        );
+        assert_eq!(plan.step_count(), 5);
+        assert!(!plan.step_names().contains(&"ZfsSetup"));
+    }
+
+    #[test]
+    fn test_full_with_zfs_orders_steps_correctly() {
+        let plan = ProvisionPlan::full_with_options(
+            "ssh-ed25519 AAAA... test@example.com",
+            &FollowerConfig::default(),
+            &EnrollmentConfig {
+                fleet_name: "test-fleet".to_string(),
+                ..Default::default()
+            },
+            "host.example.com",
+            Some(ZfsSetupConfig::default()),
+        );
+        let names = plan.step_names();
+        // Verify ordering: workspace setup (5) then ZFS (5b) then
+        // follower install (6) then fleet enroll (7).
+        let pos = |n: &str| names.iter().position(|x| *x == n).expect(n);
+        assert!(pos("WorkspaceSetup") < pos("ZfsSetup"));
+        assert!(pos("ZfsSetup") < pos("FollowerInstall"));
+        assert!(pos("FollowerInstall") < pos("FleetEnroll"));
     }
 }

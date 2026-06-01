@@ -148,7 +148,8 @@ pub mod steps;
 // Re-export commonly used types at the crate root.
 pub use config::{
     AuthMethod, EnrollmentConfig, FollowerConfig, FollowerInstallModeConfig, ProvisionConfig,
-    ProvisioningConfig, StepOptions, TargetConfig,
+    ProvisioningConfig, StepOptions, SyncIgnoreConfig, TargetConfig, ZfsFilesystemKind,
+    ZfsSetupConfig,
 };
 pub use error::{ProvisionError, Result};
 pub use plan::{PlanPhase, PlanProgressEvent, PlanSummary, ProvisionPlan};
@@ -159,4 +160,6 @@ pub use ah_domain_types::OperatingSystem;
 pub use ah_remote_exec::{ExecOutput, MockRemoteExecutor, RemoteExecutor, ScriptedResponse};
 
 // Re-export step types for use by callers who want to create custom plans.
-pub use steps::{EnrollmentRecord, FleetEnrollStep, FollowerInstallMode, FollowerInstallStep};
+pub use steps::{
+    EnrollmentRecord, FleetEnrollStep, FollowerInstallMode, FollowerInstallStep, ZfsSetupStep,
+};

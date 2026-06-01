@@ -103,6 +103,16 @@ struct Args {
     #[arg(long, global = true)]
     skip_enrollment: bool,
 
+    /// Insert the optional ZFS/Btrfs workspace-pool guard step (5b)
+    /// between workspace setup and follower install.
+    ///
+    /// The step verifies that the canonical `ah-workspaces` ZFS pool (or
+    /// the configured Btrfs subvolume) already exists on the remote.
+    /// Use this when targeting a ZFS-enabled golden image from
+    /// `ah-vm-image-templates` (M21).
+    #[arg(long, global = true)]
+    setup_zfs: bool,
+
     /// Output results as JSON.
     #[arg(long, global = true)]
     json: bool,
@@ -201,6 +211,9 @@ impl Args {
             if self.skip_enrollment {
                 config.options.skip_enrollment = true;
             }
+            if self.setup_zfs {
+                config.options.setup_zfs = true;
+            }
 
             config.validate()?;
             return Ok(config);
@@ -248,6 +261,7 @@ impl Args {
                 skip_prerequisites: self.skip_prereqs,
                 skip_follower: self.skip_follower,
                 skip_enrollment: self.skip_enrollment,
+                setup_zfs: self.setup_zfs,
                 verify_only: self.is_verify_mode(),
                 ..Default::default()
             },
@@ -397,15 +411,24 @@ async fn main() -> ExitCode {
     // Create provisioning plan.
     // Use standard plan (without follower/enrollment) unless those steps are explicitly enabled.
     let use_full_plan = !config.options.skip_follower || !config.options.skip_enrollment;
+    let zfs_opt = if config.options.setup_zfs {
+        Some(config.provisioning.zfs.clone())
+    } else {
+        None
+    };
     let plan = if use_full_plan && !config.provisioning.enrollment.fleet_name.is_empty() {
-        ProvisionPlan::full(
+        ProvisionPlan::full_with_options(
             &config.provisioning.ssh_public_key,
             &config.provisioning.follower,
             &config.provisioning.enrollment,
             &config.target.host,
+            zfs_opt,
         )
     } else {
-        ProvisionPlan::standard(&config.provisioning.ssh_public_key)
+        ProvisionPlan::standard_with_options(
+            &config.provisioning.ssh_public_key,
+            zfs_opt,
+        )
     };
 
     // Set remote host for enrollment record keeping.
