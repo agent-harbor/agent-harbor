@@ -2421,19 +2421,31 @@ impl AgentFsDaemon {
     /// already gone (idempotent).
     fn evict_session_resources(&mut self, branch_id: BranchId) -> Result<(), String> {
         // The closure body runs synchronously for every node under
-        // the branch root, bottom-up.  Stage A: do nothing per node.
-        // Milestone 2 will use `node_id` to look up
-        // `self.cached_passthrough_fds.get(&node_id)` and close it.
+        // the branch root, bottom-up.  Milestone 2 (2026-06-01)
+        // plugs cached-fd eviction in here: for each node owned by
+        // the dropping branch, take ownership of any cached
+        // `MetadataOnlyFd` off the upper VFS node and drop it, which
+        // closes the daemon's metadata-only fd via `close(2)`.
+        // Without this eviction, `umount(workspace)` would EBUSY on
+        // the inodes the cached fds pin.
         let core = self.core.lock().unwrap();
-        core.drop_branch_with_hook(branch_id, |_node_id: u64| {
-            // Stage-A per-node hook — intentionally empty.
+        core.drop_branch_with_hook(branch_id, |node_id: u64| {
+            // Milestone 2: evict the cached `MetadataOnlyFd` (if any)
+            // by `take`ing it off the node.  Dropping the returned
+            // `Arc` releases the last reference, and `MetadataOnlyFd::
+            // Drop` closes the fd.
             //
-            // Milestone 2 (`MetadataOnlyFd` + cached passthrough fds)
-            // will plug cached-fd eviction in here:
-            //
-            //     if let Some(fd) = self_or_field.cached_fds.remove(&node_id) {
-            //         drop(fd);  // closes the cached MetadataOnlyFd
-            //     }
+            // No-op (`None`) for nodes without a cached fd — every
+            // directory, symlink, special node, and any File whose
+            // fd_open was a backstore-fallback create rather than a
+            // workspace-direct create.
+            #[cfg(unix)]
+            {
+                let _evicted = core.take_passthrough_fd(node_id);
+                drop(_evicted);
+            }
+            #[cfg(not(unix))]
+            let _ = node_id;
         })
         .map_err(|e| format!("drop_branch_with_hook failed: {:?}", e))
     }

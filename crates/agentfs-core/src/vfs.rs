@@ -135,7 +135,7 @@ impl Default for DirfdMapping {
 
 /// Internal node ID for filesystem nodes
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct NodeId(u64);
+pub(crate) struct NodeId(pub(crate) u64);
 
 /// Per-stream copy-on-write state
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +211,24 @@ pub(crate) struct Node {
     pub acls: HashMap<u32, Vec<u8>>,      // ACLs by type (ACL_TYPE_EXTENDED, etc.)
     pub flags: u32,                       // BSD flags (UF_* flags)
     pub nlink: u32,
+    /// Daemon-side cached metadata-only fd for workspace-passthrough
+    /// files (Milestone 2, 2026-06-01).
+    ///
+    /// Populated by `fd_open`'s create branch when it opens a brand-
+    /// new file on the workspace lower_dir: one fd is shipped to the
+    /// caller via SCM_RIGHTS, a SECOND independent open is wrapped
+    /// here so the daemon's `lstat`/`stat` paths can answer from
+    /// `MetadataOnlyFd::fstat` instead of re-probing `lower_fs.stat`.
+    ///
+    /// `Arc` because `Node` is `Clone` (CoW path in
+    /// `clone_node_cow_recursive`).  Sharing the cached fd across
+    /// CoW clones is safe: every code path that touches the inner
+    /// `MetadataOnlyFd` only calls offset-independent inode syscalls
+    /// (see `MetadataOnlyFd` doc).  Cleared (via `take`) by the
+    /// close-session per-node hook when the owning branch is dropped;
+    /// the last `Arc` dropped closes the fd.
+    #[cfg(unix)]
+    pub passthrough_fd: Option<std::sync::Arc<crate::types::MetadataOnlyFd>>,
 }
 
 /// Handle types
@@ -614,6 +632,8 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 2, // root has '.' and '..'
+            #[cfg(unix)]
+            passthrough_fd: None,
         };
 
         let default_branch = Branch {
@@ -904,6 +924,8 @@ impl FsCore {
                 acls: HashMap::new(),
                 flags: 0,
                 nlink: 2,
+                #[cfg(unix)]
+                passthrough_fd: None,
             }
         } else {
             Node {
@@ -920,6 +942,8 @@ impl FsCore {
                 acls: HashMap::new(),
                 flags: 0,
                 nlink: 1,
+                #[cfg(unix)]
+                passthrough_fd: None,
             }
         };
 
@@ -2156,6 +2180,8 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 1,
+            #[cfg(unix)]
+            passthrough_fd: None,
         };
 
         self.nodes.lock().unwrap().insert(node_id, node);
@@ -2189,6 +2215,8 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 1,
+            #[cfg(unix)]
+            passthrough_fd: None,
         };
 
         self.nodes.lock().unwrap().insert(node_id, node);
@@ -2223,6 +2251,8 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 2, // '.' and '..'
+            #[cfg(unix)]
+            passthrough_fd: None,
         };
 
         self.nodes.lock().unwrap().insert(node_id, node);
@@ -3513,6 +3543,8 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 2,
+            #[cfg(unix)]
+            passthrough_fd: None,
         };
         self.nodes.lock().unwrap().insert(root_node_id, root_node);
 
@@ -3727,6 +3759,29 @@ impl FsCore {
             }
         }
         out.push(node_id);
+    }
+
+    /// Take (evict) the cached `MetadataOnlyFd` for a node, if any.
+    ///
+    /// Used by `agentfs-daemon::evict_session_resources` (Milestone 2
+    /// — 2026-06-01) as the per-node close-session hook: dropping the
+    /// returned `Arc` releases the cached fd back to the kernel via
+    /// `MetadataOnlyFd::Drop`, which is what breaks the `umount(2)`
+    /// `EBUSY` deadlock when the sandbox launcher tears the workspace
+    /// down.
+    ///
+    /// Returns `None` if the node doesn't exist or has no cached fd
+    /// (default branch nodes, lower-layer-resident files, or nodes
+    /// whose fd_open was a backstore fallback path that didn't cache).
+    /// Both cases are normal — the caller drops what it gets and
+    /// continues the close-session walk.
+    #[cfg(unix)]
+    pub fn take_passthrough_fd(
+        &self,
+        node_id: u64,
+    ) -> Option<std::sync::Arc<crate::types::MetadataOnlyFd>> {
+        let mut nodes = self.nodes.lock().unwrap();
+        nodes.get_mut(&NodeId(node_id)).and_then(|node| node.passthrough_fd.take())
     }
 
     /// Drop a session's branch and free the storage it owns.
@@ -4059,6 +4114,8 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 1,
+            #[cfg(unix)]
+            passthrough_fd: None,
         };
 
         self.nodes.lock().unwrap().insert(node_id, node);
@@ -5832,6 +5889,8 @@ impl FsCore {
                                     acls: HashMap::new(),
                                     flags: 0,
                                     nlink: 1,
+                                    #[cfg(unix)]
+                                    passthrough_fd: None,
                                 };
 
                                 // Add to nodes
@@ -5910,8 +5969,15 @@ impl FsCore {
                                         open_options.open(path)
                                     };
 
+                                    // Track whether we opened on workspace
+                                    // (so we know whether to attempt the
+                                    // metadata-only second open below).
+                                    let mut opened_on_workspace = false;
                                     let file = match workspace_open {
-                                        Ok(file) => file,
+                                        Ok(file) => {
+                                            opened_on_workspace = true;
+                                            file
+                                        },
                                         Err(_workspace_err) => {
                                             // Fall back to backstore upper path.
                                             let upper_path = backstore.root_path().join(
@@ -5975,6 +6041,66 @@ impl FsCore {
 
                                     // Clear any whiteout so the new file is visible
                                     self.clear_whiteout(&pid_struct, vfs_path);
+
+                                    // Milestone 2 (2026-06-01): open the SAME
+                                    // workspace path a SECOND time and stash
+                                    // the fd as a `MetadataOnlyFd` on the upper
+                                    // VFS node.  The two opens produce
+                                    // independent kernel OFDs that point at
+                                    // the same inode — so the daemon's stat
+                                    // path can answer with `fstat(2)` on its
+                                    // cached fd (seeing any writes the caller
+                                    // makes through the shipped fd) without
+                                    // sharing the caller's file offset.  See
+                                    // `MetadataOnlyFd` doc for the
+                                    // safety/invariant discussion.
+                                    //
+                                    // Failures here are non-fatal — the
+                                    // existing `overlay_workspace_size_if_passthrough`
+                                    // fallback handles the no-cached-fd case
+                                    // (e.g., a daemon restart between fd_open
+                                    // and lstat).  We only attempt the cache
+                                    // when the primary open landed on the
+                                    // workspace path (the kernel-visible
+                                    // pathway); a backstore-fallback create
+                                    // gets no cached fd.
+                                    if opened_on_workspace {
+                                        let cached: Option<std::sync::Arc<crate::types::MetadataOnlyFd>> = unsafe {
+                                            let c_path = std::ffi::CString::new(
+                                                path.as_os_str().as_encoded_bytes(),
+                                            );
+                                            match c_path {
+                                                Ok(c) => {
+                                                    // O_RDONLY + O_CLOEXEC.
+                                                    // O_NOFOLLOW would be
+                                                    // marginally safer but
+                                                    // the file was just
+                                                    // created in this code
+                                                    // path so the symlink
+                                                    // hazard doesn't apply.
+                                                    let raw = libc::open(
+                                                        c.as_ptr(),
+                                                        libc::O_RDONLY | libc::O_CLOEXEC,
+                                                    );
+                                                    if raw < 0 {
+                                                        None
+                                                    } else {
+                                                        Some(std::sync::Arc::new(
+                                                            crate::types::MetadataOnlyFd::from_raw_fd(raw),
+                                                        ))
+                                                    }
+                                                }
+                                                Err(_) => None,
+                                            }
+                                        };
+                                        if let Some(arc) = cached {
+                                            let mut nodes = self.nodes.lock().unwrap();
+                                            if let Some(node) = nodes.get_mut(&file_node_id) {
+                                                node.passthrough_fd = Some(arc);
+                                            }
+                                        }
+                                    }
+
                                     Ok(file.into_raw_fd() as i64)
                                 } else {
                                     Err("No backstore configured for interpose mode".to_string())
@@ -9302,6 +9428,49 @@ impl FsCore {
         host_path: &Path,
         attrs: &mut Attributes,
     ) {
+        // Milestone 2 (2026-06-01): cached `MetadataOnlyFd` answers
+        // first if present.  Path-walk fallback below survives the
+        // daemon-restart case where fd_open populated the fd but a
+        // subsequent process restart cleared it.
+        #[cfg(unix)]
+        {
+            let cached = {
+                let nodes = self.nodes.lock().unwrap();
+                nodes
+                    .get(&node_id)
+                    .and_then(|node| node.passthrough_fd.as_ref().cloned())
+            };
+            if let Some(fd) = cached {
+                if let Ok(st) = fd.fstat() {
+                    attrs.len = st.st_size as u64;
+                    // Update times from the cached fstat — the upper
+                    // VFS node's last-recorded times are stale once
+                    // the caller writes through the SCM_RIGHTS twin.
+                    #[cfg(target_os = "linux")]
+                    {
+                        attrs.times.atime = st.st_atime as i64;
+                        attrs.times.atime_nsec = st.st_atime_nsec as u32;
+                        attrs.times.mtime = st.st_mtime as i64;
+                        attrs.times.mtime_nsec = st.st_mtime_nsec as u32;
+                        attrs.times.ctime = st.st_ctime as i64;
+                        attrs.times.ctime_nsec = st.st_ctime_nsec as u32;
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        attrs.times.atime = st.st_atime as i64;
+                        attrs.times.atime_nsec = st.st_atime_nsec as u32;
+                        attrs.times.mtime = st.st_mtime as i64;
+                        attrs.times.mtime_nsec = st.st_mtime_nsec as u32;
+                        attrs.times.ctime = st.st_ctime as i64;
+                        attrs.times.ctime_nsec = st.st_ctime_nsec as u32;
+                    }
+                    return;
+                }
+                // fstat failed — fall through to the path-walk
+                // fallback (e.g. fd was somehow closed under us).
+            }
+        }
+
         let is_passthrough_file = {
             let nodes = self.nodes.lock().unwrap();
             nodes
@@ -10754,6 +10923,8 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 1,
+            #[cfg(unix)]
+            passthrough_fd: None,
         };
 
         let mut nodes = self.nodes.lock().unwrap();
@@ -10963,6 +11134,8 @@ impl FsCore {
             acls: HashMap::new(),
             flags: 0,
             nlink: 1,
+            #[cfg(unix)]
+            passthrough_fd: None,
         };
 
         self.nodes.lock().unwrap().insert(node_id, node);

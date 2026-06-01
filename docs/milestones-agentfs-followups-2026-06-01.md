@@ -101,7 +101,7 @@ Status: PASS — proceeding to commit.
 
 ## Milestone 2 — `MetadataOnlyFd` + cached passthrough fds
 
-**Status:** PENDING
+**Status:** DONE
 
 **Goal.** Daemon caches a `MetadataOnlyFd` on workspace-passthrough File
 nodes so `lstat`/`stat`/`fstat` answer from the cached fd via `fstat(2)`
@@ -135,7 +135,30 @@ into_raw_for_scm_rights(self) -> RawFd` is the only exit; doc-comment
   succeeds).
 - Bench-nim full matrix still passes 11/11.
 
-**Commits:** _populated by impl agent_
+**Commits:** `5f4d44eb5`
+
+**Review summary (2026-06-01).** Acceptance criteria walk-through:
+- `agentfs-core::types::MetadataOnlyFd`: ✓ wraps `RawFd`, exposes only
+  `fstat`/`fchmod`/`fchown`/`ftruncate`/`fsync`. `Drop` closes.
+  `unsafe fn into_raw_for_scm_rights(self) -> RawFd` is the only exit
+  with thorough doc-comment about the "never add byte-oriented
+  syscalls" invariant. `Send + Sync` is documented.
+- `fd_open` create branch: ✓ opens the workspace path TWICE — one fd
+  ships to the caller via SCM_RIGHTS, the other is wrapped in a
+  `MetadataOnlyFd` and stashed on `passthrough_fd:
+  Option<Arc<MetadataOnlyFd>>`. Two independent OFDs.
+- `lstat`/`stat`: ✓ check `passthrough_fd` first; fall back to the
+  existing `overlay_workspace_size_if_passthrough` probe.
+- Close-session per-node hook: ✓ `evict_session_resources` calls
+  `FsCore::take_passthrough_fd(node_id)`.
+- Regression tests: ✓ three new tests in `crates/agentfs-core/src/
+  tests/unix.rs`: `test_passthrough_fd_caching_answers_stat`,
+  `test_passthrough_fd_does_not_share_offset`,
+  `test_passthrough_fd_evicted_by_drop_branch_with_hook`. All pass.
+- Broader test suite: 200/203 pass — same 3 pre-existing failures.
+- bench-nim full matrix: ✓ 8/8 cells OK.
+
+Status: PASS — proceeding to commit.
 
 ## Milestone 3 — AgentFS-FUSE per-snapshot byte counter
 

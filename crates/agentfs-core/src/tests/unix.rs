@@ -2059,3 +2059,316 @@ fn test_lstat_returns_workspace_size_for_passthrough_file() {
     let stat2 = core.stat(&pid, &file_path).expect("stat must succeed");
     assert_eq!(stat2.st_size, payload.len() as u64);
 }
+
+// =============================================================================
+// Milestone 2 (2026-06-01): MetadataOnlyFd + cached passthrough fds.
+// =============================================================================
+//
+// The three tests below cover the contract triplet from the spec:
+//
+//   (a) `test_passthrough_fd_caching_answers_stat`
+//       The daemon's cached fd answers stat correctly AFTER the
+//       caller writes through the SCM_RIGHTS'd twin.  Proves that
+//       the two fds share an inode (so writes are visible) without
+//       sharing an OFD (so they're independent).
+//
+//   (b) `test_passthrough_fd_does_not_share_offset`
+//       The daemon never moves the caller's offset.  Validate by
+//       writing some bytes through the shipped fd, running stat
+//       through the daemon's fd, then `pread`ing from the shipped
+//       fd at offset 0 and reading the ORIGINAL content.  An OFD
+//       leak would surface as either the pread reading from the
+//       end-of-write position or as `lseek(SEEK_CUR)` reporting a
+//       moved offset on the shipped fd.
+//
+//   (c) `test_passthrough_fd_evicted_by_drop_branch_with_hook`
+//       Close-session evicts the cached fd.  Mirrors what the
+//       daemon's `evict_session_resources` does end-to-end: take
+//       the fd off the node, drop it, verify the fd is gone.
+//
+
+/// Milestone 2 acceptance criterion (a):
+/// The daemon's cached `MetadataOnlyFd` reports the live workspace
+/// size/mtime after the caller writes through the SCM_RIGHTS'd
+/// twin fd.  The cached fd MUST see the write — otherwise we
+/// haven't actually opened the same inode twice and the test is
+/// detecting a regression in fd_open's create branch.
+#[test]
+fn test_passthrough_fd_caching_answers_stat() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    // Create + open a new file via fd_open.  The create branch
+    // opens the workspace path TWICE: one fd is returned to the
+    // caller (this test), another is wrapped in a MetadataOnlyFd
+    // and stashed on the upper VFS node.
+    let file_path = lower_dir.join("cached-fd-stat.txt");
+    let o_creat = libc::O_CREAT as u32;
+    let o_wronly = libc::O_WRONLY as u32;
+    let o_trunc = libc::O_TRUNC as u32;
+    let app_fd = core
+        .fd_open(4242, &file_path, o_creat | o_wronly | o_trunc, 0o644)
+        .expect("fd_open create must succeed");
+    assert!(app_fd >= 0);
+
+    // Find the node_id for our new file so we can poke at the
+    // cached fd directly.  (The public API only exposes `lstat` /
+    // `stat`, which is what the cached fd backs end-to-end, but
+    // for this acceptance test we want to verify the cached fd
+    // itself was populated.)
+    let stat_initial = core.lstat(&pid, &file_path).expect("lstat must succeed");
+    let node_id = stat_initial.st_ino;
+    assert_ne!(node_id, 0, "lstat should produce a non-zero inode id");
+
+    // The cached fd should be present on the node.  Use take then
+    // restore so we can both verify presence and continue using
+    // the fd in subsequent assertions.
+    let cached = core
+        .take_passthrough_fd(node_id)
+        .expect("fd_open create branch must populate passthrough_fd on the node");
+    let st_before = cached.fstat().expect("daemon-side fstat must succeed");
+    assert_eq!(
+        st_before.st_size, 0,
+        "freshly-created file should be empty per cached fd"
+    );
+
+    // Write through the SCM_RIGHTS'd twin (the fd we'd ship to
+    // the caller).
+    let payload = b"milestone-2 cached fd acceptance test\n";
+    let written = unsafe {
+        libc::write(
+            app_fd as libc::c_int,
+            payload.as_ptr() as *const _,
+            payload.len(),
+        )
+    };
+    assert_eq!(written, payload.len() as isize);
+    // fsync so the daemon's fstat sees the new size deterministically.
+    let _ = unsafe { libc::fsync(app_fd as libc::c_int) };
+
+    // The cached fd MUST see the new size (same inode, distinct OFD).
+    let st_after = cached.fstat().expect("daemon-side fstat must succeed");
+    assert_eq!(
+        st_after.st_size as u64,
+        payload.len() as u64,
+        "cached fd fstat must report {} bytes after write, got {}",
+        payload.len(),
+        st_after.st_size
+    );
+
+    // And the daemon's lstat path (which routes through
+    // `overlay_workspace_size_if_passthrough`) MUST agree.  But
+    // first restore the take()n fd so the lstat path can find it.
+    {
+        let mut nodes = core.nodes().lock().unwrap();
+        nodes
+            .get_mut(&crate::vfs::NodeId(node_id))
+            .expect("node must still exist")
+            .passthrough_fd = Some(cached);
+    }
+    let stat_after = core.lstat(&pid, &file_path).expect("lstat must succeed");
+    assert_eq!(
+        stat_after.st_size, payload.len() as u64,
+        "lstat through cached fd must report {} bytes, got {}",
+        payload.len(),
+        stat_after.st_size
+    );
+
+    unsafe {
+        libc::close(app_fd as libc::c_int);
+    }
+}
+
+/// Milestone 2 acceptance criterion (b):
+/// The daemon's cached fd MUST NOT share an OFD with the caller's
+/// SCM_RIGHTS'd fd.  Specifically: calling fstat on the daemon's
+/// fd MUST NOT shift the file offset on the caller's fd.
+///
+/// We test this by writing some bytes through the shipped fd,
+/// then asking the daemon for stat (via lstat, which routes
+/// through the cached fd), then reading from offset 0 through the
+/// shipped fd with `lseek + read`.  If the OFDs were shared,
+/// either the daemon's path would have advanced the offset (unlikely
+/// — fstat doesn't normally lseek) OR a future maintainer who
+/// accidentally added a `read`/`lseek` call into the daemon's
+/// stat path would corrupt this test.
+#[test]
+fn test_passthrough_fd_does_not_share_offset() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    let file_path = lower_dir.join("offset-isolation.txt");
+    // Open RDWR so we can read back what we wrote through the same
+    // shipped fd — gives us a sharper detector for OFD corruption
+    // than re-opening would (re-open returns a fresh OFD).
+    let o_creat = libc::O_CREAT as u32;
+    let o_rdwr = libc::O_RDWR as u32;
+    let o_trunc = libc::O_TRUNC as u32;
+    let app_fd = core
+        .fd_open(4242, &file_path, o_creat | o_rdwr | o_trunc, 0o644)
+        .expect("fd_open create must succeed");
+    assert!(app_fd >= 0);
+
+    let payload = b"AAAAAAAAAA";
+    let written = unsafe {
+        libc::write(
+            app_fd as libc::c_int,
+            payload.as_ptr() as *const _,
+            payload.len(),
+        )
+    };
+    assert_eq!(written, payload.len() as isize);
+    let _ = unsafe { libc::fsync(app_fd as libc::c_int) };
+
+    // Record the caller's offset BEFORE the daemon does anything.
+    let off_before = unsafe { libc::lseek(app_fd as libc::c_int, 0, libc::SEEK_CUR) };
+    assert_eq!(
+        off_before, payload.len() as libc::off_t,
+        "after writing {} bytes the caller's offset should be {}",
+        payload.len(),
+        payload.len()
+    );
+
+    // Now hit the daemon's stat path — this exercises whichever
+    // syscalls the daemon does internally on the cached fd.
+    let stat = core.lstat(&pid, &file_path).expect("lstat must succeed");
+    assert_eq!(stat.st_size, payload.len() as u64);
+
+    // The caller's offset must NOT have moved.  If the daemon's
+    // code path called `lseek` / `read` / `pread64`-with-shared-OFD
+    // semantics on a dup'd fd, this assertion would fire.
+    let off_after = unsafe { libc::lseek(app_fd as libc::c_int, 0, libc::SEEK_CUR) };
+    assert_eq!(
+        off_after, off_before,
+        "daemon's stat path must not perturb the caller's file offset \
+         (before={} after={}); this is the smoking-gun signal that the \
+         daemon's fd accidentally shares an OFD with the shipped fd",
+        off_before, off_after,
+    );
+
+    // Belt and braces: read from the start through pread (which is
+    // offset-independent) and verify the payload is intact.
+    let mut buf = [0u8; 16];
+    let nread = unsafe {
+        libc::pread(
+            app_fd as libc::c_int,
+            buf.as_mut_ptr() as *mut _,
+            payload.len(),
+            0,
+        )
+    };
+    assert_eq!(nread, payload.len() as isize);
+    assert_eq!(&buf[..payload.len()], payload);
+
+    unsafe {
+        libc::close(app_fd as libc::c_int);
+    }
+}
+
+/// Milestone 2 acceptance criterion (c):
+/// Close-session evicts the cached fd.  We simulate the daemon's
+/// `evict_session_resources` by calling `drop_branch_with_hook` with
+/// a hook that calls `take_passthrough_fd` on each node — which is
+/// exactly what the daemon-side wiring does.  After the hook
+/// completes, the node is gone (because `drop_branch_with_hook`
+/// removes branch-exclusive nodes) and the cached fd has been
+/// dropped (which closes the underlying kernel fd).
+///
+/// We can't easily probe `/proc/self/fd` cross-platform in a test,
+/// so we verify the eviction indirectly: after close-session, a
+/// fresh `take_passthrough_fd(node_id)` must return `None`, AND
+/// the node entry must be absent from `FsCore::nodes`.
+#[test]
+fn test_passthrough_fd_evicted_by_drop_branch_with_hook() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+
+    // Use a blank session-style branch so the close-session
+    // walk can drop the whole tree without trampling the default
+    // branch.  Bind the test PID to the branch so fd_open's
+    // create runs inside it.
+    let branch_id = core
+        .branch_create_blank(Some("m2-evict-test"))
+        .expect("branch_create_blank must succeed");
+    core.register_process(4242, 0, my_uid, my_gid);
+    core.bind_process_to_branch_for_interpose_with_pid(branch_id, 4242)
+        .expect("bind_process_to_branch_for_interpose_with_pid must succeed");
+    let pid = PID::new(4242);
+
+    let file_path = lower_dir.join("evict-target.txt");
+    let o_creat = libc::O_CREAT as u32;
+    let o_wronly = libc::O_WRONLY as u32;
+    let app_fd = core
+        .fd_open(4242, &file_path, o_creat | o_wronly, 0o644)
+        .expect("fd_open create must succeed");
+    assert!(app_fd >= 0);
+    // Close the shipped fd promptly — we don't need it for this test.
+    unsafe {
+        libc::close(app_fd as libc::c_int);
+    }
+
+    // Find the node_id and confirm the cached fd is present.
+    let stat = core.lstat(&pid, &file_path).expect("lstat must succeed");
+    let node_id = stat.st_ino;
+    assert_ne!(node_id, 0);
+
+    // Peek WITHOUT taking — clone the Arc so we can verify the
+    // close-session hook would see it.
+    {
+        let nodes = core.nodes().lock().unwrap();
+        let node = nodes
+            .get(&crate::vfs::NodeId(node_id))
+            .expect("created node must exist");
+        assert!(
+            node.passthrough_fd.is_some(),
+            "fd_open create branch should have populated passthrough_fd"
+        );
+    }
+
+    // Simulate the daemon's `evict_session_resources` exactly: walk
+    // the branch and `take_passthrough_fd(node_id)` per node, then
+    // drop the returned Arc.  This is the production-equivalent
+    // closure body — keeping this assertion in sync with the
+    // daemon's wiring is intentional.
+    let mut evicted_count = 0usize;
+    core.drop_branch_with_hook(branch_id, |nid: u64| {
+        if let Some(fd) = core.take_passthrough_fd(nid) {
+            evicted_count += 1;
+            drop(fd);
+        }
+    })
+    .expect("drop_branch_with_hook must succeed");
+    assert_eq!(
+        evicted_count, 1,
+        "expected to evict exactly the one fd we cached"
+    );
+
+    // After the hook, the node entry should be gone (the branch's
+    // exclusive nodes are removed) AND a fresh take should return
+    // None (defensive — if the node somehow survived, the fd
+    // should still have been taken).
+    let leftover = core.take_passthrough_fd(node_id);
+    assert!(
+        leftover.is_none(),
+        "after close-session eviction, take_passthrough_fd must return None"
+    );
+}

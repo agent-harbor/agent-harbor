@@ -609,3 +609,188 @@ pub struct BackstoreInfo {
     /// Mount point (for RamDisk backstores)
     pub mount_point: Option<std::path::PathBuf>,
 }
+
+/// A Unix file descriptor that exposes ONLY metadata syscalls.
+///
+/// `MetadataOnlyFd` is the daemon-side cache for fds opened against
+/// workspace-passthrough files (Milestone 2, 2026-06-01).  When
+/// `FsCore::fd_open` creates a new file on the workspace lower_dir
+/// and ships the kernel fd to the caller via `SCM_RIGHTS`, the
+/// daemon opens the SAME path a SECOND time and wraps the result in
+/// `MetadataOnlyFd` so `lstat`/`stat`/`fstat` on the upper VFS node
+/// can answer from the cached fd via `fstat(2)` instead of probing
+/// `lower_fs.stat` on every call.
+///
+/// # Why "metadata only"?
+///
+/// The caller's SCM_RIGHTS'd fd and the daemon's cached fd point to
+/// the same kernel inode but live in two independent **open file
+/// descriptions** (the spec opens the path twice, NOT `dup(2)` of a
+/// single fd).  Independent OFDs means independent file offsets and
+/// independent file-status flags — the daemon's cached fd CANNOT
+/// corrupt the caller's read/write position.
+///
+/// However: the close-twin design only buys you safety if the daemon
+/// never calls a byte-oriented syscall on its fd in the first place.
+/// A future maintainer who adds, say, `read_all_for_validation` to
+/// this type would silently re-introduce the OFD-sharing bug the
+/// twin-open design is meant to prevent (you'd think you're safe
+/// because the OFDs are separate, then someone refactors the code
+/// to `dup` the shipped fd to save a syscall, and now offset is
+/// shared again and the read corrupts every concurrent caller).
+///
+/// **Therefore the API surface is the explicit allow-list:**
+/// `fstat`, `fchmod`, `fchown`, `ftruncate`, `fsync`.  Every one of
+/// these is offset-independent — they take an fd and operate on the
+/// inode-level state, never on the file position.
+///
+/// **NEVER add** `read`, `write`, `lseek`, `pread`, `pwrite`,
+/// `readv`, `writev`, `sendfile`, or any other byte-oriented
+/// syscall to this type.  The type-system shape (no `Deref<Target =
+/// RawFd>`, no public `as_raw_fd`) is the invariant enforcement.
+///
+/// # Lifecycle
+///
+/// `Drop` calls `close(2)`.  The single way to extract the inner
+/// `RawFd` is `into_raw_for_scm_rights`, whose `unsafe` is
+/// documentation rather than memory-safety: callers must either
+/// ship the fd to a child process via `SCM_RIGHTS` (where the
+/// receiving process owns the closing duty) or `libc::close` it
+/// themselves.  Forgetting to close a leaked `RawFd` leaks a fd
+/// table slot — annoying, not unsafe.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct MetadataOnlyFd {
+    fd: std::os::unix::io::RawFd,
+}
+
+#[cfg(unix)]
+impl MetadataOnlyFd {
+    /// Wrap an owned `RawFd`.
+    ///
+    /// The caller is transferring ownership of `fd` to the returned
+    /// `MetadataOnlyFd`; `Drop` will `close(2)` it.  `fd` must be a
+    /// valid open file descriptor and must NOT be used elsewhere
+    /// after this call returns (closing it twice via two
+    /// `MetadataOnlyFd`s, or via a manual `close` after wrapping,
+    /// would be a fd-table use-after-free — same hazard class as
+    /// any double-close, not specific to this type).
+    pub fn from_raw_fd(fd: std::os::unix::io::RawFd) -> Self {
+        Self { fd }
+    }
+
+    /// `fstat(2)` on the cached fd.
+    ///
+    /// Returns the kernel `libc::stat` struct.  Used by the daemon's
+    /// `lstat`/`stat` path for workspace-passthrough files so the
+    /// reported size/mtime reflect any writes the caller has made
+    /// through the SCM_RIGHTS'd twin fd without re-walking the host
+    /// path.
+    pub fn fstat(&self) -> std::io::Result<libc::stat> {
+        // SAFETY: `self.fd` is owned by Self and remains valid until
+        // Drop.  `fstat` writes into the provided `libc::stat` slot
+        // and does not retain the pointer.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstat(self.fd, &mut st) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+
+    /// `fchmod(2)` on the cached fd.
+    pub fn fchmod(&self, mode: libc::mode_t) -> std::io::Result<()> {
+        let rc = unsafe { libc::fchmod(self.fd, mode) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// `fchown(2)` on the cached fd.
+    pub fn fchown(&self, uid: libc::uid_t, gid: libc::gid_t) -> std::io::Result<()> {
+        let rc = unsafe { libc::fchown(self.fd, uid, gid) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// `ftruncate(2)` on the cached fd.
+    pub fn ftruncate(&self, length: libc::off_t) -> std::io::Result<()> {
+        let rc = unsafe { libc::ftruncate(self.fd, length) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// `fsync(2)` on the cached fd.
+    pub fn fsync(&self) -> std::io::Result<()> {
+        let rc = unsafe { libc::fsync(self.fd) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Extract the raw fd for `SCM_RIGHTS` shipping.
+    ///
+    /// **This is the only way out of `MetadataOnlyFd`.**  The
+    /// `unsafe` keyword is documentation, not a memory-safety
+    /// marker: after this call returns the wrapper has been forgotten
+    /// (no `Drop` will run on the inner fd), so the caller takes over
+    /// the closing duty.  Two sound options:
+    ///
+    /// 1. Ship the fd to a peer process via `SCM_RIGHTS` and the
+    ///    kernel transfers ownership to the receiver, which is then
+    ///    responsible for `close(2)`.
+    /// 2. `libc::close(fd)` manually.
+    ///
+    /// Anything else leaks a fd table slot.  Note that the Milestone
+    /// 2 cached-fd path does NOT use this exit — the cached fd lives
+    /// on the upper VFS node and is dropped (and thus closed) when
+    /// the close-session hook evicts it.  The exit exists for
+    /// completeness in case a future caller wants to flip a metadata
+    /// fd into a shippable fd without re-opening.
+    ///
+    /// # Safety
+    ///
+    /// Caller takes over the close obligation — see body of doc.  No
+    /// undefined behaviour is possible from misuse here, only fd
+    /// leaks (annoying, not unsound), but the `unsafe` makes the
+    /// hand-off explicit at call sites.
+    #[allow(dead_code)]
+    pub unsafe fn into_raw_for_scm_rights(self) -> std::os::unix::io::RawFd {
+        let fd = self.fd;
+        // Forget self so Drop doesn't run and close the fd out from
+        // under the caller.
+        std::mem::forget(self);
+        fd
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MetadataOnlyFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` was given to us by `from_raw_fd` with the
+        // contract that ownership transfers here.  Closing here is
+        // the documented Drop behaviour.  Any error from close(2) is
+        // intentionally ignored — the only realistic error is EBADF,
+        // which would indicate a double-close bug elsewhere; logging
+        // here would be noise during the close-session cleanup the
+        // type was designed for.
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+// SAFETY: `RawFd` is `i32`, which is `Send + Sync` on its own.
+// `MetadataOnlyFd` exposes only inode-level syscalls, all of which
+// are thread-safe at the kernel level for a given fd.  The wrapper
+// has no interior mutability and the inner fd is never aliased.
+#[cfg(unix)]
+unsafe impl Send for MetadataOnlyFd {}
+#[cfg(unix)]
+unsafe impl Sync for MetadataOnlyFd {}
