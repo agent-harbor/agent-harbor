@@ -1,0 +1,334 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! M3 per-bot worker factory and supervisor wiring.
+//!
+//! Glues the transport-agnostic [`ah_bot_manager::BotSupervisor`] to the
+//! ah-rest-server inbound dispatcher.  Each per-bot worker:
+//!
+//! 1. Loads its row's bot token (when present) via
+//!    [`ChannelStore::reveal_token`].
+//! 2. Builds a [`TelegramChannel`] from the row.
+//! 3. Wraps it in a single-bot [`ChannelRouter`] alongside the legacy
+//!    [`CliChannel`] fallback.
+//! 4. Constructs a tenant-scoped [`ChannelInboundDispatcher`] with the
+//!    M2 platform-bot hooks installed when the row's purpose marker
+//!    says so.
+//! 5. Drives a polling loop against [`TelegramApiClient::get_updates`],
+//!    converting each [`Update`] into an [`InboundMessage`] and feeding
+//!    it to the dispatcher via `handle_one`.
+//!
+//! The polling loop owns the **token-conflict guard** (M3 deliverable):
+//! when `get_updates` returns [`TelegramApiError::Conflict`], the worker
+//! calls `ChannelStore::set_last_error` + `update(status=errored)` on
+//! its row and exits cleanly.  The supervisor's `StatusChanged → errored`
+//! event then drops the worker's [`AbortHandle`].
+
+use ah_bot_manager::{
+    BotWorkerFactory, ChannelStore, ChannelUpdate, SupervisorChannelRow, TelegramApiClient,
+    TelegramApiError,
+};
+use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
+use ah_core::communication::{ChannelRouter, CliChannel, CommunicationChannel};
+use ah_core::telegram_channel::TelegramChannel;
+use ah_local_db::{Database, TenantContext, TenantId};
+use async_trait::async_trait;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+
+use crate::channel_inbound::{
+    AckHandler, ChannelInboundDispatcher, MessageHandler, PlatformBotHooks, RealAgentHandler,
+};
+
+/// Closure that maps a [`SupervisorChannelRow`] to a per-bot Telegram API
+/// client.  Used by tests to give each bot its own
+/// [`ah_bot_manager::MockTelegramApiClient`].
+pub type PerRowTelegramApiFactory =
+    Arc<dyn Fn(&SupervisorChannelRow) -> Arc<dyn TelegramApiClient> + Send + Sync>;
+
+/// Per-bot worker factory used by the production supervisor.
+///
+/// Carries every dependency a per-bot worker needs: the DB-backed store
+/// (for `reveal_token` + `set_last_error`), the platform bot hooks (M2),
+/// the message-handler factory (M2 RealAgent / scripted), and the
+/// optional platform-bot API client override (M2 mock injection).
+#[derive(Clone)]
+pub struct DispatcherBotFactory {
+    /// Shared database for the dispatcher's ChannelMessageStore inserts.
+    pub db: Arc<Database>,
+    /// DB-backed channel registry (used for reveal_token + set_last_error).
+    pub store: Arc<dyn ChannelStore>,
+    /// M2 platform-bot hooks.  Per-worker, the dispatcher installs them
+    /// only when the row's `purpose = "platform"`.
+    pub platform_hooks: Option<PlatformBotHooks>,
+    /// Factory that materialises a [`MessageHandler`] for a row.
+    ///
+    /// Production uses [`RealAgentHandler`] (or a fallback
+    /// [`AckHandler`]); tests inject a scripted handler.
+    pub handler_factory: Arc<dyn HandlerFactory>,
+    /// Override for the Telegram API client used by each worker.
+    ///
+    /// When `Some`, every per-bot worker shares the same client (used by
+    /// tests with a single [`ah_bot_manager::MockTelegramApiClient`] and
+    /// by the M2 platform-bot path that wires one mock for the shared
+    /// bot).  When `None`, each worker builds its own
+    /// [`ah_bot_manager::RealTelegramApiClient`] from the row's token.
+    pub telegram_api_override: Option<Arc<dyn TelegramApiClient>>,
+    /// Override for the Telegram API client per channel row.
+    ///
+    /// Tests use this to give each row its own
+    /// [`ah_bot_manager::MockTelegramApiClient`] so the supervisor-
+    /// isolates-two-bots test can assert outbound traffic lands on the
+    /// right mock.  Takes precedence over [`Self::telegram_api_override`].
+    pub telegram_api_per_row: Option<PerRowTelegramApiFactory>,
+    /// Default workspace path for [`RealAgentHandler`] when the row's
+    /// `workspace_path` column is unset.
+    pub workspace_root: std::path::PathBuf,
+}
+
+/// Factory for the dispatcher's per-row [`MessageHandler`].
+///
+/// Production paths build a [`RealAgentHandler`] (or fall back to
+/// [`AckHandler`]); tests inject a single shared scripted handler that
+/// ignores the row entirely.
+pub trait HandlerFactory: Send + Sync {
+    /// Build a handler for the supplied row.
+    fn build(&self, row: &SupervisorChannelRow) -> Arc<dyn MessageHandler>;
+}
+
+/// Default handler factory that picks [`RealAgentHandler`] when the row
+/// has an `agent` column set, and falls back to [`AckHandler`] otherwise.
+pub struct DefaultHandlerFactory {
+    pub workspace_root: std::path::PathBuf,
+}
+
+impl HandlerFactory for DefaultHandlerFactory {
+    fn build(&self, row: &SupervisorChannelRow) -> Arc<dyn MessageHandler> {
+        if let Some(agent) = row.agent.as_deref() {
+            let workspace = row
+                .workspace_path
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| self.workspace_root.clone());
+            Arc::new(RealAgentHandler::for_agent(agent, workspace))
+        } else {
+            Arc::new(AckHandler)
+        }
+    }
+}
+
+/// Test-only handler factory that returns a single shared handler.
+pub struct StaticHandlerFactory(pub Arc<dyn MessageHandler>);
+
+impl HandlerFactory for StaticHandlerFactory {
+    fn build(&self, _row: &SupervisorChannelRow) -> Arc<dyn MessageHandler> {
+        self.0.clone()
+    }
+}
+
+#[async_trait]
+impl BotWorkerFactory for DispatcherBotFactory {
+    async fn spawn(&self, row: SupervisorChannelRow) -> JoinHandle<()> {
+        let factory = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = run_bot_worker(factory, row).await {
+                tracing::warn!(error = %err, "per-bot worker exited with error");
+            }
+        })
+    }
+}
+
+/// Run one per-bot worker until cancelled or until a fatal error
+/// (e.g. token conflict) flips the row to `errored`.
+async fn run_bot_worker(
+    factory: DispatcherBotFactory,
+    row: SupervisorChannelRow,
+) -> anyhow::Result<()> {
+    let tenant_ctx = TenantContext::new(
+        TenantId::new(&row.tenant_id)
+            .map_err(|e| anyhow::anyhow!("invalid tenant_id in row {}: {e}", row.id))?,
+    );
+
+    // Resolve the per-row Telegram API client.
+    let api = resolve_api_client(&factory, &row, &tenant_ctx).await?;
+
+    // Each worker has its own dispatcher + router pair (single-bot view).
+    let chat_id = row.chat_id.clone().unwrap_or_default();
+    let telegram_channel = TelegramChannel::from_api(api.clone(), chat_id);
+    let mut channels: Vec<Box<dyn CommunicationChannel>> =
+        vec![Box::new(CliChannel), Box::new(telegram_channel)];
+    // IMPORTANT: We do NOT call `enable_inbound()` on the TelegramChannel
+    // here.  The supervisor's per-bot worker drives its own polling loop
+    // (below) against `TelegramApiClient::get_updates` so it can observe
+    // the M3 `Conflict` variant directly and react to HTTP 409.  Letting
+    // `TelegramChannel` start its internal long-poll would race the
+    // worker's loop for the same `getUpdates` cursor and deliver the
+    // inbound message to an unconsumed mpsc — the dispatcher would never
+    // see it and no outbound reply would be sent.  Outbound routing via
+    // `route_to_channel` doesn't need `enable_inbound`; only the polling
+    // side does.
+    let router = Arc::new(ChannelRouter::new(std::mem::take(&mut channels)));
+
+    // Build the registry snapshot the dispatcher needs.
+    let mut registry = ChannelRegistry::default();
+    registry.channels.insert(row.channel_type.clone(), build_registration(&row));
+
+    let handler = factory.handler_factory.build(&row);
+    let mut dispatcher = ChannelInboundDispatcher::new(
+        factory.db.clone(),
+        router,
+        registry,
+        tenant_ctx.clone(),
+        handler,
+    );
+    let is_platform_row = row.purpose.as_deref() == Some("platform");
+    if is_platform_row {
+        dispatcher = dispatcher.with_platform_purpose(row.channel_type.clone());
+        if let Some(hooks) = factory.platform_hooks.clone() {
+            dispatcher = dispatcher.with_platform_hooks(hooks);
+        }
+    }
+
+    tracing::info!(
+        channel_id = %row.id,
+        channel_type = %row.channel_type,
+        tenant_id = %row.tenant_id,
+        platform = is_platform_row,
+        "per-bot worker started"
+    );
+
+    // Polling loop.  Bypass `TelegramChannel::start_polling` so we can
+    // see Conflict errors directly.
+    let mut offset: i64 = 0;
+    loop {
+        match api.get_updates(offset, 30).await {
+            Ok(updates) => {
+                if let Some(last) = updates.last() {
+                    offset = last.update_id + 1;
+                }
+                for update in updates {
+                    if let Some(msg) = TelegramChannel::update_to_inbound(&update) {
+                        if let Err(err) = dispatcher.handle_one(msg).await {
+                            tracing::warn!(
+                                channel_id = %row.id,
+                                error = %err,
+                                "dispatcher handle_one error"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(TelegramApiError::Conflict(description)) => {
+                // M3 token-conflict guard.  Another long-poll is running
+                // for the same token (typically another supervisor
+                // instance, or a leftover process from a prior deploy).
+                // Flip the row to `errored` and exit cleanly so the
+                // supervisor drops our abort handle.
+                let reason = format!("Telegram getUpdates conflict: {description}");
+                tracing::warn!(
+                    channel_id = %row.id,
+                    reason = %reason,
+                    "per-bot worker hit Telegram 409 conflict; flipping row to errored"
+                );
+                if let Err(e) = factory.store.set_last_error(&tenant_ctx, &row.id, &reason).await {
+                    tracing::warn!(
+                        channel_id = %row.id,
+                        error = %e,
+                        "set_last_error failed during conflict handling"
+                    );
+                }
+                if let Err(e) = factory
+                    .store
+                    .update(
+                        &tenant_ctx,
+                        &row.id,
+                        &ChannelUpdate {
+                            status: Some("errored".to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        channel_id = %row.id,
+                        error = %e,
+                        "update(status=errored) failed during conflict handling"
+                    );
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    channel_id = %row.id,
+                    error = %err,
+                    "Telegram getUpdates error; backing off"
+                );
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    }
+}
+
+async fn resolve_api_client(
+    factory: &DispatcherBotFactory,
+    row: &SupervisorChannelRow,
+    tenant_ctx: &TenantContext,
+) -> anyhow::Result<Arc<dyn TelegramApiClient>> {
+    if let Some(per_row) = factory.telegram_api_per_row.as_ref() {
+        return Ok(per_row(row));
+    }
+    if let Some(api) = factory.telegram_api_override.clone() {
+        return Ok(api);
+    }
+    // Production path: build a RealTelegramApiClient from the row's token.
+    let token = factory
+        .store
+        .reveal_token(tenant_ctx, &row.id)
+        .await
+        .map_err(|e| anyhow::anyhow!("reveal_token for {}: {e}", row.id))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "channels row {} has no secret; cannot build TelegramApiClient",
+                row.id
+            )
+        })?;
+    let mut real = ah_bot_manager::RealTelegramApiClient::new(token);
+    // Respect the AH_TELEGRAM_BASE_URL escape hatch used by the
+    // chat_telegram_roundtrip integration test (and by any deployment
+    // pointing at a non-default Bot API endpoint) so the worker can
+    // exercise the same wire format against wiremock.
+    if let Some(base_url) = row.config.get("base_url") {
+        real = real.with_base_url(base_url.clone());
+    } else if let Ok(env_base) = std::env::var("AH_TELEGRAM_BASE_URL") {
+        if !env_base.is_empty() {
+            real = real.with_base_url(env_base);
+        }
+    }
+    Ok(Arc::new(real) as Arc<dyn TelegramApiClient>)
+}
+
+fn build_registration(row: &SupervisorChannelRow) -> ChannelRegistration {
+    let mut config: HashMap<String, String> = row.config.clone();
+    if let Some(chat_id) = row.chat_id.as_deref() {
+        config.insert("chat_id".to_string(), chat_id.to_string());
+    }
+    if let Some(agent) = row.agent.as_deref() {
+        config.insert("agent".to_string(), agent.to_string());
+    }
+    if let Some(workspace) = row.workspace_path.as_deref() {
+        config.insert("workspace".to_string(), workspace.to_string());
+    }
+    if let Some(model) = row.model.as_deref() {
+        config.insert("model".to_string(), model.to_string());
+    }
+    if let Some(purpose) = row.purpose.as_deref() {
+        config.insert("purpose".to_string(), purpose.to_string());
+    }
+    ChannelRegistration {
+        channel_type: row.channel_type.clone(),
+        config,
+        registered_at: chrono::Utc::now().to_rfc3339(),
+    }
+}

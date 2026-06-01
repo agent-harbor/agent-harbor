@@ -306,9 +306,18 @@ impl DefaultServerDependencies {
 /// snapshots them into an in-memory [`ChannelRegistry`] that the existing
 /// [`ChannelRouter::from_registry`] consumer path can build channels from.
 ///
-/// M1 is single-bot: the router is constructed from the first active row
-/// per channel type (last-write-wins on collision).  Multi-bot routing is
-/// the M3 supervisor's job.
+/// M3 (post-Telegram-Chat-M3): the shared `state.channel_router` is
+/// **outbound-only**.  All inbound polling is now owned by the per-bot
+/// worker tasks spawned by [`ah_bot_manager::BotSupervisor`] —
+/// `ChannelRouter::from_registry` would call `enable_inbound()` on every
+/// constructed channel and start a competing `getUpdates` loop that
+/// races the supervisor for the same long-poll cursor (whichever loop
+/// wins drains the inbound message; only the supervisor's loop is wired
+/// into the dispatcher, so a lost race silently drops the message and
+/// no reply is ever sent).  We build the channel list manually and skip
+/// the `enable_inbound` step so this router stays an outbound surface
+/// only — `route_to_channel` / `send_notification` style calls still
+/// work, inbound polling is the supervisor's exclusive concern.
 pub async fn build_initial_channel_router_from_store(
     store: &dyn ChannelStore,
 ) -> Arc<ChannelRouter> {
@@ -322,7 +331,40 @@ pub async fn build_initial_channel_router_from_store(
             ChannelRegistry::default()
         }
     };
-    Arc::new(ChannelRouter::from_registry(&registry))
+    Arc::new(build_outbound_only_router(&registry))
+}
+
+/// Construct a [`ChannelRouter`] from a [`ChannelRegistry`] without
+/// starting any inbound long-poll tasks.  Used by the M3 server-wide
+/// router (see [`build_initial_channel_router_from_store`]) and by
+/// per-request tenant routers (see [`build_tenant_channel_router_from_store`])
+/// so the only entity polling Telegram's `getUpdates` is the per-bot
+/// worker spawned by the supervisor.
+fn build_outbound_only_router(registry: &ChannelRegistry) -> ChannelRouter {
+    use ah_core::communication::{CliChannel, CommunicationChannel};
+    let mut channels: Vec<Box<dyn CommunicationChannel>> = vec![Box::new(CliChannel)];
+
+    if let Some(slack_config) = registry.channels.get("slack") {
+        if let Ok(slack) = ah_core::slack_channel::SlackChannel::from_config(&slack_config.config) {
+            channels.push(Box::new(slack));
+        }
+    }
+    if let Some(telegram_config) = registry.channels.get("telegram") {
+        if let Ok(telegram) =
+            ah_core::telegram_channel::TelegramChannel::from_config(&telegram_config.config)
+        {
+            channels.push(Box::new(telegram));
+        }
+    }
+    if let Some(email_config) = registry.channels.get("email") {
+        if let Ok(email) = ah_core::email_channel::EmailChannel::from_config(&email_config.config) {
+            channels.push(Box::new(email));
+        }
+    }
+
+    // NOTE: intentionally do NOT call `enable_inbound` on any channel.
+    // Inbound polling is the supervisor's concern in M3.
+    ChannelRouter::new(channels)
 }
 
 /// Build a transient [`ChannelRegistry`] snapshot from the DB.  Tokens are
@@ -391,7 +433,10 @@ pub async fn build_tenant_channel_router_from_store(
             }
         }
     }
-    Arc::new(ChannelRouter::from_registry(&registry))
+    // M3: outbound-only router.  Per-request handlers like
+    // `send_notification` use this for fan-out only; inbound polling is
+    // owned by the supervisor's per-bot worker.
+    Arc::new(build_outbound_only_router(&registry))
 }
 
 async fn supervisor_row_to_registration(

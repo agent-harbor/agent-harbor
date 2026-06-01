@@ -65,6 +65,13 @@ pub struct ChannelRecord {
     pub created_at: String,
     /// RFC3339.
     pub updated_at: String,
+    /// Most recent fatal-worker error context (M3).  Populated by the
+    /// per-bot worker on token conflicts and other unrecoverable
+    /// failures.  Carries the human-readable reason string; the
+    /// timestamp lives in `last_error_at`.
+    pub last_error: Option<String>,
+    /// RFC3339 timestamp paired with [`Self::last_error`] (M3).
+    pub last_error_at: Option<String>,
 }
 
 /// Channel record returned by `list` / `get`, with the token masked.
@@ -226,6 +233,26 @@ pub trait ChannelStore: Send + Sync {
     /// M1 uses this to pick the first row for the single-bot dispatcher;
     /// M3 introduces the full multi-bot supervisor.
     async fn list_for_supervisor(&self) -> Result<Vec<SupervisorChannelRow>, ChannelStoreError>;
+
+    /// Record a worker-fatal error reason on the channel row.  Used by the
+    /// M3 per-bot worker's token-conflict guard (and any other fatal
+    /// path) to populate the `last_error`/`last_error_at` columns surfaced
+    /// by the observability endpoint.
+    async fn set_last_error(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+        reason: &str,
+    ) -> Result<(), ChannelStoreError>;
+
+    /// Tenant-scoped aggregate stats for the `/api/v1/manager/bots/stats`
+    /// endpoint (M3): joins each channel row with its `channel_messages`
+    /// rollup.  Tokens are never touched by this query — the supervisor
+    /// surface is metadata-only.
+    async fn list_stats(
+        &self,
+        tenant: &TenantContext,
+    ) -> Result<Vec<ChannelStats>, ChannelStoreError>;
 }
 
 /// A single row returned by [`ChannelStore::list_for_supervisor`].
@@ -255,6 +282,34 @@ pub struct SupervisorChannelRow {
     pub model: Option<String>,
     /// Non-sensitive config.
     pub config: HashMap<String, String>,
+}
+
+/// Per-channel statistics surfaced through the M3 observability endpoint
+/// (`GET /api/v1/manager/bots/stats`).
+///
+/// Joins channel metadata (id, tenant, type, status, last_error/at) with
+/// rolled-up `channel_messages` counts and the latest message timestamp
+/// for the tenant-scoped manager surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChannelStats {
+    /// Channel id.
+    pub channel_id: String,
+    /// Tenant owner.
+    pub tenant_id: String,
+    /// Channel type.
+    pub channel_type: String,
+    /// Current row status (`active` | `paused` | `errored`).
+    pub status: String,
+    /// Total `channel_messages` rows tagged with this channel's
+    /// (channel_type, tenant_id) — both inbound and outbound directions.
+    pub message_count: i64,
+    /// Latest message timestamp (Unix seconds) for the channel.  `None`
+    /// when no message history exists.
+    pub last_message_at: Option<i64>,
+    /// Most recent worker-fatal error reason, if any.
+    pub last_error: Option<String>,
+    /// Companion RFC3339 timestamp for [`Self::last_error`].
+    pub last_error_at: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -297,7 +352,8 @@ impl DbChannelStore {
         let row = sqlx::query(
             r#"
             SELECT id, channel_type, chat_id, purpose, status, agent,
-                   workspace_path, model, config_json, created_at, updated_at
+                   workspace_path, model, config_json, created_at, updated_at,
+                   last_error, last_error_at
             FROM channels
             WHERE id = ? AND tenant_id = ?
             "#,
@@ -351,6 +407,8 @@ impl DbChannelStore {
             config,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
+            last_error: row.try_get("last_error").ok(),
+            last_error_at: row.try_get("last_error_at").ok(),
         })
     }
 
@@ -446,7 +504,8 @@ impl ChannelStore for DbChannelStore {
         let rows = sqlx::query(
             r#"
             SELECT id, channel_type, chat_id, purpose, status, agent,
-                   workspace_path, model, config_json, created_at, updated_at
+                   workspace_path, model, config_json, created_at, updated_at,
+                   last_error, last_error_at
             FROM channels
             WHERE tenant_id = ?
             ORDER BY created_at ASC, id ASC
@@ -649,6 +708,94 @@ impl ChannelStore for DbChannelStore {
                 workspace_path: row.try_get("workspace_path")?,
                 model: row.try_get("model")?,
                 config,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn set_last_error(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+        reason: &str,
+    ) -> Result<(), ChannelStoreError> {
+        let now = Utc::now().to_rfc3339();
+        let result = sqlx::query(
+            r#"
+            UPDATE channels
+            SET last_error = ?,
+                last_error_at = ?,
+                updated_at = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(reason)
+        .bind(&now)
+        .bind(&now)
+        .bind(id)
+        .bind(tenant.tenant_id().as_str())
+        .execute(self.db.pool())
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(ChannelStoreError::NotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn list_stats(
+        &self,
+        tenant: &TenantContext,
+    ) -> Result<Vec<ChannelStats>, ChannelStoreError> {
+        let tenant_id = tenant.tenant_id().as_str();
+        // Step 1: load every channel row for the tenant with the
+        // metadata needed by the observability surface.
+        let rows = sqlx::query(
+            r#"
+            SELECT id, tenant_id, channel_type, status, last_error, last_error_at
+            FROM channels
+            WHERE tenant_id = ?
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(tenant_id)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            let channel_id: String = row.try_get("id")?;
+            let channel_type: String = row.try_get("channel_type")?;
+            let status: String = row.try_get("status")?;
+            let last_error: Option<String> = row.try_get("last_error").ok();
+            let last_error_at: Option<String> = row.try_get("last_error_at").ok();
+
+            // Step 2: roll up per-channel message counts and the latest
+            // message timestamp.  Scoped by (tenant_id, channel_type) so
+            // each row's stats reflect what the dispatcher persisted via
+            // ChannelMessageStore for that channel transport.
+            let agg = sqlx::query(
+                r#"
+                SELECT COUNT(*) AS msg_count, MAX(timestamp) AS last_ts
+                FROM channel_messages
+                WHERE tenant_id = ? AND channel_type = ?
+                "#,
+            )
+            .bind(tenant_id)
+            .bind(&channel_type)
+            .fetch_one(self.db.pool())
+            .await?;
+            let message_count: i64 = agg.try_get("msg_count").unwrap_or(0);
+            let last_message_at: Option<i64> = agg.try_get("last_ts").ok();
+
+            out.push(ChannelStats {
+                channel_id,
+                tenant_id: tenant_id.to_string(),
+                channel_type,
+                status,
+                message_count,
+                last_message_at,
+                last_error,
+                last_error_at,
             });
         }
         Ok(out)

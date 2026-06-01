@@ -46,11 +46,17 @@ pub struct Server {
     config: ServerConfig,
     app: Router,
     acp_gateway: Option<AcpGateway>,
-    /// Optional inbound-chat dispatcher.  Constructed in [`Server::with_state`]
-    /// when the workspace registry has at least one channel registration,
-    /// and run as a third background task by [`BoundServer::serve`].  May
-    /// be replaced with a test handler via [`Server::with_chat_handler`].
-    chat_dispatcher: Option<crate::channel_inbound::ChannelInboundDispatcher>,
+    /// Pending message handler override.  Populated by
+    /// [`Server::with_chat_handler`] and applied at [`Self::bind`] time
+    /// before the supervisor spawns any worker.  Threaded through the
+    /// [`crate::bot_supervisor::DispatcherBotFactory`] as a
+    /// [`crate::bot_supervisor::StaticHandlerFactory`].
+    pending_handler: Option<std::sync::Arc<dyn crate::channel_inbound::MessageHandler>>,
+    /// Application state preserved between [`Self::with_state`] and the
+    /// later supervisor start.  We construct the supervisor lazily at
+    /// [`Self::bind`] time so [`Self::with_chat_handler`] can still
+    /// install a custom message handler before any per-bot worker spawns.
+    pending_state: AppState,
 }
 
 /// A server that has been bound to a socket but not yet started serving.
@@ -80,7 +86,9 @@ pub struct BoundServer {
     listener: TcpListener,
     app: Router,
     acp_gateway: Option<AcpGateway>,
-    chat_dispatcher: Option<crate::channel_inbound::ChannelInboundDispatcher>,
+    /// Supervisor handle started right before `serve()` begins so its
+    /// per-bot workers have the freshly-bound REST server already up.
+    bot_supervisor: Option<ah_bot_manager::BotSupervisorHandle>,
 }
 
 impl Server {
@@ -105,31 +113,38 @@ impl Server {
                 api,
             ));
         }
+        // M3: when a platform-bot client is wired and no `purpose =
+        // "platform"` row exists in the DB, seed a synthetic one so the
+        // supervisor has something to spawn a worker for.  The row's
+        // tenant scope is the default tenant — platform rows carry no
+        // tenant scope of their own.
+        if state.platform_telegram_client.is_some() {
+            ensure_synthetic_platform_row(&state).await;
+        }
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
-        let chat_dispatcher = build_default_chat_dispatcher(&config, &state).await;
-        let app = Self::build_app(state, &config);
+        let app = Self::build_app(state.clone(), &config);
         Ok(Self {
             config: config.clone(),
             app,
             acp_gateway: config.acp.enabled.then_some(acp_gateway),
-            chat_dispatcher,
+            pending_handler: None,
+            pending_state: state,
         })
     }
 
-    /// Replace the inbound-chat dispatcher's [`MessageHandler`] with a
-    /// custom one (production deployments use the default `AckHandler`;
-    /// integration tests inject a scripted handler).
+    /// Replace the per-bot worker [`MessageHandler`] with a custom one
+    /// (production deployments use [`crate::channel_inbound::AckHandler`]
+    /// or [`crate::channel_inbound::RealAgentHandler`]; integration tests
+    /// inject a scripted handler).
     ///
-    /// Has no effect when there are no channel registrations (no
-    /// dispatcher was constructed).
+    /// The handler is stored on the server and applied to every per-bot
+    /// worker spawned by [`ah_bot_manager::BotSupervisor`] when
+    /// [`Self::bind`] runs.
     pub fn with_chat_handler(
         mut self,
         handler: std::sync::Arc<dyn crate::channel_inbound::MessageHandler>,
     ) -> Self {
-        if let Some(existing) = self.chat_dispatcher.take() {
-            let rebuilt = existing.replace_handler(handler);
-            self.chat_dispatcher = Some(rebuilt);
-        }
+        self.pending_handler = Some(handler);
         self
     }
 
@@ -993,11 +1008,21 @@ impl Server {
             );
         }
 
+        // Start the M3 supervisor after binding so per-bot workers come
+        // up with a live REST server (any future webhook reverse-path
+        // can dial back into the just-bound socket).
+        let bot_supervisor = start_bot_supervisor_from_state(
+            &self.config,
+            &self.pending_state,
+            self.pending_handler.clone(),
+        )
+        .await;
+
         Ok(BoundServer {
             listener,
             app: self.app,
             acp_gateway: self.acp_gateway,
-            chat_dispatcher: self.chat_dispatcher,
+            bot_supervisor,
         })
     }
 
@@ -1082,20 +1107,12 @@ impl BoundServer {
 
         let rest_server = axum::serve(self.listener, self.app);
 
-        // The chat dispatcher's run-loop completes when no inbound-capable
-        // channels are subscribed; treat it as a long-running task that
-        // joins alongside the REST server and ACP gateway.
-        let chat_future: std::pin::Pin<
-            Box<dyn std::future::Future<Output = ServerResult<()>> + Send>,
-        > = match self.chat_dispatcher {
-            Some(dispatcher) => Box::pin(async move {
-                dispatcher
-                    .run()
-                    .await
-                    .map_err(|e| ServerError::Internal(format!("chat dispatcher: {e}")))
-            }),
-            None => Box::pin(async { Ok(()) }),
-        };
+        // M3: the supervisor's per-bot workers run as a detached task
+        // tree owned by the BotSupervisorHandle.  We park the handle on
+        // the future below so the supervisor's lifetime matches the REST
+        // server; if `serve` exits, the handle drops and every worker
+        // gets aborted.
+        let _supervisor_guard = self.bot_supervisor;
 
         if let Some(acp_gateway) = self.acp_gateway {
             tokio::try_join!(
@@ -1105,17 +1122,11 @@ impl BoundServer {
                         .map_err(|err| ServerError::Internal(format!("REST server error: {err}")))
                 },
                 async move { acp_gateway.run().await.map_err(ServerError::from) },
-                chat_future,
             )?;
         } else {
-            tokio::try_join!(
-                async move {
-                    rest_server
-                        .await
-                        .map_err(|err| ServerError::Internal(format!("REST server error: {err}")))
-                },
-                chat_future,
-            )?;
+            rest_server
+                .await
+                .map_err(|err| ServerError::Internal(format!("REST server error: {err}")))?;
         }
 
         Ok(())
@@ -1126,6 +1137,11 @@ impl BoundServer {
 /// from the platform-bot `TelegramApiClient`.  Used by
 /// `Server::with_state` when `AppState::platform_telegram_client` is
 /// `Some` and the existing router has no `telegram` channel.
+///
+/// M3: this router is **outbound-only**.  The supervisor's per-bot
+/// worker owns inbound polling — calling `enable_inbound` here would
+/// race the worker's `getUpdates` loop for the same long-poll cursor
+/// (see the doc comment on `build_initial_channel_router_from_store`).
 fn rebuild_router_with_platform_bot(
     existing: std::sync::Arc<ah_core::communication::ChannelRouter>,
     api: std::sync::Arc<dyn ah_bot_manager::TelegramApiClient>,
@@ -1142,20 +1158,117 @@ fn rebuild_router_with_platform_bot(
         return ChannelRouter::new(vec![Box::new(CliChannel) as Box<dyn CommunicationChannel>]);
     }
     let telegram_channel = TelegramChannel::from_api(api, String::new());
-    let mut channels: Vec<Box<dyn CommunicationChannel>> =
+    let channels: Vec<Box<dyn CommunicationChannel>> =
         vec![Box::new(CliChannel), Box::new(telegram_channel)];
-    for channel in &channels {
-        channel.enable_inbound();
-    }
-    // Drop the existing router by ignoring it — outbound replies will
-    // route through the fresh one.  This is acceptable because in M2
-    // the only fields the dispatcher needs from the router are the
-    // outbound sends and the inbound `subscribe_all` stream.
+    // NOTE: intentionally do NOT call `enable_inbound` here.  See M3
+    // outbound-only-router doc on `build_initial_channel_router_from_store`.
     let _ = existing;
-    ChannelRouter::new(std::mem::take(&mut channels))
+    ChannelRouter::new(channels)
 }
 
-/// Build a default [`ChannelInboundDispatcher`] from app state.
+/// Ensure a `purpose = 'platform'` row exists in the channels table
+/// whenever the server is wired with a platform-bot
+/// [`ah_bot_manager::TelegramApiClient`] override.
+///
+/// The supervisor reads rows from the DB; production deployments persist
+/// the platform-bot row when they provision the bot, but in-process
+/// tests inject the client directly via `AppState::platform_telegram_client`
+/// without going through the M2 onboarding REST surface.  Without a
+/// matching DB row, the supervisor would have nothing to spawn a worker
+/// for.  This helper closes that gap by seeding a synthetic row keyed by
+/// `purpose='platform'` if none exists yet.  Idempotent.
+async fn ensure_synthetic_platform_row(state: &AppState) {
+    let tenant = ah_local_db::TenantContext::default();
+    let existing = match state.channel_store.list(&tenant).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            warn!(error = %err, "ensure_synthetic_platform_row: list failed");
+            return;
+        }
+    };
+    if existing.iter().any(|m| m.record.purpose.as_deref() == Some("platform")) {
+        return;
+    }
+    let params = ah_bot_manager::CreateChannelParams {
+        id: None,
+        channel_type: "telegram".to_string(),
+        chat_id: None,
+        purpose: Some("platform".to_string()),
+        token: None,
+        agent: None,
+        workspace_path: None,
+        model: None,
+        config: HashMap::new(),
+    };
+    if let Err(err) = state.channel_store.create(&tenant, &params).await {
+        warn!(error = %err, "ensure_synthetic_platform_row: create failed");
+    }
+}
+
+/// Build the M3 bot supervisor (and its per-bot worker factory) from
+/// the freshly-bound server's state.  Returns `None` when the supervisor
+/// cannot be started (e.g. the channel store is transiently unavailable).
+async fn start_bot_supervisor_from_state(
+    config: &ServerConfig,
+    state: &AppState,
+    pending_handler: Option<std::sync::Arc<dyn crate::channel_inbound::MessageHandler>>,
+) -> Option<ah_bot_manager::BotSupervisorHandle> {
+    use crate::bot_supervisor::{
+        DefaultHandlerFactory, DispatcherBotFactory, HandlerFactory, StaticHandlerFactory,
+    };
+    use crate::channel_inbound::PlatformBotHooks;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let workspace_root = config
+        .workspace_root
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    let handler_factory: Arc<dyn HandlerFactory> = match pending_handler {
+        Some(handler) => Arc::new(StaticHandlerFactory(handler)),
+        None => Arc::new(DefaultHandlerFactory {
+            workspace_root: workspace_root.clone(),
+        }),
+    };
+
+    let platform_hooks = state.platform_telegram_client.as_ref().map(|_| PlatformBotHooks {
+        bindings: state.telegram_bindings.clone(),
+        start_token_signer: state.start_token_signer.clone(),
+        start_token_seen: state.start_token_seen.clone()
+            as std::sync::Arc<dyn ah_bot_manager::JtiSeenSet>,
+    });
+
+    let factory = DispatcherBotFactory {
+        db: state.db.clone(),
+        store: state.channel_store.clone(),
+        platform_hooks,
+        handler_factory,
+        telegram_api_override: state.platform_telegram_client.clone(),
+        telegram_api_per_row: None,
+        workspace_root,
+    };
+
+    match ah_bot_manager::BotSupervisor::start(
+        state.channel_store.clone(),
+        Arc::new(ah_bot_manager::LocalBroadcast::new())
+            as Arc<dyn ah_bot_manager::ChannelChangeNotifier>,
+        Arc::new(factory) as Arc<dyn ah_bot_manager::BotWorkerFactory>,
+        ah_bot_manager::DEFAULT_BACKSTOP_INTERVAL,
+    )
+    .await
+    {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            warn!(error = %err, "BotSupervisor::start failed; chat dispatcher disabled");
+            None
+        }
+    }
+}
+
+/// Legacy single-bot dispatcher builder, retained for back-compat with
+/// tests that drive the dispatcher directly via
+/// [`crate::channel_inbound::ChannelInboundDispatcher`].
 ///
 /// M1: reads the dispatcher's single bot row from
 /// [`ChannelStore::list_for_supervisor`] and picks the first `active`
@@ -1167,6 +1280,7 @@ fn rebuild_router_with_platform_bot(
 /// on `AppState` (via `ServerConfig::platform_bot_token_source` or a
 /// test injection), the dispatcher is constructed with the M2 platform
 /// hooks installed so `/start <token>` and binding-routed dispatch work.
+#[allow(dead_code)]
 async fn build_default_chat_dispatcher(
     config: &ServerConfig,
     state: &AppState,

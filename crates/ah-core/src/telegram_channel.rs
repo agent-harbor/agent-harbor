@@ -308,6 +308,12 @@ impl CommunicationChannel for TelegramChannel {
                         "Telegram API returned {status}: {description}"
                     ))),
                     Err(TelegramApiError::Invalid(err)) => Err(ChannelError::ConfigError(err)),
+                    // M3 sends should never observe Conflict (HTTP 409 is
+                    // a `getUpdates`-only response); treat it as a
+                    // delivery failure for diagnostic clarity.
+                    Err(TelegramApiError::Conflict(err)) => Err(ChannelError::DeliveryFailed(
+                        format!("Telegram getUpdates conflict surfaced on send: {err}"),
+                    )),
                 }
             })
         })

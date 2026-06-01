@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Cut M3 — multi-bot supervisor.  Spawn one worker per active channels row, abort on delete/status-flip, isolate per-bot getUpdates loops, surface per-tenant observability.  M2 left the dispatcher able to host a single platform bot end-to-end against MockTelegramApiClient and wiremock; M3 promotes that to a HashMap<channel_id, AbortHandle>-backed BotSupervisor.
-  :last_updated: 2026-06-01
-  :current_milestone: M3
-  :executive_summary: Multi-tenant Telegram chat, mock-first. M0+M1+M2 done. M3-M5: multi-bot supervisor, webhooks, branded bots. Cutover is one config knob.
+  :next_steps: Cut M4 — webhook transport.  Add =channels.transport= column (long_poll | webhook), a per-bot webhook URL with an unguessable secret, a POST handler that feeds Update JSON into the dispatcher's existing inbound path, supervisor honoring the column (long_poll workers run a polling task, webhook workers just have the handler live), and an admin client wrapping setWebhook / deleteWebhook / getWebhookInfo / getMe.  Defense-in-depth: refuse to start a long-poll worker for a token tagged =production= unless =AH_ALLOW_PROD_LONGPOLL=1= is set.
+  :last_updated: 2026-06-02
+  :current_milestone: M4
+  :executive_summary: Multi-tenant Telegram chat, mock-first. M0+M1+M2+M3 done. M4-M5: webhooks, branded bots. Cutover is one config knob.
   :END:
 
 * Introduction
@@ -296,35 +296,40 @@
 
 ** M3: Multi-bot supervisor
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] ChannelChangeNotifier trait with =LocalBroadcast(tokio::sync::broadcast)= and =PostgresListen(LISTEN/NOTIFY)= implementations
-    - [ ] BackstopPoller: 30s periodic full reconciliation pass (catches anything dropped by either notifier path)
-    - [ ] BotSupervisor: owns =HashMap<channel_id, AbortHandle>=; subscribes to the notifier; spawns/aborts per-bot worker tasks on insert / delete / status-flip events
-    - [ ] Per-bot worker: builds a TelegramChannel from the row, instantiates a tenant-scoped ChannelInboundDispatcher with the right handler, runs until cancelled
-    - [ ] Token-conflict guard: on Telegram returning =409 Conflict= during =getUpdates= (another instance is long-polling the same token), the worker flips =status= to =errored= and exits cleanly
-    - [ ] Server::with_state replaces =build_default_chat_dispatcher= with =BotSupervisor::start=
-    - [ ] Per-tenant observability: per-bot message counts + last error in a stats endpoint
+    - [x] ChannelChangeNotifier trait with =LocalBroadcast(tokio::sync::broadcast)= and =PostgresListen(LISTEN/NOTIFY)= implementations
+    - [x] BackstopPoller: 30s periodic full reconciliation pass (catches anything dropped by either notifier path)
+    - [x] BotSupervisor: owns =HashMap<channel_id, AbortHandle>=; subscribes to the notifier; spawns/aborts per-bot worker tasks on insert / delete / status-flip events
+    - [x] Per-bot worker: builds a TelegramChannel from the row, instantiates a tenant-scoped ChannelInboundDispatcher with the right handler, runs until cancelled
+    - [x] Token-conflict guard: on Telegram returning =409 Conflict= during =getUpdates= (another instance is long-polling the same token), the worker flips =status= to =errored= and exits cleanly
+    - [x] Server::with_state replaces =build_default_chat_dispatcher= with =BotSupervisor::start=
+    - [x] Per-tenant observability: per-bot message counts + last error in a stats endpoint
 
 *** Verification
     - test_name: supervisor_spawns_worker_on_insert
+      file: crates/ah-bot-manager/src/supervisor.rs
       description: Inserting an active channels row causes the supervisor to spawn a worker within one notifier tick
-      status: pending
+      status: passed
     - test_name: supervisor_aborts_worker_on_delete
+      file: crates/ah-bot-manager/src/supervisor.rs
       description: Deleting (or status=paused) on a channels row aborts the worker; subsequent inbound is dropped
-      status: pending
+      status: passed
     - test_name: supervisor_isolates_two_bots
-      description: Two bots, two chat_ids, two wiremock Telegram servers — each bot's reply lands only on its own wiremock
-      status: pending
+      file: crates/ah-rest-server/tests/telegram_m3.rs
+      description: Two bots, two MockTelegramApiClient instances, two chat_ids — each bot's reply lands only on its own mock's outbox, not the other's
+      status: passed
     - test_name: supervisor_restarts_worker_on_status_flip
+      file: crates/ah-bot-manager/src/supervisor.rs
       description: Toggling status=errored → status=active triggers a worker respawn
-      status: pending
+      status: passed
     - test_name: token_conflict_marks_row_errored
-      description: getUpdates returning 409 moves the channels row to status=errored and stops the worker
-      status: pending
+      file: crates/ah-rest-server/tests/telegram_m3.rs
+      description: getUpdates returning 409 moves the channels row to status=errored, populates last_error, and (after the StatusChanged notifier event) stops the worker
+      status: passed
 
 ** M4: Webhook transport
    :PROPERTIES:

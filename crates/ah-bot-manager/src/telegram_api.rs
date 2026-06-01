@@ -113,7 +113,7 @@ pub struct WebhookInfo {
 }
 
 /// Errors returned by Bot API operations.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum TelegramApiError {
     /// HTTP transport failure.
     #[error("HTTP error: {0}")]
@@ -129,6 +129,12 @@ pub enum TelegramApiError {
     /// Local protocol violation (e.g. invalid base URL).
     #[error("invalid request: {0}")]
     Invalid(String),
+    /// HTTP 409 from `getUpdates` — another worker is long-polling the same
+    /// bot token.  The M3 supervisor's per-bot worker treats this as a
+    /// hard, unrecoverable failure: the row is flipped to `errored` and
+    /// the worker exits cleanly.
+    #[error("Telegram getUpdates conflict: {0}")]
+    Conflict(String),
 }
 
 impl From<reqwest::Error> for TelegramApiError {
@@ -268,6 +274,19 @@ impl TelegramApiClient for RealTelegramApiClient {
             ])
             .send()
             .await?;
+        // M3: token-conflict guard.  When Telegram returns 409 from
+        // getUpdates it means another long-poll is already running for
+        // the same token.  Surface it as a dedicated variant so the
+        // per-bot worker can flip the row to `errored` and exit cleanly.
+        let status = resp.status();
+        if status.as_u16() == 409 {
+            let bytes = resp.bytes().await.map_err(TelegramApiError::from)?;
+            let description = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("description").and_then(|d| d.as_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| "Conflict: terminated by other getUpdates request".to_string());
+            return Err(TelegramApiError::Conflict(description));
+        }
         Self::decode_response::<Vec<Update>>(resp).await
     }
 
@@ -351,6 +370,11 @@ struct MockState {
     webhook_url: Mutex<Option<String>>,
     identity: Mutex<Option<BotIdentity>>,
     commands: Mutex<Vec<(String, String)>>,
+    /// Scripted errors to return from the next `get_updates` calls.  Tests
+    /// use this (via [`MockTelegramApiClient::set_next_get_updates_error`])
+    /// to exercise error paths such as the M3 token-conflict guard
+    /// (HTTP 409 → [`TelegramApiError::Conflict`]).
+    next_get_updates_errors: Mutex<std::collections::VecDeque<TelegramApiError>>,
 }
 
 impl MockTelegramApiClient {
@@ -389,6 +413,19 @@ impl MockTelegramApiClient {
     pub fn commands(&self) -> Vec<(String, String)> {
         self.inner.commands.lock().expect("mock commands lock").clone()
     }
+
+    /// Script the next [`Self::get_updates`] call to return the given error
+    /// instead of draining the inbox.  Queued errors are consumed FIFO; one
+    /// call to `get_updates` pops at most one error.  M3's token-conflict
+    /// guard test pushes a [`TelegramApiError::Conflict`] here to drive the
+    /// per-bot worker's 409 path.
+    pub fn set_next_get_updates_error(&self, err: TelegramApiError) {
+        self.inner
+            .next_get_updates_errors
+            .lock()
+            .expect("mock errors lock")
+            .push_back(err);
+    }
 }
 
 #[async_trait]
@@ -402,6 +439,14 @@ impl TelegramApiClient for MockTelegramApiClient {
         offset: i64,
         _timeout_secs: u32,
     ) -> Result<Vec<Update>, TelegramApiError> {
+        // Scripted-error escape hatch: tests can queue errors via
+        // `set_next_get_updates_error` to drive paths like the M3
+        // token-conflict guard (HTTP 409 → TelegramApiError::Conflict).
+        let scripted =
+            self.inner.next_get_updates_errors.lock().expect("mock errors lock").pop_front();
+        if let Some(err) = scripted {
+            return Err(err);
+        }
         // Telegram's getUpdates semantics: returning N updates implicitly
         // acks every update_id < (N-th update_id + 1) when the next call
         // uses that offset.  In our mock we simply return every update
