@@ -484,6 +484,79 @@ pub trait VmOrchestrator: Send + Sync {
         let _ = vm;
         Err(VmError::NotAvailable(self.id()))
     }
+
+    // -----------------------------------------------------------------------
+    // Baseline / per-gate-reset lifecycle (M17)
+    // -----------------------------------------------------------------------
+
+    /// Provision the *session-scoped* baseline for this backend.
+    ///
+    /// This is the first half of the **two-tier reset lifecycle** defined by
+    /// the Nim `vm-harness` reference (see [`VM-Harness-Design.md`]). It is
+    /// invoked **once per session** and is responsible for any work that
+    /// should not be repeated for every per-gate reset, such as:
+    ///
+    /// - Pulling a golden OCI image into a local cache (Tart).
+    /// - Verifying a pre-built golden VM bundle is registered with the
+    ///   hypervisor (UTM).
+    /// - Asserting that a rootfs tarball is present on disk (WSL).
+    /// - Reaping stale ephemeral VMs from prior aborted sessions.
+    ///
+    /// The `source_image` parameter, when `Some`, overrides the backend's
+    /// default baseline source (image name, bundle name, tarball path).
+    ///
+    /// Backends that do not differentiate between session-scoped provisioning
+    /// and per-gate reset (such as Lima/QEMU/Hyper-V in their current
+    /// `create_vm`-based shape) can leave the default implementation in
+    /// place, which is a no-op returning `Ok(())`. They participate in the
+    /// per-gate-reset contract via [`revert_to_baseline`] instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::OperationFailed`] if the baseline source is missing or
+    ///   the underlying pull/clone fails.
+    /// - [`VmError::NotAvailable`] if the backend is not usable on this host.
+    ///
+    /// [`VM-Harness-Design.md`]: https://github.com/metacraft-labs/reprobuild-specs/blob/main/VM-Harness-Design.md
+    fn provision_baseline(&self, source_image: Option<&str>) -> Result<(), VmError> {
+        let _ = source_image;
+        Ok(())
+    }
+
+    /// Revert to a fresh ephemeral VM cloned from the baseline.
+    ///
+    /// This is the second half of the two-tier reset lifecycle and is
+    /// invoked **once per gate / test boundary**. The returned [`VmId`]
+    /// identifies a freshly created ephemeral VM whose state matches the
+    /// baseline exactly, with no residue from previous gates.
+    ///
+    /// Backends that surface this via the classic `create_vm` /
+    /// `start_vm` shape (Lima, QEMU/KVM, Hyper-V) get a sensible default
+    /// implementation: it calls `create_vm` with the supplied options and
+    /// then `start_vm`. Backends with a native clone-and-boot primitive
+    /// (Tart, UTM, WSL) override this method directly so they can hit the
+    /// design's per-gate wall-clock target (≤30s for Tart, ≤20s for UTM,
+    /// ≤45s for WSL re-import) without an intermediate `create_vm` step.
+    ///
+    /// The `baseline_name` is a human-readable label propagated into the
+    /// VM's metadata for tracing (e.g. `"phase-5"`, `"posix"`). The
+    /// `create_opts` carry the same information as for
+    /// [`create_vm`](VmOrchestrator::create_vm).
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::OperationFailed`] if the clone or boot fails.
+    /// - [`VmError::Timeout`] if the VM does not become ready in time.
+    fn revert_to_baseline(
+        &self,
+        baseline_name: &str,
+        create_opts: &VmCreateOptions,
+    ) -> Result<VmId, VmError> {
+        let _ = baseline_name;
+        let vm = self.create_vm(create_opts)?;
+        self.start_vm(&vm)?;
+        Ok(vm)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -6,12 +6,33 @@
 //! Each submodule implements the [`VmOrchestrator`](crate::VmOrchestrator) trait
 //! for a specific hypervisor or VM management tool.
 //!
-//! | Module | Backend | Host platform |
-//! |--------|---------|---------------|
-//! | [`hyperv`] | [Hyper-V](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/) | Windows |
-//! | [`lima`] | [Lima](https://lima-vm.io/) | macOS |
-//! | [`qemu_kvm`] | [QEMU/KVM](https://www.qemu.org/) | Linux |
+//! | Module | Backend | Host platform | Guest |
+//! |--------|---------|---------------|-------|
+//! | [`hyperv`] | [Hyper-V](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/) | Windows | Windows / Linux |
+//! | [`lima`] | [Lima](https://lima-vm.io/) | macOS | Linux |
+//! | [`qemu_kvm`] | [QEMU/KVM](https://www.qemu.org/) | Linux | Linux / Windows |
+//! | [`tart`] | [Tart](https://github.com/cirruslabs/tart) | macOS (Apple Silicon) | macOS / Linux ARM |
+//! | [`utm`] | [UTM](https://github.com/utmapp/UTM) | macOS (Apple Silicon) | Windows ARM |
+//! | [`wsl`] | [WSL2](https://learn.microsoft.com/en-us/windows/wsl/) | Windows | Linux |
+//!
+//! ### M17 additions (Tart / UTM / WSL)
+//!
+//! [`tart`], [`utm`], and [`wsl`] are AH-side ports of the Nim
+//! `vm-harness` backends in `metacraft-labs/vm-harness/src/vm_harness/
+//! backends/`. They mirror the Nim implementations' external command
+//! sequences one-for-one so output artifacts produced by either port pass
+//! the cross-language byte-identical-output gate (see M10 reference data).
+//!
+//! These three backends also exercise the new `provision_baseline` /
+//! `revert_to_baseline` lifecycle primitives on the [`VmOrchestrator`]
+//! trait — the "two-tier reset" pattern from
+//! [`VM-Harness-Design.md`](https://github.com/metacraft-labs/reprobuild-specs/blob/main/VM-Harness-Design.md)
+//! that the older Lima / Hyper-V / QEMU backends inherit via the default
+//! trait implementation (which delegates to `create_vm` + `start_vm`).
 
 pub mod hyperv;
 pub mod lima;
 pub mod qemu_kvm;
+pub mod tart;
+pub mod utm;
+pub mod wsl;
