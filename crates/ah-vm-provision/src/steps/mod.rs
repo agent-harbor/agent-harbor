@@ -21,6 +21,7 @@ pub mod nix_install;
 pub mod os_detection;
 pub mod ssh_key_setup;
 pub mod workspace_setup;
+pub mod zfs_setup;
 
 pub use build_prereqs::BuildPrerequisitesStep;
 pub use fleet_enroll::{EnrollmentRecord, FleetEnrollStep};
@@ -29,3 +30,4 @@ pub use nix_install::NixInstallStep;
 pub use os_detection::{DetectedOs, OsDetectionStep};
 pub use ssh_key_setup::SshKeySetupStep;
 pub use workspace_setup::WorkspaceSetupStep;
+pub use zfs_setup::ZfsSetupStep;

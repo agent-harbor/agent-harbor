@@ -287,6 +287,56 @@ impl EnrollmentConfig {
     }
 }
 
+/// Per-project sync-ignore overrides.
+///
+/// This configuration provides project-specific overrides for the file
+/// synchronization ignore patterns used by `ah-mutagen-sync` when the
+/// provisioned workspace is later wired up for code sync. The hardcoded
+/// default ignore list lives in `ah_mutagen_sync::DEFAULT_IGNORES`; this
+/// struct lets a project add extra patterns or completely replace the
+/// defaults from a TOML config file.
+///
+/// # Example
+///
+/// ```toml
+/// [provisioning.sync_ignores]
+/// # Append project-specific patterns to the defaults.
+/// extra = ["coverage/", "*.bak", ".turbo/"]
+/// # Optionally replace the defaults entirely.
+/// replace_defaults = false
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SyncIgnoreConfig {
+    /// Additional ignore patterns to merge into the sync configuration.
+    ///
+    /// When `replace_defaults` is false (the default), these are appended
+    /// to `ah_mutagen_sync::DEFAULT_IGNORES`. When `replace_defaults` is
+    /// true, these are the only patterns used.
+    pub extra: Vec<String>,
+
+    /// If true, the default ignore patterns are dropped and only `extra`
+    /// is used. Defaults to false.
+    pub replace_defaults: bool,
+}
+
+impl SyncIgnoreConfig {
+    /// Resolve the effective ignore patterns by merging with a default set.
+    ///
+    /// If `replace_defaults` is true, only `self.extra` is returned.
+    /// Otherwise, `defaults` is concatenated with `self.extra`, preserving
+    /// the order (defaults first, project overrides last).
+    pub fn resolve<S: AsRef<str>>(&self, defaults: &[S]) -> Vec<String> {
+        if self.replace_defaults {
+            return self.extra.clone();
+        }
+        let mut out: Vec<String> =
+            defaults.iter().map(|s| s.as_ref().to_string()).collect();
+        out.extend(self.extra.iter().cloned());
+        out
+    }
+}
+
 /// Provisioning options configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -299,6 +349,62 @@ pub struct ProvisioningConfig {
     pub follower: FollowerConfig,
     /// Fleet enrollment configuration.
     pub enrollment: EnrollmentConfig,
+    /// Per-project sync-ignore TOML overrides.
+    ///
+    /// Defaults to an empty override set (i.e. the hardcoded defaults from
+    /// `ah_mutagen_sync::DEFAULT_IGNORES` are used unchanged).
+    pub sync_ignores: SyncIgnoreConfig,
+    /// Optional ZFS/Btrfs setup configuration (consumed by `ZfsSetupStep`
+    /// when `options.setup_zfs` is true).
+    pub zfs: ZfsSetupConfig,
+}
+
+/// Configuration for the optional ZFS/Btrfs workspace pool setup step.
+///
+/// When `options.setup_zfs` is true, the standard plan inserts a
+/// `ZfsSetupStep` between workspace setup (step 5) and follower install
+/// (step 6). This struct controls which filesystem and which canonical
+/// pool layout to assert.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ZfsSetupConfig {
+    /// Filesystem kind to provision: "zfs" (default) or "btrfs".
+    ///
+    /// The step is a precondition-only validator on the remote — it
+    /// verifies that the pool/subvolume already exists. Actual creation
+    /// happens at image-build time (see Packer templates in
+    /// `ah-vm-image-templates`); the step is a guard rail that ensures
+    /// the provisioned host actually carries the expected snapshot-capable
+    /// FS before downstream code starts relying on it.
+    pub kind: ZfsFilesystemKind,
+
+    /// Pool / volume name to expect. Defaults to the canonical AH name
+    /// `ah-workspaces`.
+    pub pool_name: String,
+
+    /// Mount point to expect. Defaults to `/var/lib/ah/workspaces`.
+    pub mountpoint: String,
+}
+
+impl Default for ZfsSetupConfig {
+    fn default() -> Self {
+        Self {
+            kind: ZfsFilesystemKind::default(),
+            pool_name: "ah-workspaces".to_string(),
+            mountpoint: "/var/lib/ah/workspaces".to_string(),
+        }
+    }
+}
+
+/// Snapshot-capable filesystem kind for `ZfsSetupStep`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ZfsFilesystemKind {
+    /// ZFS — verified via `zpool list <name>` and `zfs get mountpoint`.
+    #[default]
+    Zfs,
+    /// Btrfs — verified via `btrfs subvolume list` on the mount point.
+    Btrfs,
 }
 
 impl ProvisioningConfig {
@@ -369,6 +475,9 @@ pub struct StepOptions {
     pub skip_enrollment: bool,
     /// Run in verify mode (check without executing).
     pub verify_only: bool,
+    /// Enable optional ZFS/Btrfs setup step (5b) between workspace setup
+    /// and follower install. Wired up by `ProvisionPlan::standard_with_options`.
+    pub setup_zfs: bool,
 }
 
 /// Complete provisioning configuration.
@@ -526,6 +635,103 @@ verify_only = false
         assert!(!options.skip_follower);
         assert!(!options.skip_enrollment);
         assert!(!options.verify_only);
+        assert!(!options.setup_zfs);
+    }
+
+    #[test]
+    fn test_sync_ignore_config_default_merges_defaults() {
+        let cfg = SyncIgnoreConfig::default();
+        assert!(cfg.extra.is_empty());
+        assert!(!cfg.replace_defaults);
+
+        let defaults = [".git/", "target/"];
+        let resolved = cfg.resolve(&defaults);
+        assert_eq!(resolved, vec![".git/".to_string(), "target/".to_string()]);
+    }
+
+    #[test]
+    fn test_sync_ignore_config_extra_appends() {
+        let cfg = SyncIgnoreConfig {
+            extra: vec!["coverage/".to_string(), "*.bak".to_string()],
+            replace_defaults: false,
+        };
+        let defaults = [".git/", "target/"];
+        let resolved = cfg.resolve(&defaults);
+        assert_eq!(
+            resolved,
+            vec![
+                ".git/".to_string(),
+                "target/".to_string(),
+                "coverage/".to_string(),
+                "*.bak".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_sync_ignore_config_replace_drops_defaults() {
+        let cfg = SyncIgnoreConfig {
+            extra: vec!["only-me/".to_string()],
+            replace_defaults: true,
+        };
+        let defaults = [".git/", "target/"];
+        let resolved = cfg.resolve(&defaults);
+        assert_eq!(resolved, vec!["only-me/".to_string()]);
+    }
+
+    #[test]
+    fn test_sync_ignore_config_from_toml() {
+        let toml = r#"
+[target]
+host = "192.168.1.100"
+username = "admin"
+
+[provisioning]
+ssh_public_key = "ssh-ed25519 AAAA... fleet@example.com"
+
+[provisioning.sync_ignores]
+extra = ["coverage/", "*.bak"]
+replace_defaults = false
+"#;
+        let cfg = ProvisionConfig::from_toml(toml).unwrap();
+        assert_eq!(cfg.provisioning.sync_ignores.extra.len(), 2);
+        assert!(!cfg.provisioning.sync_ignores.replace_defaults);
+        let resolved =
+            cfg.provisioning.sync_ignores.resolve(&[".git/", "target/"]);
+        assert_eq!(resolved.len(), 4);
+    }
+
+    #[test]
+    fn test_zfs_setup_config_defaults() {
+        let cfg = ZfsSetupConfig::default();
+        assert_eq!(cfg.kind, ZfsFilesystemKind::Zfs);
+        assert_eq!(cfg.pool_name, "ah-workspaces");
+        assert_eq!(cfg.mountpoint, "/var/lib/ah/workspaces");
+    }
+
+    #[test]
+    fn test_zfs_setup_config_from_toml_btrfs() {
+        let toml = r#"
+[target]
+host = "192.168.1.100"
+username = "admin"
+
+[provisioning]
+ssh_public_key = "ssh-ed25519 AAAA... fleet@example.com"
+
+[provisioning.zfs]
+kind = "btrfs"
+pool_name = "ah-vol"
+mountpoint = "/srv/ah"
+
+[options]
+setup_zfs = true
+"#;
+        let cfg = ProvisionConfig::from_toml(toml).unwrap();
+        assert_eq!(cfg.provisioning.zfs.kind, ZfsFilesystemKind::Btrfs);
+        assert_eq!(cfg.provisioning.zfs.pool_name, "ah-vol");
+        assert_eq!(cfg.provisioning.zfs.mountpoint, "/srv/ah");
+        assert!(cfg.options.setup_zfs);
     }
 
     #[test]
