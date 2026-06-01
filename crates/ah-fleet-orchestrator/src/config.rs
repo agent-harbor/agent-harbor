@@ -172,6 +172,31 @@ impl FleetSettings {
     }
 }
 
+/// Role of a VM in the fleet under the M27 leader/followers model.
+///
+/// Per `blocksense/agent-harbor/main/specs/Public/Multi-OS-Testing.md`:
+///
+/// - The **leader** is the primary executor — it owns FsSnapshots and
+///   initiates `sync-fence` / `run-everywhere`. Exactly one VM in a
+///   fleet should be marked `Leader`.
+/// - **Follower** VMs receive synced state and execute commands
+///   dispatched by the leader.
+///
+/// When no VM is explicitly marked Leader, callers can use
+/// [`FleetConfig::leader`] / [`FleetConfig::followers`] which fall back
+/// to the first VM as the implicit leader (matches the historical
+/// "treat all hosts uniformly" behaviour while still surfacing a
+/// distinguished primary).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VmRole {
+    /// Primary executor: owns FsSnapshots, initiates sync-fence.
+    Leader,
+    /// Secondary executor: receives synced state, runs dispatched commands.
+    #[default]
+    Follower,
+}
+
 /// Configuration for a single VM in the fleet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -208,6 +233,15 @@ pub struct VmConfig {
     /// Optional build profile overrides for this VM.
     #[serde(default)]
     pub build_overrides: Option<BuildOverrides>,
+
+    /// Role this VM plays in the M27 leader/followers model.
+    ///
+    /// Defaults to `Follower`. Exactly one VM in a fleet should be
+    /// `Leader`; when zero VMs are marked Leader, [`FleetConfig::leader`]
+    /// falls back to the first VM. The fleet config validator warns (but
+    /// does not error) if more than one VM is marked Leader.
+    #[serde(default)]
+    pub role: VmRole,
 }
 
 fn default_ssh_port() -> u16 {
@@ -233,7 +267,19 @@ impl VmConfig {
             tags: Vec::new(),
             workspace: workspace.into(),
             build_overrides: None,
+            role: VmRole::default(),
         }
+    }
+
+    /// Set the VM role explicitly (Leader / Follower).
+    pub fn with_role(mut self, role: VmRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// Returns true if this VM is the fleet leader.
+    pub fn is_leader(&self) -> bool {
+        self.role == VmRole::Leader
     }
 
     /// Set the SSH port.
@@ -439,6 +485,40 @@ impl FleetConfig {
     pub fn vm_by_name(&self, name: &str) -> Option<&VmConfig> {
         self.vms.iter().find(|vm| vm.name == name)
     }
+
+    /// Get the fleet leader (per M27 leader/followers model).
+    ///
+    /// Returns the first VM whose `role` is `Leader`. If no VM is
+    /// explicitly marked Leader, falls back to the first VM in the fleet
+    /// (matching the historical "treat all hosts uniformly" semantics
+    /// while still surfacing a distinguished primary for downstream
+    /// consumers like `sync-fence`).
+    ///
+    /// Returns `None` only if the fleet is empty.
+    pub fn leader(&self) -> Option<&VmConfig> {
+        self.vms.iter().find(|vm| vm.is_leader()).or_else(|| self.vms.first())
+    }
+
+    /// Get the follower VMs (per M27 leader/followers model).
+    ///
+    /// Returns every VM except the one returned by [`Self::leader`].
+    pub fn followers(&self) -> Vec<&VmConfig> {
+        let leader_name = self.leader().map(|l| l.name.as_str());
+        self.vms
+            .iter()
+            .filter(|vm| leader_name.is_none_or(|n| vm.name != n))
+            .collect()
+    }
+
+    /// Returns true if any VM in the fleet is explicitly marked Leader.
+    pub fn has_explicit_leader(&self) -> bool {
+        self.vms.iter().any(|vm| vm.is_leader())
+    }
+
+    /// Returns the number of VMs explicitly marked Leader.
+    pub fn explicit_leader_count(&self) -> usize {
+        self.vms.iter().filter(|vm| vm.is_leader()).count()
+    }
 }
 
 impl Default for FleetSettings {
@@ -629,5 +709,92 @@ workspace = "/ws"
 
         assert_eq!(config.fleet.name, reparsed.fleet.name);
         assert_eq!(config.vms.len(), reparsed.vms.len());
+    }
+
+    #[test]
+    fn test_vm_role_default_is_follower() {
+        let vm = VmConfig::new("a", "h", "u", OperatingSystem::Linux, "/ws");
+        assert_eq!(vm.role, VmRole::Follower);
+        assert!(!vm.is_leader());
+    }
+
+    #[test]
+    fn test_vm_role_with_role() {
+        let vm = VmConfig::new("a", "h", "u", OperatingSystem::Linux, "/ws")
+            .with_role(VmRole::Leader);
+        assert!(vm.is_leader());
+    }
+
+    #[test]
+    fn test_fleet_leader_explicit() {
+        let config_str = r#"
+[fleet]
+name = "f"
+
+[[vms]]
+name = "f1"
+hostname = "h1"
+username = "u"
+os = "linux"
+workspace = "/ws"
+
+[[vms]]
+name = "leader-vm"
+hostname = "h2"
+username = "u"
+os = "linux"
+workspace = "/ws"
+role = "leader"
+"#;
+        let cfg: FleetConfig = toml::from_str(config_str).unwrap();
+        let leader = cfg.leader().expect("leader expected");
+        assert_eq!(leader.name, "leader-vm");
+        let followers = cfg.followers();
+        assert_eq!(followers.len(), 1);
+        assert_eq!(followers[0].name, "f1");
+        assert!(cfg.has_explicit_leader());
+        assert_eq!(cfg.explicit_leader_count(), 1);
+    }
+
+    #[test]
+    fn test_fleet_leader_falls_back_to_first_vm() {
+        let cfg: FleetConfig = toml::from_str(SAMPLE_CONFIG).unwrap();
+        // No vm in SAMPLE_CONFIG is explicitly marked Leader; first wins.
+        let leader = cfg.leader().expect("leader expected");
+        assert_eq!(leader.name, "linux-vm");
+        assert!(!cfg.has_explicit_leader());
+        let followers = cfg.followers();
+        // Followers = all VMs except the first one.
+        assert_eq!(followers.len(), 2);
+        assert!(!followers.iter().any(|f| f.name == "linux-vm"));
+    }
+
+    #[test]
+    fn test_fleet_leader_empty_fleet() {
+        let config_str = r#"
+[fleet]
+name = "empty"
+"#;
+        let cfg: FleetConfig = toml::from_str(config_str).unwrap();
+        assert!(cfg.leader().is_none());
+        assert!(cfg.followers().is_empty());
+    }
+
+    #[test]
+    fn test_vm_role_serde_kebab_case() {
+        let cfg = r#"
+[fleet]
+name = "f"
+
+[[vms]]
+name = "a"
+hostname = "h"
+username = "u"
+os = "linux"
+workspace = "/ws"
+role = "leader"
+"#;
+        let parsed: FleetConfig = toml::from_str(cfg).unwrap();
+        assert_eq!(parsed.vms[0].role, VmRole::Leader);
     }
 }
