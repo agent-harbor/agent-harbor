@@ -36,7 +36,7 @@ fn test_cli_parsing_slurp_basic() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 FollowersCommands::Slurp(slurp_args) => {
                     assert!(slurp_args.selectors.all);
-                    assert_eq!(slurp_args.path, PathBuf::from("/var/log/app.log"));
+                    assert_eq!(slurp_args.path, Some(PathBuf::from("/var/log/app.log")));
                     assert!(slurp_args.dest.is_none());
                     assert!(!slurp_args.json);
                 }
@@ -70,7 +70,7 @@ fn test_cli_parsing_slurp_with_dest() {
             AgentCommands::Followers { ref subcommand } => match subcommand {
                 FollowersCommands::Slurp(slurp_args) => {
                     assert_eq!(slurp_args.selectors.hosts, vec!["linux-vm"]);
-                    assert_eq!(slurp_args.path, PathBuf::from("/var/log/syslog"));
+                    assert_eq!(slurp_args.path, Some(PathBuf::from("/var/log/syslog")));
                     assert_eq!(slurp_args.dest, Some(PathBuf::from("/tmp/slurped")));
                 }
                 _ => panic!("Expected Slurp subcommand"),
@@ -171,6 +171,8 @@ fn test_host_slurp_result_success_serialization() {
         os: OperatingSystem::Linux,
         success: true,
         local_dest: PathBuf::from("/tmp/slurped/linux-vm"),
+        checksums: std::collections::BTreeMap::new(),
+        files_fetched: None,
         bytes_fetched: Some(4096),
         duration_ms: Some(250),
         error: None,
@@ -204,6 +206,8 @@ fn test_host_slurp_result_failure_serialization() {
         os: OperatingSystem::Macos,
         success: false,
         local_dest: PathBuf::from("/tmp/slurped/unreachable-vm"),
+        checksums: std::collections::BTreeMap::new(),
+        files_fetched: None,
         bytes_fetched: None,
         duration_ms: Some(5000),
         error: Some("scp exit code 255: Connection timed out".to_string()),
@@ -227,6 +231,7 @@ fn test_host_slurp_result_failure_serialization() {
 fn test_slurp_output_mixed_results_serialization() {
     let output = SlurpOutput {
         success: false,
+        fileset: String::new(),
         source_path: PathBuf::from("/var/log/application.log"),
         dest_path: PathBuf::from("/tmp/collected-logs"),
         results: vec![
@@ -235,7 +240,9 @@ fn test_slurp_output_mixed_results_serialization() {
                 os: OperatingSystem::Linux,
                 success: true,
                 local_dest: PathBuf::from("/tmp/collected-logs/linux-vm"),
-                bytes_fetched: Some(8192),
+                checksums: std::collections::BTreeMap::new(),
+            files_fetched: None,
+            bytes_fetched: Some(8192),
                 duration_ms: Some(150),
                 error: None,
             },
@@ -244,7 +251,9 @@ fn test_slurp_output_mixed_results_serialization() {
                 os: OperatingSystem::Macos,
                 success: true,
                 local_dest: PathBuf::from("/tmp/collected-logs/macos-vm"),
-                bytes_fetched: Some(4096),
+                checksums: std::collections::BTreeMap::new(),
+            files_fetched: None,
+            bytes_fetched: Some(4096),
                 duration_ms: Some(200),
                 error: None,
             },
@@ -253,6 +262,8 @@ fn test_slurp_output_mixed_results_serialization() {
                 os: OperatingSystem::Windows,
                 success: false,
                 local_dest: PathBuf::from("/tmp/collected-logs/windows-vm"),
+                checksums: std::collections::BTreeMap::new(),
+                files_fetched: None,
                 bytes_fetched: None,
                 duration_ms: Some(100),
                 error: Some("Permission denied".to_string()),
@@ -290,6 +301,7 @@ fn test_slurp_output_mixed_results_serialization() {
 fn test_slurp_output_all_success_serialization() {
     let output = SlurpOutput {
         success: true,
+        fileset: String::new(),
         source_path: PathBuf::from("./build/artifacts"),
         dest_path: PathBuf::from("."),
         results: vec![HostSlurpResult {
@@ -297,6 +309,8 @@ fn test_slurp_output_all_success_serialization() {
             os: OperatingSystem::Linux,
             success: true,
             local_dest: PathBuf::from("./builder-1"),
+            checksums: std::collections::BTreeMap::new(),
+            files_fetched: None,
             bytes_fetched: Some(1024),
             duration_ms: Some(50),
             error: None,
@@ -319,6 +333,7 @@ fn test_slurp_output_all_success_serialization() {
 fn test_slurp_output_all_failure_serialization() {
     let output = SlurpOutput {
         success: false,
+        fileset: String::new(),
         source_path: PathBuf::from("/nonexistent/path"),
         dest_path: PathBuf::from("/tmp/dest"),
         results: vec![
@@ -327,6 +342,8 @@ fn test_slurp_output_all_failure_serialization() {
                 os: OperatingSystem::Linux,
                 success: false,
                 local_dest: PathBuf::from("/tmp/dest/offline-1"),
+                checksums: std::collections::BTreeMap::new(),
+                files_fetched: None,
                 bytes_fetched: None,
                 duration_ms: Some(30000),
                 error: Some("Connection refused".to_string()),
@@ -336,6 +353,8 @@ fn test_slurp_output_all_failure_serialization() {
                 os: OperatingSystem::Macos,
                 success: false,
                 local_dest: PathBuf::from("/tmp/dest/offline-2"),
+                checksums: std::collections::BTreeMap::new(),
+                files_fetched: None,
                 bytes_fetched: None,
                 duration_ms: Some(30000),
                 error: Some("Connection refused".to_string()),
@@ -366,6 +385,7 @@ fn test_slurp_output_all_failure_serialization() {
 fn test_slurp_output_json_format_stability() {
     let output = SlurpOutput {
         success: true,
+        fileset: String::new(),
         source_path: PathBuf::from("/path/to/source"),
         dest_path: PathBuf::from("/path/to/dest"),
         results: vec![HostSlurpResult {
@@ -373,6 +393,8 @@ fn test_slurp_output_json_format_stability() {
             os: OperatingSystem::Linux,
             success: true,
             local_dest: PathBuf::from("/path/to/dest/test-host"),
+            checksums: std::collections::BTreeMap::new(),
+            files_fetched: None,
             bytes_fetched: Some(0),
             duration_ms: Some(0),
             error: None,

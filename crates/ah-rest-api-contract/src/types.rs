@@ -1683,6 +1683,79 @@ pub struct SessionOrchestrationEvent {
     pub timestamp: u64,
 }
 
+/// Fleet sync-fence lifecycle event.
+///
+/// Emitted by the leader (and rebroadcast via session SSE) when a Mutagen
+/// sync fence transitions through its lifecycle. The `kind` field is one of:
+/// - `fence_start` — a fence operation has been requested
+/// - `fence_complete` — all followers report sync caught up
+/// - `fence_timeout` — the fence operation exceeded its deadline
+/// - `fence_failed` — at least one follower reported a fatal sync error
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionFleetFenceEvent {
+    /// Event kind: "fence_start", "fence_complete", "fence_timeout", "fence_failed".
+    pub kind: Vec<u8>,
+    /// Unique correlation ID for the fence operation (UUID/ULID bytes).
+    #[serde(rename = "fenceId")]
+    pub fence_id: Vec<u8>,
+    /// Hosts that participated in the fence (UTF-8 host names, length-prefixed bytes
+    /// via serde — array-of-strings).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<Vec<u8>>,
+    /// Optional duration in milliseconds (only populated on completion).
+    #[serde(rename = "durationMs", skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Optional human-readable message (typically the error on `*_failed`/`*_timeout`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<Vec<u8>>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// Per-host fleet status/output event.
+///
+/// Emitted by the leader for each follower lifecycle transition or for each
+/// chunk of follower output produced during a `run` operation. The `kind`
+/// field is one of:
+/// - `host_started` — follower picked up its assigned command
+/// - `host_progress` — follower emitted intermediate output (stdout/stderr)
+/// - `host_complete` — follower finished its assigned command
+/// - `host_failed` — follower returned a non-zero exit code or transport error
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionFleetHostEvent {
+    /// Event kind: "host_started", "host_progress", "host_complete", "host_failed".
+    pub kind: Vec<u8>,
+    /// Host name this event pertains to.
+    pub host: Vec<u8>,
+    /// Operating system identifier (UTF-8: "linux", "macos", "windows").
+    pub os: Vec<u8>,
+    /// Optional command being executed (set on `host_started`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<u8>>,
+    /// Optional exit code (set on `host_complete`/`host_failed`). Shell exit
+    /// codes are typically 0-255; non-shell transports (transport_error) use
+    /// `u32::MAX` to indicate "not set". Stored as `u32` for SSZ compatibility.
+    #[serde(rename = "exitCode", skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    /// Optional stdout/stderr chunk (set on `host_progress`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<Vec<u8>>,
+    /// Stream identifier for `host_progress` chunks: `"stdout"` or `"stderr"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<Vec<u8>>,
+    /// Optional human-readable message (typically the error on `host_failed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<Vec<u8>>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -1726,6 +1799,10 @@ pub enum SessionEvent {
     LlmRequest(SessionLlmRequestEvent),
     /// Context files tracking event (which files are in the agent's context)
     ContextFiles(SessionContextFilesEvent),
+    /// Fleet sync-fence lifecycle event (leader-driven, rebroadcast via SSE).
+    FleetFence(SessionFleetFenceEvent),
+    /// Fleet per-host event (started/progress/complete/failed).
+    FleetHost(SessionFleetHostEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -1764,6 +1841,8 @@ impl SessionEvent {
             SessionEvent::Orchestration(event) => event.timestamp,
             SessionEvent::LlmRequest(event) => event.timestamp,
             SessionEvent::ContextFiles(event) => event.timestamp,
+            SessionEvent::FleetFence(event) => event.timestamp,
+            SessionEvent::FleetHost(event) => event.timestamp,
         }
     }
 
@@ -2098,6 +2177,58 @@ impl SessionEvent {
             kind: kind.into_bytes(),
             files: files_json.into_bytes(),
             total_count,
+            timestamp,
+        })
+    }
+
+    /// Create a fleet sync-fence lifecycle event.
+    ///
+    /// `kind` is one of `fence_start`, `fence_complete`, `fence_timeout`,
+    /// `fence_failed`. `fence_id` is a correlation identifier so the SSE
+    /// stream can be reassembled per fence operation.
+    pub fn fleet_fence(
+        kind: impl Into<String>,
+        fence_id: impl Into<String>,
+        hosts: Vec<String>,
+        duration_ms: Option<u64>,
+        message: Option<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::FleetFence(SessionFleetFenceEvent {
+            kind: kind.into().into_bytes(),
+            fence_id: fence_id.into().into_bytes(),
+            hosts: hosts.into_iter().map(String::into_bytes).collect(),
+            duration_ms,
+            message: message.map(String::into_bytes),
+            timestamp,
+        })
+    }
+
+    /// Create a fleet per-host lifecycle event.
+    ///
+    /// `kind` is one of `host_started`, `host_progress`, `host_complete`,
+    /// `host_failed`. Optional fields are populated based on `kind`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fleet_host(
+        kind: impl Into<String>,
+        host: impl Into<String>,
+        os: impl Into<String>,
+        command: Option<String>,
+        exit_code: Option<u32>,
+        output: Option<String>,
+        stream: Option<String>,
+        message: Option<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::FleetHost(SessionFleetHostEvent {
+            kind: kind.into().into_bytes(),
+            host: host.into().into_bytes(),
+            os: os.into().into_bytes(),
+            command: command.map(String::into_bytes),
+            exit_code,
+            output: output.map(String::into_bytes),
+            stream: stream.map(String::into_bytes),
+            message: message.map(String::into_bytes),
             timestamp,
         })
     }

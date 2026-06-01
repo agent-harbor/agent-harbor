@@ -243,6 +243,7 @@ scopeguard = "1.2.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+sha2 = { workspace = true }
 shell-words = "1.1"
 sysinfo = { workspace = true }
 tempfile = { workspace = true }

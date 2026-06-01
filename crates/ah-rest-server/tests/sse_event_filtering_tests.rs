@@ -408,6 +408,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::Orchestration(_) => "Orchestration",
         SessionEvent::LlmRequest(_) => "LlmRequest",
         SessionEvent::ContextFiles(_) => "ContextFiles",
+        SessionEvent::FleetFence(_) => "FleetFence",
+        SessionEvent::FleetHost(_) => "FleetHost",
     }
 }
 

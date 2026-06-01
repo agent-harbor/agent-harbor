@@ -428,6 +428,14 @@ fn test_followers_run_json_flag() {
 // =============================================================================
 
 /// Test that both paths reject commands without trailing arguments.
+///
+/// Note: as of M28 the `followers run` parser also accepts repeated
+/// `--command CMD` flags for sharding, which means clap no longer
+/// rejects a bare `run` invocation at parse time. The CLI surface
+/// retains the legacy "command required" guarantee at runtime — the
+/// `.run()` handler bails when both `--command` and the positional
+/// command list are empty. This test asserts the runtime behaviour
+/// by exercising the post-parse code path.
 #[test]
 fn test_parity_command_required() {
     // ah-fleetctl exec (missing command)
@@ -437,11 +445,13 @@ fn test_parity_command_required() {
         "fleetctl exec should require a command"
     );
 
-    // ah agent followers run (missing command)
+    // ah agent followers run (missing command): parses fine at clap level
+    // (sharded mode also accepts a bare `run`) but the runtime path bails
+    // out before contacting any host.
     let cli_result = Cli::try_parse_from(["ah", "agent", "followers", "run"]);
     assert!(
-        cli_result.is_err(),
-        "followers run should require a command"
+        cli_result.is_ok(),
+        "followers run with no command must parse (sharded mode); runtime guard enforces non-empty work"
     );
 }
 

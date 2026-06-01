@@ -905,6 +905,25 @@ pub async fn create_task(
         "Created task with sessions"
     );
 
+    // Persist the fleet assignment onto each spawned session so that
+    // `GET /api/v1/sessions/{id}/info` can surface leader + followers.
+    // Failure to update is logged but does not fail the task creation —
+    // the fleet info is still returned in the create response.
+    if let Some(ref assignment) = fleet_assignment {
+        for sid in &session_ids {
+            if let Ok(Some(mut existing)) = state.session_store.get_session(sid).await {
+                existing.fleet_assignment = Some(assignment.clone());
+                if let Err(err) = state.session_store.update_session(sid, &existing).await {
+                    tracing::warn!(
+                        session_id = %sid,
+                        error = %err,
+                        "failed to persist fleet assignment on session"
+                    );
+                }
+            }
+        }
+    }
+
     Ok(Json(CreateTaskResponse {
         task_id: task_id.clone(),
         session_ids,

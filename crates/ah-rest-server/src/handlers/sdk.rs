@@ -313,6 +313,7 @@ pub async fn spawn_sub_session(
             now.timestamp_millis() as u64,
         )],
         observed_timeline: None,
+        fleet_assignment: None,
     };
     state
         .session_store

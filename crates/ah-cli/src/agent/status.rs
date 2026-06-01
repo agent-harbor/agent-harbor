@@ -409,6 +409,19 @@ impl AgentStatusArgs {
                     timestamp, kind, e.total_count
                 );
             }
+            SessionEvent::FleetFence(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let kind = String::from_utf8_lossy(&e.kind);
+                let id = String::from_utf8_lossy(&e.fence_id);
+                println!("[{}] FLEET_FENCE {} ({})", timestamp, kind, id);
+            }
+            SessionEvent::FleetHost(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let kind = String::from_utf8_lossy(&e.kind);
+                let host = String::from_utf8_lossy(&e.host);
+                let os = String::from_utf8_lossy(&e.os);
+                println!("[{}] FLEET_HOST {} {} ({})", timestamp, kind, host, os);
+            }
         }
     }
 }

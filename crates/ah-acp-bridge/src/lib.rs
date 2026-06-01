@@ -122,6 +122,15 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.kind),
             evt.total_count
         )),
+        ApiSessionEvent::FleetFence(evt) => agent_chunk(&format!(
+            "[fleet fence] {}",
+            bytes_to_string(&evt.kind)
+        )),
+        ApiSessionEvent::FleetHost(evt) => agent_chunk(&format!(
+            "[fleet host] {} {}",
+            bytes_to_string(&evt.host),
+            bytes_to_string(&evt.kind)
+        )),
     };
 
     SessionNotification {
@@ -1028,6 +1037,27 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "kind": bytes_to_string(&evt.kind),
             "files": bytes_to_string(&evt.files),
             "totalCount": evt.total_count,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::FleetFence(evt) => json!({
+            "type": "fleet_fence",
+            "kind": bytes_to_string(&evt.kind),
+            "fenceId": bytes_to_string(&evt.fence_id),
+            "hosts": evt.hosts.iter().map(|h| bytes_to_string(h)).collect::<Vec<_>>(),
+            "durationMs": evt.duration_ms,
+            "message": evt.message.as_ref().map(|m| bytes_to_string(m)),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::FleetHost(evt) => json!({
+            "type": "fleet_host",
+            "kind": bytes_to_string(&evt.kind),
+            "host": bytes_to_string(&evt.host),
+            "os": bytes_to_string(&evt.os),
+            "command": evt.command.as_ref().map(|c| bytes_to_string(c)),
+            "exitCode": evt.exit_code,
+            "output": evt.output.as_ref().map(|o| bytes_to_string(o)),
+            "stream": evt.stream.as_ref().map(|s| bytes_to_string(s)),
+            "message": evt.message.as_ref().map(|m| bytes_to_string(m)),
             "timestamp": evt.timestamp,
         }),
     }
