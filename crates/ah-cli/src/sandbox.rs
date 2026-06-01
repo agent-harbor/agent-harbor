@@ -764,6 +764,40 @@ impl SandboxRunArgs {
             }
         }
 
+        // Propagate the snapshot provider and daemon socket as env vars so the
+        // inner `ah agent fs snapshot` can pick them up without reading the
+        // /run/ah/sandbox-context init-file. The init-file path is the canonical
+        // mechanism, but it's invisible to the agentfs-interpose shim:
+        // /run is owned by host root and the shim's daemon (which lives outside
+        // the sandbox's mount namespace) doesn't see the sandbox's /run tmpfs.
+        // So a `cat /run/ah/sandbox-context` from inside the sandbox falls into
+        // the shim's daemon-routed open path and returns ENOENT, while
+        // `ls /run/ah/sandbox-context` (which the shim handles separately) sees
+        // it just fine. The env var fallback in `agent/fs.rs::snapshot` avoids
+        // the whole problem.
+        if provider_kind != SnapshotProviderKind::Disable {
+            let provider_str = match provider_kind {
+                SnapshotProviderKind::Git => "git",
+                SnapshotProviderKind::Zfs => "zfs",
+                SnapshotProviderKind::Btrfs => "btrfs",
+                SnapshotProviderKind::AgentFs => "agentfs",
+                _ => "auto",
+            };
+            env_vars.retain(|(k, _)| k != "AH_SNAPSHOT_PROVIDER");
+            env_vars.push(("AH_SNAPSHOT_PROVIDER".to_string(), provider_str.to_string()));
+            env_vars.retain(|(k, _)| k != "AH_SNAPSHOT_CLEANUP_TOKEN");
+            env_vars.push((
+                "AH_SNAPSHOT_CLEANUP_TOKEN".to_string(),
+                cleanup_token.clone(),
+            ));
+        }
+        if let Ok(socket) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
+            if !socket.is_empty() {
+                env_vars.retain(|(k, _)| k != "AH_FS_SNAPSHOTS_DAEMON_SOCKET");
+                env_vars.push(("AH_FS_SNAPSHOTS_DAEMON_SOCKET".to_string(), socket));
+            }
+        }
+
         // When using agentfs-interpose, inject the interpose shim into the
         // child process via LD_PRELOAD (Linux) or DYLD_INSERT_LIBRARIES (macOS)
         // so all file I/O is intercepted through the AgentFS overlay.

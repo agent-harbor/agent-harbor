@@ -421,7 +421,10 @@ impl AgentFsCommands {
             // Check AH_SNAPSHOT_PROVIDER env var for explicit provider selection.
             // This is used by integration tests and the composable branch-agent
             // workflow to override auto-detection (which may select AgentFS/FSKit
-            // over Git on macOS).
+            // over Git on macOS). It is also the in-sandbox fallback for the
+            // agentfs-interpose backend: /run/ah/sandbox-context lands on the
+            // sandbox-side tmpfs which is invisible behind the shim's daemon
+            // (the daemon's mount namespace doesn't include the sandbox's /run).
             if let Ok(provider_str) = std::env::var("AH_SNAPSHOT_PROVIDER") {
                 request.provider = match provider_str.to_lowercase().as_str() {
                     "git" => ah_fs_snapshots::SnapshotProviderKind::Git,
@@ -432,7 +435,15 @@ impl AgentFsCommands {
                     _ => ah_fs_snapshots::SnapshotProviderKind::Auto,
                 };
             }
-            request.cleanup_token = Some(format!("test:inplace:{}", repo_path.display()));
+            // The sandbox launcher exports AH_SNAPSHOT_CLEANUP_TOKEN with the
+            // workspace token it registered against the provider. Without it
+            // the AgentFS provider rejects the snapshot request with
+            // "Unknown workspace cleanup token". Falling back to "test:inplace:…"
+            // only works for providers that auto-detect the workspace path.
+            request.cleanup_token = std::env::var("AH_SNAPSHOT_CLEANUP_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some(format!("test:inplace:{}", repo_path.display())));
         }
 
         if let Some(socket) = opts.recorder_socket {
