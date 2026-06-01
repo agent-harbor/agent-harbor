@@ -2207,6 +2207,44 @@ impl AgentFsDaemon {
             .collect())
     }
 
+    /// Create a branch whose upper-VFS root has no children — every
+    /// read falls through to `lower_root`, writes accumulate in the new
+    /// branch's own upper. The "from" field on the protocol-level
+    /// BranchCreateRequest is empty for this code path.
+    ///
+    /// Used by interpose-mode workspace preparation to guarantee that a
+    /// new sandbox session doesn't inherit ghost upper-VFS entries from
+    /// a previously-polluted default branch (writes from processes that
+    /// weren't branch-bound leak to BranchId::DEFAULT).
+    pub fn handle_branch_create_blank(
+        &mut self,
+        name: Option<String>,
+        session_id: &str,
+    ) -> Result<ProtoBranchInfo, String> {
+        let name_bytes = name.as_ref().map(|s| s.as_bytes().to_vec());
+
+        let branch_id = self
+            .core
+            .lock()
+            .unwrap()
+            .branch_create_blank(name.as_deref())
+            .map_err(|e| format!("branch_create_blank failed: {:?}", e))?;
+
+        debug!(
+            component = COMPONENT,
+            session_id = %session_id,
+            operation = "branch_create_blank",
+            branch_id = %branch_id,
+            "blank branch created"
+        );
+
+        Ok(ProtoBranchInfo {
+            id: branch_id_to_vec(branch_id),
+            name: name_bytes,
+            parent: Vec::new(),
+        })
+    }
+
     pub fn handle_branch_create(
         &mut self,
         snapshot_id: SnapshotId,
@@ -4308,15 +4346,6 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                 }
                             }
                             Request::BranchCreate((_version, branch_req)) => {
-                                let snapshot_id = match parse_snapshot_id_bytes(&branch_req.from) {
-                                    Ok(id) => id,
-                                    Err(err) => {
-                                        let response = Response::error(err, Some(22));
-                                        send_response(&mut stream, &response);
-                                        break 'dispatch;
-                                    }
-                                };
-
                                 let name = match branch_req.name {
                                     Some(name_bytes) => match decode_string(&name_bytes) {
                                         Ok(s) => Some(s),
@@ -4332,11 +4361,37 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                     None => None,
                                 };
 
-                                match daemon.lock().unwrap().handle_branch_create(
-                                    snapshot_id,
-                                    name,
-                                    "unused-session",
-                                ) {
+                                // Empty `from` is the protocol's "blank
+                                // branch" sentinel: the daemon allocates a
+                                // fresh empty upper-VFS root and uses
+                                // overlay's lower-only fallback for reads.
+                                // This is the right primitive for an
+                                // interpose-mode workspace prep that must
+                                // not inherit ghost nodes from a
+                                // previously-polluted default branch.
+                                let result = if branch_req.from.is_empty() {
+                                    daemon
+                                        .lock()
+                                        .unwrap()
+                                        .handle_branch_create_blank(name, "unused-session")
+                                } else {
+                                    let snapshot_id =
+                                        match parse_snapshot_id_bytes(&branch_req.from) {
+                                            Ok(id) => id,
+                                            Err(err) => {
+                                                let response = Response::error(err, Some(22));
+                                                send_response(&mut stream, &response);
+                                                break 'dispatch;
+                                            }
+                                        };
+                                    daemon.lock().unwrap().handle_branch_create(
+                                        snapshot_id,
+                                        name,
+                                        "unused-session",
+                                    )
+                                };
+
+                                match result {
                                     Ok(branch_info) => {
                                         let response = Response::branch_create(branch_info);
                                         send_response(&mut stream, &response);
@@ -4346,7 +4401,7 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                             component = COMPONENT,
                                             operation = "branch_create",
                                             error = %err,
-                                            snapshot_id = %snapshot_id,
+                                            from_empty = branch_req.from.is_empty(),
                                             "branch_create failed"
                                         );
                                         let response = Response::error(err, Some(5));

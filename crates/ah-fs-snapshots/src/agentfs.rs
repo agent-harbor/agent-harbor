@@ -2056,12 +2056,19 @@ impl AgentFsProvider {
             harness.workspace_path().map_err(|e| Error::provider(e.to_string()))?;
         let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
 
-        // Create an initial snapshot (base) and a dedicated branch for this workspace.
-        let base_snapshot =
-            client.snapshot_create(None, None).map_err(|e| Error::provider(e.to_string()))?;
+        // Create a blank branch (empty upper-VFS root, reads fall through
+        // to lower_root). This is the right primitive for interpose-mode
+        // session prep: snapshotting the default branch and cloning from
+        // that would import any ghost entries that prior sessions wrote
+        // into the default (e.g. when their child processes weren't
+        // branch-bound and writes leaked to BranchId::DEFAULT). The
+        // canonical bench-nim symptom: `cd csources_v3` failing with
+        // ENOENT after a fresh `git clean -ffdx`, because the new
+        // branch saw a stale upper-VFS entry for csources_v3/.git from
+        // a prior run even though the host workspace was empty.
         let branch_name = generate_unique_id();
         let branch = client
-            .branch_create(&base_snapshot.id, Some(branch_name.clone()))
+            .branch_create_blank(Some(branch_name.clone()))
             .map_err(|e| Error::provider(e.to_string()))?;
 
         // Note: Process binding should happen when the actual process is spawned,
@@ -2075,7 +2082,7 @@ impl AgentFsProvider {
             workspace_path: workspace_path.clone(),
             source_repo: repo.to_path_buf(),
             branch_id: branch.id.clone(),
-            current_snapshot: Mutex::new(Some(base_snapshot.id.clone())),
+            current_snapshot: Mutex::new(None),
             mode: requested_mode,
             readonly_exports: Vec::new(),
         };

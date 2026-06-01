@@ -540,6 +540,31 @@ impl AgentFsClient {
         }
     }
 
+    /// Create a branch with a fresh empty upper-VFS root.
+    ///
+    /// Unlike `branch_create`, this does not clone any state from an
+    /// existing snapshot. Reads from the new branch fall through to the
+    /// overlay's `lower_root`; writes accumulate in the branch's own
+    /// upper. This is the right primitive for interpose-mode workspace
+    /// preparation — it guarantees the new session can't inherit ghost
+    /// upper-VFS entries from a previously-polluted default branch.
+    pub fn branch_create_blank(&mut self, name: Option<String>) -> Result<BranchRecord> {
+        let response = self.send_request(Request::branch_create(String::new(), name))?;
+        match response {
+            Response::BranchCreate(BranchCreateResponse { branch }) => {
+                Ok(BranchRecord::from_proto(branch))
+            }
+            Response::Error(err) => Err(anyhow!(
+                "AgentFS branch_create_blank failed: {}",
+                String::from_utf8_lossy(&err.error)
+            )),
+            other => Err(anyhow!(
+                "unexpected response for branch_create_blank: {:?}",
+                other
+            )),
+        }
+    }
+
     /// List branches from the daemon.
     pub fn branch_list(&mut self) -> Result<Vec<BranchRecord>> {
         let response = self.send_request(Request::branch_list())?;

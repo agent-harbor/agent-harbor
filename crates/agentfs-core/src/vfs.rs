@@ -3474,6 +3474,69 @@ impl FsCore {
         Ok(branch_id)
     }
 
+    /// Create a branch with a fresh empty upper-VFS root.
+    ///
+    /// Unlike `branch_create_from_snapshot` (which clones the snapshot's
+    /// directory tree, including any ghost entries that prior sessions
+    /// wrote into the source branch), this creates a branch whose upper
+    /// has no children at all. In overlay mode every read falls through
+    /// to `lower_root`; writes accumulate in this branch's own upper.
+    ///
+    /// This is the right primitive for "give me a fresh session view of
+    /// the workspace" — interpose-mode sandboxes use it so they don't
+    /// inherit accumulated upper-VFS state from prior sessions that
+    /// wrote to the default branch (e.g., when their processes weren't
+    /// branch-bound and writes leaked to BranchId::DEFAULT).
+    pub fn branch_create_blank(&self, name: Option<&str>) -> FsResult<BranchId> {
+        let root_node_id = self.allocate_node_id();
+        let (now_sec, now_nsec) = Self::current_time_components();
+        let root_node = Node {
+            id: root_node_id,
+            kind: NodeKind::Directory {
+                children: HashMap::new(),
+            },
+            times: FileTimes {
+                atime: now_sec,
+                atime_nsec: now_nsec,
+                mtime: now_sec,
+                mtime_nsec: now_nsec,
+                ctime: now_sec,
+                ctime_nsec: now_nsec,
+                birthtime: now_sec,
+                birthtime_nsec: now_nsec,
+            },
+            mode: 0o755,
+            uid: self.config.security.default_uid,
+            gid: self.config.security.default_gid,
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 2,
+        };
+        self.nodes.lock().unwrap().insert(root_node_id, root_node);
+
+        let branch_id = BranchId::new();
+        let branch = Branch {
+            id: branch_id,
+            root_id: root_node_id,
+            parent_snapshot: None,
+            name: name.map(|s| s.to_string()),
+            materialization_mode: self.config.overlay.materialization,
+            sealed_from_lower: false,
+            whiteouts: HashSet::new(),
+        };
+        self.branches.lock().unwrap().insert(branch_id, branch);
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::BranchCreated {
+            id: branch_id,
+            name: name.map(|s| s.to_string()),
+        });
+
+        Ok(branch_id)
+    }
+
     pub fn branch_create_from_current(&self, name: Option<&str>) -> FsResult<BranchId> {
         let current_branch = self.branch_for_process(&PID::new(Self::current_process_id()));
         let branches = self.branches.lock().unwrap();
