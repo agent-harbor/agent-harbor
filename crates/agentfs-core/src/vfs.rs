@@ -5425,6 +5425,66 @@ impl FsCore {
                                 // Materialise the parent from lower via
                                 // `register_fd_copyup_node` (which recurses up the
                                 // chain) and retry.
+                                //
+                                // Belt and braces: if the parent doesn't exist on the
+                                // host workspace either (genuinely new path like git's
+                                // `.git/logs/HEAD` whose `.git/logs/` was never
+                                // explicitly mkdir'd), eagerly create the parent chain
+                                // on workspace lower_dir so the subsequent
+                                // lower_fs.stat probe finds it. This is symmetric with
+                                // the fd_open create branch lower-dir writethrough
+                                // that lands the file itself on workspace, and matches
+                                // POSIX `open(O_CREAT)` semantics for callers who
+                                // expect parent-dir materialization (git's
+                                // `safe_create_leading_directories` callers often
+                                // skip the explicit mkdir step assuming the file open
+                                // will fail loudly otherwise).
+                                //
+                                // Chown each newly-created parent component to the
+                                // caller's uid — std::fs::create_dir_all leaves the
+                                // new dirs owned by the daemon (root) which then
+                                // fails the daemon's own `O_CREAT in parent
+                                // directory` permission check when the caller is
+                                // a non-root sandboxed user.
+                                if let Some(lower_root) = self.config.overlay.lower_root.as_ref() {
+                                    let (uid, gid) = self
+                                        .user_for_process(&pid_struct)
+                                        .map(|u| (u.uid, u.gid))
+                                        .unwrap_or((
+                                            self.config.security.default_uid,
+                                            self.config.security.default_gid,
+                                        ));
+                                    let chown_path = |p: &Path| {
+                                        if let Ok(c) =
+                                            std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
+                                        {
+                                            unsafe {
+                                                libc::chown(
+                                                    c.as_ptr(),
+                                                    uid as libc::uid_t,
+                                                    gid as libc::gid_t,
+                                                );
+                                            }
+                                        }
+                                    };
+                                    // Walk down from lower_root, creating any
+                                    // missing component and chown'ing it.
+                                    if let Ok(rel) = parent_host_path.strip_prefix(lower_root) {
+                                        let mut cur = lower_root.to_path_buf();
+                                        for comp in rel.components() {
+                                            cur.push(comp);
+                                            if !cur.exists() && std::fs::create_dir(&cur).is_ok() {
+                                                chown_path(&cur);
+                                            }
+                                        }
+                                    } else {
+                                        // Path not under lower_root — fall back to
+                                        // std::fs::create_dir_all without chown.
+                                        let _ = std::fs::create_dir_all(parent_host_path);
+                                    }
+                                } else {
+                                    let _ = std::fs::create_dir_all(parent_host_path);
+                                }
                                 let parent_node_id = match self
                                     .resolve_path(&pid_struct, parent_host_path)
                                 {
@@ -5652,6 +5712,30 @@ impl FsCore {
                                             path,
                                             std::fs::Permissions::from_mode(create_mode & 0o7777),
                                         );
+                                    }
+
+                                    // Chown the on-disk file to the caller's
+                                    // identity. The daemon runs as root, so
+                                    // an unqualified create yields a
+                                    // root-owned file that sandboxed processes
+                                    // (running as the host user) can't write
+                                    // to. git's append-style updates (e.g.
+                                    // `.git/logs/HEAD`, `.git/index`) open
+                                    // with O_APPEND|O_WRONLY and the very
+                                    // first `write()` returns EACCES against
+                                    // a root-owned 0644 file. Idempotent —
+                                    // chown to (uid, uid) when the daemon
+                                    // and caller are the same UID is a no-op.
+                                    if let Ok(c_path) =
+                                        std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+                                    {
+                                        unsafe {
+                                            libc::chown(
+                                                c_path.as_ptr(),
+                                                file_uid as libc::uid_t,
+                                                file_gid as libc::gid_t,
+                                            );
+                                        }
                                     }
 
                                     // Clear any whiteout so the new file is visible
