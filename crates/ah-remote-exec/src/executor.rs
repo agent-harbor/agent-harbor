@@ -27,9 +27,69 @@
 //! ```
 
 use crate::error::Result;
+use crate::events::RemoteExecEvent;
 use async_trait::async_trait;
 use std::path::Path;
 use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// Per-call execution options for `RemoteExecutor::exec_with_options`.
+///
+/// Captures the two extensions M22 layers on top of the legacy
+/// `exec(cmd, timeout)` surface:
+///
+///   1. **Per-call timeout granularity**: `timeout` always overrides
+///      any global `SshConfig::command_timeout`, so callers can run
+///      a long-haul build with a 30-minute budget alongside a 2-second
+///      `is_alive`-style ping on the same executor instance without
+///      reconfiguring the executor.
+///   2. **Structured progress events**: an optional
+///      `tokio::sync::mpsc::Sender<RemoteExecEvent>` channel that
+///      receives connection-lifecycle + per-line stdio events as the
+///      command runs. See [`crate::events::RemoteExecEvent`] for the
+///      event grammar.
+///
+/// Construct via `ExecOptions::new(timeout)` then chain
+/// `.with_events(tx)` to attach the channel.
+#[derive(Clone)]
+pub struct ExecOptions {
+    /// Per-call timeout. Overrides any global default in
+    /// `SshConfig::command_timeout`.
+    pub timeout: Duration,
+
+    /// Optional channel for `RemoteExecEvent` progress reports. If
+    /// `None`, the call is fire-and-forget like the legacy `exec()`.
+    pub event_tx: Option<mpsc::Sender<RemoteExecEvent>>,
+}
+
+impl ExecOptions {
+    /// Construct with a per-call timeout. No event channel attached.
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            event_tx: None,
+        }
+    }
+
+    /// Attach an event channel. Subsequent `exec_with_options` calls
+    /// using this struct will emit `RemoteExecEvent`s on `tx`
+    /// best-effort (full channel = drop, closed channel = drop, no
+    /// blocking on either path — observability MUST NOT alter command
+    /// timing).
+    pub fn with_events(mut self, tx: mpsc::Sender<RemoteExecEvent>) -> Self {
+        self.event_tx = Some(tx);
+        self
+    }
+}
+
+impl std::fmt::Debug for ExecOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecOptions")
+            .field("timeout", &self.timeout)
+            .field("event_tx_attached", &self.event_tx.is_some())
+            .finish()
+    }
+}
 
 /// Output of a remote command execution.
 ///
@@ -194,6 +254,32 @@ pub trait RemoteExecutor: Send + Sync {
     /// println!("Output: {}", output.stdout);
     /// ```
     async fn exec(&self, command: &str, timeout: Duration) -> Result<ExecOutput>;
+
+    /// Execute with structured progress events + per-call options.
+    ///
+    /// This is the M22 superset of [`exec`]. The default impl simply
+    /// forwards to `exec(command, opts.timeout)` and ignores any
+    /// attached event channel (so legacy implementations like
+    /// `MockRemoteExecutor` keep working unchanged). The real
+    /// [`SshRemoteExecutor`](crate::SshRemoteExecutor) overrides this
+    /// to stream `RemoteExecEvent`s through `opts.event_tx`.
+    ///
+    /// # When to use
+    ///
+    /// - Use `exec()` when you don't need progress reporting and the
+    ///   global `SshConfig::command_timeout` is the right deadline.
+    /// - Use `exec_with_options()` when you need any of: a per-call
+    ///   timeout that differs from the executor's default, progress
+    ///   events for a UI / log streamer, or future per-call
+    ///   extensions (retry overrides, environment injection, etc.)
+    ///   that will be added to `ExecOptions` in a backward-compatible
+    ///   way.
+    async fn exec_with_options(&self, command: &str, opts: ExecOptions) -> Result<ExecOutput> {
+        // Default impl: drop the event channel and call the legacy
+        // path. SshRemoteExecutor overrides to actually emit events.
+        let _ = opts.event_tx;
+        self.exec(command, opts.timeout).await
+    }
 
     /// Copy a file from the local machine to the remote host.
     ///

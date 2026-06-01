@@ -28,7 +28,8 @@
 use crate::config::{AuthMethod, RemoteHost, SshConfig};
 use crate::control_master::{ControlMaster, control_path_options};
 use crate::error::{RemoteExecError, Result, is_transient_ssh_error};
-use crate::executor::{ExecOutput, RemoteExecutor};
+use crate::events::{emit, RemoteExecEvent};
+use crate::executor::{ExecOptions, ExecOutput, RemoteExecutor};
 use ah_domain_types::OperatingSystem;
 use async_trait::async_trait;
 use std::ffi::OsString;
@@ -36,8 +37,9 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info};
 
@@ -344,6 +346,23 @@ impl SshRemoteExecutor {
         command: &str,
         timeout_duration: Duration,
     ) -> Result<ExecOutput> {
+        self.exec_with_retry_and_events(command, timeout_duration, &None).await
+    }
+
+    /// Retry-aware exec that also streams progress events. When
+    /// `event_tx` is `None` this falls back to the legacy
+    /// non-streaming path (a single `Command::output` await per
+    /// attempt) which is slightly cheaper since it avoids the
+    /// per-stream tokio spawn. When `event_tx` is `Some`, every
+    /// attempt goes through `exec_once_with_events` so the caller
+    /// sees the full `ConnectStart` → `CommandEnd` event sequence
+    /// once per retry.
+    async fn exec_with_retry_and_events(
+        &self,
+        command: &str,
+        timeout_duration: Duration,
+        event_tx: &Option<mpsc::Sender<RemoteExecEvent>>,
+    ) -> Result<ExecOutput> {
         let deadline = Instant::now() + timeout_duration;
         let mut attempt = 0;
         let max_attempts = self.config.retry.max_attempts;
@@ -356,7 +375,11 @@ impl SshRemoteExecutor {
                 return Err(RemoteExecError::CommandTimeout(timeout_duration));
             }
 
-            let result = self.exec_once(command, remaining).await;
+            let result = if event_tx.is_some() {
+                self.exec_once_with_events(command, remaining, event_tx).await
+            } else {
+                self.exec_once(command, remaining).await
+            };
 
             match result {
                 Ok(output) => return Ok(output),
@@ -378,6 +401,166 @@ impl SshRemoteExecutor {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Execute a command once, streaming stdout/stderr line by line
+    /// to the given event channel as `CommandStdout` / `CommandStderr`
+    /// events. This is the engine behind `exec_with_options` when an
+    /// event channel is attached; legacy `exec_once` (below) is the
+    /// fast path when no events are needed (single `Command::output`
+    /// await, no per-line tokio task spawn).
+    ///
+    /// Lifecycle: emits `ConnectStart` + `ConnectOk` on the FIRST call
+    /// (or on every call when ControlMaster is disabled);
+    /// `CommandStart` then per-line `CommandStdout`/`CommandStderr`;
+    /// finally `CommandEnd { exit_code, duration_ms }`.
+    async fn exec_once_with_events(
+        &self,
+        command: &str,
+        timeout_duration: Duration,
+        event_tx: &Option<mpsc::Sender<RemoteExecEvent>>,
+    ) -> Result<ExecOutput> {
+        let start = Instant::now();
+
+        let wrapped_command = self.wrap_command_for_os(command);
+
+        // Connection-lifecycle events: ConnectStart fires unconditionally
+        // (the SSH process always handshakes, even when ControlMaster
+        // multiplexes — the multiplex check is logged inside ConnectOk).
+        emit(
+            event_tx,
+            RemoteExecEvent::ConnectStart {
+                host: self.host.host.clone(),
+                port: self.host.port,
+                username: self.host.username.clone(),
+            },
+        );
+
+        // Are we riding the ControlMaster? We probe before building the
+        // command so the event reflects what actually happened.
+        let control_master_active = if let Some(cm) = &self.control_master {
+            let g = cm.lock().await;
+            g.is_active()
+        } else {
+            false
+        };
+
+        emit(
+            event_tx,
+            RemoteExecEvent::ConnectOk {
+                host: self.host.host.clone(),
+                control_master: control_master_active,
+            },
+        );
+
+        let mut cmd = self.build_ssh_command().await;
+        cmd.arg(&wrapped_command);
+
+        emit(
+            event_tx,
+            RemoteExecEvent::CommandStart {
+                command: command.to_string(),
+            },
+        );
+
+        debug!(
+            "exec_with_options on {}: {} (wrapped: {})",
+            self.host.host, command, wrapped_command
+        );
+
+        let mut child =
+            cmd.spawn()
+                .map_err(|e| RemoteExecError::ConnectionFailed {
+                    host: self.host.host.clone(),
+                    message: format!("Failed to spawn SSH command: {}", e),
+                })?;
+
+        // Take stdio handles so we can stream line-by-line.
+        let stdout = child.stdout.take().expect("stdout was piped in build_base_command");
+        let stderr = child.stderr.take().expect("stderr was piped in build_base_command");
+
+        // Spawn line-streaming tasks for each stream. Both tasks also
+        // accumulate the full text so we can return it in ExecOutput
+        // alongside the per-line events (callers may want both
+        // streaming + the final string).
+        let stdout_tx = event_tx.clone();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                emit(
+                    &stdout_tx,
+                    RemoteExecEvent::CommandStdout { line: line.clone() },
+                );
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+            buf
+        });
+
+        let stderr_tx = event_tx.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                emit(
+                    &stderr_tx,
+                    RemoteExecEvent::CommandStderr { line: line.clone() },
+                );
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+            buf
+        });
+
+        // Wait for the child with the per-call timeout. On timeout we
+        // kill the child so its file descriptors close, which lets the
+        // line tasks exit cleanly.
+        let status = match timeout(timeout_duration, child.wait()).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                let _ = child.kill().await;
+                return Err(RemoteExecError::ConnectionFailed {
+                    host: self.host.host.clone(),
+                    message: format!("Failed to wait for SSH command: {}", e),
+                });
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                // Drain the line tasks so they don't leak.
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+                emit(
+                    event_tx,
+                    RemoteExecEvent::command_end(-1, start.elapsed()),
+                );
+                return Err(RemoteExecError::CommandTimeout(timeout_duration));
+            }
+        };
+
+        // Drain the line tasks; they're guaranteed to finish soon now
+        // that the child has exited (file descriptors closed).
+        let stdout_text = stdout_task.await.unwrap_or_default();
+        let stderr_text = stderr_task.await.unwrap_or_default();
+
+        let exit_code = status.code().unwrap_or(-1);
+        let duration = start.elapsed();
+
+        // SSH-level transient errors get retried at the layer above
+        // (exec_with_retry); for now we just classify so callers can
+        // observe the transient flag in events if they extend the enum.
+        if exit_code == 255 && is_transient_ssh_error(&stderr_text) {
+            emit(event_tx, RemoteExecEvent::command_end(exit_code, duration));
+            return Err(RemoteExecError::transient(
+                1,
+                self.config.retry.max_attempts,
+                stderr_text,
+            ));
+        }
+
+        emit(event_tx, RemoteExecEvent::command_end(exit_code, duration));
+
+        Ok(ExecOutput::new(exit_code, stdout_text, stderr_text, duration))
     }
 
     /// Execute a command once without retry.
@@ -479,6 +662,18 @@ impl RemoteExecutor for SshRemoteExecutor {
         );
 
         self.exec_with_retry(command, timeout_duration).await
+    }
+
+    async fn exec_with_options(&self, command: &str, opts: ExecOptions) -> Result<ExecOutput> {
+        info!(
+            "Executing command on {} (with options): {}",
+            self.host.full_connection_string(),
+            command
+        );
+        // The retry+events helper takes the channel by reference so
+        // events can fire on every retry attempt without re-cloning
+        // the Sender.
+        self.exec_with_retry_and_events(command, opts.timeout, &opts.event_tx).await
     }
 
     async fn copy_to(&self, local: &Path, remote: &str) -> Result<()> {
