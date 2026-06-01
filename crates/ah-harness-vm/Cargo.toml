@@ -28,6 +28,13 @@ tokio = { workspace = true, features = ["process", "time", "net", "io-util"] }
 
 # Logging and tracing
 tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Test-isolation binary (`ah-harness-vm-test`) — entry point for the
+# M36 `just test-in-vm` Justfile target.
+[[bin]]
+name = "ah-harness-vm-test"
+path = "src/bin/ah-harness-vm-test.rs"
 
 [dev-dependencies]
 ah-domain-types.workspace = true
