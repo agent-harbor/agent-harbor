@@ -129,10 +129,18 @@
 
 #[cfg(not(windows))]
 pub mod darwin;
+pub mod test_isolation;
 pub mod windows;
 
 // Re-export EnrollmentRecord for convenience in tests
 pub use ah_followerd::EnrollmentRecord;
+
+// Re-export the test-isolation surface for the `ah-harness-vm` binary
+// + downstream `just test-in-vm` consumers (M35 + M36).
+pub use test_isolation::{
+    HostFsExposure, ResourceCaps, TestIsolationConfig, TestIsolationError, TestIsolationOutcome,
+    TestIsolationPlan, TestIsolationStage, TestRunSummary, VmLifecycleHooks,
+};
 
 use anyhow::{Context, Result};
 use std::net::TcpListener;
