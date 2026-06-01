@@ -211,6 +211,71 @@ See [Cloud Coding CLI Documentation](./docs/Cloud-Coding-CLI.md) for complete gu
 
 ---
 
+## Running tests
+
+> [!WARNING]
+> **`just test-all` on the host can hang macOS developer machines.** The
+> Agent Harbor workspace-wide test suite stresses the host with heavy
+> parallel cargo builds, FUSE-heavy AgentFS tests, and electron-app
+> end-to-end load — together that has been observed to lock up Apple
+> Silicon hosts under current conditions. Do not run `just test-all`
+> (or any equivalent workspace-wide `cargo nextest run --workspace`)
+> directly on the host. Use **`just test-in-vm`** instead, which is
+> the only supported way to run the heavy suite on a developer
+> workstation.
+
+The recommended path:
+
+```bash
+# Run the full heavy suite inside a NixOS aarch64 guest VM. JUnit XML
+# lands at target/nextest/test-in-vm/junit.xml — same shape as a local
+# nextest run, so `just test-results` and CI consumers work unchanged.
+just test-in-vm
+
+# Or scope to a single crate. Same isolation, fast feedback.
+just test-in-vm agentfs
+just test-in-vm electron-app
+
+# Validate the test-isolation plan without spawning any backend.
+just test-in-vm-dry-run agentfs
+```
+
+How it works:
+
+1. The `just test-in-vm` recipe wraps the `ah-harness-vm-test` binary,
+   which implements the M35 test-isolation harness: clone the M34
+   NixOS guest image → boot it → Mutagen-sync your working copy into
+   the guest → exec `cargo nextest run` inside the guest → pull the
+   JUnit XML back to the host → tear the guest down.
+2. The harness refuses to proceed if the host's filesystem would be
+   mounted writable in the guest. This is the campaign-central safety
+   contract — see `crates/ah-harness-vm/src/test_isolation.rs`.
+3. The harness respects the M34 resource caps (8 vCPU / 16 GiB RAM /
+   100 GiB disk by default) and the M37 per-host-class tightenings;
+   see `specs/Public/AH-Test-Resource-Profile.md` for the per-host
+   knobs.
+4. When the M34 guest image isn't realised on the host yet, the
+   binary defaults to a mock backend that exercises the orchestrator
+   end-to-end without standing up a real VM (useful for working on
+   the harness wiring itself; not useful for actually testing the AH
+   suite). The chosen backend is printed at the start of the run.
+
+For finer-grained iteration on a single crate that you've already
+proven safe on the host (e.g. a small library crate with no FUSE /
+heavy parallel cargo behaviour), `just test-rust-package <name>` runs
+directly on the host inside the Nix devshell — that's the right tool
+for unit-level work. For anything workspace-wide or involving AgentFS,
+electron, the sandbox helpers, or the loop driver, stay in
+`just test-in-vm`.
+
+`just test-all` is preserved for CI runners that already isolate the
+test invocation in their own container/VM/sandbox; on a developer
+machine it prints a five-second warning before invoking
+`just test-rust`. Set `AH_TEST_ALL_ACK=1` in CI environments to skip
+the prompt.
+
+---
+
 ## Documentation
 
 - **[User Documentation](https://blocksense.network/agent-harbor)**: Comprehensive guides on every feature of Agent Harbor.

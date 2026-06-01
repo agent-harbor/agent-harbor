@@ -1,9 +1,32 @@
 # Testing your changes
 
-- You can execute the Rust test suite with `just test-rust`.
-- You can lint the codebase with `just lint-rust`.
-  Don't disable lints just to make the linter happy. ALWAYS try to fix the code first.
-- Once tests and lints pass, run `prek run` to catch any remaining issues before handing off the task.
+> [!CAUTION]
+> **NEVER run `just test-all` on the host.** Workspace-wide AH test
+> invocations are known to lock up macOS developer machines (heavy
+> parallel cargo + FUSE-heavy AgentFS tests + electron e2e load).
+> Implementation agents must use **`just test-in-vm`** to exercise the
+> heavy suite — this runs the tests inside a NixOS aarch64 guest VM
+> via the M35 test-isolation harness and pulls the JUnit XML back to
+> the host at `target/nextest/test-in-vm/junit.xml`.
+>
+> The same applies to any equivalent invocation that triggers a full
+> workspace `cargo nextest run --workspace`. If you find yourself
+> tempted to run the whole suite "to be safe," that's exactly the
+> moment to use `just test-in-vm` instead.
+
+- For the heavy / workspace-wide suite: **`just test-in-vm`** (full
+  suite) or **`just test-in-vm <crate>`** (one crate, e.g.
+  `just test-in-vm agentfs`). This is the ONLY safe way to run the
+  full suite on a developer machine.
+- For a single small library crate you've already proven safe on the
+  host: `just test-rust-package <name>` runs on the host inside the
+  Nix devshell.
+- For a single test by name (inside the host-safe surface):
+  `just test-rust-single test_name`.
+- Lint the codebase with `just lint-rust`. Don't disable lints just to
+  make the linter happy. ALWAYS try to fix the code first.
+- Once tests and lints pass, run `prek run` to catch any remaining
+  issues before handing off the task.
 
 ## 🧪 Testing Tips
 
@@ -12,7 +35,7 @@ tests firsts, one by one:
 
 `just test-rust-single test_name`
 
-ALWAYS use the `just test-*` targets which are configured to run the tests in the correct nix dev shell with proper timeouts.
+ALWAYS use the `just test-*` targets which are configured to run the tests in the correct nix dev shell with proper timeouts. For anything workspace-wide use `just test-in-vm` — never `just test-all` on the host.
 
 After test failures, use `just test-results-output <test_name>` to retrieve captured failure output from the JUnit XML report. Run `just test-results` for a summary, or `just test-results-failures` for all failure logs at once.
 
