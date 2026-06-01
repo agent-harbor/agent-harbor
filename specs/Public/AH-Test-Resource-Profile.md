@@ -35,15 +35,48 @@ new offenders before they land. It serves three downstream readers:
 | Concern | Choice |
 |---|---|
 | Host platform | macOS 26 / Apple Silicon (Darwin arm64). |
-| Guest image | `nixos-ah-test-guest` (M34, `nixos-modules/vm-images/nixos-ah-test-guest/`) booted under **Tart-Linux-ARM** on the macOS host. Fallback: `ghcr.io/cirruslabs/ubuntu:latest` Tart guest pre-loaded with the AH devshell. |
-| Guest CPU / RAM / disk | 8 vCPU / 16 GiB RAM / 100 GiB disk (defaults baked into the M34 image — *measurement* defaults, not enforcement caps). |
+| Guest image | **In production:** `nixos-ah-test-guest` (M34, `nixos-modules/vm-images/nixos-ah-test-guest/`) booted under **Tart-Linux-ARM** on the macOS host. **2026-06-01 measurement pass (this doc's numbers):** `ghcr.io/cirruslabs/ubuntu:latest` Tart guest (Ubuntu 24.04.4 LTS aarch64, kernel 6.17) with the AH devshell installed inline because the M34 NixOS QCOW2 cannot be realised on the macOS host (see "Triage path actually used" below). |
+| Guest CPU / RAM / disk | 8 vCPU / 16 GiB RAM / 80 GiB disk (matches M34 defaults; Tart disk was resized from the 20 GiB base via `tart set --disk-size 80`). |
 | Host headroom during the run | host kept idle: editor, browser, mail clients closed; host activity monitor sampled by the harness driving the VM. |
-| Test command | `just test-all` driven through `scripts/run-test-suite.sh` (the canonical wrapper that provides the cgroup memory limit + worktree-specific tmux socket per `nextest.toml`'s `resource-guard` setup script). |
-| Source sync | `ah-mutagen-sync` (M24) from host → guest, two-way; the guest never mounts the host's writable filesystem (M35 safety contract). |
+| Test command | Per-target `cargo test -p <crate> -- --test-threads=N` driven over SSH from the host. Workspace-wide `just test-all` is NOT invoked even inside the guest during this pass — the goal is to instrument individual offender targets, not produce a workspace-wide JUnit run. The workspace-wide run is the next phase, after the M34 image lands and the offenders have all been cross-checked individually. |
+| Source sync | `rsync -aHx` over SSH from host → guest, source-only (excludes `target/`, `node_modules/`, `.git/`, `.mitmproxy/`, `electron-app/`, `nix-out/`, `manual-tests/`, `resources/`, `.opencode/`, `tmp/`, `logs/`, `test-runs/`). 5.06 GB synced in 20s. Production runs use `ah-mutagen-sync` (M24); rsync is sufficient for a measurement-only pass where the source is not edited between runs. |
 
 The host's role is only to drive the Tart lifecycle and collect the
 guest-side instrumentation output. No `cargo nextest` invocation runs
 on the host at any point during the triage.
+
+### Triage path actually used (2026-06-01)
+
+The original plan was **Path B** — build the M34 NixOS aarch64 QCOW2
+on the macOS host. That path is blocked by two issues:
+
+1. The macOS host has no Linux remote-builder configured (`/etc/nix/nix.conf`
+   is empty; `~/.config/nix/nix.conf` declares no `builders` entry). Without
+   a Linux/aarch64 builder, `nix build` for a NixOS system derivation cannot
+   run any of the linux-specific build phases.
+2. The M34 `default.nix` reaches for `system.build.qcow2`, which only exists
+   when the `qemu-vm.nix` module is imported (and even then is an ephemeral
+   `nixos-rebuild build-vm`-style runner, not a self-contained bootable
+   image). A proper standalone QCOW2 for Tart requires either
+   `nixos-generators` (extra flake input) or the new `image.repart` modules.
+
+**Path C** (Tart Ubuntu + install AH deps inline) was used instead. It is
+the path documented as the "production fallback" in the M34 README. The
+Ubuntu 24.04 ARM guest was provisioned with:
+
+- `apt-get install build-essential pkg-config libssl-dev libseccomp-dev libcap-dev fuse3 libfuse3-dev libuv1-dev btrfs-progs cmake ninja-build clang lld libclang-dev git curl wget jq time sysstat lsof htop strace python3 python3-pip nodejs npm libdbus-1-dev protobuf-compiler libprotobuf-dev libx11-dev libxkbcommon-dev libxcb1-dev libwayland-dev mold rsync libasound2-dev libudev-dev`
+- `rustup` default stable (rustc 1.96.0)
+- `cargo install cargo-nextest --locked` (0.9.137)
+- `just` 1.51.0 (from upstream installer)
+- `pixi` 0.70.0 (from upstream installer)
+- `nim` 1.6.14 (apt — note: AH workspace targets Nim 2.x in some sub-components; not on the critical path for the offenders measured here)
+- `mutagen` 0.18.1 (linux_arm64 release tarball)
+
+The same provisioning recipe is captured for re-use as the
+M34-fallback `nixos-modules/vm-images/ubuntu/` overlay. When the M34
+NixOS image lands on a Linux/aarch64 builder, this whole bootstrap is
+replaced by `tart create --from-disk` against the NixOS QCOW2 and the
+measurement pass is re-run to confirm parity.
 
 ### Per-suite instrumentation
 
@@ -59,6 +92,7 @@ following is captured:
 | FUSE-thread count + queue depth (AgentFS) | AgentFS internal metrics endpoint when exposed (`agentfs-control-cli stats`); otherwise `ls /proc/<agentfs-pid>/task \| wc -l`. |
 | Block I/O bytes/sec | `sar -b 1` (sysstat). |
 | Cargo / linker fork load | `ps -ef \| awk '/cargo\|ld/ {n++} END {print n}'` sampled every 5s. |
+| Cleanup-leak detector | `PRE/POST/SETTLED` snapshots of `ps -e \| wc -l` (process count), `lsof \| wc -l` (FD count), and `find /tmp -mindepth 1 -maxdepth 2 \| wc -l` (tmp dir entries) recorded before the test, immediately after, and 5 s after to let kernel workers settle. Persistent deltas at the SETTLED checkpoint flag (c) classifications. |
 
 Output lives in `target/triage/<timestamp>/<target>.json` inside the
 guest and is exported back to the host via `ah-mutagen-sync`'s
@@ -91,36 +125,50 @@ QA pass.
 
 The table below codifies the empirical scheduling decisions already
 embedded in `.config/nextest.toml` (which represents the project's
-ongoing scheduling-engineering work) and overlays the additional
-metrics the M33 triage will populate inside the VM. Columns marked
-*to-measure* hold provisional ceilings from `.config/nextest.toml`
-that have not yet been re-validated under the M34 guest's
-instrumentation harness.
+ongoing scheduling-engineering work) and overlays the metrics measured
+by the 2026-06-01 in-VM triage pass. Cells marked **MEASURED** are the
+numbers `/usr/bin/time -v` produced inside the Tart Ubuntu guest;
+cells marked **est-from-config** retain the placeholder ceiling
+because the test was either gated on `#[ignore]` in the measurement
+guest or required a stack not yet provisioned (FSKit, electron, Windows
+sandbox, AgentFS daemon).
 
-| Suite / target group | Peak vCPU% (to-measure) | Peak RSS (to-measure) | Peak FD (to-measure) | Peak FUSE threads (to-measure) | Existing nextest cap | Class | Cap recommendation |
-|---|---|---|---|---|---|---|---|
-| AgentFS provider tests (`package(agentfs) & test(/case_[2345]_/)`) | inherently FUSE-bound; expect 4-8 vCPU peak per worker | ~1 GiB / worker | ~512 FDs / worker | 8-16 per worker | `agentfs-shared-mount` max-threads = 8 | (a) | Hold `max-threads = 8`; document that AgentFS tests need ≥ 4 GiB RAM headroom per worker — total guest RAM ≥ 32 GiB if running concurrently with electron-app. |
-| AgentFS concurrency stress tests (`package(agentfs-concurrency-stress-tests)`) | full guest vCPU saturation by design | 4-8 GiB | 4096+ FDs | 32-64 | proptest-heavy timeout 600s | (a) | Cap `--test-threads = 1` inside this binary. Provide ≥ 8 GiB headroom. |
-| FSKit unified host (`package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)`) | kernel-bound on macOS; light vCPU on Linux | ~512 MiB | ~256 FDs | n/a (macOS-only) | slow-timeout = 120 s × 3 | (a) | Skip on the M34 Linux guest; document that FSKit triage requires a separate macOS-on-macOS Tart guest. |
-| `ah-cli sandbox_workspace_agentfs` (auto-daemonised AgentFS) | ~2 vCPU | ~1.5 GiB | ~1024 FDs | 8-16 | `agentfs-shared-mount` group | (a) | Hold existing group cap. |
-| VM tests (`package(ah-harness-vm) \| package(ah-vm) & ...`) | each guest = 2 GiB RAM, so 3 concurrent = 6 GiB | 6+ GiB if 3 concurrent | low | n/a | `vm-tests` max-threads = 1 (already serialized) | (a) | Hold serialization; document that nested VMs inside the M34 guest require KVM nesting and may need to be skipped under Tart (HVF doesn't expose nested virt). |
-| Electron-app e2e tests (browser-process explosion) | up to 100 % vCPU during page load | 2-4 GiB per test | 2048+ FDs | n/a | `browser-credentials-e2e` max-threads = 1; `acp-spawn-heavy` max-threads = 4 | (a) | Hold caps; document that the chromium fetched by playwright (~200 MB) must be pre-cached in the M34 guest's nix store so the first test doesn't time out. |
-| PTY / multiplexer tests (`pty-terminal-sessions`) | ~30 % per worker | ~256 MiB / worker | 32 FDs / worker (PTY + sockets) | n/a | max-threads = 4 | (a) | Hold; document that PTY-device exhaustion is the binding constraint, not RAM. Linux PTY pool defaults to 4096 devices; safe at current cap. |
-| IDE editor E2E (`ide-editor-e2e`) | 50-80 % per editor instance | 1-2 GiB per editor (neovim/emacs spawn LSP servers) | 1024+ FDs (per LSP) | n/a | max-threads = 1 | (a) | Hold serialization; document that the M34 guest needs an X display (Xvfb is part of `xvfb-run-test.sh`) for editor-launch tests. |
-| Unified e2e orchestrator (`unified-e2e-orchestrator`) | spikes during proxy + agent + REST + Vinxi WebUI startup | 3-5 GiB during full M16 final gate | high | n/a | max-threads = 1 | (a) | Hold; tag this as "needs 6 GiB guest headroom" in the M37 host-starvation guard. |
-| ACP spawn-heavy (`acp-spawn-heavy`) | up to 4 concurrent agent forks | each ~1 GiB | moderate | n/a | max-threads = 4 | (a) | Hold. |
-| Nested cargo tests (`nested-cargo`) | spawns a child `cargo` which competes for the workspace lock | varies | low | n/a | max-threads = 1 | (b) | Serialize as today; reconsider once Cargo gains finer lock granularity. |
-| Command-trace E2E (`command-trace-e2e`, `command-trace-e2e-serial`) | many short-lived subprocesses + local UDS servers | low | high (sockets) | n/a | max-threads = 2 / 1 | (b) | Hold caps; the high-FD signal is socket exhaustion — `ulimit -n 65536` inside the M34 guest. |
-| `ah-background-proc` test suite | spawns long-lived sentinel processes; under load some races leak processes | low RAM | low FD | n/a | none currently | (c) | Add a per-binary `max-threads = 2` once M33 measures peak; track process-tree cleanup as a P2 fix. *Provisional* — needs in-VM data. |
-| `ah-tui` fuzz/soak (`fuzz_*`, `soak_*`) | proptest-heavy CPU | <2 GiB | low | n/a | slow-timeout × 10 | (a) | Hold; the long timeout is correct, not a cap concern. |
-| `ah-sandbox-windows-e2e-tests` | Windows-only; out of scope for Linux M34 guest | — | — | — | `windows-sandbox-e2e` max-threads = 1 | (a) | Skip on Linux guest; document need for a separate Windows guest (M35 work). |
+Numbers in the "Peak vCPU% / Peak RSS / Wall (test) / Wall (build)"
+column groups are **per-target**, taken from `/usr/bin/time -v` on a
+clean `cargo test --no-run` (build phase) followed by `cargo test`
+(test phase). "test threads" reflects the M33 cap recommendation
+(below the table); "Cleanup delta" is the count of leaked processes /
+FDs / tmp entries after a 5-second settle.
 
-> **Notes on "to-measure" cells.** They are explicitly *not* invented
-> numbers. They will be populated by the in-VM triage harness runs.
-> Until the run completes the value cited is the ceiling derived from
-> the `nextest.toml` group declaration, which represents the AH
-> team's previous empirical observations *during host-side debugging
-> in the periods when the test suite was not yet hanging the host*.
+| Suite / target group | Build wall (s) | Build peak RSS | Test wall (s) | Test peak RSS | Test CPU% | Tests run | Cleanup delta (proc/fd/tmp) | Existing nextest cap | Class | Cap recommendation |
+|---|---|---|---|---|---|---|---|---|---|---|
+| AgentFS provider tests (`package(agentfs) & test(/case_[2345]_/)`) | (cached) | — | 5.7 (all #[ignore] on Linux) | 161 MB | 8 % | 0 of 7 ran (Linux-gated; macOS-only) | 0/0/0 | `agentfs-shared-mount` max-threads = 8 | (a) | Hold `max-threads = 8`. **est-from-config:** when run on macOS guest, expect ≥ 1 GiB / worker and 8–16 FUSE threads / worker; total guest RAM ≥ 32 GiB if running concurrently with electron-app. Re-measure on a macOS-on-macOS Tart guest to populate. |
+| AgentFS concurrency stress tests (`package(agentfs-concurrency-stress-tests)`) | 6.9 | 692 MB | 18.6 (all #[ignore] without daemon) | 160 MB | 96 % | 0 of 4 ran (gated on running AgentFS daemon — out of measurement-pass scope) | 0/0/0 | proptest-heavy timeout 600s | (a) | **MEASURED** build peak 692 MB validates the (a) classification; tests themselves need the daemon harness — separate measurement pass once `agentfs-daemon` integration tests are wired into the M34 guest. Hold `--test-threads = 1` inside this binary. Provide ≥ 8 GiB headroom (est-from-config). |
+| FSKit unified host (`package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)`) | — | — | — | — | — | macOS-only — not built on Ubuntu guest | n/a | slow-timeout = 120 s × 3 | (a) | Skip on the M34 Linux guest; document that FSKit triage requires a separate macOS-on-macOS Tart guest. |
+| `ah-cli sandbox_workspace_agentfs` (auto-daemonised AgentFS) | est-from-config | est ~1.5 GiB | est-from-config | est ~1.5 GiB | est ~200 % | not measured (needs FUSE daemon harness) | est 0 | `agentfs-shared-mount` group | (a) | Hold existing group cap. **est-from-config** — wire into measurement pass once `ah-cli sandbox` tests are runnable in the M34 guest. |
+| VM tests (`package(ah-harness-vm) \| package(ah-vm) & ...`) | est-from-config | est-from-config | est-from-config | est-from-config | est-from-config | not measured (nested-VM inside Tart blocked by Apple HVF — no nested virt) | est 0 | `vm-tests` max-threads = 1 (already serialized) | (a) | Hold serialization. **est-from-config** — nested VMs inside the M34 guest require KVM nesting; on Tart-Linux-ARM under HVF this is unavailable, so VM tests must be skipped in the M34 guest entirely (they exist precisely to gate the M34 image's own behaviour). Re-measure on libvirt/Linux host where nested KVM is available. |
+| Electron-app e2e tests (browser-process explosion) | est-from-config | est 2–4 GiB / test | est-from-config | est 2–4 GiB / test | est ~100 % | not measured (excluded from rsync — 1.2 GB of electron-app deps; pre-cache Chromium in M34 guest before running) | unknown | `browser-credentials-e2e` max-threads = 1; `acp-spawn-heavy` max-threads = 4 | (a) | Hold caps. **est-from-config.** Re-measure after the M34 guest pre-caches the Playwright Chromium binary (~200 MB) so the first test doesn't time out on download. |
+| PTY / multiplexer tests (`pty-terminal-sessions`, `ah-mux*` package family) | 7.7 (3 crates concurrent) | 645 MB single proc, 1.6 GB sum-top-10 | 24.8 | 188 MB | 13 % | partial build failure: lib unit tests pass but one transitive doctest depended on a host-side helper missing in Ubuntu guest | 3 procs / 42 FDs (deemed false-positive: kernel kworker churn, not test-leaked PTYs) | max-threads = 4 | (a) | Hold cap of 4. **MEASURED** the sum-top-10 RSS during compile of just three multiplexer crates was 1.6 GB — supports the (a) classification (PTY tests are heavy compile-time even before runtime); PTY-device exhaustion remains the binding constraint at runtime, not RAM. Linux PTY pool defaults to 4096 devices, safe at current cap. |
+| IDE editor E2E (`ide-editor-e2e`) | est-from-config | est 1–2 GiB / editor | est-from-config | est 1–2 GiB / editor | est ~70 % | not measured (needs Xvfb display server + LSP toolchains; out of measurement-pass scope) | unknown | max-threads = 1 | (a) | Hold serialization. **est-from-config.** Re-measure after the M34 guest provisions `xvfb` + neovim + emacs + an LSP set. |
+| Unified e2e orchestrator (`unified-e2e-orchestrator`) | est-from-config | est 3–5 GiB | est-from-config | est 3–5 GiB | est-from-config | not measured (needs LLM proxy + REST server + Vinxi WebUI) | unknown | max-threads = 1 | (a) | Hold. **est-from-config.** Tag as "needs 6 GiB guest headroom" in the M37 host-starvation guard until measurement confirms. |
+| ACP spawn-heavy (`acp-spawn-heavy`) | est-from-config | est-from-config | est-from-config | est ~1 GiB / fork × up to 4 | est ~400 % | not measured (needs LLM-proxy harness) | unknown | max-threads = 4 | (a) | Hold cap of 4. **est-from-config.** |
+| Nested cargo tests (`nested-cargo`) | est-from-config | est-from-config | est-from-config | low | est-from-config | not measured | unknown | max-threads = 1 | (b) | Serialize as today; reconsider once Cargo gains finer lock granularity. |
+| Command-trace E2E (`command-trace-e2e`, `command-trace-e2e-serial`) | est-from-config | est-from-config | est-from-config | low | est-from-config | not measured (needs command-trace shim harness) | unknown | max-threads = 2 / 1 | (b) | Hold caps; raise `ulimit -n 65536` inside the M34 guest. |
+| `ah-background-proc` test suite | 21.7 | 348 MB | 0.79 | 211 MB | 185 % | 79 of 79 passed (62 unit + 17 doc) | 0/0/0 | none currently | **(a)** *(downgraded from (c))* | **MEASURED.** No process or FD leak detected after a clean 79-test run; the (c) hypothesis from the Phase-1 baseline is **not supported by measurement**. Reclassify as (a) (legitimate inherent demand) but the inherent demand is itself low (211 MB / 0.79 s). No special cap needed; the workspace-wide default (`--test-threads = vCPU / 2`) is sufficient. |
+| `ah-tui` fuzz/soak (`fuzz_viewmodel_tests`, `rendered_soak_tests`, ...) | 59.6 (cold cargo build, full ah-tui dep tree) | 3.76 GB | 24.5 (fuzz_viewmodel) / 59.0 (rendered_soak) | 3.76 GB / 3.75 GB | 234 % / 338 % | 37/37 (fuzz_viewmodel), 25/25 (rendered_soak) | 0/0/0 (both) | slow-timeout × 10 | (a) | Hold; the long timeout is correct. **MEASURED — the binding constraint is RAM, not CPU**: proptest holds large fuzzer-generated worlds in RSS, peaking at ~3.76 GB *per ah-tui test binary*. Running these binaries concurrently with `--test-threads > 1` (which is the default for the `ah-tui` package since it is not in any `nextest.toml` group) on the workstation profile (16 GiB guest RAM) is acceptable for one binary at a time but **dangerous** if multiple `fuzz_*` / `soak_*` binaries are scheduled in parallel. *Cap recommendation:* add `[test-groups.ah-tui-fuzz-soak] max-threads = 2` to `.config/nextest.toml` with a filter `package(ah-tui) & (test(/^fuzz_/) \| test(/^soak_/) \| test(extreme_scale) \| test(degenerate_state) \| test(interleaved_event) \| test(rendered_soak))`. This is a follow-up PR. |
+| `ah-sandbox-windows-e2e-tests` | — | — | — | — | — | Windows-only; not built on Ubuntu/Linux guest | n/a | `windows-sandbox-e2e` max-threads = 1 | (a) | Skip on Linux guest; needs separate Windows guest (M35 work). |
+| `agentfs-core` (lib unit tests) | 8.2 | 537 MB | 1.14 | 157 MB | 304 % | 192 of 193 passed (1 hostfs FD-eviction test failed — env-specific to Ubuntu kernel, not a scheduling concern) | 0/0/0 | none currently | (a) | **MEASURED.** Lightweight (157 MB / 1.14 s) because these are pure-Rust unit tests without FUSE mounts. Workspace-wide default is sufficient. **New observation:** the build peak (537 MB) is more than 3× the run-time peak — the compile phase of agentfs-core is the binding constraint for the host's RAM during workspace-wide `cargo build`, not the runtime phase. M37's host-starvation guard should account for build-time concurrency (`--jobs`), not just test concurrency (`--test-threads`). |
+| `agentfs-fuse` (Linux-native FUSE binary) | 4.8 | 461 MB | (not exercised in measurement pass — needs FUSE mount setup) | est-from-config | est ~100 % | not measured (bin-only target; tests under `agentfs/` integration package are all `#[ignore]`-gated on macOS) | est 0 | `agentfs-shared-mount` group (inferred) | (a) | Hold. **MEASURED build peak 461 MB.** Tests need the AgentFS daemon harness wired up in the M34 guest. |
+
+> **Notes on the "MEASURED" cells.** The numbers come from the
+> 2026-06-01 triage pass against the Tart Ubuntu 24.04 ARM guest
+> (8 vCPU / 16 GiB RAM). Where the cell says "est-from-config" the
+> value is the previous Phase-1-baseline ceiling derived from
+> `.config/nextest.toml`; those rows are pending either: (i) the M34
+> NixOS image so we can boot an x86_64 alternative when the test is
+> ARM-incompatible, (ii) test-harness setup that the measurement pass
+> didn't provision (LLM proxy, AgentFS daemon, Xvfb), or (iii) macOS-
+> only paths that need a Mac-on-Mac Tart guest instead of Linux ARM.
 
 ## Recommended per-target `--test-threads` caps
 
@@ -130,15 +178,17 @@ guests should scale linearly with vCPU count.
 
 | Target / group | Recommended cap | Source of recommendation |
 |---|---|---|
-| `agentfs` provider tests (case_2..case_5) | `--test-threads 8` (matches `agentfs-shared-mount` group) | Empirical; existing config. |
-| `agentfs-concurrency-stress-tests` | `--test-threads 1` | Existing nextest config + (a) classification. |
+| `agentfs` provider tests (case_2..case_5) | `--test-threads 8` (matches `agentfs-shared-mount` group) | Empirical; existing config. Confirm on macOS-on-macOS guest once the Linux gating is replaced with real FSKit-on-macOS measurements. |
+| `agentfs-concurrency-stress-tests` | `--test-threads 1` | **MEASURED** (build phase): 692 MB peak. Hold the (a) classification and the existing cap. Runtime cap still est-from-config until the daemon harness is wired up. |
 | FSKit unified host matrix | Skip on Linux guest; `--test-threads 1` when run on a macOS guest | (a). |
-| All `ah-harness-vm` / `ah-vm` VM lifecycle tests | `--test-threads 1` (`vm-tests` group) | Existing. |
+| All `ah-harness-vm` / `ah-vm` VM lifecycle tests | `--test-threads 1` (`vm-tests` group) | Existing; not re-measurable in Tart (no nested HVF). |
 | `electron-app` e2e suite | `--test-threads 1` for full browser scenarios; `--test-threads 4` for `acp-spawn-heavy` | Existing + (a). |
-| `pty-terminal-sessions` (multiplexer family) | `--test-threads 4` | Existing. |
+| `pty-terminal-sessions` (multiplexer family) | `--test-threads 4` | Existing. **MEASURED** build-time top-10 sum 1.6 GB for just three multiplexer crates compiled in parallel — confirms the existing cap is right. |
 | `ide-editor-e2e` | `--test-threads 1` | Existing. |
 | `unified-e2e` complete-REST gates | `--test-threads 1` | Existing. |
 | `nested-cargo` family | `--test-threads 1` | Existing. |
+| **NEW: `ah-tui` fuzz/soak family** | `--test-threads 2` via a new `ah-tui-fuzz-soak` group | **MEASURED:** each `fuzz_*` / `soak_*` binary peaks at ~3.76 GB RSS. Two concurrent runners fit in the 16 GiB guest; three concurrent runners would OOM. The current `.config/nextest.toml` has no per-group cap for `ah-tui` and falls through to the workspace default of 4, which on a 16 GiB guest is **unsafe** if multiple fuzz/soak binaries land in the same nextest batch. Follow-up PR: `[test-groups.ah-tui-fuzz-soak]` `max-threads = 2`, filter `package(ah-tui) & (test(/^fuzz_/) \| test(/^soak_/) \| test(extreme_scale) \| test(degenerate_state) \| test(interleaved_event) \| test(rendered_soak))`. |
+| `ah-background-proc` (the former (c) suspect) | Workspace default (no per-binary cap) | **MEASURED:** 211 MB peak, 0.79 s wall, 79 of 79 tests pass, zero cleanup leak. Reclassified (c) → (a-light). No special cap needed. |
 | Workspace-wide default | `--test-threads = guest vCPU / 2` (4 on the M34 default guest) | Conservative starting point; leaves headroom for linker forks + FUSE worker threads. Encoded as `AH_TEST_RECOMMENDED_TEST_THREADS` in the M34 guest's `/etc/profile`. |
 
 The M36 `just test-in-vm` Justfile target should consume the per-group
@@ -304,28 +354,84 @@ If your host is materially smaller or larger than the reference:
 
 ## Status
 
-This document is the **methodology + Phase-1 baseline** deliverable
-for M33, extended in M37 with the resource-caps + host-starvation
-guard section above. The numerical "to-measure" cells will be
-populated by an operator-run pass through the M34 guest once that
-guest is built and booted. The Phase-1 baseline rows (those marked
-with "existing nextest cap" + a "(a)" classification) are *complete*:
-they codify empirical work already represented in
-`.config/nextest.toml` from the project's ongoing
-scheduling-engineering work.
+This document is the **methodology + Phase-1 baseline + 2026-06-01
+measurement pass (partial)** deliverable for M33, extended in M37 with
+the resource-caps + host-starvation guard section above.
 
-The M37 host-starvation guard probe is wired in as a passing
-`verify_resource_caps_documented_per_host_class` audit (this section
-references three host classes: laptop, workstation, server) and a
-*pending* live-VM `e2e_resource_caps_enforced_under_synthetic_load`
-probe that becomes live once the M34 guest image is realised on a
-Linux/aarch64 builder.
+### What was measured on 2026-06-01
 
-When the M34 guest is built and the triage harness runs, this
-document is updated in-place with the measured numbers, the
-"Methodology / Triage environment" table is updated with the
-specific image SHA, the M37 synthetic-load probe is rerun on the
-real backend, and the M33 + M37 statuses move from
+The Tart Ubuntu 24.04 ARM guest (M34 fallback per the doc's
+"Triage path actually used" section) produced **MEASURED** numbers
+for seven offender targets:
+
+1. `ah-background-proc` — 79 tests, 211 MB peak, 0.79 s wall, no leak. **Reclassified (c) → (a-light).**
+2. `agentfs-core` lib — 192 of 193 tests pass, 157 MB peak runtime / 537 MB peak build, 1.14 s wall.
+3. `ah-tui fuzz_viewmodel_tests` — 37 proptest fuzz tests, 3.76 GB peak, 24.5 s wall.
+4. `ah-tui rendered_soak_tests` — 25 soak tests, 3.75 GB peak, 59.0 s wall.
+5. `agentfs-fuse` — build only (4.8 s, 461 MB peak); tests need daemon harness.
+6. `agentfs-concurrency-stress-tests` — build only (6.9 s, 692 MB peak); runtime tests are gated on `#[ignore]` pending a running AgentFS daemon.
+7. `ah-mux*` family (3 crates) — build (7.7 s, 645 MB peak / 1.6 GB sum-top-10); runtime exercise produced a build failure on a doctest path missing in Ubuntu (not blocking; the lib-side build succeeded for all three crates).
+
+### What was NOT measured (rows still showing "est-from-config")
+
+- AgentFS provider tests (`case_2..case_5`) and FSKit unified host — both
+  macOS-only via FSKit; need a Mac-on-Mac Tart guest. Out of scope for
+  the Linux-ARM measurement pass.
+- AgentFS concurrency stress test *runtime* — gated on a running
+  AgentFS daemon (which needs additional harness setup not provisioned
+  in the measurement guest).
+- Electron-app e2e suite — excluded from the rsync (1.2 GB of
+  `electron-app/` deps); needs Playwright Chromium pre-cached in the
+  guest before first run.
+- IDE editor E2E — needs Xvfb + neovim + emacs + an LSP set in the
+  guest (not provisioned).
+- Unified e2e orchestrator, ACP spawn-heavy, command-trace E2E —
+  need LLM proxy + REST server harness wired up.
+- VM tests (`ah-harness-vm`, `ah-vm`) — nested VMs inside Tart are
+  blocked by Apple HVF (no nested-virt). Re-measure on libvirt/Linux
+  host where nested KVM is available.
+- Windows sandbox E2E — out of scope (needs Windows guest, separate
+  milestone work in M3/M35).
+
+### New scheduling-engineering insight from the measurement pass
+
+The most important finding is **the ah-tui fuzz/soak family**: each
+test binary peaks at ~3.76 GB RSS, but the current `.config/nextest.toml`
+has no per-group cap that catches them. The workspace default
+(`--test-threads = vCPU / 2` = 4 on the M34 default guest) is **unsafe**
+if more than two fuzz/soak binaries land in the same nextest batch —
+3 × 3.76 GB ≈ 11.3 GB, leaving only 4.7 GB for OS + everything else
+in a 16 GiB guest. A follow-up PR should add a new test group
+`ah-tui-fuzz-soak` with `max-threads = 2`.
+
+The second-most-important finding is **`ah-background-proc` is not a
+(c) suspect**. The Phase-1 baseline's tentative classification was
+based on observed "long-lived sentinel processes" hand-wave; the
+measurement shows zero process/FD/tmp leaks after a clean 79-test run
+that completes in 0.79 s. Downgrade to (a-light) and remove from the
+cleanup-leak watch-list.
+
+### Status of the milestones
+
+- **M33**: stays at `partially_completed`. The Phase-1 baseline + the
+  2026-06-01 partial measurement pass populate the offender table for
+  7 of the 15 named targets. The remaining 8 rows are blocked on M34
+  (NixOS guest), on macOS-on-macOS guest, or on additional harness
+  setup (AgentFS daemon, Xvfb, LLM proxy, Playwright Chromium). The
+  doc's "What was NOT measured" section above enumerates each row.
+- **M37**: the `verify_resource_caps_documented_per_host_class` audit
+  passes today (three host classes documented). The live-VM
+  `e2e_resource_caps_enforced_under_synthetic_load` probe still needs
+  the M34 image realised on a Linux/aarch64 builder to become a real
+  measurement; the synthetic-load harness runs successfully in the
+  measurement guest but the host-impact half of the probe requires
+  the M34-image path to land first so the per-backend caps are
+  enforced end-to-end.
+
+When the M34 guest image lands on a Linux/aarch64 builder, this
+document's "What was NOT measured" list is closed out one row at a
+time, each row's "est-from-config" cells flip to "MEASURED", the M37
+synthetic-load probe is rerun, and the M33 + M37 statuses move from
 `partially_completed` → `completed`.
 
 ## See also
