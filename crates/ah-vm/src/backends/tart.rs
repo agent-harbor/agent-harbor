@@ -800,6 +800,63 @@ impl VmOrchestrator for TartOrchestrator {
         }
         Ok(ephemeral)
     }
+
+    // -----------------------------------------------------------------------
+    // M30: Snapshot/Restore parity
+    //
+    // Tart has no native incremental snapshot mechanism. The idiomatic pattern
+    // (also used by the M30 spec) is "snapshot = `tart clone <vm>
+    // <vm>-snap-<name>`" and "restore = delete working VM + re-clone from the
+    // named base". Snapshot identifiers are derived names of the form
+    // `<vm>-snap-<name>` so callers can list them by scanning `tart list`.
+    // -----------------------------------------------------------------------
+
+    fn snapshot(&self, vm: &VmId, name: &str) -> Result<String, VmError> {
+        let snap_id = format!("{vm}-snap-{name}");
+        // Refuse if a snapshot with that name already exists.
+        if self.list_tart_vms().iter().any(|v| v == &snap_id) {
+            return Err(VmError::AlreadyExists(snap_id));
+        }
+        self.clone_tart_vm(vm, &snap_id)?;
+        Ok(snap_id)
+    }
+
+    fn restore_snapshot(&self, vm: &VmId, snapshot: &str) -> Result<(), VmError> {
+        // The `snapshot` argument may be a plain name passed by the user (e.g.
+        // "clean") or the full derived id ("myvm-snap-clean"). Try both.
+        let derived = format!("{vm}-snap-{snapshot}");
+        let snap_id = if self.list_tart_vms().iter().any(|v| v == snapshot) {
+            snapshot.to_string()
+        } else if self.list_tart_vms().iter().any(|v| v == &derived) {
+            derived
+        } else {
+            return Err(VmError::NotFound(format!(
+                "snapshot '{snapshot}' not found for VM '{vm}'"
+            )));
+        };
+        // Tear down the working clone (best-effort) and re-clone from the snap.
+        self.stop_tart_vm(vm);
+        self.delete_tart_vm(vm);
+        if let Ok(mut ips) = self.ephemeral_ips.lock() {
+            ips.remove(vm);
+        }
+        if let Ok(mut pids) = self.ephemeral_pids.lock() {
+            pids.remove(vm);
+        }
+        self.clone_tart_vm(&snap_id, vm)
+    }
+
+    fn list_snapshots(&self, vm: &VmId) -> Result<Vec<String>, VmError> {
+        let prefix = format!("{vm}-snap-");
+        Ok(self
+            .list_tart_vms()
+            .into_iter()
+            .filter_map(|v| {
+                v.strip_prefix(&prefix)
+                    .map(|s| s.to_string())
+            })
+            .collect())
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -35,7 +35,7 @@
 //! happens on the Windows-host fleet members of M27.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -470,6 +470,113 @@ impl VmOrchestrator for WslOrchestrator {
         self.import_distro(&name)?;
         Ok(name)
     }
+
+    // -----------------------------------------------------------------------
+    // M30: Snapshot/Restore parity
+    //
+    // WSL has no native snapshot mechanism, but `wsl --export <distro>
+    // <file.tar>` produces a complete rootfs tarball that can be replayed via
+    // `wsl --import`. We use that pair as the snapshot/restore primitive.
+    // Tarballs are stored under `<install-root>\snapshots\<distro>\<name>.tar`.
+    // -----------------------------------------------------------------------
+
+    fn snapshot(&self, vm: &VmId, name: &str) -> Result<String, VmError> {
+        if !cfg!(target_os = "windows") {
+            return Err(VmError::NotAvailable("wsl: not on a Windows host"));
+        }
+        if !self.list_distros().iter().any(|d| d == vm) {
+            return Err(VmError::NotFound(vm.clone()));
+        }
+        let snap_dir = wsl_snapshot_dir(&self.install_root(), vm);
+        std::fs::create_dir_all(&snap_dir).map_err(VmError::Io)?;
+        let snap_path = snap_dir.join(format!("{name}.tar"));
+        if snap_path.exists() {
+            return Err(VmError::AlreadyExists(name.to_string()));
+        }
+        // Terminate first to ensure a consistent on-disk image.
+        self.terminate_distro(vm);
+        let out = Command::new("wsl.exe")
+            .args([
+                "--export",
+                vm,
+                &snap_path.to_string_lossy(),
+            ])
+            .output()
+            .map_err(VmError::Io)?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&snap_path);
+            return Err(VmError::OperationFailed(format!(
+                "wsl --export {vm} failed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(name.to_string())
+    }
+
+    fn restore_snapshot(&self, vm: &VmId, snapshot: &str) -> Result<(), VmError> {
+        if !cfg!(target_os = "windows") {
+            return Err(VmError::NotAvailable("wsl: not on a Windows host"));
+        }
+        let snap_dir = wsl_snapshot_dir(&self.install_root(), vm);
+        let snap_path = snap_dir.join(format!("{snapshot}.tar"));
+        if !snap_path.exists() {
+            return Err(VmError::NotFound(format!(
+                "snapshot '{snapshot}' not found for VM '{vm}'"
+            )));
+        }
+        // Wipe the existing distro and re-import from the snap tarball.
+        self.terminate_distro(vm);
+        self.unregister_distro(vm);
+        let install_dir = format!("{}\\{}", self.install_root(), vm);
+        std::fs::create_dir_all(&install_dir).map_err(VmError::Io)?;
+        let out = Command::new("wsl.exe")
+            .args([
+                "--import",
+                vm,
+                &install_dir,
+                &snap_path.to_string_lossy(),
+                "--version",
+                "2",
+            ])
+            .output()
+            .map_err(VmError::Io)?;
+        if out.status.success() {
+            if let Ok(mut active) = self.active_distros.lock() {
+                active.insert(vm.clone(), install_dir);
+            }
+            Ok(())
+        } else {
+            Err(VmError::OperationFailed(format!(
+                "wsl --import {vm} from snapshot {snapshot} failed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )))
+        }
+    }
+
+    fn list_snapshots(&self, vm: &VmId) -> Result<Vec<String>, VmError> {
+        let snap_dir = wsl_snapshot_dir(&self.install_root(), vm);
+        if !snap_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&snap_dir).map_err(VmError::Io)? {
+            let entry = entry.map_err(VmError::Io)?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("tar") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    out.push(stem.to_string());
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+}
+
+fn wsl_snapshot_dir(install_root: &str, distro: &str) -> PathBuf {
+    PathBuf::from(install_root).join("snapshots").join(distro)
 }
 
 // ---------------------------------------------------------------------------
@@ -592,6 +699,31 @@ mod tests {
         ));
         assert!(matches!(
             o.exec(&"foo".to_string(), &["true"], &ExecOptions::default()),
+            Err(VmError::NotAvailable(_))
+        ));
+    }
+
+    /// M30: verify the snapshot dir layout is rooted under the install root.
+    #[test]
+    fn test_wsl_snapshot_dir_layout() {
+        let d = wsl_snapshot_dir("D:\\metacraft\\wsl-m69-posix-state", "ah-vm-wsl-123");
+        let s = d.to_string_lossy().replace('/', "\\");
+        assert!(s.contains("snapshots"));
+        assert!(s.contains("ah-vm-wsl-123"));
+    }
+
+    /// M30: off-Windows the snapshot/restore methods short-circuit to
+    /// NotAvailable rather than attempting wsl.exe.
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn test_wsl_snapshot_off_windows_not_available() {
+        let o = WslOrchestrator::new();
+        assert!(matches!(
+            o.snapshot(&"foo".to_string(), "clean"),
+            Err(VmError::NotAvailable(_))
+        ));
+        assert!(matches!(
+            o.restore_snapshot(&"foo".to_string(), "clean"),
             Err(VmError::NotAvailable(_))
         ));
     }
