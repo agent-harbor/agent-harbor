@@ -142,6 +142,7 @@
 pub mod build;
 pub mod config;
 pub mod error;
+pub mod events;
 pub mod result;
 
 // Re-export commonly used types at the crate root for convenience.
@@ -152,6 +153,7 @@ pub use config::{
     DEFAULT_TEST_TIMEOUT_SECS, HostOverride, RemoteBuildConfig,
 };
 pub use error::{RemoteBuildError, Result};
+pub use events::{BuildKind, OutputStream, RemoteBuildEvent, RemoteBuildEventSender};
 pub use result::{BuildResult, TestResult};
 
 // Re-export domain types that are part of our public API.

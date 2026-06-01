@@ -161,8 +161,9 @@ pub mod yaml;
 
 // Re-export commonly used types at the crate root.
 pub use config::{
-    DEFAULT_FLUSH_TIMEOUT_SECS, DEFAULT_IGNORES, DEFAULT_MUTAGEN_BINARY, DEFAULT_SYNC_MODE,
-    FleetSyncConfig, MutagenConfig, SyncEntry, default_remote_path,
+    ConflictResolution, DEFAULT_FLUSH_TIMEOUT_SECS, DEFAULT_IGNORES, DEFAULT_MUTAGEN_BINARY,
+    DEFAULT_SYNC_MODE, FleetSyncConfig, MutagenConfig, ProjectSyncOverrides, SyncEntry,
+    default_remote_path,
 };
 pub use error::{MutagenSyncError, Result};
 pub use project::{MutagenProject, MutagenProjectBuilder};
