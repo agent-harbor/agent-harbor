@@ -9012,7 +9012,8 @@ impl FsCore {
                     let resolved = parent.join(&target);
                     self.stat_follow_symlinks(pid, &resolved, depth + 1)
                 } else {
-                    let attrs = self.get_node_attributes(node_id)?;
+                    let mut attrs = self.get_node_attributes(node_id)?;
+                    self.overlay_workspace_size_if_passthrough(node_id, path, &mut attrs);
                     self.attributes_to_stat_data(attrs, Some(node_id), Some(path))
                 }
             }
@@ -9040,6 +9041,50 @@ impl FsCore {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Overlay live workspace size/times onto upper-VFS attributes for
+    /// workspace-passthrough files.
+    ///
+    /// `fd_open`'s create branch (interpose + HostFs backstore) opens the new
+    /// file directly on the workspace lower_dir and returns the kernel fd to
+    /// the caller. Subsequent writes via that fd never reach the daemon, so
+    /// the upper VFS node has no stream entries and `get_node_attributes`
+    /// reports size=0. When git stats the file after a clone+write, it sees
+    /// size=0, treats the working tree as empty, and computes the empty-blob
+    /// SHA (e69de29) even though the workspace holds the real content. The
+    /// next `git checkout` then aborts with "your local changes would be
+    /// overwritten" because the apparent working-tree blob differs from
+    /// HEAD's blob.
+    ///
+    /// When the upper File has no stream entries (the signature of a
+    /// workspace-passthrough file), probe `lower_fs` for the live size +
+    /// times and substitute them. uid/gid/mode stay from the upper node
+    /// (the daemon set them at create time per the caller's identity).
+    fn overlay_workspace_size_if_passthrough(
+        &self,
+        node_id: NodeId,
+        host_path: &Path,
+        attrs: &mut Attributes,
+    ) {
+        let is_passthrough_file = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes
+                .get(&node_id)
+                .map(|node| matches!(&node.kind, NodeKind::File { streams } if streams.is_empty()))
+                .unwrap_or(false)
+        };
+        if !is_passthrough_file {
+            return;
+        }
+        let Some(lower_fs) = &self.lower_fs else {
+            return;
+        };
+        let Ok(lower_attrs) = lower_fs.stat(host_path) else {
+            return;
+        };
+        attrs.len = lower_attrs.len;
+        attrs.times = lower_attrs.times;
     }
 
     /// Get file status (lstat) for a path - does not follow symlinks
@@ -9112,7 +9157,8 @@ impl FsCore {
                 }
 
                 // Not a symlink, get regular attributes
-                let attrs = self.get_node_attributes(node_id)?;
+                let mut attrs = self.get_node_attributes(node_id)?;
+                self.overlay_workspace_size_if_passthrough(node_id, path, &mut attrs);
                 self.attributes_to_stat_data(attrs, Some(node_id), Some(path))
             }
             Err(FsError::NotFound) => {

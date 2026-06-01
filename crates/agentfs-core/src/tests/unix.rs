@@ -1981,3 +1981,81 @@ fn test_fd_open_falls_back_to_lower_when_backstore_misses() {
         libc::close(fd as libc::c_int);
     }
 }
+
+/// Regression: lstat/stat must return the live workspace size for files
+/// created via fd_open's workspace-passthrough create path.
+///
+/// fd_open's create branch (interpose + HostFs backstore) opens the new
+/// file directly on the workspace lower_dir and returns the kernel fd to
+/// the caller. Subsequent writes via that kernel fd never reach the
+/// daemon, so the upper VFS node has no stream entries and a naive
+/// `get_node_attributes` reports size=0. Git's clone-then-`git diff HEAD`
+/// pattern was hitting this: after clone wrote each working-tree file,
+/// `lstat` returned size=0, git treated the working tree as empty,
+/// computed the e69de29 (empty blob) SHA, and the next `git checkout
+/// <hash>` aborted with "your local changes would be overwritten" because
+/// the apparent working-tree blob differed from HEAD's blob.
+///
+/// The fix in vfs.rs `overlay_workspace_size_if_passthrough` overlays
+/// `lower_fs.stat()`'s live size + times when the upper File has empty
+/// streams. This test exercises the lstat path end-to-end.
+#[test]
+fn test_lstat_returns_workspace_size_for_passthrough_file() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    // Create + open a new file via fd_open. The create branch writes to
+    // workspace lower_dir directly and returns a real kernel fd; the
+    // upper VFS node is created with empty streams.
+    let file_path = lower_dir.join("created-passthrough.txt");
+    let o_creat = libc::O_CREAT as u32;
+    let o_wronly = libc::O_WRONLY as u32;
+    let o_trunc = libc::O_TRUNC as u32;
+    let fd = core
+        .fd_open(4242, &file_path, o_creat | o_wronly | o_trunc, 0o644)
+        .expect("fd_open create must succeed");
+    assert!(fd >= 0);
+
+    // Write some bytes through the returned kernel fd, bypassing the
+    // daemon's write path entirely. This mirrors what git clone does
+    // after `open(O_CREAT|O_WRONLY|O_TRUNC)`.
+    let payload = b"hello bench-nim koch-boot dist/checksums fix\n";
+    let written = unsafe {
+        libc::write(
+            fd as libc::c_int,
+            payload.as_ptr() as *const _,
+            payload.len(),
+        )
+    };
+    assert_eq!(written, payload.len() as isize);
+    unsafe {
+        libc::close(fd as libc::c_int);
+    }
+
+    // Sanity: the host fs sees the right size.
+    let host_meta = std::fs::metadata(&file_path).unwrap();
+    assert_eq!(host_meta.len(), payload.len() as u64);
+
+    // The actual regression check: lstat through the VFS must report
+    // the live workspace size, not 0 (the empty-streams default).
+    let stat = core.lstat(&pid, &file_path).expect("lstat must succeed");
+    assert_eq!(
+        stat.st_size,
+        payload.len() as u64,
+        "lstat returned {} bytes but workspace file is {} bytes — \
+         overlay_workspace_size_if_passthrough not active",
+        stat.st_size,
+        payload.len()
+    );
+
+    // stat() (with symlink-following) must also return the right size.
+    let stat2 = core.stat(&pid, &file_path).expect("stat must succeed");
+    assert_eq!(stat2.st_size, payload.len() as u64);
+}
