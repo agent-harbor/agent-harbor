@@ -166,10 +166,22 @@ pub struct ServerConfig {
     pub rendezvous_url: Option<String>,
 
     /// Workspace root the server treats as "the current workspace" for
-    /// SingleUser deployments.  Used to locate `.ah/channels.toml` and other
-    /// per-workspace state.  When `None`, the process's current working
+    /// SingleUser deployments.  When `None`, the process's current working
     /// directory at request time is used (legacy behavior).
     pub workspace_root: Option<PathBuf>,
+
+    /// Path to the master key file for `TokenCipher` (M1 of the
+    /// Telegram-Chat initiative).  Used by `ah-bot-manager` to wrap and
+    /// unwrap per-tenant DEKs (which in turn wrap per-channel bot
+    /// tokens).  The file must contain **either** exactly 32 raw bytes
+    /// **or** exactly 64 ASCII hex characters (with an optional
+    /// trailing newline).
+    ///
+    /// When `None`, the server generates a fresh in-memory master key at
+    /// startup.  This is fine for tests and single-process developer
+    /// runs, but means every restart invalidates all previously-stored
+    /// channel tokens.  Production deployments **must** set this.
+    pub token_encryption_key_path: Option<PathBuf>,
 }
 
 /// Execution environment configuration
@@ -265,6 +277,7 @@ impl Default for ServerConfig {
             recordings_dir: None,
             rendezvous_url: None,
             workspace_root: None,
+            token_encryption_key_path: None,
         }
     }
 }

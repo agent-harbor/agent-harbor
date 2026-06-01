@@ -42,6 +42,7 @@ pub mod webui_assets;
 pub use acp_bridge::{AcpAgentHandle, AcpAgentSpawnConfig, AcpBridge};
 pub use acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationHandler};
 pub use config::{DeploymentMode, ServerConfig};
+pub use dependencies::build_initial_channel_router_from_store;
 pub use error::{ServerError, ServerResult};
 pub use middleware::TenantMiddlewareConfig;
 pub use security_audit::SecurityAuditLogger;

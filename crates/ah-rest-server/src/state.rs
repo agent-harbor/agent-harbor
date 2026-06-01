@@ -1645,7 +1645,7 @@ pub struct AppState {
     /// Local hosted-platform identity, organization, and MFA readiness state.
     pub hosted_platform: Arc<HostedPlatformStore>,
 
-    /// Shared `ChannelRouter` built from the workspace's `.ah/channels.toml`
+    /// Shared `ChannelRouter` built from the DB-backed channel registry
     /// at server startup.  Used by the inbound chat dispatcher to route
     /// outbound agent replies and by the `manager/channels/:id/test`
     /// handler instead of rebuilding a router per request.
@@ -1653,6 +1653,19 @@ pub struct AppState {
     /// Currently a single snapshot — mutations to the registry via the
     /// REST API do **not** rebuild this router; a server restart is
     /// required for new channel registrations to take effect.  Hot-swap
-    /// is a follow-up.
+    /// is a follow-up (M3 — multi-bot supervisor).
     pub channel_router: Arc<ah_core::communication::ChannelRouter>,
+
+    /// DB-backed tenant-scoped channel registry.  Owns CRUD for the
+    /// `channels` and `channel_secrets` tables introduced in M1 of the
+    /// Telegram-Chat initiative, including envelope-encrypted token
+    /// storage.  Used by the `manager/channels` REST handlers and by
+    /// the inbound chat dispatcher (`build_default_chat_dispatcher`)
+    /// to load its single bot row at startup.
+    pub channel_store: Arc<dyn ah_bot_manager::ChannelStore>,
+
+    /// Per-tenant DEK manager — paired with `channel_store` to provide
+    /// envelope encryption for channel-token secrets and to support
+    /// per-tenant key rotation.
+    pub data_key_manager: Arc<ah_bot_manager::TenantDataKeyManager>,
 }

@@ -79,11 +79,19 @@ impl PassthroughRecorderTestHarness {
             ..ServerConfig::default()
         };
 
-        let db = ah_local_db::Database::open_in_memory().await.expect("db");
+        let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
         let session_store = Arc::new(InMemorySessionStore::new());
+        let cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
+        let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
+            Arc::clone(&db),
+            Arc::clone(&cipher),
+        ));
+        let channel_store: Arc<dyn ah_bot_manager::ChannelStore> = Arc::new(
+            ah_bot_manager::DbChannelStore::new(Arc::clone(&db), Arc::clone(&data_key_manager)),
+        );
 
         let app_state = AppState {
-            db: Arc::new(db),
+            db: Arc::clone(&db),
             config: config.clone(),
             session_store: session_store.clone(),
             agentfs_snapshots: Arc::new(
@@ -116,6 +124,8 @@ impl PassthroughRecorderTestHarness {
             ),
             hosted_platform: Arc::new(ah_rest_server::state::HostedPlatformStore::new()),
             channel_router: Arc::new(ah_core::communication::ChannelRouter::cli_only()),
+            channel_store,
+            data_key_manager,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

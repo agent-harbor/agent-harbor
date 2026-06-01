@@ -29,6 +29,9 @@ agentfs-core = { workspace = true }
 # API contracts
 ah-acp-bridge = { workspace = true }
 
+# Multi-tenant bot/channel manager (M1 of Telegram-Chat initiative)
+ah-bot-manager = { workspace = true }
+
 # Core functionality
 ah-agents = { workspace = true }
 ah-command-trace-proto = { workspace = true }

@@ -1,0 +1,275 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Per-tenant DEK manager — envelope encryption over the AES-256-GCM
+//! master KEK.
+//!
+//! Each tenant gets a fresh 32-byte **D**ata **E**ncryption **K**ey (DEK)
+//! generated on demand the first time a bot is registered for that
+//! tenant.  The DEK is encrypted under the server's master KEK (the
+//! [`TokenCipher`] instance) and stored in `tenant_data_keys`.  Per-bot
+//! secrets (Telegram tokens, Slack webhook URLs, …) are then encrypted
+//! under the tenant DEK and stored in `channel_secrets`.
+//!
+//! This two-level scheme keeps the radius of a compromised master KEK
+//! bounded: rotating the master KEK requires re-wrapping the DEKs only
+//! (one row per tenant); rotating one tenant's DEK requires re-wrapping
+//! that tenant's `channel_secrets` rows only, leaving other tenants
+//! untouched.
+
+use ah_local_db::{Database, TenantContext};
+use chrono::Utc;
+use sqlx::{Row, any::AnyRow};
+
+use crate::cipher::{KEY_LEN, TokenCipher, WrappedSecret};
+use crate::error::{BotManagerError, BotManagerResult};
+
+use aes_gcm::aead::{OsRng, rand_core::RngCore};
+
+/// Manager for per-tenant Data Encryption Keys (DEKs).
+///
+/// Holds an `Arc<Database>` and an `Arc<TokenCipher>` (the master KEK).
+/// Methods are tenant-scoped — every operation takes a [`TenantContext`].
+pub struct TenantDataKeyManager {
+    db: std::sync::Arc<Database>,
+    cipher: std::sync::Arc<TokenCipher>,
+}
+
+impl TenantDataKeyManager {
+    /// Create a new manager wired against a database and master KEK.
+    pub fn new(db: std::sync::Arc<Database>, cipher: std::sync::Arc<TokenCipher>) -> Self {
+        Self { db, cipher }
+    }
+
+    /// Look up the DEK for `tenant`, lazily creating a fresh one if none
+    /// exists yet.  The returned `Vec<u8>` is the raw 32-byte DEK.
+    pub async fn get_or_create_dek(&self, tenant: &TenantContext) -> BotManagerResult<Vec<u8>> {
+        let tenant_id = tenant.tenant_id().as_str();
+        if let Some(dek) = self.fetch_dek(tenant_id).await? {
+            return Ok(dek);
+        }
+
+        // No DEK yet — generate one and persist it wrapped under the
+        // master KEK.  Use INSERT-or-IGNORE so a concurrent caller racing
+        // to insert the same tenant row loses gracefully and we re-read
+        // the winner's DEK.
+        let mut dek = vec![0u8; KEY_LEN];
+        OsRng.fill_bytes(&mut dek);
+        let wrapped = self.cipher.wrap(&dek)?;
+        let now = Utc::now().to_rfc3339();
+
+        sqlx::query(
+            r#"
+            INSERT INTO tenant_data_keys
+                (tenant_id, wrapped_dek_nonce, wrapped_dek_ciphertext, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(tenant_id) DO NOTHING
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(&wrapped.nonce)
+        .bind(&wrapped.ciphertext)
+        .bind(&now)
+        .bind(&now)
+        .execute(self.db.pool())
+        .await?;
+
+        // Re-fetch.  If a concurrent insert won the race we now read its
+        // wrapper (and discard the one we generated, which never reached
+        // any persistent storage).
+        self.fetch_dek(tenant_id).await?.ok_or_else(|| {
+            BotManagerError::TenantDataKey(format!(
+                "DEK insert succeeded but readback returned NULL for tenant {tenant_id}"
+            ))
+        })
+    }
+
+    /// Encrypt `plaintext` under tenant's DEK.  Lazily creates the DEK if
+    /// missing.
+    pub async fn encrypt_for_tenant(
+        &self,
+        tenant: &TenantContext,
+        plaintext: &[u8],
+    ) -> BotManagerResult<WrappedSecret> {
+        let dek = self.get_or_create_dek(tenant).await?;
+        let dek_cipher = TokenCipher::from_key_bytes(&dek)?;
+        dek_cipher.wrap(plaintext)
+    }
+
+    /// Decrypt `wrapped` under tenant's DEK.  Returns
+    /// [`BotManagerError::AuthFailure`] if the wrapper was produced under
+    /// a different DEK (which is exactly the cross-tenant isolation
+    /// invariant tested in [`tenant_data_key_isolation`]).
+    pub async fn decrypt_for_tenant(
+        &self,
+        tenant: &TenantContext,
+        wrapped: &WrappedSecret,
+    ) -> BotManagerResult<Vec<u8>> {
+        let dek = self.fetch_dek(tenant.tenant_id().as_str()).await?.ok_or_else(|| {
+            BotManagerError::TenantDataKey(format!(
+                "no DEK exists for tenant {} — cannot decrypt",
+                tenant.tenant_id().as_str()
+            ))
+        })?;
+        let dek_cipher = TokenCipher::from_key_bytes(&dek)?;
+        dek_cipher.unwrap(wrapped)
+    }
+
+    /// Rotate the DEK for `tenant`: mint a new random DEK, re-wrap every
+    /// `channel_secrets` row for the tenant under the new DEK, and then
+    /// persist the new wrapped DEK on `tenant_data_keys`.
+    ///
+    /// The whole rotation runs inside a database transaction so the
+    /// `tenant_data_keys` update and the per-row `channel_secrets` updates
+    /// commit atomically.  If the transaction is aborted (e.g. by a
+    /// power failure mid-update), the next call re-reads the unchanged
+    /// previous DEK and the secrets remain decryptable.
+    pub async fn rotate_tenant_key(&self, tenant: &TenantContext) -> BotManagerResult<()> {
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let old_dek = self.get_or_create_dek(tenant).await?;
+        let old_cipher = TokenCipher::from_key_bytes(&old_dek)?;
+
+        let mut new_dek = vec![0u8; KEY_LEN];
+        OsRng.fill_bytes(&mut new_dek);
+        let new_cipher = TokenCipher::from_key_bytes(&new_dek)?;
+
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.db.pool().begin().await?;
+
+        // Read every channel_secrets row for this tenant.  We hold the
+        // transaction open across the re-wrap loop to prevent concurrent
+        // mutations.  `channel_secrets` is the only table whose rows are
+        // ciphertext-under-DEK; rotating any other table is M-future
+        // scope.
+        let rows = sqlx::query(
+            r#"
+            SELECT channel_id, nonce, ciphertext
+            FROM channel_secrets
+            WHERE tenant_id = ?
+            "#,
+        )
+        .bind(&tenant_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for row in rows.iter() {
+            let channel_id: String = row.try_get("channel_id")?;
+            let nonce: Vec<u8> = row.try_get("nonce")?;
+            let ciphertext: Vec<u8> = row.try_get("ciphertext")?;
+
+            let plaintext =
+                old_cipher.unwrap(&WrappedSecret { nonce, ciphertext }).map_err(|e| {
+                    BotManagerError::TenantDataKey(format!(
+                        "channel {channel_id} re-wrap failed during rotation: {e}"
+                    ))
+                })?;
+            let rewrapped = new_cipher.wrap(&plaintext)?;
+
+            sqlx::query(
+                r#"
+                UPDATE channel_secrets
+                SET nonce = ?, ciphertext = ?, updated_at = ?
+                WHERE channel_id = ? AND tenant_id = ?
+                "#,
+            )
+            .bind(&rewrapped.nonce)
+            .bind(&rewrapped.ciphertext)
+            .bind(&now)
+            .bind(&channel_id)
+            .bind(&tenant_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Persist the new DEK wrapper.  If the tenant row vanished
+        // mid-rotation (it shouldn't — we created it at the top of the
+        // function) this UPDATE is a no-op; treat that as success since
+        // `channel_secrets` was empty in that case too.
+        let new_wrapped_dek = self.cipher.wrap(&new_dek)?;
+        sqlx::query(
+            r#"
+            UPDATE tenant_data_keys
+            SET wrapped_dek_nonce = ?, wrapped_dek_ciphertext = ?, updated_at = ?
+            WHERE tenant_id = ?
+            "#,
+        )
+        .bind(&new_wrapped_dek.nonce)
+        .bind(&new_wrapped_dek.ciphertext)
+        .bind(&now)
+        .bind(&tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Internal: read the wrapped DEK row, decrypt it under the master KEK,
+    /// and return the raw DEK bytes.  Returns `None` when the row is missing.
+    async fn fetch_dek(&self, tenant_id: &str) -> BotManagerResult<Option<Vec<u8>>> {
+        let row: Option<AnyRow> = sqlx::query(
+            r#"
+            SELECT wrapped_dek_nonce, wrapped_dek_ciphertext
+            FROM tenant_data_keys
+            WHERE tenant_id = ?
+            "#,
+        )
+        .bind(tenant_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let nonce: Vec<u8> = row.try_get("wrapped_dek_nonce")?;
+        let ciphertext: Vec<u8> = row.try_get("wrapped_dek_ciphertext")?;
+        let dek = self.cipher.unwrap(&WrappedSecret { nonce, ciphertext })?;
+        Ok(Some(dek))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_local_db::TenantId;
+
+    async fn fresh_manager() -> TenantDataKeyManager {
+        let db = std::sync::Arc::new(Database::open_in_memory().await.expect("open db"));
+        let cipher = std::sync::Arc::new(TokenCipher::generate());
+        TenantDataKeyManager::new(db, cipher)
+    }
+
+    fn tenant(uuid: &str) -> TenantContext {
+        TenantContext::new(TenantId::new(uuid).expect("valid uuid"))
+    }
+
+    /// `tenant_data_key_isolation` — a wrapper made under tenant A's DEK
+    /// cannot be decrypted under tenant B's DEK.
+    #[tokio::test]
+    async fn tenant_data_key_isolation() {
+        let manager = fresh_manager().await;
+        let tenant_a = tenant("11111111-1111-1111-1111-111111111111");
+        let tenant_b = tenant("22222222-2222-2222-2222-222222222222");
+
+        // Encrypt under tenant A.
+        let plaintext = b"super-secret-bot-token-A".to_vec();
+        let wrapped_a = manager
+            .encrypt_for_tenant(&tenant_a, &plaintext)
+            .await
+            .expect("encrypt under A");
+
+        // Decrypt under tenant A — works.
+        let recovered_a = manager
+            .decrypt_for_tenant(&tenant_a, &wrapped_a)
+            .await
+            .expect("decrypt under A");
+        assert_eq!(recovered_a, plaintext);
+
+        // Force creation of tenant B's DEK by encrypting something there.
+        let _ = manager.encrypt_for_tenant(&tenant_b, b"unrelated").await.unwrap();
+
+        // Decrypt tenant A's wrapper under tenant B's DEK — must fail.
+        let cross = manager.decrypt_for_tenant(&tenant_b, &wrapped_a).await;
+        assert!(
+            matches!(cross, Err(BotManagerError::AuthFailure)),
+            "cross-tenant decrypt must fail with AuthFailure, got {cross:?}"
+        );
+    }
+}

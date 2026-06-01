@@ -11,13 +11,16 @@ use crate::{
     models::{DatabaseSessionStore, SessionStore},
     state::AppState,
 };
-use ah_core::channel_registry::ChannelRegistry;
+use ah_bot_manager::{
+    ChannelStore, DbChannelStore, SupervisorChannelRow, TenantDataKeyManager, TokenCipher,
+};
+use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::ChannelRouter;
 use ah_core::task_manager_wire::TaskManagerMessage;
-use ah_local_db::Database;
+use ah_local_db::{Database, TenantContext, TenantId};
 use anyhow::Result;
 use async_trait::async_trait;
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::broadcast;
 
 /// Injectable renderer for converting deterministic conversation HTML into PDF bytes.
@@ -205,7 +208,19 @@ impl DefaultServerDependencies {
         // this can be constructed from configuration.
         let agent_catalog = Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog());
         let agentfs_snapshots = Arc::new(AgentFsSnapshotService::for_config(&config)?);
-        let channel_router = build_initial_channel_router(&config);
+
+        // Build the bot-manager primitives (master KEK, per-tenant DEK
+        // manager, and the DB-backed channel store).
+        let token_cipher = Arc::new(load_or_generate_token_cipher(&config)?);
+        let data_key_manager = Arc::new(TenantDataKeyManager::new(
+            Arc::clone(&db),
+            Arc::clone(&token_cipher),
+        ));
+        let channel_store: Arc<dyn ChannelStore> = Arc::new(DbChannelStore::new(
+            Arc::clone(&db),
+            Arc::clone(&data_key_manager),
+        ));
+        let channel_router = build_initial_channel_router_from_store(channel_store.as_ref()).await;
 
         let state = AppState {
             db,
@@ -237,6 +252,8 @@ impl DefaultServerDependencies {
             ),
             hosted_platform: Arc::new(crate::state::HostedPlatformStore::new()),
             channel_router,
+            channel_store,
+            data_key_manager,
         };
 
         Ok(Self {
@@ -263,22 +280,125 @@ impl DefaultServerDependencies {
     }
 }
 
-/// Build the shared `ChannelRouter` for the workspace at server startup.
+/// Build the shared `ChannelRouter` for the server at startup.
 ///
-/// Loads `.ah/channels.toml` from the configured `workspace_root` (or cwd
-/// fallback) and constructs the router via
-/// [`ChannelRouter::from_registry`].  An empty registry yields a router
-/// with only the built-in `CliChannel`.
+/// Reads every `status='active'` row from the channels table via
+/// [`ChannelStore::list_for_supervisor`], decrypts the bot tokens, and
+/// snapshots them into an in-memory [`ChannelRegistry`] that the existing
+/// [`ChannelRouter::from_registry`] consumer path can build channels from.
 ///
-/// In multi-tenant deployments only the SingleUser registry is used here;
-/// per-tenant channel routing is a follow-up.
-pub(crate) fn build_initial_channel_router(config: &ServerConfig) -> Arc<ChannelRouter> {
-    let workspace_root = config
-        .workspace_root
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let registry = ChannelRegistry::load(&workspace_root);
+/// M1 is single-bot: the router is constructed from the first active row
+/// per channel type (last-write-wins on collision).  Multi-bot routing is
+/// the M3 supervisor's job.
+pub async fn build_initial_channel_router_from_store(
+    store: &dyn ChannelStore,
+) -> Arc<ChannelRouter> {
+    let registry = match build_channel_registry_snapshot(store).await {
+        Ok(reg) => reg,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to load DB-backed channel registry; falling back to CLI-only router"
+            );
+            ChannelRegistry::default()
+        }
+    };
     Arc::new(ChannelRouter::from_registry(&registry))
+}
+
+/// Build a transient [`ChannelRegistry`] snapshot from the DB.  Tokens are
+/// decrypted via `reveal_token` per row (M1: single-bot, so the per-row
+/// cost is negligible).  Returns the registry suitable for passing to
+/// [`ChannelRouter::from_registry`] or the inbound chat dispatcher.
+pub async fn build_channel_registry_snapshot(store: &dyn ChannelStore) -> Result<ChannelRegistry> {
+    let mut registry = ChannelRegistry::default();
+    let rows = store
+        .list_for_supervisor()
+        .await
+        .map_err(|e| anyhow::anyhow!("ChannelStore::list_for_supervisor: {e}"))?;
+    for row in rows {
+        let registration = supervisor_row_to_registration(store, &row).await?;
+        // M1 single-bot: last write wins on duplicate channel type.  M3
+        // supervisor replaces this with proper per-bot worker fan-out.
+        registry.channels.insert(row.channel_type.clone(), registration);
+    }
+    Ok(registry)
+}
+
+async fn supervisor_row_to_registration(
+    store: &dyn ChannelStore,
+    row: &SupervisorChannelRow,
+) -> Result<ChannelRegistration> {
+    let mut config: HashMap<String, String> = row.config.clone();
+
+    // Promote the dedicated columns into the config map so the existing
+    // dispatcher and `from_registry` paths see the same shape they used
+    // to get from `.ah/channels.toml`.
+    if let Some(chat_id) = row.chat_id.as_deref() {
+        config.insert("chat_id".to_string(), chat_id.to_string());
+    }
+    if let Some(agent) = row.agent.as_deref() {
+        config.insert("agent".to_string(), agent.to_string());
+    }
+    if let Some(workspace) = row.workspace_path.as_deref() {
+        config.insert("workspace".to_string(), workspace.to_string());
+    }
+    if let Some(model) = row.model.as_deref() {
+        config.insert("model".to_string(), model.to_string());
+    }
+
+    // Decrypt the token under this row's tenant DEK.  Builders expect the
+    // plaintext under the channel-specific key (`bot_token` for Telegram,
+    // `webhook_url` etc.).
+    let tenant_ctx = TenantContext::new(
+        TenantId::new(&row.tenant_id)
+            .map_err(|e| anyhow::anyhow!("invalid tenant_id in channels row {}: {e}", row.id))?,
+    );
+    if let Some(plaintext) = store
+        .reveal_token(&tenant_ctx, &row.id)
+        .await
+        .map_err(|e| anyhow::anyhow!("reveal_token for {}: {e}", row.id))?
+    {
+        let key = match row.channel_type.as_str() {
+            "telegram" => "bot_token",
+            "slack" => "bot_token",
+            // Email's "token" is the SMTP password; the existing email
+            // channel reads it from `smtp_pass`.
+            "email" => "smtp_pass",
+            _ => "token",
+        };
+        config.insert(key.to_string(), plaintext);
+    }
+
+    Ok(ChannelRegistration {
+        channel_type: row.channel_type.clone(),
+        config,
+        registered_at: chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+/// Resolve the master KEK at server startup.
+///
+/// If `ServerConfig::token_encryption_key_path` is `Some`, the file at that
+/// path must contain either 32 raw bytes or 64 ASCII hex characters (see
+/// [`TokenCipher::load_from_file`]).  If it's `None`, a fresh in-memory
+/// random key is generated — fine for tests, but every restart invalidates
+/// previously-stored tokens.
+fn load_or_generate_token_cipher(config: &ServerConfig) -> Result<TokenCipher> {
+    if let Some(path) = config.token_encryption_key_path.as_deref() {
+        TokenCipher::load_from_file(path).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to load token encryption key from {}: {e}",
+                path.display()
+            )
+        })
+    } else {
+        tracing::warn!(
+            "ServerConfig.token_encryption_key_path is unset; generating an ephemeral master key. \
+             Tokens stored in the channels table will not survive server restart."
+        );
+        Ok(TokenCipher::generate())
+    }
 }
 
 #[cfg(test)]

@@ -1,53 +1,50 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Channel registry: persists communication channel configurations.
+//! In-memory channel registry snapshot.
+//!
+//! Pre-M1 this module loaded/saved `.ah/channels.toml` from disk.  As of
+//! M1 of the Telegram-Chat initiative, channel registrations live in the
+//! database (the `channels` / `channel_secrets` tables, owned by the
+//! `ah-bot-manager` crate).  The structs here are retained as a lean
+//! in-memory snapshot so the existing `ChannelInboundDispatcher` and
+//! `ChannelRouter::from_registry` consumer paths keep working unchanged:
+//! callers populate a [`ChannelRegistry`] from the DB at dispatcher
+//! startup and hand it to those consumers.
+//!
+//! The filesystem path helpers and TOML serialization have been removed
+//! entirely — there is no longer any on-disk representation.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 
 /// A registered channel configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelRegistration {
-    /// Channel type (slack, telegram, email)
+    /// Channel type (slack, telegram, email).
     pub channel_type: String,
-    /// Channel-specific configuration
+    /// Channel-specific configuration (bot tokens, chat ids, etc.).
+    ///
+    /// When this registration was built from a DB row, the `bot_token` /
+    /// secret value is the **plaintext** token decrypted from
+    /// `channel_secrets` (it has to be, because the inner channel impl
+    /// — `TelegramChannel`, `SlackChannel`, … — talks to the Bot API
+    /// directly).  Callers must therefore keep this struct in process
+    /// memory only.
     pub config: HashMap<String, String>,
-    /// When the channel was registered
+    /// RFC3339 of registration time.
     pub registered_at: String,
 }
 
-/// Registry of communication channels for a workspace.
+/// In-memory registry of communication channels.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ChannelRegistry {
+    /// One entry per channel type (`telegram`, `slack`, `email`, …).
     pub channels: HashMap<String, ChannelRegistration>,
 }
 
 impl ChannelRegistry {
-    /// Load the registry from a workspace path.
-    pub fn load(workspace_root: &Path) -> Self {
-        let path = Self::registry_path(workspace_root);
-        if path.exists() {
-            let content = std::fs::read_to_string(&path).unwrap_or_default();
-            toml::from_str(&content).unwrap_or_default()
-        } else {
-            Self::default()
-        }
-    }
-
-    /// Save the registry to disk.
-    pub fn save(&self, workspace_root: &Path) -> std::io::Result<()> {
-        let path = Self::registry_path(workspace_root);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let content =
-            toml::to_string_pretty(self).map_err(|e| std::io::Error::other(e.to_string()))?;
-        std::fs::write(&path, content)
-    }
-
-    /// Register a channel.
+    /// Insert (or overwrite) the registration for `channel_type`.
     pub fn join(&mut self, channel_type: &str, config: HashMap<String, String>) {
         let registration = ChannelRegistration {
             channel_type: channel_type.to_string(),
@@ -57,13 +54,10 @@ impl ChannelRegistry {
         self.channels.insert(channel_type.to_string(), registration);
     }
 
-    /// Unregister a channel.
+    /// Remove the registration for `channel_type`, returning whether one
+    /// existed.
     pub fn leave(&mut self, channel_type: &str) -> bool {
         self.channels.remove(channel_type).is_some()
-    }
-
-    fn registry_path(workspace_root: &Path) -> PathBuf {
-        workspace_root.join(".ah/channels.toml")
     }
 }
 
@@ -91,14 +85,9 @@ impl ChannelRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
     #[test]
-    fn test_registry_save_load_roundtrip() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join(".ah")).unwrap();
-
+    fn test_registry_join_and_leave() {
         let mut registry = ChannelRegistry::default();
         let mut config = HashMap::new();
         config.insert(
@@ -106,34 +95,15 @@ mod tests {
             "https://hooks.slack.com/xxx".to_string(),
         );
         registry.join("slack", config);
-
-        registry.save(root).unwrap();
-
-        let loaded = ChannelRegistry::load(root);
-        assert_eq!(loaded.channels.len(), 1);
-        assert!(loaded.channels.contains_key("slack"));
+        assert_eq!(registry.channels.len(), 1);
+        assert!(registry.channels.contains_key("slack"));
         assert_eq!(
-            loaded.channels["slack"].config["webhook_url"],
+            registry.channels["slack"].config["webhook_url"],
             "https://hooks.slack.com/xxx"
         );
-    }
-
-    #[test]
-    fn test_registry_leave() {
-        let mut registry = ChannelRegistry::default();
-        registry.join("slack", HashMap::new());
-        assert_eq!(registry.channels.len(), 1);
 
         assert!(registry.leave("slack"));
         assert_eq!(registry.channels.len(), 0);
-
         assert!(!registry.leave("nonexistent"));
-    }
-
-    #[test]
-    fn test_registry_load_missing_file() {
-        let tmp = TempDir::new().unwrap();
-        let registry = ChannelRegistry::load(tmp.path());
-        assert!(registry.channels.is_empty());
     }
 }

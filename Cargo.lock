@@ -786,6 +786,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-bot-manager"
+version = "0.2.0"
+dependencies = [
+ "aes-gcm",
+ "ah-local-db",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "hex",
+ "rand 0.8.5",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "ah-cli"
 version = "0.2.0"
 dependencies = [
@@ -1927,6 +1949,7 @@ dependencies = [
  "ah-access-pointd",
  "ah-acp-bridge",
  "ah-agents",
+ "ah-bot-manager",
  "ah-cli",
  "ah-command-trace-proto",
  "ah-config-types",

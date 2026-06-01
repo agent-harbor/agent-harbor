@@ -31,7 +31,7 @@ use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     trace::TraceLayer,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 /// Prefix used when announcing the server's listening port.
 /// Format: `[ah-rest-server] Server listening on port {PORT}`
@@ -93,7 +93,7 @@ impl Server {
     pub async fn with_state(config: ServerConfig, state: AppState) -> ServerResult<Self> {
         validate_security_config(&config)?;
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
-        let chat_dispatcher = build_default_chat_dispatcher(&config, &state);
+        let chat_dispatcher = build_default_chat_dispatcher(&config, &state).await;
         let app = Self::build_app(state, &config);
         Ok(Self {
             config: config.clone(),
@@ -1088,30 +1088,55 @@ impl BoundServer {
 
 /// Build a default [`ChannelInboundDispatcher`] from app state.
 ///
-/// Returns `None` when there are no channel registrations in the
-/// configured workspace's `.ah/channels.toml`.  Defaults to the
-/// bundled [`AckHandler`] which acknowledges every inbound message
-/// with a canned reply.
-fn build_default_chat_dispatcher(
+/// M1: reads the dispatcher's single bot row from
+/// [`ChannelStore::list_for_supervisor`] and picks the first `active`
+/// row.  Multi-bot is the M3 supervisor's job.  Defaults to the bundled
+/// [`AckHandler`] which acknowledges every inbound message with a
+/// canned reply.
+async fn build_default_chat_dispatcher(
     config: &ServerConfig,
     state: &AppState,
 ) -> Option<crate::channel_inbound::ChannelInboundDispatcher> {
     use crate::channel_inbound::{
         AckHandler, MessageHandler, RealAgentHandler, dispatcher_from_state,
     };
-    use ah_core::channel_registry::ChannelRegistry;
-    use ah_local_db::TenantContext;
+    use ah_local_db::{TenantContext, TenantId};
     use std::path::PathBuf;
 
+    // Build a transient ChannelRegistry snapshot from the DB.  This is
+    // the same snapshot that built the shared channel_router at startup;
+    // we rebuild it here so the dispatcher's authz gate (the `chat_id`
+    // match) sees the same row shape.
+    let registry = match crate::dependencies::build_channel_registry_snapshot(
+        state.channel_store.as_ref(),
+    )
+    .await
+    {
+        Ok(reg) => reg,
+        Err(err) => {
+            warn!(error = %err, "failed to load channel registry from DB; chat dispatcher disabled");
+            return None;
+        }
+    };
+
+    // Pick the dispatcher tenant from the first supervisor row so the
+    // ChannelMessageStore inserts land in the right tenant scope.
+    let dispatcher_tenant = match state.channel_store.list_for_supervisor().await {
+        Ok(rows) => rows
+            .first()
+            .and_then(|r| TenantId::new(&r.tenant_id).ok())
+            .map(TenantContext::new)
+            .unwrap_or_default(),
+        Err(_) => TenantContext::default(),
+    };
+
+    // Pick the handler based on the first registration's `agent` field.
+    // Today: one registration → one handler.  Multi-channel-with-different-
+    // agents wiring lands in M3.
     let workspace_root = config
         .workspace_root
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let registry = ChannelRegistry::load(&workspace_root);
-
-    // Pick the handler based on the first registration's `agent` field.
-    // Today: one registration → one handler.  Multi-channel-with-different-
-    // agents wiring is a follow-up.
     let handler: std::sync::Arc<dyn MessageHandler> = registry
         .channels
         .values()
@@ -1136,7 +1161,7 @@ fn build_default_chat_dispatcher(
         state.db.clone(),
         state.channel_router.clone(),
         registry,
-        TenantContext::default(),
+        dispatcher_tenant,
         handler,
     )
 }

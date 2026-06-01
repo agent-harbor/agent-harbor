@@ -1,28 +1,31 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Manager Agent communication channel REST handlers.
+//! Manager Agent communication-channel REST handlers.
 //!
-//! Exposes the `ChannelRegistry` (TOML-persisted channel configuration) and
-//! `ChannelRouter` (message routing) as HTTP endpoints under
-//! `/api/v1/manager/...`.
+//! Backs the `ah manager channels …` CLI and the WebUI's "Manager →
+//! Channels" page.  Reads and writes go through the M1 DB-backed
+//! [`ah_bot_manager::ChannelStore`] — there is no filesystem registry
+//! left.  Tokens are encrypted at rest under the per-tenant DEK and the
+//! masked form is returned to API callers; `reveal_token` is intentionally
+//! not exposed over HTTP (only the per-bot supervisor inside the server
+//! process consumes plaintext).
 
 use crate::ServerResult;
-use crate::config::{DeploymentMode, ServerConfig};
 use crate::error::ServerError;
 use crate::state::AppState;
+use ah_bot_manager::{
+    ChannelStoreError, ChannelUpdate as StoreChannelUpdate, CreateChannelParams, MaskedChannel,
+};
+use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 use ah_local_db::TenantContext;
 use axum::Extension;
 use axum::Json;
 use axum::extract::{Path, State};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use utoipa::ToSchema;
-
-use ah_core::channel_registry::ChannelRegistry;
-use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 
 // =============================================================================
 // Response / request types
@@ -31,23 +34,32 @@ use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 /// Manager status response.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ManagerStatusResponse {
+    /// Whether the manager agent is online.
     pub online: bool,
+    /// Number of channels registered for the current tenant.
     pub channels_count: usize,
 }
 
 /// A channel entry returned to the client (credentials masked).
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ChannelResponse {
+    /// Stable id.
     pub id: String,
+    /// Channel type.
     pub channel_type: String,
+    /// Channel-specific config (non-sensitive keys verbatim, secrets masked).
     pub config: HashMap<String, String>,
+    /// RFC3339 registration timestamp.
     pub registered_at: String,
 }
 
 /// Request body for creating / updating a channel.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ChannelRequest {
+    /// Channel type (`"telegram"`, `"slack"`, `"email"`).
     pub channel_type: String,
+    /// Channel-specific config (may include `bot_token`, `chat_id`,
+    /// `agent`, `workspace`, `model`, …).
     #[serde(default)]
     pub config: HashMap<String, String>,
 }
@@ -55,8 +67,11 @@ pub struct ChannelRequest {
 /// Response after sending a test message.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TestMessageResponse {
+    /// Whether the test message was delivered.
     pub success: bool,
+    /// The router-assigned message id on success.
     pub message_id: Option<String>,
+    /// Optional error string on failure.
     pub error: Option<String>,
 }
 
@@ -64,97 +79,132 @@ pub struct TestMessageResponse {
 // Helpers
 // =============================================================================
 
-/// Derive the workspace root for a SingleUser deployment.
-///
-/// Prefers the explicit `ServerConfig::workspace_root` (set by `ah daemon` and
-/// by tests).  Falls back to the process's current working directory for
-/// backward compatibility with callers that haven't been updated yet.
-fn workspace_root(config: &ServerConfig) -> PathBuf {
-    config
-        .workspace_root
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-}
-
-fn manager_channel_storage_root(config: &ServerConfig) -> PathBuf {
-    config
-        .recordings_dir
-        .as_ref()
-        .map(|recordings_dir| recordings_dir.join("manager-channels"))
-        .unwrap_or_else(|| workspace_root(config).join(".ah").join("manager-channels"))
-}
-
-fn registry_path(config: &ServerConfig, tenant_ctx: &TenantContext) -> PathBuf {
-    match config.deployment_mode {
-        DeploymentMode::SingleUser => workspace_root(config).join(".ah").join("channels.toml"),
-        DeploymentMode::MultiTenant => manager_channel_storage_root(config)
-            .join("tenants")
-            .join(tenant_ctx.tenant_id().as_str())
-            .join("channels.toml"),
-    }
-}
-
-fn load_registry(path: &FsPath) -> ChannelRegistry {
-    if path.exists() {
-        let content = std::fs::read_to_string(path).unwrap_or_default();
-        toml::from_str(&content).unwrap_or_default()
-    } else {
-        ChannelRegistry::default()
-    }
-}
-
-pub(crate) fn load_registry_for_tenant(
-    config: &ServerConfig,
-    tenant_ctx: &TenantContext,
-) -> ChannelRegistry {
-    load_registry(&registry_path(config, tenant_ctx))
-}
-
-fn save_registry(registry: &ChannelRegistry, path: &FsPath) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let content =
-        toml::to_string_pretty(registry).map_err(|e| std::io::Error::other(e.to_string()))?;
-    std::fs::write(path, content)
-}
-
 fn channel_not_found(id: &str) -> ServerError {
     ServerError::NotFound(format!("Channel '{id}' not found"))
 }
 
-/// Mask sensitive config values (tokens, secrets, credentials) the same way the CLI does.
-fn mask_config(config: &HashMap<String, String>) -> HashMap<String, String> {
-    config
-        .iter()
-        .map(|(key, value)| {
-            let display = if is_sensitive_config_key(key) {
-                if value.len() <= 8 {
-                    "****".to_string()
-                } else {
-                    format!("{}...{}", &value[..4], &value[value.len() - 4..])
-                }
+fn map_store_error(id_for_not_found: Option<&str>, err: ChannelStoreError) -> ServerError {
+    match err {
+        ChannelStoreError::NotFound(id) => {
+            ServerError::NotFound(format!("Channel '{id}' not found"))
+        }
+        ChannelStoreError::Manager(inner) => {
+            // Distinguish the "channel id is malformed / empty" class
+            // from operational errors so the surface is at least a bit
+            // diagnostic in tests.
+            if let Some(id) = id_for_not_found {
+                tracing::warn!(channel_id = %id, error = %inner, "channel store error");
             } else {
-                value.clone()
-            };
-            (key.clone(), display)
-        })
-        .collect()
+                tracing::warn!(error = %inner, "channel store error");
+            }
+            ServerError::Internal(format!("channel store error: {inner}"))
+        }
+    }
 }
 
-fn is_sensitive_config_key(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase().replace('-', "_");
-    normalized.contains("token")
-        || normalized.contains("secret")
-        || normalized.contains("password")
-        || normalized.contains("passphrase")
-        || normalized.contains("credential")
-        || normalized.contains("api_key")
-        || normalized.contains("apikey")
-        || normalized.contains("access_key")
-        || normalized.contains("accesskey")
-        || normalized.contains("private_key")
-        || normalized.contains("privatekey")
+fn channel_response_from_masked(masked: MaskedChannel) -> ChannelResponse {
+    let mut config = masked.record.config;
+    // Promote the dedicated columns into the config map so the existing
+    // CLI / WebUI shapes (which read `chat_id`, `agent`, `workspace`,
+    // `model` from `config`) keep working.
+    if let Some(chat_id) = masked.record.chat_id {
+        config.insert("chat_id".to_string(), chat_id);
+    }
+    if let Some(agent) = masked.record.agent {
+        config.insert("agent".to_string(), agent);
+    }
+    if let Some(workspace) = masked.record.workspace_path {
+        config.insert("workspace".to_string(), workspace);
+    }
+    if let Some(model) = masked.record.model {
+        config.insert("model".to_string(), model);
+    }
+    if let Some(purpose) = masked.record.purpose {
+        config.insert("purpose".to_string(), purpose);
+    }
+    if !masked.token_masked.is_empty() {
+        // Surface the masked token under the channel-conventional key.
+        let key = match masked.record.channel_type.as_str() {
+            "telegram" | "slack" => "bot_token",
+            "email" => "smtp_pass",
+            _ => "token",
+        };
+        config.insert(key.to_string(), masked.token_masked);
+    }
+    ChannelResponse {
+        id: masked.record.id,
+        channel_type: masked.record.channel_type,
+        config,
+        registered_at: masked.record.created_at,
+    }
+}
+
+fn create_params_from_request(req: ChannelRequest) -> CreateChannelParams {
+    let ChannelRequest {
+        channel_type,
+        mut config,
+    } = req;
+    // Extract the dedicated columns from the config map.
+    let chat_id = config.remove("chat_id");
+    let agent = config.remove("agent");
+    let workspace_path = config.remove("workspace");
+    let model = config.remove("model");
+    let purpose = config.remove("purpose");
+    let token = extract_token(&channel_type, &mut config);
+    CreateChannelParams {
+        id: None,
+        channel_type,
+        chat_id,
+        purpose,
+        token,
+        agent,
+        workspace_path,
+        model,
+        config,
+    }
+}
+
+fn update_payload_from_request(req: ChannelRequest) -> (StoreChannelUpdate, Option<String>) {
+    let ChannelRequest {
+        channel_type,
+        mut config,
+    } = req;
+    let chat_id = config.remove("chat_id").map(Some);
+    let agent = config.remove("agent").map(Some);
+    let workspace_path = config.remove("workspace").map(Some);
+    let model = config.remove("model").map(Some);
+    let purpose = config.remove("purpose").map(Some);
+    let status = config.remove("status");
+    let channel_type_opt = if channel_type.is_empty() {
+        None
+    } else {
+        Some(channel_type.clone())
+    };
+    // The PATCH body's `config` map is merged into the existing config;
+    // dedicated columns above are handled separately.
+    let token = extract_token(&channel_type, &mut config);
+    let update = StoreChannelUpdate {
+        channel_type: channel_type_opt,
+        chat_id,
+        purpose,
+        status,
+        agent,
+        workspace_path,
+        model,
+        config_merge: config,
+    };
+    (update, token)
+}
+
+/// Pull the channel's secret out of the loose config map so it can flow
+/// through the dedicated [`ChannelStore::set_token`] path.
+fn extract_token(channel_type: &str, config: &mut HashMap<String, String>) -> Option<String> {
+    let key = match channel_type {
+        "telegram" | "slack" => "bot_token",
+        "email" => "smtp_pass",
+        _ => "token",
+    };
+    config.remove(key)
 }
 
 // =============================================================================
@@ -164,7 +214,7 @@ fn is_sensitive_config_key(key: &str) -> bool {
 /// `GET /api/v1/manager/status`
 ///
 /// Returns whether the manager agent is online and how many channels are
-/// registered in the current workspace.
+/// registered for the current tenant.
 #[utoipa::path(
     get,
     path = "/api/v1/manager/status",
@@ -176,10 +226,14 @@ pub async fn get_status(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
 ) -> ServerResult<Json<ManagerStatusResponse>> {
-    let registry = load_registry_for_tenant(&state.config, &tenant_ctx);
+    let channels = state
+        .channel_store
+        .list(&tenant_ctx)
+        .await
+        .map_err(|e| map_store_error(None, e))?;
     Ok(Json(ManagerStatusResponse {
         online: true,
-        channels_count: registry.channels.len(),
+        channels_count: channels.len(),
     }))
 }
 
@@ -198,24 +252,21 @@ pub async fn list_channels(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
 ) -> ServerResult<Json<Vec<ChannelResponse>>> {
-    let registry = load_registry_for_tenant(&state.config, &tenant_ctx);
-    let channels: Vec<ChannelResponse> = registry
-        .channels
-        .iter()
-        .map(|(id, reg)| ChannelResponse {
-            id: id.clone(),
-            channel_type: reg.channel_type.clone(),
-            config: mask_config(&reg.config),
-            registered_at: reg.registered_at.clone(),
-        })
-        .collect();
-    Ok(Json(channels))
+    let masked = state
+        .channel_store
+        .list(&tenant_ctx)
+        .await
+        .map_err(|e| map_store_error(None, e))?;
+    let resp: Vec<ChannelResponse> = masked.into_iter().map(channel_response_from_masked).collect();
+    Ok(Json(resp))
 }
 
 /// `POST /api/v1/manager/channels`
 ///
-/// Register a new communication channel.  Delegates to
-/// [`ChannelRegistry::join`].
+/// Register a new communication channel.  The request's plaintext token
+/// is extracted from the `config` map, encrypted under the tenant DEK,
+/// and persisted in `channel_secrets`; the response carries only the
+/// masked form.
 #[utoipa::path(
     post,
     path = "/api/v1/manager/channels",
@@ -234,21 +285,13 @@ pub async fn create_channel(
             "channel_type is required".to_string(),
         ));
     }
-
-    let path = registry_path(&state.config, &tenant_ctx);
-    let mut registry = load_registry(&path);
-    registry.join(&request.channel_type, request.config.clone());
-    save_registry(&registry, &path)
-        .map_err(|e| ServerError::Internal(format!("Failed to save channel registry: {e}")))?;
-
-    // Return the freshly created entry (with masked config).
-    let reg = registry.channels.get(&request.channel_type).unwrap();
-    Ok(Json(ChannelResponse {
-        id: request.channel_type.clone(),
-        channel_type: reg.channel_type.clone(),
-        config: mask_config(&reg.config),
-        registered_at: reg.registered_at.clone(),
-    }))
+    let params = create_params_from_request(request);
+    let created = state
+        .channel_store
+        .create(&tenant_ctx, &params)
+        .await
+        .map_err(|e| map_store_error(None, e))?;
+    Ok(Json(channel_response_from_masked(created)))
 }
 
 /// `GET /api/v1/manager/channels/:id`
@@ -268,22 +311,20 @@ pub async fn get_channel(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<ChannelResponse>> {
-    let registry = load_registry_for_tenant(&state.config, &tenant_ctx);
-    let reg = registry.channels.get(&id).ok_or_else(|| channel_not_found(&id))?;
-
-    Ok(Json(ChannelResponse {
-        id: id.clone(),
-        channel_type: reg.channel_type.clone(),
-        config: mask_config(&reg.config),
-        registered_at: reg.registered_at.clone(),
-    }))
+    let masked = state
+        .channel_store
+        .get(&tenant_ctx, &id)
+        .await
+        .map_err(|e| map_store_error(Some(&id), e))?
+        .ok_or_else(|| channel_not_found(&id))?;
+    Ok(Json(channel_response_from_masked(masked)))
 }
 
 /// `PATCH /api/v1/manager/channels/:id`
 ///
-/// Update an existing channel's configuration.  Merges the provided config
-/// keys into the existing registration, preserving keys not mentioned in the
-/// request body.
+/// Update an existing channel.  The request's `config` is **merge-applied**
+/// (non-mentioned keys are preserved).  A `bot_token`/`smtp_pass` value in
+/// the request overwrites the encrypted secret.
 #[utoipa::path(
     patch,
     path = "/api/v1/manager/channels/{id}",
@@ -300,37 +341,32 @@ pub async fn update_channel(
     Path(id): Path<String>,
     Json(request): Json<ChannelRequest>,
 ) -> ServerResult<Json<ChannelResponse>> {
-    let path = registry_path(&state.config, &tenant_ctx);
-    let mut registry = load_registry(&path);
-
-    let existing = registry.channels.get_mut(&id).ok_or_else(|| channel_not_found(&id))?;
-
-    // Merge incoming config into the existing config.
-    for (key, value) in &request.config {
-        existing.config.insert(key.clone(), value.clone());
+    let (update, token) = update_payload_from_request(request);
+    let updated = state
+        .channel_store
+        .update(&tenant_ctx, &id, &update)
+        .await
+        .map_err(|e| map_store_error(Some(&id), e))?;
+    if let Some(plaintext) = token {
+        state
+            .channel_store
+            .set_token(&tenant_ctx, &id, Some(plaintext.as_str()))
+            .await
+            .map_err(|e| map_store_error(Some(&id), e))?;
     }
-
-    // If channel_type was provided and differs, update it.
-    if !request.channel_type.is_empty() {
-        existing.channel_type = request.channel_type.clone();
-    }
-
-    let response = ChannelResponse {
-        id: id.clone(),
-        channel_type: existing.channel_type.clone(),
-        config: mask_config(&existing.config),
-        registered_at: existing.registered_at.clone(),
-    };
-
-    save_registry(&registry, &path)
-        .map_err(|e| ServerError::Internal(format!("Failed to save channel registry: {e}")))?;
-
-    Ok(Json(response))
+    // Re-fetch so the response includes the freshly-masked token.
+    let refreshed = state
+        .channel_store
+        .get(&tenant_ctx, &id)
+        .await
+        .map_err(|e| map_store_error(Some(&id), e))?
+        .unwrap_or(updated);
+    Ok(Json(channel_response_from_masked(refreshed)))
 }
 
 /// `DELETE /api/v1/manager/channels/:id`
 ///
-/// Unregister a channel.  Delegates to [`ChannelRegistry::leave`].
+/// Unregister a channel and drop its `channel_secrets` row.
 #[utoipa::path(
     delete,
     path = "/api/v1/manager/channels/{id}",
@@ -345,16 +381,11 @@ pub async fn delete_channel(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<serde_json::Value>> {
-    let path = registry_path(&state.config, &tenant_ctx);
-    let mut registry = load_registry(&path);
-
-    if !registry.leave(&id) {
-        return Err(channel_not_found(&id));
-    }
-
-    save_registry(&registry, &path)
-        .map_err(|e| ServerError::Internal(format!("Failed to save channel registry: {e}")))?;
-
+    state
+        .channel_store
+        .delete(&tenant_ctx, &id)
+        .await
+        .map_err(|e| map_store_error(Some(&id), e))?;
     Ok(Json(serde_json::json!({ "removed": id })))
 }
 
@@ -375,14 +406,20 @@ pub async fn test_channel(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<TestMessageResponse>> {
-    let registry = load_registry_for_tenant(&state.config, &tenant_ctx);
+    // Confirm the channel exists in this tenant before routing — without
+    // this, an unknown `id` would be accepted and the test message would
+    // silently fall through to the global router (which may have a
+    // built-in CLI channel).
+    let _ = state
+        .channel_store
+        .get(&tenant_ctx, &id)
+        .await
+        .map_err(|e| map_store_error(Some(&id), e))?
+        .ok_or_else(|| channel_not_found(&id))?;
 
-    if !registry.channels.contains_key(&id) {
-        return Err(channel_not_found(&id));
-    }
-
-    // Use the shared startup-built router. Channels added via REST after the
-    // server started won't appear here until restart (hot-swap is a follow-up).
+    // Use the shared startup-built router. Channels added via REST after
+    // the server started won't appear here until restart (hot-swap is
+    // the M3 supervisor's job).
     let router = Arc::clone(&state.channel_router);
 
     let message = ChannelMessage {
@@ -426,9 +463,9 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    async fn test_router() -> (Router, tempfile::TempDir) {
+    async fn test_router() -> (Router, AppState) {
         let temp = tempfile::TempDir::new().unwrap();
-        let config = ServerConfig {
+        let config = crate::config::ServerConfig {
             recordings_dir: Some(temp.path().join("recordings")),
             ..Default::default()
         };
@@ -444,14 +481,14 @@ mod tests {
             .route("/channels/:id", patch(update_channel))
             .route("/channels/:id", delete(delete_channel))
             .route("/channels/:id/test", post(test_channel))
-            .with_state(state)
+            .with_state(state.clone())
             .layer(Extension(TenantContext::default()));
-        (app, temp)
+        (app, state)
     }
 
     #[tokio::test]
     async fn test_get_status() {
-        let (app, _temp) = test_router().await;
+        let (app, _state) = test_router().await;
         let req = Request::builder().uri("/status").body(Body::empty()).unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
@@ -460,11 +497,12 @@ mod tests {
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let status: ManagerStatusResponse = serde_json::from_slice(&body).unwrap();
         assert!(status.online);
+        assert_eq!(status.channels_count, 0);
     }
 
     #[tokio::test]
     async fn test_list_channels_empty() {
-        let (app, _temp) = test_router().await;
+        let (app, _state) = test_router().await;
         let req = Request::builder().uri("/channels").body(Body::empty()).unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
@@ -472,49 +510,151 @@ mod tests {
 
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let channels: Vec<ChannelResponse> = serde_json::from_slice(&body).unwrap();
-        // Should parse successfully (may or may not be empty depending on workspace state).
-        let _ = channels;
+        assert!(channels.is_empty());
     }
 
     #[tokio::test]
     async fn test_get_channel_not_found() {
-        let (app, _temp) = test_router().await;
+        let (app, _state) = test_router().await;
         let req = Request::builder().uri("/channels/nonexistent").body(Body::empty()).unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
-    #[test]
-    fn test_mask_config_masks_tokens() {
-        let mut config = HashMap::new();
-        config.insert(
-            "webhook_url".to_string(),
-            "https://hooks.slack.com/xxx".to_string(),
+    /// `manager_channels_handler_uses_db_store` — POST / GET / PATCH /
+    /// DELETE round-trip the data through `DbChannelStore` (no filesystem).
+    /// The token never leaks in plaintext on the wire.
+    #[tokio::test]
+    async fn manager_channels_handler_uses_db_store() {
+        let (app, state) = test_router().await;
+
+        let secret_token = "123456789:THIS_IS_THE_SECRET_TELEGRAM_BOT_TOKEN";
+
+        // ---- POST /channels ----
+        let body = serde_json::json!({
+            "channel_type": "telegram",
+            "config": {
+                "bot_token": secret_token,
+                "chat_id": "42",
+                "agent": "mock-agent",
+            },
+        });
+        let req = Request::builder()
+            .uri("/channels")
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "POST /channels must succeed");
+        let resp_body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let created: ChannelResponse = serde_json::from_slice(&resp_body).unwrap();
+        assert_eq!(created.channel_type, "telegram");
+        let id = created.id.clone();
+        // The response must NOT contain the plaintext token.
+        let masked_token = created.config.get("bot_token").expect("masked bot_token");
+        assert_ne!(
+            masked_token, secret_token,
+            "POST response must mask the token"
         );
-        config.insert(
-            "bot_token".to_string(),
-            "xoxb-1234567890-abcdef".to_string(),
+        assert!(
+            masked_token.contains("..."),
+            "masked token must use ellipsis form, got {masked_token}"
         );
-        config.insert("secret".to_string(), "short".to_string());
-        config.insert("api_key".to_string(), "sk-test-1234567890".to_string());
-        config.insert("Password".to_string(), "correct-horse-battery".to_string());
-        config.insert(
-            "privateKey".to_string(),
-            "-----BEGIN PRIVATE KEY-----".to_string(),
+        assert!(
+            !serde_json::to_string(&created).unwrap().contains(secret_token),
+            "POST response JSON must not contain the plaintext token"
+        );
+        // chat_id and agent are surfaced through the config map.
+        assert_eq!(
+            created.config.get("chat_id").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            created.config.get("agent").map(String::as_str),
+            Some("mock-agent")
         );
 
-        let masked = mask_config(&config);
+        // The DbChannelStore must have actually stored the secret.  Read
+        // back via the privileged reveal_token path to verify.
+        let tenant_ctx = TenantContext::default();
+        let revealed =
+            state.channel_store.reveal_token(&tenant_ctx, &id).await.expect("reveal_token");
+        assert_eq!(revealed.as_deref(), Some(secret_token));
 
-        // webhook_url should NOT be masked
-        assert_eq!(masked["webhook_url"], "https://hooks.slack.com/xxx");
-        // bot_token should be masked (long enough)
-        assert!(masked["bot_token"].contains("..."));
-        assert!(masked["bot_token"].starts_with("xoxb"));
-        // secret should be fully masked (short)
-        assert_eq!(masked["secret"], "****");
-        assert_ne!(masked["api_key"], "sk-test-1234567890");
-        assert_ne!(masked["Password"], "correct-horse-battery");
-        assert_ne!(masked["privateKey"], "-----BEGIN PRIVATE KEY-----");
+        // ---- GET /channels/:id ----
+        let req = Request::builder().uri(format!("/channels/{id}")).body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let fetched: ChannelResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(fetched.id, id);
+        let masked_token = fetched.config.get("bot_token").expect("masked bot_token");
+        assert!(!body_contains(&body, secret_token));
+        assert!(masked_token.contains("..."), "GET must also mask the token");
+
+        // ---- GET /channels ----
+        let req = Request::builder().uri("/channels").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let listed: Vec<ChannelResponse> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!body_contains(&body, secret_token), "list must mask tokens");
+
+        // ---- PATCH /channels/:id (update agent, leave token unchanged) ----
+        let body = serde_json::json!({
+            "channel_type": "telegram",
+            "config": {
+                "agent": "claude",
+            },
+        });
+        let req = Request::builder()
+            .uri(format!("/channels/{id}"))
+            .method("PATCH")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "PATCH must succeed");
+        let resp_body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let updated: ChannelResponse = serde_json::from_slice(&resp_body).unwrap();
+        assert_eq!(
+            updated.config.get("agent").map(String::as_str),
+            Some("claude")
+        );
+        // The token was not in the PATCH body so it must remain unchanged.
+        let revealed_after = state
+            .channel_store
+            .reveal_token(&tenant_ctx, &id)
+            .await
+            .expect("reveal_token after patch");
+        assert_eq!(revealed_after.as_deref(), Some(secret_token));
+
+        // ---- DELETE /channels/:id ----
+        let req = Request::builder()
+            .uri(format!("/channels/{id}"))
+            .method("DELETE")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // After delete the channel must be gone — both via REST and DB.
+        let req = Request::builder().uri(format!("/channels/{id}")).body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let after_delete = state
+            .channel_store
+            .reveal_token(&tenant_ctx, &id)
+            .await
+            .expect("reveal_token after delete");
+        assert!(after_delete.is_none());
+    }
+
+    fn body_contains(body: &axum::body::Bytes, needle: &str) -> bool {
+        std::str::from_utf8(body).map(|s| s.contains(needle)).unwrap_or(false)
     }
 }

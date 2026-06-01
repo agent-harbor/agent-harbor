@@ -1,0 +1,47 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Multi-tenant bot/channel manager for Agent Harbor.
+//!
+//! This crate is the M1 deliverable of the Telegram-Chat initiative.  It
+//! replaces the single-workspace `.ah/channels.toml` filesystem registry
+//! with a tenant-scoped, DB-backed registry whose tokens never live on disk
+//! in plaintext.
+//!
+//! # Architecture
+//!
+//! - [`TokenCipher`]: AES-256-GCM helper.  Wraps and unwraps short payloads
+//!   under a 32-byte master key loaded from a file path declared on
+//!   `ServerConfig::token_encryption_key_path`.  Functions as the server's
+//!   **K**ey **E**ncryption **K**ey in the envelope-encryption design.
+//!
+//! - [`TenantDataKeyManager`]: envelope encryption.  Each tenant gets its
+//!   own **D**ata **E**ncryption **K**ey (DEK) wrapped under the server
+//!   master KEK and persisted in `tenant_data_keys`.  Per-channel tokens
+//!   are encrypted under the tenant DEK and persisted in `channel_secrets`.
+//!
+//! - [`ChannelStore`] trait + [`DbChannelStore`] impl: tenant-scoped CRUD
+//!   over the `channels` table.  `list`/`get` return masked tokens; only
+//!   the privileged [`ChannelStore::reveal_token`] decrypts (used solely by
+//!   the per-bot worker at startup).
+//!
+//! M2 builds on top of these primitives: the deep-link onboarding flow
+//! stores its platform bot row in `channels` with `purpose = 'platform'`
+//! and uses the same envelope-encryption surface to persist team-branded
+//! tokens once those land in M5.
+
+#![deny(rust_2018_idioms)]
+#![warn(missing_docs)]
+
+pub mod cipher;
+pub mod data_keys;
+pub mod error;
+pub mod store;
+
+pub use cipher::{TokenCipher, WrappedSecret};
+pub use data_keys::TenantDataKeyManager;
+pub use error::{BotManagerError, BotManagerResult};
+pub use store::{
+    ChannelRecord, ChannelStore, ChannelStoreError, ChannelUpdate, CreateChannelParams,
+    DbChannelStore, MaskedChannel, SupervisorChannelRow,
+};

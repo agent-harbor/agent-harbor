@@ -5,8 +5,6 @@
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
-use ah_core::channel_registry::ChannelRegistry;
-use ah_core::communication::ChannelRouter;
 use ah_core::heartbeat::{HeartbeatConfig, HeartbeatResult, HeartbeatScheduler};
 use ah_core::status_reporter::StatusReporter;
 use ah_lib_loader::AhLib;
@@ -31,7 +29,12 @@ pub enum ManagerCommands {
     Run(ManagerRunArgs),
     /// Query the REST manager status endpoint.
     Status(ManagerStatusArgs),
-    /// Register a communication channel with the workspace's Manager Agent
+    /// Register a communication channel with the workspace's Manager Agent.
+    ///
+    /// M1 (Telegram-Chat initiative): all channel state lives in the
+    /// AH server's database; this command POSTs to
+    /// `/api/v1/manager/channels` via the same REST target the rest of
+    /// the `ah` CLI uses.
     Join {
         /// Channel type
         #[arg(value_enum)]
@@ -75,14 +78,27 @@ pub enum ManagerCommands {
         /// Model override passed to the agent at spawn time.
         #[arg(long)]
         model: Option<String>,
+
+        /// REST target (server URL + auth).  Falls back to the local
+        /// daemon when unset.
+        #[command(flatten)]
+        rest: RestTargetArgs,
     },
     /// List registered communication channels
     Channels(ManagerChannelsArgs),
-    /// Unregister a communication channel
+    /// Unregister a communication channel.
+    ///
+    /// M1: routes through REST against the DB-backed channel registry;
+    /// `.ah/channels.toml` is no longer touched.
     Leave {
         /// Channel type to unregister
         #[arg(value_enum)]
         channel_type: ChannelType,
+
+        /// REST target (server URL + auth).  Falls back to the local
+        /// daemon when unset.
+        #[command(flatten)]
+        rest: RestTargetArgs,
     },
     /// Trigger an on-demand heartbeat check
     Heartbeat,
@@ -532,67 +548,101 @@ pub async fn run(
             agent,
             workspace,
             model,
+            rest,
         } => {
-            let mut config = HashMap::new();
+            let mut channel_config = HashMap::new();
             if let Some(url) = webhook_url {
-                config.insert("webhook_url".to_string(), url.clone());
+                channel_config.insert("webhook_url".to_string(), url.clone());
             }
             if let Some(token) = bot_token {
-                config.insert("bot_token".to_string(), token.clone());
+                channel_config.insert("bot_token".to_string(), token.clone());
             }
             if let Some(id) = chat_id {
-                config.insert("chat_id".to_string(), id.clone());
+                channel_config.insert("chat_id".to_string(), id.clone());
             }
             if let Some(host) = smtp_host {
-                config.insert("smtp_host".to_string(), host.clone());
+                channel_config.insert("smtp_host".to_string(), host.clone());
             }
             if let Some(addr) = from {
-                config.insert("from".to_string(), addr.clone());
+                channel_config.insert("from".to_string(), addr.clone());
             }
             if let Some(addr) = to {
-                config.insert("to".to_string(), addr.clone());
+                channel_config.insert("to".to_string(), addr.clone());
             }
             if let Some(value) = agent {
-                config.insert("agent".to_string(), value.clone());
+                channel_config.insert("agent".to_string(), value.clone());
             }
             if let Some(value) = workspace {
-                config.insert("workspace".to_string(), value.clone());
+                channel_config.insert("workspace".to_string(), value.clone());
             }
             if let Some(value) = model {
-                config.insert("model".to_string(), value.clone());
+                channel_config.insert("model".to_string(), value.clone());
             }
 
-            let mut registry = ChannelRegistry::load(workspace_root);
-            registry.join(&channel_type.to_string(), config);
-            registry.save(workspace_root)?;
-
-            println!("Registered {} channel.", channel_type);
+            // M1: route through REST against the DB-backed channel
+            // registry; no filesystem touch.
+            let target = rest.client_or_local_daemon(config)?;
+            let response: serde_json::Value = target
+                .post_json(
+                    "/api/v1/manager/channels",
+                    &serde_json::json!({
+                        "channel_type": channel_type.to_string(),
+                        "config": channel_config,
+                    }),
+                )
+                .await?;
+            if json {
+                print_json_value(response)?;
+            } else {
+                println!("Registered {channel_type} channel.");
+                if let Some(id) = response.get("id").and_then(serde_json::Value::as_str) {
+                    println!("  id: {id}");
+                }
+            }
         }
         ManagerCommands::Channels(channels_args) => {
-            if channels_args.rest.remote_server.is_some()
-                || config.startup().remote_server.is_some()
-                || config.network().service_base_url.is_some()
-                || std::env::var("AH_REMOTE_SERVER").is_ok()
-                || std::env::var("AH_REST_BASE_URL").is_ok()
-            {
-                run_remote_channels(channels_args, config, json).await?;
-            } else {
-                run_local_channels(workspace_root, json)?;
-            }
+            // M1: all channel lookups go through REST.  The remote/local
+            // distinction collapses — there's no on-disk registry to
+            // read in "local mode" anymore.
+            run_remote_channels(channels_args, config, json).await?;
         }
-        ManagerCommands::Leave { channel_type } => {
-            let mut registry = ChannelRegistry::load(workspace_root);
+        ManagerCommands::Leave { channel_type, rest } => {
+            let target = rest.client_or_local_daemon(config)?;
             let name = channel_type.to_string();
-            if registry.leave(&name) {
-                registry.save(workspace_root)?;
-                println!("Unregistered {name} channel.");
-            } else {
-                println!("Channel '{name}' is not registered.");
+            // We don't know the channel's `id` here — the M0 CLI used
+            // the channel_type as the registry key.  Look it up via the
+            // REST list endpoint and delete the first match.
+            let listed: serde_json::Value = target.get_json("/api/v1/manager/channels").await?;
+            let id = listed
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter().find(|item| {
+                        item.get("channel_type").and_then(serde_json::Value::as_str)
+                            == Some(name.as_str())
+                    })
+                })
+                .and_then(|item| item.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            match id {
+                Some(id) => {
+                    let _: serde_json::Value =
+                        target.delete_json(&format!("/api/v1/manager/channels/{id}")).await?;
+                    println!("Unregistered {name} channel (id={id}).");
+                }
+                None => {
+                    println!("Channel '{name}' is not registered.");
+                }
             }
+            let _ = workspace_root; // M1 no longer touches the workspace root
         }
         ManagerCommands::Heartbeat => {
-            let registry = ChannelRegistry::load(workspace_root);
-            let router = ChannelRouter::from_registry(&registry);
+            // M1: the heartbeat scheduler uses the in-process channel
+            // router that was constructed once at server startup.  When
+            // invoked from the CLI without a running server, the router
+            // is empty (CLI-only) and heartbeat output goes to stdout.
+            let registry = ah_core::channel_registry::ChannelRegistry::default();
+            let router = ah_core::communication::ChannelRouter::from_registry(&registry);
             let reporter = Arc::new(StatusReporter::with_router(router));
             let config = HeartbeatConfig::default();
             let scheduler = HeartbeatScheduler::new(
@@ -622,45 +672,12 @@ pub async fn run(
     Ok(())
 }
 
-fn run_local_channels(workspace_root: &Path, json: bool) -> anyhow::Result<()> {
-    let registry = ChannelRegistry::load(workspace_root);
-    if json {
-        let channels: Vec<_> = registry
-            .channels
-            .iter()
-            .map(|(name, reg)| {
-                serde_json::json!({
-                    "id": name,
-                    "channelType": reg.channel_type,
-                    "registeredAt": reg.registered_at,
-                    "config": mask_manager_config(&reg.config),
-                })
-            })
-            .collect();
-        print_json_value(serde_json::json!(channels))?;
-    } else if registry.channels.is_empty() {
-        println!("No communication channels registered.");
-        println!("Use 'ah manager join <channel-type>' to register one.");
-    } else {
-        println!("Registered channels:");
-        for (name, reg) in &registry.channels {
-            println!("  {name}");
-            println!("    Type: {}", reg.channel_type);
-            println!("    Registered: {}", reg.registered_at);
-            for (key, value) in mask_manager_config(&reg.config) {
-                println!("    {key}: {value}");
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn run_remote_channels(
     args: &ManagerChannelsArgs,
     config: &Config,
     json: bool,
 ) -> anyhow::Result<()> {
-    let target = args.rest.client(config)?;
+    let target = args.rest.client_or_local_daemon(config)?;
     let response: serde_json::Value = match &args.command {
         None | Some(ManagerChannelCommands::List) => {
             target.get_json("/api/v1/manager/channels").await?
@@ -716,24 +733,6 @@ fn parse_key_value(value: &str) -> Result<(String, String), String> {
         return Err("key cannot be empty".to_string());
     }
     Ok((key.to_string(), value.to_string()))
-}
-
-fn mask_manager_config(config: &HashMap<String, String>) -> HashMap<String, String> {
-    config
-        .iter()
-        .map(|(key, value)| {
-            let display = if key.contains("token") || key.contains("secret") {
-                if value.len() <= 8 {
-                    "****".to_string()
-                } else {
-                    format!("{}...{}", &value[..4], &value[value.len() - 4..])
-                }
-            } else {
-                value.clone()
-            };
-            (key.clone(), display)
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Cut M1 task #13 (ah-bot-manager crate skeleton); land DB migration + envelope-encryption + ChannelStore. M2 introduces a TelegramApiClient trait abstraction so all subsequent work is mock-testable; real Telegram cutover is a single config flip at the end.
+  :next_steps: Cut M2 — TelegramApiClient trait abstraction + shared platform bot with t.me deep-link onboarding. M2 makes all subsequent work mock-testable; real Telegram cutover is a single config flip at the end.
   :last_updated: 2026-06-01
-  :current_milestone: M1
-  :executive_summary: Multi-tenant Telegram chat, mock-first. M0 done. M1-M5: DB registry, deep-link platform bot, multi-bot supervisor, webhooks, branded bots. Cutover is one config knob.
+  :current_milestone: M2
+  :executive_summary: Multi-tenant Telegram chat, mock-first. M0+M1 done. M2-M5: deep-link platform bot, multi-bot supervisor, webhooks, branded bots. Cutover is one config knob.
   :END:
 
 * Introduction
@@ -140,46 +140,53 @@
 
 ** M1: Multi-tenant DB-backed channel registry
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] =crates/ah-bot-manager= crate skeleton (Cargo.toml, lib.rs, error types) registered as a workspace member
-    - [ ] DB migration: =channels=, =channel_secrets=, =tenant_data_keys= tables; =channels.chat_id= nullable from the start (M2 binds dynamically, not via static config)
-    - [ ] TokenCipher (AES-256-GCM, master key loaded from =ServerConfig::token_encryption_key_path=, rotation helper)
-    - [ ] TenantDataKeyManager: envelope encryption (per-tenant DEK wrapped under server master KEK, lazy DEK creation on first bot, per-tenant rotation API)
-    - [ ] ChannelStore trait + DbChannelStore impl: tenant-scoped CRUD; list/get paths return masked tokens; only privileged =reveal_token()= decrypts (used solely by the per-bot worker at startup)
-    - [ ] Rewrite =/api/v1/manager/channels= handlers onto DbChannelStore; drop =.ah/channels.toml= support entirely (no migration tool — no existing users)
-    - [ ] Dispatcher reads its single bot row from the DB (multi-bot lands in M3)
-    - [ ] =chat_telegram_roundtrip.rs= seeds the DB (tenant_data_keys row + channels row + channel_secrets row) instead of writing =.ah/channels.toml=
+    - [x] =crates/ah-bot-manager= crate skeleton (Cargo.toml, lib.rs, error types) registered as a workspace member
+    - [x] DB migration: =channels=, =channel_secrets=, =tenant_data_keys= tables; =channels.chat_id= nullable from the start (M2 binds dynamically, not via static config)
+    - [x] TokenCipher (AES-256-GCM, master key loaded from =ServerConfig::token_encryption_key_path=, rotation helper)
+    - [x] TenantDataKeyManager: envelope encryption (per-tenant DEK wrapped under server master KEK, lazy DEK creation on first bot, per-tenant rotation API)
+    - [x] ChannelStore trait + DbChannelStore impl: tenant-scoped CRUD; list/get paths return masked tokens; only privileged =reveal_token()= decrypts (used solely by the per-bot worker at startup)
+    - [x] Rewrite =/api/v1/manager/channels= handlers onto DbChannelStore; drop =.ah/channels.toml= support entirely (no migration tool — no existing users)
+    - [x] Dispatcher reads its single bot row from the DB (multi-bot lands in M3)
+    - [x] =chat_telegram_roundtrip.rs= seeds the DB (tenant_data_keys row + channels row + channel_secrets row) instead of writing =.ah/channels.toml=
 
 *** Verification
     - test_name: token_cipher_round_trip
+      file: crates/ah-bot-manager/src/cipher.rs
       description: AES-GCM wrap → unwrap returns the plaintext; tampering with the ciphertext or tag returns an auth-failure error
-      status: pending
+      status: passed
     - test_name: token_cipher_rotation
+      file: crates/ah-bot-manager/src/cipher.rs
       description: rotate() with an old key re-wraps existing secrets and the new wrapper unwraps correctly
-      status: pending
+      status: passed
     - test_name: tenant_data_key_isolation
+      file: crates/ah-bot-manager/src/data_keys.rs
       description: A wrapper made under tenant A's DEK cannot be decrypted under tenant B's DEK
-      status: pending
+      status: passed
     - test_name: tenant_data_key_rotation_rewraps_all_channel_secrets
+      file: crates/ah-bot-manager/src/store.rs
       description: rotate_tenant_key(t) iterates every channel_secret row for tenant t and re-wraps them under a new DEK
-      status: pending
+      status: passed
     - test_name: db_channel_store_crud_round_trip
+      file: crates/ah-bot-manager/src/store.rs
       description: ChannelStore create/get/list/update/delete round-trip with tenant scoping
-      status: pending
+      status: passed
     - test_name: db_channel_store_token_never_leaks_in_list
+      file: crates/ah-bot-manager/src/store.rs
       description: list() / get() return only masked tokens; reveal_token() is the sole path that exposes plaintext
-      status: pending
+      status: passed
     - test_name: manager_channels_handler_uses_db_store
+      file: crates/ah-rest-server/src/handlers/manager_channels.rs
       description: POST/GET/PATCH/DELETE /api/v1/manager/channels round-trip the data through DbChannelStore (no filesystem)
-      status: pending
+      status: passed
     - test_name: telegram_inbound_reaches_agent_and_reply_is_sent
       file: crates/ah-rest-server/tests/chat_telegram_roundtrip.rs
       description: End-to-end test, now seeded from the DB instead of .ah/channels.toml
-      status: pending
+      status: passed
 
 ** M2: TelegramApiClient abstraction + shared platform bot with t.me deep-link onboarding
    :PROPERTIES:

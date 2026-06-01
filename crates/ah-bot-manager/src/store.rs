@@ -1,0 +1,964 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Tenant-scoped channel registry.
+//!
+//! This module replaces the old `.ah/channels.toml` filesystem registry.
+//! Every channel row carries a `tenant_id`; queries filter on it
+//! automatically so callers cannot accidentally read another tenant's
+//! data.  Tokens are never persisted in plaintext: they live in
+//! `channel_secrets` wrapped under the per-tenant DEK (envelope
+//! encryption via [`crate::TenantDataKeyManager`]).
+//!
+//! # Token masking
+//!
+//! `list` and `get` always return masked tokens via [`MaskedChannel`].
+//! The privileged [`ChannelStore::reveal_token`] method is the only path
+//! that decrypts plaintext, and it's intended to be called only by the
+//! per-bot supervisor worker at startup (and by audited admin tooling).
+
+use ah_local_db::{Database, TenantContext};
+use async_trait::async_trait;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use std::collections::HashMap;
+use std::sync::Arc;
+use thiserror::Error;
+
+use crate::data_keys::TenantDataKeyManager;
+use crate::error::BotManagerError;
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+/// Full channel record as stored in the database.  Does **not** carry the
+/// plaintext token — callers must go through [`ChannelStore::reveal_token`]
+/// for that.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelRecord {
+    /// Stable UUID for this channel (string form).
+    pub id: String,
+    /// Channel type (`"telegram"`, `"slack"`, `"email"`).
+    pub channel_type: String,
+    /// Telegram `chat_id` or other channel-specific conversation key.
+    /// Nullable so M2's deep-link onboarding can leave the column unset
+    /// at provisioning time and bind it dynamically later.
+    pub chat_id: Option<String>,
+    /// M2 marker for the shared platform bot (`"platform"`).  Future
+    /// purposes (per-team branded bots, etc.) reuse the column.
+    pub purpose: Option<String>,
+    /// `"active" | "paused" | "errored"`.
+    pub status: String,
+    /// Agent the inbound dispatcher should spawn (e.g. `"claude"`).
+    pub agent: Option<String>,
+    /// Workspace path the agent runs in.
+    pub workspace_path: Option<String>,
+    /// Model override.
+    pub model: Option<String>,
+    /// Catch-all for channel-specific non-sensitive config.  Stored as
+    /// JSON; preserved verbatim across `update` calls unless the caller
+    /// passes a new value.
+    pub config: HashMap<String, String>,
+    /// RFC3339.
+    pub created_at: String,
+    /// RFC3339.
+    pub updated_at: String,
+}
+
+/// Channel record returned by `list` / `get`, with the token masked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaskedChannel {
+    /// Full row metadata.
+    #[serde(flatten)]
+    pub record: ChannelRecord,
+    /// Masked representation of the bot token / webhook secret.  Empty
+    /// string when no `channel_secrets` row exists yet.  Format:
+    /// `"<first4>...<last4>"` for tokens longer than 8 chars, else
+    /// `"****"`.  Never carries plaintext.
+    pub token_masked: String,
+}
+
+/// Parameters for creating a new channel.
+#[derive(Debug, Clone, Default)]
+pub struct CreateChannelParams {
+    /// If `None`, a fresh UUID is generated.
+    pub id: Option<String>,
+    /// Required.
+    pub channel_type: String,
+    /// Optional.  M2 leaves this `None` at provisioning time.
+    pub chat_id: Option<String>,
+    /// Optional M2 marker.
+    pub purpose: Option<String>,
+    /// Optional plaintext token / secret.  When provided, encrypted under
+    /// the tenant DEK and persisted in `channel_secrets`.
+    pub token: Option<String>,
+    /// Agent override.
+    pub agent: Option<String>,
+    /// Workspace path override.
+    pub workspace_path: Option<String>,
+    /// Model override.
+    pub model: Option<String>,
+    /// Non-sensitive config (webhook URL, SMTP host, …).
+    pub config: HashMap<String, String>,
+}
+
+/// Update payload for `ChannelStore::update`.  Each field is `Some(_)` to
+/// overwrite or `None` to leave the existing value in place.
+#[derive(Debug, Clone, Default)]
+pub struct ChannelUpdate {
+    /// Replace `channel_type`.
+    pub channel_type: Option<String>,
+    /// Replace `chat_id`.
+    pub chat_id: Option<Option<String>>,
+    /// Replace `purpose`.
+    pub purpose: Option<Option<String>>,
+    /// Replace `status` (allowed values: `active`, `paused`, `errored`).
+    pub status: Option<String>,
+    /// Replace `agent`.
+    pub agent: Option<Option<String>>,
+    /// Replace `workspace_path`.
+    pub workspace_path: Option<Option<String>>,
+    /// Replace `model`.
+    pub model: Option<Option<String>>,
+    /// Merge-update non-sensitive config keys.  Each entry is added to
+    /// the existing JSON map (overwriting any colliding key); keys
+    /// already in the row but not mentioned here are preserved.
+    pub config_merge: HashMap<String, String>,
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Errors specific to channel store operations.
+#[derive(Debug, Error)]
+pub enum ChannelStoreError {
+    /// No channel row with the given id exists in the current tenant.
+    #[error("channel '{0}' not found")]
+    NotFound(String),
+    /// Bubbled up from the bot-manager layer (envelope crypto, DB, etc.).
+    #[error(transparent)]
+    Manager(#[from] BotManagerError),
+}
+
+impl From<sqlx::Error> for ChannelStoreError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Manager(BotManagerError::from(err))
+    }
+}
+
+impl From<serde_json::Error> for ChannelStoreError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Manager(BotManagerError::from(err))
+    }
+}
+
+impl From<ah_local_db::Error> for ChannelStoreError {
+    fn from(err: ah_local_db::Error) -> Self {
+        Self::Manager(BotManagerError::from(err))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trait
+// ---------------------------------------------------------------------------
+
+/// Tenant-scoped registry of communication channels.
+///
+/// `Send + Sync` so it can live in `Arc<dyn ChannelStore>` on `AppState`.
+#[async_trait]
+pub trait ChannelStore: Send + Sync {
+    /// Create a new channel row.  When `params.token` is `Some`, the
+    /// token is encrypted under the tenant DEK (lazily created if
+    /// missing) and persisted in `channel_secrets`.
+    async fn create(
+        &self,
+        tenant: &TenantContext,
+        params: &CreateChannelParams,
+    ) -> Result<MaskedChannel, ChannelStoreError>;
+
+    /// Look up a single channel by id within `tenant`.  Token always masked.
+    async fn get(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<Option<MaskedChannel>, ChannelStoreError>;
+
+    /// List every channel in `tenant`.  Tokens masked.
+    async fn list(&self, tenant: &TenantContext) -> Result<Vec<MaskedChannel>, ChannelStoreError>;
+
+    /// Apply an [`ChannelUpdate`] to an existing channel.  Returns
+    /// [`ChannelStoreError::NotFound`] when the id is unknown.  Does
+    /// **not** update the token; use [`Self::set_token`] for that.
+    async fn update(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+        update: &ChannelUpdate,
+    ) -> Result<MaskedChannel, ChannelStoreError>;
+
+    /// Delete a channel and its `channel_secrets` row.
+    async fn delete(&self, tenant: &TenantContext, id: &str) -> Result<(), ChannelStoreError>;
+
+    /// Replace (or set, when absent) the encrypted token for an existing
+    /// channel.  Pass `None` to delete the secret.
+    async fn set_token(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+        plaintext: Option<&str>,
+    ) -> Result<(), ChannelStoreError>;
+
+    /// **Privileged** — return the plaintext token for a channel.  Intended
+    /// for the per-bot worker at startup and audited admin tooling only.
+    /// Returns `Ok(None)` when no secret has been stored.
+    async fn reveal_token(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<Option<String>, ChannelStoreError>;
+
+    /// List every channel row across all tenants whose status is
+    /// `"active"`, ordered by `created_at ASC`.  Used by the per-bot
+    /// supervisor to spawn workers without needing per-tenant fan-out.
+    /// M1 uses this to pick the first row for the single-bot dispatcher;
+    /// M3 introduces the full multi-bot supervisor.
+    async fn list_for_supervisor(&self) -> Result<Vec<SupervisorChannelRow>, ChannelStoreError>;
+}
+
+/// A single row returned by [`ChannelStore::list_for_supervisor`].
+///
+/// Carries the `tenant_id` explicitly (since this is the cross-tenant
+/// supervisor view) so the supervisor can build a tenant-scoped
+/// dispatcher from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorChannelRow {
+    /// Channel id.
+    pub id: String,
+    /// UUID of the tenant that owns this channel.
+    pub tenant_id: String,
+    /// Channel type.
+    pub channel_type: String,
+    /// Telegram `chat_id` (M0/M1).  M2's deep-link flow leaves this `None`.
+    pub chat_id: Option<String>,
+    /// M2 marker.
+    pub purpose: Option<String>,
+    /// Status (always `"active"` for rows returned here).
+    pub status: String,
+    /// Agent override.
+    pub agent: Option<String>,
+    /// Workspace path override.
+    pub workspace_path: Option<String>,
+    /// Model override.
+    pub model: Option<String>,
+    /// Non-sensitive config.
+    pub config: HashMap<String, String>,
+}
+
+// ---------------------------------------------------------------------------
+// DB-backed impl
+// ---------------------------------------------------------------------------
+
+/// SQL-backed [`ChannelStore`] implementation.
+///
+/// Holds an `Arc<Database>` and an `Arc<TenantDataKeyManager>`; both are
+/// constructed once at server startup and reused across requests.
+pub struct DbChannelStore {
+    db: Arc<Database>,
+    dek_manager: Arc<TenantDataKeyManager>,
+}
+
+impl DbChannelStore {
+    /// Construct a new store.
+    pub fn new(db: Arc<Database>, dek_manager: Arc<TenantDataKeyManager>) -> Self {
+        Self { db, dek_manager }
+    }
+
+    /// Mask a plaintext token the same way the REST handler does.
+    fn mask_token(plaintext: &str) -> String {
+        if plaintext.len() <= 8 {
+            "****".to_string()
+        } else {
+            format!(
+                "{}...{}",
+                &plaintext[..4],
+                &plaintext[plaintext.len() - 4..]
+            )
+        }
+    }
+
+    async fn fetch_masked(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<Option<MaskedChannel>, ChannelStoreError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, channel_type, chat_id, purpose, status, agent,
+                   workspace_path, model, config_json, created_at, updated_at
+            FROM channels
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(id)
+        .bind(tenant.tenant_id().as_str())
+        .fetch_optional(self.db.pool())
+        .await?;
+
+        let Some(row) = row else { return Ok(None) };
+        let record = Self::row_to_record(&row)?;
+        let token_masked = self.compute_masked_token(tenant, &record.id).await?;
+        Ok(Some(MaskedChannel {
+            record,
+            token_masked,
+        }))
+    }
+
+    async fn compute_masked_token(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<String, ChannelStoreError> {
+        // Decrypt under the tenant DEK so we can compute "<first4>…<last4>".
+        // Returning the masked form (rather than just "***") makes it
+        // trivial for operators to confirm "yes that's the right bot" via
+        // the manager UI without ever exposing the plaintext to network
+        // serialization.
+        match self.reveal_token_inner(tenant, id).await? {
+            Some(plaintext) => Ok(Self::mask_token(&plaintext)),
+            None => Ok(String::new()),
+        }
+    }
+
+    fn row_to_record(row: &sqlx::any::AnyRow) -> Result<ChannelRecord, ChannelStoreError> {
+        let config_json: String = row.try_get("config_json")?;
+        let config: HashMap<String, String> = if config_json.is_empty() {
+            HashMap::new()
+        } else {
+            serde_json::from_str(&config_json)?
+        };
+        Ok(ChannelRecord {
+            id: row.try_get("id")?,
+            channel_type: row.try_get("channel_type")?,
+            chat_id: row.try_get("chat_id")?,
+            purpose: row.try_get("purpose")?,
+            status: row.try_get("status")?,
+            agent: row.try_get("agent")?,
+            workspace_path: row.try_get("workspace_path")?,
+            model: row.try_get("model")?,
+            config,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+
+    async fn reveal_token_inner(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<Option<String>, ChannelStoreError> {
+        let row = sqlx::query(
+            r#"
+            SELECT nonce, ciphertext
+            FROM channel_secrets
+            WHERE channel_id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(id)
+        .bind(tenant.tenant_id().as_str())
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let nonce: Vec<u8> = row.try_get("nonce")?;
+        let ciphertext: Vec<u8> = row.try_get("ciphertext")?;
+        let wrapped = crate::cipher::WrappedSecret { nonce, ciphertext };
+        let plaintext = self.dek_manager.decrypt_for_tenant(tenant, &wrapped).await?;
+        let s = String::from_utf8(plaintext).map_err(|e| {
+            ChannelStoreError::Manager(BotManagerError::other(format!(
+                "channel_secrets row for {id} is not valid UTF-8: {e}"
+            )))
+        })?;
+        Ok(Some(s))
+    }
+}
+
+#[async_trait]
+impl ChannelStore for DbChannelStore {
+    async fn create(
+        &self,
+        tenant: &TenantContext,
+        params: &CreateChannelParams,
+    ) -> Result<MaskedChannel, ChannelStoreError> {
+        if params.channel_type.is_empty() {
+            return Err(ChannelStoreError::Manager(BotManagerError::other(
+                "channel_type is required",
+            )));
+        }
+        let id = params.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let now = Utc::now().to_rfc3339();
+        let config_json = serde_json::to_string(&params.config)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO channels
+                (id, tenant_id, channel_type, chat_id, purpose, status,
+                 agent, workspace_path, model, config_json,
+                 created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(tenant.tenant_id().as_str())
+        .bind(&params.channel_type)
+        .bind(&params.chat_id)
+        .bind(&params.purpose)
+        .bind(&params.agent)
+        .bind(&params.workspace_path)
+        .bind(&params.model)
+        .bind(&config_json)
+        .bind(&now)
+        .bind(&now)
+        .execute(self.db.pool())
+        .await?;
+
+        if let Some(plaintext) = params.token.as_deref() {
+            self.set_token(tenant, &id, Some(plaintext)).await?;
+        }
+
+        self.fetch_masked(tenant, &id).await?.ok_or_else(|| {
+            ChannelStoreError::Manager(BotManagerError::other(format!(
+                "create: channel {id} not visible after INSERT"
+            )))
+        })
+    }
+
+    async fn get(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<Option<MaskedChannel>, ChannelStoreError> {
+        self.fetch_masked(tenant, id).await
+    }
+
+    async fn list(&self, tenant: &TenantContext) -> Result<Vec<MaskedChannel>, ChannelStoreError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, channel_type, chat_id, purpose, status, agent,
+                   workspace_path, model, config_json, created_at, updated_at
+            FROM channels
+            WHERE tenant_id = ?
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(tenant.tenant_id().as_str())
+        .fetch_all(self.db.pool())
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            let record = Self::row_to_record(row)?;
+            let token_masked = self.compute_masked_token(tenant, &record.id).await?;
+            out.push(MaskedChannel {
+                record,
+                token_masked,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn update(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+        update: &ChannelUpdate,
+    ) -> Result<MaskedChannel, ChannelStoreError> {
+        // Load the existing row so we can merge `config_merge` and only
+        // overwrite the columns the caller mentioned.
+        let existing = self
+            .fetch_masked(tenant, id)
+            .await?
+            .ok_or_else(|| ChannelStoreError::NotFound(id.to_string()))?
+            .record;
+
+        let channel_type = update.channel_type.clone().unwrap_or(existing.channel_type);
+        let chat_id = update.chat_id.clone().unwrap_or(existing.chat_id);
+        let purpose = update.purpose.clone().unwrap_or(existing.purpose);
+        let status = update.status.clone().unwrap_or(existing.status);
+        let agent = update.agent.clone().unwrap_or(existing.agent);
+        let workspace_path = update.workspace_path.clone().unwrap_or(existing.workspace_path);
+        let model = update.model.clone().unwrap_or(existing.model);
+
+        let mut merged_config = existing.config;
+        for (k, v) in &update.config_merge {
+            merged_config.insert(k.clone(), v.clone());
+        }
+        let config_json = serde_json::to_string(&merged_config)?;
+
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE channels
+            SET channel_type = ?,
+                chat_id = ?,
+                purpose = ?,
+                status = ?,
+                agent = ?,
+                workspace_path = ?,
+                model = ?,
+                config_json = ?,
+                updated_at = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(&channel_type)
+        .bind(&chat_id)
+        .bind(&purpose)
+        .bind(&status)
+        .bind(&agent)
+        .bind(&workspace_path)
+        .bind(&model)
+        .bind(&config_json)
+        .bind(&now)
+        .bind(id)
+        .bind(tenant.tenant_id().as_str())
+        .execute(self.db.pool())
+        .await?;
+
+        self.fetch_masked(tenant, id).await?.ok_or_else(|| {
+            ChannelStoreError::Manager(BotManagerError::other(format!(
+                "update: channel {id} vanished after UPDATE"
+            )))
+        })
+    }
+
+    async fn delete(&self, tenant: &TenantContext, id: &str) -> Result<(), ChannelStoreError> {
+        // FOREIGN KEY ... ON DELETE CASCADE handles the channel_secrets row
+        // for SQLite when foreign_keys=ON.  We DELETE the secret row
+        // explicitly as well to keep behaviour consistent across backends
+        // and across PRAGMA states.
+        sqlx::query("DELETE FROM channel_secrets WHERE channel_id = ? AND tenant_id = ?")
+            .bind(id)
+            .bind(tenant.tenant_id().as_str())
+            .execute(self.db.pool())
+            .await?;
+
+        let result = sqlx::query("DELETE FROM channels WHERE id = ? AND tenant_id = ?")
+            .bind(id)
+            .bind(tenant.tenant_id().as_str())
+            .execute(self.db.pool())
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(ChannelStoreError::NotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn set_token(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+        plaintext: Option<&str>,
+    ) -> Result<(), ChannelStoreError> {
+        // Confirm the channel exists in this tenant before touching the secret.
+        let exists: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM channels WHERE id = ? AND tenant_id = ?")
+                .bind(id)
+                .bind(tenant.tenant_id().as_str())
+                .fetch_one(self.db.pool())
+                .await?;
+        if exists.0 == 0 {
+            return Err(ChannelStoreError::NotFound(id.to_string()));
+        }
+
+        match plaintext {
+            None => {
+                sqlx::query("DELETE FROM channel_secrets WHERE channel_id = ? AND tenant_id = ?")
+                    .bind(id)
+                    .bind(tenant.tenant_id().as_str())
+                    .execute(self.db.pool())
+                    .await?;
+            }
+            Some(pt) => {
+                let wrapped = self.dek_manager.encrypt_for_tenant(tenant, pt.as_bytes()).await?;
+                let now = Utc::now().to_rfc3339();
+                // UPSERT-style: SQLite + Postgres both support
+                // ON CONFLICT DO UPDATE for this purpose.
+                sqlx::query(
+                    r#"
+                    INSERT INTO channel_secrets
+                        (channel_id, tenant_id, nonce, ciphertext, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(channel_id) DO UPDATE SET
+                        nonce = excluded.nonce,
+                        ciphertext = excluded.ciphertext,
+                        updated_at = excluded.updated_at
+                    "#,
+                )
+                .bind(id)
+                .bind(tenant.tenant_id().as_str())
+                .bind(&wrapped.nonce)
+                .bind(&wrapped.ciphertext)
+                .bind(&now)
+                .bind(&now)
+                .execute(self.db.pool())
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn reveal_token(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<Option<String>, ChannelStoreError> {
+        self.reveal_token_inner(tenant, id).await
+    }
+
+    async fn list_for_supervisor(&self) -> Result<Vec<SupervisorChannelRow>, ChannelStoreError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, tenant_id, channel_type, chat_id, purpose, status, agent,
+                   workspace_path, model, config_json
+            FROM channels
+            WHERE status = 'active'
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .fetch_all(self.db.pool())
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            let config_json: String = row.try_get("config_json")?;
+            let config: HashMap<String, String> = if config_json.is_empty() {
+                HashMap::new()
+            } else {
+                serde_json::from_str(&config_json)?
+            };
+            out.push(SupervisorChannelRow {
+                id: row.try_get("id")?,
+                tenant_id: row.try_get("tenant_id")?,
+                channel_type: row.try_get("channel_type")?,
+                chat_id: row.try_get("chat_id")?,
+                purpose: row.try_get("purpose")?,
+                status: row.try_get("status")?,
+                agent: row.try_get("agent")?,
+                workspace_path: row.try_get("workspace_path")?,
+                model: row.try_get("model")?,
+                config,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TokenCipher;
+    use ah_local_db::TenantId;
+
+    async fn fresh_store() -> (DbChannelStore, Arc<TenantDataKeyManager>, Arc<Database>) {
+        let db = Arc::new(Database::open_in_memory().await.expect("open db"));
+        let cipher = Arc::new(TokenCipher::generate());
+        let dek_manager = Arc::new(TenantDataKeyManager::new(db.clone(), cipher.clone()));
+        let store = DbChannelStore::new(db.clone(), dek_manager.clone());
+        (store, dek_manager, db)
+    }
+
+    fn tenant(uuid: &str) -> TenantContext {
+        TenantContext::new(TenantId::new(uuid).expect("valid uuid"))
+    }
+
+    fn telegram_create_params(token: &str) -> CreateChannelParams {
+        let mut config = HashMap::new();
+        config.insert("bot_username".to_string(), "AhBot".to_string());
+        CreateChannelParams {
+            id: None,
+            channel_type: "telegram".to_string(),
+            chat_id: Some("42".to_string()),
+            purpose: None,
+            token: Some(token.to_string()),
+            agent: Some("mock-agent".to_string()),
+            workspace_path: None,
+            model: None,
+            config,
+        }
+    }
+
+    /// `db_channel_store_crud_round_trip` — `create` / `get` / `list` /
+    /// `update` / `delete` round-trip with tenant scoping.
+    #[tokio::test]
+    async fn db_channel_store_crud_round_trip() {
+        let (store, _dek, _db) = fresh_store().await;
+        let tenant_a = tenant("11111111-1111-1111-1111-111111111111");
+        let tenant_b = tenant("22222222-2222-2222-2222-222222222222");
+
+        // Create in tenant A.
+        let created = store
+            .create(
+                &tenant_a,
+                &telegram_create_params("123456789:secret-token-abcdef"),
+            )
+            .await
+            .expect("create");
+        assert_eq!(created.record.channel_type, "telegram");
+        assert_eq!(created.record.chat_id.as_deref(), Some("42"));
+        assert_eq!(created.record.status, "active");
+        assert_eq!(created.record.agent.as_deref(), Some("mock-agent"));
+        assert_eq!(
+            created.record.config.get("bot_username").map(String::as_str),
+            Some("AhBot")
+        );
+
+        let id = created.record.id.clone();
+
+        // Get works in tenant A …
+        let fetched_a = store.get(&tenant_a, &id).await.unwrap();
+        assert!(fetched_a.is_some(), "channel must exist in its own tenant");
+
+        // … but not in tenant B (tenant scoping).
+        let fetched_b = store.get(&tenant_b, &id).await.unwrap();
+        assert!(
+            fetched_b.is_none(),
+            "channel must not be visible to other tenants"
+        );
+
+        // List returns exactly one row for tenant A, zero for tenant B.
+        let list_a = store.list(&tenant_a).await.unwrap();
+        assert_eq!(list_a.len(), 1);
+        let list_b = store.list(&tenant_b).await.unwrap();
+        assert!(list_b.is_empty());
+
+        // Update: change status to paused and merge an extra config key.
+        let mut config_merge = HashMap::new();
+        config_merge.insert("webhook_url".to_string(), "https://example".to_string());
+        let updated = store
+            .update(
+                &tenant_a,
+                &id,
+                &ChannelUpdate {
+                    status: Some("paused".to_string()),
+                    config_merge,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update");
+        assert_eq!(updated.record.status, "paused");
+        assert_eq!(
+            updated.record.config.get("webhook_url").map(String::as_str),
+            Some("https://example")
+        );
+        // Pre-existing config key must be preserved.
+        assert_eq!(
+            updated.record.config.get("bot_username").map(String::as_str),
+            Some("AhBot")
+        );
+
+        // Cross-tenant update must NotFound.
+        let cross = store
+            .update(&tenant_b, &id, &ChannelUpdate::default())
+            .await
+            .expect_err("cross-tenant update must fail");
+        assert!(matches!(cross, ChannelStoreError::NotFound(_)));
+
+        // Delete in tenant A.
+        store.delete(&tenant_a, &id).await.expect("delete");
+        assert!(store.get(&tenant_a, &id).await.unwrap().is_none());
+
+        // Deleting again returns NotFound.
+        let again = store.delete(&tenant_a, &id).await.expect_err("second delete fails");
+        assert!(matches!(again, ChannelStoreError::NotFound(_)));
+    }
+
+    /// `db_channel_store_token_never_leaks_in_list` — `list()` / `get()`
+    /// return only masked tokens; `reveal_token()` is the sole path that
+    /// exposes plaintext.
+    #[tokio::test]
+    async fn db_channel_store_token_never_leaks_in_list() {
+        let (store, _dek, _db) = fresh_store().await;
+        let tenant_a = tenant("11111111-1111-1111-1111-111111111111");
+
+        let secret_token = "123456789:ABCDEFG_THIS_IS_THE_SECRET_TOKEN_xxxx";
+        let created = store
+            .create(&tenant_a, &telegram_create_params(secret_token))
+            .await
+            .expect("create");
+        let id = created.record.id.clone();
+
+        // After create, the masked form returned to the API caller must
+        // not contain the plaintext.
+        assert!(
+            !created.token_masked.is_empty(),
+            "masked token must be non-empty when a secret was provided"
+        );
+        assert!(
+            !created.token_masked.contains(secret_token),
+            "masked token must not contain the plaintext: {}",
+            created.token_masked
+        );
+        assert!(
+            created.token_masked.contains("..."),
+            "masked token must use the ellipsis form when long, got {}",
+            created.token_masked
+        );
+
+        // `list` and `get` must also return masked-only.
+        let listed = store.list(&tenant_a).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].token_masked.contains(secret_token));
+        assert!(listed[0].token_masked.contains("..."));
+
+        let fetched = store.get(&tenant_a, &id).await.unwrap().unwrap();
+        assert!(!fetched.token_masked.contains(secret_token));
+
+        // The full plaintext is only available via `reveal_token`.
+        let revealed = store.reveal_token(&tenant_a, &id).await.unwrap();
+        assert_eq!(revealed.as_deref(), Some(secret_token));
+
+        // Clearing the token via `set_token(None)` removes the secret
+        // but leaves the channel row in place.
+        store.set_token(&tenant_a, &id, None).await.expect("clear secret");
+        let after_clear = store.get(&tenant_a, &id).await.unwrap().unwrap();
+        assert_eq!(after_clear.token_masked, "");
+        let revealed_after = store.reveal_token(&tenant_a, &id).await.unwrap();
+        assert!(revealed_after.is_none());
+    }
+
+    /// `tenant_data_key_rotation_rewraps_all_channel_secrets` — placed
+    /// here (rather than in `data_keys.rs`) because it needs the
+    /// `channel_secrets` rows seeded via `DbChannelStore`.
+    #[tokio::test]
+    async fn tenant_data_key_rotation_rewraps_all_channel_secrets() {
+        let (store, dek_manager, db) = fresh_store().await;
+        let tenant_t = tenant("33333333-3333-3333-3333-333333333333");
+
+        // Seed three channels for tenant T with distinct tokens.
+        let token_1 = "111111111:bot-token-one";
+        let token_2 = "222222222:bot-token-two";
+        let token_3 = "333333333:bot-token-three";
+        let id_1 = store
+            .create(&tenant_t, &telegram_create_params(token_1))
+            .await
+            .expect("create 1")
+            .record
+            .id;
+        let id_2 = store
+            .create(&tenant_t, &telegram_create_params(token_2))
+            .await
+            .expect("create 2")
+            .record
+            .id;
+        let id_3 = store
+            .create(&tenant_t, &telegram_create_params(token_3))
+            .await
+            .expect("create 3")
+            .record
+            .id;
+
+        // Snapshot the wrapped ciphertexts so we can prove they changed.
+        async fn snapshot(db: &Database, tenant_id: &str, channel_id: &str) -> (Vec<u8>, Vec<u8>) {
+            let row = sqlx::query(
+                "SELECT nonce, ciphertext FROM channel_secrets WHERE channel_id = ? AND tenant_id = ?",
+            )
+            .bind(channel_id)
+            .bind(tenant_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            let nonce: Vec<u8> = row.try_get("nonce").unwrap();
+            let ct: Vec<u8> = row.try_get("ciphertext").unwrap();
+            (nonce, ct)
+        }
+
+        let before_1 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_1).await;
+        let before_2 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_2).await;
+        let before_3 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_3).await;
+
+        // Snapshot the wrapped DEK too — it should change after rotation.
+        async fn dek_snapshot(db: &Database, tenant_id: &str) -> (Vec<u8>, Vec<u8>) {
+            let row = sqlx::query(
+                "SELECT wrapped_dek_nonce, wrapped_dek_ciphertext FROM tenant_data_keys WHERE tenant_id = ?",
+            )
+            .bind(tenant_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            let nonce: Vec<u8> = row.try_get("wrapped_dek_nonce").unwrap();
+            let ct: Vec<u8> = row.try_get("wrapped_dek_ciphertext").unwrap();
+            (nonce, ct)
+        }
+        let dek_before = dek_snapshot(&db, tenant_t.tenant_id().as_str()).await;
+
+        // Rotate.
+        dek_manager.rotate_tenant_key(&tenant_t).await.expect("rotate");
+
+        // After rotation: every channel_secrets row must have changed.
+        let after_1 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_1).await;
+        let after_2 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_2).await;
+        let after_3 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_3).await;
+        assert_ne!(before_1, after_1, "channel 1 ciphertext must change");
+        assert_ne!(before_2, after_2, "channel 2 ciphertext must change");
+        assert_ne!(before_3, after_3, "channel 3 ciphertext must change");
+
+        // The wrapped DEK changed too.
+        let dek_after = dek_snapshot(&db, tenant_t.tenant_id().as_str()).await;
+        assert_ne!(dek_before, dek_after, "wrapped DEK must change");
+
+        // …but the plaintext tokens must still round-trip via the public API.
+        assert_eq!(
+            store.reveal_token(&tenant_t, &id_1).await.unwrap().as_deref(),
+            Some(token_1)
+        );
+        assert_eq!(
+            store.reveal_token(&tenant_t, &id_2).await.unwrap().as_deref(),
+            Some(token_2)
+        );
+        assert_eq!(
+            store.reveal_token(&tenant_t, &id_3).await.unwrap().as_deref(),
+            Some(token_3)
+        );
+    }
+
+    /// `list_for_supervisor` returns only `active` rows, ordered by creation.
+    #[tokio::test]
+    async fn list_for_supervisor_filters_to_active_rows() {
+        let (store, _dek, _db) = fresh_store().await;
+        let tenant_a = tenant("44444444-4444-4444-4444-444444444444");
+        let tenant_b = tenant("55555555-5555-5555-5555-555555555555");
+
+        let a1 = store
+            .create(&tenant_a, &telegram_create_params("token-a1"))
+            .await
+            .unwrap()
+            .record
+            .id;
+        let _ = store.create(&tenant_a, &telegram_create_params("token-a2")).await.unwrap();
+        let _ = store.create(&tenant_b, &telegram_create_params("token-b1")).await.unwrap();
+
+        // Pause one row — supervisor must not see it.
+        store
+            .update(
+                &tenant_a,
+                &a1,
+                &ChannelUpdate {
+                    status: Some("paused".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let supervisor_rows = store.list_for_supervisor().await.unwrap();
+        assert_eq!(
+            supervisor_rows.len(),
+            2,
+            "supervisor must see only the two remaining 'active' rows"
+        );
+        assert!(supervisor_rows.iter().all(|r| r.status == "active"));
+    }
+}

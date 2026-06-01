@@ -59,8 +59,16 @@ async fn spawn_export_server(
     };
     let db = Arc::new(ah_local_db::Database::open_in_memory().await?);
     let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
+    let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
+        Arc::clone(&db),
+        Arc::clone(&cipher),
+    ));
+    let channel_store: Arc<dyn ah_bot_manager::ChannelStore> = Arc::new(
+        ah_bot_manager::DbChannelStore::new(Arc::clone(&db), Arc::clone(&data_key_manager)),
+    );
     let state = AppState {
-        db,
+        db: Arc::clone(&db),
         config: config.clone(),
         session_store: Arc::clone(&store),
         agentfs_snapshots: Arc::new(
@@ -91,6 +99,8 @@ async fn spawn_export_server(
         ),
         hosted_platform: Arc::new(ah_rest_server::state::HostedPlatformStore::new()),
         channel_router: Arc::new(ah_core::communication::ChannelRouter::cli_only()),
+        channel_store,
+        data_key_manager,
     };
 
     let server = Server::with_state(config, state).await?;

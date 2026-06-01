@@ -4,15 +4,17 @@
 //! End-to-end integration test for the Telegram-style chat dispatcher.
 //!
 //! Exercises the exact code path an end user hits when they register a
-//! Telegram bot via `ah manager join telegram` and then send the bot a
-//! message:
+//! Telegram bot and then send the bot a message:
 //!
-//! 1. A `tempdir` workspace gets `.ah/channels.toml` written with a
-//!    Telegram channel pinned to `chat_id=42`.
+//! 1. The test seeds the M1 DB-backed channel registry directly:
+//!    inserts a `tenant_data_keys` row + a `channels` row + an
+//!    encrypted `channel_secrets` row pinned to `chat_id=42`.  No
+//!    `.ah/channels.toml` is involved — the filesystem registry was
+//!    retired in M1.
 //! 2. A wiremock server stands in for `api.telegram.org`; the test points
 //!    `TelegramChannel` at it via the `AH_TELEGRAM_BASE_URL` env var.
 //! 3. The real `ah_rest_server::Server::with_state` is booted in-process
-//!    against an in-memory SQLite database.  Its dispatcher's
+//!    against the seeded in-memory SQLite database.  Its dispatcher's
 //!    `MessageHandler` is swapped for a scripted one that returns a known
 //!    reply.
 //! 4. The wiremock instance is scripted to return one Telegram-style
@@ -259,20 +261,27 @@ async fn run_scenario_once(
     Ok(reply)
 }
 
-fn write_channels_toml(workspace_root: &std::path::Path) {
-    let ah_dir = workspace_root.join(".ah");
-    std::fs::create_dir_all(&ah_dir).unwrap();
-    let toml = format!(
-        r#"[channels.telegram]
-channel_type = "telegram"
-registered_at = "2026-05-31T00:00:00Z"
-
-[channels.telegram.config]
-bot_token = "{BOT_TOKEN}"
-chat_id = "{CHAT_ID}"
-"#
-    );
-    std::fs::write(ah_dir.join("channels.toml"), toml).unwrap();
+/// Seed the M1 DB-backed channel registry directly.
+///
+/// Inserts the per-tenant DEK + the `channels` row + the encrypted
+/// `channel_secrets` row that the dispatcher reads at startup.  This is
+/// the M1 replacement for the pre-M1 `.ah/channels.toml` write.
+async fn seed_telegram_channel(
+    store: &dyn ah_bot_manager::ChannelStore,
+    tenant: &ah_local_db::TenantContext,
+) {
+    let params = ah_bot_manager::CreateChannelParams {
+        id: None,
+        channel_type: "telegram".to_string(),
+        chat_id: Some(CHAT_ID.to_string()),
+        purpose: None,
+        token: Some(BOT_TOKEN.to_string()),
+        agent: None,
+        workspace_path: None,
+        model: None,
+        config: std::collections::HashMap::new(),
+    };
+    store.create(tenant, &params).await.expect("seed telegram channel");
 }
 
 /// First request to `getUpdates` returns one message; later requests return
@@ -356,7 +365,7 @@ async fn telegram_inbound_reaches_agent_and_reply_is_sent() {
 
     // ---- Set up the workspace and wiremock ----
     let workspace = TempDir::new().expect("tempdir");
-    write_channels_toml(workspace.path());
+    // No .ah/channels.toml needed; M1 reads channels from the DB.
 
     let telegram_mock = MockServer::start().await;
     mount_get_updates(&telegram_mock).await;
@@ -368,24 +377,6 @@ async fn telegram_inbound_reaches_agent_and_reply_is_sent() {
         std::env::set_var("AH_TELEGRAM_BASE_URL", telegram_mock.uri());
     }
 
-    // Sanity: the registry should load with one telegram channel.
-    {
-        let registry = ah_core::channel_registry::ChannelRegistry::load(workspace.path());
-        assert_eq!(
-            registry.channels.len(),
-            1,
-            "test channels.toml didn't parse cleanly: {:?}",
-            registry.channels
-        );
-        let reg = registry.channels.get("telegram").expect("telegram registration missing");
-        assert_eq!(
-            reg.config.get("chat_id").map(String::as_str),
-            Some("42"),
-            "chat_id config not persisted as expected: {:?}",
-            reg.config
-        );
-    }
-
     // ---- Build the REST server in-process ----
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -394,7 +385,46 @@ async fn telegram_inbound_reaches_agent_and_reply_is_sent() {
         ..ServerConfig::default()
     };
 
-    let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    // We need to seed the DB *before* Server::with_state runs, because
+    // the dispatcher snapshot and the shared ChannelRouter are both
+    // built from the DB at startup.  Build the state ourselves so we
+    // can seed the channel via the store, then re-build the router so
+    // it picks up the seeded row.
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    seed_telegram_channel(
+        state.channel_store.as_ref(),
+        &ah_local_db::TenantContext::default(),
+    )
+    .await;
+    // Rebuild the router post-seeding so TelegramChannel is included.
+    let router =
+        ah_rest_server::build_initial_channel_router_from_store(state.channel_store.as_ref()).await;
+    state.channel_router = router;
+
+    // Sanity check: the channel store now has exactly one telegram row
+    // with the expected chat_id.
+    {
+        let listed = state
+            .channel_store
+            .list(&ah_local_db::TenantContext::default())
+            .await
+            .expect("list channels");
+        assert_eq!(
+            listed.len(),
+            1,
+            "expected one seeded channel, got {listed:?}"
+        );
+        assert_eq!(
+            listed[0].record.channel_type, "telegram",
+            "seeded channel must be of type telegram"
+        );
+        assert_eq!(
+            listed[0].record.chat_id.as_deref(),
+            Some(CHAT_ID.to_string().as_str()),
+            "chat_id mismatch in seeded row"
+        );
+    }
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let scenario_path = manifest_dir.join(TELEGRAM_CHAT_SCENARIO);

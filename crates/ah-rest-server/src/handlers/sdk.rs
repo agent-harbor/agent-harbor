@@ -5,11 +5,10 @@
 
 use crate::config::DeploymentMode;
 use crate::error::{ServerError, ServerResult};
-use crate::handlers::manager_channels::load_registry_for_tenant;
 use crate::models::InternalSession;
 use crate::sdk_auth::SdkAuthContext;
 use crate::state::AppState;
-use ah_core::communication::{ChannelMessage, ChannelRouter, MessageId, Urgency};
+use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{TaskId, TaskLaunchParamsRecord, TaskStore, TenantContext};
 use ah_rest_api_contract::{
@@ -592,8 +591,11 @@ pub async fn send_notification(
         conversation: None,
     };
 
-    let registry = load_registry_for_tenant(&state.config, &tenant_ctx);
-    let router = ChannelRouter::from_registry(&registry);
+    // M1: build a tenant-scoped router on the fly from the DB-backed
+    // channel registry.  The shared startup-built router is the
+    // single-bot dispatcher's view (M3 will replace this with a
+    // per-tenant supervisor).
+    let router = build_tenant_channel_router(&state, &tenant_ctx).await;
     match router.route(&message) {
         Ok(message_id) => Ok(Json(SendNotificationResponse {
             id: message_id.0,
@@ -606,6 +608,62 @@ pub async fn send_notification(
             error: Some(err.to_string()),
         })),
     }
+}
+
+/// Build a tenant-scoped [`ChannelRouter`] from the DB-backed channel
+/// registry.  Filters `list_for_supervisor` to rows belonging to
+/// `tenant_ctx` and assembles a router via
+/// [`ChannelRouter::from_registry`].  Used by `send_notification` to
+/// preserve M0's tenant-isolation semantic: a notification minted from
+/// tenant B's SDK token must NOT fan out through tenant A's channels.
+async fn build_tenant_channel_router(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+) -> std::sync::Arc<ah_core::communication::ChannelRouter> {
+    use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
+    use ah_core::communication::ChannelRouter;
+    use std::collections::HashMap;
+
+    let mut registry = ChannelRegistry::default();
+    let rows = match state.channel_store.list_for_supervisor().await {
+        Ok(rows) => rows,
+        Err(_) => return std::sync::Arc::new(ChannelRouter::cli_only()),
+    };
+    for row in rows {
+        if row.tenant_id != tenant_ctx.tenant_id().as_str() {
+            continue;
+        }
+        let mut cfg: HashMap<String, String> = row.config.clone();
+        if let Some(chat_id) = row.chat_id.as_deref() {
+            cfg.insert("chat_id".to_string(), chat_id.to_string());
+        }
+        if let Some(agent) = row.agent.as_deref() {
+            cfg.insert("agent".to_string(), agent.to_string());
+        }
+        if let Some(workspace) = row.workspace_path.as_deref() {
+            cfg.insert("workspace".to_string(), workspace.to_string());
+        }
+        if let Some(model) = row.model.as_deref() {
+            cfg.insert("model".to_string(), model.to_string());
+        }
+        if let Ok(Some(plaintext)) = state.channel_store.reveal_token(tenant_ctx, &row.id).await {
+            let key = match row.channel_type.as_str() {
+                "telegram" | "slack" => "bot_token",
+                "email" => "smtp_pass",
+                _ => "token",
+            };
+            cfg.insert(key.to_string(), plaintext);
+        }
+        registry.channels.insert(
+            row.channel_type.clone(),
+            ChannelRegistration {
+                channel_type: row.channel_type,
+                config: cfg,
+                registered_at: chrono::Utc::now().to_rfc3339(),
+            },
+        );
+    }
+    std::sync::Arc::new(ChannelRouter::from_registry(&registry))
 }
 
 async fn require_tenant_parent_sessions(

@@ -253,7 +253,17 @@ impl MockServerDependencies {
             }
         };
 
-        let channel_router = crate::dependencies::build_initial_channel_router(&config);
+        let token_cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
+        let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
+            Arc::clone(&db),
+            Arc::clone(&token_cipher),
+        ));
+        let channel_store: Arc<dyn ah_bot_manager::ChannelStore> = Arc::new(
+            ah_bot_manager::DbChannelStore::new(Arc::clone(&db), Arc::clone(&data_key_manager)),
+        );
+        let channel_router =
+            crate::dependencies::build_initial_channel_router_from_store(channel_store.as_ref())
+                .await;
         let state = AppState {
             db,
             config,
@@ -286,6 +296,8 @@ impl MockServerDependencies {
             ),
             hosted_platform: Arc::new(crate::state::HostedPlatformStore::new()),
             channel_router,
+            channel_store,
+            data_key_manager,
         };
 
         Ok(Self {
@@ -1470,7 +1482,17 @@ impl RealAgentDependencies {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = AcpBridgeSessionStore::new(working_dir);
 
-        let channel_router = crate::dependencies::build_initial_channel_router(&config);
+        let token_cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
+        let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
+            Arc::clone(&db),
+            Arc::clone(&token_cipher),
+        ));
+        let channel_store: Arc<dyn ah_bot_manager::ChannelStore> = Arc::new(
+            ah_bot_manager::DbChannelStore::new(Arc::clone(&db), Arc::clone(&data_key_manager)),
+        );
+        let channel_router =
+            crate::dependencies::build_initial_channel_router_from_store(channel_store.as_ref())
+                .await;
         let state = AppState {
             db,
             config,
@@ -1503,6 +1525,8 @@ impl RealAgentDependencies {
             ),
             hosted_platform: Arc::new(crate::state::HostedPlatformStore::new()),
             channel_router,
+            channel_store,
+            data_key_manager,
         };
 
         Ok(Self {

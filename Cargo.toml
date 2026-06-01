@@ -38,6 +38,7 @@ members = [
   "crates/ah-agents",
   # Interactive background process management for agent systems
   "crates/ah-background-proc",
+  "crates/ah-bot-manager",
   "crates/ah-cli",
   "crates/ah-client-api",
   "crates/ah-command-trace-client",
@@ -241,6 +242,7 @@ ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-agents = { path = "./crates/ah-agents" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
+ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-command-trace-client = { path = "./crates/ah-command-trace-client" }

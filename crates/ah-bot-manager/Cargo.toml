@@ -1,0 +1,65 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-bot-manager"
+description = "Multi-tenant bot/channel manager for Agent Harbor: envelope-encrypted token storage, DB-backed channel registry, and per-bot supervisor seam (M1 of the Telegram-Chat initiative)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# AES-256-GCM symmetric encryption for the master KEK + per-tenant DEKs.
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
+
+# Database backing store for ChannelStore / channel_secrets / tenant_data_keys.
+ah-local-db = { workspace = true }
+
+# Error handling
+anyhow = { workspace = true }
+
+# Async traits for the ChannelStore abstraction.
+async-trait = { workspace = true }
+
+# Time stamping
+chrono = { workspace = true }
+
+# Random number generation for nonces.
+rand = "0.8"
+
+# Hex parsing for the 64-hex master-key file convention.
+hex = "0.4"
+
+# Serde for channel records.
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# SQL driver (matches ah-local-db).
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "sqlite",
+  "postgres",
+  "any",
+] }
+
+# Error helpers
+thiserror = { workspace = true }
+
+# Async runtime for trait methods that need to call into ah-local-db.
+tokio = { workspace = true }
+
+# Logging
+tracing = { workspace = true }
+
+# UUID generation for channel ids.
+uuid = { workspace = true }
+
+# Zeroize plaintext key material on drop.
+zeroize = { version = "1.6", features = ["zeroize_derive"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }

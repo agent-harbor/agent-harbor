@@ -81,6 +81,14 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
     let db = Arc::new(Database::open_in_memory().await?);
     let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
     let session_store: Arc<dyn SessionStore> = store;
+    let cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
+    let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
+        Arc::clone(&db),
+        Arc::clone(&cipher),
+    ));
+    let channel_store: Arc<dyn ah_bot_manager::ChannelStore> = Arc::new(
+        ah_bot_manager::DbChannelStore::new(Arc::clone(&db), Arc::clone(&data_key_manager)),
+    );
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         enable_cors: true,
@@ -121,6 +129,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         ),
         hosted_platform: Arc::new(ah_rest_server::state::HostedPlatformStore::new()),
         channel_router: Arc::new(ah_core::communication::ChannelRouter::cli_only()),
+        channel_store,
+        data_key_manager,
     };
 
     let server = Server::with_state(config, state).await?;
