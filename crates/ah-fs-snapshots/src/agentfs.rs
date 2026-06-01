@@ -101,6 +101,64 @@ const META_WORKSPACE_PATH: &str = "agentfs.workspace.path";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const ENV_INTERPOSE_PRELOADED: &str = "AGENTFS_INTERPOSE_PRELOADED";
 
+/// Best-effort in-sandbox interpose snapshot path.
+///
+/// The inner `ah agent fs snapshot` invocation runs in a process whose
+/// AgentFsProvider state is empty (the outer sandbox launcher's session table
+/// lives in a different process). The sandbox exports `AGENTFS_INTERPOSE_SOCKET`
+/// and `AGENTFS_BRANCH_ID` so the inner process can connect to the same daemon
+/// and snapshot the right branch without needing the launcher's session record.
+///
+/// Returns `Ok(Some(snapshot))` on success, `Ok(None)` if no interpose env is
+/// configured (caller should fall through to the original "unknown token"
+/// error), or `Err(...)` on a real connection / snapshot failure.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn try_snapshot_via_interpose_env(
+    exec_path: &std::path::Path,
+    label: Option<&str>,
+) -> Result<Option<SnapshotRef>> {
+    let socket = std::env::var_os("AGENTFS_INTERPOSE_SOCKET").map(std::path::PathBuf::from);
+    let Some(socket_path) = socket else {
+        return Ok(None);
+    };
+    if !socket_path.exists() {
+        return Ok(None);
+    }
+    let branch_id = std::env::var("AGENTFS_BRANCH_ID").ok();
+
+    let runtime_dir = std::env::var_os("AGENTFS_INTERPOSE_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| socket_path.parent().map(std::path::PathBuf::from));
+
+    let harness = runtime::AgentFsHarness::connect_to_active_socket(
+        &socket_path,
+        exec_path,
+        runtime_dir.as_deref(),
+    )
+    .map_err(|e| Error::provider(format!("connect to interpose daemon: {}", e)))?;
+    let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+    let snapshot = client
+        .snapshot_create(label.map(|s| s.to_string()), None)
+        .map_err(|e| Error::provider(e.to_string()))?;
+
+    let mut meta = HashMap::new();
+    if let Some(b) = branch_id.as_deref() {
+        meta.insert(META_BRANCH_ID.into(), b.into());
+    }
+    meta.insert(META_SOCKET_PATH.into(), socket_path.display().to_string());
+    meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
+    if let Some(vfs_path) = compute_vfs_relative_path(exec_path) {
+        meta.insert(META_EXPORT_SCOPE.into(), vfs_path);
+    }
+
+    Ok(Some(SnapshotRef {
+        id: snapshot.id,
+        label: snapshot.name,
+        provider: SnapshotProviderKind::AgentFs,
+        meta,
+    }))
+}
+
 /// Compute the VFS-relative path for a workspace directory.
 ///
 /// In interpose mode, the daemon's lower_root is set to AGENTFS_INTERPOSE_REPO_ROOT
@@ -111,7 +169,6 @@ const ENV_INTERPOSE_PRELOADED: &str = "AGENTFS_INTERPOSE_PRELOADED";
 /// Returns None if:
 /// - No repo root env var is set
 /// - The workspace path is not inside the repo root
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn compute_vfs_relative_path(workspace_path: &std::path::Path) -> Option<String> {
     // Try AGENTFS_INTERPOSE_REPO_ROOT first (set by test harness), then AGENTFS_REPO_ROOT
     let repo_root = std::env::var("AGENTFS_INTERPOSE_REPO_ROOT")
@@ -932,12 +989,28 @@ impl FsSnapshotProvider for AgentFsProvider {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
-            let session = state_guard.sessions.get(&ws.cleanup_token).ok_or_else(|| {
-                Error::provider(format!(
-                    "Unknown AgentFS workspace cleanup token: {}",
-                    ws.cleanup_token
-                ))
-            })?;
+            let session = match state_guard.sessions.get(&ws.cleanup_token) {
+                Some(s) => s,
+                None => {
+                    // In-sandbox fallback for interpose mode: the inner
+                    // `ah agent fs snapshot` runs in a fresh process whose
+                    // AgentFsProvider state is empty. The outer sandbox
+                    // launcher exports AGENTFS_INTERPOSE_SOCKET +
+                    // AGENTFS_BRANCH_ID, which is enough to talk to the
+                    // existing daemon. Connect on-the-fly and emit the
+                    // snapshot through that direct channel — no session
+                    // bookkeeping required, since the inner process won't
+                    // outlive the snapshot call.
+                    drop(state_guard);
+                    if let Some(snap) = try_snapshot_via_interpose_env(&ws.exec_path, label)? {
+                        return Ok(snap);
+                    }
+                    return Err(Error::provider(format!(
+                        "Unknown AgentFS workspace cleanup token: {}",
+                        ws.cleanup_token
+                    )));
+                }
+            };
 
             match session {
                 MacOsSession::Interpose(interpose_session) => {
