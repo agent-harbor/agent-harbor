@@ -5498,3 +5498,20 @@ bench-ah-self-host-full *args:
 # Free disk space by cleaning build artifacts
 free-disk-space:
     cargo clean
+
+# Print per-profile cookie status for every Agent Browser Profile.
+# Cross-reference the output against docs/contributors/Browser-Profile-Baseline.md
+# to spot regressions. Known false negatives (Workspace Google + occasional
+# ChatGPT first-login miss) are documented in that file. Once `ah browser doctor`
+# (M2 of AH-Browser.milestones.org) lands, this recipe will be retired in favour of
+# real DOM-marker canary checks.
+check-browser-profiles:
+    @echo "=== Agent Browser Profile Health ==="
+    @ah browser-profiles list
+    @echo
+    @echo "=== Per-profile cookie status ==="
+    @ah browser-profiles list | tail -n +2 | awk '{print $1}' | while read p; do \
+        echo "--- $p ---"; \
+        ah browser-profiles show "$p" 2>/dev/null | sed -n '/Service cookies/,/^$/p'; \
+    done
+    @echo "Cross-reference docs/contributors/Browser-Profile-Baseline.md for expected state."

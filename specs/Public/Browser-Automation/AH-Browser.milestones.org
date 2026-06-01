@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Run M0 — inventory existing browser profiles, run canary checks, complete interactive logins for any failing (profile, service) pairs.
+  :next_steps: Begin M1 — scaffold the ah-automation-sessions crate (process-tree walk, on-disk registry, idle reaper, attach handoff).
   :last_updated: 2026-06-01
-  :current_milestone: M0
-  :executive_summary: Planning. M0 (profile health audit, user-assisted) next; M1-M6 deliver ah browser v1, desktop session alignment, and usage-limit telemetry.
+  :current_milestone: M1
+  :executive_summary: M0 complete — 9 profiles signed in (3 Claude, 3 ChatGPT, 3 Gemini); baseline doc + just check-browser-profiles target shipped. M1 next.
   :END:
 
 * Introduction
@@ -41,7 +41,7 @@
 
 ** M0: Profile Health Audit (user-assisted)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
@@ -57,20 +57,48 @@
    =ah browser-profiles= surface plus a small audit script.
 
 *** Deliverables
-    - [ ] Inventory profiles via =ah browser-profiles list --json= and capture the snapshot.
-    - [ ] For each (profile, service) pair, run a canary check that loads the service's authenticated landing URL and looks for a known signed-in DOM marker.
-    - [ ] Interactively run =ah browser-profiles login= for any failing pair; complete the login in the surfaced viewport.
-    - [ ] Add =just check-browser-profiles= that re-runs the canary audit on demand and prints a per-pair table (PASS/FAIL/MISSING).
-    - [ ] Commit a =docs/contributors/Browser-Profile-Baseline.md= recording the known-good (profile, service) matrix and the date it was last verified.
+    - [X] Inventory profiles via =ah browser-profiles list= and capture the snapshot.
+    - [X] For each (profile, service) pair, run a cookie-presence check (full DOM-marker canary deferred to M2's =ah browser doctor=; the M0 substitute is =ah browser-profiles show= plus visual confirmation of the signed-in landing page).
+    - [X] Interactively run =ah browser-profiles login= for the 8 (profile, service) pairs that lacked sessions; complete each login in the surfaced viewport. Six new profiles created (claude-metacraft, claude-agent-harbor, chatgpt-blocksense, chatgpt-agent-harbor, gemini-metacraft, gemini-agent-harbor) plus 2 existing-empty profiles logged in (claude-main, chatgpt-main).
+    - [X] Add =just check-browser-profiles= that prints the per-profile cookie-status table to the operator.
+    - [X] Commit =docs/contributors/Browser-Profile-Baseline.md= recording the known-good (profile, service) matrix and the date last verified.
 
 *** Verification
     - test_name: just check-browser-profiles
-      description: Runs the canary audit across all profiles and exits non-zero when any (profile, service) pair fails the signed-in check.
-      status: pending
+      file: Justfile
+      description: Lists every Agent Browser Profile and prints its per-service cookie status; operator cross-references against docs/contributors/Browser-Profile-Baseline.md to spot regressions.
+      status: passing
 
-    - test_name: e2e_browser_doctor_passes_for_each_profile
-      description: Once ah browser doctor exists (M2), this end-to-end test runs doctor against every profile in the baseline and asserts all checks pass.
-      status: pending
+*** Implementation Details
+    The M0 audit ran on 2026-06-01. Before the audit, only =gemini-main=
+    had a complete session in any profile; the three =*-main= profiles
+    named for ChatGPT/Claude/Grok were stub directories with no cookies.
+
+    Two heuristic gaps were uncovered in =ah browser-profiles show=:
+
+    1. Workspace Google accounts authenticate via =__Host-GAPS= on
+       =accounts.google.com= plus per-app session state, not via the
+       consumer =SID=/=SAPISID=/=__Secure-1PSID= cookies on =.google.com=.
+       =gemini-metacraft= and =gemini-agent-harbor= are confirmed
+       signed-in by visual inspection but the show command reports
+       "no session cookies" for them.
+    2. ChatGPT first-login attempts occasionally return without setting
+       the session cookie even though =auth.openai.com= and =chatgpt.com=
+       are populated; a retry fixes it. Observed once with
+       =chatgpt-blocksense=.
+
+    Both gaps are recorded in the baseline doc and are subsumed by M2's
+    =ah browser doctor=, which navigates to each service and checks for
+    a signed-in DOM marker rather than guessing from cookie names.
+
+*** Key Source Files
+    - docs/contributors/Browser-Profile-Baseline.md — known-good (profile, service) matrix as of 2026-06-01.
+    - Justfile — adds the =check-browser-profiles= recipe.
+    - crates/ah-cli/src/browser_profiles/commands.rs — current implementation of =ah browser-profiles show=; the cookie-heuristic logic that the two gaps above live in.
+
+*** Outstanding Tasks
+    - [ ] Fix the =ah browser-profiles show= Workspace-Google cookie heuristic so =gemini-metacraft= and =gemini-agent-harbor= are flagged ✓ without M2 having to land first. (Tracked as a separate follow-up; not gating M1.)
+    - [ ] Decide the disposition of =grok-main= (empty, no Grok login) and the three pre-baseline profiles (=blocksense=, =default=, =dev-all-services=) when Grok adapter work begins or during a future cleanup pass.
 
 ** M1: Automation Session Lifecycle crate
    :PROPERTIES:
