@@ -211,6 +211,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Orchestration(_) => "orchestration",
         SessionEvent::LlmRequest(_) => "llm_request",
         SessionEvent::ContextFiles(_) => "context_files",
+        SessionEvent::FleetFence(_) => "fleet_fence",
+        SessionEvent::FleetHost(_) => "fleet_host",
     }
 }
 
@@ -283,6 +285,15 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::ContextFiles(event) => {
             let kind = String::from_utf8_lossy(&event.kind);
             format!("Context files {kind}")
+        }
+        SessionEvent::FleetFence(event) => {
+            let kind = String::from_utf8_lossy(&event.kind);
+            format!("Fleet fence {kind}")
+        }
+        SessionEvent::FleetHost(event) => {
+            let kind = String::from_utf8_lossy(&event.kind);
+            let host = String::from_utf8_lossy(&event.host);
+            format!("Fleet host {host} {kind}")
         }
     }
 }
@@ -599,6 +610,7 @@ fn legacy_internal_session_from_events(
         logs: Vec::new(),
         events: events.to_vec(),
         observed_timeline: None,
+        fleet_assignment: None,
     }
 }
 
@@ -1272,6 +1284,7 @@ pub async fn create_session(
         logs: Vec::new(),
         events: Vec::new(),
         observed_timeline: None,
+        fleet_assignment: None,
     };
     state
         .session_store
@@ -1518,6 +1531,7 @@ async fn create_session_branch_from_request(
         logs: vec![],
         events: vec![status_event],
         observed_timeline: None,
+        fleet_assignment: None,
     };
 
     let db_session_store = DbSessionStore::new(state.db.pool(), tenant_ctx);
@@ -3349,21 +3363,58 @@ async fn current_context_chars(
     Ok(total)
 }
 
-/// Get session info (fleet and endpoints)
+/// Get session info (fleet membership, health, endpoints).
+///
+/// Returns a `SessionInfoResponse` summarising the session's identity,
+/// status, fleet leader/followers (with per-host OS + health), and the
+/// canonical endpoints clients use to follow the session (SSE events).
+///
+/// Fleet membership is populated from the `InternalSession.fleet_assignment`
+/// recorded at task-creation time (M28). Single-host sessions return the
+/// session's own host as leader with no followers.
 pub async fn get_session_info(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionInfoResponse>> {
+    use ah_rest_api_contract::FollowerInfo;
+
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let session = &internal_session.session;
+
+    // Derive fleet info from the stored assignment (when present) or fall
+    // back to a single-host descriptor anchored on the session's workspace
+    // host (or "localhost" when none is recorded).
+    let fleet = match internal_session.fleet_assignment.as_ref() {
+        Some(assignment) => FleetInfo {
+            leader: assignment.leader.name.clone(),
+            followers: assignment
+                .followers
+                .iter()
+                .map(|f| FollowerInfo {
+                    name: f.name.clone(),
+                    os: format!("{:?}", f.os).to_ascii_lowercase(),
+                    // Health is reported as "unknown" until the leader pushes
+                    // host_started/host_complete events on the SSE stream —
+                    // those are the source of truth for liveness.
+                    health: "unknown".to_string(),
+                })
+                .collect(),
+        },
+        None => FleetInfo {
+            leader: session
+                .workspace
+                .host
+                .clone()
+                .unwrap_or_else(|| "localhost".to_string()),
+            followers: vec![],
+        },
+    };
+
     let response = SessionInfoResponse {
         id: session.id.clone(),
         status: session.status.clone(),
-        fleet: FleetInfo {
-            leader: "localhost".to_string(), // placeholder
-            followers: vec![],               // placeholder
-        },
+        fleet,
         endpoints: SessionEndpoints {
             events: format!("/api/v1/sessions/{}/events", session_id),
         },

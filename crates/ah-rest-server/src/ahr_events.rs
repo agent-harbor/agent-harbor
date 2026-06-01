@@ -214,6 +214,7 @@ fn session_event_kind_tag(event: &SessionEvent) -> u8 {
         SessionEvent::Orchestration(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::LlmRequest(_) => EVENT_TAG_AGENT_MESSAGE,
         SessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
+        SessionEvent::FleetFence(_) | SessionEvent::FleetHost(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

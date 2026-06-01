@@ -451,6 +451,30 @@ where
                     ts: datetime_ts,
                 }
             }
+            // Fleet events do not yet have a dedicated TaskManager-side
+            // representation; surface them as info-level log lines so REST
+            // clients can still observe them in the standard event stream.
+            // The TUI and REST SSE consumers receive the original
+            // FleetFence/FleetHost variants directly.
+            ah_rest_api_contract::SessionEvent::FleetFence(event) => {
+                let kind = String::from_utf8_lossy(&event.kind).to_string();
+                SessionEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!("fleet fence {kind}"),
+                    tool_execution_id: None,
+                    ts: datetime_ts,
+                }
+            }
+            ah_rest_api_contract::SessionEvent::FleetHost(event) => {
+                let kind = String::from_utf8_lossy(&event.kind).to_string();
+                let host = String::from_utf8_lossy(&event.host).to_string();
+                SessionEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!("fleet host {host} {kind}"),
+                    tool_execution_id: None,
+                    ts: datetime_ts,
+                }
+            }
         }
     }
 }

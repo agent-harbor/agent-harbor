@@ -284,7 +284,9 @@ fn classify(event: &SessionEvent) -> (u64, bool) {
         | SessionEvent::SubAgent(_)
         | SessionEvent::Delegation(_)
         | SessionEvent::Orchestration(_)
-        | SessionEvent::ContextFiles(_) => (0, true),
+        | SessionEvent::ContextFiles(_)
+        | SessionEvent::FleetFence(_)
+        | SessionEvent::FleetHost(_) => (0, true),
     }
 }
 

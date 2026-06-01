@@ -2211,6 +2211,16 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::ContextFiles(_) => {
                             "ContextFiles".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::FleetFence(e) => {
+                            format!("FleetFence({})", String::from_utf8_lossy(&e.kind))
+                        }
+                        ah_rest_api_contract::types::SessionEvent::FleetHost(e) => {
+                            format!(
+                                "FleetHost({} {})",
+                                String::from_utf8_lossy(&e.kind),
+                                String::from_utf8_lossy(&e.host)
+                            )
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3487,6 +3497,12 @@ fn convert_api_session_event(
                 ts: datetime_ts,
             })
         }
+        // Fleet events are surfaced via the REST SSE channel; the local
+        // task-manager does not yet have a domain-typed projection for them.
+        // Drop them here so the SSZ wire decoder remains exhaustive without
+        // requiring downstream consumers to model multi-OS leader/follower
+        // semantics.
+        ApiSessionEvent::FleetFence(_) | ApiSessionEvent::FleetHost(_) => None,
     }
 }
 

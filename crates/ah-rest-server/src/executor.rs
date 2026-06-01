@@ -90,6 +90,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Orchestration(_) => "orchestration",
         SessionEvent::LlmRequest(_) => "llm_request",
         SessionEvent::ContextFiles(_) => "context_files",
+        SessionEvent::FleetFence(_) => "fleet_fence",
+        SessionEvent::FleetHost(_) => "fleet_host",
     }
 }
 

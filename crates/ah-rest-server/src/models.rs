@@ -81,6 +81,13 @@ pub struct InternalSession {
     /// is not enabled for this session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_timeline: Option<ObservedEventTimeline>,
+    /// Fleet assignment for this session, when the originating task was
+    /// created with a fleet configuration (M28).
+    ///
+    /// Populated by the task handler immediately after `assign_fleet`
+    /// succeeds. `None` for single-host tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_assignment: Option<ah_rest_api_contract::FleetAssignment>,
 }
 
 /// Session store interface
@@ -345,6 +352,7 @@ impl SessionStore for InMemorySessionStore {
                     logs: vec![],
                     events: vec![status_event.clone()],
                     observed_timeline: None, // Timeline is populated when command tracing is enabled
+                    fleet_assignment: None,
                 };
 
                 let mut sessions = self.sessions.write().await;
@@ -979,6 +987,7 @@ impl DatabaseSessionStore {
             logs: vec![],            // TODO: Implement log storage
             events: vec![],          // TODO: Implement event storage
             observed_timeline: None, // Timeline is populated when command tracing is enabled
+            fleet_assignment: None,  // Populated by task handler when fleet config is provided
         }
     }
 
@@ -1174,6 +1183,7 @@ impl SessionStore for DatabaseSessionStore {
                     logs: vec![],
                     events: vec![status_event.clone()],
                     observed_timeline: None,
+                    fleet_assignment: None,
                 };
                 tracing::debug!(
                     session_id = %session_id,

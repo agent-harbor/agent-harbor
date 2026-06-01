@@ -598,6 +598,7 @@ async fn insert_poisoned_task_session_with_branch(
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::<SessionEvent>::new(),
                 observed_timeline: None,
+                fleet_assignment: None,
             },
             Some(task_id.to_string()),
             None,
