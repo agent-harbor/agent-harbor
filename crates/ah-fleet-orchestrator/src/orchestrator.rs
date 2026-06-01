@@ -44,8 +44,10 @@ use crate::config::{FleetConfig, VmConfig};
 use crate::error::Result;
 use crate::result::{OrchestrationResult, StageEvent, StagePhase, VmResult, VmStatus};
 use crate::selector::TestSelector;
+use crate::sharding::{group_by_host, round_robin_schedule};
 use crate::stage::{OrchestrationStage, StageExecutor};
 use crate::test_runner::{FleetTestResult, HostTestResult};
+use crate::timeline::{TimelineEvent, TimelineWriter, write_summary};
 
 use ah_remote_exec::{RemoteExecutor, RemoteHost, SshConfig, SshRemoteExecutor};
 
@@ -470,6 +472,311 @@ impl FleetOrchestrator {
         info!(
             "Test run completed: {} passed, {} failed, total time: {:?}",
             fleet_result.success_count, fleet_result.failure_count, fleet_result.total_duration
+        );
+
+        Ok(fleet_result)
+    }
+
+    /// Run a *distinct command per shard*, round-robin scheduled across
+    /// the selected hosts with **per-host concurrency = 1**.
+    ///
+    /// Unlike [`Self::run_tests`] (which runs the SAME command on every
+    /// selected host), this method distributes a list of N commands
+    /// across K selected hosts so each command runs exactly once on
+    /// exactly one host. Per-host concurrency is hard-capped at 1 via a
+    /// per-host semaphore even when the fleet-wide concurrency would
+    /// otherwise allow more — matching the spec's "explicit job-queue
+    /// scheduler with per-host concurrency=1 enforcement" requirement
+    /// (`specs/Public/Existing-VM-Fleet-Setup.md` §4).
+    ///
+    /// When `results_dir` is `Some`, the session writes a
+    /// `<results_dir>/<timestamp>/timeline.jsonl` file with one
+    /// [`TimelineEvent`] per line (SessionStart → ShardScheduled* →
+    /// ShardStart/ShardEnd interleaved → HostResult* → SessionEnd) and
+    /// a `summary.json` at the end. The M28 REST API reads these files
+    /// to serve session detail without needing a live orchestrator.
+    pub async fn run_tests_sharded(
+        &self,
+        selector: TestSelector,
+        commands: &[String],
+        timeout: Duration,
+        results_dir: Option<PathBuf>,
+    ) -> Result<FleetTestResult> {
+        let started_at = Utc::now();
+        // Use a synthetic command string for the FleetTestResult so the
+        // existing JSON serialization stays valid; per-shard commands
+        // are captured in the timeline events.
+        let synthetic_cmd = format!("sharded({})", commands.len());
+        let mut fleet_result = FleetTestResult::new(&synthetic_cmd, started_at);
+
+        let selected_vms_owned: Vec<VmConfig> =
+            selector.select(&self.config.vms).into_iter().cloned().collect();
+        let selected_refs: Vec<&VmConfig> = selected_vms_owned.iter().collect();
+
+        if selected_refs.is_empty() || commands.is_empty() {
+            warn!(
+                "Nothing to schedule: hosts={}, commands={}",
+                selected_refs.len(),
+                commands.len()
+            );
+            fleet_result.finalize();
+            return Ok(fleet_result);
+        }
+
+        let schedule = round_robin_schedule(commands, &selected_refs)
+            .expect("non-empty hosts; round_robin_schedule cannot return None");
+        let per_host_queues = group_by_host(&schedule);
+
+        info!(
+            "Sharded execution: {} commands across {} hosts (per-host concurrency=1)",
+            commands.len(),
+            per_host_queues.len()
+        );
+
+        // Set up the per-session results directory + timeline writer.
+        let session_id = started_at.format("%Y%m%d-%H%M%S").to_string();
+        let (session_dir, timeline_writer): (Option<PathBuf>, Option<Arc<TimelineWriter>>) =
+            if let Some(ref base) = results_dir {
+                let dir = base.join(&session_id);
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    warn!("Failed to create session dir {:?}: {}", dir, e);
+                    (None, None)
+                } else {
+                    match TimelineWriter::create(&dir) {
+                        Ok(w) => (Some(dir), Some(Arc::new(w))),
+                        Err(e) => {
+                            warn!("Failed to create timeline writer: {}", e);
+                            (Some(dir), None)
+                        }
+                    }
+                }
+            } else {
+                (None, None)
+            };
+
+        // Emit SessionStart + ShardScheduled events up front.
+        if let Some(ref w) = timeline_writer {
+            let leader = self.config.leader().map(|l| l.name.clone());
+            let _ = w.append(&TimelineEvent::SessionStart {
+                session_id: session_id.clone(),
+                fleet_name: self.config.fleet.name.clone(),
+                started_at,
+                host_count: selected_refs.len(),
+                leader,
+            });
+            for assignment in &schedule {
+                let _ = w.append(&TimelineEvent::ShardScheduled {
+                    host_name: assignment.host_name.clone(),
+                    command_index: assignment.command_index,
+                    command: assignment.command.clone(),
+                });
+            }
+        }
+
+        // Dispatch one tokio task per host queue. The per-host queue
+        // executes serially (concurrency=1 per host by construction).
+        let mut tasks = Vec::new();
+        for (host_name, queue) in per_host_queues.into_iter() {
+            let vm_config = selected_vms_owned
+                .iter()
+                .find(|vm| vm.name == host_name)
+                .expect("scheduled host must exist in selection")
+                .clone();
+            let semaphore = Arc::clone(&self.semaphore);
+            let queue_clone = queue;
+            let timeline = timeline_writer.clone();
+            let session_dir_for_logs = session_dir.clone();
+
+            tasks.push(tokio::spawn(async move {
+                // Per-host queue runs serially — one command at a time.
+                let mut host_aggregate_exit: i32 = 0;
+                let host_started_at = Utc::now();
+                let host_start = std::time::Instant::now();
+                let mut last_host_test_result: Option<HostTestResult> = None;
+
+                for assignment in queue_clone {
+                    let _permit = semaphore.acquire().await.expect("semaphore closed");
+
+                    let shard_started_at = Utc::now();
+                    let shard_start = std::time::Instant::now();
+
+                    if let Some(ref w) = timeline {
+                        let _ = w.append(&TimelineEvent::ShardStart {
+                            host_name: vm_config.name.clone(),
+                            command_index: assignment.command_index,
+                            started_at: shard_started_at,
+                        });
+                    }
+
+                    // Create per-shard SSH executor (matches run_tests).
+                    let host = create_remote_host(&vm_config);
+                    let exec_cfg = SshConfig::for_testing();
+
+                    let executor = match SshRemoteExecutor::new(host, exec_cfg).await {
+                        Ok(e) => e,
+                        Err(e) => {
+                            let duration = shard_start.elapsed();
+                            warn!(
+                                "Sharded SSH connect failed on {}: {}",
+                                vm_config.name, e
+                            );
+                            if let Some(ref w) = timeline {
+                                let _ = w.append(&TimelineEvent::ShardEnd {
+                                    host_name: vm_config.name.clone(),
+                                    command_index: assignment.command_index,
+                                    exit_code: -1,
+                                    duration_ms: duration.as_millis() as u64,
+                                    success: false,
+                                });
+                            }
+                            host_aggregate_exit = host_aggregate_exit.max(1);
+                            last_host_test_result = Some(HostTestResult::execution_error(
+                                &vm_config.name,
+                                vm_config.os,
+                                format!("SSH connection failed: {}", e),
+                                duration,
+                                shard_started_at,
+                            ));
+                            continue;
+                        }
+                    };
+
+                    let exec_result = executor.exec(&assignment.command, timeout).await;
+                    let duration = shard_start.elapsed();
+
+                    let (exit_code, stdout, stderr, error): (
+                        i32,
+                        String,
+                        String,
+                        Option<String>,
+                    ) = match exec_result {
+                        Ok(o) => (o.exit_code, o.stdout, o.stderr, None),
+                        Err(e) => (-1, String::new(), String::new(), Some(e.to_string())),
+                    };
+
+                    let success = exit_code == 0 && error.is_none();
+                    if !success {
+                        host_aggregate_exit = host_aggregate_exit.max(1);
+                    }
+
+                    if let Some(ref w) = timeline {
+                        let _ = w.append(&TimelineEvent::ShardEnd {
+                            host_name: vm_config.name.clone(),
+                            command_index: assignment.command_index,
+                            exit_code,
+                            duration_ms: duration.as_millis() as u64,
+                            success,
+                        });
+                    }
+
+                    // Write per-shard log files if a session dir exists.
+                    let mut shard_result = HostTestResult::new(
+                        &vm_config.name,
+                        vm_config.os,
+                        exit_code,
+                        duration,
+                        shard_started_at,
+                    )
+                    .with_stdout(truncate_output(&stdout, 10000))
+                    .with_stderr(truncate_output(&stderr, 10000));
+                    if let Some(err) = error {
+                        // Manually attach the error to the result for surfacing.
+                        shard_result.error = Some(err);
+                    }
+                    if let Some(ref dir) = session_dir_for_logs {
+                        let shard_dir = dir.join(format!(
+                            "shard-{:04}-{}",
+                            assignment.command_index, vm_config.name
+                        ));
+                        if let Err(e) = std::fs::create_dir_all(&shard_dir) {
+                            warn!("Failed to create shard dir {:?}: {}", shard_dir, e);
+                        } else {
+                            let _ =
+                                std::fs::write(shard_dir.join("stdout.log"), &stdout);
+                            let _ =
+                                std::fs::write(shard_dir.join("stderr.log"), &stderr);
+                            shard_result =
+                                shard_result.with_stdout_log(shard_dir.join("stdout.log"));
+                            shard_result =
+                                shard_result.with_stderr_log(shard_dir.join("stderr.log"));
+                        }
+                    }
+
+                    last_host_test_result = Some(shard_result);
+                }
+
+                let host_duration = host_start.elapsed();
+                if let Some(ref w) = timeline {
+                    let os_tag = match vm_config.os {
+                        ah_domain_types::OperatingSystem::Linux => "linux",
+                        ah_domain_types::OperatingSystem::Macos => "macos",
+                        ah_domain_types::OperatingSystem::Windows => "windows",
+                    };
+                    let _ = w.append(&TimelineEvent::HostResult {
+                        host_name: vm_config.name.clone(),
+                        os: os_tag.to_string(),
+                        exit_code: host_aggregate_exit,
+                        duration_ms: host_duration.as_millis() as u64,
+                    });
+                }
+
+                // Roll the last shard's result up to a per-host
+                // HostTestResult (the duration and aggregate exit code
+                // are the host-queue totals, not just the last shard).
+                let mut final_host_result = last_host_test_result.unwrap_or_else(|| {
+                    HostTestResult::new(
+                        &vm_config.name,
+                        vm_config.os,
+                        host_aggregate_exit,
+                        host_duration,
+                        host_started_at,
+                    )
+                });
+                final_host_result.exit_code = host_aggregate_exit;
+                final_host_result.duration = host_duration;
+                final_host_result.started_at = host_started_at;
+                final_host_result
+            }));
+        }
+
+        let host_results = join_all(tasks).await;
+        for task_result in host_results {
+            match task_result {
+                Ok(host_result) => fleet_result.add_result(host_result),
+                Err(e) => error!("Shard task panicked: {:?}", e),
+            }
+        }
+
+        fleet_result.finalize();
+        if let Some(ref dir) = session_dir {
+            fleet_result = fleet_result.with_results_dir(dir);
+        }
+
+        // Emit SessionEnd + write summary.json.
+        if let Some(ref w) = timeline_writer {
+            let _ = w.append(&TimelineEvent::SessionEnd {
+                session_id: session_id.clone(),
+                completed_at: Utc::now(),
+                total_duration_ms: fleet_result.total_duration.as_millis() as u64,
+                success_count: fleet_result.success_count,
+                failure_count: fleet_result.failure_count,
+                aggregate_exit_code: fleet_result.aggregate_exit_code,
+            });
+        }
+        if let Some(ref dir) = session_dir {
+            if let Ok(json) = fleet_result.to_json() {
+                if let Err(e) = write_summary(dir, &json) {
+                    warn!("Failed to write summary.json: {}", e);
+                }
+            }
+        }
+
+        info!(
+            "Sharded test run completed: {} hosts, {} success, {} failure, total {:?}",
+            fleet_result.host_count,
+            fleet_result.success_count,
+            fleet_result.failure_count,
+            fleet_result.total_duration
         );
 
         Ok(fleet_result)

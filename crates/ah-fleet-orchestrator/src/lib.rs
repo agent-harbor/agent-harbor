@@ -172,23 +172,27 @@ pub mod execution;
 pub mod orchestrator;
 pub mod result;
 pub mod selector;
+pub mod sharding;
 pub mod stage;
 pub mod table;
 pub mod test_runner;
+pub mod timeline;
 
 // Re-export commonly used types at the crate root for convenience.
 pub use config::{
     BuildOverrides, BuildSettings, DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_CONCURRENCY,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_PROVISION_TIMEOUT_SECS, DEFAULT_SYNC_TIMEOUT_SECS,
-    FleetConfig, FleetSettings, SyncSettings, VmConfig,
+    FleetConfig, FleetSettings, SyncSettings, VmConfig, VmRole,
 };
 pub use error::{OrchestratorError, Result};
 pub use orchestrator::{FleetOrchestrator, FleetOrchestratorBuilder};
 pub use result::{OrchestrationResult, StageEvent, StagePhase, StageResult, VmResult, VmStatus};
 pub use selector::TestSelector;
+pub use sharding::{ShardAssignment, group_by_host, round_robin_schedule};
 pub use stage::{OrchestrationStage, StageExecutor};
 pub use table::{TableStyle, format_summary, format_table};
 pub use test_runner::{FleetTestResult, HostTestResult};
+pub use timeline::{TimelineEvent, TimelineWriter, read_timeline, write_summary};
 
 // Re-export enrollment types.
 pub use enrollment::{
