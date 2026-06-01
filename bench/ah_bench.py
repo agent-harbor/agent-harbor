@@ -695,24 +695,57 @@ TIMEOUT_SEC = int(os.environ.get("AH_BENCH_TIMEOUT_SEC", "7200"))
 def run_in_place(
     project: ProjectDef,
     repo_dir: Path,
+    work_dir: Path,
 ) -> RunResult:
-    """Run the test command directly in the base repo — absolute baseline."""
-    spawn_ns = time.time_ns()
-    result = subprocess.run(
-        project.test_command, shell=True, cwd=str(repo_dir),
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        timeout=TIMEOUT_SEC,
-    )
-    wall_ns = time.time_ns() - spawn_ns
-    wall_ms = round(wall_ns / 1_000_000, 2)
+    """Run the test command against a one-shot copy of the base repo.
 
-    return RunResult(
-        config_name="in-place",
-        project_name=project.name,
-        wall_clock_ms=wall_ms,
-        exit_code=result.returncode,
-        phases={"command": wall_ms},
-    )
+    The copy step is excluded from the measured wall-clock. What this
+    arm represents is "the cost of running the workload assuming the
+    workspace is already there", with zero sandboxing/snapshot overhead.
+    Running directly in `repo_dir` would mutate the shared cache
+    (gitignored artifacts, .git pack accumulation, deps clones),
+    polluting every downstream cell that bind-mounts or reads from
+    the same path — order-of-cells would then matter and downstream
+    failures would be spurious.
+    """
+    copy_root = work_dir / f"in-place-copy-{repo_dir.name}-{time.time_ns()}"
+    try:
+        subprocess.run(
+            ["cp", "-a", f"{repo_dir}/.", str(copy_root)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=TIMEOUT_SEC,
+        )
+    except subprocess.CalledProcessError as e:
+        stderr_msg = e.stderr.decode(errors="replace") if e.stderr else str(e)
+        return RunResult(
+            config_name="in-place", project_name=project.name,
+            wall_clock_ms=0.0, exit_code=-1, phases={},
+            error=f"failed to copy repo for in-place arm: {stderr_msg}",
+        )
+
+    try:
+        spawn_ns = time.time_ns()
+        result = subprocess.run(
+            project.test_command, shell=True, cwd=str(copy_root),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=TIMEOUT_SEC,
+        )
+        wall_ns = time.time_ns() - spawn_ns
+        wall_ms = round(wall_ns / 1_000_000, 2)
+
+        return RunResult(
+            config_name="in-place",
+            project_name=project.name,
+            wall_clock_ms=wall_ms,
+            exit_code=result.returncode,
+            phases={"command": wall_ms},
+        )
+    finally:
+        subprocess.run(
+            ["rm", "-rf", str(copy_root)],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=600,
+        )
 
 
 def run_vanilla(
@@ -989,53 +1022,81 @@ def run_custom_script(
     err_in_place = None if show_output else subprocess.PIPE
 
     if config.in_place:
-        # Run directly in the repo.
-        spawn_ns = time.time_ns()
-        in_place_env = os.environ.copy()
-        in_place_env.update(extra_env)
-        # In-place mode: always capture stdout so we can parse the
-        # script's AH_BENCH_PHASE_* markers, regardless of --show-output.
-        # If show_output is on we replay the captured stdout afterwards.
-        result = subprocess.run(
-            ["bash", str(script_abs)], cwd=str(repo_dir),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=in_place_env,
-            timeout=TIMEOUT_SEC,
-        )
-        wall_ns = time.time_ns() - spawn_ns
-        stdout_text = result.stdout.decode(errors="replace") if result.stdout else ""
-        stderr_text = result.stderr.decode(errors="replace") if result.stderr else ""
-        if show_output:
-            sys.stdout.write(stdout_text)
-            sys.stderr.write(stderr_text)
-        script_phases, script_phase_disk = extract_script_phases(stdout_text)
-        # Build the phases dict: the harness's coarse "command" total
-        # plus the script's fine-grained sub-phases (csources-clone,
-        # koch-boot, …). They coexist by name; the renderer sums the
-        # script phases into the command bar and shows them as extra columns.
-        merged_phases: dict[str, float] = {"command": round(wall_ns / 1e6, 2)}
-        merged_phases.update(script_phases)
-        # Positive integrity check for in-place: a successful build
-        # should leave *some* mark on the repo (build artifacts, fetched
-        # submodules, generated state). If the in-place run ran to
-        # success but the workspace is byte-identical to its pre-run
-        # state, something is wrong with our test (the build silently
-        # no-op'd, the script didn't actually exercise the workload,
-        # or we're double-counting clean state from a prior reset).
-        # Pairs with the negative integrity check on the isolation
-        # arms — together they catch both "isolation leaked" and
-        # "isolation accidentally swallowed everything" failures.
-        integrity = None
-        if result.returncode == 0:
-            integrity = check_workspace_modified(repo_dir)
-        return RunResult(
-            config_name="in-place", project_name=repo_dir.name,
-            wall_clock_ms=round(wall_ns / 1e6, 2),
-            exit_code=result.returncode,
-            phases=merged_phases,
-            phase_disk=script_phase_disk,
-            workspace_dirty=integrity,
-        )
+        # Run against a one-shot copy of the cached repo, NOT the cache
+        # itself. The copy step is excluded from the measured wall-clock
+        # — what the in-place arm represents is "the cost of running the
+        # build assuming the workspace is already there", with zero
+        # sandboxing/snapshot overhead. Without the copy the in-place
+        # arm would mutate the shared cache (gitignored artifacts, .git
+        # pack accumulation, deps/checksums clones), polluting every
+        # downstream cell that bind-mounts or reads from the same path.
+        # Order-of-cells then matters and downstream failures become
+        # spurious. cp -a preserves attrs; rm -rf cleans up untimed.
+        copy_root = work_dir / f"in-place-copy-{repo_dir.name}-{time.time_ns()}"
+        try:
+            subprocess.run(
+                ["cp", "-a", f"{repo_dir}/.", str(copy_root)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                timeout=TIMEOUT_SEC,
+            )
+        except subprocess.CalledProcessError as e:
+            stderr_msg = e.stderr.decode(errors="replace") if e.stderr else str(e)
+            return RunResult(
+                config_name="in-place", project_name=repo_dir.name,
+                wall_clock_ms=0.0, exit_code=-1, phases={},
+                error=f"failed to copy repo for in-place arm: {stderr_msg}",
+            )
+
+        try:
+            spawn_ns = time.time_ns()
+            in_place_env = os.environ.copy()
+            in_place_env.update(extra_env)
+            # In-place mode: always capture stdout so we can parse the
+            # script's AH_BENCH_PHASE_* markers, regardless of --show-output.
+            # If show_output is on we replay the captured stdout afterwards.
+            result = subprocess.run(
+                ["bash", str(script_abs)], cwd=str(copy_root),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=in_place_env,
+                timeout=TIMEOUT_SEC,
+            )
+            wall_ns = time.time_ns() - spawn_ns
+            stdout_text = result.stdout.decode(errors="replace") if result.stdout else ""
+            stderr_text = result.stderr.decode(errors="replace") if result.stderr else ""
+            if show_output:
+                sys.stdout.write(stdout_text)
+                sys.stderr.write(stderr_text)
+            script_phases, script_phase_disk = extract_script_phases(stdout_text)
+            # Build the phases dict: the harness's coarse "command" total
+            # plus the script's fine-grained sub-phases (csources-clone,
+            # koch-boot, …). They coexist by name; the renderer sums the
+            # script phases into the command bar and shows them as extra columns.
+            merged_phases: dict[str, float] = {"command": round(wall_ns / 1e6, 2)}
+            merged_phases.update(script_phases)
+            # Positive integrity check for in-place: a successful build
+            # should leave *some* mark on the workspace (build artifacts,
+            # fetched submodules, generated state). The check runs against
+            # the COPY, not the cache — the cache stays pristine. Pairs
+            # with the negative integrity check on the isolation arms.
+            integrity = None
+            if result.returncode == 0:
+                integrity = check_workspace_modified(copy_root)
+            return RunResult(
+                config_name="in-place", project_name=repo_dir.name,
+                wall_clock_ms=round(wall_ns / 1e6, 2),
+                exit_code=result.returncode,
+                phases=merged_phases,
+                phase_disk=script_phase_disk,
+                workspace_dirty=integrity,
+            )
+        finally:
+            # Always clean up the copy (untimed). `rm -rf` swallows ENOENT
+            # so a missing copy_root isn't an error.
+            subprocess.run(
+                ["rm", "-rf", str(copy_root)],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=600,
+            )
 
     if config.fs_snapshots is None:
         # Vanilla: git worktree.
@@ -3070,7 +3131,7 @@ def main() -> None:
 
             def _do_run(idx: int) -> RunResult:
                 if config.in_place:
-                    return run_in_place(project, repo_dir)
+                    return run_in_place(project, repo_dir, work_dir)
                 elif config.fs_snapshots is None:
                     return run_vanilla(project, repo_dir, work_dir, idx)
                 else:
