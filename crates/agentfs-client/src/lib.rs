@@ -13,9 +13,9 @@ use agentfs_daemon::{
     encode_ssz_message,
 };
 use agentfs_proto::{
-    BranchCreateResponse, BranchInfo as ProtoBranchInfo, BranchListResponse, Request, Response,
-    SnapshotCreateResponse, SnapshotExportReleaseResponse, SnapshotExportResponse,
-    SnapshotInfo as ProtoSnapshotInfo, SnapshotListResponse,
+    BranchCreateResponse, BranchInfo as ProtoBranchInfo, BranchListResponse, CloseSessionResponse,
+    Request, Response, SnapshotCreateResponse, SnapshotExportReleaseResponse,
+    SnapshotExportResponse, SnapshotInfo as ProtoSnapshotInfo, SnapshotListResponse,
 };
 use anyhow::{Context, Result, anyhow};
 use std::fs;
@@ -590,6 +590,49 @@ impl AgentFsClient {
                 String::from_utf8_lossy(&err.error)
             )),
             other => Err(anyhow!("unexpected response for branch_bind: {:?}", other)),
+        }
+    }
+
+    /// Close a sandbox session — tell the daemon to drop the
+    /// session's branch and any per-session resources before the
+    /// launcher unmounts the workspace (Milestone 1 — Stage-A
+    /// close-session, 2026-06-01).
+    ///
+    /// The `cleanup_token` is the daemon-recognized opaque session
+    /// identifier.  In Stage A it MUST be the session's branch ID
+    /// encoded as 16 hex characters (see `BranchId::Display` in
+    /// `agentfs-core`); the daemon parses the bytes as a `BranchId`
+    /// and drops the branch via `FsCore::drop_branch_with_hook`.
+    ///
+    /// The call is idempotent — re-issuing it with the same token,
+    /// or with a token the daemon has never seen, returns success.
+    /// This makes the teardown survive daemon restarts and partial-
+    /// failure retries from the launcher side.
+    pub fn close_session(&mut self, cleanup_token: &str) -> Result<()> {
+        let response = self.send_request(Request::close_session(cleanup_token.to_string()))?;
+        match response {
+            Response::CloseSession(CloseSessionResponse {
+                cleanup_token: returned,
+            }) => {
+                if let Ok(token) = String::from_utf8(returned.clone()) {
+                    if token != cleanup_token {
+                        return Err(anyhow!(
+                            "AgentFS close_session returned mismatched token (expected {}, got {})",
+                            cleanup_token,
+                            token
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Response::Error(err) => Err(anyhow!(
+                "AgentFS close_session failed: {}",
+                String::from_utf8_lossy(&err.error)
+            )),
+            other => Err(anyhow!(
+                "unexpected response for close_session: {:?}",
+                other
+            )),
         }
     }
 }

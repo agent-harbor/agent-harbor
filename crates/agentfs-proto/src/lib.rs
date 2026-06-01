@@ -22,6 +22,8 @@ pub use messages::{
     BranchListResponse,
     BranchUnbindRequest,
     BranchUnbindResponse,
+    CloseSessionRequest,
+    CloseSessionResponse,
     CrossProcessHandleEntry,
     CrossProcessHandleListResponse,
     DaemonStateBackstoreRequest,

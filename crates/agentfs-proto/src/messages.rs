@@ -155,6 +155,37 @@ pub enum Request {
     /// are byte-stable.  Empty payload (no fields) — the caller PID
     /// comes from the kernel-attested pipe.
     ListCrossProcessHandlesForPid(Vec<u8>),
+    /// Close-session RPC (Milestone 1 — Stage-A close-session,
+    /// 2026-06-01).  Sent by the sandbox launcher (typically the
+    /// `ah-fs-snapshots` `AgentFsProvider::cleanup` path for an
+    /// interpose session) to tell the daemon "this session is done
+    /// — drop its branch and any per-session resources" BEFORE the
+    /// launcher unmounts the workspace.
+    ///
+    /// Wire format: `(Vec<u8> version, CloseSessionRequest)`.  The
+    /// `cleanup_token` field of `CloseSessionRequest` is the daemon-
+    /// recognized opaque session identifier.  In Stage A the
+    /// cleanup_token is the branch's `BranchId` encoded as its
+    /// 16-character hex representation (see
+    /// `BranchId::Display`/`FromStr`) — the daemon uses it to drop
+    /// the per-session branch via `FsCore::branch_delete(.., true)`.
+    ///
+    /// Idempotency: the handler returns success whether or not the
+    /// daemon has any state for the provided token.  This makes the
+    /// teardown survive daemon restarts and partial-failure retries
+    /// from the launcher side.
+    ///
+    /// Lifecycle hook for Milestone 2 (`MetadataOnlyFd` + cached
+    /// passthrough fds): the daemon-side handler factors per-session
+    /// cleanup through a method on the daemon state struct that
+    /// walks every node owned by the session's branch and processes
+    /// it through a per-node hook.  Stage A's hook is a no-op; M2
+    /// will plug cached-fd eviction into it so workspace teardown
+    /// no longer EBUSYs on cached `MetadataOnlyFd` handles.
+    ///
+    /// Added at the END of the union so existing variant selectors
+    /// are byte-stable across already-deployed daemons + shims.
+    CloseSession((Vec<u8>, CloseSessionRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -305,6 +336,18 @@ pub enum Response {
     /// Added at the END of the union so existing variant selectors
     /// are byte-stable.
     CrossProcessHandleList(CrossProcessHandleListResponse),
+    /// Reply to [`Request::CloseSession`] (Milestone 1 — Stage-A
+    /// close-session, 2026-06-01).  Carries the same `cleanup_token`
+    /// the caller sent so a client that pipelines multiple
+    /// close_session calls can correlate responses unambiguously.
+    /// Idempotent success is signaled by an identical
+    /// `Response::CloseSession(CloseSessionResponse { cleanup_token })`
+    /// regardless of whether the daemon had any state for the
+    /// token — see the request-side doc for details.
+    ///
+    /// Added at the END of the union so existing variant selectors
+    /// are byte-stable.
+    CloseSession(CloseSessionResponse),
 }
 
 /// Error response
@@ -449,6 +492,45 @@ pub struct BranchDeleteResponse {
     pub branch: Vec<u8>,
     /// Number of bytes reclaimed
     pub bytes_reclaimed: u64,
+}
+
+/// Close-session request payload (Milestone 1 — Stage-A
+/// close-session, 2026-06-01).
+///
+/// Sent by the sandbox launcher to drop a session's daemon-side
+/// resources before the workspace is unmounted.  The
+/// `cleanup_token` is the daemon-recognized opaque session
+/// identifier.  In Stage A it is the session's `BranchId` encoded
+/// as its 16-character hex string (see `BranchId::Display`/
+/// `FromStr`); the daemon parses the bytes as a `BranchId` and
+/// drops the branch via `FsCore::branch_delete(.., force = true)`.
+///
+/// The handler is idempotent: an unknown token (no current branch
+/// matches the parsed id, or the bytes don't parse as a `BranchId`
+/// at all) returns success.  This makes the teardown survive
+/// daemon restarts and partial-failure retries from the launcher
+/// side.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct CloseSessionRequest {
+    /// Daemon-recognized session identifier.  Stage A: the bytes
+    /// of `BranchId::to_string()` (16 hex characters).  Future
+    /// milestones may use a daemon-issued opaque token instead;
+    /// the doc-comment on `Request::CloseSession` is the source of
+    /// truth for the current encoding.
+    pub cleanup_token: Vec<u8>,
+}
+
+/// Close-session response payload (Milestone 1 — Stage-A
+/// close-session, 2026-06-01).
+///
+/// Echoes back the `cleanup_token` so a client that pipelines
+/// multiple close_session calls can correlate responses
+/// unambiguously.  Returned regardless of whether the daemon had
+/// any state for the token (idempotent success).
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct CloseSessionResponse {
+    /// Echoed cleanup_token from the request.
+    pub cleanup_token: Vec<u8>,
 }
 
 /// FdOpen request payload for interpose forwarding
@@ -1866,6 +1948,24 @@ impl Request {
         ))
     }
 
+    /// Construct a close-session request (Milestone 1 — Stage-A
+    /// close-session, 2026-06-01).
+    ///
+    /// The `cleanup_token` is the daemon-recognized opaque session
+    /// identifier.  In Stage A it MUST be the session's branch ID
+    /// encoded as 16 hex characters (see `BranchId::Display`); the
+    /// daemon parses the bytes as a `BranchId` and drops the
+    /// branch.  The handler is idempotent — see the wire-format
+    /// documentation on `Request::CloseSession`.
+    pub fn close_session(cleanup_token: String) -> Self {
+        Self::CloseSession((
+            b"1".to_vec(),
+            CloseSessionRequest {
+                cleanup_token: cleanup_token.into_bytes(),
+            },
+        ))
+    }
+
     pub fn fd_open(path: String, flags: u32, mode: u32) -> Self {
         Self::FdOpen((
             b"1".to_vec(),
@@ -2505,6 +2605,17 @@ impl Response {
             branch,
             bytes_reclaimed,
         })
+    }
+
+    /// Construct a successful close-session response (Milestone 1
+    /// — Stage-A close-session, 2026-06-01).
+    ///
+    /// The daemon echoes back the `cleanup_token` from the request
+    /// so a client pipelining multiple close_session calls can
+    /// correlate responses unambiguously.  Returned regardless of
+    /// whether the daemon had any state for the token.
+    pub fn close_session(cleanup_token: Vec<u8>) -> Self {
+        Self::CloseSession(CloseSessionResponse { cleanup_token })
     }
 
     pub fn fd_open(fd: u32) -> Self {

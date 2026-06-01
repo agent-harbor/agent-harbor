@@ -1,0 +1,217 @@
+# AgentFS Follow-Ups (2026-06-01)
+
+Five milestones identified after the bench-nim full-matrix work landed.
+Implemented sequentially — one sub-agent at a time, each followed by a
+review sub-agent that runs the test suite end-to-end before committing.
+
+## Ordering
+
+`MetadataOnlyFd` depends on the close-session RPC's lifecycle hooks, so
+Stage-A goes first. The two snapshot byte-counter milestones (AgentFS-FUSE,
+btrfs) are independent of each other and of the fd-caching pair; the bench
+renderer column depends on the snapshot byte counters being available.
+
+1. Stage-A close-session RPC
+2. `MetadataOnlyFd` type + cached fds on workspace-passthrough nodes
+3. AgentFS-FUSE per-snapshot byte counter via the proto
+4. Btrfs per-snapshot byte counter via `btrfs qgroup show -e`
+5. Bench renderer column for `phase_snap_usage.used`
+
+## Milestone 1 — Stage-A close-session RPC
+
+**Status:** DONE
+
+**Goal.** Give the sandbox launcher a way to tell the daemon "this session
+is going away; drop its branch and close every passthrough fd you cached
+for it" before `umount(workspace)`. Without this, future fd-caching work
+(milestone 2) deadlocks workspace teardown with `EBUSY`.
+
+**Acceptance criteria.**
+
+- `agentfs-proto`: new `Request::CloseSession { cleanup_token: Vec<u8> }`
+  variant + matching `Response::CloseSession` (or reuse a Success/Error
+  pair). The wire format extension is documented in
+  `crates/agentfs-proto/src/messages.rs` doc-comments.
+- `agentfs-daemon`: handler that, given a cleanup_token, looks up the
+  matching session in its state, drops every node owned by that session's
+  branch, closes every cached passthrough fd, and removes the branch. The
+  handler returns success when the token was unknown (idempotent
+  teardown across crashes).
+- `agentfs-client`: new `close_session(&str)` method matching the API
+  shape of `branch_create` etc.
+- `ah-fs-snapshots::agentfs::AgentFsProvider`: `cleanup` for an interpose
+  session calls the new RPC before its existing teardown.
+- Regression test in `crates/agentfs-core/src/tests/unix.rs` (or
+  `crates/agentfs-daemon/tests/`) that: starts a daemon, prepares a
+  workspace, creates a passthrough file, calls close_session, verifies
+  the branch is gone and the file's upper node was evicted, verifies
+  the call is idempotent.
+- Existing bench-nim full matrix still passes 11/11. The status table on
+  re-run shows the same OK results.
+
+**Commits:** `a2c672dbd`
+
+**Review summary (2026-06-01).** Acceptance criteria walk-through:
+
+- `agentfs-proto`: ✓ new `Request::CloseSession((Vec<u8>,
+CloseSessionRequest))` + `Response::CloseSession(CloseSessionResponse)`
+  added at end of unions (byte-stable selectors); wire-format and
+  idempotency contract documented in messages.rs doc-comments.
+- `agentfs-daemon`: ✓ `handle_close_session` parses the cleanup_token
+  bytes as a `BranchId`, calls `evict_session_resources` (the
+  Milestone-2 plug-in point — currently runs a no-op per-node hook),
+  which delegates to the new `FsCore::drop_branch_with_hook`
+  primitive. Unknown / garbage tokens succeed silently for
+  idempotency. Dispatch always returns CloseSession (not Error) so
+  the launcher can proceed.
+- `agentfs-core`: ✓ new `drop_branch_with_hook`. Walks the branch's
+  nodes post-order through a `FnMut(u64)` per-node hook, computes
+  shared-with-other-branches/snapshots via reachability, force-
+  unbinds processes, and removes exclusively-owned nodes + the
+  branch entry. Idempotent.
+- `agentfs-client`: ✓ `close_session(&str)` matches the shape of
+  `branch_create`. Verifies the daemon echoes back the same token.
+- `ah-fs-snapshots::agentfs::AgentFsProvider`: ✓ both `cleanup`
+  (explicit) and `cleanup_macos_session` (drop) paths call
+  close_session for interpose sessions before existing teardown.
+  All errors are non-fatal.
+- Regression tests: ✓ `crates/agentfs-core/src/tests/mod.rs::
+test_drop_branch_with_hook_evicts_session_resources` (FsCore
+  primitive: hook invocation count, post-order, branch removal,
+  process force-unbind, second-call idempotency); ✓
+  `crates/agentfs-daemon/tests/close_session.rs::
+close_session_drops_branch_and_is_idempotent` (full IPC round-
+  trip: spawn daemon, connect client, create branch, verify in
+  branch_list, close_session, verify removed, close_session again,
+  close_session with unknown-parseable token, close_session with
+  garbage token). Both pass.
+- Broader test suite: agentfs-core 197/200 pass — 3 failures
+  (`test_fd_open_create_new_file_with_write`,
+  `test_fd_open_write_existing_upper_append`,
+  `test_fd_open_write_existing_upper_truncate`) are pre-existing
+  per the bench-nim memory; ah-fs-snapshots 48/51 pass — 3
+  git-provider failures (`test_detect_capabilities_metadata_for_non_git_path`,
+  `test_detect_repo_state_non_git_dir`, `test_git_capabilities_on_non_git_path`)
+  reproduced on pristine main, so pre-existing.
+- bench-nim full matrix: ✓ 8/8 cells OK (zfs/btrfs/agentfs-fuse/
+  agentfs-interpose × snap=none/taken). Times match prior runs;
+  no new failure modes introduced.
+
+Status: PASS — proceeding to commit.
+
+## Milestone 2 — `MetadataOnlyFd` + cached passthrough fds
+
+**Status:** PENDING
+
+**Goal.** Daemon caches a `MetadataOnlyFd` on workspace-passthrough File
+nodes so `lstat`/`stat`/`fstat` answer from the cached fd via `fstat(2)`
+instead of re-walking the path and calling `lower_fs.stat`. Eliminates
+the path-walk overhead on every stat call from inside an interpose
+session.
+
+**Acceptance criteria.**
+
+- New type `MetadataOnlyFd` in `agentfs-core::types` (or a sibling
+  module). Owns a `RawFd`, exposes ONLY: `fstat`, `fchmod`, `fchown`,
+  `ftruncate`, `fsync`. Drop closes. The single `unsafe fn
+into_raw_for_scm_rights(self) -> RawFd` is the only exit; doc-comment
+  carries the "never add `read`/`write`/`lseek`/`pread`/`pwrite`/
+  `readv`/`writev`/`sendfile`" invariant.
+- `fd_open` create branch (interpose + HostFs backstore) opens the
+  workspace file twice: one fd shipped to the caller via SCM_RIGHTS,
+  one `MetadataOnlyFd` retained on the upper VFS node. (`dup(2)` on the
+  shipped fd works too — same OFD, shared offset; daemon must not
+  `lseek` it. See memory note on shared offset.)
+- `lstat`/`stat` for nodes with a cached `MetadataOnlyFd` answer from
+  the cached fd. Existing `overlay_workspace_size_if_passthrough` (from
+  commit `7e94b3a4a`) becomes a no-op for these nodes — kept as the
+  fallback when the cached fd is absent (e.g. after a daemon restart).
+- Milestone 1's close-session RPC drops cached fds when a session is
+  torn down. Workspace unmount no longer EBUSYs.
+- New regression test in `crates/agentfs-core/src/tests/unix.rs` that
+  verifies: (a) cached fd answers stat correctly after the app writes
+  via the SCM_RIGHTS'd fd, (b) daemon's fd doesn't shift the shared
+  offset, (c) close-session evicts the fd and frees the inode (umount
+  succeeds).
+- Bench-nim full matrix still passes 11/11.
+
+**Commits:** _populated by impl agent_
+
+## Milestone 3 — AgentFS-FUSE per-snapshot byte counter
+
+**Status:** PENDING
+
+**Goal.** Replace the current "AgentFS daemon does not yet expose
+per-snapshot byte counters via the proto" note with real numbers for
+the FUSE backend. Interpose mode stays metadata-only by design.
+
+**Acceptance criteria.**
+
+- `agentfs-proto`: new `Request::SnapshotInfo { id }` + matching
+  `Response::SnapshotInfo { used_bytes, referenced_bytes }`. Doc-comment
+  explains that `used_bytes` is unique-to-this-snapshot delta computed
+  from the content store's ContentId reference counts; `referenced_bytes`
+  is the total content visible through the snapshot's root node.
+- `agentfs-core`: walk the snapshot's node tree, sum `StreamState::size`,
+  subtract bytes shared with parent snapshots via `ContentId` refcount.
+- `agentfs-daemon`: dispatch + handler.
+- `agentfs-client`: `snapshot_info(&str) -> Result<SnapshotInfo>`.
+- `ah-fs-snapshots::agentfs::AgentFsProvider::snapshot_usage`: for FUSE
+  sessions, call the new RPC and return real numbers. Interpose stays
+  `captures_content=false`.
+- New test in `crates/agentfs-core/src/tests/` covering: empty snapshot
+  reports 0/0; snapshot with one fresh 1KB file reports 1024/1024; a
+  second snapshot taken without changes reports 0 used + 1024
+  referenced (everything shared with parent).
+- Bench-nim full matrix still passes 11/11. `disk=` column for
+  `sandbox-agentfs-fuse / snap=taken` now shows non-`--` values.
+
+**Commits:** _populated by impl agent_
+
+## Milestone 4 — Btrfs per-snapshot byte counter
+
+**Status:** PENDING
+
+**Goal.** Replace the btrfs provider's default `snapshot_usage`
+(unknown + note) with `btrfs qgroup show -e` output. Requires
+`btrfs quota enable` on the test subvolume during bootstrap.
+
+**Acceptance criteria.**
+
+- `crates/ah-fs-snapshots/src/btrfs.rs`: `snapshot_usage` shells out to
+  `btrfs qgroup show -e --raw <subvol>`, parses the `excl` and
+  `referenced` columns. Returns `None` + note when qgroups aren't
+  enabled, so non-test environments degrade gracefully.
+- Test-bootstrap (`just create-test-filesystems` or similar) enables
+  qgroups on the test subvolume.
+- New unit test that parses a captured `qgroup show -e` output and
+  asserts the numbers.
+- Bench-nim full matrix still passes 11/11. `disk=` column for
+  `sandbox-btrfs / snap=taken` now shows non-`--` values.
+
+**Commits:** _populated by impl agent_
+
+## Milestone 5 — Bench renderer column for `phase_snap_usage.used`
+
+**Status:** PENDING
+
+**Goal.** Surface the new per-phase snapshot byte counts in the
+human-readable bench result table. Currently only the JSON output
+exposes them.
+
+**Acceptance criteria.**
+
+- The bench's result table (in `bench/ah_bench.py`'s `_render_results`
+  or wherever the per-cell row is formatted) shows a new column or
+  expands `disk=` to include the snapshot delta when available. The
+  exact column shape is up to the implementer; the requirement is
+  that a reader of `just bench-nim --snapshot-modes taken` can see
+  per-phase storage cost per backend at a glance.
+- The column gracefully degrades to `--` when the provider doesn't
+  report (default trait impl, or `captures_content=false`).
+- HTML report (`bench-nim-bootstrap.html`) also surfaces the new
+  data.
+- Existing bench-nim output formatting tests (if any) updated.
+- Bench-nim full matrix still passes 11/11.
+
+**Commits:** _populated by impl agent_

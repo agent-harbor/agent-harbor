@@ -1838,6 +1838,51 @@ impl FsSnapshotProvider for AgentFsProvider {
             if let Some(session) = session {
                 match session {
                     MacOsSession::Interpose(interpose_session) => {
+                        // Milestone 1 — Stage-A close-session,
+                        // 2026-06-01: tell the daemon to drop the
+                        // session's branch and any per-session
+                        // resources BEFORE we let the workspace
+                        // unmount run.  This is the lifecycle hook
+                        // future cached-fd work (Milestone 2) plugs
+                        // its eviction logic into so workspace
+                        // teardown doesn't EBUSY on cached fds.
+                        //
+                        // The cleanup_token sent to the daemon is
+                        // the session's branch id (16-hex chars);
+                        // the daemon's close-session handler parses
+                        // it as a `BranchId` and calls
+                        // `FsCore::drop_branch_with_hook`.
+                        //
+                        // The call is idempotent — daemon-side
+                        // failure or branch-already-gone returns
+                        // success — so we treat any
+                        // connection-level error here as a soft
+                        // failure (log + continue with the existing
+                        // export-release path).
+                        match interpose_session.harness.connect() {
+                            Ok(mut control) => {
+                                if let Err(err) =
+                                    control.close_session(&interpose_session.branch_id)
+                                {
+                                    tracing::debug!(
+                                        branch_id = %interpose_session.branch_id,
+                                        error = %err,
+                                        "AgentFS close_session call failed during interpose cleanup (non-fatal)"
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        branch_id = %interpose_session.branch_id,
+                                        "AgentFS close_session call succeeded during interpose cleanup"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "Failed to connect to AgentFS daemon for close_session (non-fatal)"
+                                );
+                            }
+                        }
                         interpose_session.release_exports()?;
                     }
                     MacOsSession::Fuse(fuse_session) => {
@@ -1929,7 +1974,24 @@ impl AgentFsProvider {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn cleanup_macos_session(&self, session: MacOsSession) -> Result<()> {
         match session {
-            MacOsSession::Interpose(interpose_session) => interpose_session.release_exports(),
+            MacOsSession::Interpose(interpose_session) => {
+                // Milestone 1 — Stage-A close-session, 2026-06-01:
+                // mirror the explicit-cleanup path so dropped
+                // provider state still drops the daemon's branch
+                // (otherwise the upper-VFS nodes leak when the
+                // provider is dropped without an explicit
+                // `cleanup()` call).
+                if let Ok(mut control) = interpose_session.harness.connect() {
+                    if let Err(err) = control.close_session(&interpose_session.branch_id) {
+                        tracing::debug!(
+                            branch_id = %interpose_session.branch_id,
+                            error = %err,
+                            "AgentFS close_session call failed during provider drop (non-fatal)"
+                        );
+                    }
+                }
+                interpose_session.release_exports()
+            }
             MacOsSession::Fuse(fuse_session) => {
                 if let Err(err) = fuse_session.control.branch_delete(&fuse_session.branch_id) {
                     tracing::debug!(

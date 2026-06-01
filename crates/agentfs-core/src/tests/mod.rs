@@ -452,6 +452,129 @@ fn test_branch_operations() {
     // Note: branch deletion not implemented yet, so skip
 }
 
+/// Regression test for `FsCore::drop_branch_with_hook` —
+/// the FsCore primitive backing the Stage-A close-session RPC
+/// (Milestone 1, 2026-06-01).
+///
+/// Exercises:
+///   1. Allocate a blank branch (the interpose-mode session-begin
+///      primitive used by `AgentFsProvider`).
+///   2. Bind a process to the branch.
+///   3. Write a file through the bound process (this populates the
+///      branch's upper-VFS tree with a fresh File node — the
+///      hook-walked target of `drop_branch_with_hook`).
+///   4. Call `drop_branch_with_hook`.  Verify:
+///        - The per-node hook is invoked for at least the file we
+///          wrote and the branch root (post-order).
+///        - The branch entry is GONE from `branch_list`.
+///        - The bound process is force-unbound (a future
+///          read-from-bound-branch wouldn't find a stale
+///          BranchId on its PID).
+///   5. Call `drop_branch_with_hook` again on the same branch id.
+///      It must succeed (idempotent) and the per-node hook must
+///      NOT be invoked (the branch is already gone).
+#[test]
+fn test_drop_branch_with_hook_evicts_session_resources() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let core = test_core();
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    // Step 1 — allocate a blank branch.
+    let branch_id = core
+        .branch_create_blank(Some("close-session-test"))
+        .expect("branch_create_blank failed");
+
+    // Step 2 — bind the process to the branch (the interpose-mode
+    // launcher does this before exec'ing the agent process).
+    core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid.0)
+        .expect("bind_process_to_branch failed");
+
+    // Step 3 — write through the bound branch.  This adds a fresh
+    // File node + at least one StreamState to the branch's upper.
+    let handle = core
+        .create(&pid, "/payload.txt".as_ref(), &rw_create())
+        .expect("create payload.txt failed");
+    core.write(&pid, handle, 0, b"hello, close_session!")
+        .expect("write payload.txt failed");
+    core.close(&pid, handle).expect("close payload.txt failed");
+
+    // Sanity-check that the branch and the bound process are
+    // visible BEFORE the drop.
+    assert!(
+        core.branch_list().iter().any(|b| b.id == branch_id),
+        "branch must be present in branch_list before drop"
+    );
+    assert_eq!(
+        core.get_process_branch_binding(pid.0),
+        Some(branch_id),
+        "process must be bound to the branch before drop"
+    );
+
+    // Step 4 — first drop_branch_with_hook call.  The hook counts
+    // invocations; for a branch with one file, we expect at least
+    // 2 (the file node + the branch root).  The exact count
+    // depends on whether the file's parent directories are
+    // synthesized as nodes; we only assert >= 2 here.
+    let hook_invocations = AtomicUsize::new(0);
+    core.drop_branch_with_hook(branch_id, |_node_id: u64| {
+        hook_invocations.fetch_add(1, Ordering::Relaxed);
+    })
+    .expect("drop_branch_with_hook (first call) failed");
+
+    let first_invocations = hook_invocations.load(Ordering::Relaxed);
+    assert!(
+        first_invocations >= 2,
+        "expected per-node hook to be invoked at least twice (file + root); got {}",
+        first_invocations
+    );
+
+    // Branch must be gone from branch_list — this is the "real
+    // drop, not a tombstone" check the milestone spec calls out
+    // explicitly.
+    assert!(
+        core.branch_list().iter().all(|b| b.id != branch_id),
+        "branch must be removed from branch_list after drop"
+    );
+
+    // Process must be force-unbound so its next call doesn't see
+    // a dangling BranchId.
+    assert_eq!(
+        core.get_process_branch_binding(pid.0),
+        None,
+        "process must be force-unbound after drop"
+    );
+
+    // The file's upper node must be gone — verified indirectly by
+    // looking it up through the now-unbound process (resolves to
+    // the default branch, where the file was never created).  This
+    // is the "file's upper node was evicted" criterion from the
+    // milestone spec.
+    match core.getattr(&pid, "/payload.txt".as_ref()) {
+        Err(crate::error::FsError::NotFound) => { /* expected — branch & node gone */ }
+        Ok(_) => panic!("expected getattr for /payload.txt to return NotFound after branch drop"),
+        Err(other) => panic!(
+            "expected getattr for /payload.txt to return NotFound; got {:?}",
+            other
+        ),
+    }
+
+    // Step 5 — second drop_branch_with_hook on the same id.  The
+    // contract is "idempotent across already-dropped sessions":
+    // return success, do NOT invoke the per-node hook (because
+    // there are no nodes to walk).
+    let second_hook_invocations = AtomicUsize::new(0);
+    core.drop_branch_with_hook(branch_id, |_node_id: u64| {
+        second_hook_invocations.fetch_add(1, Ordering::Relaxed);
+    })
+    .expect("drop_branch_with_hook (second call, idempotent) failed");
+    assert_eq!(
+        second_hook_invocations.load(Ordering::Relaxed),
+        0,
+        "expected per-node hook to NOT be invoked on idempotent second drop"
+    );
+}
+
 /// Verifies processes bound to different branches see different data.
 #[test]
 fn test_branch_process_isolation() {

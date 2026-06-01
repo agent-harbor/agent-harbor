@@ -517,6 +517,29 @@ struct ReadonlyExport {
     snapshot_id: SnapshotId,
 }
 
+/// Per-session daemon-side state owned by `AgentFsDaemon::sessions`.
+///
+/// Stage A (Milestone 1 — Stage-A close-session, 2026-06-01) only
+/// carries the session's `BranchId`; the close-session handler uses
+/// it to drop the branch via `FsCore::drop_branch_with_hook`.
+///
+/// Milestone 2 will append a `cached_fds: Vec<MetadataOnlyFd>` field
+/// (or similar) so the per-node hook run during
+/// `drop_branch_with_hook` can evict cached passthrough fds in a
+/// single linear pass.  The field-order in this struct is treated as
+/// stable so future additions don't perturb the lifecycle hook the
+/// close-session handler relies on.
+#[derive(Debug)]
+struct SessionState {
+    /// The branch id this session created (Stage A reads it from
+    /// the cleanup_token directly; Milestone 2 will look it up here
+    /// from `fd_open`'s cached-fd registration path, which is why
+    /// the field is materialized eagerly even though Stage A's
+    /// close-session handler doesn't dereference it).
+    #[allow(dead_code)]
+    branch_id: BranchId,
+}
+
 /// Real AgentFS daemon using the core filesystem
 pub struct AgentFsDaemon {
     core: Arc<Mutex<FsCore>>,
@@ -531,6 +554,19 @@ pub struct AgentFsDaemon {
     export_counter: u64,
     process_owners: HashMap<u32, (u32, u32)>,
     default_owner: Option<(u32, u32)>,
+    /// Per-session state populated by `Request::CloseSession`
+    /// (Milestone 1 — Stage-A close-session, 2026-06-01) and by
+    /// Milestone 2's cached-fd registration path.  Keyed by the
+    /// `cleanup_token` bytes the sandbox launcher uses; Stage A
+    /// encodes the session's branch id as 16 hex chars there.
+    ///
+    /// Stage A only stores the branch id so the close-session
+    /// handler can drop the branch through
+    /// `FsCore::drop_branch_with_hook`.  Milestone 2 will append a
+    /// `cached_fds: Vec<MetadataOnlyFd>` field so the per-node hook
+    /// run during `drop_branch_with_hook` can evict cached fds in a
+    /// single linear pass.
+    sessions: HashMap<Vec<u8>, SessionState>,
     /// Windows cross-process HANDLE tracking (M3.10).  Keyed by
     /// `(target_pid, target_handle)`; populated by
     /// `Request::AnnounceCrossProcessHandle` and consulted by
@@ -701,6 +737,7 @@ impl AgentFsDaemon {
             export_counter: 0,
             process_owners: HashMap::new(),
             default_owner: None,
+            sessions: HashMap::new(),
             #[cfg(windows)]
             cross_proc_handles: HashMap::new(),
             #[cfg(windows)]
@@ -826,6 +863,7 @@ impl AgentFsDaemon {
             export_counter: 0,
             process_owners: HashMap::new(),
             default_owner: owner_override,
+            sessions: HashMap::new(),
             #[cfg(windows)]
             cross_proc_handles: HashMap::new(),
             #[cfg(windows)]
@@ -2294,6 +2332,110 @@ impl AgentFsDaemon {
             .unwrap()
             .bind_process_to_branch_for_interpose_with_pid(branch_id, pid)
             .map_err(|e| format!("branch_bind failed: {:?}", e))
+    }
+
+    /// Handler for `Request::CloseSession` (Milestone 1 — Stage-A
+    /// close-session, 2026-06-01).
+    ///
+    /// Drops the session associated with `cleanup_token` and frees
+    /// the branch's storage.  In Stage A, the cleanup_token is the
+    /// branch's `BranchId` encoded as 16 hex characters (see
+    /// `BranchId::Display`); the handler parses the bytes as a
+    /// `BranchId` and calls `FsCore::drop_branch_with_hook` to walk
+    /// the branch's node tree through the per-session cleanup hook
+    /// (no-op in Stage A) and remove the branch entry.
+    ///
+    /// Idempotency: the handler returns `Ok(())` whether or not the
+    /// daemon has any state for the token.  This makes teardown
+    /// survive daemon restarts and partial-failure retries from the
+    /// launcher side.
+    ///
+    /// Lifecycle hook for Milestone 2: per-session cleanup is
+    /// factored through `evict_session_resources` specifically so
+    /// adding cached-fd eviction is a single closure body change
+    /// rather than a refactor of the session-teardown flow.
+    pub fn handle_close_session(&mut self, cleanup_token: Vec<u8>) -> Result<(), String> {
+        // Decode the cleanup_token.  Garbage tokens (non-UTF-8 or not
+        // a 16-hex-char BranchId) are treated as unknown sessions —
+        // success-with-noop — for idempotency.  A real ABI break
+        // would surface elsewhere; we deliberately don't gatekeep
+        // close_session on token format.
+        let branch_id = match std::str::from_utf8(&cleanup_token)
+            .ok()
+            .and_then(|s| BranchId::from_str(s).ok())
+        {
+            Some(id) => id,
+            None => {
+                debug!(
+                    component = COMPONENT,
+                    operation = "close_session",
+                    token_len = cleanup_token.len(),
+                    "cleanup_token does not parse as BranchId; treating as unknown (idempotent success)"
+                );
+                // Drop any session entry that happens to be keyed by
+                // this token (shouldn't exist, but stay defensive).
+                self.sessions.remove(&cleanup_token);
+                return Ok(());
+            }
+        };
+
+        // Stage A: synthesize the session entry on-the-fly if it
+        // wasn't registered (e.g., the daemon was restarted between
+        // branch_create and close_session).  Milestone 2's fd_open
+        // path will pre-populate this map so cached fds can be
+        // looked up by branch id during the per-node hook.
+        self.sessions.entry(cleanup_token.clone()).or_insert(SessionState { branch_id });
+
+        // Per-session cleanup hook — walks the branch's node tree
+        // through `drop_branch_with_hook`'s closure.  Stage A's hook
+        // is a no-op; Milestone 2 will close cached MetadataOnlyFds
+        // whose node_id matches inside the closure body, eliminating
+        // the EBUSY-on-umount that future cached-fd work would
+        // otherwise produce.
+        self.evict_session_resources(branch_id)?;
+
+        // Cleanup hook ran, branch is gone — remove the session
+        // entry.
+        self.sessions.remove(&cleanup_token);
+
+        debug!(
+            component = COMPONENT,
+            operation = "close_session",
+            branch_id = %branch_id,
+            "session closed"
+        );
+        Ok(())
+    }
+
+    /// Per-session cleanup hook invoked by `handle_close_session`.
+    ///
+    /// Walks every node owned by the session's branch through
+    /// `FsCore::drop_branch_with_hook`'s per-node closure, then
+    /// `drop_branch_with_hook` removes the branch's exclusive nodes
+    /// from `FsCore::nodes` and the branch entry from
+    /// `FsCore::branches`.  Stage A's per-node closure is a no-op;
+    /// Milestone 2 will plug cached-fd eviction into the closure
+    /// body.
+    ///
+    /// Returns `Ok(())` when the branch was either dropped or
+    /// already gone (idempotent).
+    fn evict_session_resources(&mut self, branch_id: BranchId) -> Result<(), String> {
+        // The closure body runs synchronously for every node under
+        // the branch root, bottom-up.  Stage A: do nothing per node.
+        // Milestone 2 will use `node_id` to look up
+        // `self.cached_passthrough_fds.get(&node_id)` and close it.
+        let core = self.core.lock().unwrap();
+        core.drop_branch_with_hook(branch_id, |_node_id: u64| {
+            // Stage-A per-node hook — intentionally empty.
+            //
+            // Milestone 2 (`MetadataOnlyFd` + cached passthrough fds)
+            // will plug cached-fd eviction in here:
+            //
+            //     if let Some(fd) = self_or_field.cached_fds.remove(&node_id) {
+            //         drop(fd);  // closes the cached MetadataOnlyFd
+            //     }
+        })
+        .map_err(|e| format!("drop_branch_with_hook failed: {:?}", e))
     }
 
     fn next_export_token(&mut self) -> String {
@@ -4452,6 +4594,37 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                         send_response(&mut stream, &response);
                                     }
                                 }
+                            }
+                            Request::CloseSession((_version, close_req)) => {
+                                // Stage-A close-session (Milestone 1, 2026-06-01).
+                                // The handler is idempotent: unknown
+                                // tokens succeed silently so teardown
+                                // survives daemon restarts and
+                                // partial-failure retries.  We
+                                // therefore always send a CloseSession
+                                // response (never an Error) even when
+                                // `drop_branch_with_hook` fails — the
+                                // launcher must be able to proceed
+                                // with workspace teardown regardless.
+                                let token = close_req.cleanup_token.clone();
+                                let outcome =
+                                    daemon.lock().unwrap().handle_close_session(token.clone());
+                                if let Err(err) = outcome {
+                                    // Log but don't reflect to the
+                                    // caller — close_session is
+                                    // fire-and-forget from the
+                                    // launcher's POV.  The branch
+                                    // may already be gone; that's a
+                                    // success state.
+                                    debug!(
+                                        component = COMPONENT,
+                                        operation = "close_session",
+                                        error = %err,
+                                        "close_session encountered non-fatal error (idempotent success)"
+                                    );
+                                }
+                                let response = Response::close_session(token);
+                                send_response(&mut stream, &response);
                             }
                             _ => {
                                 let response = Response::error(

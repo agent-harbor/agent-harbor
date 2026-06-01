@@ -3676,6 +3676,178 @@ impl FsCore {
         Ok(bytes_reclaimed)
     }
 
+    /// Walk every node reachable from `branch_id`'s root, invoking
+    /// `visitor` for each one.  The walk is bottom-up (children
+    /// before their parent) so the visitor is free to remove nodes
+    /// from `self.nodes` as it goes without breaking the traversal.
+    ///
+    /// Returns `Err(FsError::NotFound)` if the branch doesn't exist.
+    ///
+    /// This is the per-node hook the daemon's Stage-A close-session
+    /// handler (Milestone 1, 2026-06-01) uses to invoke any session
+    /// cleanup logic.  Stage A's per-node hook is a no-op;
+    /// Milestone 2 plugs cached-fd eviction in so workspace teardown
+    /// no longer EBUSYs on cached `MetadataOnlyFd` handles.
+    pub fn walk_branch_nodes<F>(&self, branch_id: BranchId, mut visitor: F) -> FsResult<()>
+    where
+        F: FnMut(u64),
+    {
+        let root_id = {
+            let branches = self.branches.lock().unwrap();
+            branches.get(&branch_id).ok_or(FsError::NotFound)?.root_id
+        };
+
+        let mut collected: Vec<NodeId> = Vec::new();
+        {
+            let nodes = self.nodes.lock().unwrap();
+            Self::collect_subtree_post_order(&nodes, root_id, &mut collected);
+        }
+
+        for node_id in collected {
+            visitor(node_id.0);
+        }
+        Ok(())
+    }
+
+    /// Post-order DFS collecting `node_id` and every descendant
+    /// reachable through directory `children`.  Used by
+    /// `walk_branch_nodes` and `drop_branch_with_hook` to give the
+    /// caller a bottom-up node list.
+    fn collect_subtree_post_order(
+        nodes: &HashMap<NodeId, Node>,
+        node_id: NodeId,
+        out: &mut Vec<NodeId>,
+    ) {
+        if let Some(node) = nodes.get(&node_id) {
+            if let NodeKind::Directory { children } = &node.kind {
+                let child_ids: Vec<NodeId> = children.values().copied().collect();
+                for child_id in child_ids {
+                    Self::collect_subtree_post_order(nodes, child_id, out);
+                }
+            }
+        }
+        out.push(node_id);
+    }
+
+    /// Drop a session's branch and free the storage it owns.
+    ///
+    /// Walks every node reachable from the branch root, invokes the
+    /// per-node `node_hook` on each (this is where future cached-fd
+    /// eviction plugs in — see Milestone 2), then removes every node
+    /// that isn't reachable from any OTHER branch's root or any
+    /// snapshot's root, and finally removes the branch entry itself.
+    ///
+    /// Force-unbinds any processes that are still bound to this
+    /// branch so workspace teardown can proceed even if the agent's
+    /// child processes haven't exited yet.
+    ///
+    /// Idempotent: returns `Ok(())` if the branch doesn't exist
+    /// (already dropped, or never created).
+    ///
+    /// This is the FsCore-level primitive backing the daemon's
+    /// `Request::CloseSession` (Milestone 1 — Stage-A close-session,
+    /// 2026-06-01).  The daemon's handler factors per-session
+    /// cleanup through this method specifically so adding cached-fd
+    /// eviction in Milestone 2 is a single closure body change
+    /// rather than a refactor of the session-teardown flow.
+    pub fn drop_branch_with_hook<F>(&self, branch_id: BranchId, mut node_hook: F) -> FsResult<()>
+    where
+        F: FnMut(u64),
+    {
+        // Idempotency: lookup but don't fail if the branch is already gone.
+        let branch_root_id = {
+            let branches = self.branches.lock().unwrap();
+            match branches.get(&branch_id) {
+                Some(b) => b.root_id,
+                None => return Ok(()),
+            }
+        };
+
+        // Collect the branch's full node tree (post-order so the hook
+        // sees children before their parent).
+        let mut branch_nodes: Vec<NodeId> = Vec::new();
+        {
+            let nodes = self.nodes.lock().unwrap();
+            Self::collect_subtree_post_order(&nodes, branch_root_id, &mut branch_nodes);
+        }
+
+        // Run the per-node hook on each (Stage A: no-op; M2: cached-fd
+        // eviction).
+        for &node_id in &branch_nodes {
+            node_hook(node_id.0);
+        }
+
+        // Compute the set of nodes reachable from any OTHER branch or
+        // any snapshot.  These must NOT be removed even if they appear
+        // in `branch_nodes`, because the existing reachability count
+        // is the de facto refcount on the in-memory node tree (every
+        // `clone_node_cow_recursive` produces fresh ids, but a
+        // snapshot taken from the same branch reuses the same root id
+        // — see `snapshot_create_for_branch`).
+        //
+        // Snapshot the branch/snapshot root ids first under their own
+        // locks, THEN take the nodes lock for the actual subtree walk.
+        // This preserves the daemon-wide lock-acquisition ordering
+        // (each lock taken in isolation, never two simultaneously).
+        let other_branch_roots: Vec<NodeId> = {
+            let branches = self.branches.lock().unwrap();
+            branches
+                .iter()
+                .filter_map(|(id, b)| {
+                    if *id == branch_id {
+                        None
+                    } else {
+                        Some(b.root_id)
+                    }
+                })
+                .collect()
+        };
+        let snapshot_roots: Vec<NodeId> = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots.values().map(|s| s.root_id).collect()
+        };
+
+        let shared_nodes: HashSet<NodeId> = {
+            let nodes = self.nodes.lock().unwrap();
+            let mut shared: HashSet<NodeId> = HashSet::new();
+            for root_id in other_branch_roots.iter().chain(snapshot_roots.iter()) {
+                let mut collected: Vec<NodeId> = Vec::new();
+                Self::collect_subtree_post_order(&nodes, *root_id, &mut collected);
+                shared.extend(collected);
+            }
+            shared
+        };
+
+        // Force-unbind processes from this branch.  The bench-nim
+        // workload routinely keeps a shell process alive across
+        // close_session calls; without force-unbinding, the next
+        // operation in the same shell would inherit a dangling
+        // BranchId.
+        {
+            let mut process_branches = self.process_branches.lock().unwrap();
+            process_branches.retain(|_, bid| *bid != branch_id);
+        }
+
+        // Remove nodes exclusively owned by this branch from
+        // self.nodes — this is the in-memory storage freeing that
+        // distinguishes a real branch drop from a tombstone.
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            for node_id in &branch_nodes {
+                if !shared_nodes.contains(node_id) {
+                    nodes.remove(node_id);
+                }
+            }
+        }
+
+        // Finally remove the branch entry.
+        self.branches.lock().unwrap().remove(&branch_id);
+
+        debug!(?branch_id, "drop_branch_with_hook complete");
+
+        Ok(())
+    }
+
     /// Get the branch ID a process is currently bound to, if any.
     ///
     /// Returns `None` if the process is not bound to any branch (uses default branch).
