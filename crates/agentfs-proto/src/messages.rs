@@ -186,6 +186,34 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors
     /// are byte-stable across already-deployed daemons + shims.
     CloseSession((Vec<u8>, CloseSessionRequest)),
+    /// Snapshot byte-cost query (Milestone 3 — AgentFS-FUSE
+    /// per-snapshot byte counter, 2026-06-01).  Returns the
+    /// disk-cost figures the bench renderer uses to attribute
+    /// per-snapshot storage cost per backend.
+    ///
+    /// Wire format: `(Vec<u8> version, SnapshotInfoRequest)`.
+    /// The `id` field of `SnapshotInfoRequest` is the target
+    /// snapshot's `SnapshotId` encoded as its 32-character hex
+    /// representation (the same encoding `Request::SnapshotExport`
+    /// uses for its `snapshot` field — see `SnapshotId::Display`/
+    /// `FromStr` in `agentfs-core`).
+    ///
+    /// Response: `Response::SnapshotInfo(SnapshotInfoResponse {
+    /// used_bytes, referenced_bytes })`.  See the response
+    /// doc-comment for the precise definition of each counter
+    /// (delta-vs-other-references vs total content reachable from
+    /// the snapshot root).
+    ///
+    /// Interpose-mode AgentFS sessions write content to the host
+    /// fs outside the daemon's view, so snapshots taken in that
+    /// mode are metadata-only — the ah-fs-snapshots layer reports
+    /// `captures_content=false` for them WITHOUT calling this RPC.
+    /// Only FUSE-backed sessions (whose content lives in the
+    /// daemon's content store) call SnapshotInfo.
+    ///
+    /// Added at the END of the union so existing variant selectors
+    /// are byte-stable across already-deployed daemons + shims.
+    SnapshotInfo((Vec<u8>, SnapshotInfoRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -348,6 +376,30 @@ pub enum Response {
     /// Added at the END of the union so existing variant selectors
     /// are byte-stable.
     CloseSession(CloseSessionResponse),
+    /// Reply to [`Request::SnapshotInfo`] (Milestone 3 — AgentFS-FUSE
+    /// per-snapshot byte counter, 2026-06-01).  Carries two
+    /// counters:
+    ///
+    /// * `used_bytes`: bytes that would be reclaimed if this
+    ///   snapshot were destroyed.  Computed by walking the
+    ///   snapshot's node tree (every File node reachable from
+    ///   `Snapshot::root_id`), summing `StreamState::size` for
+    ///   `ContentId`s whose store-wide refcount across the union
+    ///   of all branches and all snapshots is exactly 1 — i.e.,
+    ///   this snapshot is the SOLE referrer.  A `ContentId` shared
+    ///   with another snapshot or any live branch contributes
+    ///   nothing to `used_bytes` because dropping THIS snapshot
+    ///   wouldn't free its backing storage.
+    ///
+    /// * `referenced_bytes`: total content visible through the
+    ///   snapshot's root node.  Sum of every `StreamState::size`
+    ///   reachable from `Snapshot::root_id`, with no refcount
+    ///   filtering.  Always >= `used_bytes`; the remainder is the
+    ///   slice shared with parents/siblings.
+    ///
+    /// Added at the END of the union so existing variant selectors
+    /// are byte-stable.
+    SnapshotInfo(SnapshotInfoResponse),
 }
 
 /// Error response
@@ -531,6 +583,52 @@ pub struct CloseSessionRequest {
 pub struct CloseSessionResponse {
     /// Echoed cleanup_token from the request.
     pub cleanup_token: Vec<u8>,
+}
+
+/// Snapshot byte-cost query payload (Milestone 3 — AgentFS-FUSE
+/// per-snapshot byte counter, 2026-06-01).
+///
+/// Sent by `ah-fs-snapshots::AgentFsProvider::snapshot_usage` for
+/// FUSE-backed sessions whose snapshots are content-bearing.  The
+/// `id` is the target snapshot's `SnapshotId` encoded as its
+/// 32-character hex form (see `SnapshotId::Display`/`FromStr` in
+/// `agentfs-core`).
+///
+/// Interpose-mode sessions never issue this RPC — their snapshots
+/// are metadata-only (content lives on the workspace lower_dir
+/// outside the daemon's view), so the provider returns
+/// `captures_content=false` without consulting the daemon.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct SnapshotInfoRequest {
+    /// Hex-encoded `SnapshotId` (32 ASCII characters) — the
+    /// snapshot whose disk-cost figures the caller wants.
+    pub id: Vec<u8>,
+}
+
+/// Snapshot byte-cost response payload (Milestone 3 — AgentFS-FUSE
+/// per-snapshot byte counter, 2026-06-01).
+///
+/// `used_bytes` is the unique-to-this-snapshot delta (what would
+/// be reclaimed if this snapshot were destroyed).  `referenced_
+/// bytes` is the total content reachable through the snapshot
+/// root.  See the doc-comment on `Response::SnapshotInfo` for the
+/// precise computation.
+///
+/// Both counters are reported in bytes.  An empty snapshot reports
+/// `0/0`.  A snapshot whose content is entirely shared with a
+/// parent (e.g., a freshly-taken snapshot before any branch
+/// writes) reports `0` used + the parent's total referenced.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct SnapshotInfoResponse {
+    /// Bytes uniquely held by the snapshot — what would actually
+    /// be freed on destroy.  Computed from the content store's
+    /// per-`ContentId` reference count across the union of all
+    /// branches and all snapshots.
+    pub used_bytes: u64,
+    /// Total content bytes reachable from the snapshot's root.
+    /// Always `>= used_bytes`; the remainder is shared with
+    /// parents or sibling snapshots.
+    pub referenced_bytes: u64,
 }
 
 /// FdOpen request payload for interpose forwarding
@@ -1966,6 +2064,23 @@ impl Request {
         ))
     }
 
+    /// Construct a snapshot-info request (Milestone 3 —
+    /// AgentFS-FUSE per-snapshot byte counter, 2026-06-01).
+    ///
+    /// `id` MUST be the target snapshot's `SnapshotId` encoded as
+    /// 32 hex characters (see `SnapshotId::Display`/`FromStr` in
+    /// `agentfs-core`); the daemon parses the bytes as a
+    /// `SnapshotId` and walks the snapshot's node tree to compute
+    /// the byte counters.
+    pub fn snapshot_info(id: String) -> Self {
+        Self::SnapshotInfo((
+            b"1".to_vec(),
+            SnapshotInfoRequest {
+                id: id.into_bytes(),
+            },
+        ))
+    }
+
     pub fn fd_open(path: String, flags: u32, mode: u32) -> Self {
         Self::FdOpen((
             b"1".to_vec(),
@@ -2616,6 +2731,20 @@ impl Response {
     /// whether the daemon had any state for the token.
     pub fn close_session(cleanup_token: Vec<u8>) -> Self {
         Self::CloseSession(CloseSessionResponse { cleanup_token })
+    }
+
+    /// Construct a successful snapshot-info response (Milestone 3
+    /// — AgentFS-FUSE per-snapshot byte counter, 2026-06-01).
+    ///
+    /// See the doc-comment on `Response::SnapshotInfo` for the
+    /// precise definition of `used_bytes` (delta unique to this
+    /// snapshot) vs `referenced_bytes` (total content reachable
+    /// from the snapshot root).
+    pub fn snapshot_info(used_bytes: u64, referenced_bytes: u64) -> Self {
+        Self::SnapshotInfo(SnapshotInfoResponse {
+            used_bytes,
+            referenced_bytes,
+        })
     }
 
     pub fn fd_open(fd: u32) -> Self {

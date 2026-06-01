@@ -69,6 +69,8 @@ pub use messages::{
     SnapshotExportRequest,
     SnapshotExportResponse,
     SnapshotInfo,
+    SnapshotInfoRequest,
+    SnapshotInfoResponse,
     SnapshotListRequest,
     SnapshotListResponse,
 };

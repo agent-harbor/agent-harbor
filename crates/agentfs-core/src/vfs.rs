@@ -55,7 +55,8 @@ use crate::storage::StorageBackend;
 use crate::{
     AgentFsSnapshotIdentifier, AgentFsSnapshotMetadata, Attributes, BackstoreInfo, BranchId,
     BranchInfo, ContentId, DirEntry, FallocateMode, FileMode, FileTimes, FsConfig, FsStats,
-    HandleId, LockKind, LockRange, OpenOptions, ShareMode, SnapshotId, SpecialNodeKind, StreamSpec,
+    HandleId, LockKind, LockRange, OpenOptions, ShareMode, SnapshotId, SnapshotInfoData,
+    SpecialNodeKind, StreamSpec,
 };
 
 use crate::{Backstore, LowerFs};
@@ -2885,6 +2886,122 @@ impl FsCore {
             .collect::<FsResult<Vec<_>>>()?;
         metadata.sort_by_key(|snapshot| snapshot.created_at_unix_ms);
         Ok(metadata)
+    }
+
+    /// Per-snapshot disk-cost figures (Milestone 3 —
+    /// AgentFS-FUSE per-snapshot byte counter, 2026-06-01).
+    ///
+    /// Walks the snapshot's node tree post-order (reusing
+    /// `collect_subtree_post_order`) and sums two counters:
+    ///
+    /// * `referenced_bytes` — `StreamState::size` for every File
+    ///   node reachable from `Snapshot::root_id` (with NO refcount
+    ///   filtering).  This is the total content visible through
+    ///   the snapshot.
+    /// * `used_bytes` — the SAME `StreamState::size` ONLY when the
+    ///   underlying `ContentId` appears EXACTLY ONCE across the
+    ///   union of all branch roots' subtrees and all snapshot
+    ///   roots' subtrees.  That's "this snapshot is the sole
+    ///   referrer", which is exactly what `btrfs qgroup show -e`'s
+    ///   `excl` column means and what would actually be reclaimed
+    ///   if this snapshot were destroyed.
+    ///
+    /// Backs the daemon's `Request::SnapshotInfo` RPC, which
+    /// `ah-fs-snapshots::AgentFsProvider::snapshot_usage` calls
+    /// for FUSE-mode sessions.  Interpose-mode sessions never
+    /// invoke this — their snapshots are metadata-only.
+    ///
+    /// Returns `Err(FsError::NotFound)` if the snapshot id is
+    /// unknown.  An empty snapshot reports `0/0`.
+    pub fn snapshot_info(&self, snapshot_id: SnapshotId) -> FsResult<SnapshotInfoData> {
+        // Step 1: get the snapshot's root id.
+        let root_id = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots.get(&snapshot_id).ok_or(FsError::NotFound)?.root_id
+        };
+
+        // Step 2: collect every other-snapshot and every branch root,
+        // so we can compute a store-wide ContentId refcount.  This
+        // mirrors the share-set computation in
+        // `drop_branch_with_hook`.
+        let other_snapshot_roots: Vec<NodeId> = {
+            let snapshots = self.snapshots.lock().unwrap();
+            snapshots
+                .iter()
+                .filter_map(|(id, s)| if *id == snapshot_id { None } else { Some(s.root_id) })
+                .collect()
+        };
+        let branch_roots: Vec<NodeId> = {
+            let branches = self.branches.lock().unwrap();
+            branches.values().map(|b| b.root_id).collect()
+        };
+
+        // Step 3: a single `nodes` lock for the whole walk.  We
+        // build:
+        //   * `store_refcounts`: ContentId -> total references
+        //     across the union of all branch and snapshot subtrees
+        //     (including this snapshot).
+        //   * `(used_bytes, referenced_bytes)` for the target
+        //     snapshot, by walking its subtree once and consulting
+        //     `store_refcounts` for the "exactly one reference"
+        //     check.
+        //
+        // We deliberately count references through the snapshot
+        // tree alongside every other reachability root: snapshots
+        // and branches share node ids until a CoW write, so the
+        // ContentId at a given node is the same regardless of
+        // which root reaches it.
+        let nodes = self.nodes.lock().unwrap();
+
+        // Build store-wide refcount table by walking every root
+        // (this snapshot + every other snapshot + every branch).
+        // A ContentId reachable from two distinct subtrees is
+        // counted twice; a ContentId reachable from a single
+        // subtree (== this snapshot only) is counted once.
+        let mut store_refcounts: HashMap<ContentId, u32> = HashMap::new();
+        let mut all_roots = vec![root_id];
+        all_roots.extend(other_snapshot_roots);
+        all_roots.extend(branch_roots);
+        for root in all_roots {
+            let mut collected: Vec<NodeId> = Vec::new();
+            Self::collect_subtree_post_order(&nodes, root, &mut collected);
+            for nid in collected {
+                if let Some(node) = nodes.get(&nid) {
+                    if let NodeKind::File { streams } = &node.kind {
+                        for stream in streams.values() {
+                            *store_refcounts.entry(stream.content_id).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Walk the target snapshot's subtree, summing
+        // referenced_bytes always and used_bytes only when the
+        // backing ContentId has refcount == 1.
+        let mut snapshot_nodes: Vec<NodeId> = Vec::new();
+        Self::collect_subtree_post_order(&nodes, root_id, &mut snapshot_nodes);
+
+        let mut used_bytes: u64 = 0;
+        let mut referenced_bytes: u64 = 0;
+        for nid in snapshot_nodes {
+            if let Some(node) = nodes.get(&nid) {
+                if let NodeKind::File { streams } = &node.kind {
+                    for stream in streams.values() {
+                        referenced_bytes = referenced_bytes.saturating_add(stream.size);
+                        let count = store_refcounts.get(&stream.content_id).copied().unwrap_or(0);
+                        if count == 1 {
+                            used_bytes = used_bytes.saturating_add(stream.size);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(SnapshotInfoData {
+            used_bytes,
+            referenced_bytes,
+        })
     }
 
     fn encode_snapshot_digest(digest: blake3::Hash) -> String {

@@ -251,6 +251,36 @@ pub struct BranchInfo {
     pub sealed_from_lower: bool,
 }
 
+/// Snapshot byte-cost figures (Milestone 3 — AgentFS-FUSE per-snapshot
+/// byte counter, 2026-06-01).
+///
+/// Returned by [`crate::FsCore::snapshot_info`].  Backs the
+/// `Response::SnapshotInfo` payload sent over the daemon RPC and the
+/// `SnapshotUsage { used_bytes, referenced_bytes }` values the
+/// `ah-fs-snapshots::AgentFsProvider` returns for FUSE-mode sessions.
+///
+/// See the doc-comment on each field for the precise definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SnapshotInfoData {
+    /// Bytes that would be reclaimed if this snapshot were destroyed.
+    ///
+    /// Computed by walking every File node reachable from the
+    /// snapshot's root and summing `StreamState::size` for those whose
+    /// underlying `ContentId` is referenced by EXACTLY ONE place in
+    /// the whole content store (i.e., this snapshot is the sole
+    /// referrer).  A `ContentId` shared with another snapshot or any
+    /// live branch contributes nothing — dropping THIS snapshot would
+    /// not free its backing storage.
+    pub used_bytes: u64,
+    /// Total content bytes visible through the snapshot's root.
+    ///
+    /// Sum of every `StreamState::size` reachable from
+    /// `Snapshot::root_id` with no refcount filtering.  Always
+    /// `>= used_bytes`; the remainder is the slice shared with
+    /// parents/siblings.  An empty snapshot reports `0`.
+    pub referenced_bytes: u64,
+}
+
 /// Opaque handle identifier
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HandleId(pub u64);

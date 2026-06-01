@@ -15,7 +15,8 @@ use agentfs_daemon::{
 use agentfs_proto::{
     BranchCreateResponse, BranchInfo as ProtoBranchInfo, BranchListResponse, CloseSessionResponse,
     Request, Response, SnapshotCreateResponse, SnapshotExportReleaseResponse,
-    SnapshotExportResponse, SnapshotInfo as ProtoSnapshotInfo, SnapshotListResponse,
+    SnapshotExportResponse, SnapshotInfo as ProtoSnapshotInfo, SnapshotInfoResponse,
+    SnapshotListResponse,
 };
 use anyhow::{Context, Result, anyhow};
 use std::fs;
@@ -608,6 +609,42 @@ impl AgentFsClient {
     /// or with a token the daemon has never seen, returns success.
     /// This makes the teardown survive daemon restarts and partial-
     /// failure retries from the launcher side.
+    /// Query per-snapshot byte counters from the daemon (Milestone 3
+    /// — AgentFS-FUSE per-snapshot byte counter, 2026-06-01).
+    ///
+    /// Returns `(used_bytes, referenced_bytes)`:
+    ///   * `used_bytes` — bytes that would be reclaimed if this
+    ///     snapshot were destroyed (this snapshot is the sole
+    ///     referrer for its content).
+    ///   * `referenced_bytes` — total content reachable from the
+    ///     snapshot root (regardless of sharing).
+    ///
+    /// The `snapshot_id` is the snapshot's hex-encoded ID (the
+    /// 32-character form returned by `snapshot_create`).  Used by
+    /// `ah-fs-snapshots::AgentFsProvider::snapshot_usage` for
+    /// FUSE-backed sessions; interpose-mode sessions are
+    /// metadata-only and never invoke this RPC.
+    pub fn snapshot_info(&mut self, snapshot_id: &str) -> Result<SnapshotInfo> {
+        let response = self.send_request(Request::snapshot_info(snapshot_id.to_string()))?;
+        match response {
+            Response::SnapshotInfo(SnapshotInfoResponse {
+                used_bytes,
+                referenced_bytes,
+            }) => Ok(SnapshotInfo {
+                used_bytes,
+                referenced_bytes,
+            }),
+            Response::Error(err) => Err(anyhow!(
+                "AgentFS snapshot_info failed: {}",
+                String::from_utf8_lossy(&err.error)
+            )),
+            other => Err(anyhow!(
+                "unexpected response for snapshot_info: {:?}",
+                other
+            )),
+        }
+    }
+
     pub fn close_session(&mut self, cleanup_token: &str) -> Result<()> {
         let response = self.send_request(Request::close_session(cleanup_token.to_string()))?;
         match response {
@@ -642,6 +679,22 @@ impl AgentFsClient {
 pub struct SnapshotRecord {
     pub id: String,
     pub name: Option<String>,
+}
+
+/// Per-snapshot disk-cost figures returned by
+/// [`AgentFsClient::snapshot_info`] (Milestone 3 — AgentFS-FUSE
+/// per-snapshot byte counter, 2026-06-01).
+///
+/// `used_bytes` is the unique-to-this-snapshot delta (what would
+/// be reclaimed if this snapshot were destroyed).
+/// `referenced_bytes` is the total content reachable through the
+/// snapshot root.  See the doc-comment on
+/// `agentfs_proto::Response::SnapshotInfo` for the precise
+/// computation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    pub used_bytes: u64,
+    pub referenced_bytes: u64,
 }
 
 /// Information about an exported snapshot mount.

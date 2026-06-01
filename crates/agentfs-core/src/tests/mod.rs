@@ -575,6 +575,176 @@ fn test_drop_branch_with_hook_evicts_session_resources() {
     );
 }
 
+/// Regression test for `FsCore::snapshot_info` (Milestone 3 —
+/// AgentFS-FUSE per-snapshot byte counter, 2026-06-01) covering
+/// the empty-snapshot case.
+///
+/// An empty snapshot — taken before ANY File node was created in the
+/// branch tree — must report `0/0`.  Both `used_bytes` and
+/// `referenced_bytes` come from summing `StreamState::size` across
+/// File nodes reachable from the snapshot root; with no File nodes
+/// there is nothing to sum.
+#[test]
+fn test_snapshot_info_empty_returns_zero() {
+    let core = test_core();
+    let snap = core.snapshot_create(Some("empty")).expect("snapshot_create failed");
+
+    let info = core.snapshot_info(snap).expect("snapshot_info failed");
+    assert_eq!(
+        info.used_bytes, 0,
+        "empty snapshot must report used_bytes=0 (got {})",
+        info.used_bytes
+    );
+    assert_eq!(
+        info.referenced_bytes, 0,
+        "empty snapshot must report referenced_bytes=0 (got {})",
+        info.referenced_bytes
+    );
+}
+
+/// Regression test for `FsCore::snapshot_info` (Milestone 3 —
+/// AgentFS-FUSE per-snapshot byte counter, 2026-06-01) covering
+/// the single-file case where the snapshot owns the content
+/// exclusively.
+///
+/// A snapshot whose tree has exactly one File node carrying a
+/// fresh 1024-byte ContentId — and where no other branch /
+/// snapshot reaches that ContentId — must report
+/// `used_bytes=1024, referenced_bytes=1024`.
+///
+/// Setup carefully: after `snapshot_create`, the snapshot's
+/// `root_id` is the SAME as the originating branch's `root_id`
+/// (see `snapshot_create_for_branch`).  To get the snapshot to
+/// the "sole referrer" state we:
+///   1. Create a fresh blank branch B (so the default branch
+///      stays empty and contributes nothing to refcounts).
+///   2. Bind a process to B and write the file under B.
+///   3. Snapshot B → S (S.root_id == B.root_id; refcount of the
+///      file's ContentId is 2).
+///   4. Drop B via `drop_branch_with_hook`.  The node tree
+///      reachable from S is preserved (shared-with-other-roots
+///      check), but B's branch entry is removed.
+///   5. Now S is the sole subtree reaching the ContentId →
+///      refcount 1 → `used_bytes == 1024`.
+#[test]
+fn test_snapshot_info_single_file() {
+    let core = test_core();
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    // Step 1 — fresh blank branch B.  Default branch stays empty.
+    let branch_id = core
+        .branch_create_blank(Some("snapshot-info-single-file"))
+        .expect("branch_create_blank failed");
+
+    // Step 2 — bind the process to B and write a 1024-byte file
+    // under B's upper-VFS tree.
+    core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid.0)
+        .expect("bind_process_to_branch failed");
+
+    let h = core.create(&pid, "/payload.bin".as_ref(), &rw_create()).expect("create");
+    let data = vec![0xABu8; 1024];
+    let written = core.write(&pid, h, 0, &data).expect("write 1024 bytes");
+    assert_eq!(written, 1024, "write must place exactly 1024 bytes");
+    core.close(&pid, h).expect("close");
+
+    // Step 3 — snapshot B (NOT the default branch; use the
+    // branch-id-aware variant).
+    let snap = core
+        .snapshot_create_for_branch(branch_id, Some("one-file"))
+        .expect("snapshot_create_for_branch failed");
+
+    // Step 4 — drop B.  The nodes reachable from S survive because
+    // `drop_branch_with_hook`'s share-set check finds them under
+    // S's root.  After this call S is the sole subtree referencing
+    // the file's ContentId.
+    core.drop_branch_with_hook(branch_id, |_node_id: u64| {
+        /* no-op: this test exercises the refcount-collapse path,
+           not the per-node hook. */
+    })
+    .expect("drop_branch_with_hook failed");
+
+    // Step 5 — snapshot_info must now see refcount=1 for the
+    // ContentId and report both counters as 1024.
+    let info = core.snapshot_info(snap).expect("snapshot_info failed");
+    assert_eq!(
+        info.referenced_bytes, 1024,
+        "snapshot with one 1024-byte file must report referenced_bytes=1024 (got {})",
+        info.referenced_bytes
+    );
+    assert_eq!(
+        info.used_bytes, 1024,
+        "snapshot with one 1024-byte file and no other referrers must report \
+         used_bytes=1024 (got {})",
+        info.used_bytes
+    );
+}
+
+/// Regression test for `FsCore::snapshot_info` (Milestone 3 —
+/// AgentFS-FUSE per-snapshot byte counter, 2026-06-01) covering
+/// the "shared content not counted as used" invariant.
+///
+/// Setup: create a 1KB file in the default branch, take snapshot A,
+/// take snapshot B (no writes between them — both snapshots see the
+/// same ContentId).  Snapshot B must report `used_bytes=0`
+/// (because the ContentId is also referenced by snapshot A and the
+/// default branch) and `referenced_bytes=1024` (because the
+/// content is still reachable through B's root).
+///
+/// This is the central correctness claim of the milestone: the
+/// `used_bytes` counter does NOT double-count shared content, so a
+/// reader of the bench's snapshot-cost column sees realistic
+/// "per-snapshot delta" numbers rather than the cumulative tree
+/// size.
+#[test]
+fn test_snapshot_info_shared_content_not_counted_as_used() {
+    let core = test_core();
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    // One 1024-byte file in the default branch.
+    let h = core.create(&pid, "/shared.bin".as_ref(), &rw_create()).expect("create");
+    let data = vec![0xCDu8; 1024];
+    core.write(&pid, h, 0, &data).expect("write 1024 bytes");
+    core.close(&pid, h).expect("close");
+
+    let snap_a = core
+        .snapshot_create(Some("snapshot-A"))
+        .expect("snapshot_create A failed");
+    let snap_b = core
+        .snapshot_create(Some("snapshot-B"))
+        .expect("snapshot_create B failed");
+
+    let info_b = core.snapshot_info(snap_b).expect("snapshot_info B failed");
+    // Both snapshots reach the same ContentId (no CoW writes
+    // happened between them), so refcount across A + B + default
+    // branch is 3 → used_bytes=0 for B.
+    assert_eq!(
+        info_b.used_bytes, 0,
+        "second snapshot of identical content reports used_bytes=0 — its ContentId is \
+         shared with snapshot A and the default branch (got {})",
+        info_b.used_bytes
+    );
+    // referenced_bytes still reflects total reachable content.
+    assert_eq!(
+        info_b.referenced_bytes, 1024,
+        "second snapshot still references 1024 bytes through its root (got {})",
+        info_b.referenced_bytes
+    );
+
+    // Cross-check: snapshot A reports the same (symmetric — neither
+    // owns the content exclusively, both reach 1024).
+    let info_a = core.snapshot_info(snap_a).expect("snapshot_info A failed");
+    assert_eq!(
+        info_a.used_bytes, 0,
+        "snapshot A also reports used_bytes=0 (shared with B and default); got {}",
+        info_a.used_bytes
+    );
+    assert_eq!(
+        info_a.referenced_bytes, 1024,
+        "snapshot A still references 1024 bytes (got {})",
+        info_a.referenced_bytes
+    );
+}
+
 /// Verifies processes bound to different branches see different data.
 #[test]
 fn test_branch_process_isolation() {

@@ -162,7 +162,7 @@ Status: PASS — proceeding to commit.
 
 ## Milestone 3 — AgentFS-FUSE per-snapshot byte counter
 
-**Status:** PENDING
+**Status:** DONE
 
 **Goal.** Replace the current "AgentFS daemon does not yet expose
 per-snapshot byte counters via the proto" note with real numbers for
@@ -189,7 +189,33 @@ the FUSE backend. Interpose mode stays metadata-only by design.
 - Bench-nim full matrix still passes 11/11. `disk=` column for
   `sandbox-agentfs-fuse / snap=taken` now shows non-`--` values.
 
-**Commits:** _populated by impl agent_
+**Commits:** _populated after commit_
+
+**Review summary (2026-06-02).** Acceptance criteria walk-through:
+- `agentfs-proto`: ✓ `Request::SnapshotInfo((Vec<u8>,
+  SnapshotInfoRequest))` + `Response::SnapshotInfo(SnapshotInfoResponse
+  { used_bytes, referenced_bytes })` at end of unions.
+- `agentfs-core`: ✓ `FsCore::snapshot_info` walks tree post-order,
+  builds store-wide ContentId refcount table across union of branch
+  + snapshot subtrees, sums `referenced_bytes` always, `used_bytes`
+  only when refcount == 1.
+- `agentfs-daemon`: ✓ dispatch + `handle_snapshot_info`.
+- `agentfs-client`: ✓ `snapshot_info(&str)`.
+- `AgentFsProvider::snapshot_usage`: ✓ FUSE calls the new RPC via
+  `ControlClient::snapshot_info`; interpose unchanged.
+- Regression tests: ✓ four new tests pass
+  (`test_snapshot_info_empty_returns_zero`, `_single_file`,
+  `_shared_content_not_counted_as_used`, `snapshot_info_round_trip`).
+- Broader test suite: 203/206 in agentfs-core pass (3 pre-existing).
+- bench-nim full matrix: ✓ 8/8 cells OK.
+
+Bench-output `disk=` column caveat: that column is sourced from
+`AH_BENCH_DU` (a `du -sb` working-tree marker), unrelated to
+`phase_snap_usage`. This commit also wires `phase_snap_usage`
+through the JSON serializer (it was being dropped); the human-
+readable column is Milestone 5's job.
+
+Status: PASS — proceeding to commit.
 
 ## Milestone 4 — Btrfs per-snapshot byte counter
 

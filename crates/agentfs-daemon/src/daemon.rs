@@ -1569,6 +1569,11 @@ impl AgentFsDaemon {
                 self.handle_snapshot_export_release(token.clone())
                     .map(|_| Response::snapshot_export_release(token))
             }
+            Request::SnapshotInfo((_, info_req)) => {
+                let snapshot_id = parse_snapshot_id_bytes(&info_req.id)?;
+                self.handle_snapshot_info(snapshot_id)
+                    .map(|(used, referenced)| Response::snapshot_info(used, referenced))
+            }
             _ => Err(format!("Request type not implemented: {:?}", request)),
         }
     }
@@ -2405,6 +2410,33 @@ impl AgentFsDaemon {
             "session closed"
         );
         Ok(())
+    }
+
+    /// Handler for `Request::SnapshotInfo` (Milestone 3 —
+    /// AgentFS-FUSE per-snapshot byte counter, 2026-06-01).
+    ///
+    /// Looks up the snapshot by id and asks `FsCore::snapshot_info`
+    /// for the disk-cost figures.  The two counters returned are:
+    ///   * `used_bytes` — bytes that would be reclaimed if this
+    ///     snapshot were destroyed (this snapshot is the sole
+    ///     referrer for those `ContentId`s).
+    ///   * `referenced_bytes` — total content reachable from the
+    ///     snapshot root, regardless of sharing.
+    ///
+    /// Returns an error string if the snapshot id is unknown.  The
+    /// `ah-fs-snapshots::AgentFsProvider::snapshot_usage` for FUSE
+    /// sessions reflects errors through `SnapshotUsage::notes`.
+    pub fn handle_snapshot_info(
+        &self,
+        snapshot_id: SnapshotId,
+    ) -> Result<(u64, u64), String> {
+        let info = self
+            .core
+            .lock()
+            .unwrap()
+            .snapshot_info(snapshot_id)
+            .map_err(|e| format!("snapshot_info failed: {:?}", e))?;
+        Ok((info.used_bytes, info.referenced_bytes))
     }
 
     /// Per-session cleanup hook invoked by `handle_close_session`.
@@ -4637,6 +4669,45 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                 }
                                 let response = Response::close_session(token);
                                 send_response(&mut stream, &response);
+                            }
+                            Request::SnapshotInfo((_version, info_req)) => {
+                                // Milestone 3 — AgentFS-FUSE per-snapshot
+                                // byte counter (2026-06-01).  Returns
+                                // the (used_bytes, referenced_bytes)
+                                // pair that the bench renderer surfaces
+                                // for `sandbox-agentfs-fuse / snap=
+                                // taken`.  Unknown snapshot ids return
+                                // a structured Error so the caller can
+                                // distinguish "snapshot dropped" from
+                                // "zero bytes used".
+                                let snapshot_id = match parse_snapshot_id_bytes(&info_req.id) {
+                                    Ok(id) => id,
+                                    Err(err) => {
+                                        let response = Response::error(
+                                            format!("invalid snapshot id: {}", err),
+                                            Some(22),
+                                        );
+                                        send_response(&mut stream, &response);
+                                        break 'dispatch;
+                                    }
+                                };
+                                match daemon.lock().unwrap().handle_snapshot_info(snapshot_id) {
+                                    Ok((used, referenced)) => {
+                                        let response = Response::snapshot_info(used, referenced);
+                                        send_response(&mut stream, &response);
+                                    }
+                                    Err(err) => {
+                                        error!(
+                                            component = COMPONENT,
+                                            operation = "snapshot_info",
+                                            error = %err,
+                                            snapshot_id = %snapshot_id,
+                                            "snapshot_info failed"
+                                        );
+                                        let response = Response::error(err, Some(5));
+                                        send_response(&mut stream, &response);
+                                    }
+                                }
                             }
                             _ => {
                                 let response = Response::error(

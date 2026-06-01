@@ -1795,14 +1795,10 @@ impl FsSnapshotProvider for AgentFsProvider {
     }
 
     fn snapshot_usage(&self, snap: &SnapshotRef) -> Result<ah_fs_snapshots_traits::SnapshotUsage> {
-        // FUSE-backed AgentFS captures content in the daemon's content
-        // store, so per-snapshot bytes is meaningful — but the proto
-        // doesn't yet expose a "show snapshot bytes" RPC. Punt to the
-        // default (unknown + note). Interpose-mode AgentFS with the
-        // HostFs backstore is a different story: workspace-passthrough
-        // writes land on the host fs outside the daemon's view, so
-        // snapshots are metadata-only. We can detect that by inspecting
-        // the snapshot's meta for an interpose marker.
+        // Interpose-mode AgentFS (HostFs backstore) is metadata-only:
+        // workspace-passthrough writes land on the host fs outside the
+        // daemon's view, so the snapshot doesn't carry content.
+        // Detected via the interpose-mode socket-path marker.
         let is_interpose = snap.meta.contains_key(META_SOCKET_PATH);
         if is_interpose {
             return Ok(ah_fs_snapshots_traits::SnapshotUsage {
@@ -1816,15 +1812,82 @@ impl FsSnapshotProvider for AgentFsProvider {
                 ),
             });
         }
-        Ok(ah_fs_snapshots_traits::SnapshotUsage {
-            used_bytes: None,
-            referenced_bytes: None,
-            captures_content: true,
-            notes: Some(
-                "AgentFS daemon does not yet expose per-snapshot byte counters via the proto"
-                    .to_string(),
-            ),
-        })
+
+        // FUSE-backed AgentFS captures content in the daemon's content
+        // store.  Milestone 3 (2026-06-01) wires the per-snapshot byte
+        // counters through `Request::SnapshotInfo`: the daemon walks
+        // the snapshot's node tree and returns
+        // (used_bytes, referenced_bytes) — same shape as
+        // `btrfs qgroup show -e`'s (excl, referenced) columns.
+        //
+        // Reconstruct the control file path from the snapshot's
+        // META_MOUNT_ROOT.  This is the same lookup
+        // `branch_from_snapshot` uses when the live session has
+        // already been cleaned up — works after the session ends and
+        // is safe to call multiple times.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let snapshot_id =
+                snap.meta.get(META_SNAPSHOT_ID).cloned().unwrap_or_else(|| snap.id.clone());
+            let mount_root_str = match snap.meta.get(META_MOUNT_ROOT) {
+                Some(s) => s,
+                None => {
+                    return Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                        used_bytes: None,
+                        referenced_bytes: None,
+                        captures_content: true,
+                        notes: Some(
+                            "AgentFS FUSE snapshot lacks mount_root metadata; cannot query \
+                             per-snapshot byte counters"
+                                .to_string(),
+                        ),
+                    });
+                }
+            };
+            let mount_root = PathBuf::from(mount_root_str);
+            let control_path = mount_root.join(".agentfs").join("control");
+            match fuse::ControlClient::new(control_path) {
+                Ok(control) => match control.snapshot_info(&snapshot_id) {
+                    Ok((used, referenced)) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                        used_bytes: Some(used),
+                        referenced_bytes: Some(referenced),
+                        captures_content: true,
+                        notes: None,
+                    }),
+                    Err(err) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                        used_bytes: None,
+                        referenced_bytes: None,
+                        captures_content: true,
+                        notes: Some(format!(
+                            "AgentFS snapshot_info RPC failed: {}",
+                            err
+                        )),
+                    }),
+                },
+                Err(err) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                    used_bytes: None,
+                    referenced_bytes: None,
+                    captures_content: true,
+                    notes: Some(format!(
+                        "AgentFS control client unavailable: {}",
+                        err
+                    )),
+                }),
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = snap;
+            Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                used_bytes: None,
+                referenced_bytes: None,
+                captures_content: true,
+                notes: Some(
+                    "AgentFS snapshot_info is only wired for unix targets".to_string(),
+                ),
+            })
+        }
     }
 
     fn cleanup(&self, token: &str) -> Result<()> {
@@ -3262,6 +3325,30 @@ mod fuse {
                     .collect(),
                 other => Err(Error::provider(format!(
                     "unexpected response to snapshot_list: {:?}",
+                    other
+                ))),
+            }
+        }
+
+        /// Per-snapshot disk-cost figures (Milestone 3 —
+        /// AgentFS-FUSE per-snapshot byte counter, 2026-06-01).
+        ///
+        /// `(used_bytes, referenced_bytes)`:
+        ///   * `used_bytes` — bytes that would be reclaimed if this
+        ///     snapshot were destroyed (this snapshot is the sole
+        ///     referrer for the underlying `ContentId`s).
+        ///   * `referenced_bytes` — total content reachable from
+        ///     the snapshot root, no refcount filtering.
+        ///
+        /// Backs `AgentFsProvider::snapshot_usage` for FUSE-mode
+        /// sessions; interpose-mode sessions never invoke this
+        /// (their snapshots are metadata-only).
+        pub fn snapshot_info(&self, snapshot_id: &str) -> Result<(u64, u64)> {
+            let request = Request::snapshot_info(snapshot_id.to_string());
+            match self.send_request(request)? {
+                Response::SnapshotInfo(resp) => Ok((resp.used_bytes, resp.referenced_bytes)),
+                other => Err(Error::provider(format!(
+                    "unexpected response to snapshot_info: {:?}",
                     other
                 ))),
             }

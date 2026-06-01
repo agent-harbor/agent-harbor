@@ -1710,6 +1710,17 @@ def build_detailed_json(
                 }
                 if r.phase_disk:
                     entry["phase_disk_bytes"] = r.phase_disk
+                if r.phase_snap_usage:
+                    # Per-phase snapshot-usage figures emitted by the
+                    # provider's snapshot_usage probe (Milestone 1 ZFS,
+                    # Milestone 3 AgentFS-FUSE, Milestone 4 btrfs).
+                    # Each value is {'used': bytes|None, 'referenced':
+                    # bytes|None, 'captures_content': bool}; None
+                    # marks "not yet reported by this backend" and
+                    # `captures_content=False` flags metadata-only
+                    # snapshots (AgentFS interpose) where positive
+                    # byte counts would be misleading.
+                    entry["phase_snap_usage"] = r.phase_snap_usage
                 if r.workspace_dirty:
                     entry["workspace_dirty"] = r.workspace_dirty
                 run_details.append(entry)
