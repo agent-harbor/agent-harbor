@@ -155,6 +155,23 @@ ah_snapshot() {
   fi
   if [ "$rc" -eq 0 ]; then
     _ah_bench_log_snapshot "ok: $label"
+    # Forward the provider's snapshot-usage line to stdout so the bench
+    # harness can attribute per-phase disk cost per backend (much better
+    # than the working-tree `du -sb` upper bound for ZFS/btrfs/AgentFS).
+    # The line format is:
+    #   snapshot-usage:id=<id> used=<bytes|-> referenced=<bytes|-> captures_content=<0|1>
+    # The harness parses it into per-phase snap_bytes maps. Captures-
+    # content=0 marks metadata-only snapshots (interpose AgentFS) where
+    # any positive byte count would be misleading. We rewrite the leading
+    # token to AH_BENCH_PHASE_SNAP_USAGE=<phase> so the harness can scope
+    # the figure to the phase that just ended without needing to track
+    # which snapshot ID belonged to which phase.
+    local usage_line
+    usage_line=$(grep '^snapshot-usage:' /tmp/ah-bench-snap.out 2>/dev/null | head -1)
+    if [ -n "$usage_line" ]; then
+      local trailing="${usage_line#snapshot-usage:}"
+      printf 'AH_BENCH_PHASE_SNAP_USAGE=%s %s\n' "$label" "$trailing"
+    fi
   else
     _ah_bench_log_snapshot "fail rc=$rc: $label :: $(head -c 200 /tmp/ah-bench-snap.err 2>/dev/null | tr -d '\n')"
   fi

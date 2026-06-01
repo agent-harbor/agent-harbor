@@ -163,31 +163,29 @@ def extract_timings(
     return result
 
 
-def extract_script_phases(stdout: str) -> tuple[dict[str, float], dict[str, int]]:
+def extract_script_phases(
+    stdout: str,
+) -> tuple[dict[str, float], dict[str, int], dict[str, dict[str, object]]]:
     """Parse AH_BENCH_PHASE_* markers emitted by built-in benchmark scripts.
 
     The benchmark scripts under ``bench/scripts/builtin/`` source
     ``lib-ah-snapshot.sh`` and emit one ``AH_BENCH_PHASE_END`` line per
     phase carrying the elapsed time, plus an ``AH_BENCH_PHASE_DISK``
     line carrying the cumulative working-tree size at the end of the
-    phase. We surface both into the harness's ``phases`` dict (in ms,
-    matching the harness's own phase units) and into a sibling
-    ``phase_disk`` dict (in bytes, cumulative — the per-phase delta is
-    a UI concern computed at render time).
-
-    Both arguments default to empty so the function is robust against
-    missing streams. Phase names with characters that would conflict
-    with the harness's reserved phase keys (workspace_provision,
-    sandbox_setup, command, cleanup) are accepted as-is — collisions
-    are unlikely in practice and would just overwrite, which is the
-    intended behaviour when a script wants to instrument those same
-    phases at finer granularity.
+    phase. When `AH_BENCH_TAKE_SNAPSHOTS=1` they also emit an
+    ``AH_BENCH_PHASE_SNAP_USAGE`` line per phase carrying the per-
+    snapshot disk-cost figures reported by the provider (the real
+    on-disk delta for ZFS/btrfs/AgentFS, vs. the logical working-tree
+    upper bound from ``AH_BENCH_PHASE_DISK``).
 
     Returns
     -------
-    (phases_ms, phase_disk_bytes)
-        ``phases_ms``       — phase name → elapsed milliseconds
-        ``phase_disk_bytes``— phase name → cumulative working-tree bytes
+    (phases_ms, phase_disk_bytes, phase_snap_usage)
+        ``phases_ms``         — phase name → elapsed milliseconds
+        ``phase_disk_bytes``  — phase name → cumulative working-tree bytes
+        ``phase_snap_usage``  — phase name → {'used': Optional[int],
+                                              'referenced': Optional[int],
+                                              'captures_content': bool}
     """
     import re
 
@@ -203,9 +201,22 @@ def extract_script_phases(stdout: str) -> tuple[dict[str, float], dict[str, int]
     disk_re = re.compile(
         r'^AH_BENCH_PHASE_DISK=(\S+)\s+wt_bytes=(\d+)'
     )
+    #   AH_BENCH_PHASE_SNAP_USAGE=csources-clone id=<id> used=<bytes|-> referenced=<bytes|-> captures_content=<0|1>
+    snap_re = re.compile(
+        r'^AH_BENCH_PHASE_SNAP_USAGE=(\S+)\s+id=\S+\s+used=(\S+)\s+referenced=(\S+)\s+captures_content=(\d+)'
+    )
 
     phases_ms: dict[str, float] = {}
     phase_disk: dict[str, int] = {}
+    phase_snap: dict[str, dict[str, object]] = {}
+
+    def _parse_opt_int(s: str) -> int | None:
+        if s == "-" or not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
 
     for line in stdout.splitlines():
         m = end_re.match(line)
@@ -226,8 +237,16 @@ def extract_script_phases(stdout: str) -> tuple[dict[str, float], dict[str, int]
                 phase_disk[m.group(1)] = int(m.group(2))
             except ValueError:
                 pass
+            continue
+        m = snap_re.match(line)
+        if m:
+            phase_snap[m.group(1)] = {
+                "used": _parse_opt_int(m.group(2)),
+                "referenced": _parse_opt_int(m.group(3)),
+                "captures_content": m.group(4) == "1",
+            }
 
-    return phases_ms, phase_disk
+    return phases_ms, phase_disk, phase_snap
 
 
 def extract_phases_from_log(stderr: str) -> dict[str, float]:

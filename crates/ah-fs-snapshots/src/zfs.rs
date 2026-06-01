@@ -1088,6 +1088,58 @@ impl FsSnapshotProvider for ZfsProvider {
         Ok(result)
     }
 
+    fn snapshot_usage(&self, snap: &SnapshotRef) -> Result<ah_fs_snapshots_traits::SnapshotUsage> {
+        // `zfs list -t snapshot <pool>/<ds>@<label> -H -p -o used,referenced`
+        // returns two tab-separated integers (bytes when `-p`). `used` is the
+        // delta unique to this snapshot — what would be freed if it were
+        // destroyed; `referenced` is the total content visible through it.
+        // This is the source-of-truth that the bench attribution column
+        // wants — much better than the working-tree `du -sb` upper bound.
+        let output = std::process::Command::new("zfs")
+            .args([
+                "list",
+                "-t",
+                "snapshot",
+                "-H",
+                "-p",
+                "-o",
+                "used,referenced",
+                &snap.id,
+            ])
+            .output();
+
+        match output {
+            Ok(out) if out.status.success() => {
+                let line = String::from_utf8_lossy(&out.stdout);
+                let mut fields = line.trim().split_whitespace();
+                let used = fields.next().and_then(|s| s.parse::<u64>().ok());
+                let referenced = fields.next().and_then(|s| s.parse::<u64>().ok());
+                Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                    used_bytes: used,
+                    referenced_bytes: referenced,
+                    captures_content: true,
+                    notes: None,
+                })
+            }
+            Ok(out) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                used_bytes: None,
+                referenced_bytes: None,
+                captures_content: true,
+                notes: Some(format!(
+                    "zfs list exited with status {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+            }),
+            Err(e) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                used_bytes: None,
+                referenced_bytes: None,
+                captures_content: true,
+                notes: Some(format!("zfs list invocation failed: {}", e)),
+            }),
+        }
+    }
+
     fn cleanup(&self, token: &str) -> Result<()> {
         if token.starts_with("zfs:inplace:") {
             // Nothing to cleanup for in-place mode

@@ -75,6 +75,32 @@ pub struct SnapshotInfo {
     pub session_id: Option<String>,
 }
 
+/// Disk-usage figures for a snapshot.
+///
+/// The benchmark suite uses this to attribute snapshot cost per backend
+/// (ZFS, btrfs, AgentFS) rather than reporting only the logical working-tree
+/// size, which is just an upper bound.
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotUsage {
+    /// Bytes uniquely held by this snapshot — the on-disk delta vs the
+    /// parent snapshot, what would actually be freed if this snapshot
+    /// were destroyed. `None` when the provider can't (yet) report it.
+    pub used_bytes: Option<u64>,
+    /// Total content bytes visible through this snapshot. Equals or
+    /// exceeds `used_bytes` (the remainder is shared with parents/siblings).
+    /// `None` when not reportable.
+    pub referenced_bytes: Option<u64>,
+    /// Whether this snapshot actually captures file content.
+    ///
+    /// `false` for interpose-mode AgentFS snapshots: the upper VFS only
+    /// holds metadata, and workspace-passthrough writes land on the host
+    /// fs outside the daemon's view, so the snapshot doesn't carry
+    /// content. Reporting any positive byte count would be misleading.
+    pub captures_content: bool,
+    /// Optional human-readable explanation (e.g. "metadata only").
+    pub notes: Option<String>,
+}
+
 /// Generate a unique identifier for resources.
 /// This function provides thread-safe, globally unique identifiers across all snapshot providers.
 pub fn generate_unique_id() -> String {
@@ -151,6 +177,35 @@ pub trait FsSnapshotProvider: Send + Sync {
 
     /// List all snapshots for a directory.
     fn list_snapshots(&self, directory: &Path) -> Result<Vec<SnapshotInfo>>;
+
+    /// Report disk-usage figures for a snapshot.
+    ///
+    /// Returns `Some` per-byte counts for providers that can introspect
+    /// the underlying storage (ZFS via `zfs list -o used,referenced`,
+    /// btrfs via `qgroup show -e`, AgentFS via the daemon's content
+    /// store). The default implementation returns `None` for both byte
+    /// counts and a note explaining that this provider doesn't yet
+    /// expose per-snapshot usage; callers should treat the working-tree
+    /// size (`du -sb`) as the logical upper bound in that case.
+    ///
+    /// `captures_content` defaults to `true` — providers whose snapshots
+    /// are metadata-only (notably the interpose AgentFS path with a
+    /// HostFs backstore) must override and set this to `false` so the
+    /// bench harness doesn't attribute disk savings to a snapshot that
+    /// isn't actually holding the bytes.
+    fn snapshot_usage(&self, snap: &SnapshotRef) -> Result<SnapshotUsage> {
+        let _ = snap;
+        Ok(SnapshotUsage {
+            used_bytes: None,
+            referenced_bytes: None,
+            captures_content: true,
+            notes: Some(format!(
+                "{:?} provider does not yet report per-snapshot disk usage; \
+                 logical working-tree size is the upper bound",
+                self.kind()
+            )),
+        })
+    }
 
     /// Cleanup/destroy any resources created by this provider (workspaces, mounts).
     fn cleanup(&self, token: &str) -> Result<()>;

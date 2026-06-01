@@ -77,6 +77,13 @@ impl SnapshotRequest {
 #[derive(Debug, Clone)]
 pub struct SnapshotResult {
     pub snapshot: SnapshotRef,
+    /// Disk-usage figures for the freshly-created snapshot. The bench
+    /// harness uses this to attribute per-phase storage cost per
+    /// backend; providers that don't yet introspect their snapshots
+    /// (or whose snapshots are metadata-only, e.g. AgentFS interpose)
+    /// populate the byte fields with `None` and put an explanatory
+    /// string in `notes`.
+    pub usage: ah_fs_snapshots::SnapshotUsage,
 }
 
 /// Sandbox context read from [`SANDBOX_CONTEXT_PATH`].
@@ -143,31 +150,45 @@ pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
     let label_for_blocking = label.clone();
     let cleanup_token_for_blocking = cleanup_token.clone();
 
-    let snapshot: SnapshotRef = spawn_blocking(move || -> Result<SnapshotRef> {
-        // When the provider kind is already known (e.g. from sandbox context),
-        // create the provider directly without capability detection. Detection
-        // may fail inside a sandbox where the bind-mounted workspace doesn't
-        // pass the provider's filesystem probes.
-        let provider = match provider_kind {
-            SnapshotProviderKind::Git => Box::new(ah_fs_snapshots::GitProvider::new())
-                as Box<dyn ah_fs_snapshots::FsSnapshotProvider>,
-            _ => {
-                // For other providers (ZFS, Btrfs, AgentFS, Auto), use
-                // capability detection since they need daemon access.
-                provider_for_kind(&workspace_path, provider_kind)
-                    .context("select snapshot provider")?
-            }
-        };
-        let prepared = PreparedWorkspace {
-            exec_path: workspace_path.clone(),
-            working_copy,
-            provider: provider.kind(),
-            cleanup_token: cleanup_token_for_blocking,
-        };
-        provider
-            .snapshot_now(&prepared, label_for_blocking.as_deref())
-            .context("snapshot_now")
-    })
+    let (snapshot, usage): (SnapshotRef, ah_fs_snapshots::SnapshotUsage) = spawn_blocking(
+        move || -> Result<(SnapshotRef, ah_fs_snapshots::SnapshotUsage)> {
+            // When the provider kind is already known (e.g. from sandbox context),
+            // create the provider directly without capability detection. Detection
+            // may fail inside a sandbox where the bind-mounted workspace doesn't
+            // pass the provider's filesystem probes.
+            let provider = match provider_kind {
+                SnapshotProviderKind::Git => Box::new(ah_fs_snapshots::GitProvider::new())
+                    as Box<dyn ah_fs_snapshots::FsSnapshotProvider>,
+                _ => {
+                    // For other providers (ZFS, Btrfs, AgentFS, Auto), use
+                    // capability detection since they need daemon access.
+                    provider_for_kind(&workspace_path, provider_kind)
+                        .context("select snapshot provider")?
+                }
+            };
+            let prepared = PreparedWorkspace {
+                exec_path: workspace_path.clone(),
+                working_copy,
+                provider: provider.kind(),
+                cleanup_token: cleanup_token_for_blocking,
+            };
+            let snap = provider
+                .snapshot_now(&prepared, label_for_blocking.as_deref())
+                .context("snapshot_now")?;
+            // Usage probe runs in the same blocking thread so we don't
+            // double-await. Failures here are non-fatal — fall back to
+            // an empty usage report.
+            let usage = provider.snapshot_usage(&snap).unwrap_or_else(|err| {
+                ah_fs_snapshots::SnapshotUsage {
+                    used_bytes: None,
+                    referenced_bytes: None,
+                    captures_content: true,
+                    notes: Some(format!("snapshot_usage probe failed: {}", err)),
+                }
+            });
+            Ok((snap, usage))
+        },
+    )
     .await??;
 
     if let Some(socket) = recorder_socket {
@@ -181,5 +202,5 @@ pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
         }
     }
 
-    Ok(SnapshotResult { snapshot })
+    Ok(SnapshotResult { snapshot, usage })
 }

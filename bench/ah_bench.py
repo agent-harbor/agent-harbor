@@ -299,6 +299,14 @@ class RunResult:
     # delta — what each phase actually wrote — is `phase_disk[phase]
     # - phase_disk[prev_phase]` and is left to the renderer to compute.
     phase_disk: dict[str, int] = field(default_factory=dict)
+    # Per-phase snapshot-usage figures reported by the provider after
+    # each ``ah_snapshot`` call (only emitted when AH_BENCH_TAKE_SNAPSHOTS=1
+    # and the cell runs a snapshot-capable backend). Each entry is
+    # {'used': bytes|None, 'referenced': bytes|None, 'captures_content': bool}.
+    # `used` is the on-disk delta unique to that snapshot — the real
+    # cost — vs phase_disk which is the logical working-tree upper
+    # bound. Empty when the backend doesn't introspect snapshots.
+    phase_snap_usage: dict[str, dict[str, object]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -1066,7 +1074,7 @@ def run_custom_script(
             if show_output:
                 sys.stdout.write(stdout_text)
                 sys.stderr.write(stderr_text)
-            script_phases, script_phase_disk = extract_script_phases(stdout_text)
+            script_phases, script_phase_disk, script_snap_usage = extract_script_phases(stdout_text)
             # Build the phases dict: the harness's coarse "command" total
             # plus the script's fine-grained sub-phases (csources-clone,
             # koch-boot, …). They coexist by name; the renderer sums the
@@ -1087,6 +1095,7 @@ def run_custom_script(
                 exit_code=result.returncode,
                 phases=merged_phases,
                 phase_disk=script_phase_disk,
+                phase_snap_usage=script_snap_usage,
                 workspace_dirty=integrity,
             )
         finally:
@@ -1130,7 +1139,7 @@ def run_custom_script(
             # Merge script-emitted per-phase markers next to the
             # harness's workspace_provision / command / cleanup so the
             # JSON has both views (orchestration cost AND build phases).
-            script_phases, script_phase_disk = extract_script_phases(stdout_text)
+            script_phases, script_phase_disk, script_snap_usage = extract_script_phases(stdout_text)
             phases.update(script_phases)
 
             disk_usage = measure_dir_size(wt_path)
@@ -1146,6 +1155,7 @@ def run_custom_script(
                 exit_code=result.returncode, phases=phases,
                 disk_usage_bytes=disk_usage,
                 phase_disk=script_phase_disk,
+                phase_snap_usage=script_snap_usage,
             )
         except Exception as e:
             return RunResult(
@@ -1196,7 +1206,7 @@ def run_custom_script(
         # come from AH_BENCH_PHASE_* markers on stdout. Merge them so
         # a single ``phases`` dict carries both views.
         phases = extract_phases_from_log(stderr_text)
-        script_phases, script_phase_disk = extract_script_phases(stdout_text)
+        script_phases, script_phase_disk, script_snap_usage = extract_script_phases(stdout_text)
         phases.update(script_phases)
         disk_usage = _parse_du_marker(stdout_text)
 
@@ -1234,6 +1244,7 @@ def run_custom_script(
             exit_code=result.returncode, phases=phases,
             disk_usage_bytes=disk_usage, workspace_dirty=workspace_dirty,
             phase_disk=script_phase_disk,
+                phase_snap_usage=script_snap_usage,
         )
     except subprocess.TimeoutExpired:
         return RunResult(

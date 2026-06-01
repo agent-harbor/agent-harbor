@@ -468,9 +468,32 @@ impl AgentFsCommands {
         };
 
         // Print snapshot ID so callers (tests, scripts) can verify creation.
+        // Also print a usage line so the bench harness can attribute
+        // per-phase disk cost per backend. The line is always emitted —
+        // unknown byte counts are surfaced as `used=- referenced=-`,
+        // metadata-only snapshots as `captures_content=0`. Scripts can
+        // safely grep for this line independent of the underlying
+        // provider's introspection support.
         #[allow(clippy::disallowed_methods)]
         {
             println!("snapshot:{}", result.snapshot.id);
+            let used = result
+                .usage
+                .used_bytes
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let referenced = result
+                .usage
+                .referenced_bytes
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "snapshot-usage:id={} used={} referenced={} captures_content={}",
+                result.snapshot.id,
+                used,
+                referenced,
+                if result.usage.captures_content { 1 } else { 0 }
+            );
         }
         debug!("Provider: {:?}", result.snapshot.provider);
 

@@ -1794,6 +1794,39 @@ impl FsSnapshotProvider for AgentFsProvider {
         }
     }
 
+    fn snapshot_usage(&self, snap: &SnapshotRef) -> Result<ah_fs_snapshots_traits::SnapshotUsage> {
+        // FUSE-backed AgentFS captures content in the daemon's content
+        // store, so per-snapshot bytes is meaningful — but the proto
+        // doesn't yet expose a "show snapshot bytes" RPC. Punt to the
+        // default (unknown + note). Interpose-mode AgentFS with the
+        // HostFs backstore is a different story: workspace-passthrough
+        // writes land on the host fs outside the daemon's view, so
+        // snapshots are metadata-only. We can detect that by inspecting
+        // the snapshot's meta for an interpose marker.
+        let is_interpose = snap.meta.contains_key(META_SOCKET_PATH);
+        if is_interpose {
+            return Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                used_bytes: None,
+                referenced_bytes: None,
+                captures_content: false,
+                notes: Some(
+                    "AgentFS interpose snapshots are metadata-only — file content lives on \
+                     the workspace lower_dir, not in the daemon's content store"
+                        .to_string(),
+                ),
+            });
+        }
+        Ok(ah_fs_snapshots_traits::SnapshotUsage {
+            used_bytes: None,
+            referenced_bytes: None,
+            captures_content: true,
+            notes: Some(
+                "AgentFS daemon does not yet expose per-snapshot byte counters via the proto"
+                    .to_string(),
+            ),
+        })
+    }
+
     fn cleanup(&self, token: &str) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
