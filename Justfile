@@ -582,6 +582,101 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
 test-rust-package pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
+# ============================================================================
+# Test-In-VM — the ONLY safe way to run heavy AH tests on a developer machine
+# ============================================================================
+# M36 of the Multi-OS VM Automation Campaign. See
+# `reprobuild-specs/Multi-OS-VM-Automation-Campaign.milestones.org`
+# for the full rationale.
+#
+# THE PROBLEM. The AH test suite (just test-all and any equivalent
+# workspace-wide nextest invocation) is known to lock up macOS hosts.
+# Heavy parallel cargo + FUSE-heavy AgentFS tests + electron e2e load
+# collectively exhaust host resources to the point of unresponsiveness.
+#
+# THE FIX. Run the suite inside a NixOS aarch64 guest (the M34
+# `nixos-ah-test-guest` image). The `just test-in-vm` target wraps the
+# M35 test-isolation harness (clone golden → mutagen-sync source →
+# exec inside guest → pull JUnit XML back → tear down).
+#
+# USAGE:
+#   just test-in-vm            # full heavy suite, inside the guest
+#   just test-in-vm agentfs    # one crate, inside the guest
+#
+# OUTPUT. The harness pulls the guest's JUnit XML back to
+# `target/nextest/test-in-vm/junit.xml` — the same shape every other
+# `just test-*` recipe produces, so `just test-results` and CI
+# consumers work unchanged.
+#
+# When the M34 NixOS guest image is not yet realised on the host, the
+# binary defaults to a mock backend that exercises the orchestrator's
+# state machine end-to-end without standing up a real VM. The mock
+# backend's PASS does *not* indicate the AH suite passed — it
+# indicates the harness wiring works. The Justfile prints the chosen
+# backend explicitly so the operator can see which mode they got.
+
+# Run the AH test suite inside the M34 NixOS guest (or a mock for dry
+# runs). Pass a crate name as the first positional arg to scope the
+# run to one crate; omit it to run the workspace.
+test-in-vm *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    backend="${AH_TEST_IN_VM_BACKEND:-mock}"
+    junit_dir="{{root-dir}}/target/nextest/test-in-vm"
+    mkdir -p "$junit_dir"
+    junit_path="$junit_dir/junit.xml"
+    echo "[just test-in-vm] backend=$backend junit=$junit_path"
+    echo "[just test-in-vm] NOTE: the AH test suite runs INSIDE the guest VM."
+    echo "[just test-in-vm] NEVER invoke 'just test-all' on the host — it hangs the machine."
+    cd "{{root-dir}}"
+    cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm \
+        --workspace "{{root-dir}}" \
+        --junit "$junit_path" \
+        --backend "$backend" \
+        {{args}}
+
+# Convenience aliases for the M36 verification probes — each scopes
+# `just test-in-vm` to a single, named crate (matches the M36 verification
+# test_name entries: just test-in-vm-agentfs / just test-in-vm-electron-app).
+test-in-vm-agentfs:
+    just test-in-vm agentfs
+
+test-in-vm-electron-app:
+    just test-in-vm electron-app
+
+# Validate the test-isolation plan without spawning any backend. Use
+# this to check your --vcpus / --ram-mib / --workspace combinations
+# before kicking off a real run.
+test-in-vm-dry-run *args:
+    cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm --dry-run {{args}}
+
+# DANGEROUS — running the AH workspace-wide test suite ON THE HOST is
+# known to lock up macOS machines. This recipe is preserved for
+# CI runners that *already* execute inside an isolated container or
+# VM, but on a developer workstation you almost certainly want
+# `just test-in-vm` instead. We print a warning + give the operator a
+# 5-second window to abort.
+test-all *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cat >&2 <<'WARN'
+    =======================================================================
+    WARNING: 'just test-all' runs the FULL AH workspace test suite on the
+    HOST. This has been known to lock up macOS developer machines (heavy
+    parallel cargo + FUSE-heavy AgentFS tests + electron e2e load).
+    The recommended way to run the heavy suite is:
+        just test-in-vm
+    which executes the suite INSIDE a NixOS aarch64 guest VM and pulls
+    the JUnit XML back to target/nextest/test-in-vm/junit.xml.
+    If you are running this from a CI worker that ALREADY isolates the
+    test run (its own container, VM, or runner sandbox), set
+    AH_TEST_ALL_ACK=1 in the environment to skip this warning.
+    Otherwise, press Ctrl-C in the next 5 seconds to abort.
+    =======================================================================
+    WARN
+    if [ "${AH_TEST_ALL_ACK:-0}" != "1" ]; then sleep 5; fi
+    just test-rust {{args}}
+
 # Run the local Linux-verifiable nFPM activation contract tests for M3.
 test-native-linux-nfpm-activation:
     just test-rust-package ah-activation-store --test m3_native_linux_nfpm_activation
@@ -2879,7 +2974,7 @@ deploy-fskit-extension-dev:
     ./scripts/fskitd-kickstart.sh
     @sleep 2
     @echo "🔧 Enabling FSKit extension..."
-    cargo run -p ah-cli -- system enable-extensions
+    cargo run -p ah-cli --bin ah -- system enable-extensions
     @echo ""
     @just verify-fskit-extension
 
@@ -2910,7 +3005,7 @@ deploy-fskit-extension:
     @echo "⏳ Waiting for app to register with LaunchServices..."
     @sleep 3
     @echo "🔧 Enabling FSKit extension..."
-    cargo run -p ah-cli -- system enable-extensions
+    cargo run -p ah-cli --bin ah -- system enable-extensions
 
 # Open System Settings to FSKit extension activation page
 open-fskit-settings:
