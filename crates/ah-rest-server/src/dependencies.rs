@@ -12,7 +12,8 @@ use crate::{
     state::AppState,
 };
 use ah_bot_manager::{
-    ChannelStore, DbChannelStore, SupervisorChannelRow, TenantDataKeyManager, TokenCipher,
+    ChannelStore, DbChannelStore, PlatformTokenSource, RealTelegramApiClient, SupervisorChannelRow,
+    TelegramApiClient, TenantDataKeyManager, TokenCipher,
 };
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::ChannelRouter;
@@ -222,6 +223,20 @@ impl DefaultServerDependencies {
         ));
         let channel_router = build_initial_channel_router_from_store(channel_store.as_ref()).await;
 
+        // M2 (Telegram-Chat): build the platform-bot connector, binding
+        // store, and start-token signer.  Production paths read the bot
+        // token from `ServerConfig::platform_bot_token_source` and
+        // construct a `RealTelegramApiClient`.  Tests usually leave
+        // `platform_bot_token_source` unset and inject a
+        // `MockTelegramApiClient` via `Server::with_platform_telegram_client`.
+        let platform_telegram_client = build_platform_telegram_client(&config)?;
+        let telegram_bindings = Arc::new(ah_bot_manager::TelegramBindingStore::new(db.clone()));
+        let start_token_signer = Arc::new(
+            ah_bot_manager::StartTokenSigner::generate()
+                .map_err(|e| anyhow::anyhow!("failed to generate StartTokenSigner key: {e}"))?,
+        );
+        let start_token_seen = Arc::new(ah_bot_manager::DbJtiSeenSet::new(db.clone()));
+
         let state = AppState {
             db,
             config,
@@ -254,6 +269,10 @@ impl DefaultServerDependencies {
             channel_router,
             channel_store,
             data_key_manager,
+            platform_telegram_client,
+            telegram_bindings,
+            start_token_signer,
+            start_token_seen,
         };
 
         Ok(Self {
@@ -425,6 +444,69 @@ async fn supervisor_row_to_registration(
         config,
         registered_at: chrono::Utc::now().to_rfc3339(),
     })
+}
+
+/// Test/internal helper: build the M2 deep-link onboarding primitives.
+///
+/// Returns a tuple of:
+/// 1. `Option<Arc<dyn TelegramApiClient>>` — the platform-bot client.
+///    Always `None` in this helper; tests that need a mock wire it
+///    explicitly via `Server::with_platform_telegram_client` (or by
+///    overwriting the field on `AppState` directly).
+/// 2. `Arc<TelegramBindingStore>` — the bindings store.
+/// 3. `Arc<StartTokenSigner>` — a freshly-generated signer.
+/// 4. `Arc<DbJtiSeenSet>` — the persistent seen-set.
+///
+/// Production paths use [`DefaultServerDependencies::new`] which calls
+/// the same helpers but additionally resolves the real platform-bot
+/// token from `ServerConfig::platform_bot_token_source`.
+pub type DefaultTelegramM2State = (
+    Option<Arc<dyn TelegramApiClient>>,
+    Arc<ah_bot_manager::TelegramBindingStore>,
+    Arc<ah_bot_manager::StartTokenSigner>,
+    Arc<ah_bot_manager::DbJtiSeenSet>,
+);
+
+pub fn build_default_telegram_m2_state(db: Arc<Database>) -> DefaultTelegramM2State {
+    let bindings = Arc::new(ah_bot_manager::TelegramBindingStore::new(db.clone()));
+    let signer = Arc::new(
+        ah_bot_manager::StartTokenSigner::generate()
+            .expect("generate StartTokenSigner — internal RNG should never fail"),
+    );
+    let seen = Arc::new(ah_bot_manager::DbJtiSeenSet::new(db));
+    (None, bindings, signer, seen)
+}
+
+/// Resolve the shared platform-bot Telegram API client at server startup.
+///
+/// When `ServerConfig::platform_bot_token_source` is `Some`, the token is
+/// loaded eagerly (so a misconfigured deployment fails at startup, not
+/// mid-flight) and wrapped in a [`RealTelegramApiClient`].  When it's
+/// `None`, returns `Ok(None)`: tests usually inject a mock via
+/// `Server::with_platform_telegram_client` and production deployments
+/// without the platform bot just disable the M2 deep-link endpoints.
+fn build_platform_telegram_client(
+    config: &ServerConfig,
+) -> Result<Option<Arc<dyn TelegramApiClient>>> {
+    let Some(source) = config.platform_bot_token_source.as_ref() else {
+        return Ok(None);
+    };
+    let token = source.load().map_err(|e| {
+        anyhow::anyhow!(
+            "failed to load platform-bot token from {:?}: {e}",
+            describe_source(source)
+        )
+    })?;
+    Ok(Some(
+        Arc::new(RealTelegramApiClient::new(token)) as Arc<dyn TelegramApiClient>
+    ))
+}
+
+fn describe_source(source: &PlatformTokenSource) -> String {
+    match source {
+        PlatformTokenSource::EnvVar(name) => format!("env:{name}"),
+        PlatformTokenSource::File(path) => format!("file:{}", path.display()),
+    }
 }
 
 /// Resolve the master KEK at server startup.

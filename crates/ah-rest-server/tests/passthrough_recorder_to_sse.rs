@@ -90,6 +90,9 @@ impl PassthroughRecorderTestHarness {
             ah_bot_manager::DbChannelStore::new(Arc::clone(&db), Arc::clone(&data_key_manager)),
         );
 
+        let m2_state_for_test =
+            ah_rest_server::dependencies::build_default_telegram_m2_state(Arc::clone(&db));
+
         let app_state = AppState {
             db: Arc::clone(&db),
             config: config.clone(),
@@ -126,6 +129,14 @@ impl PassthroughRecorderTestHarness {
             channel_router: Arc::new(ah_core::communication::ChannelRouter::cli_only()),
             channel_store,
             data_key_manager,
+
+            platform_telegram_client: m2_state_for_test.0.clone(),
+
+            telegram_bindings: m2_state_for_test.1.clone(),
+
+            start_token_signer: m2_state_for_test.2.clone(),
+
+            start_token_seen: m2_state_for_test.3.clone(),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

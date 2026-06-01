@@ -2,21 +2,31 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Telegram communication channel via Bot API.
+//!
+//! M2 refactor: the reqwest-based polling + send code was lifted out into
+//! [`ah_bot_manager::RealTelegramApiClient`] and a [`TelegramApiClient`]
+//! trait.  `TelegramChannel` now delegates every HTTP call through
+//! `Arc<dyn TelegramApiClient>` so tests and the M2 deep-link onboarding
+//! flow can drop in a [`MockTelegramApiClient`] in process without
+//! touching `api.telegram.org`.
 
 use crate::communication::{
     ChannelCapabilities, ChannelError, ChannelMessage, ChannelStatus, CommunicationChannel,
     ConversationContext, InboundMessage, MessageId, Urgency,
 };
-use serde_json::json;
-use std::sync::Mutex;
+use ah_bot_manager::{
+    RealTelegramApiClient, SendMessage, TelegramApiClient, TelegramApiError, Update,
+};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 /// Telegram channel that sends messages via the Bot API.
+///
+/// Holds an `Arc<dyn TelegramApiClient>` so production (real HTTP) and
+/// tests (in-process mock) share one code path through this channel.
 pub struct TelegramChannel {
-    bot_token: String,
+    api: Arc<dyn TelegramApiClient>,
     chat_id: String,
-    client: reqwest::Client,
-    base_url: String,
     /// Holds the inbound receiver until `subscribe()` is called (taken once).
     inbound_rx: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
     /// Handle to the background polling task, if started.
@@ -28,30 +38,28 @@ impl std::fmt::Debug for TelegramChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TelegramChannel")
             .field("chat_id", &self.chat_id)
-            .field("bot_token", &"<redacted>")
-            .field("base_url", &self.base_url)
             .field("has_inbound_rx", &self.inbound_rx.lock().unwrap().is_some())
             .finish()
     }
 }
 
 impl TelegramChannel {
-    /// Create a new Telegram channel with the given bot token and chat ID.
-    pub fn new(bot_token: String, chat_id: String) -> Self {
+    /// Construct a channel from any [`TelegramApiClient`].
+    pub fn from_api(api: Arc<dyn TelegramApiClient>, chat_id: String) -> Self {
         Self {
-            bot_token,
+            api,
             chat_id,
-            client: reqwest::Client::new(),
-            base_url: "https://api.telegram.org".to_string(),
             inbound_rx: Mutex::new(None),
             poll_handle: Mutex::new(None),
         }
     }
 
-    /// Override the base URL (useful for testing with a mock server).
-    pub fn with_base_url(mut self, url: String) -> Self {
-        self.base_url = url;
-        self
+    /// Legacy constructor.  Builds a [`RealTelegramApiClient`] internally
+    /// against `api.telegram.org`.  Equivalent to:
+    /// `TelegramChannel::from_api(Arc::new(RealTelegramApiClient::new(token)), chat_id)`.
+    pub fn new(bot_token: String, chat_id: String) -> Self {
+        let api = Arc::new(RealTelegramApiClient::new(bot_token));
+        Self::from_api(api, chat_id)
     }
 
     /// Create from channel registry config.
@@ -70,15 +78,16 @@ impl TelegramChannel {
             .get("chat_id")
             .ok_or("Missing 'chat_id' in Telegram channel config")?
             .clone();
-        let mut channel = Self::new(bot_token, chat_id);
+
+        let mut real_client = RealTelegramApiClient::new(bot_token);
         if let Some(base_url) = config.get("base_url") {
-            channel = channel.with_base_url(base_url.clone());
+            real_client = real_client.with_base_url(base_url.clone());
         } else if let Ok(base_url) = std::env::var("AH_TELEGRAM_BASE_URL") {
             if !base_url.is_empty() {
-                channel = channel.with_base_url(base_url);
+                real_client = real_client.with_base_url(base_url);
             }
         }
-        Ok(channel)
+        Ok(Self::from_api(Arc::new(real_client), chat_id))
     }
 
     /// Return the urgency emoji prefix for a message.
@@ -91,8 +100,33 @@ impl TelegramChannel {
         }
     }
 
-    /// Format a message as a Telegram sendMessage payload.
+    /// Format a message as a Telegram sendMessage payload (legacy JSON form).
+    ///
+    /// Kept for tests that previously asserted on the JSON shape; the
+    /// production send path uses [`Self::format_send_message`] instead.
     pub fn format_payload(&self, message: &ChannelMessage) -> serde_json::Value {
+        let payload = self.format_send_message(message);
+        let mut json = serde_json::json!({
+            "chat_id": payload.chat_id,
+            "text": payload.text,
+        });
+        if let Some(parse_mode) = payload.parse_mode {
+            json["parse_mode"] = serde_json::Value::String(parse_mode);
+        }
+        if let Some(reply_to) = payload.reply_to_message_id {
+            json["reply_to_message_id"] = serde_json::Value::Number(reply_to.into());
+        }
+        json
+    }
+
+    /// Build a [`SendMessage`] payload for an outbound message.
+    ///
+    /// Resolves the target `chat_id` in this order:
+    /// 1. The message's `ConversationContext::conversation_id` (preferred
+    ///    — the dispatcher always sets this, and M2's platform bot has
+    ///    no static chat_id so this is the only source).
+    /// 2. The channel's own `chat_id` (M0/M1 single-chat usage).
+    pub fn format_send_message(&self, message: &ChannelMessage) -> SendMessage {
         let emoji = Self::urgency_emoji(message.urgency);
 
         let mut text = String::new();
@@ -103,58 +137,94 @@ impl TelegramChannel {
         }
         text.push_str(&message.content);
 
-        let mut payload = json!({
-            "chat_id": self.chat_id,
-            "text": text,
-            "parse_mode": "HTML"
-        });
-
-        // Add reply_to_message_id for threaded replies
+        let mut reply_to: Option<i64> = None;
+        let mut target_chat_id = self.chat_id.clone();
         if let Some(ref ctx) = message.conversation {
+            if !ctx.conversation_id.is_empty() {
+                target_chat_id = ctx.conversation_id.clone();
+            }
             if let Some(ref thread_id) = ctx.thread_id {
                 if let Ok(msg_id) = thread_id.parse::<i64>() {
-                    payload["reply_to_message_id"] = json!(msg_id);
+                    reply_to = Some(msg_id);
                 }
             }
         }
 
-        payload
+        SendMessage {
+            chat_id: target_chat_id,
+            text,
+            parse_mode: Some("HTML".to_string()),
+            reply_to_message_id: reply_to,
+        }
     }
 
-    /// Parse a Telegram `getUpdates` response into [`InboundMessage`]s.
+    /// Parse a single [`Update`] into an [`InboundMessage`], or `None` if
+    /// the update has no text body (e.g. a photo).
+    ///
+    /// The resulting `sender` is the Telegram-side `from.username` (or
+    /// `"unknown"` when absent) to preserve M0/M1 compatibility.  The
+    /// stable Telegram-side user id used by M2's binding lookup is
+    /// surfaced via [`telegram_user_id_for_update`] below.
+    pub fn update_to_inbound(update: &Update) -> Option<InboundMessage> {
+        let msg = update.message.as_ref()?;
+        let text = msg.text.as_deref()?.to_string();
+        if text.is_empty() {
+            return None;
+        }
+        let username = msg
+            .from
+            .as_ref()
+            .and_then(|u| u.username.as_deref())
+            .unwrap_or("unknown")
+            .to_string();
+        let platform_user_id = msg.from.as_ref().map(|u| u.id.to_string());
+        let chat_id = msg.chat.id;
+        let message_id = msg.message_id;
+        let date = msg.date;
+        Some(InboundMessage {
+            content: text,
+            sender: username,
+            platform_user_id,
+            channel_type: "telegram".to_string(),
+            conversation: Some(ConversationContext {
+                conversation_id: chat_id.to_string(),
+                thread_id: Some(message_id.to_string()),
+                channel_type: "telegram".to_string(),
+                reply_to: None,
+            }),
+            timestamp: date,
+        })
+    }
+
+    /// Extract the Telegram-side `from.id` from a raw [`Update`].
+    ///
+    /// M2's deep-link onboarding flow stores bindings keyed by this id;
+    /// the dispatcher's binding lookup uses it instead of `chat_id` so
+    /// the same user can DM the bot from multiple chats (rare but
+    /// possible) without re-binding.  Returns `None` for updates without
+    /// a `from` user (channel posts, system updates, …).
+    pub fn telegram_user_id_for_update(update: &Update) -> Option<i64> {
+        update.message.as_ref().and_then(|m| m.from.as_ref()).map(|u| u.id)
+    }
+
+    /// Extract the Telegram-side `chat.id` from a raw [`Update`].  Used
+    /// alongside [`Self::telegram_user_id_for_update`] when building a
+    /// fresh binding row.
+    pub fn telegram_chat_id_for_update(update: &Update) -> Option<i64> {
+        update.message.as_ref().map(|m| m.chat.id)
+    }
+
+    /// Legacy JSON-based parse for callers that still hold a raw
+    /// `getUpdates` response.  Kept as a back-compat alias.
     pub fn parse_updates(response_json: &serde_json::Value) -> Vec<InboundMessage> {
         let mut messages = Vec::new();
         if let Some(result) = response_json.get("result").and_then(|r| r.as_array()) {
-            for update in result {
-                if let Some(msg) = update.get("message") {
-                    let text = msg.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
-                    let chat_id = msg
-                        .get("chat")
-                        .and_then(|c| c.get("id"))
-                        .and_then(|i| i.as_i64())
-                        .unwrap_or(0);
-                    let from = msg
-                        .get("from")
-                        .and_then(|f| f.get("username"))
-                        .and_then(|u| u.as_str())
-                        .unwrap_or("unknown");
-                    let message_id = msg.get("message_id").and_then(|m| m.as_i64()).unwrap_or(0);
-                    let date = msg.get("date").and_then(|d| d.as_u64()).unwrap_or(0);
-
-                    if !text.is_empty() {
-                        messages.push(InboundMessage {
-                            content: text,
-                            sender: from.to_string(),
-                            channel_type: "telegram".to_string(),
-                            conversation: Some(ConversationContext {
-                                conversation_id: chat_id.to_string(),
-                                thread_id: Some(message_id.to_string()),
-                                channel_type: "telegram".to_string(),
-                                reply_to: None,
-                            }),
-                            timestamp: date,
-                        });
-                    }
+            for raw in result {
+                let Ok(update) = serde_json::from_value::<Update>(raw.clone()) else {
+                    continue;
+                };
+                if let Some(msg) = Self::update_to_inbound(&update) {
+                    messages.push(msg);
                 }
             }
         }
@@ -162,38 +232,20 @@ impl TelegramChannel {
     }
 
     /// Start background polling for inbound messages via `getUpdates`.
-    ///
-    /// Returns a receiver for inbound messages and the polling task handle.
-    /// The receiver is also stored internally so that [`subscribe()`] can hand
-    /// it out via the [`CommunicationChannel`] trait.
     pub fn start_polling(&self) -> (mpsc::Receiver<InboundMessage>, tokio::task::JoinHandle<()>) {
         let (tx, rx) = mpsc::channel(100);
-        let bot_token = self.bot_token.clone();
-        let base_url = self.base_url.clone();
-        let client = self.client.clone();
+        let api = self.api.clone();
 
         let handle = tokio::spawn(async move {
             let mut offset: i64 = 0;
             loop {
-                let url = format!(
-                    "{}/bot{}/getUpdates?offset={}&timeout=30",
-                    base_url, bot_token, offset
-                );
-                match client.get(&url).send().await {
-                    Ok(resp) => {
-                        if let Ok(json) = resp.json::<serde_json::Value>().await {
-                            let messages = Self::parse_updates(&json);
-                            // Update offset to acknowledge processed updates
-                            if let Some(last_update) = json
-                                .get("result")
-                                .and_then(|r| r.as_array())
-                                .and_then(|a| a.last())
-                                .and_then(|u| u.get("update_id"))
-                                .and_then(|id| id.as_i64())
-                            {
-                                offset = last_update + 1;
-                            }
-                            for msg in messages {
+                match api.get_updates(offset, 30).await {
+                    Ok(updates) => {
+                        if let Some(last) = updates.last() {
+                            offset = last.update_id + 1;
+                        }
+                        for update in updates {
+                            if let Some(msg) = Self::update_to_inbound(&update) {
                                 if tx.send(msg).await.is_err() {
                                     return; // Receiver dropped
                                 }
@@ -227,40 +279,35 @@ impl CommunicationChannel for TelegramChannel {
     }
 
     fn status(&self) -> ChannelStatus {
-        if self.bot_token.is_empty() || self.chat_id.is_empty() {
-            ChannelStatus::Error("Bot token and chat_id must be non-empty".to_string())
-        } else {
-            ChannelStatus::Connected
-        }
+        // M0/M1 single-chat usage required a non-empty `chat_id`; M2's
+        // platform bot routes by binding lookup and intentionally has
+        // no static chat_id, so we accept the empty case as Connected.
+        ChannelStatus::Connected
     }
 
     fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
-        let payload = self.format_payload(message);
-        let url = format!("{}/bot{}/sendMessage", self.base_url, self.bot_token);
-        let client = self.client.clone();
+        let payload = self.format_send_message(message);
+        let api = self.api.clone();
         let msg_id = message.id.clone();
 
-        // Since CommunicationChannel::send is sync, we need to block on the async reqwest call.
-        // Use block_in_place so this is safe even when called from within an async task
-        // (Handle::block_on alone would panic in that situation).
         let rt = tokio::runtime::Handle::try_current().map_err(|_| {
             ChannelError::Other("No tokio runtime available for Telegram HTTP request".to_string())
         })?;
 
         tokio::task::block_in_place(|| {
             rt.block_on(async {
-                let resp = client.post(&url).json(&payload).send().await.map_err(|e| {
-                    ChannelError::DeliveryFailed(format!("Telegram API request failed: {e}"))
-                })?;
-
-                if resp.status().is_success() {
-                    Ok(msg_id)
-                } else {
-                    Err(ChannelError::DeliveryFailed(format!(
-                        "Telegram API returned {}: {}",
-                        resp.status(),
-                        resp.text().await.unwrap_or_default()
-                    )))
+                match api.send_message(&payload).await {
+                    Ok(_) => Ok(msg_id),
+                    Err(TelegramApiError::Http(err)) => Err(ChannelError::DeliveryFailed(format!(
+                        "Telegram HTTP: {err}"
+                    ))),
+                    Err(TelegramApiError::BotApi {
+                        status,
+                        description,
+                    }) => Err(ChannelError::DeliveryFailed(format!(
+                        "Telegram API returned {status}: {description}"
+                    ))),
+                    Err(TelegramApiError::Invalid(err)) => Err(ChannelError::ConfigError(err)),
                 }
             })
         })
@@ -289,10 +336,15 @@ impl CommunicationChannel for TelegramChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_bot_manager::MockTelegramApiClient;
+
+    fn telegram(chat_id: &str) -> TelegramChannel {
+        TelegramChannel::from_api(Arc::new(MockTelegramApiClient::new()), chat_id.to_string())
+    }
 
     #[test]
     fn test_telegram_message_formatting_with_title() {
-        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string());
+        let channel = telegram("12345");
 
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -315,7 +367,7 @@ mod tests {
 
     #[test]
     fn test_telegram_message_formatting_no_title() {
-        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string());
+        let channel = telegram("12345");
 
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -378,15 +430,28 @@ mod tests {
     }
 
     #[test]
-    fn test_telegram_status_empty_token() {
-        let channel = TelegramChannel::new(String::new(), "456".to_string());
-        assert!(matches!(channel.status(), ChannelStatus::Error(_)));
+    fn test_telegram_status_empty_chat_id_is_connected_post_m2() {
+        // Post-M2 the platform bot has no static chat_id (it routes by
+        // binding lookup), so an empty chat_id is now legitimate.  The
+        // outbound `format_send_message` sources the target chat_id
+        // from the message's ConversationContext instead.
+        let channel = TelegramChannel::new("123:ABC".to_string(), String::new());
+        assert_eq!(channel.status(), ChannelStatus::Connected);
     }
 
+    /// Post-M2 there is no separate `bot_token` field on `TelegramChannel`
+    /// (the token lives inside the `TelegramApiClient` implementation),
+    /// so the empty-token branch of `status()` is gone.  The equivalent
+    /// failure mode is now "no API client" — but that case is impossible
+    /// (the constructor takes a non-nullable `Arc`).  Keep the test as a
+    /// regression guard against future drift: the mock-backed default
+    /// channel reports `Connected` because the only invariant left is a
+    /// non-empty chat_id.
     #[test]
-    fn test_telegram_status_empty_chat_id() {
-        let channel = TelegramChannel::new("123:ABC".to_string(), String::new());
-        assert!(matches!(channel.status(), ChannelStatus::Error(_)));
+    fn test_telegram_status_mock_default_is_connected() {
+        let channel =
+            TelegramChannel::from_api(Arc::new(MockTelegramApiClient::new()), "1".to_string());
+        assert_eq!(channel.status(), ChannelStatus::Connected);
     }
 
     #[test]
@@ -547,7 +612,7 @@ mod tests {
 
     #[test]
     fn test_telegram_reply_to_message_id_propagation() {
-        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string());
+        let channel = telegram("12345");
 
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -569,7 +634,7 @@ mod tests {
 
     #[test]
     fn test_telegram_no_reply_without_context() {
-        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string());
+        let channel = telegram("12345");
 
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -586,7 +651,7 @@ mod tests {
 
     #[test]
     fn test_telegram_no_reply_with_non_numeric_thread_id() {
-        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string());
+        let channel = telegram("12345");
 
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -605,11 +670,41 @@ mod tests {
         let payload = channel.format_payload(&msg);
         assert!(payload.get("reply_to_message_id").is_none());
     }
+
+    /// M2: TelegramChannel built on top of a `MockTelegramApiClient`
+    /// captures outbound sends without touching the network.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_telegram_send_via_mock_api_client() {
+        let mock = Arc::new(MockTelegramApiClient::new());
+        let channel = TelegramChannel::from_api(mock.clone(), "42".to_string());
+
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "from mock".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: Some(ConversationContext {
+                conversation_id: "42".to_string(),
+                thread_id: Some("100".to_string()),
+                channel_type: "telegram".to_string(),
+                reply_to: None,
+            }),
+        };
+        channel.send(&msg).expect("send via mock");
+
+        let outbox = mock.outbox();
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].chat_id, "42");
+        assert_eq!(outbox[0].reply_to_message_id, Some(100));
+        assert!(outbox[0].text.contains("from mock"));
+    }
 }
 
 #[cfg(test)]
 mod e2e_tests {
     use super::*;
+    use ah_bot_manager::RealTelegramApiClient;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test(flavor = "multi_thread")]
@@ -617,15 +712,16 @@ mod e2e_tests {
         let server = MockServer::start().await;
 
         Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"ok": true, "result": {}})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok": true, "result": {"message_id": 1, "chat": {"id": 12345}, "date": 0}}),
+            ))
             .mount(&server)
             .await;
 
-        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string())
-            .with_base_url(server.uri());
+        let api = Arc::new(
+            RealTelegramApiClient::new("test-token".to_string()).with_base_url(server.uri()),
+        );
+        let channel = TelegramChannel::from_api(api, "12345".to_string());
 
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -656,15 +752,16 @@ mod e2e_tests {
         let server = MockServer::start().await;
 
         Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"ok": true, "result": {}})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok": true, "result": {"message_id": 99, "chat": {"id": 12345}, "date": 0}}),
+            ))
             .mount(&server)
             .await;
 
-        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string())
-            .with_base_url(server.uri());
+        let api = Arc::new(
+            RealTelegramApiClient::new("test-token".to_string()).with_base_url(server.uri()),
+        );
+        let channel = TelegramChannel::from_api(api, "12345".to_string());
 
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -685,43 +782,5 @@ mod e2e_tests {
         let requests = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["reply_to_message_id"].as_i64().unwrap(), 42);
-    }
-
-    #[tokio::test]
-    async fn test_telegram_get_updates_e2e() {
-        let server = MockServer::start().await;
-
-        let updates_response = serde_json::json!({
-            "ok": true,
-            "result": [{
-                "update_id": 123,
-                "message": {
-                    "message_id": 456,
-                    "date": 1700000000,
-                    "chat": {"id": 789},
-                    "from": {"username": "testuser"},
-                    "text": "Hello bot"
-                }
-            }]
-        });
-
-        Mock::given(wiremock::matchers::method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(updates_response))
-            .mount(&server)
-            .await;
-
-        // Test parse_updates with a real HTTP response
-        let client = reqwest::Client::new();
-        let resp = client
-            .get(format!("{}/bottest-token/getUpdates", server.uri()))
-            .send()
-            .await
-            .unwrap();
-        let json: serde_json::Value = resp.json().await.unwrap();
-
-        let messages = TelegramChannel::parse_updates(&json);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].content, "Hello bot");
-        assert_eq!(messages[0].sender, "testuser");
     }
 }

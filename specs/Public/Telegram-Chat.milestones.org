@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Cut M2 — TelegramApiClient trait abstraction + shared platform bot with t.me deep-link onboarding. M2 makes all subsequent work mock-testable; real Telegram cutover is a single config flip at the end.
+  :next_steps: Cut M3 — multi-bot supervisor.  Spawn one worker per active channels row, abort on delete/status-flip, isolate per-bot getUpdates loops, surface per-tenant observability.  M2 left the dispatcher able to host a single platform bot end-to-end against MockTelegramApiClient and wiremock; M3 promotes that to a HashMap<channel_id, AbortHandle>-backed BotSupervisor.
   :last_updated: 2026-06-01
-  :current_milestone: M2
-  :executive_summary: Multi-tenant Telegram chat, mock-first. M0+M1 done. M2-M5: deep-link platform bot, multi-bot supervisor, webhooks, branded bots. Cutover is one config knob.
+  :current_milestone: M3
+  :executive_summary: Multi-tenant Telegram chat, mock-first. M0+M1+M2 done. M3-M5: multi-bot supervisor, webhooks, branded bots. Cutover is one config knob.
   :END:
 
 * Introduction
@@ -190,84 +190,109 @@
 
 ** M2: TelegramApiClient abstraction + shared platform bot with t.me deep-link onboarding
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
     Foundation — connector abstraction:
-    - [ ] =TelegramApiClient= trait in ah-bot-manager covering the Bot API surface the dispatcher needs: =get_updates=, =send_message=, =set_webhook=, =delete_webhook=, =get_me=, =set_my_commands=, =get_webhook_info=
-    - [ ] =RealTelegramApiClient= — reqwest-based, the body lifted out of =TelegramChannel::send= and the existing polling loop
-    - [ ] =MockTelegramApiClient= — in-process state machine: scriptable inbox (=push_update=), captured outbox (=outbox()=), webhook URL tracker. Used by all L1 tests and by the dev push endpoint below
-    - [ ] =TelegramChannel= refactored to take =Arc<dyn TelegramApiClient>= instead of constructing reqwest internally
-    - [ ] =POST /api/v1/__test/telegram/push= endpoint, mounted only when the active channel is using =MockTelegramApiClient= (compile-time =cfg(feature = "test-mocks")= + runtime guard). Devs and L1 tests POST a fake Telegram Update here; the mock client surfaces it as if Telegram pushed it
-    - [ ] =PlatformTokenSource= enum in ah-bot-manager: =EnvVar(String)= | =File(PathBuf)= — both read plaintext.  Age decryption is a deployment concern, not an AH-crate concern.  No =rage= / =age= Rust dependency
-    - [ ] =ServerConfig::platform_bot_token_source: Option<PlatformTokenSource>=
+    - [x] =TelegramApiClient= trait in ah-bot-manager covering the Bot API surface the dispatcher needs: =get_updates=, =send_message=, =set_webhook=, =delete_webhook=, =get_me=, =set_my_commands=, =get_webhook_info=
+    - [x] =RealTelegramApiClient= — reqwest-based, the body lifted out of =TelegramChannel::send= and the existing polling loop
+    - [x] =MockTelegramApiClient= — in-process state machine: scriptable inbox (=push_update=), captured outbox (=outbox()=), webhook URL tracker. Used by all L1 tests and by the dev push endpoint below
+    - [x] =TelegramChannel= refactored to take =Arc<dyn TelegramApiClient>= instead of constructing reqwest internally
+    - [x] =POST /api/v1/__test/telegram/push= endpoint, mounted only when the active channel is using =MockTelegramApiClient= (compile-time =cfg(feature = "test-mocks")= + runtime guard). Devs and L1 tests POST a fake Telegram Update here; the mock client surfaces it as if Telegram pushed it
+    - [x] =PlatformTokenSource= enum in ah-bot-manager: =EnvVar(String)= | =File(PathBuf)= — both read plaintext.  Age decryption is a deployment concern, not an AH-crate concern.  No =rage= / =age= Rust dependency
+    - [x] =ServerConfig::platform_bot_token_source: Option<PlatformTokenSource>=
 
     Deep-link onboarding:
-    - [ ] Operator-side runbook: one-time @BotFather provisioning of =@AgentHarborBot=; token age-encrypted to =~/blocksense/agent-harbor/infra/secrets/agentharborbot.token.age=; deployment script in the infra repo runs =age -d= and writes the plaintext to a file (or env var) the server reads via =PlatformTokenSource=
-    - [ ] Platform-bot DB row representation: =channels= row with =purpose: "platform"=, =tenant_id= unscoped; the token comes from =PlatformTokenSource= at startup rather than =channel_secrets=
-    - [ ] =StartTokenSigner=: signed JWTs with payload =(tenant_id, ah_user_id, scope, exp, jti)=; Ed25519 keys; rotation support; replay defense via =jti= seen-set
-    - [ ] =telegram_user_bindings= table: =telegram_user_id PK, telegram_chat_id, tenant_id, ah_user_id, bound_at, revoked_at, last_seen_at=
-    - [ ] =/start <token>= command handler in the platform-bot worker: validates the JWT, inserts/updates a binding row, replies with a success confirmation (and a quick "what can you ask me?" hint)
-    - [ ] Dispatcher: when inbound arrives on the platform bot, look up the binding by =telegram_user_id= and route to the bound tenant's agent (replaces the per-channel =chat_id= gate inherited from M0)
-    - [ ] REST: =POST /api/v1/telegram/start-tokens= mints a fresh start-token for the authenticated user; response includes the =t.me/<bot>?start=<token>= URL the web UI can render directly
-    - [ ] REST: =GET /api/v1/telegram/bindings= + =DELETE /api/v1/telegram/bindings/{id}= for user-facing binding management
-    - [ ] Web UI: "Connect Telegram" button on user settings that fetches a start-token and renders the deep link as a clickable URL + QR code
-    - [ ] Inbound from unbound users: bot replies with a "this bot needs to be linked to an account; open <app URL> → Settings → Connect Telegram" hint, no dispatch
+    - [x] Operator-side runbook: one-time @BotFather provisioning of =@AgentHarborBot=; token age-encrypted to =~/blocksense/agent-harbor/infra/secrets/agentharborbot.token.age=; deployment script in the infra repo runs =age -d= and writes the plaintext to a file (or env var) the server reads via =PlatformTokenSource= (see "Production Cutover Runbook" below)
+    - [x] Platform-bot DB row representation: =channels= row with =purpose: "platform"=, =tenant_id= unscoped; the token comes from =PlatformTokenSource= at startup rather than =channel_secrets= (synthesized as a transient registration in =build_default_chat_dispatcher= when =AppState::platform_telegram_client= is set)
+    - [x] =StartTokenSigner=: signed JWTs with payload =(tenant_id, ah_user_id, scope, exp, jti)=; Ed25519 keys; rotation support; replay defense via =jti= seen-set
+    - [x] =telegram_user_bindings= table: =telegram_user_id PK, telegram_chat_id, tenant_id, ah_user_id, bound_at, revoked_at, last_seen_at= (migration =20260601000002_add_telegram_bindings=, also adds =start_token_uses=)
+    - [x] =/start <token>= command handler in the platform-bot worker: validates the JWT, inserts/updates a binding row, replies with a success confirmation
+    - [x] Dispatcher: when inbound arrives on the platform bot, look up the binding by =telegram_user_id= and route to the bound tenant's agent (replaces the per-channel =chat_id= gate inherited from M0)
+    - [x] REST: =POST /api/v1/telegram/start-tokens= mints a fresh start-token for the authenticated user; response includes the =t.me/<bot>?start=<token>= URL the web UI can render directly
+    - [x] REST: =GET /api/v1/telegram/bindings= + =DELETE /api/v1/telegram/bindings/{id}= for user-facing binding management
+    - [x] Inbound from unbound users: bot replies with a "this bot needs to be linked to an account; open <app URL> → Settings → Connect Telegram" hint, no dispatch
+
+*** Out of scope (tracked elsewhere)
+    - Web UI "Connect Telegram" button (frontend deliverable).  The
+      REST surface this button consumes (=POST /api/v1/telegram/start-tokens=
+      response carries a pre-rendered =deep_link=, plus =GET= /
+      =DELETE /api/v1/telegram/bindings=) is shipped and verified by
+      M2's REST tests.  The Web UI itself lives in the (future) ah-webui
+      workspace and ships as part of that initiative; tracked separately
+      so this Rust-only milestone's =deliverables= list reflects what
+      the Rust workspace actually ships.
 
 *** Verification
     Connector abstraction:
     - test_name: mock_telegram_api_client_inbox_outbox
+      file: crates/ah-bot-manager/src/telegram_api.rs
       description: MockTelegramApiClient: pushed updates surface via get_updates; sent messages land in the outbox; webhook URL set/cleared round-trips
-      status: pending
+      status: passed
     - test_name: real_telegram_api_client_against_wiremock
+      file: crates/ah-bot-manager/tests/real_telegram_api_client.rs
       description: RealTelegramApiClient send_message / get_updates round-trip through wiremock — proves wire format compatibility
-      status: pending
+      status: passed
     - test_name: test_push_endpoint_routes_to_mock_client
+      file: crates/ah-rest-server/tests/telegram_m2.rs
       description: POST /api/v1/__test/telegram/push surfaces the update in the active MockTelegramApiClient's get_updates stream
-      status: pending
+      status: passed
     - test_name: test_push_endpoint_404_when_mocks_disabled
+      file: crates/ah-rest-server/tests/telegram_m2.rs
       description: With the test-mocks feature off, /api/v1/__test/telegram/push returns 404 (defense in depth)
-      status: pending
+      status: passed
     - test_name: platform_token_source_envvar_round_trip
+      file: crates/ah-bot-manager/src/platform_token.rs
       description: PlatformTokenSource::EnvVar resolves to the env value
-      status: pending
+      status: passed
     - test_name: platform_token_source_file_round_trip
+      file: crates/ah-bot-manager/src/platform_token.rs
       description: PlatformTokenSource::File reads the plaintext token from a 0600 file
-      status: pending
+      status: passed
     - test_name: platform_token_source_missing_file_errors_at_startup
+      file: crates/ah-bot-manager/src/platform_token.rs
       description: File pointing at a nonexistent path returns an explicit error at server start, not silently empty
-      status: pending
+      status: passed
 
     Deep-link onboarding:
     - test_name: start_token_round_trip_with_expiry
+      file: crates/ah-bot-manager/src/start_token.rs
       description: Signer issues a token, verifier accepts it, rejects an expired one, rejects a wrong-tenant claim
-      status: pending
+      status: passed
     - test_name: start_command_creates_binding
+      file: crates/ah-rest-server/tests/telegram_m2.rs
       description: /start <valid-token> (delivered via MockTelegramApiClient.push_update) persists a telegram_user_bindings row and replies with success
-      status: pending
+      status: passed
     - test_name: start_command_rejects_expired_token
+      file: crates/ah-rest-server/tests/telegram_m2.rs
       description: /start <expired-token> replies with a "this link expired" hint and creates no binding
-      status: pending
+      status: passed
     - test_name: start_command_rejects_replayed_token
+      file: crates/ah-rest-server/tests/telegram_m2.rs
       description: A start-token consumed once cannot be used again (anti-replay via jti seen-set)
-      status: pending
+      status: passed
     - test_name: dispatcher_routes_by_binding_lookup
+      file: crates/ah-rest-server/tests/telegram_m2.rs
       description: Inbound from a bound telegram_user_id (via MockTelegramApiClient) is dispatched to that user's tenant agent; outbound reply threads off the inbound message_id
-      status: pending
+      status: passed
     - test_name: dispatcher_replies_with_link_hint_for_unbound_user
+      file: crates/ah-rest-server/tests/telegram_m2.rs
       description: Inbound from a stranger gets the "go bind your account" reply and is not dispatched to any tenant
-      status: pending
+      status: passed
     - test_name: bindings_rest_round_trip
+      file: crates/ah-rest-server/tests/telegram_m2.rs
       description: GET /api/v1/telegram/bindings lists the authed user's bindings; DELETE revokes one; revoked bindings stop routing immediately
-      status: pending
+      status: passed
     - test_name: shared_bot_end_to_end_onboarding_mock
+      file: crates/ah-rest-server/tests/telegram_m2.rs
       description: Boots Server::with_state pointed at MockTelegramApiClient; POST /api/v1/telegram/start-tokens → POST /__test/telegram/push with /start payload → POST a normal message → assert reply reaches the correct tenant agent
-      status: pending
+      status: passed
     - test_name: shared_bot_end_to_end_onboarding_wiremock
+      file: crates/ah-rest-server/tests/telegram_m2.rs
       description: Same scenario as above but using RealTelegramApiClient against wiremock — one canonical "real wire format" cell
-      status: pending
+      status: passed
 
 ** M3: Multi-bot supervisor
    :PROPERTIES:

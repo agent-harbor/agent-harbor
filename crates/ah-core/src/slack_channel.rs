@@ -109,7 +109,8 @@ impl SlackChannel {
 
         Some(InboundMessage {
             content: text,
-            sender: user,
+            sender: user.clone(),
+            platform_user_id: Some(user),
             channel_type: "slack".to_string(),
             conversation: Some(ConversationContext {
                 conversation_id: channel,

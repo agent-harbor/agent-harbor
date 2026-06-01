@@ -72,8 +72,18 @@ pub struct ConversationContext {
 pub struct InboundMessage {
     /// Message content.
     pub content: String,
-    /// Sender identifier (platform-specific: Slack user ID, Telegram chat ID, etc.)
+    /// Display-friendly sender identifier (e.g. Slack username, Telegram
+    /// username).  Used in logs and CLI output but **not** as the
+    /// dispatcher's authorization key.
     pub sender: String,
+    /// Stable platform-specific user id, when the transport surfaces one
+    /// (Telegram `from.id`, Slack `user`, …).  M2 deep-link onboarding
+    /// uses this as the key for `telegram_user_bindings` lookups so the
+    /// same user binding survives username changes and DM-channel
+    /// recreation.  `None` when the transport does not expose a stable
+    /// id (e.g. plain SMTP).
+    #[serde(default)]
+    pub platform_user_id: Option<String>,
     /// Which channel this came from.
     pub channel_type: String,
     /// Conversation context for threading.
@@ -275,6 +285,19 @@ impl ChannelRouter {
             channels,
             conversations: ConversationRegistry::new(),
         }
+    }
+
+    /// Append a channel to the existing router.  Used by the M2 server
+    /// startup path to inject a platform-bot `TelegramChannel` that was
+    /// not present in the DB-backed registry snapshot.
+    pub fn push_channel(&mut self, channel: Box<dyn CommunicationChannel>) {
+        channel.enable_inbound();
+        self.channels.push(channel);
+    }
+
+    /// Whether the router carries any channel of the given type.
+    pub fn has_channel_of_type(&self, channel_type: &str) -> bool {
+        self.channels.iter().any(|c| c.channel_type() == channel_type)
     }
 
     /// Create a router from the channel registry, constructing channels from stored config.
@@ -736,6 +759,7 @@ mod tests {
             channel_type: "slack".to_string(),
             conversation: None,
             timestamp: 1234567890,
+            platform_user_id: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let deserialized: InboundMessage = serde_json::from_str(&json).unwrap();
@@ -791,6 +815,7 @@ mod tests {
             channel_type: "inbound-mock".to_string(),
             conversation: None,
             timestamp: 100,
+            platform_user_id: None,
         })
         .await
         .unwrap();
@@ -851,6 +876,7 @@ mod tests {
             channel_type: "ch1".to_string(),
             conversation: None,
             timestamp: 1,
+            platform_user_id: None,
         })
         .await
         .unwrap();
@@ -861,6 +887,7 @@ mod tests {
             channel_type: "ch2".to_string(),
             conversation: None,
             timestamp: 2,
+            platform_user_id: None,
         })
         .await
         .unwrap();
@@ -963,6 +990,7 @@ mod tests {
         let msg = InboundMessage {
             content: "user reply".to_string(),
             sender: "user-1".to_string(),
+            platform_user_id: Some("user-1".to_string()),
             channel_type: "slack".to_string(),
             conversation: Some(ConversationContext {
                 conversation_id: "conv-abc".to_string(),
@@ -989,6 +1017,7 @@ mod tests {
         let msg = InboundMessage {
             content: "orphan message".to_string(),
             sender: "user-1".to_string(),
+            platform_user_id: None,
             channel_type: "slack".to_string(),
             conversation: Some(ConversationContext {
                 conversation_id: "conv-unknown".to_string(),
@@ -1014,6 +1043,7 @@ mod tests {
             channel_type: "cli".to_string(),
             conversation: None,
             timestamp: 300,
+            platform_user_id: None,
         };
 
         assert!(router.route_inbound(msg).is_none());
@@ -1141,6 +1171,7 @@ mod integration_tests {
         let inbound = InboundMessage {
             content: "Yes, approve the merge".to_string(),
             sender: "user123".to_string(),
+            platform_user_id: Some("user123".to_string()),
             channel_type: "slack".to_string(),
             conversation: Some(ConversationContext {
                 conversation_id: "conv-123".to_string(),

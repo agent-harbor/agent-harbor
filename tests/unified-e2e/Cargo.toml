@@ -12,6 +12,7 @@ publish = false
 local-voice-models = ["ah-voice/local-whisper"]
 
 [dependencies]
+ah-bot-manager = { workspace = true }
 ah-core = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-scenario-format = { workspace = true }

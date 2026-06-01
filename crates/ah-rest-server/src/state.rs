@@ -1668,4 +1668,28 @@ pub struct AppState {
     /// envelope encryption for channel-token secrets and to support
     /// per-tenant key rotation.
     pub data_key_manager: Arc<ah_bot_manager::TenantDataKeyManager>,
+
+    /// Optional shared platform-bot Telegram API client (M2 of the
+    /// Telegram-Chat initiative).  Built at server startup from
+    /// `ServerConfig::platform_bot_token_source` (production
+    /// [`ah_bot_manager::RealTelegramApiClient`]) or injected by tests
+    /// via `Server::with_platform_telegram_client` (typically a
+    /// [`ah_bot_manager::MockTelegramApiClient`]).  When `None`, the
+    /// deep-link onboarding endpoints return 503.
+    pub platform_telegram_client: Option<Arc<dyn ah_bot_manager::TelegramApiClient>>,
+
+    /// Persistent binding store for telegram_user_id → tenant/user
+    /// mappings.  Backs the M2 dispatcher's binding lookup and the
+    /// `/api/v1/telegram/bindings` REST endpoints.
+    pub telegram_bindings: Arc<ah_bot_manager::TelegramBindingStore>,
+
+    /// Start-token signer used to mint and verify the JWTs round-tripped
+    /// through the `t.me/<bot>?start=<token>` deep link.  Holds a single
+    /// active Ed25519 key plus zero or more verification-only keys for
+    /// rotation.
+    pub start_token_signer: Arc<ah_bot_manager::StartTokenSigner>,
+
+    /// Persistent anti-replay seen-set for start-token JTIs.  Backed by
+    /// the `start_token_uses` table.
+    pub start_token_seen: Arc<ah_bot_manager::DbJtiSeenSet>,
 }

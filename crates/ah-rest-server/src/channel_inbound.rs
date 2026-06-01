@@ -18,21 +18,79 @@
 //! as a default and as a smoke test that the inbound→outbound loop works
 //! end-to-end without an agent runtime.
 
+use ah_bot_manager::{JtiSeenSet, StartTokenError, StartTokenSigner, TelegramBindingStore};
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::{
     ChannelMessage, ChannelRouter, ConversationContext, InboundMessage, MessageId, Urgency,
 };
 use ah_local_db::{
     ChannelMessageDirection, ChannelMessageRecord, ChannelMessageStore, Database, TenantContext,
+    TenantId,
 };
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+/// Scope embedded in every M2 deep-link onboarding token.
+pub const TELEGRAM_START_TOKEN_SCOPE: &str = "telegram-bind";
+
+/// Reply text shown to an unbound Telegram user who DMs the platform bot.
+///
+/// Hard-coded text rather than a config string: M2 is a single shared bot,
+/// the app URL is fixed per-deployment, and tests assert on a stable
+/// substring (`"Connect Telegram"`) — see `dispatcher_replies_with_link_hint_for_unbound_user`.
+pub const TELEGRAM_LINK_HINT_TEMPLATE: &str = "Hi! This bot needs to be linked to your Agent Harbor account first. \
+Open your app and go to Settings → Connect Telegram to mint a one-time link.";
+
+/// Hooks the dispatcher needs to honor M2's deep-link onboarding flow on
+/// the shared platform bot.  Bundled together so the constructor stays
+/// readable.
+#[derive(Clone)]
+pub struct PlatformBotHooks {
+    /// Tenant-agnostic store of telegram_user_id → tenant/user bindings.
+    pub bindings: Arc<TelegramBindingStore>,
+    /// Start-token signer for verifying `/start <token>` payloads.
+    pub start_token_signer: Arc<StartTokenSigner>,
+    /// Persistent JTI seen-set so replays are caught across restarts.
+    pub start_token_seen: Arc<dyn JtiSeenSet>,
+}
+
 /// Time gap that ends an inbound chat session.  A new inbound message
 /// arriving more than this long after the last message in the same
 /// conversation starts a fresh session id.
 pub const SESSION_IDLE_WINDOW: Duration = Duration::from_secs(30 * 60);
+
+/// Return `Some(token)` when the message body looks like Telegram's
+/// `/start <token>` deep-link payload.  Accepts the canonical form
+/// (literal `/start ` prefix + non-whitespace token) and tolerates the
+/// `@BotName` suffix on the command keyword (e.g.
+/// `/start@AgentHarborBot foo`).  Strict on the keyword itself —
+/// `/starting` and similar do NOT match.
+pub fn parse_start_command(content: &str) -> Option<&str> {
+    let trimmed = content.trim();
+    let after = trimmed.strip_prefix("/start")?;
+    // The character immediately after `/start` must be either:
+    // - end of string (then there's no token)
+    // - ASCII whitespace (canonical `/start <token>`)
+    // - `@` (mention form `/start@BotName ...`)
+    // Anything else means this isn't the `/start` command (e.g.
+    // `/starting`).
+    let first = after.chars().next();
+    let rest = match first {
+        None => return None,
+        Some(c) if c.is_whitespace() => after,
+        Some('@') => {
+            // Skip the bot mention up to the next whitespace.
+            match after.find(char::is_whitespace) {
+                Some(idx) => &after[idx..],
+                None => "",
+            }
+        }
+        Some(_) => return None,
+    };
+    let token = rest.trim();
+    if token.is_empty() { None } else { Some(token) }
+}
 
 /// What a [`MessageHandler`] returns when asked to process an inbound message.
 #[derive(Debug, Clone)]
@@ -246,6 +304,13 @@ pub struct ChannelInboundDispatcher {
     /// Override the idle window (tests use seconds; production uses
     /// `SESSION_IDLE_WINDOW`).
     idle_window: Duration,
+    /// M2: per-channel `purpose` markers.  `Some("platform")` means the
+    /// dispatcher should route by `telegram_user_bindings` lookup rather
+    /// than the M0-era static chat_id gate.  Keyed by `channel_type`.
+    purposes: std::collections::HashMap<String, String>,
+    /// M2 platform-bot hooks.  When `None`, the dispatcher falls back to
+    /// the M0/M1 chat_id-gated behavior.
+    platform_hooks: Option<PlatformBotHooks>,
 }
 
 impl ChannelInboundDispatcher {
@@ -263,12 +328,31 @@ impl ChannelInboundDispatcher {
             tenant,
             handler,
             idle_window: SESSION_IDLE_WINDOW,
+            purposes: std::collections::HashMap::new(),
+            platform_hooks: None,
         }
     }
 
     /// Test-only override for the session-idle window.
     pub fn with_idle_window(mut self, window: Duration) -> Self {
         self.idle_window = window;
+        self
+    }
+
+    /// Mark a channel type as a platform bot (M2: deep-link onboarding).
+    /// The dispatcher then routes incoming messages on that channel by
+    /// looking up `telegram_user_id` in [`PlatformBotHooks::bindings`]
+    /// instead of matching on the static `chat_id`.
+    pub fn with_platform_purpose(mut self, channel_type: impl Into<String>) -> Self {
+        self.purposes.insert(channel_type.into(), "platform".to_string());
+        self
+    }
+
+    /// Install the M2 platform-bot hooks (binding store, start-token
+    /// signer, JTI seen-set).  Without these hooks the dispatcher treats
+    /// every channel as a legacy chat_id-gated row.
+    pub fn with_platform_hooks(mut self, hooks: PlatformBotHooks) -> Self {
+        self.platform_hooks = Some(hooks);
         self
     }
 
@@ -315,6 +399,15 @@ impl ChannelInboundDispatcher {
             debug!("inbound message has no ConversationContext; dropping");
             return Ok(());
         };
+
+        // M2 fork: when the channel is the platform bot, route by
+        // telegram_user_bindings lookup instead of the M0 chat_id gate.
+        // /start commands carve out their own subpath that mints/refreshes
+        // the binding.
+        if self.is_platform_channel(&msg.channel_type) {
+            return self.handle_platform_inbound(msg, conv).await;
+        }
+
         let registration = match self.matching_registration(&msg, &conv) {
             Some(r) => r,
             None => {
@@ -327,7 +420,19 @@ impl ChannelInboundDispatcher {
             }
         };
 
-        let store = ChannelMessageStore::new(self.db.pool(), &self.tenant);
+        self.dispatch_to_handler(msg, conv, registration, self.tenant.clone()).await
+    }
+
+    /// Shared "we have a tenant, drive the agent" path used by both the
+    /// legacy chat_id-gated and the M2 binding-routed branches.
+    async fn dispatch_to_handler(
+        &self,
+        msg: InboundMessage,
+        conv: ConversationContext,
+        registration: ChannelRegistration,
+        target_tenant: TenantContext,
+    ) -> anyhow::Result<()> {
+        let store = ChannelMessageStore::new(self.db.pool(), &target_tenant);
 
         let session_id = self
             .resolve_session_id(&store, &msg.channel_type, &conv.conversation_id)
@@ -351,7 +456,7 @@ impl ChannelInboundDispatcher {
         let ctx = HandlerContext {
             session_id: session_id.clone(),
             registration: registration.clone(),
-            tenant: self.tenant.clone(),
+            tenant: target_tenant.clone(),
         };
 
         let reply = match self.handler.handle(&msg, &ctx).await {
@@ -364,6 +469,17 @@ impl ChannelInboundDispatcher {
             return Ok(());
         }
 
+        self.route_reply(&msg, &conv, reply, &session_id, &store).await
+    }
+
+    async fn route_reply(
+        &self,
+        msg: &InboundMessage,
+        conv: &ConversationContext,
+        reply: HandlerReply,
+        session_id: &str,
+        store: &ChannelMessageStore<'_>,
+    ) -> anyhow::Result<()> {
         let outbound = ChannelMessage {
             id: MessageId::new(),
             content: reply.content.clone(),
@@ -390,7 +506,7 @@ impl ChannelInboundDispatcher {
                 direction: ChannelMessageDirection::Outbound,
                 sender: "agent".to_string(),
                 content: reply.content,
-                session_id: Some(session_id),
+                session_id: Some(session_id.to_string()),
                 created_at: String::new(),
             })
             .await?;
@@ -399,6 +515,163 @@ impl ChannelInboundDispatcher {
             warn!(error = %e, "outbound chat reply not delivered through router");
         }
         Ok(())
+    }
+
+    fn is_platform_channel(&self, channel_type: &str) -> bool {
+        self.purposes.get(channel_type).map(|s| s == "platform").unwrap_or(false)
+    }
+
+    /// M2 platform-bot dispatch path.
+    async fn handle_platform_inbound(
+        &self,
+        msg: InboundMessage,
+        conv: ConversationContext,
+    ) -> anyhow::Result<()> {
+        let Some(hooks) = self.platform_hooks.as_ref().cloned() else {
+            // Mis-configuration: caller declared a platform purpose but
+            // never installed the hooks.  Refuse to route in either
+            // direction so we don't leak bindings the operator hasn't
+            // wired up.
+            warn!(
+                channel = %msg.channel_type,
+                "platform purpose configured but PlatformBotHooks missing; dropping inbound"
+            );
+            return Ok(());
+        };
+
+        // Find the matching registration: for the platform bot, any
+        // active registration with the same channel_type counts (we
+        // don't gate on chat_id).
+        let registration = self.registry.channels.get(&msg.channel_type).cloned();
+        let Some(registration) = registration else {
+            debug!(
+                channel = %msg.channel_type,
+                "no platform-bot registration; dropping"
+            );
+            return Ok(());
+        };
+
+        // `/start <token>` carves out an onboarding subpath that ignores
+        // any pre-existing binding for this user.
+        if let Some(token) = parse_start_command(&msg.content) {
+            return self.handle_start_command(token, &msg, &conv, &hooks, &registration).await;
+        }
+
+        // Otherwise we need a binding for this telegram_user_id.  Without
+        // one, reply with the hint and do not dispatch.
+        let Some(user_id) = msg.platform_user_id.as_deref() else {
+            debug!("platform-bot inbound has no platform_user_id; dropping");
+            return Ok(());
+        };
+
+        let binding = hooks
+            .bindings
+            .get(user_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("binding store lookup: {e}"))?;
+
+        let Some(binding) = binding.filter(|b| b.is_active()) else {
+            return self.reply_with_link_hint(&msg, &conv, &hooks, &registration).await;
+        };
+
+        // Update last_seen_at (best-effort).
+        let _ = hooks.bindings.mark_seen(user_id).await;
+
+        // Route to the bound tenant's agent (replaces the M0 per-channel
+        // chat_id gate).
+        let target_tenant = TenantContext::new(TenantId::new(&binding.tenant_id).map_err(|e| {
+            anyhow::anyhow!(
+                "invalid tenant_id in binding row {}: {e}",
+                binding.telegram_user_id
+            )
+        })?);
+        self.dispatch_to_handler(msg, conv, registration, target_tenant).await
+    }
+
+    /// Reply with the "go bind your account" hint without dispatching
+    /// anywhere.  The reply is persisted under the dispatcher's default
+    /// tenant (platform rows have no tenant scope).
+    async fn reply_with_link_hint(
+        &self,
+        msg: &InboundMessage,
+        conv: &ConversationContext,
+        _hooks: &PlatformBotHooks,
+        _registration: &ChannelRegistration,
+    ) -> anyhow::Result<()> {
+        let reply = HandlerReply {
+            content: TELEGRAM_LINK_HINT_TEMPLATE.to_string(),
+            title: None,
+            urgency: Urgency::Normal,
+        };
+        // Persist under self.tenant (defaults to tenant zero in single-
+        // user setups); the platform bot has no tenant scope of its own.
+        let store = ChannelMessageStore::new(self.db.pool(), &self.tenant);
+        // No session for unbound users — we explicitly do not dispatch
+        // to a handler.  Skip the inbound insert (no tenant to attach
+        // it to) and just send the hint.
+        self.route_reply(msg, conv, reply, "platform-unbound", &store).await
+    }
+
+    /// `/start <token>` carve-out: verify the token, create or refresh
+    /// the binding, and reply with a success confirmation.  Invalid or
+    /// replayed tokens get a friendly error reply but **no** binding.
+    async fn handle_start_command(
+        &self,
+        token: &str,
+        msg: &InboundMessage,
+        conv: &ConversationContext,
+        hooks: &PlatformBotHooks,
+        _registration: &ChannelRegistration,
+    ) -> anyhow::Result<()> {
+        let claims = match hooks.start_token_signer.consume(
+            token,
+            TELEGRAM_START_TOKEN_SCOPE,
+            hooks.start_token_seen.as_ref(),
+        ) {
+            Ok(claims) => claims,
+            Err(err) => {
+                let text = match err {
+                    StartTokenError::Replayed => {
+                        "This onboarding link has already been used. Mint a fresh one from the app's Settings → Connect Telegram page.".to_string()
+                    }
+                    StartTokenError::Invalid(msg) => {
+                        if msg.to_lowercase().contains("exp") {
+                            "This onboarding link has expired. Mint a fresh one from the app's Settings → Connect Telegram page.".to_string()
+                        } else {
+                            format!("This onboarding link is invalid: {msg}")
+                        }
+                    }
+                    other => format!("Couldn't activate this link: {other}"),
+                };
+                let reply = HandlerReply {
+                    content: text,
+                    title: None,
+                    urgency: Urgency::Normal,
+                };
+                let store = ChannelMessageStore::new(self.db.pool(), &self.tenant);
+                return self.route_reply(msg, conv, reply, "platform-start-error", &store).await;
+            }
+        };
+
+        // Persist the binding.
+        let user_id = msg
+            .platform_user_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("/start without platform_user_id"))?;
+        let chat_id = &conv.conversation_id;
+        hooks
+            .bindings
+            .upsert(user_id, chat_id, &claims.tenant_id, &claims.ah_user_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("binding upsert: {e}"))?;
+
+        let reply = HandlerReply {
+            content: "You're connected. Send a message any time and I'll forward it to your Agent Harbor agent.".to_string(),
+            title: None,
+            urgency: Urgency::Normal,
+        };
+        let store = ChannelMessageStore::new(self.db.pool(), &self.tenant);
+        self.route_reply(msg, conv, reply, "platform-start-ok", &store).await
     }
 
     /// Look up the channel registration that matches this inbound message.

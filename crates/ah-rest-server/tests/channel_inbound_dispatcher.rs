@@ -105,6 +105,7 @@ fn inbound(channel: &str, chat_id: &str, message_id: &str, text: &str, ts: u64) 
     InboundMessage {
         content: text.to_string(),
         sender: "alice".to_string(),
+        platform_user_id: Some("1001".to_string()),
         channel_type: channel.to_string(),
         conversation: Some(ConversationContext {
             conversation_id: chat_id.to_string(),

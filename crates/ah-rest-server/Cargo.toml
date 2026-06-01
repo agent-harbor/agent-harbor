@@ -15,6 +15,9 @@ default = []
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 embeddings = ["ah-semantic-index/fastembed"]
+# Compile-time gate for the `/api/v1/__test/telegram/push` endpoint and
+# any other dev-only mock surfaces.  Off in production.
+test-mocks = []
 
 [dependencies]
 

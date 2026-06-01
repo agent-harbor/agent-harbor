@@ -182,6 +182,16 @@ pub struct ServerConfig {
     /// runs, but means every restart invalidates all previously-stored
     /// channel tokens.  Production deployments **must** set this.
     pub token_encryption_key_path: Option<PathBuf>,
+
+    /// Where the shared platform-bot token is read from at startup (M2
+    /// of the Telegram-Chat initiative).  When `None`, the server runs
+    /// with no platform bot configured — useful for development against
+    /// the [`ah_bot_manager::MockTelegramApiClient`].
+    ///
+    /// Production deployments populate this with a [`PlatformTokenSource::File`]
+    /// pointing at the plaintext token written by the infra-repo's
+    /// deployment script after `age -d`.
+    pub platform_bot_token_source: Option<ah_bot_manager::PlatformTokenSource>,
 }
 
 /// Execution environment configuration
@@ -278,6 +288,7 @@ impl Default for ServerConfig {
             rendezvous_url: None,
             workspace_root: None,
             token_encryption_key_path: None,
+            platform_bot_token_source: None,
         }
     }
 }

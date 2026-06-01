@@ -14,6 +14,9 @@ repository.workspace = true
 # AES-256-GCM symmetric encryption for the master KEK + per-tenant DEKs.
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 
+# Base64 URL-safe encoding (start-token JTI ids, etc.).
+base64 = { workspace = true }
+
 # Database backing store for ChannelStore / channel_secrets / tenant_data_keys.
 ah-local-db = { workspace = true }
 
@@ -25,6 +28,22 @@ async-trait = { workspace = true }
 
 # Time stamping
 chrono = { workspace = true }
+
+# HTTP client for the RealTelegramApiClient (Bot API send / long-poll).
+reqwest = { workspace = true }
+
+# JWT signing/verification for StartTokenSigner (Ed25519).
+jsonwebtoken = { version = "10.0", default-features = false, features = [
+  "rust_crypto",
+] }
+
+# Ed25519 keypair generation + PKCS8 encoding for StartTokenSigner.
+ed25519-dalek = { version = "2.2", default-features = false, features = [
+  "std",
+  "rand_core",
+  "pkcs8",
+  "alloc",
+] }
 
 # Random number generation for nonces.
 rand = "0.8"
@@ -63,3 +82,4 @@ zeroize = { version = "1.6", features = ["zeroize_derive"] }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true }
+wiremock = "0.6"

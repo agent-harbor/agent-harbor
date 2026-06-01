@@ -3,13 +3,25 @@
 
 //! Channel test harness: mock Slack/Telegram servers + message routing.
 
+use ah_bot_manager::RealTelegramApiClient;
 use ah_core::communication::{
     ChannelError, ChannelMessage, ChannelRouter, ConversationContext, InboundMessage, MessageId,
 };
 use ah_core::slack_channel::SlackChannel;
 use ah_core::telegram_channel::TelegramChannel;
 use ah_scenario_format::{ChannelInboundData, ChannelOutboundAssertion};
+use std::sync::Arc;
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// Build a [`TelegramChannel`] backed by a [`RealTelegramApiClient`] whose
+/// base URL points at a wiremock server.  Replaces the legacy
+/// `TelegramChannel::new(...).with_base_url(...)` builder that lived on
+/// `TelegramChannel` before the M2 connector-abstraction refactor.
+fn telegram_channel_for_wiremock(base_url: String) -> TelegramChannel {
+    let api =
+        Arc::new(RealTelegramApiClient::new("test-bot-token".to_string()).with_base_url(base_url));
+    TelegramChannel::from_api(api, "12345".to_string())
+}
 
 /// Manages mock channel servers and captures outbound messages.
 pub struct ChannelTestHarness {
@@ -40,8 +52,7 @@ impl ChannelTestHarness {
 
         // Create channels pointing at mock servers
         let slack = SlackChannel::new(slack_server.uri());
-        let telegram = TelegramChannel::new("test-bot-token".to_string(), "12345".to_string())
-            .with_base_url(telegram_server.uri());
+        let telegram = telegram_channel_for_wiremock(telegram_server.uri());
 
         let router = ChannelRouter::new(vec![Box::new(slack), Box::new(telegram)]);
 
@@ -57,6 +68,7 @@ impl ChannelTestHarness {
         InboundMessage {
             content: data.content.clone(),
             sender: data.sender.clone().unwrap_or_else(|| "test-user".to_string()),
+            platform_user_id: data.sender.clone(),
             channel_type: data.channel.clone(),
             conversation: Some(ConversationContext {
                 conversation_id: data.channel.clone(),
@@ -104,8 +116,7 @@ impl ChannelTestHarness {
     /// the same wiremock instances used by this harness.
     pub fn router_clone(&self) -> ChannelRouter {
         let slack = SlackChannel::new(self.slack_server.uri());
-        let telegram = TelegramChannel::new("test-bot-token".to_string(), "12345".to_string())
-            .with_base_url(self.telegram_server.uri());
+        let telegram = telegram_channel_for_wiremock(self.telegram_server.uri());
         ChannelRouter::new(vec![Box::new(slack), Box::new(telegram)])
     }
 
@@ -118,9 +129,7 @@ impl ChannelTestHarness {
                 ChannelRouter::new(vec![Box::new(slack)])
             }
             "telegram" => {
-                let telegram =
-                    TelegramChannel::new("test-bot-token".to_string(), "12345".to_string())
-                        .with_base_url(self.telegram_server.uri());
+                let telegram = telegram_channel_for_wiremock(self.telegram_server.uri());
                 ChannelRouter::new(vec![Box::new(telegram)])
             }
             other => panic!("Unknown channel for router_for_channel: {other}"),

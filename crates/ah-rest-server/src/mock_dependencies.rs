@@ -264,6 +264,7 @@ impl MockServerDependencies {
         let channel_router =
             crate::dependencies::build_initial_channel_router_from_store(channel_store.as_ref())
                 .await;
+        let db_for_m2 = Arc::clone(&db);
         let state = AppState {
             db,
             config,
@@ -298,6 +299,14 @@ impl MockServerDependencies {
             channel_router,
             channel_store,
             data_key_manager,
+            platform_telegram_client: None,
+            telegram_bindings: Arc::new(ah_bot_manager::TelegramBindingStore::new(Arc::clone(
+                &db_for_m2,
+            ))),
+            start_token_signer: Arc::new(
+                ah_bot_manager::StartTokenSigner::generate().expect("generate start-token signer"),
+            ),
+            start_token_seen: Arc::new(ah_bot_manager::DbJtiSeenSet::new(Arc::clone(&db_for_m2))),
         };
 
         Ok(Self {
@@ -1493,6 +1502,7 @@ impl RealAgentDependencies {
         let channel_router =
             crate::dependencies::build_initial_channel_router_from_store(channel_store.as_ref())
                 .await;
+        let db_for_m2 = Arc::clone(&db);
         let state = AppState {
             db,
             config,
@@ -1527,6 +1537,14 @@ impl RealAgentDependencies {
             channel_router,
             channel_store,
             data_key_manager,
+            platform_telegram_client: None,
+            telegram_bindings: Arc::new(ah_bot_manager::TelegramBindingStore::new(Arc::clone(
+                &db_for_m2,
+            ))),
+            start_token_signer: Arc::new(
+                ah_bot_manager::StartTokenSigner::generate().expect("generate start-token signer"),
+            ),
+            start_token_seen: Arc::new(ah_bot_manager::DbJtiSeenSet::new(Arc::clone(&db_for_m2))),
         };
 
         Ok(Self {

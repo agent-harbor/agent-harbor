@@ -15,6 +15,7 @@ default = []
 
 [dependencies]
 agent-browser-profiles = { workspace = true }
+ah-bot-manager = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }

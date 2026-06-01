@@ -33,15 +33,29 @@
 #![deny(rust_2018_idioms)]
 #![warn(missing_docs)]
 
+pub mod bindings;
 pub mod cipher;
 pub mod data_keys;
 pub mod error;
+pub mod platform_token;
+pub mod start_token;
 pub mod store;
+pub mod telegram_api;
 
+pub use bindings::{DbJtiSeenSet, TelegramBindingError, TelegramBindingStore, TelegramUserBinding};
 pub use cipher::{TokenCipher, WrappedSecret};
 pub use data_keys::TenantDataKeyManager;
 pub use error::{BotManagerError, BotManagerResult};
+pub use platform_token::{PlatformTokenError, PlatformTokenSource};
+pub use start_token::{
+    InMemoryJtiSeenSet, JtiSeenSet, StartTokenClaims, StartTokenError, StartTokenKey,
+    StartTokenSigner, fresh_jti,
+};
 pub use store::{
     ChannelRecord, ChannelStore, ChannelStoreError, ChannelUpdate, CreateChannelParams,
     DbChannelStore, MaskedChannel, SupervisorChannelRow,
+};
+pub use telegram_api::{
+    BotIdentity, Chat, Message, MockTelegramApiClient, RealTelegramApiClient, SendMessage,
+    TelegramApiClient, TelegramApiError, Update, User, WebhookInfo,
 };

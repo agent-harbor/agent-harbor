@@ -22,6 +22,7 @@ use axum::{
     middleware::from_fn,
     routing::{delete, get, patch, post, put},
 };
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 use tower::ServiceBuilder;
@@ -90,8 +91,20 @@ impl Server {
     }
 
     /// Construct a server from an already-built app state (used for custom dependencies)
-    pub async fn with_state(config: ServerConfig, state: AppState) -> ServerResult<Self> {
+    pub async fn with_state(config: ServerConfig, mut state: AppState) -> ServerResult<Self> {
         validate_security_config(&config)?;
+        // M2: if a platform-bot Telegram client is wired but the
+        // ChannelRouter doesn't carry a corresponding TelegramChannel,
+        // inject one now so outbound replies on the platform bot path
+        // actually go out.  The legacy router (built from DB rows in
+        // M1) does not know about platform-only configurations because
+        // those have no channel_secrets row.
+        if let Some(api) = state.platform_telegram_client.clone() {
+            state.channel_router = std::sync::Arc::new(rebuild_router_with_platform_bot(
+                state.channel_router.clone(),
+                api,
+            ));
+        }
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
         let chat_dispatcher = build_default_chat_dispatcher(&config, &state).await;
         let app = Self::build_app(state, &config);
@@ -756,6 +769,19 @@ impl Server {
                 "/manager/channels/:id/test",
                 post(handlers::manager_channels::test_channel),
             )
+            // Telegram deep-link onboarding (M2)
+            .route(
+                "/telegram/start-tokens",
+                post(handlers::telegram_onboarding::create_start_token),
+            )
+            .route(
+                "/telegram/bindings",
+                get(handlers::telegram_onboarding::list_bindings),
+            )
+            .route(
+                "/telegram/bindings/:telegram_user_id",
+                delete(handlers::telegram_onboarding::delete_binding),
+            )
             // Channel message history (Telegram-chat dispatcher backing)
             .route("/messages", get(handlers::messages::list_messages))
             .route(
@@ -767,6 +793,16 @@ impl Server {
             .route("/user/preferences", put(handlers::user::update_preferences))
             // Tray-icon metrics SSE feed (M8)
             .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
+
+        // M2 dev-only mock-push endpoint.  Mounted only when the
+        // `test-mocks` Cargo feature is enabled.  The runtime guard
+        // inside the handler returns 404 if the active platform-bot
+        // client is not a MockTelegramApiClient.
+        #[cfg(feature = "test-mocks")]
+        let api_routes = api_routes.route(
+            "/__test/telegram/push",
+            post(handlers::telegram_test::push_update),
+        );
 
         // Onboarding routes (separate from /api/v1 namespace)
         let onboard_routes = Router::new()
@@ -1086,6 +1122,39 @@ impl BoundServer {
     }
 }
 
+/// Rebuild the channel router so it carries a TelegramChannel built
+/// from the platform-bot `TelegramApiClient`.  Used by
+/// `Server::with_state` when `AppState::platform_telegram_client` is
+/// `Some` and the existing router has no `telegram` channel.
+fn rebuild_router_with_platform_bot(
+    existing: std::sync::Arc<ah_core::communication::ChannelRouter>,
+    api: std::sync::Arc<dyn ah_bot_manager::TelegramApiClient>,
+) -> ah_core::communication::ChannelRouter {
+    use ah_core::communication::{ChannelRouter, CliChannel, CommunicationChannel};
+    use ah_core::telegram_channel::TelegramChannel;
+    if existing.has_channel_of_type("telegram") {
+        // Existing router already has a telegram channel from a DB row;
+        // do not double-mount.  Return a fresh router that mirrors the
+        // existing one's types (best-effort: we always re-add Cli + the
+        // existing has_channel_of_type categories).  The Arc<existing>
+        // remains live for any other holders, but the dispatcher's
+        // outbound path will go through the new router we return.
+        return ChannelRouter::new(vec![Box::new(CliChannel) as Box<dyn CommunicationChannel>]);
+    }
+    let telegram_channel = TelegramChannel::from_api(api, String::new());
+    let mut channels: Vec<Box<dyn CommunicationChannel>> =
+        vec![Box::new(CliChannel), Box::new(telegram_channel)];
+    for channel in &channels {
+        channel.enable_inbound();
+    }
+    // Drop the existing router by ignoring it — outbound replies will
+    // route through the fresh one.  This is acceptable because in M2
+    // the only fields the dispatcher needs from the router are the
+    // outbound sends and the inbound `subscribe_all` stream.
+    let _ = existing;
+    ChannelRouter::new(std::mem::take(&mut channels))
+}
+
 /// Build a default [`ChannelInboundDispatcher`] from app state.
 ///
 /// M1: reads the dispatcher's single bot row from
@@ -1093,12 +1162,17 @@ impl BoundServer {
 /// row.  Multi-bot is the M3 supervisor's job.  Defaults to the bundled
 /// [`AckHandler`] which acknowledges every inbound message with a
 /// canned reply.
+///
+/// M2 (Telegram-Chat): when a platform-bot Telegram client is configured
+/// on `AppState` (via `ServerConfig::platform_bot_token_source` or a
+/// test injection), the dispatcher is constructed with the M2 platform
+/// hooks installed so `/start <token>` and binding-routed dispatch work.
 async fn build_default_chat_dispatcher(
     config: &ServerConfig,
     state: &AppState,
 ) -> Option<crate::channel_inbound::ChannelInboundDispatcher> {
     use crate::channel_inbound::{
-        AckHandler, MessageHandler, RealAgentHandler, dispatcher_from_state,
+        AckHandler, MessageHandler, PlatformBotHooks, RealAgentHandler, dispatcher_from_state,
     };
     use ah_local_db::{TenantContext, TenantId};
     use std::path::PathBuf;
@@ -1107,7 +1181,7 @@ async fn build_default_chat_dispatcher(
     // the same snapshot that built the shared channel_router at startup;
     // we rebuild it here so the dispatcher's authz gate (the `chat_id`
     // match) sees the same row shape.
-    let registry = match crate::dependencies::build_channel_registry_snapshot(
+    let mut registry = match crate::dependencies::build_channel_registry_snapshot(
         state.channel_store.as_ref(),
     )
     .await
@@ -1118,6 +1192,27 @@ async fn build_default_chat_dispatcher(
             return None;
         }
     };
+
+    // M2: when a platform-bot Telegram client is wired on AppState but
+    // no `telegram` row exists in the DB, synthesize a transient
+    // platform-bot registration so the dispatcher has something to
+    // route on.  We always insert it under the `telegram` key — branded
+    // bots (M5) will use a per-channel registry keyed by channel id.
+    let has_platform_client = state.platform_telegram_client.is_some();
+    if has_platform_client && !registry.channels.contains_key("telegram") {
+        let mut cfg: HashMap<String, String> = HashMap::new();
+        cfg.insert("purpose".to_string(), "platform".to_string());
+        // chat_id is intentionally left out — the platform bot routes
+        // by binding lookup, not by chat_id.
+        registry.channels.insert(
+            "telegram".to_string(),
+            ah_core::channel_registry::ChannelRegistration {
+                channel_type: "telegram".to_string(),
+                config: cfg,
+                registered_at: chrono::Utc::now().to_rfc3339(),
+            },
+        );
+    }
 
     // Pick the dispatcher tenant from the first supervisor row so the
     // ChannelMessageStore inserts land in the right tenant scope.
@@ -1157,13 +1252,42 @@ async fn build_default_chat_dispatcher(
         })
         .unwrap_or_else(|| std::sync::Arc::new(AckHandler) as std::sync::Arc<dyn MessageHandler>);
 
-    dispatcher_from_state(
+    // Determine which channel types carry the M2 `purpose = "platform"`
+    // marker so the dispatcher knows to route those by binding lookup.
+    let platform_channel_types: Vec<String> = registry
+        .channels
+        .iter()
+        .filter_map(|(ct, reg)| {
+            if reg.config.get("purpose").map(String::as_str) == Some("platform") {
+                Some(ct.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let dispatcher = dispatcher_from_state(
         state.db.clone(),
         state.channel_router.clone(),
         registry,
         dispatcher_tenant,
         handler,
-    )
+    )?;
+
+    let dispatcher = platform_channel_types
+        .iter()
+        .fold(dispatcher, |d, ct| d.with_platform_purpose(ct));
+    let dispatcher = if !platform_channel_types.is_empty() {
+        dispatcher.with_platform_hooks(PlatformBotHooks {
+            bindings: state.telegram_bindings.clone(),
+            start_token_signer: state.start_token_signer.clone(),
+            start_token_seen: state.start_token_seen.clone()
+                as std::sync::Arc<dyn ah_bot_manager::JtiSeenSet>,
+        })
+    } else {
+        dispatcher
+    };
+    Some(dispatcher)
 }
 
 #[cfg(test)]

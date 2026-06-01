@@ -793,9 +793,13 @@ dependencies = [
  "ah-local-db",
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
+ "ed25519-dalek",
  "hex",
+ "jsonwebtoken",
  "rand 0.8.5",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sqlx",
@@ -804,6 +808,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "wiremock",
  "zeroize",
 ]
 
@@ -1120,6 +1125,7 @@ name = "ah-core"
 version = "0.2.0"
 dependencies = [
  "agent-browser-profiles",
+ "ah-bot-manager",
  "ah-command-trace-proto",
  "ah-domain-types",
  "ah-fs-snapshots-traits",
@@ -5958,6 +5964,7 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "rand_core 0.6.4",
  "serde",
  "sha2 0.10.9",
  "subtle",
@@ -15703,6 +15710,7 @@ name = "unified-e2e"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "ah-bot-manager",
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
