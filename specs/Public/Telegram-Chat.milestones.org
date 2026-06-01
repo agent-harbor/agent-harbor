@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Cut M1 task #13 (ah-bot-manager crate skeleton); land DB migration + envelope-encryption + ChannelStore behind M1
+  :next_steps: Cut M1 task #13 (ah-bot-manager crate skeleton); land DB migration + envelope-encryption + ChannelStore. M2 introduces a TelegramApiClient trait abstraction so all subsequent work is mock-testable; real Telegram cutover is a single config flip at the end.
   :last_updated: 2026-06-01
   :current_milestone: M1
-  :executive_summary: Multi-tenant Telegram chat. M0 done. M1-M5: DB registry, shared platform bot via t.me deep-links, multi-bot supervisor, webhooks, branded bots.
+  :executive_summary: Multi-tenant Telegram chat, mock-first. M0 done. M1-M5: DB registry, deep-link platform bot, multi-bot supervisor, webhooks, branded bots. Cutover is one config knob.
   :END:
 
 * Introduction
@@ -19,6 +19,14 @@
   multi-tenant SaaS: tokens shouldn't live on disk, one daemon needs to
   serve many teams, and end users should not have to DM @BotFather to
   onboard.
+
+  Development approach: mock-first.  All M2-M5 functionality is exercised
+  against an in-process =MockTelegramApiClient= (the new
+  =TelegramApiClient= trait abstraction introduced in M2).  Real Telegram
+  is touched only by the existing =chat_telegram_roundtrip= wiremock
+  test and by the production cutover at the end (a single config flip
+  to swap =MockTelegramApiClient= for =RealTelegramApiClient= and
+  point at an age-decrypted token).
 
   Research note: OpenClaw — whose Gateway and heartbeat patterns inspired
   parts of this codebase — does *not* solve the BotFather-friction
@@ -161,15 +169,26 @@
       description: End-to-end test, now seeded from the DB instead of .ah/channels.toml
       status: pending
 
-** M2: Shared platform bot with t.me deep-link onboarding
+** M2: TelegramApiClient abstraction + shared platform bot with t.me deep-link onboarding
    :PROPERTIES:
    :status: planned
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Operator-side: one-time @BotFather provisioning of the shared platform bot (e.g. =@AgentHarborBot=); token persisted as a =channels= row with =purpose: "platform"=, no =tenant_id= scope
-    - [ ] StartTokenSigner: signed JWTs with payload =(tenant_id, ah_user_id, scope, exp)=; key rotation support; HS256 or Ed25519
+    Foundation — connector abstraction:
+    - [ ] =TelegramApiClient= trait in ah-bot-manager covering the Bot API surface the dispatcher needs: =get_updates=, =send_message=, =set_webhook=, =delete_webhook=, =get_me=, =set_my_commands=, =get_webhook_info=
+    - [ ] =RealTelegramApiClient= — reqwest-based, the body lifted out of =TelegramChannel::send= and the existing polling loop
+    - [ ] =MockTelegramApiClient= — in-process state machine: scriptable inbox (=push_update=), captured outbox (=outbox()=), webhook URL tracker. Used by all L1 tests and by the dev push endpoint below
+    - [ ] =TelegramChannel= refactored to take =Arc<dyn TelegramApiClient>= instead of constructing reqwest internally
+    - [ ] =POST /api/v1/__test/telegram/push= endpoint, mounted only when the active channel is using =MockTelegramApiClient= (compile-time =cfg(feature = "test-mocks")= + runtime guard). Devs and L1 tests POST a fake Telegram Update here; the mock client surfaces it as if Telegram pushed it
+    - [ ] =PlatformTokenSource= enum in ah-bot-manager: =EnvVar(String)= | =File(PathBuf)= (plaintext, dev) | =AgeFile { path: PathBuf, identity_path: PathBuf }= (prod) — uses the rage crate for in-process decryption
+    - [ ] =ServerConfig::platform_bot_token_source: Option<PlatformTokenSource>=
+
+    Deep-link onboarding:
+    - [ ] Operator-side runbook: one-time @BotFather provisioning of =@AgentHarborBot=; token age-encrypted to =~/blocksense/agent-harbor/infra/secrets/agentharborbot.token.age=; deployed servers point =platform_bot_token_source= at it
+    - [ ] Platform-bot DB row representation: =channels= row with =purpose: "platform"=, =tenant_id= unscoped; the token comes from =PlatformTokenSource= at startup rather than =channel_secrets=
+    - [ ] =StartTokenSigner=: signed JWTs with payload =(tenant_id, ah_user_id, scope, exp, jti)=; Ed25519 keys; rotation support; replay defense via =jti= seen-set
     - [ ] =telegram_user_bindings= table: =telegram_user_id PK, telegram_chat_id, tenant_id, ah_user_id, bound_at, revoked_at, last_seen_at=
     - [ ] =/start <token>= command handler in the platform-bot worker: validates the JWT, inserts/updates a binding row, replies with a success confirmation (and a quick "what can you ask me?" hint)
     - [ ] Dispatcher: when inbound arrives on the platform bot, look up the binding by =telegram_user_id= and route to the bound tenant's agent (replaces the per-channel =chat_id= gate inherited from M0)
@@ -179,29 +198,56 @@
     - [ ] Inbound from unbound users: bot replies with a "this bot needs to be linked to an account; open <app URL> → Settings → Connect Telegram" hint, no dispatch
 
 *** Verification
+    Connector abstraction:
+    - test_name: mock_telegram_api_client_inbox_outbox
+      description: MockTelegramApiClient: pushed updates surface via get_updates; sent messages land in the outbox; webhook URL set/cleared round-trips
+      status: pending
+    - test_name: real_telegram_api_client_against_wiremock
+      description: RealTelegramApiClient send_message / get_updates round-trip through wiremock — proves wire format compatibility
+      status: pending
+    - test_name: test_push_endpoint_routes_to_mock_client
+      description: POST /api/v1/__test/telegram/push surfaces the update in the active MockTelegramApiClient's get_updates stream
+      status: pending
+    - test_name: test_push_endpoint_404_when_mocks_disabled
+      description: With the test-mocks feature off, /api/v1/__test/telegram/push returns 404 (defense in depth)
+      status: pending
+    - test_name: platform_token_source_envvar_round_trip
+      description: PlatformTokenSource::EnvVar resolves to the env value
+      status: pending
+    - test_name: platform_token_source_age_file_round_trip
+      description: PlatformTokenSource::AgeFile decrypts a test fixture using rage and returns the plaintext token
+      status: pending
+    - test_name: platform_token_source_age_file_bad_identity
+      description: AgeFile with the wrong identity returns a decryption error at startup, not silently empty
+      status: pending
+
+    Deep-link onboarding:
     - test_name: start_token_round_trip_with_expiry
       description: Signer issues a token, verifier accepts it, rejects an expired one, rejects a wrong-tenant claim
       status: pending
     - test_name: start_command_creates_binding
-      description: /start <valid-token> persists a telegram_user_bindings row and replies with success
+      description: /start <valid-token> (delivered via MockTelegramApiClient.push_update) persists a telegram_user_bindings row and replies with success
       status: pending
     - test_name: start_command_rejects_expired_token
       description: /start <expired-token> replies with a "this link expired" hint and creates no binding
       status: pending
     - test_name: start_command_rejects_replayed_token
-      description: A start-token consumed once cannot be used again (anti-replay via the nonce table or per-token usage flag)
+      description: A start-token consumed once cannot be used again (anti-replay via jti seen-set)
       status: pending
     - test_name: dispatcher_routes_by_binding_lookup
-      description: Inbound from a bound telegram_user_id is dispatched to that user's tenant agent; outbound reply threads off the inbound message_id
+      description: Inbound from a bound telegram_user_id (via MockTelegramApiClient) is dispatched to that user's tenant agent; outbound reply threads off the inbound message_id
       status: pending
     - test_name: dispatcher_replies_with_link_hint_for_unbound_user
-      description: Inbound from a stranger gets the "go bind your account" reply and is not dispatched
+      description: Inbound from a stranger gets the "go bind your account" reply and is not dispatched to any tenant
       status: pending
     - test_name: bindings_rest_round_trip
       description: GET /api/v1/telegram/bindings lists the authed user's bindings; DELETE revokes one; revoked bindings stop routing immediately
       status: pending
-    - test_name: shared_bot_end_to_end_onboarding
-      description: Integration test: POST start-tokens → wiremock-simulate /start → wiremock-simulate normal message → assert reply reaches the correct tenant agent via the dispatcher
+    - test_name: shared_bot_end_to_end_onboarding_mock
+      description: Boots Server::with_state pointed at MockTelegramApiClient; POST /api/v1/telegram/start-tokens → POST /__test/telegram/push with /start payload → POST a normal message → assert reply reaches the correct tenant agent
+      status: pending
+    - test_name: shared_bot_end_to_end_onboarding_wiremock
+      description: Same scenario as above but using RealTelegramApiClient against wiremock — one canonical "real wire format" cell
       status: pending
 
 ** M3: Multi-bot supervisor
@@ -291,9 +337,38 @@
       description: Attempting to add an N+1th branded bot to a tenant at the quota cap returns 429
       status: pending
 
+* Production Cutover Runbook
+
+  All M1-M5 development runs against =MockTelegramApiClient= and
+  wiremock.  The single cutover step at the end is:
+
+  1. Operator DMs @BotFather once: =/newbot= → =AgentHarborBot= →
+     save the token.  This is the only time anyone associated with
+     Agent Harbor talks to BotFather; end users never do.
+  2. Encrypt the token under the ops team's age recipients:
+
+     #+begin_src bash
+     echo -n "<botfather token>" \
+       | age -r age1... -r age1... \
+       > ~/blocksense/agent-harbor/infra/secrets/agentharborbot.token.age
+     #+end_src
+
+     Commit the file to the infra repo.
+  3. Deploy with =ServerConfig::platform_bot_token_source=
+     =AgeFile { path: "...agentharborbot.token.age", identity_path: "..." }=
+     and the runtime decrypts via rage.
+  4. Flip the platform bot's =TelegramApiClient= from
+     =MockTelegramApiClient= to =RealTelegramApiClient= (this is the
+     only "real Telegram" code change — all dispatch, binding, and
+     supervisor logic is unchanged from M1-M5).
+  5. Optional: switch the platform bot's =transport= to =webhook= via
+     =PATCH /api/v1/channels/{id}= once the prod HTTPS endpoint is
+     stable (M4 deliverable).
+
 * References
 
-  - OpenClaw Telegram channel docs: https://docs.openclaw.ai/channels/telegram — BotFather + pairing-code flow.  Reference for what *not* to do for the default tenant onboarding, but a useful prior art for per-instance gating mechanisms.
-  - Telegram deep links specification: https://core.telegram.org/api/links — t.me/<bot>?start=<payload> semantics.
+  - OpenClaw Telegram channel docs: https://docs.openclaw.ai/channels/telegram — BotFather + pairing-code flow.  Reference for what *not* to do for the default tenant onboarding, but useful prior art for per-instance gating mechanisms.
+  - Telegram deep links specification: https://core.telegram.org/api/links — =t.me/<bot>?start=<payload>= semantics.
   - Telegram Bot API: https://core.telegram.org/bots/api — setWebhook, getUpdates, setMyName, setMyCommands, etc.
-  - aiogram deep-linking helpers (for reference of the canonical encoding): https://docs.aiogram.dev/en/latest/utils/deep_linking.html
+  - aiogram deep-linking helpers (reference for the canonical encoding): https://docs.aiogram.dev/en/latest/utils/deep_linking.html
+  - rage crate (Rust-native age implementation): https://crates.io/crates/rage and https://github.com/str4d/rage
