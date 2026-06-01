@@ -535,6 +535,15 @@ dispatch and is unaffected by `Auto`.
   `new_window_bonus` contribute zero. The framework is in place; the policy stays neutral until
   adapters supply real data.
 
+- **Usage-limit collector**: production wiring for the `weekly_pressure` and
+  `new_window_bonus` inputs is staged on the [`ah browser`](Browser-Automation/Browser-Command.md)
+  surface. Per-service scripts under
+  `electron-app/src/main/browser-automation/adapters/<service>/usage.ts` will scrape the
+  provider usage pages (Claude `/settings/usage`, Gemini `v1internal:retrieveUserQuota`, …) and
+  populate `HealthTelemetry::rate_limits`. Until those adapters ship, operators can already
+  inspect the same pages with `ah browser run-script` / `ah browser eval` against the matching
+  browser profile.
+
 - **Daemon-side `concurrent_sessions`**: the per-account concurrent-session count requires
   daemon visibility into which session is using which account. Today `concurrent_sessions` is
   hardcoded to `0` for every candidate in the single-account `select_credential` path. Once the

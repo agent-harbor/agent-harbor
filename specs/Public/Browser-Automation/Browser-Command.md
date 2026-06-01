@@ -1,0 +1,388 @@
+<!-- cspell:words userdatadir runscript devtools dompath xpath cdp turnstile webdriver navigator pageerror permissionrequest screencast Cloudflare TEMPFAIL -->
+
+## `ah browser` — Profile-Bound Browser Scripting CLI
+
+### Purpose
+
+`ah browser` is a top-level CLI that drives an **Agent Browser Profile** (see [Agent-Browser-Profiles](../Agent-Browsers/Agent-Browser-Profiles.md)) for ad-hoc and scripted interactions with web sites the user is already authenticated to. It is the browser-side counterpart of [`ah desktop`](../Computer-Use/Computer-Use.md#cli-interface): both commands accept JavaScript/TypeScript automation scripts and emit structured output, but where `ah desktop` drives native GUIs through Appium, `ah browser` drives a profile-bound Chromium (Playwright) instance hosted by Electron.
+
+The command serves three audiences:
+
+1. **Developers and operators** exploring authenticated web surfaces (e.g. reading the Claude or Gemini usage page) without writing one-off scripts each time.
+2. **Service integrations** that need a deterministic, file-based hook to scrape an authenticated page (e.g. the [usage-limit collector](../Credentials-Management.md#known-gaps) that feeds `HealthTelemetry::rate_limits`).
+3. **AI agents** that need to execute small, well-scoped browser actions during a coding task without the heavyweight footprint of the existing `ah ask` Electron-RPC flow.
+
+### Relationship to existing commands
+
+- [`ah browser-profiles`](../CLI.md#ah-browser-profiles) manages the **lifecycle** of profiles (create, delete, list, login, import cookies). It does not drive a profile. `ah browser` does the opposite: it expects a profile to already exist and drives it.
+- [`ah ask`](Codex.md) and the other per-service automations described in this folder (`Codex.md`, future `ChatGPT.md`, `Claude.md`, `Gemini.md`, `Grok.md`) are **production integrations**. They expose narrow, hard-coded behaviors ("submit a research brief", "submit a Codex task") and they own their own DOM selectors. `ah browser` is the **general-purpose** surface those integrations could be prototyped against; it does not replace them.
+- [`ah desktop`](../Computer-Use/Computer-Use.md#cli-interface) drives native GUIs. The two commands share script-execution conventions (file or stdin, JSON output, artifact manifest) but address disjoint targets. They can be combined in a single agent workflow.
+
+### Non-Goals (v1)
+
+- No process-survival across reboots. Idle-bounded instances (see [Instance Lifecycle](#instance-lifecycle)) live only for the duration of the user's login session and are reaped after 30 min of inactivity. Long-lived session machinery that survives reboots remains a v2 concern; the Rust crate `cloud-automation-core` covers that use case for production integrations.
+- No multi-tab automation inside a single instance. v1 binds one open page per instance; spawn a second instance against a different profile if you need parallelism.
+- No video recording. Use `ah desktop` or the per-service automations when recording is required.
+- No OCR or screenshot diffing. Screenshots are produced verbatim.
+- No cross-executor dispatch. v1 runs on the local machine only; `--executor`/`--os` flags are reserved for future expansion to keep the surface aligned with `ah desktop`.
+- No headless browser fingerprint hardening beyond what Electron already provides. Sites that detect Electron-as-host on top of the existing protections are out of scope; users should fall back to the per-site automations in this folder.
+
+### Why Electron, not standalone Playwright
+
+This is the same constraint that governs the rest of this spec folder — see [README › Why Electron](README.md#why-electron-not-standalone-playwrightchromium). Standalone Playwright/Chromium is reliably detected and blocked by Cloudflare Turnstile and the bot-detection used by Claude, ChatGPT, Gemini, and Grok. Electron embeds a stock Chromium engine, presents as a regular desktop application, and does not trip `navigator.webdriver` heuristics. `ah browser` therefore runs Playwright **inside** an Electron host process spawned by the CLI, not as a standalone Playwright client.
+
+Concretely, the CLI spawns the same Electron binary that powers `ah ask`. The Electron host registers a small set of JSON-RPC methods (extending the existing `automation-rpc.ts` surface) that:
+
+- Open a Playwright `BrowserContext` against the profile's `<profile>/browsers/chromium` directory using `session.fromPath(...)`-backed `BrowserWindow`s (see [README › Electron Profile Model](README.md#electron-profile-model)).
+- Inject the `browser` global into a sandboxed script context, evaluate the user's TypeScript/JavaScript code, and stream artifacts back over the RPC channel.
+- Close the context and exit when the script returns or throws.
+
+### Instance Lifecycle
+
+`ah browser` manages **instances** — long-lived Electron child processes, each bound to one Agent Browser Profile. The default-resolution algorithm (process-tree ancestor walk → env var → unique-alive fallback → auto-create), the `attach` handoff, the `AH_BROWSER_INSTANCE` env var, the `--start-shell` flow, the 30-minute idle reaper, and the on-disk discovery format are defined once in [Automation-Session-Lifecycle](../Automation-Session-Lifecycle.md). `ah browser` is a direct consumer of that mechanism with the following bindings:
+
+| Aspect             | Binding for `ah browser`                                                                                                                                                                                                                                                                           |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Entity noun        | **instance**                                                                                                                                                                                                                                                                                       |
+| Targeting flag     | `--instance ID\|NAME`                                                                                                                                                                                                                                                                              |
+| Fresh-spawn flag   | `--new`                                                                                                                                                                                                                                                                                            |
+| Env var            | `AH_BROWSER_INSTANCE`                                                                                                                                                                                                                                                                              |
+| Discovery dir      | `<runtime-dir>/agent-harbor/browser-entities/`                                                                                                                                                                                                                                                     |
+| Concurrency rule   | **One alive instance per profile.** Chromium does not allow two processes to share a user-data-dir, so the `--new` path acquires `<profile-root>/.ah-browser.lock`. A second `--new` for the same profile fails with `EX_TEMPFAIL` (exit 75); a `--new` for a different profile runs concurrently. |
+| Cost-to-create     | A few seconds of Electron startup.                                                                                                                                                                                                                                                                 |
+| Cost-to-keep-alive | 200–400 MiB per Chromium tab.                                                                                                                                                                                                                                                                      |
+| Idle default       | 30 min (aggressive on purpose; instances are cheap to recreate).                                                                                                                                                                                                                                   |
+
+Compared to `ah desktop` sessions, browser instances are cheap to recreate and memory-hungry to retain, so the default reaper aggressively garbage-collects untouched instances. Long agent runs override with `--idle-timeout 0` at `instance new` time.
+
+The remainder of this section describes only the browser-specific surface; see the shared spec for everything else (resolution order, `attach` semantics, `--start-shell`, etc.).
+
+### Subcommands
+
+`ah browser` exposes a small command surface around the instance lifecycle described above. Six **per-page commands** drive an instance: a diagnostic command (`doctor`), an open-ended scripting command (`run-script`), and four convenience wrappers (`screenshot`, `dom`, `eval`, `network`) that are syntactic sugar over `run-script` with a pre-packaged script. One **`instance` sub-group** manages instance lifetime explicitly.
+
+```
+ah browser doctor       [--profile NAME] [--instance ID|NAME] [--new] [--json]
+ah browser run-script   [SCRIPT_PATH] [--profile NAME] [--service SVC]
+                        [--instance ID|NAME] [--new]
+                        [--output-dir DIR] [--headed] [--timeout SECS]
+                        [--json]
+ah browser screenshot   [--profile NAME] [--instance ID|NAME] [--new]
+                        --url URL --output FILE
+                        [--service SVC] [--headed] [--full-page]
+                        [--wait-for SELECTOR] [--timeout SECS]
+ah browser dom          [--profile NAME] [--instance ID|NAME] [--new]
+                        --url URL
+                        [--service SVC] [--accessibility | --html]
+                        [--selector SELECTOR] [--wait-for SELECTOR]
+                        [--timeout SECS] [--output FILE]
+ah browser eval         [--profile NAME] [--instance ID|NAME] [--new]
+                        --url URL --js EXPR
+                        [--service SVC] [--wait-for SELECTOR]
+                        [--timeout SECS] [--json]
+ah browser network      [--profile NAME] [--instance ID|NAME] [--new]
+                        --url URL
+                        [--service SVC] [--filter REGEX] [--include-body]
+                        [--duration SECS] [--timeout SECS]
+                        [--output FILE]
+
+ah browser instance new      --profile NAME [--name NAME] [--idle-timeout SECS]
+                             [--start-shell] [--headed] [--json]
+ah browser instance list     [--profile NAME] [--json]
+ah browser instance info     <ID|NAME> [--json]
+ah browser instance attach   <ID|NAME>
+ah browser instance shell    <ID|NAME>
+ah browser instance kill     <ID|NAME>... | --all
+```
+
+Either `--profile` or `--instance` must resolve to a profile binding; `--service` is treated as a `--profile` shortcut for resolution. The CLI errors out before spawning Electron when neither is available.
+
+#### Common flags
+
+| Flag                                       | Description                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--profile <NAME>`                         | Profile name as resolved by [Agent-Browser-Profiles](../Agent-Browsers/Agent-Browser-Profiles.md). Used when resolving or creating an instance; ignored if `--instance` selects a live instance whose bound profile already matches. Defaults to `default` for `doctor`/`run-script`; effectively required for the convenience subcommands so URLs are unambiguous.                                   |
+| `--service <SVC>`                          | Optional shortcut. Accepted values match the per-service automations in this folder (`claude`, `chatgpt`, `gemini`, `grok`, `codex`, ...). When set, the CLI resolves a profile that owns the canonical host for that service, pre-navigates to its entry URL, and uses the service's preferred wait condition. Fully overridden by an explicit `--url`.                                              |
+| `--instance <ID\|NAME>`                    | Target an existing alive instance. Errors with exit 69 if the instance does not exist or was reaped. Mutually exclusive with `--new`. When neither flag is given, default resolution runs as documented in [Automation-Session-Lifecycle § Default-resolution algorithm](../Automation-Session-Lifecycle.md#default-resolution-algorithm) (env-var → process-tree walk → unique-alive → auto-create). |
+| `--new`                                    | Spawn a fresh instance for this command. Its ID is printed to stderr before the command runs (and is included in `--json` output). The instance survives for the idle window after the command completes. Errors with exit 75 if another alive instance already holds the profile lock. Mutually exclusive with `--instance`.                                                                         |
+| `--headed`                                 | Show the Electron window. Default is hidden (`show: false`, matching the rest of the spec folder). When passed alongside `--instance` for an already-headless instance, the CLI errors — the window-visibility decision is made at spawn time.                                                                                                                                                        |
+| `--timeout <SECS>`                         | Per-command wall-clock timeout. Default 60 s; minimum 5 s. Exceeding it terminates the RPC call but does **not** tear down the instance — only the command fails (exit 124); the instance remains alive and serves subsequent calls.                                                                                                                                                                  |
+| `--json`                                   | Emit a machine-readable JSON report on stdout instead of human-readable text. Errors are still printed to stderr. See [Output Schema](#output-schema).                                                                                                                                                                                                                                                |
+| `--output-dir <DIR>` (run-script only)     | Directory the script's artifacts are written into. Created if missing. Defaults to a fresh temp directory whose path is printed at the end of the run.                                                                                                                                                                                                                                                |
+| `--output <FILE>` (screenshot/dom/network) | Destination file. Required for `screenshot`, optional for `dom` and `network`.                                                                                                                                                                                                                                                                                                                        |
+
+#### `ah browser doctor`
+
+A read-only health check. It must succeed before any other subcommand is expected to work and should be wired into [`ah health`](../CLI.md#ah-health) as a contributor.
+
+Checks performed:
+
+1. The Electron binary that backs browser automation can be located and launched.
+2. The named profile exists, has a valid `metadata.json`, and its `browsers/chromium` directory is readable.
+3. A short canary navigation (`about:blank` → `data:text/html,...`) succeeds inside the profile-bound context within the timeout.
+4. The expected service entry URL is reachable, if `--service` was supplied (one HEAD request from inside the page context, no DOM assertions).
+
+Exit codes:
+
+- `0` — all checks pass.
+- `2` — one or more checks failed (details on stderr or in the JSON report).
+- `124` — overall timeout exceeded.
+
+#### `ah browser run-script`
+
+Runs a user-supplied JavaScript or TypeScript file (or stdin when `SCRIPT_PATH` is omitted) inside the Electron host with the `browser` global injected. Exit code is `0` when the script returns, `1` for uncaught errors inside the script, and `124` on timeout.
+
+```bash
+# From a file
+ah browser run-script ./script.ts --profile claude --service claude
+
+# From stdin
+echo 'const tree = await browser.dom({ accessibility: true }); console.log(JSON.stringify(tree));' \
+  | ah browser run-script --profile claude --service claude --json
+```
+
+Script execution follows the same lifecycle as [`ah desktop run-script`](../Computer-Use/Computer-Use.md#cli-interface):
+
+1. The CLI generates a small wrapper that imports the host-side Playwright `Page` proxy and binds it to the `browser` global. The wrapper is prepended to the user's script.
+2. The combined script is sent to the Electron host over RPC, evaluated, and its return value plus emitted artifacts are streamed back.
+3. The CLI writes artifacts under `--output-dir` and prints a manifest.
+
+The script does **not** run in the user's Node.js — it runs inside the Electron host, sharing the renderer's event loop with the page itself. Long-running synchronous code in the user script blocks the page, so scripts must `await`.
+
+#### `ah browser screenshot`
+
+Navigates the profile to `--url`, optionally waits for `--wait-for`, takes a PNG screenshot, and writes it to `--output`. With `--full-page`, captures the entire scroll-extent rather than just the viewport.
+
+#### `ah browser dom`
+
+Dumps the DOM of `--url`. The two output flavors are mutually exclusive:
+
+- `--accessibility` (default): the accessibility tree from `page.accessibility.snapshot()`. Mirrors the contract `ah desktop` exposes for native GUIs and is the recommended flavor for agent consumption (token-efficient, role-based).
+- `--html`: the rendered outer HTML. Pass `--selector` to scope it to a sub-tree. Useful for one-off scraping where the accessibility tree is incomplete.
+
+#### `ah browser eval`
+
+Runs a single JavaScript expression in the page context and prints the result. The expression must be either an arbitrary expression or an `async () => ...` arrow function — the CLI auto-wraps a bare expression in `(async () => (<expr>))()`. With `--json`, the result is JSON-stringified (and the CLI errors if it is not JSON-serializable); without `--json`, the result is `String(value)` for primitives and a compact JSON form for objects.
+
+```bash
+ah browser eval --profile claude --service claude \
+  --url 'https://claude.ai/settings/usage' \
+  --js 'document.querySelector("[data-testid=usage-bar]").textContent' \
+  --json
+```
+
+#### `ah browser network`
+
+Navigates to `--url` and records HTTP traffic for `--duration` seconds (default 10, max 120) into a HAR-flavored JSON file. With `--filter REGEX`, only requests whose URL matches are kept. `--include-body` records request and response bodies as base64 (capped at 1 MiB per entry; oversized bodies are truncated and flagged). The output is a single JSON document; for very large captures, agent consumers should prefer scripting `run-script` with `browser.network()` instead.
+
+#### `ah browser instance`
+
+Explicit lifetime management for browser instances. The semantics of `new`, `list`, `info`, `attach`, `shell`, and `kill` — including stdout contracts, env-var integration, the `--start-shell` flow, and stale-entry reaping — are inherited verbatim from [Automation-Session-Lifecycle § Lifecycle subcommands](../Automation-Session-Lifecycle.md#vocabulary-across-commands). The browser-specific bits are:
+
+- `instance new` requires `--profile <NAME>` (the instance is profile-bound for its lifetime). `--headed` toggles the Electron window visibility at spawn time and cannot be changed later.
+- `instance info` adds browser-specific fields to the JSON record: `current_url`, `loaded_state`, and `cookies_count`. The base record format is defined in the shared spec.
+- `instance kill` is symmetric with `rm -f`: already-reaped IDs return exit 0 with a warning. `--all` is required to kill everything at once.
+
+Examples:
+
+```bash
+# Create + capture ID into the shell session env var (no AH_BROWSER_INSTANCE set yet)
+export AH_BROWSER_INSTANCE=$(ah browser instance new --profile claude)
+ah browser screenshot --url https://claude.ai/settings/usage --output usage.png
+ah browser eval --js 'document.title' --json
+
+# Or jump into a dedicated subshell with the env var pre-set
+ah browser instance new --profile claude --name claude-usage --start-shell
+# (subshell): Active ah browser instance: claude-usage (profile: claude, idle: 30m)
+# (subshell): exit
+
+# Hand the instance off to a second terminal
+# terminal A:  ah browser instance new --profile claude --name nightly
+# terminal B:  ah browser instance attach nightly
+#              ah browser screenshot --url ...   # implicit target is now nightly
+
+# Inspect / list / kill — same shape as the shared spec
+ah browser instance info claude-usage --json
+ah browser instance list --json
+ah browser instance kill claude-usage
+ah browser instance kill --all
+```
+
+### The injected `browser` global (for `run-script`)
+
+The `browser` global is the only API surface available to user scripts in v1. It is a thin, deliberately small wrapper over Playwright's `Page` plus a few convenience methods. It is **not** the full Playwright API — extending it goes through this spec, not the implementation.
+
+```ts
+declare const browser: {
+  /** Navigate the underlying page; resolves once `waitUntil` fires. */
+  goto(url: string, opts?: GotoOptions): Promise<NavigationResult>;
+
+  /** Accessibility snapshot or rendered HTML, scoped to the current page or a selector. */
+  dom(opts?: DomOptions): Promise<AccessibilityNode | string>;
+
+  /** PNG screenshot. The returned `path` is relative to `--output-dir`. */
+  screenshot(name: string, opts?: ScreenshotOptions): Promise<{ path: string }>;
+
+  /** Evaluate in the page context. Identical to `page.evaluate()`. */
+  evaluate<T = unknown>(
+    jsExprOrFn: string | ((...args: unknown[]) => T),
+    ...args: unknown[]
+  ): Promise<T>;
+
+  /** `fetch` from the page context, so cookies and same-origin policy match the loaded page. */
+  fetch(
+    url: string,
+    init?: RequestInit,
+  ): Promise<{ status: number; headers: Record<string, string>; body: string }>;
+
+  /** Snapshot of network activity since the last `clearNetwork()` (or page load). */
+  network(): Promise<NetworkEntry[]>;
+  clearNetwork(): void;
+
+  /** Convenience helpers. */
+  click(selector: string, opts?: { timeout?: number }): Promise<void>;
+  type(selector: string, text: string, opts?: { delay?: number; timeout?: number }): Promise<void>;
+  waitFor(
+    selector: string,
+    opts?: { timeout?: number; state?: 'attached' | 'visible' | 'hidden' },
+  ): Promise<void>;
+
+  /** Read-only cookie listing for the current profile. */
+  cookies(domain?: string): Promise<Cookie[]>;
+
+  /** Stamp a structured artifact onto the run's manifest. Bodies are written to `--output-dir`. */
+  artifact(name: string, body: string | Buffer, mimeType?: string): Promise<{ path: string }>;
+
+  /** Profile metadata (read from `metadata.json`). */
+  readonly profile: { name: string; root: string };
+
+  /** Best-effort explicit teardown. The host always tears down on script return. */
+  dispose(): Promise<void>;
+};
+```
+
+Type aliases:
+
+```ts
+type GotoOptions = { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle'; timeout?: number };
+type DomOptions = { accessibility?: boolean; html?: boolean; selector?: string };
+type ScreenshotOptions = {
+  fullPage?: boolean;
+  selector?: string;
+  type?: 'png' | 'jpeg';
+  quality?: number;
+};
+
+interface AccessibilityNode {
+  role: string;
+  name?: string;
+  value?: string;
+  description?: string;
+  children?: AccessibilityNode[] /* …mirrors Playwright's snapshot */;
+}
+interface NetworkEntry {
+  url: string;
+  method: string;
+  status?: number;
+  requestHeaders: Record<string, string>;
+  responseHeaders?: Record<string, string>;
+  timing: { startedMs: number; durationMs: number };
+  bodyPath?: string;
+}
+interface Cookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires?: number;
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite: 'Strict' | 'Lax' | 'None' | 'Unspecified';
+}
+```
+
+Error semantics:
+
+- All `browser.*` methods reject with `Error` whose `code` field is one of `TIMEOUT`, `NAVIGATION_FAILED`, `SELECTOR_NOT_FOUND`, `EVAL_ERROR`, `PROFILE_NOT_READY`, `INTERNAL`. The original Playwright error message is preserved on `.cause`.
+- Page-level events that are useful for debugging — `console`, `pageerror`, `dialog`, `permissionrequest` — are tee'd into the run's manifest under `events[]` regardless of whether the script subscribes to them.
+
+### Profile resolution semantics
+
+The CLI resolves `--profile NAME` exactly as documented in [Agent-Browser-Profiles › Profile Naming and Resolution](../Agent-Browsers/Agent-Browser-Profiles.md#profile-naming-and-resolution):
+
+1. `AGENT_BROWSER_PROFILES_DIR` if set, otherwise the OS-standard base directory.
+2. `<base>/<name>/metadata.json` must exist and parse as schema v1.
+3. The Electron host receives an absolute `userDataDir` of `<base>/<name>/browsers/chromium`; the directory is created on first use to match `ah browser-profiles login`.
+
+When `--service` is set without `--profile`, the CLI picks the first profile whose `metadata.json#sites` contains the canonical host for that service. If multiple profiles match, the CLI errors and lists the candidates — mirroring [Agent-Browser-Profiles › Motivation](../Agent-Browsers/Agent-Browser-Profiles.md#motivation).
+
+Concurrency is governed by [Automation-Session-Lifecycle § Concurrency, locking, and stale cleanup](../Automation-Session-Lifecycle.md#concurrency-locking-and-stale-cleanup): the `.ah-browser.lock` is held by the _instance_, not by a single CLI invocation, so sequential commands targeting the same instance compose freely, but two distinct instances for the same profile are rejected.
+
+### Output schema
+
+All subcommands accept `--json` and produce the same envelope:
+
+```json
+{
+  "command": "run-script",
+  "profile": "claude",
+  "service": "claude",
+  "instance_id": "b-7k2",
+  "instance_created": true,
+  "status": "ok",
+  "exit_code": 0,
+  "started_at": "2026-06-01T10:11:12Z",
+  "finished_at": "2026-06-01T10:11:18Z",
+  "wall_ms": 6042,
+  "result": {
+    /* subcommand-specific payload */
+  },
+  "artifacts": [
+    { "name": "screenshot-1", "path": "screenshot-1.png", "mime": "image/png", "bytes": 124356 }
+  ],
+  "events": [
+    { "type": "console", "level": "log", "text": "…", "ts_ms": 412 },
+    { "type": "pageerror", "text": "…", "ts_ms": 528 }
+  ],
+  "warnings": []
+}
+```
+
+`result.payload` is subcommand-specific:
+
+- `doctor` → `{ "checks": [{ "name": "electron", "status": "ok", "details": "…" }, …] }`.
+- `run-script` → the JSON-serialized return value of the user script, or `null` if the script did not return a value.
+- `screenshot` → `{ "path": "<output>", "width": …, "height": …, "full_page": bool }`.
+- `dom` → `{ "kind": "accessibility" | "html", "path": "<output|null>", "bytes": … }`.
+- `eval` → `{ "value": <serialized>, "kind": "json" | "string" }`.
+- `network` → `{ "entries": NetworkEntry[], "duration_ms": …, "truncated": bool }`.
+
+The `artifacts[]` paths are relative to `--output-dir` (`run-script`) or to the CWD (other subcommands). The CLI never overwrites an existing file when the user supplied `--output` without `--force`. `instance_created` is `true` when this invocation spawned the instance (whether via `--new` or implicit creation), `false` when it reused an existing one. For `instance new`, the envelope's `result.payload` mirrors the record returned by `instance info`.
+
+### Sandboxing and safety
+
+The injected `browser` global runs in the Electron renderer alongside the page. The user script does **not** get direct Node.js access; it cannot `require('fs')`, spawn processes, or escape to the host. Side effects flow only through the `browser.*` methods. This matches [Computer-Use › Capability Discovery](../Computer-Use/Computer-Use.md#capability-discovery) for `ah desktop`.
+
+The Electron host enforces a per-invocation maximum:
+
+- Up to **5 MiB** total artifact output (configurable later; v1 hard-caps).
+- Up to **256 MiB** memory; the host SIGTERMs itself on OOM and the CLI exits with status 137.
+- A single open page; v1 does not allow multi-tab automation. Use the per-service automations when more is needed.
+
+### Integration with the rest of the platform
+
+- **Credentials Management.** The usage-limit collector described in [Credentials-Management › Known Gaps](../Credentials-Management.md#known-gaps) calls `ah browser run-script` (or its in-process equivalent through the same Electron RPC) to read the per-service usage page and persist the result into `HealthTelemetry::rate_limits`. The collector ships its own scripts under `electron-app/src/main/browser-automation/adapters/<service>/usage.ts`; the `--service` shortcut on `ah browser` maps to those scripts so operators can re-run them by hand.
+- **Health command.** `ah health` calls `ah browser doctor --profile <each>` for every configured profile that has at least one site registered in its metadata. Failures are reported but not fatal — a missing profile does not block other health checks.
+- **Agent skill files.** A future skill file (`Skills/Browser-Automation.md`, parallel to `Skills/Desktop-Automation.md`) will teach agents to prefer `browser.dom({ accessibility: true })` over `screenshot()`, and to scope work to a single page per invocation. The skill file is out of scope for this spec.
+- **Recording.** `ah browser` does not record video in v1. When recording is needed (e.g. capturing a Cloudflare challenge for debugging), use `ah desktop` to grab the screen of the host that ran the `ah browser` invocation, or attach via the CDP screencast surface from [README › User Intervention](README.md#user-intervention--remote-display).
+
+### Open questions (tracked for v2+)
+
+The following are intentionally out of scope for v1 but are listed here so they are not forgotten:
+
+1. **Executor targeting.** `--executor`/`--os`, mirroring `ah desktop`. Needs the same fleet plumbing.
+2. **MCP surface.** A `browser_*` MCP tool family (parallel to `desktop_*`) for agent-driven use, with the same Tier-1/Tier-2/Tier-3 split. The instance ID would be exposed as a session-like parameter so multi-step agent flows reuse the same Chromium.
+3. **Multi-tab automation inside one instance.** v1 binds one open page per instance, which is sufficient for the usage-collector and ad-hoc scraping. Multi-tab requires a `browser.tab(...)` API surface and is left for a later spec.
+4. **Window-length signal for the credentials policy.** Whatever the usage-page scrape returns must be reconciled with the rolling-window length that `SelectionStrategy::Auto` cannot currently infer (see [Credentials-Management › Known Gaps](../Credentials-Management.md#known-gaps)).
+
+Items that touch the shared lifecycle (cross-reboot persistence, co-ownership, profile-pinned resolution) live in [Automation-Session-Lifecycle § Future expansion](../Automation-Session-Lifecycle.md#future-expansion-out-of-scope-here) and apply to both commands.

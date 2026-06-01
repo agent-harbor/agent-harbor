@@ -1,4 +1,4 @@
-<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab -->
+<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab TEMPFAIL -->
 
 ## Computer Use Automation
 
@@ -107,27 +107,51 @@ Both commands:
 
 #### Session Management
 
-Desktop sessions are created on demand and persist until explicitly killed. Multiple sessions can run simultaneously, similar to terminal multiplexer sessions.
+Desktop sessions are long-lived OS-level processes (a nested Wayland compositor on Linux; an `agent-harbor-N` account-bound login on macOS/Windows) that `ah desktop` per-target commands talk to. Multiple sessions can run simultaneously, similar to terminal multiplexer sessions.
+
+The default-resolution algorithm (process-tree ancestor walk → env var → unique-alive fallback → auto-create), the `attach` handoff, the `AH_DESKTOP_SESSION` env var, the `--start-shell` flow, the idle reaper, and the on-disk discovery format are defined once in [Automation-Session-Lifecycle](../Automation-Session-Lifecycle.md). `ah desktop` is a direct consumer of that mechanism with the following bindings:
+
+| Aspect             | Binding for `ah desktop`                                                                                                                                                                                                                           |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Entity noun        | **session**                                                                                                                                                                                                                                        |
+| Targeting flag     | `--session ID\|NAME`                                                                                                                                                                                                                               |
+| Fresh-spawn flag   | `--new`                                                                                                                                                                                                                                            |
+| Env var            | `AH_DESKTOP_SESSION`                                                                                                                                                                                                                               |
+| Discovery dir      | `<runtime-dir>/agent-harbor/desktop-entities/`                                                                                                                                                                                                     |
+| Concurrency rule   | Linux: unlimited (one nested Wayland compositor per session). macOS/Windows: capped by the count of pre-provisioned executor accounts (one session per `agent-harbor-N` account); `--new` returns `EX_TEMPFAIL` (75) when all accounts are in use. |
+| Cost-to-create     | 10–60 s (compositor spin-up on Linux, account login on macOS/Windows).                                                                                                                                                                             |
+| Cost-to-keep-alive | Whole desktop session (compositor + driver + any apps the agent launches).                                                                                                                                                                         |
+| Idle default       | **30 min**, matching `ah browser` for consistency. Heavyweight sessions that an agent owns should be created with `--idle-timeout 0` to opt out — see below.                                                                                       |
 
 ```bash
-# Create a new desktop session
-ah desktop session new                          # auto-named, returns session ID
+# Create a session
+ah desktop session new                          # auto-named, returns ID
 ah desktop session new --name "debug-ui"        # named session
+ah desktop session new --idle-timeout 0         # opt out of the reaper (agent-owned use case)
 
-# List active sessions
-ah desktop session list [--json]
-
-# Target a specific session for any command
-ah desktop tree --session debug-ui
-ah desktop click 100 200 --session sess-abc123
+# Drive it
+ah desktop tree    --session debug-ui
+ah desktop click   100 200 --session debug-ui
 ah desktop screenshot --session debug-ui --output screenshot.png
 
-# Make a session the default (so --session can be omitted)
+# Lifecycle (semantics identical to `ah browser instance` — see the shared spec)
+ah desktop session list   [--json]
+ah desktop session info   debug-ui [--json]
 ah desktop session attach debug-ui
+ah desktop session shell  debug-ui
+ah desktop session kill   debug-ui
+ah desktop session kill   --all
 
-# Destroy a session
-ah desktop session kill debug-ui
+# Or capture the ID via the standard stdout contract
+export AH_DESKTOP_SESSION=$(ah desktop session new)
+ah desktop screenshot --output one.png
+ah desktop screenshot --output two.png
+
+# Or jump into a subshell with the env var set
+ah desktop session new --start-shell
 ```
+
+**Idle reaper trade-off.** Desktop sessions are expensive to spawn (10–60 s) and to retain (whole compositor or RDP session), so the 30-min reaper is a meaningful default. Agent-owned sessions should opt out by passing `--idle-timeout 0` to `session new` — and `ah agent start --with-desktop` does this automatically: any session it allocates is created with the reaper disabled because the agent's lifetime is the right bound there. Manual users running long interactive workflows should also pass `--idle-timeout 0` (or extend the window) when 30 min is too short.
 
 **Platform session limits:**
 
@@ -137,7 +161,7 @@ ah desktop session kill debug-ui
 | macOS    | N (account-limited)     | Each session uses a separate `agent-harbor-N` account; N is the number of pre-provisioned accounts     |
 | Windows  | N (account-limited)     | Each session uses a separate `agent-harbor-N` RDP session; N is the number of pre-provisioned accounts |
 
-When `--session` is omitted, commands target the **default session** — the most recently created or attached session. If no sessions exist, a new one is created automatically on first use.
+The remainder of this section describes only the desktop-specific surface; see the [shared spec](../Automation-Session-Lifecycle.md) for resolution order, `attach` semantics, `--start-shell`, env-var rules, on-disk discovery format, exit codes, and future expansion items.
 
 #### Executor and OS Targeting
 

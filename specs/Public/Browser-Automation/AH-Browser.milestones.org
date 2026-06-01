@@ -1,0 +1,357 @@
+#+TITLE: ah browser & Usage Telemetry Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Run M0 — inventory existing browser profiles, run canary checks, complete interactive logins for any failing (profile, service) pairs.
+  :last_updated: 2026-06-01
+  :current_milestone: M0
+  :executive_summary: Planning. M0 (profile health audit, user-assisted) next; M1-M6 deliver ah browser v1, desktop session alignment, and usage-limit telemetry.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build the ah browser profile-bound scripting CLI; extract a shared automation-session lifecycle that ah desktop also adopts; ship usage-limit adapters that feed HealthTelemetry::rate_limits so SelectionStrategy::Auto consumes real provider data.
+  :related_specs: [[file:Browser-Command.md][Browser-Command.md]], [[file:../Automation-Session-Lifecycle.md][Automation-Session-Lifecycle.md]], [[file:../Computer-Use/Computer-Use.md][Computer-Use.md]], [[file:../Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]], [[file:../Credentials-Management.md][Credentials-Management.md]]
+  :END:
+
+  This initiative builds out three connected pieces of platform infrastructure:
+
+  1. =ah browser= — a new top-level CLI for profile-bound, scripted browser
+     automation. It is the browser-side counterpart to =ah desktop= and the
+     general-purpose surface beneath the per-service automations under
+     =Browser-Automation/= (Codex, Claude, ChatGPT, Gemini, Grok).
+  2. =Automation-Session-Lifecycle= — the parent-PID-walk default resolution,
+     =attach= handoff, env-var contract, =--start-shell= flow, idle reaper,
+     and on-disk discovery format. Shared by =ah browser= and =ah desktop=
+     so the two commands behave identically in everything except vocabulary
+     and platform-specific concurrency rules.
+  3. Usage-limit collector — per-service Playwright adapters that scrape the
+     authenticated provider usage pages (Claude =/settings/usage=, Gemini
+     =v1internal:retrieveUserQuota=, etc.) and populate
+     =HealthTelemetry::rate_limits=. This is the blocker for activating
+     =SelectionStrategy::Auto= against real provider telemetry, per the
+     Known Gaps section of Credentials-Management.md.
+
+  M0 is ordered first because every later milestone consumes the user's
+  browser profiles. Validating each profile reaches authenticated state for
+  its declared services — and interactively re-logging in where needed —
+  must happen up front so the rest of the work has a stable foundation.
+
+* Milestones
+
+** M0: Profile Health Audit (user-assisted)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   Validate that each registered browser profile reaches an authenticated
+   state for every service listed in its =metadata.json#sites=. Where a
+   profile is missing or its session has expired, surface the browser
+   viewport via =ah browser-profiles login= so the human operator can
+   complete the login interactively. Establish a baseline document
+   recording which (profile, service) pairs are known-good — later
+   milestones rely on this baseline.
+
+   No new Rust code is required for M0; the work uses the existing
+   =ah browser-profiles= surface plus a small audit script.
+
+*** Deliverables
+    - [ ] Inventory profiles via =ah browser-profiles list --json= and capture the snapshot.
+    - [ ] For each (profile, service) pair, run a canary check that loads the service's authenticated landing URL and looks for a known signed-in DOM marker.
+    - [ ] Interactively run =ah browser-profiles login= for any failing pair; complete the login in the surfaced viewport.
+    - [ ] Add =just check-browser-profiles= that re-runs the canary audit on demand and prints a per-pair table (PASS/FAIL/MISSING).
+    - [ ] Commit a =docs/contributors/Browser-Profile-Baseline.md= recording the known-good (profile, service) matrix and the date it was last verified.
+
+*** Verification
+    - test_name: just check-browser-profiles
+      description: Runs the canary audit across all profiles and exits non-zero when any (profile, service) pair fails the signed-in check.
+      status: pending
+
+    - test_name: e2e_browser_doctor_passes_for_each_profile
+      description: Once ah browser doctor exists (M2), this end-to-end test runs doctor against every profile in the baseline and asserts all checks pass.
+      status: pending
+
+** M1: Automation Session Lifecycle crate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Implement the lifecycle mechanism described in
+   =Automation-Session-Lifecycle.md= as a standalone crate that both
+   =ah browser= and =ah desktop= depend on. No CLI surface yet — this
+   milestone is foundational plumbing.
+
+   The crate owns the process-tree ancestor walk, the on-disk registry
+   format, the advisory lock convention, the idle reaper, the env-var
+   contract, and the =attach= handoff. It does not know about Electron,
+   Wayland, or any specific entity kind — those bindings come in M2 and
+   M4.
+
+*** Deliverables
+    - [ ] New crate =crates/ah-automation-sessions/= with the lifecycle primitives.
+    - [ ] Process-tree ancestor walk with =(pid, start_time)= disambiguation on Linux (=/proc/<pid>/stat=), macOS (=sysctl KERN_PROC_PID=), and Windows (=GetProcessTimes=).
+    - [ ] On-disk registry: atomic JSON write, schema_version: 1, per-kind subdirectory under the OS runtime dir.
+    - [ ] In-process idle reaper with configurable timeout per entity.
+    - [ ] =attach= API that replaces =owner_pid= + =owner_start_time= and rewrites the registration file atomically.
+    - [ ] Stale-entry GC: any =list= or =new= invocation reaps registrations whose PID is dead or whose start_time mismatches.
+
+*** Verification
+    - test_name: test_ancestor_walk_resolves_owned_session
+      description: Builds a synthetic process tree and verifies the resolver picks the nearest-ancestor-owned entity.
+      status: pending
+
+    - test_name: test_idle_reaper_unregisters_on_timeout
+      description: Spawns a registered entity with idle_timeout=1s; verifies the registration file is removed after the timeout elapses.
+      status: pending
+
+    - test_name: test_attach_replaces_owner_pid_atomically
+      description: Verifies attach updates owner_pid and owner_pid_start_time on disk; concurrent attaches resolve to a single winner.
+      status: pending
+
+    - test_name: test_pid_reuse_disambiguated_by_start_time
+      description: Simulates PID reuse and verifies a stale entity is not matched after its original owner PID was replaced by a new process with a different start_time.
+      status: pending
+
+    - test_name: test_stale_registration_files_garbage_collected
+      description: Plants a registration file whose PID is dead; verifies the next list() call removes it.
+      status: pending
+
+** M2: ah browser instance lifecycle + doctor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Wire =ah browser= as a top-level command. Implement the =instance=
+   sub-group (=new=, =list=, =info=, =attach=, =shell=, =kill=), the
+   stdout contract (bare ID for =new= without =--json=), the
+   =--start-shell= flow, and the =doctor= per-target command. Add the
+   Electron-side RPC plumbing that spawns a Chromium =BrowserContext=
+   against =<profile>/browsers/chromium= via =session.fromPath()=.
+
+   At the end of M2, the user can manage browser instances and run the
+   health check, but cannot yet drive pages with arbitrary scripts —
+   that lands in M3.
+
+*** Deliverables
+    - [ ] =ah browser= top-level command registered in =crates/ah-cli=.
+    - [ ] =instance new/list/info/attach/shell/kill= implemented against the M1 crate.
+    - [ ] Electron RPC method =sessionOpen(profile, options) -> instance_id= added to =electron-app/src/main/browser-automation/automation-rpc.ts=.
+    - [ ] One-instance-per-profile lock at =<profile-root>/.ah-browser.lock= integrated with M1's lock convention.
+    - [ ] =--start-shell= spawns =$SHELL -i= with =AH_BROWSER_INSTANCE= exported and prints the banner.
+    - [ ] =ah browser doctor= performs the four checks listed in =Browser-Command.md#ah-browser-doctor=.
+    - [ ] =ah health= calls =ah browser doctor --profile <each>= for every profile with at least one site in metadata.
+
+*** Verification
+    - test_name: e2e_browser_instance_lifecycle
+      description: End-to-end run of new -> list -> info -> kill, verifying registration file appears and disappears.
+      status: pending
+
+    - test_name: e2e_browser_concurrent_profile_lock_rejected
+      description: Two concurrent new invocations against the same profile; one wins, the second exits 75 with the existing ID printed.
+      status: pending
+
+    - test_name: e2e_browser_instance_start_shell_env_var
+      description: --start-shell launches a subshell with AH_BROWSER_INSTANCE set; running ah browser doctor inside the subshell targets the spawned instance.
+      status: pending
+
+    - test_name: e2e_browser_doctor_passes_for_each_profile
+      description: Runs doctor against every baselined profile; all four checks pass.
+      status: pending
+
+    - test_name: e2e_browser_instance_attach_handoff
+      description: Shell A creates an instance, shell B attaches by ID, subsequent commands in shell B resolve to the instance via the process-tree walk.
+      status: pending
+
+** M3: ah browser run-script + convenience subcommands
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+   Implement =ah browser run-script= and the four convenience subcommands
+   (=screenshot=, =dom=, =eval=, =network=). The convenience commands
+   are syntactic sugar over =run-script= with pre-packaged scripts.
+
+   The injected =browser= global API (=goto=, =dom=, =screenshot=,
+   =evaluate=, =fetch=, =network=, =click=, =type=, =waitFor=,
+   =cookies=, =artifact=, =dispose=) lives in Electron-side TypeScript
+   and is exposed to user scripts through a sandboxed evaluation context.
+   The Rust side handles wrapper generation, script transport over RPC,
+   artifact manifest collection, and output-envelope assembly.
+
+*** Deliverables
+    - [ ] Electron RPC method =sessionEvalScript(instance_id, wrapper + user_script, options) -> { result, artifacts[], events[] }=.
+    - [ ] =browser= global TypeScript implementation with all 12 surface methods and the error-code mapping (TIMEOUT / NAVIGATION_FAILED / SELECTOR_NOT_FOUND / EVAL_ERROR / PROFILE_NOT_READY / INTERNAL).
+    - [ ] Page-event tee'ing into =events[]= for =console=, =pageerror=, =dialog=, =permissionrequest=.
+    - [ ] Artifact manifest collection and =--output-dir= materialization.
+    - [ ] =run-script= reads SCRIPT_PATH or stdin, generates the wrapper prologue, dispatches to Electron, writes artifacts.
+    - [ ] =screenshot=, =dom=, =eval=, =network= packaged scripts emitting their respective payloads under =result=.
+    - [ ] Sandbox limits enforced by the host: 5 MiB artifact cap, 256 MiB memory cap, single open page.
+
+*** Verification
+    - test_name: e2e_browser_run_script_inline_returns_value
+      description: Runs an inline script via stdin that returns a JSON-serializable value; verifies the envelope's result.payload matches.
+      status: pending
+
+    - test_name: e2e_browser_run_script_artifact_manifest
+      description: Script writes two artifacts via browser.artifact() and one screenshot; verifies all three appear in --output-dir and in the envelope's artifacts[] with correct mime types.
+      status: pending
+
+    - test_name: e2e_browser_run_script_console_events_teed
+      description: Script triggers a console.warn() and a pageerror; verifies both appear in envelope.events[] in order.
+      status: pending
+
+    - test_name: e2e_browser_screenshot_full_page
+      description: Convenience screenshot command with --full-page captures beyond viewport bounds.
+      status: pending
+
+    - test_name: e2e_browser_dom_accessibility_snapshot
+      description: dom --accessibility returns a non-empty accessibility tree with role and name fields for known landmarks.
+      status: pending
+
+    - test_name: e2e_browser_eval_returns_serialised_value
+      description: eval --js returns a JSON-serializable value; --json envelope wraps it correctly.
+      status: pending
+
+    - test_name: e2e_browser_network_capture_with_filter
+      description: network --filter REGEX captures only matching requests for the configured duration.
+      status: pending
+
+    - test_name: e2e_browser_run_script_artifact_cap_enforced
+      description: A script attempting to write > 5 MiB total artifact bytes is terminated with a typed error.
+      status: pending
+
+** M4: ah desktop migration to shared lifecycle
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Migrate =ah desktop= session management to the M1 crate. Add =info=,
+   =shell=, =attach= subcommands for parity with =ah browser instance=,
+   and wire in the idle reaper with a 30-min default. Plumb
+   =--idle-timeout 0= as the default for sessions created by
+   =ah agent start --with-desktop= so agent-owned sessions are never
+   reaped under the agent's feet.
+
+   Independent of the browser milestones (M2/M3) — touches different
+   code paths.
+
+*** Deliverables
+    - [ ] =ah desktop session= uses the M1 crate for registration, resolution, locking, and reaping.
+    - [ ] =info=, =shell=, =attach= subcommands added; existing =new=, =list=, =kill= updated to the shared format.
+    - [ ] =AH_DESKTOP_SESSION= env var honored in the resolution algorithm.
+    - [ ] =--idle-timeout SECS= flag on =session new=, default 1800 seconds.
+    - [ ] =ah agent start --with-desktop= overrides to =--idle-timeout 0= when allocating a session for the agent.
+    - [ ] =ah desktop= per-target commands (=tree=, =click=, =screenshot=, etc.) updated to use the shared resolution algorithm.
+
+*** Verification
+    - test_name: e2e_desktop_session_attach_handoff
+      description: Shell A creates a desktop session, shell B attaches by ID, subsequent commands in shell B resolve via the process-tree walk.
+      status: pending
+
+    - test_name: e2e_desktop_session_idle_reaped_at_default
+      description: Session created with default timeout is reaped after 30 min of inactivity; registration file is removed; subsequent --session ID fails with EX_UNAVAILABLE.
+      status: pending
+
+    - test_name: e2e_desktop_session_agent_owned_not_reaped
+      description: ah agent start --with-desktop allocates a session; verifies the session's idle_timeout_seconds is 0 in its registration file.
+      status: pending
+
+    - test_name: e2e_desktop_session_ancestor_walk_resolves
+      description: Sequential ah desktop commands from the same shell after a session new all resolve to that session without --session flags.
+      status: pending
+
+** M5: Usage-limit adapters (Claude, Gemini)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   Implement per-service Playwright adapters that scrape provider usage
+   pages. Land Claude and Gemini first (they are the highest-priority
+   targets per the Credentials-Management Known Gaps section); ChatGPT
+   and Grok follow once an automation path is identified for them.
+
+   Each adapter lives under
+   =electron-app/src/main/browser-automation/adapters/<service>/usage.ts=
+   and follows the existing =ChatServiceAdapter= base class pattern used
+   by =ah ask=. The =--service= shortcut on =ah browser run-script= maps
+   to these scripts so operators can re-run them by hand for debugging.
+
+*** Deliverables
+    - [ ] =getUsageInfo(): Promise<UsageRecord>= added to =ChatServiceAdapter= base class.
+    - [ ] Claude adapter scrapes =/settings/usage=, emits =UsageRecord { messages_used, messages_limit, window_seconds, window_reset_at, model_breakdown }=.
+    - [ ] Gemini adapter scrapes =v1internal:retrieveUserQuota= via authenticated fetch, emits the same shape.
+    - [ ] UsageRecord schema defined in shared TypeScript types and mirrored in =crates/ah-credentials/= as Rust.
+    - [ ] =ah browser run-script --service claude --output-dir /tmp/u path/to/adapter-test.ts= reproduces the scrape end-to-end.
+    - [ ] DOM-drift detection: when expected selectors are missing, the adapter raises a typed error rather than silently returning zeros.
+
+*** Verification
+    - test_name: e2e_usage_claude_adapter_returns_window
+      description: Runs the Claude adapter against an authenticated profile and asserts the returned UsageRecord has messages_used >= 0 and window_seconds > 0.
+      status: pending
+
+    - test_name: e2e_usage_gemini_adapter_returns_window
+      description: Runs the Gemini adapter against an authenticated profile and asserts the returned UsageRecord has messages_used >= 0 and window_seconds > 0.
+      status: pending
+
+    - test_name: e2e_usage_adapter_dom_drift_typed_error
+      description: Mutates the live page to remove the expected selector before the adapter runs; verifies the adapter raises USAGE_DOM_DRIFT, not a silent zero.
+      status: pending
+
+    - test_name: test_usage_record_schema_round_trip
+      description: UsageRecord JSON serialises from TypeScript and deserialises into the Rust struct with no field loss.
+      status: pending
+
+** M6: Wire telemetry into HealthTelemetry; activate SelectionStrategy::Auto
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+   Persist UsageRecord data into =Account::health_telemetry.rate_limits=,
+   add =window_seconds= to =RateLimitInfo=, and have
+   =SelectionStrategy::Auto='s =weekly_pressure= and =new_window_bonus=
+   components consume real values instead of returning 0.0.
+   Schedule periodic refreshes (cron-style) and expose the latest
+   observation via =ah credentials verify=.
+
+   At the end of M6, =--accounts-strategy auto= produces meaningful
+   selection decisions for at least Claude and Gemini, closing the Known
+   Gaps entry that has been blocking real-world Auto activation.
+
+*** Deliverables
+    - [ ] =RateLimitInfo= gains =window_seconds: Option<u32>= and =observed_at: DateTime<Utc>= fields.
+    - [ ] Background usage-refresher: a small worker that runs the M5 adapters on a schedule per account (default every 30 min), gated behind a config flag so users opt in.
+    - [ ] =ah credentials verify --json= surfaces the latest observation alongside existing telemetry.
+    - [ ] =score_account()= consumes =window_seconds= for =weekly_pressure_score= and =new_window_bonus_score=; the existing telemetry-optional fallback is preserved when =window_seconds= is None.
+    - [ ] =SelectionStrategy::Auto= becomes the default for at least one entry point (likely =ah review codebase=) once the policy is observed to behave well in practice.
+
+*** Verification
+    - test_name: test_rate_limit_info_window_seconds_serde
+      description: RateLimitInfo with and without window_seconds round-trips through serde without breaking older accounts.toml.
+      status: pending
+
+    - test_name: test_select_via_policy_consumes_window_pressure
+      description: Two candidate accounts with different window_seconds + remaining-quota; verifies the higher-pressure account scores lower and is deprioritised.
+      status: pending
+
+    - test_name: e2e_credentials_verify_shows_latest_usage
+      description: After the refresher writes an observation, ah credentials verify --json includes window_seconds, messages_used, messages_limit, and observed_at for the relevant accounts.
+      status: pending
+
+    - test_name: e2e_review_codebase_default_strategy_auto
+      description: ah review codebase with no --accounts-strategy flag and Auto-as-default produces a multi-account fan-out that respects observed window pressure.
+      status: pending
+
+* References
+
+  - [[file:Browser-Command.md][Browser-Command.md]] — ah browser command spec (six subcommands + instance lifecycle binding).
+  - [[file:../Automation-Session-Lifecycle.md][Automation-Session-Lifecycle.md]] — shared lifecycle mechanism for ah browser and ah desktop.
+  - [[file:../Computer-Use/Computer-Use.md][Computer-Use.md]] — ah desktop spec; M4 updates its session management.
+  - [[file:../Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]] — profile naming, layout, and metadata schema.
+  - [[file:../Credentials-Management.md][Credentials-Management.md]] — SelectionStrategy::Auto policy and the Known Gaps that M5/M6 close.

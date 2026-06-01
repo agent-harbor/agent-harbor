@@ -8,6 +8,7 @@ Browser automation serves as the foundation for cloud agent support, enabling se
 
 - `<site>.md` — High‑level behavior of the automation (e.g., `Codex.md`).
 - `<site>-Testing.md` — Testing strategy and edge cases for the automation.
+- [`Browser-Command.md`](Browser-Command.md) — `ah browser`, the general-purpose, profile-bound browser scripting CLI (counterpart of `ah desktop`).
 
 ### Common Principles
 
