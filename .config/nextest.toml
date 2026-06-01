@@ -97,6 +97,14 @@ snapshot-indicator-heavy = { max-threads = 1 }
 # Manual remote smoke tests launch real REST/mock servers and set their own
 # 90-second orchestration timeout; nextest must not terminate them first.
 manual-remote-smoke = { max-threads = 1 }
+# ah-tui fuzz + soak tests render the full terminal UI under proptest, each
+# allocating a ~3.76 GB RSS working set (observed during the M33 measurement
+# pass against the ah-test-runner Tart Ubuntu guest). Two concurrent fuzz/soak
+# binaries will saturate workstation RAM and trigger the host-starvation guard
+# even when the rest of the suite is otherwise idle. Serialize them so only one
+# rendered-soak run is live at any moment; the suite still parallelizes
+# everything *else* in ah-tui.
+ah-tui-fuzz-soak = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -443,6 +451,9 @@ slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
 # timeouts when PROPTEST_CASES is increased beyond the default (e.g. during
 # QA fuzzing campaigns). Each rendered soak iteration involves full terminal
 # rendering which is significantly slower than pure ViewModel fuzzing.
+# The ah-tui fuzz/soak family is also pinned to the `ah-tui-fuzz-soak`
+# test-group (max-threads = 1) — see the M33 measurement notes; observed RSS
+# peaks at 3.76 GB per process, so two concurrent runs starve a workstation.
 [[profile.default.overrides]]
 filter = '''
 package(ah-tui) & test(/^fuzz_/)
@@ -450,6 +461,35 @@ package(ah-tui) & test(/^fuzz_/)
 | package(agentfs-concurrency-stress-tests)
 '''
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Serialize the proptest-driven ah-tui fuzz + soak binaries so two never
+# overlap. Each rendered-soak / fuzz iteration peaks at ~3.76 GB RSS
+# (observed in M33 against the ah-test-runner Tart Ubuntu guest);
+# concurrent runs starve the host even when the rest of the workspace is
+# otherwise idle. Kept as a separate override block so the slow-timeout
+# above can continue to cover the agentfs-concurrency-stress-tests
+# package, which has its own memory profile and does not need this cap.
+#
+# Filter binds against the binary name rather than the test stem because
+# many proptest cases inside these binaries don't carry a `fuzz_`/`soak_`
+# prefix in their function names (the prefix sits in the binary name).
+# The explicit binary list (rather than a regex) keeps the
+# `agent_session_fuzzy_match` binary out — its name contains "fuzz" but
+# it's a fuzzy-string-match unit test with a normal memory profile.
+filter = '''
+package(ah-tui) & binary(/^(degenerate_state_fuzz_tests|extreme_scale_fuzz_tests|fuzz_viewmodel_tests|interleaved_event_fuzz_tests|settings_and_config_fuzz_tests|rendered_soak_tests)$/)
+'''
+test-group = 'ah-tui-fuzz-soak'
+
+[[profile.single.overrides]]
+# Mirror the default-profile assignment so focused runs (already
+# test-threads=1) still see the same group-membership scheduling
+# information that the host-starvation guard reads.
+filter = '''
+package(ah-tui) & binary(/^(degenerate_state_fuzz_tests|extreme_scale_fuzz_tests|fuzz_viewmodel_tests|interleaved_event_fuzz_tests|settings_and_config_fuzz_tests|rendered_soak_tests)$/)
+'''
+test-group = 'ah-tui-fuzz-soak'
 
 # Override for unified-e2e test_ultimate_e2e: 8-layer integration test with
 # 5s startup wait + up to 180s SSE polling loop + multi-layer assertions.
