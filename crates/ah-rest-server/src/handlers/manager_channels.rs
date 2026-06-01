@@ -24,7 +24,6 @@ use axum::Json;
 use axum::extract::{Path, State};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
 use utoipa::ToSchema;
 
 // =============================================================================
@@ -417,10 +416,18 @@ pub async fn test_channel(
         .map_err(|e| map_store_error(Some(&id), e))?
         .ok_or_else(|| channel_not_found(&id))?;
 
-    // Use the shared startup-built router. Channels added via REST after
-    // the server started won't appear here until restart (hot-swap is
-    // the M3 supervisor's job).
-    let router = Arc::clone(&state.channel_router);
+    // Build a tenant-scoped router on demand from the DB-backed channel
+    // registry so a channel created via the REST API after server
+    // startup is immediately reachable.  The startup-built
+    // `state.channel_router` is a snapshot for the single-bot dispatcher
+    // (M3 supervisor will replace it with a hot-swappable per-tenant
+    // view); using it here would silently route the test message to the
+    // built-in CLI channel for every freshly-created channel.
+    let router = crate::dependencies::build_tenant_channel_router_from_store(
+        state.channel_store.as_ref(),
+        &tenant_ctx,
+    )
+    .await;
 
     let message = ChannelMessage {
         id: MessageId::new(),

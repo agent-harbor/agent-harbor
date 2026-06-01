@@ -325,6 +325,56 @@ pub async fn build_channel_registry_snapshot(store: &dyn ChannelStore) -> Result
     Ok(registry)
 }
 
+/// Build a tenant-scoped [`ChannelRouter`] on demand from the DB-backed
+/// channel registry.
+///
+/// Unlike [`build_initial_channel_router_from_store`] (which is a
+/// startup-time snapshot across all tenants for the single-bot
+/// dispatcher), this helper filters `list_for_supervisor` rows to those
+/// belonging to `tenant_ctx` and decrypts their tokens under the same
+/// tenant's DEK.  Used by per-request handlers (`send_notification`,
+/// `test_channel`) so a channel created via the REST API after server
+/// startup is immediately reachable, and so tenant A's notification
+/// cannot fan out through tenant B's channels.
+///
+/// On any DB error we fall back to a CLI-only router rather than
+/// surfacing the error — this keeps the M1 "test message" UX usable
+/// when the store is transiently unavailable.
+pub async fn build_tenant_channel_router_from_store(
+    store: &dyn ChannelStore,
+    tenant_ctx: &TenantContext,
+) -> Arc<ChannelRouter> {
+    let rows = match store.list_for_supervisor().await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to load DB-backed channel registry for tenant; falling back to CLI-only router"
+            );
+            return Arc::new(ChannelRouter::cli_only());
+        }
+    };
+    let mut registry = ChannelRegistry::default();
+    for row in rows {
+        if row.tenant_id != tenant_ctx.tenant_id().as_str() {
+            continue;
+        }
+        match supervisor_row_to_registration(store, &row).await {
+            Ok(registration) => {
+                registry.channels.insert(row.channel_type.clone(), registration);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    channel_id = %row.id,
+                    error = %err,
+                    "failed to build channel registration for tenant; skipping row"
+                );
+            }
+        }
+    }
+    Arc::new(ChannelRouter::from_registry(&registry))
+}
+
 async fn supervisor_row_to_registration(
     store: &dyn ChannelStore,
     row: &SupervisorChannelRow,

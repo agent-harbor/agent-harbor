@@ -2226,11 +2226,7 @@ async fn test_manager_channels_are_isolated_by_authenticated_tenant() {
         "tenant A should test its own manager channel"
     );
     let test_result: serde_json::Value = tenant_a_test.json().await.expect("channel test json");
-    // The shared channel_router was built before this channel was added,
-    // so the test message lands on the CLI fallback rather than Slack —
-    // we just need to confirm the handler ran successfully without leaking
-    // tenant data.
-    assert!(test_result["success"].is_boolean());
+    assert_eq!(test_result["success"], true);
 
     let tenant_a_delete = request_with_token(
         &client,
