@@ -25,6 +25,8 @@ use std::time::Duration;
 use ah_domain_types::OperatingSystem;
 use serde::{Deserialize, Serialize};
 
+use crate::error::Result;
+
 /// Default Mutagen binary name.
 pub const DEFAULT_MUTAGEN_BINARY: &str = "mutagen";
 
@@ -34,6 +36,47 @@ pub const DEFAULT_MUTAGEN_BINARY: &str = "mutagen";
 /// the alpha (local) side. This is the safest default for development workflows
 /// where local changes should take precedence.
 pub const DEFAULT_SYNC_MODE: &str = "two-way-resolved";
+
+/// Configurable conflict-resolution policy for sync sessions.
+///
+/// The Mutagen sync mode encodes a fixed conflict policy; this enum
+/// provides a layer above that for callers (e.g. M27 leader/followers)
+/// that need to flip the policy without re-reasoning about Mutagen's
+/// own mode taxonomy. Each variant maps to an exact Mutagen sync mode.
+///
+/// | Variant         | Mutagen sync mode      | Behaviour                                                  |
+/// |-----------------|------------------------|------------------------------------------------------------|
+/// | `Manual`        | `two-way-safe`         | Conflicts halt sync; operator resolves out-of-band.        |
+/// | `PreferLocal`   | `two-way-resolved`     | Alpha (local) wins; remote conflicting changes overwritten.|
+/// | `PreferRemote`  | `one-way-replica`      | Beta (remote) is read-only mirror of alpha.                |
+///
+/// See `mutagen sync create --help` and
+/// <https://mutagen.io/documentation/synchronization/modes>.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConflictResolution {
+    /// Conflicts halt sync; operator resolves out-of-band.
+    /// Maps to Mutagen's `two-way-safe`.
+    Manual,
+    /// Alpha (local) wins; remote conflicting changes are overwritten.
+    /// Maps to Mutagen's `two-way-resolved`. This is the default.
+    #[default]
+    PreferLocal,
+    /// Beta (remote) is treated as a read-only mirror of alpha.
+    /// Maps to Mutagen's `one-way-replica`.
+    PreferRemote,
+}
+
+impl ConflictResolution {
+    /// Get the Mutagen sync mode string for this policy.
+    pub fn as_mutagen_mode(self) -> &'static str {
+        match self {
+            ConflictResolution::Manual => "two-way-safe",
+            ConflictResolution::PreferLocal => "two-way-resolved",
+            ConflictResolution::PreferRemote => "one-way-replica",
+        }
+    }
+}
 
 /// Default flush timeout in seconds.
 pub const DEFAULT_FLUSH_TIMEOUT_SECS: u64 = 120;
@@ -309,6 +352,95 @@ impl MutagenConfig {
         self.flush_timeout_secs = secs;
         self
     }
+
+    /// Set the conflict-resolution policy.
+    ///
+    /// This is a structured wrapper that translates the policy into the
+    /// corresponding Mutagen sync mode string. Equivalent to calling
+    /// [`Self::with_sync_mode`] with [`ConflictResolution::as_mutagen_mode`].
+    pub fn with_conflict_resolution(mut self, policy: ConflictResolution) -> Self {
+        self.sync_mode = policy.as_mutagen_mode().to_string();
+        self
+    }
+
+    /// Apply a [`ProjectSyncOverrides`] to this config.
+    ///
+    /// - If `overrides.replace_default_ignores` is true, the default
+    ///   ignores are replaced with `overrides.extra_ignores`.
+    /// - Otherwise, `overrides.extra_ignores` are appended to the
+    ///   defaults.
+    /// - If `overrides.conflict_resolution` is `Some`, the sync mode is
+    ///   updated accordingly.
+    pub fn apply_overrides(mut self, overrides: &ProjectSyncOverrides) -> Self {
+        if overrides.replace_default_ignores {
+            self.default_ignores = overrides.extra_ignores.clone();
+        } else {
+            self.default_ignores.extend(overrides.extra_ignores.iter().cloned());
+        }
+        if let Some(policy) = overrides.conflict_resolution {
+            self.sync_mode = policy.as_mutagen_mode().to_string();
+        }
+        self
+    }
+}
+
+/// Per-project sync-ignore + conflict-resolution overrides.
+///
+/// This struct is loaded from a per-project TOML file
+/// (e.g. `.ah/sync-overrides.toml`) and applied on top of a
+/// [`MutagenConfig`] via [`MutagenConfig::apply_overrides`]. It lets a
+/// project drop or extend the hardcoded default ignores AND pick the
+/// conflict-resolution policy without writing raw Mutagen mode strings.
+///
+/// # Example TOML
+///
+/// ```toml
+/// extra_ignores = ["coverage/", "*.bak", ".turbo/"]
+/// replace_default_ignores = false
+/// conflict_resolution = "prefer-local"  # or "manual" / "prefer-remote"
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectSyncOverrides {
+    /// Extra ignore patterns to append (or replace) the default list.
+    pub extra_ignores: Vec<String>,
+
+    /// If true, the default ignores are dropped and only
+    /// `extra_ignores` is used.
+    pub replace_default_ignores: bool,
+
+    /// Optional conflict-resolution policy override. When `None`, the
+    /// existing `sync_mode` on the config is left unchanged.
+    pub conflict_resolution: Option<ConflictResolution>,
+}
+
+impl ProjectSyncOverrides {
+    /// Load overrides from a TOML file. Returns a default (no-op)
+    /// overrides struct if the file does not exist (so projects can
+    /// opt in by simply creating the file).
+    pub fn load_or_default(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let p = path.as_ref();
+        if !p.exists() {
+            return Ok(Self::default());
+        }
+        let content = std::fs::read_to_string(p).map_err(|e| {
+            crate::error::MutagenSyncError::ConfigWriteFailed {
+                path: p.to_path_buf(),
+                message: format!("read failed: {e}"),
+            }
+        })?;
+        Self::from_toml(&content)
+    }
+
+    /// Parse overrides from a TOML string.
+    pub fn from_toml(content: &str) -> Result<Self> {
+        toml::from_str(content).map_err(|e| {
+            crate::error::MutagenSyncError::ConfigWriteFailed {
+                path: std::path::PathBuf::from("<toml>"),
+                message: format!("parse failed: {e}"),
+            }
+        })
+    }
 }
 
 /// Fleet configuration for Mutagen sync.
@@ -534,6 +666,132 @@ mod tests {
         assert_eq!(config.mutagen_path, parsed.mutagen_path);
         assert_eq!(config.sync_mode, parsed.sync_mode);
         assert_eq!(config.flush_timeout_secs, parsed.flush_timeout_secs);
+    }
+
+    #[test]
+    fn test_conflict_resolution_maps_to_mutagen_modes() {
+        assert_eq!(ConflictResolution::Manual.as_mutagen_mode(), "two-way-safe");
+        assert_eq!(
+            ConflictResolution::PreferLocal.as_mutagen_mode(),
+            "two-way-resolved"
+        );
+        assert_eq!(
+            ConflictResolution::PreferRemote.as_mutagen_mode(),
+            "one-way-replica"
+        );
+    }
+
+    #[test]
+    fn test_conflict_resolution_default_prefer_local() {
+        assert_eq!(ConflictResolution::default(), ConflictResolution::PreferLocal);
+    }
+
+    #[test]
+    fn test_with_conflict_resolution_sets_sync_mode() {
+        let cfg = MutagenConfig::default().with_conflict_resolution(ConflictResolution::Manual);
+        assert_eq!(cfg.sync_mode, "two-way-safe");
+
+        let cfg = MutagenConfig::default()
+            .with_conflict_resolution(ConflictResolution::PreferRemote);
+        assert_eq!(cfg.sync_mode, "one-way-replica");
+    }
+
+    #[test]
+    fn test_project_sync_overrides_default_is_noop() {
+        let overrides = ProjectSyncOverrides::default();
+        assert!(overrides.extra_ignores.is_empty());
+        assert!(!overrides.replace_default_ignores);
+        assert!(overrides.conflict_resolution.is_none());
+
+        let base = MutagenConfig::default();
+        let base_ignores = base.default_ignores.clone();
+        let base_mode = base.sync_mode.clone();
+        let applied = base.apply_overrides(&overrides);
+        assert_eq!(applied.default_ignores, base_ignores);
+        assert_eq!(applied.sync_mode, base_mode);
+    }
+
+    #[test]
+    fn test_project_sync_overrides_appends_ignores() {
+        let overrides = ProjectSyncOverrides {
+            extra_ignores: vec!["*.log".to_string(), "coverage/".to_string()],
+            replace_default_ignores: false,
+            conflict_resolution: None,
+        };
+        let applied = MutagenConfig::default().apply_overrides(&overrides);
+        assert!(applied.default_ignores.contains(&".git/".to_string()));
+        assert!(applied.default_ignores.contains(&"*.log".to_string()));
+        assert!(applied.default_ignores.contains(&"coverage/".to_string()));
+    }
+
+    #[test]
+    fn test_project_sync_overrides_replaces_ignores() {
+        let overrides = ProjectSyncOverrides {
+            extra_ignores: vec!["only-me/".to_string()],
+            replace_default_ignores: true,
+            conflict_resolution: None,
+        };
+        let applied = MutagenConfig::default().apply_overrides(&overrides);
+        assert_eq!(applied.default_ignores, vec!["only-me/".to_string()]);
+    }
+
+    #[test]
+    fn test_project_sync_overrides_sets_conflict_policy() {
+        let overrides = ProjectSyncOverrides {
+            conflict_resolution: Some(ConflictResolution::Manual),
+            ..Default::default()
+        };
+        let applied = MutagenConfig::default().apply_overrides(&overrides);
+        assert_eq!(applied.sync_mode, "two-way-safe");
+    }
+
+    #[test]
+    fn test_project_sync_overrides_from_toml() {
+        let toml = r#"
+extra_ignores = ["coverage/", "*.bak"]
+replace_default_ignores = false
+conflict_resolution = "prefer-remote"
+"#;
+        let overrides = ProjectSyncOverrides::from_toml(toml).unwrap();
+        assert_eq!(overrides.extra_ignores.len(), 2);
+        assert_eq!(
+            overrides.conflict_resolution,
+            Some(ConflictResolution::PreferRemote)
+        );
+    }
+
+    #[test]
+    fn test_project_sync_overrides_load_or_default_missing_file() {
+        let path = std::env::temp_dir().join(format!(
+            "ah-mutagen-sync-overrides-{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        // Ensure path doesn't exist.
+        let _ = std::fs::remove_file(&path);
+        let overrides = ProjectSyncOverrides::load_or_default(&path).unwrap();
+        assert_eq!(overrides, ProjectSyncOverrides::default());
+    }
+
+    #[test]
+    fn test_project_sync_overrides_load_or_default_existing_file() {
+        let path = std::env::temp_dir().join(format!(
+            "ah-mutagen-sync-overrides-{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            r#"extra_ignores = ["x/"]
+conflict_resolution = "manual"
+"#,
+        )
+        .unwrap();
+        let overrides = ProjectSyncOverrides::load_or_default(&path).unwrap();
+        assert_eq!(overrides.extra_ignores, vec!["x/".to_string()]);
+        assert_eq!(
+            overrides.conflict_resolution,
+            Some(ConflictResolution::Manual)
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -86,6 +86,10 @@ use uuid::Uuid;
 
 use crate::config::{BuildProfile, RemoteBuildConfig};
 use crate::error::{RemoteBuildError, Result};
+use crate::events::{
+    BuildKind, RemoteBuildEvent, RemoteBuildEventSender, build_end_event, emit,
+    sync_flush_end_event,
+};
 use crate::result::{BuildResult, TestResult};
 
 /// Remote build executor.
@@ -109,6 +113,14 @@ pub struct RemoteBuild {
 
     /// Build configuration.
     config: RemoteBuildConfig,
+
+    /// Optional event sink for structured progress events (M24).
+    ///
+    /// When attached, the build/test path emits `RemoteBuildEvent`s in the
+    /// documented sequence (BuildStart → SyncFlushStart? → SyncFlushEnd?
+    /// → BuildEnd). Delivery is best-effort via `try_send` to keep the
+    /// "observability MUST NOT alter command timing" invariant.
+    events_tx: Option<RemoteBuildEventSender>,
 }
 
 impl RemoteBuild {
@@ -134,7 +146,31 @@ impl RemoteBuild {
             remote_host,
             workspace_path: workspace_path.into(),
             config,
+            events_tx: None,
         }
+    }
+
+    /// Attach a structured-events sender to this build.
+    ///
+    /// Returns `self` so the call can be chained at construction:
+    ///
+    /// ```ignore
+    /// let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    /// let rb = RemoteBuild::new(...).with_events(tx);
+    /// ```
+    pub fn with_events(mut self, tx: RemoteBuildEventSender) -> Self {
+        self.events_tx = Some(tx);
+        self
+    }
+
+    /// Replace the structured-events sender on an existing build.
+    pub fn set_events(&mut self, tx: Option<RemoteBuildEventSender>) {
+        self.events_tx = tx;
+    }
+
+    /// Get the structured-events sender, if any.
+    pub fn events_tx(&self) -> Option<&RemoteBuildEventSender> {
+        self.events_tx.as_ref()
     }
 
     /// Create a new remote build executor without Mutagen sync.
@@ -193,11 +229,23 @@ impl RemoteBuild {
             self.remote_host.host, self.remote_host.os
         );
 
-        // Flush Mutagen sync if configured
+        // Generate the build command (needed up-front for the BuildStart event).
+        let command = profile.generate_build_command(&self.workspace_path);
+
+        // Emit BuildStart event.
+        emit(
+            self.events_tx.as_ref(),
+            RemoteBuildEvent::BuildStart {
+                host: self.remote_host.host.clone(),
+                os: os_to_string(self.remote_host.os),
+                command: command.clone(),
+                kind: BuildKind::Build,
+            },
+        );
+
+        // Flush Mutagen sync if configured (emits SyncFlushStart/End events).
         let (sync_flushed, flush_duration) = self.flush_sync_if_needed().await?;
 
-        // Generate the build command
-        let command = profile.generate_build_command(&self.workspace_path);
         debug!("Build command: {}", command);
 
         // Create log file
@@ -256,6 +304,12 @@ impl RemoteBuild {
         )
         .with_flush(sync_flushed, flush_duration);
 
+        // Emit BuildEnd event.
+        emit(
+            self.events_tx.as_ref(),
+            build_end_event(&self.remote_host.host, result.exit_code, duration),
+        );
+
         // Log result summary
         if result.is_success() {
             info!("Build succeeded in {:?}", duration);
@@ -299,11 +353,23 @@ impl RemoteBuild {
             test_desc, self.remote_host.host, self.remote_host.os
         );
 
-        // Flush Mutagen sync if configured
+        // Generate the test command (needed up-front for the BuildStart event).
+        let command = profile.generate_test_command(&self.workspace_path, test_name);
+
+        // Emit BuildStart event (kind = Test).
+        emit(
+            self.events_tx.as_ref(),
+            RemoteBuildEvent::BuildStart {
+                host: self.remote_host.host.clone(),
+                os: os_to_string(self.remote_host.os),
+                command: command.clone(),
+                kind: BuildKind::Test,
+            },
+        );
+
+        // Flush Mutagen sync if configured (emits SyncFlushStart/End events).
         let (sync_flushed, flush_duration) = self.flush_sync_if_needed().await?;
 
-        // Generate the test command
-        let command = profile.generate_test_command(&self.workspace_path, test_name);
         debug!("Test command: {}", command);
 
         // Create log file
@@ -366,6 +432,12 @@ impl RemoteBuild {
         // Try to parse test counts from cargo output
         result.parse_cargo_test_counts();
 
+        // Emit BuildEnd event.
+        emit(
+            self.events_tx.as_ref(),
+            build_end_event(&self.remote_host.host, result.exit_code, duration),
+        );
+
         // Log result summary
         if result.is_success() {
             info!(
@@ -395,6 +467,13 @@ impl RemoteBuild {
 
         if let Some(ref project) = self.mutagen_project {
             info!("Flushing Mutagen sync...");
+            // Emit SyncFlushStart event.
+            emit(
+                self.events_tx.as_ref(),
+                RemoteBuildEvent::SyncFlushStart {
+                    host: self.remote_host.host.clone(),
+                },
+            );
             let flush_start = Instant::now();
 
             project
@@ -404,6 +483,12 @@ impl RemoteBuild {
 
             let flush_duration = flush_start.elapsed();
             debug!("Mutagen flush completed in {:?}", flush_duration);
+
+            // Emit SyncFlushEnd event.
+            emit(
+                self.events_tx.as_ref(),
+                sync_flush_end_event(&self.remote_host.host, flush_duration),
+            );
 
             Ok((true, Some(flush_duration)))
         } else {
@@ -610,5 +695,104 @@ mod tests {
         assert_eq!(sanitize_hostname("with_underscore"), "with_underscore");
         assert_eq!(sanitize_hostname("with.dot"), "with_dot");
         assert_eq!(sanitize_hostname("user@host"), "user_host");
+    }
+
+    #[tokio::test]
+    async fn test_build_emits_structured_progress_events() {
+        let mut mock = MockRemoteExecutor::new("test-host", "user");
+        mock.script_response(
+            "cd '/home/user/workspace' && nix develop --command cargo build",
+            ScriptedResponse::success("Compiling...\nFinished"),
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<RemoteBuildEvent>(16);
+        let host = create_test_host();
+        let config = RemoteBuildConfig::for_testing()
+            .with_skip_flush(true)
+            .with_log_dir(std::env::temp_dir().join("ah-remote-build-test-events"));
+
+        let remote_build =
+            RemoteBuild::without_sync(Box::new(mock), host, "/home/user/workspace", config)
+                .with_events(tx);
+
+        let _result = remote_build.build(Duration::from_secs(60)).await.unwrap();
+
+        // First event must be BuildStart with kind=Build.
+        let first = rx.recv().await.unwrap();
+        match first {
+            RemoteBuildEvent::BuildStart { kind, host, .. } => {
+                assert_eq!(kind, BuildKind::Build);
+                assert_eq!(host, "test-host");
+            }
+            other => panic!("expected BuildStart, got {:?}", other),
+        }
+
+        // No sync flush (skip_flush=true); next must be BuildEnd.
+        let second = rx.recv().await.unwrap();
+        match second {
+            RemoteBuildEvent::BuildEnd {
+                exit_code, success, ..
+            } => {
+                assert_eq!(exit_code, 0);
+                assert!(success);
+            }
+            other => panic!("expected BuildEnd, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_test_emits_build_start_with_test_kind() {
+        let mut mock = MockRemoteExecutor::new("test-host", "user");
+        mock.script_response(
+            "cd '/home/user/workspace' && nix develop --command cargo test",
+            ScriptedResponse::success(
+                "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+            ),
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<RemoteBuildEvent>(16);
+        let host = create_test_host();
+        let config = RemoteBuildConfig::for_testing()
+            .with_skip_flush(true)
+            .with_log_dir(std::env::temp_dir().join("ah-remote-build-test-events-test"));
+
+        let remote_build =
+            RemoteBuild::without_sync(Box::new(mock), host, "/home/user/workspace", config)
+                .with_events(tx);
+
+        let _result = remote_build.test(None, Duration::from_secs(60)).await.unwrap();
+        let first = rx.recv().await.unwrap();
+        match first {
+            RemoteBuildEvent::BuildStart { kind, .. } => {
+                assert_eq!(kind, BuildKind::Test);
+            }
+            other => panic!("expected BuildStart with kind=Test, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_events_do_not_block_on_dropped_receiver() {
+        let mut mock = MockRemoteExecutor::new("test-host", "user");
+        mock.script_response(
+            "cd '/home/user/workspace' && nix develop --command cargo build",
+            ScriptedResponse::success("ok"),
+        );
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<RemoteBuildEvent>(1);
+        drop(rx); // No receiver — emit must drop silently.
+
+        let host = create_test_host();
+        let config = RemoteBuildConfig::for_testing()
+            .with_skip_flush(true)
+            .with_log_dir(std::env::temp_dir().join("ah-remote-build-test-events-dropped"));
+
+        let remote_build =
+            RemoteBuild::without_sync(Box::new(mock), host, "/home/user/workspace", config)
+                .with_events(tx);
+
+        let start = std::time::Instant::now();
+        let result = remote_build.build(Duration::from_secs(60)).await;
+        assert!(result.is_ok());
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

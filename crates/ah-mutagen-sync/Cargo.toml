@@ -37,6 +37,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio-test = "0.4"
+uuid = { workspace = true }
 
 [features]
 default = []
