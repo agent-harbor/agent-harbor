@@ -3057,6 +3057,40 @@ mod interpose {
     /// Interposed open function (fd_open + fd tracking)
     ///
     /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
+    /// Returns true when this open should bypass the daemon entirely
+    /// and go straight to libc. We do this for read-only opens of
+    /// system-immutable paths (Nix store, runtime system, package
+    /// profiles, kernel virtual fs). These paths are world-readable,
+    /// never modified by the workload, and routing them through the
+    /// daemon (a) round-trips every dynamic library / header lookup
+    /// through an IPC channel and (b) returns SCM_RIGHTS-passed fds
+    /// whose state has caused ELF readers (notably binutils ld
+    /// processing libc.so.6's DT_NEEDED ld-linux.so.2) to silently
+    /// miss the dynamic symbol table, surfacing as
+    /// `undefined reference to *_dl_audit_preinit@GLIBC_PRIVATE`-style
+    /// link errors. Falling through to libc gives the kernel the
+    /// exact file the sandbox's mount namespace exposes, which is the
+    /// same host inode the daemon would have opened anyway — just
+    /// without the IPC round-trip.
+    fn should_fastpath_open(path_str: &str, flags: c_int) -> bool {
+        let is_readonly_only = (flags
+            & (libc::O_WRONLY
+                | libc::O_RDWR
+                | libc::O_CREAT
+                | libc::O_TRUNC
+                | libc::O_APPEND
+                | libc::O_EXCL))
+            == 0;
+        is_readonly_only
+            && (path_str.starts_with("/nix/store/")
+                || path_str.starts_with("/run/current-system/")
+                || path_str.starts_with("/run/booted-system/")
+                || path_str.starts_with("/etc/static/")
+                || path_str == "/etc/resolv.conf"
+                || path_str.starts_with("/proc/")
+                || path_str.starts_with("/sys/"))
+    }
+
     /// Shared open(2) implementation used by both the LD_PRELOAD `open`
     /// hook and helpers such as `my_fopen`/`my_freopen` that need to
     /// open files through the daemon without re-entering the hook
@@ -3124,23 +3158,7 @@ mod interpose {
         // host inode the daemon would have opened anyway — just
         // without the IPC round-trip.
         let path_str = resolved_path.to_string_lossy();
-        let is_readonly_only = (flags
-            & (libc::O_WRONLY
-                | libc::O_RDWR
-                | libc::O_CREAT
-                | libc::O_TRUNC
-                | libc::O_APPEND
-                | libc::O_EXCL))
-            == 0;
-        if is_readonly_only
-            && (path_str.starts_with("/nix/store/")
-                || path_str.starts_with("/run/current-system/")
-                || path_str.starts_with("/run/booted-system/")
-                || path_str.starts_with("/etc/static/")
-                || path_str == "/etc/resolv.conf"
-                || path_str.starts_with("/proc/")
-                || path_str.starts_with("/sys/"))
-        {
+        if should_fastpath_open(&path_str, flags) {
             log_message(&format!(
                 "fast-path: passing through read-only system open of {} to libc",
                 path_str
@@ -3267,6 +3285,22 @@ mod interpose {
                     }
                 };
 
+            // Fast-path bypass for read-only system paths (see
+            // should_fastpath_open). binutils ld processing libc.so.6 is
+            // the canonical case — when ld asks for the dynamic symbol
+            // table via openat → daemon → SCM_RIGHTS fd round-trip,
+            // some part of the ELF dyn-table read silently truncates
+            // and ld surfaces "undefined reference to
+            // *_dl_audit_preinit@GLIBC_PRIVATE" style errors.
+            let path_str = resolved_path.to_string_lossy();
+            if should_fastpath_open(&path_str, flags) {
+                log_message(&format!(
+                    "fast-path: passing through read-only system openat of {} to libc",
+                    path_str
+                ));
+                return stackable_hooks::call_next!(dirfd, path, flags, mode);
+            }
+
             // Use the resolved path with fd_open
             match send_fd_open_request(&resolved_cpath, flags, mode) {
                 Ok(fd) => {
@@ -3322,6 +3356,11 @@ mod interpose {
                     }
                 };
 
+            let path_str = resolved_path.to_string_lossy();
+            if should_fastpath_open(&path_str, flags) {
+                return stackable_hooks::call_next!(dirfd, path, flags, mode);
+            }
+
             match send_fd_open_request(&resolved_cpath, flags, mode) {
                 Ok(fd) => {
                     if (flags & libc::O_DIRECTORY) != 0 {
@@ -3365,6 +3404,11 @@ mod interpose {
                     }
                 };
 
+            let path_str = resolved_path.to_string_lossy();
+            if should_fastpath_open(&path_str, flags) {
+                return stackable_hooks::call_next!(dirfd, path, flags);
+            }
+
             match send_fd_open_request(&resolved_cpath, flags, 0) {
                 Ok(fd) => {
                     if (flags & libc::O_DIRECTORY) != 0 {
@@ -3407,6 +3451,11 @@ mod interpose {
                         return -1;
                     }
                 };
+
+            let path_str = resolved_path.to_string_lossy();
+            if should_fastpath_open(&path_str, flags) {
+                return stackable_hooks::call_next!(dirfd, path, flags);
+            }
 
             match send_fd_open_request(&resolved_cpath, flags, 0) {
                 Ok(fd) => {
