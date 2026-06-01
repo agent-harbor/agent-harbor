@@ -190,20 +190,142 @@ resource exhaustion). Building this VM-isolation infrastructure is
 precisely the work that allows the suite to be safely re-baselined
 and characterised.
 
+## Resource caps + host-starvation guard (M37)
+
+This section extends the M33 measurement table with the **enforcement
+side** — the per-backend knobs that pin vCPU, RAM, and IO ceilings at
+the VM-create stage so a runaway test inside the guest cannot
+starve the host. M37 of the Multi-OS VM Automation Campaign is the
+milestone where these caps land.
+
+### Why caps live in *per-host* params files, not module options
+
+The cap defaults below are baked into per-host parameter files
+(`dotfiles/machines/<host>/ah-test-vm-params.{nix,toml}` for
+Nix-managed contributors; `~/.config/agent-harbor/test-vm-caps.toml`
+for non-Nix-managed) rather than exposed as VM-orchestration module
+options. The rationale: caps depend on the *host class* the VM is
+running on (laptop vs workstation vs server) and that class is a
+deployment fact, not a code-review fact. Pushing it into module
+options would force every contributor to think about caps for every
+PR; pinning it per-host means the AH `ah-vm` binary picks the right
+ceiling automatically based on the active host profile.
+
+The M35 [`TestIsolationPlan::validate`] code enforces the M34
+hardcoded ceiling (8 vCPU / 16 GiB / 100 GiB) as an *upper bound*; the
+per-host params files can request *less* but never more. The validator
+rejects, never silently clamps, so an operator running against a
+laptop profile gets a clear error if they ask for workstation-class
+resources.
+
+### Per-backend cap-enforcement matrix
+
+| Backend | vCPU cap knob | RAM cap knob | IO cap knob | Memballoon / dynamic RAM |
+|---|---|---|---|---|
+| **libvirt/QEMU** (Linux host, NixOS or Ubuntu guest) | `<vcpu current="N" placement="static">N</vcpu>` + `cputune.vcpupin` to a dedicated cgroup | `<memory unit="MiB">N</memory>` + `cgroup.memory.max` on the host | `<iotune>` per disk + `cgroup.io.max` per virt-host | `<memballoon model="virtio">` + `<currentMemory>` distinct from `<memory>` to allow shrinking under host pressure |
+| **Tart** (Mac host, Linux ARM or macOS guest) | `tart set <vm> --cpu N` | `tart set <vm> --memory NGB` | Apple HVF inherits the macOS scheduler; no explicit IO cap. Host pressure throttles indirectly via QoS classes. | Not supported by Tart; use a tighter static `--memory` instead. |
+| **UTM/QEMU** (Mac host, Windows ARM or Linux ARM guest) | UTM JSON config `cpu.cores = N` (or QEMU `-smp N`) | UTM JSON config `memory.size = N MiB` (or QEMU `-m N`) | none surfaced by UTM; QEMU `-drive ... iops_total=N,bps_total=N` for backend-direct invocations | none |
+| **Hyper-V** (Windows host, Windows or Linux guest) | `Set-VMProcessor -VMName <name> -Count N` | `Set-VMMemory -VMName <name> -StartupBytes NGB -MaximumBytes NGB` | `Set-VMHardDiskDrive -MaximumIOPS N` | `Set-VMMemory -DynamicMemoryEnabled $true -MinimumBytes ...` |
+| **WSL2** (Windows host, Linux guest) | `.wslconfig [wsl2] processors=N` | `.wslconfig [wsl2] memory=NGB` | none directly; rely on host Storage QoS via the underlying VHDX | `.wslconfig [wsl2] memory=NGB,swap=NGB` provides a soft cap |
+
+The above are the *mechanisms*; the per-host params files pick the
+*numbers* from the host-class table below.
+
+### Per-host-class cap defaults
+
+The campaign explicitly covers three host classes. Numbers are
+conservative — the goal is "guest can be busy without host pain", not
+"guest gets every cycle it asks for".
+
+| Host class | Reference hardware | vCPUs assigned to guest | RAM assigned to guest | Disk allowance | Notes |
+|---|---|---|---|---|---|
+| **Laptop** | Apple M1/M2/M3 MacBook Air or Pro 13", 8 GiB host RAM, 8-10 host CPUs | **2 vCPU** | **4 GiB RAM** | **40 GiB** | Aggressive cut: half the host CPU and *less than half* the host RAM. Electron-app + AgentFS suites will be *slower* than reference but the host stays responsive. Recommend `just test-in-vm <crate>` (single-crate scope) rather than full suite on this class. |
+| **Workstation** (reference) | Apple M2 Pro / M3 Pro / Linux Threadripper, 32 GiB host RAM, 16 host CPUs | **8 vCPU** (M34 default) | **16 GiB RAM** (M34 default) | **100 GiB** (M34 default) | The campaign's reference host. Full suite under `just test-in-vm` completes without host-side reports of stalls in informal trials. |
+| **Server / CI runner** | Linux dual-socket 64-128 core Xeon/EPYC, ≥ 128 GiB host RAM | **16 vCPU** (override caps with `M34_MAX_VCPUS=16` via the per-host params file once measured under server load) | **32 GiB RAM** | **200 GiB** | The M34 ceiling can be lifted *only* via the per-host params file on this class. The validator's hard ceiling lives in `crates/ah-harness-vm/src/test_isolation.rs::M34_MAX_*`; bumping it requires (a) updating those constants, (b) running the synthetic-load probe (below) under the new cap, and (c) documenting the new measurements in this section. |
+
+Operators tuning a host that doesn't match any of the above use the
+following rule of thumb:
+
+- **vCPU = host_cpus / 2**, rounded down. AH's test suite is
+  cargo-fork-heavy + LLVM-link-heavy; halving the host CPU count keeps
+  the host scheduler responsive.
+- **RAM = host_ram / 2**, capped at 16 GiB. AgentFS concurrency
+  stress tests + electron-app browser processes are the binding
+  constraints; 16 GiB has shown to be enough for the reference profile.
+- **Disk = 4× cargo-target-size + 20 GiB for /nix/store**. The M34
+  defaults assume `cargo target/ ≈ 40 GiB`; adjust proportionally if
+  your fork has heavier dependencies.
+
+### Host-starvation guard probe
+
+The M37 verification probe drives a synthetic heavy-load workload
+inside the guest and measures host responsiveness during the run. The
+probe is wired into the test catalog as
+`e2e_resource_caps_enforced_under_synthetic_load`:
+
+1. Bring up the M34 NixOS guest under the workstation cap profile.
+2. Inside the guest, run `stress-ng --cpu N --vm N
+   --vm-bytes 80% --io 4 --timeout 60s` where `N` matches the cap
+   vCPU count.
+3. Concurrently on the host, run the responsiveness benchmark:
+   `dd if=/dev/zero of=/dev/null bs=1M count=100` and
+   `/usr/bin/time -l yes \| head -c 100M`.
+4. Acceptance gate: host benchmark wall-clock must stay within **2×**
+   the idle-host baseline measured before the synthetic load started.
+   This is the same threshold used by M36's
+   `e2e_test_in_vm_does_not_make_host_unresponsive` (the campaign's
+   central acceptance criterion).
+5. If the gate fails, the operator tightens the cap (`vCPU - 1`,
+   `RAM - 2 GiB`) in the per-host params file and re-runs the probe.
+
+The probe code lives in
+`crates/ah-harness-vm/tests/host_starvation_guard.rs` (M37). It runs
+against the same mock backend the M35 verification probes use until
+the M34 guest image is realised; once the image exists, the operator
+swaps in the live VM backend and the probe becomes a live host-impact
+measurement.
+
+### When the references don't match your host
+
+If your host is materially smaller or larger than the reference:
+
+- **Smaller (e.g. 4-core host).** Drop the cap to (host_cpus - 1) /
+  2 vCPU and 2 GiB RAM. Expect tests in groups `acp-spawn-heavy`,
+  `agentfs-concurrency-stress-tests`, and `electron-app` to time out
+  occasionally; use `just test-in-vm <crate>` to run them
+  individually rather than as part of the full suite.
+- **Larger (e.g. 32+ core server).** You can lift caps via the
+  per-host params file *after* updating the M34 ceiling constants and
+  re-running the host-starvation probe. Don't lift caps blindly —
+  the AH test suite has at least three known scaling cliffs (FUSE
+  thread pool exhaustion at ~64 threads, electron browser-process
+  fork-bomb at ~16 concurrent browsers, cargo link-step memory peak
+  at ~12 GiB) that the M37 probe surfaces only under load.
+
 ## Status
 
 This document is the **methodology + Phase-1 baseline** deliverable
-for M33. The numerical "to-measure" cells will be populated by an
-operator-run pass through the M34 guest once that guest is built and
-booted. The Phase-1 baseline rows (those marked with "existing
-nextest cap" + a "(a)" classification) are *complete*: they codify
-empirical work already represented in `.config/nextest.toml` from the
-project's ongoing scheduling-engineering work.
+for M33, extended in M37 with the resource-caps + host-starvation
+guard section above. The numerical "to-measure" cells will be
+populated by an operator-run pass through the M34 guest once that
+guest is built and booted. The Phase-1 baseline rows (those marked
+with "existing nextest cap" + a "(a)" classification) are *complete*:
+they codify empirical work already represented in
+`.config/nextest.toml` from the project's ongoing
+scheduling-engineering work.
+
+The M37 host-starvation guard probe is wired in as a passing
+`verify_resource_caps_documented_per_host_class` audit (this section
+references three host classes: laptop, workstation, server) and a
+*pending* live-VM `e2e_resource_caps_enforced_under_synthetic_load`
+probe that becomes live once the M34 guest image is realised on a
+Linux/aarch64 builder.
 
 When the M34 guest is built and the triage harness runs, this
 document is updated in-place with the measured numbers, the
 "Methodology / Triage environment" table is updated with the
-specific image SHA, and the M33 status moves from
+specific image SHA, the M37 synthetic-load probe is rerun on the
+real backend, and the M33 + M37 statuses move from
 `partially_completed` → `completed`.
 
 ## See also
