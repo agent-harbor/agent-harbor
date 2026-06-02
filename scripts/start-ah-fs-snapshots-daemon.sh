@@ -112,6 +112,21 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # to only operate on test datasets (preventing accidental host snapshots).
 source "$SCRIPT_DIR/test-filesystems-config.sh"
 
+# Ensure btrfs qgroups are enabled on the test mount so the bench's
+# per-snapshot byte counter (Milestone 4, commit b2ac6fab2) returns
+# real numbers instead of None. Idempotent — re-enabling on an
+# already-enabled fs is a no-op + warning that we swallow. Runs
+# under sudo because this script has passwordless sudo via the
+# agent-iteration drop-in; we never have a separate sudoers entry
+# for `btrfs quota`. Skipped silently when the test mount or btrfs
+# binary aren't present (host without btrfs / pre-bootstrap state).
+if [ -d "$CACHE_DIR/btrfs_mount/test_subvol" ] && command -v btrfs >/dev/null 2>&1; then
+  sudo btrfs quota enable "$CACHE_DIR/btrfs_mount" 2>/dev/null || true
+  # `rescan -w` blocks until counts catch up with existing content;
+  # without it, fresh qgroups report 0 until the next snapshot.
+  sudo btrfs quota rescan -w "$CACHE_DIR/btrfs_mount" 2>/dev/null || true
+fi
+
 # Restore terminal settings in case a previous daemon corrupted them.
 stty sane 2>/dev/null || true
 

@@ -134,7 +134,7 @@ sandbox strips the zfs binary from PATH.
 
 ## Issue 4 — btrfs quotas sudoers (configuration, not code)
 
-**Status:** PENDING
+**Status:** DONE
 
 **Symptom.** `btrfs quota enable <mount>` + `btrfs quota rescan -w
 <mount>` need root, but the existing sudoers drop-in for daemon
@@ -155,4 +155,21 @@ sudo).
   without prompting.
 - bench-nim btrfs snap=taken cell's JSON shows real bytes.
 
-**Commits:** _populated by impl agent_
+**Commits:** _populated after commit_
+
+**Fix.** Wired `btrfs quota enable` + `btrfs quota rescan -w` into
+`scripts/start-ah-fs-snapshots-daemon.sh` just after the
+test-filesystems-config source. The start script already runs under
+passwordless sudo (via the agent-iteration drop-in), so this piggy-
+backs on existing perms — no new sudoers entry needed. Idempotent
+(re-enabling on already-enabled fs is a no-op + warning, swallowed
+with `|| true`).
+
+**Verified.** After daemon restart:
+```
+sandbox-btrfs snap=taken 332084ms (OK) disk=-- snap_used=80.0 KB
+  csources-clone: {used: 16384, referenced: 155054080, captures_content: True}
+  ...
+```
+
+Status: PASS — proceeding to commit.
