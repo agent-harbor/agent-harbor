@@ -941,19 +941,16 @@ impl Backstore for HostFsBackstore {
                 Ok(())
             }
             Err(crate::reflink::ReflinkError::Io(e)) => {
-                match e.raw_os_error() {
-                    Some(code) => {
-                        #[cfg(unix)]
-                        {
-                            match code {
-                                libc::ENOENT => return Err(FsError::NotFound),
-                                libc::EEXIST => return Err(FsError::AlreadyExists),
-                                _ => {}
-                            }
+                if let Some(code) = e.raw_os_error() {
+                    #[cfg(unix)]
+                    {
+                        match code {
+                            libc::ENOENT => return Err(FsError::NotFound),
+                            libc::EEXIST => return Err(FsError::AlreadyExists),
+                            _ => {}
                         }
-                        let _ = code;
                     }
-                    None => {}
+                    let _ = code;
                 }
                 Err(FsError::Io(e))
             }

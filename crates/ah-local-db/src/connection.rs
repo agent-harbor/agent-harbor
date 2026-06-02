@@ -552,11 +552,37 @@ impl Database {
 
         // Now create the AnyPool connection
         // Use the same migration URL to ensure we connect to the same database
-        let final_url = if backend == DatabaseBackend::Sqlite && url.ends_with(":memory:") {
-            &migration_url
+        let raw_final_url = if backend == DatabaseBackend::Sqlite && url.ends_with(":memory:") {
+            migration_url.as_str()
         } else {
             url
         };
+
+        // Append sqlx-sqlite URL params so every connection the AnyPool
+        // hands out has the same busy_timeout the migration pool got via
+        // SqliteConnectOptions::busy_timeout. journal_mode WAL is
+        // persistent in the DB file header so the main pool inherits it
+        // automatically; busy_timeout is per-connection and needs to be
+        // re-applied here, or contending writers see SQLITE_BUSY
+        // ("database is locked") under the `just test-rust` parallel
+        // matrix. sqlx-sqlite parses `_busy_timeout=<ms>` (the
+        // underscore prefix is the sqlx convention for "set this PRAGMA
+        // on open"). No-op for non-SQLite URLs and for in-memory ones
+        // (which never collide on disk).
+        let final_url_owned: String;
+        let final_url: &str =
+            if backend == DatabaseBackend::Sqlite && !raw_final_url.contains(":memory:") {
+                let separator = if raw_final_url.contains('?') {
+                    '&'
+                } else {
+                    '?'
+                };
+                final_url_owned =
+                    format!("{raw_final_url}{separator}_busy_timeout=5000&_journal_mode=WAL");
+                final_url_owned.as_str()
+            } else {
+                raw_final_url
+            };
 
         let mut connect_options = AnyConnectOptions::from_str(final_url)
             .map_err(|e| crate::Error::generic(format!("Invalid database URL: {}", e)))?;

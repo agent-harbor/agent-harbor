@@ -133,10 +133,8 @@ fn load_config(args: &Args) -> Result<FsConfig> {
 
     let workspace = match args.workspace_root.clone() {
         Some(p) => p,
-        None => agentfs_core::workspace::detect_workspace_root(
-            &std::env::current_dir()?,
-        )
-        .ok_or_else(|| anyhow::anyhow!("cannot detect workspace root from CWD"))?,
+        None => agentfs_core::workspace::detect_workspace_root(&std::env::current_dir()?)
+            .ok_or_else(|| anyhow::anyhow!("cannot detect workspace root from CWD"))?,
     };
 
     let mut config = FsConfig::for_workspace(&workspace);
@@ -148,7 +146,9 @@ fn load_config(args: &Args) -> Result<FsConfig> {
             config.backstore = agentfs_core::BackstoreMode::InMemory;
         }
         "hostfs" => {
-            let root = args.backstore_root.clone()
+            let root = args
+                .backstore_root
+                .clone()
                 .unwrap_or_else(|| workspace.join(".ah").join("backstore"));
             fs::create_dir_all(&root)?;
             config.backstore = agentfs_core::BackstoreMode::HostFs {

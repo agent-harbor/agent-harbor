@@ -215,8 +215,7 @@ fn try_reflink_linux(src: &Path, dst: &Path) -> ReflinkResult<()> {
     // Linux architectures.  See linux/fs.h.
     const FICLONE: libc::c_ulong = 0x40049409;
 
-    let result =
-        unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
+    let result = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
 
     if result == 0 {
         return Ok(());
@@ -243,11 +242,8 @@ fn try_reflink_macos(src: &Path, dst: &Path) -> ReflinkResult<()> {
     use std::os::unix::ffi::OsStrExt;
 
     extern "C" {
-        fn clonefile(
-            src: *const libc::c_char,
-            dst: *const libc::c_char,
-            flags: u32,
-        ) -> libc::c_int;
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+        -> libc::c_int;
     }
 
     let src_cstr = CString::new(src.as_os_str().as_bytes())
@@ -589,8 +585,7 @@ fn windows_volume_is_refs(path: &Path) -> bool {
     let Some(root) = volume_root_for_path(path) else {
         return false;
     };
-    let root_wide: Vec<u16> =
-        root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let root_wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
 
     let mut fs_name = [0u16; 32];
     let ok = unsafe {

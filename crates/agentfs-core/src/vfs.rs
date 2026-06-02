@@ -3600,8 +3600,10 @@ impl FsCore {
         let branch_id = BranchId::new();
         // Eager mode seals the branch from lower-layer visibility,
         // providing ZFS-like point-in-time isolation semantics.
-        let sealed_from_lower =
-            matches!(materialization_mode, crate::config::MaterializationMode::Eager);
+        let sealed_from_lower = matches!(
+            materialization_mode,
+            crate::config::MaterializationMode::Eager
+        );
         let branch = Branch {
             id: branch_id,
             root_id: branch_root_id, // Branch gets its own copy of the directory structure
@@ -3716,8 +3718,10 @@ impl FsCore {
         let branch_id = BranchId::new();
         // Eager mode seals the branch from lower-layer visibility,
         // providing ZFS-like point-in-time isolation semantics.
-        let sealed_from_lower =
-            matches!(materialization_mode, crate::config::MaterializationMode::Eager);
+        let sealed_from_lower = matches!(
+            materialization_mode,
+            crate::config::MaterializationMode::Eager
+        );
         let new_branch = Branch {
             id: branch_id,
             root_id: new_branch_root_id, // New branch gets its own copy of the directory structure
@@ -7511,8 +7515,7 @@ impl FsCore {
                             self.config.security.default_uid,
                             self.config.security.default_gid,
                         ));
-                    if let Ok(c_path) =
-                        std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+                    if let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
                     {
                         unsafe {
                             libc::chown(

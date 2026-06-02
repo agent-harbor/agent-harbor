@@ -1278,7 +1278,9 @@ fn build_config_from_cli(args: &Args) -> Result<agentfs_core::FsConfig> {
             config.backstore = agentfs_core::BackstoreMode::InMemory;
         }
         "hostfs" => {
-            let root = args.backstore_root.clone()
+            let root = args
+                .backstore_root
+                .clone()
                 .unwrap_or_else(|| workspace.join(".ah").join("backstore"));
             std::fs::create_dir_all(&root)?;
             config.backstore = agentfs_core::BackstoreMode::HostFs {

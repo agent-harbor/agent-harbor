@@ -350,10 +350,7 @@ fn test_materialization_clone_eager_fallback_to_eager() {
     // Branch creation should succeed even if reflink isn't available
     let branches = core.branch_list();
     let branch_info = branches.iter().find(|b| b.id == branch_id).unwrap();
-    assert_eq!(
-        branch_info.materialization_mode,
-        MaterializationMode::Eager
-    );
+    assert_eq!(branch_info.materialization_mode, MaterializationMode::Eager);
 
     // Files should be accessible
     core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid.0).unwrap();
