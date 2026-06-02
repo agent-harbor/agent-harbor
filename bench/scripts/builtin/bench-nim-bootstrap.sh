@@ -67,6 +67,26 @@ echo "csources: url=$csources_url branch=$csources_branch hash=$csources_hash di
 # csources_v* build.bat hardcodes `gcc` (MinGW) and build.sh defaults to
 # `gcc` but honors $CC. We force gcc explicitly so the run is comparable
 # across configs — silently switching to clang would change the numbers.
+#
+# On Windows we deliberately use `bash build.sh` instead of `sh
+# build.sh`.  `sh` on a typical Win11 dev box resolves via PATH to
+# `C:\Users\<user>\scoop\shims\sh.exe`, which is a 32-bit PE
+# (`PE32 ... Intel i386`).  The AgentFS interpose shim DLL is 64-bit;
+# Detours' fast-path `DetourCreateProcessWithDllsW` injection silently
+# fails for cross-bitness targets, so every gcc/cc1/as/ld/collect2
+# spawn cascading out of that 32-bit sh.exe runs with NO AgentFS
+# coverage — the linker writes `../bin/nim` straight to NTFS, the
+# AgentFS overlay never tracks it, and the post-build probe
+# `[ -x bin/nim ]` fails because the file is host-only.  Routing
+# through Git Bash's own 64-bit `bash.exe` (which is already the host
+# of the bench process and already shim-loaded) avoids the bitness
+# mismatch entirely — every spawn from there inherits AgentFS
+# coverage via Detours child-propagation.  See
+# `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org` and
+# `crates/stackable-hooks/src/detours_windows.rs`'s fork-aware
+# ``ensure_attached`` for the underlying Cygwin-fork DLL-injection
+# fix that this `sh → bash` choice complements.  Tracked for proper
+# 32-bit shim DLL + tup-style cross-bitness injection as a follow-up.
 case "$(uname -s 2>/dev/null || echo Windows)" in
 MINGW* | MSYS* | CYGWIN* | Windows*)
   is_windows=1
@@ -74,7 +94,7 @@ MINGW* | MSYS* | CYGWIN* | Windows*)
   # checkouts may live only in the overlay, and native cmd.exe directory
   # changes bypass the shim before it can resolve those overlay paths.
   # Force gcc so Git Bash's `cc` cannot resolve to MSVC cl.exe.
-  csources_build_cmd="CC=gcc sh build.sh"
+  csources_build_cmd="CC=gcc bash build.sh"
   ;;
 *)
   is_windows=0

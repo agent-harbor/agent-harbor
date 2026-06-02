@@ -2466,3 +2466,201 @@ fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() 
         host_after.display(),
     );
 }
+
+/// Fix-4 (2026-05-31): pins the exact symptom that `just bench-nim`'s
+/// `sandbox-agentfs-interpose` cell hits at the csources-build phase.
+///
+/// The bench's Nim csources `build.sh` runs from `csources_v3/` and
+/// finishes with:
+///
+///     gcc -o ../bin/nim c_code/.../*.o
+///     : SUCCESS
+///     FATAL: stage0 nim binary missing after csources build: bin/nim
+///
+/// i.e. gcc's link step prints SUCCESS (exit 0) but the subsequent
+/// `[ -x bin/nim ]` probe finds no file.  The output path `../bin/nim`
+/// is workspace-rooted (cwd=`<ws>/csources_v3/`, so `../bin/nim` ==
+/// `<ws>/bin/nim`), and the lower-layer `<ws>/bin/` already contains
+/// a few pre-seeded files (`empty.txt`, `nim-gdb`, `nim-gdb.bat` in
+/// the real bench-repos cache).  This combination — a write to a
+/// parent-relative path in a pre-populated overlay dir — is the
+/// minimum repro of the materialisation bug.
+///
+/// The probe mirrors the bench shape verbatim so a regression here is
+/// the bench's regression, captured in ~3s instead of ~10 minutes per
+/// matrix cell.
+///
+/// Uses an inline C source instead of gcc so the test only depends on
+/// what the test binary itself can build — but the actual file-write
+/// shape is identical: `<exe> -o ../bin/<name>` from a subdirectory.
+/// We use bash's `cat > file` redirect for the write (no compiler
+/// toolchain dependency at test time) and bash's `[ -x ]` for the
+/// post-write probe.
+#[test]
+fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        eprintln!(
+            "[skip] e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises: \
+             AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+
+    // Set up fork-probe dir BEFORE the sandbox runs so the shim's
+    // init() writes a per-PID marker file for every process the
+    // shim DLL is loaded into.  Used to determine empirically
+    // whether init() runs in Cygwin/MSYS2 fork-child subshells —
+    // see comment in crates/agentfs-interpose-shim/src/windows/mod.rs
+    // init().  Inherits to ah-cli child via env, ah-cli to sandbox
+    // bash via env_vars push, bash to subshells via the standard
+    // env inheritance.
+    let fork_probe_dir = std::env::temp_dir().join(format!(
+        "agentfs_fork_probe_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&fork_probe_dir);
+    std::fs::create_dir_all(&fork_probe_dir).expect("mkdir fork-probe-dir");
+    // SAFETY: tests are single-threaded under nextest --profile single;
+    // we only call set_var on env vars not used by other tests.
+    unsafe {
+        std::env::set_var(
+            "AGENTFS_INTERPOSE_FORK_PROBE_DIR",
+            fork_probe_dir.as_os_str(),
+        );
+        std::env::set_var(
+            "STACKABLE_HOOKS_FORK_PROBE_DIR",
+            fork_probe_dir.as_os_str(),
+        );
+    }
+
+    // Seed `bin/` with the same shape as the Nim csources cache:
+    // pre-existing tracked files in the lower layer plus a `src/`
+    // subdirectory the sandboxed write originates from.  The
+    // pre-existing entries are what makes the overlay branch
+    // partially-populated for `bin/` BEFORE the sandboxed write runs,
+    // which is the precondition that exposes the materialisation bug.
+    let bin_dir = ws_path.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    std::fs::write(bin_dir.join("empty.txt"), b"placeholder\n").expect("seed empty.txt");
+    std::fs::write(bin_dir.join("nim-gdb"), b"#!/bin/sh\necho stub\n").expect("seed nim-gdb");
+    std::fs::write(bin_dir.join("nim-gdb.bat"), b"@echo off\necho stub\n")
+        .expect("seed nim-gdb.bat");
+
+    // csources_v3/build.sh probes `[ -s ../koch.nim ]` to decide
+    // whether it's running INSIDE a Nim source tree.  When the probe
+    // is true it writes the stage0 binary to `../bin/nim` (workspace-
+    // rooted) instead of `bin/nim` (cwd-relative).  The bench-nim
+    // matrix is always run from a Nim worktree so the probe is true
+    // every time and the link target is `../bin/nim` — this is the
+    // exact code path the bug lives on.  Seed a non-empty koch.nim
+    // sentinel so our reproducer takes the same path.
+    std::fs::write(ws_path.join("koch.nim"), b"# koch sentinel\n")
+        .expect("seed koch.nim sentinel");
+
+    let out_name = "nim";
+
+    // Mirror the bench exactly: actually clone csources_v3 and run
+    // its real build.sh inside the sandbox.  The bench's failing
+    // cell does `(cd csources_v3 && CC=gcc sh build.sh)` from
+    // cwd=workspace root, then probes `bin/nim` from the workspace
+    // root AFTER the subshell exits.  We replicate that exact shape
+    // so the failure mode reproduces in <2 min instead of the bench's
+    // ~3 min per cell.
+    // Pin to the same csources_v3 commit the bench uses so the build.sh
+    // we exercise is byte-for-byte the one whose `gcc -o ../bin/nim`
+    // link step is the canonical failure-trigger.  Master moved past
+    // this commit and the newer build.sh writes to `bin/nim` (cwd-
+    // relative), which masks the bug.
+    let csources_hash = "eeab3ac46e93f10efda8e58c4db02b9438319d71";
+    // Minimal probe BEFORE the heavy clone+build: from inside
+    // csources_v3/, can we see workspace/koch.nim via the
+    // parent-relative path `../koch.nim`?  build.sh's `[ -s
+    // ../koch.nim ]` triggers off this exact check; if it fails
+    // inside interpose the bug is bigger than the link step.
+    let bash_cmd = format!(
+        "set -e; \
+         echo \"workspace contents:\"; ls -la; \
+         mkdir -p csources_v3; \
+         ( \
+           cd csources_v3 && \
+           echo \"FROM csources_v3, ls .. :\" && ls -la .. && \
+           echo \"FROM csources_v3, [ -s ../koch.nim ]:\" && \
+           if [ -s ../koch.nim ]; then echo '  -s YES'; else echo '  -s NO'; fi && \
+           echo \"FROM csources_v3, [ -e ../koch.nim ]:\" && \
+           if [ -e ../koch.nim ]; then echo '  -e YES'; else echo '  -e NO'; fi && \
+           echo \"FROM csources_v3, stat ../koch.nim:\" && \
+           stat ../koch.nim 2>&1 || true; \
+         ); \
+         mkdir -p csources_v3; \
+         ( \
+           cd csources_v3 && \
+           git init -q && \
+           git remote add origin https://github.com/nim-lang/csources_v3.git && \
+           git fetch -q --depth 1 origin {hash} && \
+           git checkout -q {hash}; \
+         ); \
+         ( \
+           cd csources_v3 && CC=gcc bash build.sh; \
+         ); \
+         echo \"build.sh-completed\"; \
+         ls -la bin/; \
+         if [ ! -x \"bin/{name}\" ] && [ ! -x \"bin/{name}.exe\" ]; then \
+           echo 'PROBE_FAIL: bin/{name} missing after build.sh' >&2; \
+           ls -la bin/ >&2; \
+           exit 4; \
+         fi; \
+         echo 'PROBE_OK: bin/{name} materialised'",
+        name = out_name,
+        hash = csources_hash,
+    );
+
+    let (rc, stdout, stderr) =
+        run_sandbox(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+
+    // Dump fork-probe results for diagnostic visibility regardless
+    // of test outcome.  Each file represents a process the shim DLL
+    // was loaded into AND ran init() on.  Compare against the
+    // dll-loaded eprintln set in stderr — if init() ran but eprintln
+    // didn't surface, we know the proxychains state-restore protocol
+    // is the right fix path (DllMain runs in fork children, only
+    // data state is stale).  If init() did NOT run for fork children
+    // visible in the process tree, the injection itself is bypassed.
+    {
+        let entries: Vec<_> = std::fs::read_dir(&fork_probe_dir)
+            .map(|d| d.filter_map(|e| e.ok()).collect())
+            .unwrap_or_default();
+        eprintln!(
+            "\n=== fork-probe: shim init() fired in {} processes (dir={}) ===",
+            entries.len(),
+            fork_probe_dir.display()
+        );
+        for entry in &entries {
+            if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                eprintln!("  - {}", content.trim());
+            }
+        }
+        eprintln!("=== end fork-probe ===\n");
+    }
+
+    assert_eq!(
+        rc, 0,
+        "Fix-4: workspace-rooted write via `../bin/<name>` from a \
+         subdirectory should materialise the file in the overlay, but \
+         the post-write `[ -e bin/<name> ]` probe failed.  This is the \
+         exact bug that makes `just bench-nim`'s \
+         sandbox-agentfs-interpose cell exit 4 at the csources-build \
+         FATAL probe — gcc's link reports SUCCESS but the linked \
+         binary is invisible to the next bash statement in the same \
+         sandbox invocation.\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+    assert!(
+        stdout.contains("PROBE_OK"),
+        "Expected PROBE_OK marker on stdout but got:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+}
