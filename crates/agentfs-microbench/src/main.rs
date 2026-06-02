@@ -1,6 +1,18 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// This is a developer-facing microbench binary, not part of the
+// shipping daemon/host surface — `println!` to stdout is the
+// intended output channel here. The same goes for the closure /
+// default-then-assign patterns clippy nudges towards; flipping
+// them costs readability without buying anything for a one-shot
+// benchmarking tool.
+#![allow(
+    clippy::disallowed_methods,
+    clippy::field_reassign_with_default,
+    clippy::redundant_closure
+)]
+
 //! Synthetic microbenchmark isolating **in-process AgentFS VFS overhead**
 //! from the IPC + kernel-FS overhead the real bench-nim cells incur.
 //!
@@ -104,26 +116,38 @@ fn main() -> Result<()> {
     for op in &ops {
         match *op {
             "readdir" => {
-                all_results.push(run_iters(args.iterations, "recursive_readdir_stat", &corpus, |c, core, _scratch| {
-                    op_readdir_stat(c, core)
-                })?);
+                all_results.push(run_iters(
+                    args.iterations,
+                    "recursive_readdir_stat",
+                    &corpus,
+                    |c, core, _scratch| op_readdir_stat(c, core),
+                )?);
             }
             "read" => {
-                all_results.push(run_iters(args.iterations, "cold_sequential_read", &corpus, |c, core, _scratch| {
-                    op_sequential_read(c, core)
-                })?);
+                all_results.push(run_iters(
+                    args.iterations,
+                    "cold_sequential_read",
+                    &corpus,
+                    |c, core, _scratch| op_sequential_read(c, core),
+                )?);
             }
             "write" => {
                 let n = args.bulk_writes;
                 let sz = args.bulk_bytes;
-                all_results.push(run_iters(args.iterations, "bulk_small_writes", &corpus, move |_c, core, scratch| {
-                    op_bulk_writes(scratch, core, n, sz)
-                })?);
+                all_results.push(run_iters(
+                    args.iterations,
+                    "bulk_small_writes",
+                    &corpus,
+                    move |_c, core, scratch| op_bulk_writes(scratch, core, n, sz),
+                )?);
             }
             "copy" => {
-                all_results.push(run_iters(args.iterations, "copy_tree", &corpus, |c, core, scratch| {
-                    op_copy_tree(c, core, scratch)
-                })?);
+                all_results.push(run_iters(
+                    args.iterations,
+                    "copy_tree",
+                    &corpus,
+                    |c, core, scratch| op_copy_tree(c, core, scratch),
+                )?);
             }
             other => anyhow::bail!("unknown op `{}` — valid: readdir,read,write,copy", other),
         }
@@ -159,9 +183,7 @@ fn default_corpus() -> Result<PathBuf> {
 /// whose backstore lives in a freshly-created scratch directory.  Both
 /// the backstore dir and a "scratch upper" dir (where write/copy ops
 /// land) are returned so each iteration gets isolated state.
-fn fresh_fscore(
-    corpus: &Path,
-) -> Result<(FsCore, tempfile::TempDir, tempfile::TempDir)> {
+fn fresh_fscore(corpus: &Path) -> Result<(FsCore, tempfile::TempDir, tempfile::TempDir)> {
     let backstore_dir = tempfile::tempdir().context("creating backstore tempdir")?;
     let scratch_dir = tempfile::tempdir().context("creating scratch tempdir")?;
 
@@ -231,7 +253,10 @@ struct OpReport {
 
 fn print_table(rows: &[OpReport]) {
     println!();
-    println!("{:<28} {:>10} {:>10} {:>9} {:>10}", "Op", "Native", "FsCore", "Ratio", "Items");
+    println!(
+        "{:<28} {:>10} {:>10} {:>9} {:>10}",
+        "Op", "Native", "FsCore", "Ratio", "Items"
+    );
     println!("{:-<28} {:->10} {:->10} {:->9} {:->10}", "", "", "", "", "");
     for r in rows {
         let ratio = r.fscore.as_secs_f64() / r.native.as_secs_f64().max(1e-9);
@@ -278,7 +303,11 @@ fn op_readdir_stat(corpus: &Path, core: &FsCore) -> Result<IterTiming> {
     })?;
     let fscore = start.elapsed();
 
-    Ok(IterTiming { native, fscore, items: native_items.max(fscore_items) })
+    Ok(IterTiming {
+        native,
+        fscore,
+        items: native_items.max(fscore_items),
+    })
 }
 
 // ─── Op 2: cold sequential read ─────────────────────────────────────────
@@ -340,7 +369,11 @@ fn op_sequential_read(corpus: &Path, core: &FsCore) -> Result<IterTiming> {
     }
     let fscore = start.elapsed();
 
-    Ok(IterTiming { native, fscore, items: n })
+    Ok(IterTiming {
+        native,
+        fscore,
+        items: n,
+    })
 }
 
 // ─── Op 3: bulk small-file creates ──────────────────────────────────────
@@ -371,14 +404,19 @@ fn op_bulk_writes(scratch: &Path, core: &FsCore, n: usize, sz: usize) -> Result<
     let start = Instant::now();
     for i in 0..n {
         let vfs_path = vfs_dir.join(format!("f_{:06}", i));
-        let h = core.create(&pid, &vfs_path, &opts)
+        let h = core
+            .create(&pid, &vfs_path, &opts)
             .with_context(|| format!("FsCore::create {}", vfs_path.display()))?;
         let _ = core.write(&pid, h, 0, &payload)?;
         let _ = core.close(&pid, h);
     }
     let fscore = start.elapsed();
 
-    Ok(IterTiming { native, fscore, items: n })
+    Ok(IterTiming {
+        native,
+        fscore,
+        items: n,
+    })
 }
 
 // ─── Op 4: copy-tree ────────────────────────────────────────────────────
@@ -459,7 +497,11 @@ fn op_copy_tree(corpus: &Path, core: &FsCore, scratch: &Path) -> Result<IterTimi
     }
     let fscore = start.elapsed();
 
-    Ok(IterTiming { native, fscore, items: n })
+    Ok(IterTiming {
+        native,
+        fscore,
+        items: n,
+    })
 }
 
 // ─── helpers ────────────────────────────────────────────────────────────
