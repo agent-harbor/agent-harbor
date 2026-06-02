@@ -461,6 +461,101 @@ ah manager channels [--remote-server <URL>] test <CHANNEL_ID>
 Only the manager status and channel endpoints listed above are implemented for
 REST in M18. SDK-scoped manager APIs planned for M19 are not exposed here.
 
+##### Joining a chat network (Telegram / Slack / Discord)
+
+The chat-network commands below let an authenticated user bind their AH
+identity to a personal chat with the platform bot, or bind a group room
+to a workspace. Telegram is shipped first; Slack and Discord land later
+as additional `--network` values with identical CLI shape. The
+underlying routing model is described in
+[External-Conversation-Routing.md](External-Conversation-Routing.md).
+
+```text
+ah manager join <NETWORK> [--remote-server <URL>] [--tenant <TENANT_ID>] [--print-url]
+ah manager bindings list   [--network <NETWORK>] [--remote-server <URL>]
+ah manager bindings revoke <BINDING_ID> [--remote-server <URL>]
+ah manager rooms list      [--network <NETWORK>] [--remote-server <URL>]
+ah manager rooms show      <ROOM_BINDING_ID> [--remote-server <URL>]
+ah manager rooms invite    <NETWORK> --workspace <WORKSPACE_ID> [--remote-server <URL>]
+ah manager rooms revoke    <ROOM_BINDING_ID> [--remote-server <URL>]
+```
+
+`<NETWORK>` is one of `telegram`, `slack`, `discord` (forward-looking;
+only `telegram` is shipped today).
+
+**`ah manager join <network>`** — request a connect URL for a private
+chat between the running user and the platform bot.
+
+- Mints (or re-mints if expired) a short-lived signed start-token.
+- Prints the network-specific deep link to stdout. For Telegram this
+  is `https://t.me/<BotUsername>?start=<jwt>`; for Slack/Discord the
+  shape comes from the relevant `ConversationalChannel` impl.
+- **Idempotent** — re-running `ah manager join <network>` while an
+  unconsumed token already exists prints the same URL. After the user
+  follows the link and the bot consumes the token, subsequent runs
+  detect the existing `chat_user_bindings` row and print an
+  "already connected" message that links to
+  `ah manager status --network <network>` for binding info. Use
+  `--print-url` to force re-printing the network's "open existing
+  chat" URL (Telegram: `https://t.me/<BotUsername>`) instead.
+- If the user belongs to more than one tenant and `--tenant` is not
+  given, the CLI lists their tenants and prompts for a choice;
+  scriptable use cases should pass `--tenant`.
+
+**`ah manager bindings list/revoke`** — manage _per-user private-chat_
+bindings (the `chat_user_bindings` table). `revoke` cleanly disconnects
+a user from a chat network for one tenant; subsequent `join` re-mints a
+fresh token.
+
+**`ah manager rooms invite <network> --workspace <ws>`** — mints a
+room-bind token for a specific workspace and prints the network's
+"add the bot then run `/connect <token>`" instructions. Used by
+Flow A in [External-Conversation-Routing.md](External-Conversation-Routing.md). Flow B
+(bot-driven `/connect` selection from inside the room) needs no CLI
+companion — it's a chat-side operation.
+
+**`ah manager rooms list/show/revoke`** — manage _per-workspace
+group-chat_ bindings (the `chat_room_bindings` table). Workspace admins
+use `revoke` to disconnect a room.
+
+###### Examples
+
+```text
+# Set up Telegram for myself (private chat).
+$ ah manager join telegram
+Open this link to start chatting with the agent:
+https://t.me/AgentHarborBot?start=eyJhbGc...
+
+$ ah manager join telegram          # idempotent re-run
+You are already connected on Telegram (tenant=acme).
+Open your existing chat: https://t.me/AgentHarborBot
+
+# Connect a group room to a workspace (admin operation).
+$ ah manager rooms invite telegram --workspace acme/web
+Token: eyJhbGc... (valid for 1h, single-use)
+Next steps:
+  1. Add @AgentHarborBot to your Telegram group.
+  2. In the group, send: /connect eyJhbGc...
+
+# Audit
+$ ah manager rooms list
+ID    NETWORK   WORKSPACE   PLATFORM_CHAT_ID   BOUND_AT             BOUND_BY
+r-21  telegram  acme/web    -1001234567890     2026-06-02 14:11 UTC alice@acme
+
+$ ah manager rooms revoke r-21
+Revoked binding r-21.  The bot will leave the room on next inbound.
+```
+
+###### Operator overrides (channel CRUD vs. user-facing onboarding)
+
+The `ah manager channels` commands earlier in this section operate on
+the _bot itself_ (token, transport mode, public URL) and are used by
+the tenant owner / operator. The `ah manager join` / `bindings` /
+`rooms` commands operate on _identity bindings_ and are used by every
+team member. The two surfaces don't overlap: a tenant admin uses
+`channels` to set up a branded bot once, then each user uses `join` to
+connect themselves to it.
+
 #### CLI/REST parity table
 
 This table is parsed by `verify_cli_rest_parity`. Commands marked `planned`
@@ -468,93 +563,101 @@ must include a note and are not treated as implemented mappings.
 
 <!-- CLI_REST_PARITY:BEGIN -->
 
-| Status      | Endpoint                                                | Command                                                                     | Notes                                                                            |
-| ----------- | ------------------------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| planned     | POST /api/v1/tasks                                      | ah task create --remote-server <URL>                                        | Direct CLI remote task creation is not wired in M18                              |
-| implemented | GET /api/v1/tasks/{id}                                  | ah task get <TASK_ID>                                                       | -                                                                                |
-| implemented | GET /api/v1/tasks/{id}/sessions                         | ah task sessions <TASK_ID>                                                  | -                                                                                |
-| implemented | POST /api/v1/tasks/{id}/pause                           | ah task pause <TASK_ID>                                                     | -                                                                                |
-| implemented | POST /api/v1/tasks/{id}/resume                          | ah task resume <TASK_ID>                                                    | -                                                                                |
-| implemented | POST /api/v1/tasks/{id}/stop                            | ah task stop <TASK_ID>                                                      | -                                                                                |
-| implemented | DELETE /api/v1/tasks/{id}                               | ah task cancel <TASK_ID>                                                    | -                                                                                |
-| implemented | GET /api/v1/tasks/{id}/diff                             | ah task diff <TASK_ID>                                                      | Deprecated task-level diff                                                       |
-| implemented | GET /api/v1/sessions                                    | ah session list                                                             | -                                                                                |
-| implemented | GET /api/v1/sessions/{id}                               | ah session show <SESSION_ID>                                                | Alias ah session get                                                             |
-| implemented | GET /api/v1/sessions/{id}/logs                          | ah session logs <SESSION_ID>                                                | Alias ah session tail                                                            |
-| implemented | POST /api/v1/sessions/{id}/prompt                       | ah session prompt <SESSION_ID> --message <TEXT>                             | -                                                                                |
-| implemented | POST /api/v1/sessions/{id}/pause                        | ah session pause <SESSION_ID>                                               | -                                                                                |
-| implemented | POST /api/v1/sessions/{id}/resume                       | ah session resume <SESSION_ID>                                              | Message injection is separate                                                    |
-| implemented | POST /api/v1/sessions/{id}/stop                         | ah session stop <SESSION_ID>                                                | -                                                                                |
-| implemented | DELETE /api/v1/sessions/{id}                            | ah session cancel <SESSION_ID>                                              | -                                                                                |
-| implemented | GET /api/v1/sessions/{id}/files                         | ah session files <SESSION_ID>                                               | -                                                                                |
-| implemented | GET /api/v1/sessions/{id}/files/content/{path}          | ah session file <SESSION_ID> <PATH>                                         | -                                                                                |
-| implemented | GET /api/v1/sessions/{id}/diff                          | ah session diff <SESSION_ID>                                                | -                                                                                |
-| implemented | GET /api/v1/sessions/{id}/diff/{path}                   | ah session diff <SESSION_ID> <PATH>                                         | -                                                                                |
-| implemented | GET /api/v1/sessions/{id}/timeline                      | ah session timeline <SESSION_ID>                                            | -                                                                                |
-| implemented | GET /api/v1/sessions/{id}/fs-snapshots                  | ah session snapshots <SESSION_ID>                                           | -                                                                                |
-| implemented | POST /api/v1/sessions/{id}/fs-snapshots                 | ah session snapshot <SESSION_ID>                                            | -                                                                                |
-| implemented | POST /api/v1/sessions/{id}/moments                      | ah session moment <SESSION_ID>                                              | -                                                                                |
-| implemented | POST /api/v1/sessions/{id}/seek                         | ah session seek <SESSION_ID>                                                | -                                                                                |
-| implemented | POST /api/v1/sessions/{id}/branch                       | ah session branch <SESSION_ID>                                              | -                                                                                |
-| implemented | POST /api/v1/sessions/{id}/session-branch               | ah session branch-from-session <SESSION_ID>                                 | -                                                                                |
-| implemented | GET /api/v1/sessions/{id}/branches                      | ah session branches <SESSION_ID>                                            | -                                                                                |
-| implemented | POST /api/v1/sessions/{id}/summarize                    | ah session summarize <SESSION_ID>                                           | -                                                                                |
-| implemented | GET /api/v1/sessions/{id}/recording                     | ah session recording <SESSION_ID>                                           | -                                                                                |
-| implemented | GET /api/v1/snapshots                                   | ah snapshot list                                                            | -                                                                                |
-| implemented | POST /api/v1/snapshots                                  | ah snapshot create                                                          | -                                                                                |
-| implemented | GET /api/v1/snapshots/{id}                              | ah snapshot show <SNAPSHOT_ID>                                              | -                                                                                |
-| implemented | DELETE /api/v1/snapshots/{id}                           | ah snapshot delete <SNAPSHOT_ID>                                            | -                                                                                |
-| implemented | GET /api/v1/snapshots/{id}/diff                         | ah snapshot diff <SNAPSHOT_ID> <AGAINST>                                    | against is a query parameter                                                     |
-| implemented | GET /api/v1/branches                                    | ah branch list                                                              | -                                                                                |
-| implemented | POST /api/v1/branches                                   | ah branch create --from-snapshot <SNAPSHOT_ID>                              | -                                                                                |
-| implemented | GET /api/v1/branches/{id}                               | ah branch show <BRANCH_ID>                                                  | -                                                                                |
-| implemented | DELETE /api/v1/branches/{id}                            | ah branch delete <BRANCH_ID>                                                | -                                                                                |
-| implemented | GET /api/v1/branches/{id}/diff                          | ah branch diff <BRANCH_ID>                                                  | -                                                                                |
-| implemented | GET /api/v1/branches/{id}/files/{path}                  | ah branch file <BRANCH_ID> <PATH>                                           | -                                                                                |
-| planned     | PUT /api/v1/branches/{id}/files/{path}                  | ah branch file put <BRANCH_ID> <PATH>                                       | REST endpoint is implemented; CLI write command is not wired in M18              |
-| planned     | DELETE /api/v1/branches/{id}/files/{path}               | ah branch file delete <BRANCH_ID> <PATH>                                    | REST endpoint is implemented; CLI delete command is not wired in M18             |
-| planned     | POST /api/v1/branches/{id}/directories/{path}           | ah branch mkdir <BRANCH_ID> <PATH>                                          | REST endpoint is implemented; CLI mkdir command is not wired in M18              |
-| planned     | POST /api/v1/branches/{id}/moves                        | ah branch mv <BRANCH_ID> <FROM> <TO>                                        | REST endpoint is implemented; CLI move command is not wired in M18               |
-| implemented | GET /api/v1/agentfs/blobs/{algorithm}/{hash}            | none                                                                        | CAS blob fetch; `algorithm=b3` supported                                         |
-| implemented | GET /api/v1/agentfs/branches/{id}/manifest              | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                      |
-| implemented | GET /api/v1/agentfs/snapshots/{id}/manifest             | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                      |
-| implemented | GET /api/v1/agentfs/branches/{id}/ahr                   | none                                                                        | Exports branch head as snapshot-carrying AHR; supports `includeSnapshot`         |
-| implemented | GET /api/v1/agentfs/snapshots/{id}/ahr                  | none                                                                        | Exports snapshot as snapshot-carrying AHR; supports `includeSnapshot`            |
-| implemented | GET /api/v1/agentfs/branches/{id}/status                | none                                                                        | Local/import materialization, fetch progress, and import evidence                |
-| implemented | POST /api/v1/agentfs/imports                            | none                                                                        | Loopback `agent-harbor://fs/branch/{bid}?host=...` import; returns mount path    |
-| implemented | POST /api/v1/agentfs/imports/ahr                        | ah agent record import <FILE.ahr>                                           | Imports AHR snapshot payload and returns mount path                              |
-| implemented | DELETE /api/v1/agentfs/imports/{id}                     | none                                                                        | Removes local import mount and releases CAS pins                                 |
-| implemented | POST /api/v1/agentfs/branches/{id}/prefetch             | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                       |
-| implemented | GET /api/v1/tasks/{id}/feedback                         | ah feedback list --task <TASK_ID>                                           | -                                                                                |
-| implemented | GET /api/v1/tasks/{id}/feedback/{fid}                   | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                |
-| implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond          | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                |
-| implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}                | ah feedback withdraw <FEEDBACK_ID> --task <TASK_ID>                         | -                                                                                |
-| implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content           | ah feedback content list <FEEDBACK_ID> --task <TASK_ID>                     | -                                                                                |
-| implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content/{path}    | ah feedback content get <FEEDBACK_ID> <PATH> --task <TASK_ID>               | -                                                                                |
-| implemented | PUT /api/v1/tasks/{id}/feedback/{fid}/content/{path}    | ah feedback content put <FEEDBACK_ID> <PATH> --task <TASK_ID> --file <FILE> | -                                                                                |
-| implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}/content/{path} | ah feedback content delete <FEEDBACK_ID> <PATH> --task <TASK_ID>            | -                                                                                |
-| implemented | GET /api/v1/manager/status                              | ah manager status                                                           | -                                                                                |
-| implemented | GET /api/v1/manager/channels                            | ah manager channels list                                                    | -                                                                                |
-| implemented | POST /api/v1/manager/channels                           | ah manager channels create --type <TYPE>                                    | -                                                                                |
-| implemented | GET /api/v1/manager/channels/{id}                       | ah manager channels show <CHANNEL_ID>                                       | -                                                                                |
-| implemented | PATCH /api/v1/manager/channels/{id}                     | ah manager channels update <CHANNEL_ID>                                     | -                                                                                |
-| implemented | DELETE /api/v1/manager/channels/{id}                    | ah manager channels delete <CHANNEL_ID>                                     | -                                                                                |
-| implemented | POST /api/v1/manager/channels/{id}/test                 | ah manager channels test <CHANNEL_ID>                                       | -                                                                                |
-| implemented | GET /api/v1/manager/voice-descriptors                   | none                                                                        | REST metadata for future manager voice MCP/UI wiring                             |
-| implemented | GET /api/v1/sdk                                         | none                                                                        | TaskOrchestrationSDK capability discovery                                        |
-| implemented | POST /api/v1/tasks/{id}/sub-sessions                    | none                                                                        | TaskOrchestrationSDK task-scoped sub-session spawn                               |
-| implemented | GET /api/v1/tasks/{id}/loop-state                       | none                                                                        | TaskOrchestrationSDK loop-state read with ETag                                   |
-| implemented | PUT /api/v1/tasks/{id}/loop-state                       | none                                                                        | TaskOrchestrationSDK loop-state write with If-Match                              |
-| implemented | POST /api/v1/tasks/{id}/milestones/append               | none                                                                        | TaskOrchestrationSDK milestone append                                            |
-| implemented | GET /api/v1/tasks/{id}/memory/{filename}                | none                                                                        | TaskOrchestrationSDK manager memory read                                         |
-| implemented | PUT /api/v1/tasks/{id}/memory/{filename}                | none                                                                        | TaskOrchestrationSDK manager memory replace                                      |
-| implemented | POST /api/v1/tasks/{id}/memory/{filename}/append        | none                                                                        | TaskOrchestrationSDK manager memory append                                       |
-| implemented | POST /api/v1/tasks/{id}/memory/search                   | none                                                                        | TaskOrchestrationSDK manager memory search                                       |
-| implemented | POST /api/v1/manager/notifications                      | none                                                                        | TaskOrchestrationSDK outbound notification                                       |
-| planned     | none                                                    | ah session resume <SESSION_ID> --message <TEXT>                             | REST resume has no message body; use ah session prompt after resume              |
-| planned     | none                                                    | ah session attach <SESSION_ID>                                              | Local multiplexer attach has no REST endpoint or CLI implementation in M18       |
-| planned     | none                                                    | ah session run <SESSION_ID> <PROCESS>                                       | Local namespace process launch has no REST endpoint or CLI implementation in M18 |
-| planned     | none                                                    | ah session diff --format split/html                                         | Current CLI prints server unified diffs only                                     |
+| Status      | Endpoint                                                | Command                                                                     | Notes                                                                                      |
+| ----------- | ------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| planned     | POST /api/v1/tasks                                      | ah task create --remote-server <URL>                                        | Direct CLI remote task creation is not wired in M18                                        |
+| implemented | GET /api/v1/tasks/{id}                                  | ah task get <TASK_ID>                                                       | -                                                                                          |
+| implemented | GET /api/v1/tasks/{id}/sessions                         | ah task sessions <TASK_ID>                                                  | -                                                                                          |
+| implemented | POST /api/v1/tasks/{id}/pause                           | ah task pause <TASK_ID>                                                     | -                                                                                          |
+| implemented | POST /api/v1/tasks/{id}/resume                          | ah task resume <TASK_ID>                                                    | -                                                                                          |
+| implemented | POST /api/v1/tasks/{id}/stop                            | ah task stop <TASK_ID>                                                      | -                                                                                          |
+| implemented | DELETE /api/v1/tasks/{id}                               | ah task cancel <TASK_ID>                                                    | -                                                                                          |
+| implemented | GET /api/v1/tasks/{id}/diff                             | ah task diff <TASK_ID>                                                      | Deprecated task-level diff                                                                 |
+| implemented | GET /api/v1/sessions                                    | ah session list                                                             | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}                               | ah session show <SESSION_ID>                                                | Alias ah session get                                                                       |
+| implemented | GET /api/v1/sessions/{id}/logs                          | ah session logs <SESSION_ID>                                                | Alias ah session tail                                                                      |
+| implemented | POST /api/v1/sessions/{id}/prompt                       | ah session prompt <SESSION_ID> --message <TEXT>                             | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/pause                        | ah session pause <SESSION_ID>                                               | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/resume                       | ah session resume <SESSION_ID>                                              | Message injection is separate                                                              |
+| implemented | POST /api/v1/sessions/{id}/stop                         | ah session stop <SESSION_ID>                                                | -                                                                                          |
+| implemented | DELETE /api/v1/sessions/{id}                            | ah session cancel <SESSION_ID>                                              | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/files                         | ah session files <SESSION_ID>                                               | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/files/content/{path}          | ah session file <SESSION_ID> <PATH>                                         | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/diff                          | ah session diff <SESSION_ID>                                                | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/diff/{path}                   | ah session diff <SESSION_ID> <PATH>                                         | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/timeline                      | ah session timeline <SESSION_ID>                                            | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/fs-snapshots                  | ah session snapshots <SESSION_ID>                                           | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/fs-snapshots                 | ah session snapshot <SESSION_ID>                                            | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/moments                      | ah session moment <SESSION_ID>                                              | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/seek                         | ah session seek <SESSION_ID>                                                | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/branch                       | ah session branch <SESSION_ID>                                              | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/session-branch               | ah session branch-from-session <SESSION_ID>                                 | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/branches                      | ah session branches <SESSION_ID>                                            | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/summarize                    | ah session summarize <SESSION_ID>                                           | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/recording                     | ah session recording <SESSION_ID>                                           | -                                                                                          |
+| implemented | GET /api/v1/snapshots                                   | ah snapshot list                                                            | -                                                                                          |
+| implemented | POST /api/v1/snapshots                                  | ah snapshot create                                                          | -                                                                                          |
+| implemented | GET /api/v1/snapshots/{id}                              | ah snapshot show <SNAPSHOT_ID>                                              | -                                                                                          |
+| implemented | DELETE /api/v1/snapshots/{id}                           | ah snapshot delete <SNAPSHOT_ID>                                            | -                                                                                          |
+| implemented | GET /api/v1/snapshots/{id}/diff                         | ah snapshot diff <SNAPSHOT_ID> <AGAINST>                                    | against is a query parameter                                                               |
+| implemented | GET /api/v1/branches                                    | ah branch list                                                              | -                                                                                          |
+| implemented | POST /api/v1/branches                                   | ah branch create --from-snapshot <SNAPSHOT_ID>                              | -                                                                                          |
+| implemented | GET /api/v1/branches/{id}                               | ah branch show <BRANCH_ID>                                                  | -                                                                                          |
+| implemented | DELETE /api/v1/branches/{id}                            | ah branch delete <BRANCH_ID>                                                | -                                                                                          |
+| implemented | GET /api/v1/branches/{id}/diff                          | ah branch diff <BRANCH_ID>                                                  | -                                                                                          |
+| implemented | GET /api/v1/branches/{id}/files/{path}                  | ah branch file <BRANCH_ID> <PATH>                                           | -                                                                                          |
+| planned     | PUT /api/v1/branches/{id}/files/{path}                  | ah branch file put <BRANCH_ID> <PATH>                                       | REST endpoint is implemented; CLI write command is not wired in M18                        |
+| planned     | DELETE /api/v1/branches/{id}/files/{path}               | ah branch file delete <BRANCH_ID> <PATH>                                    | REST endpoint is implemented; CLI delete command is not wired in M18                       |
+| planned     | POST /api/v1/branches/{id}/directories/{path}           | ah branch mkdir <BRANCH_ID> <PATH>                                          | REST endpoint is implemented; CLI mkdir command is not wired in M18                        |
+| planned     | POST /api/v1/branches/{id}/moves                        | ah branch mv <BRANCH_ID> <FROM> <TO>                                        | REST endpoint is implemented; CLI move command is not wired in M18                         |
+| implemented | GET /api/v1/agentfs/blobs/{algorithm}/{hash}            | none                                                                        | CAS blob fetch; `algorithm=b3` supported                                                   |
+| implemented | GET /api/v1/agentfs/branches/{id}/manifest              | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
+| implemented | GET /api/v1/agentfs/snapshots/{id}/manifest             | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
+| implemented | GET /api/v1/agentfs/branches/{id}/ahr                   | none                                                                        | Exports branch head as snapshot-carrying AHR; supports `includeSnapshot`                   |
+| implemented | GET /api/v1/agentfs/snapshots/{id}/ahr                  | none                                                                        | Exports snapshot as snapshot-carrying AHR; supports `includeSnapshot`                      |
+| implemented | GET /api/v1/agentfs/branches/{id}/status                | none                                                                        | Local/import materialization, fetch progress, and import evidence                          |
+| implemented | POST /api/v1/agentfs/imports                            | none                                                                        | Loopback `agent-harbor://fs/branch/{bid}?host=...` import; returns mount path              |
+| implemented | POST /api/v1/agentfs/imports/ahr                        | ah agent record import <FILE.ahr>                                           | Imports AHR snapshot payload and returns mount path                                        |
+| implemented | DELETE /api/v1/agentfs/imports/{id}                     | none                                                                        | Removes local import mount and releases CAS pins                                           |
+| implemented | POST /api/v1/agentfs/branches/{id}/prefetch             | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                                 |
+| implemented | GET /api/v1/tasks/{id}/feedback                         | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
+| implemented | GET /api/v1/tasks/{id}/feedback/{fid}                   | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
+| implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond          | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
+| implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}                | ah feedback withdraw <FEEDBACK_ID> --task <TASK_ID>                         | -                                                                                          |
+| implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content           | ah feedback content list <FEEDBACK_ID> --task <TASK_ID>                     | -                                                                                          |
+| implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content/{path}    | ah feedback content get <FEEDBACK_ID> <PATH> --task <TASK_ID>               | -                                                                                          |
+| implemented | PUT /api/v1/tasks/{id}/feedback/{fid}/content/{path}    | ah feedback content put <FEEDBACK_ID> <PATH> --task <TASK_ID> --file <FILE> | -                                                                                          |
+| implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}/content/{path} | ah feedback content delete <FEEDBACK_ID> <PATH> --task <TASK_ID>            | -                                                                                          |
+| implemented | GET /api/v1/manager/status                              | ah manager status                                                           | -                                                                                          |
+| implemented | GET /api/v1/manager/channels                            | ah manager channels list                                                    | -                                                                                          |
+| implemented | POST /api/v1/manager/channels                           | ah manager channels create --type <TYPE>                                    | -                                                                                          |
+| implemented | GET /api/v1/manager/channels/{id}                       | ah manager channels show <CHANNEL_ID>                                       | -                                                                                          |
+| implemented | PATCH /api/v1/manager/channels/{id}                     | ah manager channels update <CHANNEL_ID>                                     | -                                                                                          |
+| implemented | DELETE /api/v1/manager/channels/{id}                    | ah manager channels delete <CHANNEL_ID>                                     | -                                                                                          |
+| implemented | POST /api/v1/manager/channels/{id}/test                 | ah manager channels test <CHANNEL_ID>                                       | -                                                                                          |
+| planned     | POST /api/v1/chat/start-tokens                          | ah manager join <NETWORK>                                                   | Mints private-chat start-token; body carries network; see External-Conversation-Routing.md |
+| planned     | GET /api/v1/chat/bindings                               | ah manager bindings list [--network <NETWORK>]                              | Lists current user's private-chat bindings across networks                                 |
+| planned     | DELETE /api/v1/chat/bindings/{id}                       | ah manager bindings revoke <BINDING_ID>                                     | Revokes a private-chat binding                                                             |
+| planned     | POST /api/v1/chat/room-tokens                           | ah manager rooms invite <NETWORK> --workspace <WS>                          | Mints group-binding token; body carries network + workspace                                |
+| planned     | GET /api/v1/chat/rooms                                  | ah manager rooms list                                                       | Group-chat bindings index across networks                                                  |
+| planned     | GET /api/v1/chat/rooms/{id}                             | ah manager rooms show <ROOM_BINDING_ID>                                     | Group-chat binding detail                                                                  |
+| planned     | DELETE /api/v1/chat/rooms/{id}                          | ah manager rooms revoke <ROOM_BINDING_ID>                                   | Group-chat binding revoke                                                                  |
+| planned     | POST /api/v1/chat/{network}/webhook/{secret}            | none                                                                        | Network → AH inbound delivery; secret resolves to a `manager_channels` row                 |
+| implemented | GET /api/v1/manager/voice-descriptors                   | none                                                                        | REST metadata for future manager voice MCP/UI wiring                                       |
+| implemented | GET /api/v1/sdk                                         | none                                                                        | TaskOrchestrationSDK capability discovery                                                  |
+| implemented | POST /api/v1/tasks/{id}/sub-sessions                    | none                                                                        | TaskOrchestrationSDK task-scoped sub-session spawn                                         |
+| implemented | GET /api/v1/tasks/{id}/loop-state                       | none                                                                        | TaskOrchestrationSDK loop-state read with ETag                                             |
+| implemented | PUT /api/v1/tasks/{id}/loop-state                       | none                                                                        | TaskOrchestrationSDK loop-state write with If-Match                                        |
+| implemented | POST /api/v1/tasks/{id}/milestones/append               | none                                                                        | TaskOrchestrationSDK milestone append                                                      |
+| implemented | GET /api/v1/tasks/{id}/memory/{filename}                | none                                                                        | TaskOrchestrationSDK manager memory read                                                   |
+| implemented | PUT /api/v1/tasks/{id}/memory/{filename}                | none                                                                        | TaskOrchestrationSDK manager memory replace                                                |
+| implemented | POST /api/v1/tasks/{id}/memory/{filename}/append        | none                                                                        | TaskOrchestrationSDK manager memory append                                                 |
+| implemented | POST /api/v1/tasks/{id}/memory/search                   | none                                                                        | TaskOrchestrationSDK manager memory search                                                 |
+| implemented | POST /api/v1/manager/notifications                      | none                                                                        | TaskOrchestrationSDK outbound notification                                                 |
+| planned     | none                                                    | ah session resume <SESSION_ID> --message <TEXT>                             | REST resume has no message body; use ah session prompt after resume                        |
+| planned     | none                                                    | ah session attach <SESSION_ID>                                              | Local multiplexer attach has no REST endpoint or CLI implementation in M18                 |
+| planned     | none                                                    | ah session run <SESSION_ID> <PROCESS>                                       | Local namespace process launch has no REST endpoint or CLI implementation in M18           |
+| planned     | none                                                    | ah session diff --format split/html                                         | Current CLI prints server unified diffs only                                               |
 
 <!-- CLI_REST_PARITY:END -->
 

@@ -879,17 +879,92 @@ A hamburger/settings icon (≡) opens a dropdown menu with:
   - Executor IDs can be pasted in the chat to tell the manager agent which executors to use for a task
 
 - **Manager Agent Section**:
-  - Status indicator (● online / ○ offline)
-  - Sub-menu showing communication channel presence:
-    - Each channel: network name + status (e.g., "Slack — online", "Discord — offline")
-    - Click to open the channel (network-specific URL) or copy the handle
-  - "Onboard to new channel" option at the bottom — launches the channel onboarding wizard
-    (uses `POST /api/v1/manager/channels` with channel-type-specific config;
-    see [REST-Service/API.md](REST-Service/API.md) Manager Agent section for
-    request/response shapes and per-type config requirements)
+  - Status indicator (● online / ○ offline) for the manager agent itself
+  - Sub-menu showing **per-user private-chat presence** on each chat
+    network (Telegram first; Slack and Discord follow the same pattern;
+    see [External-Conversation-Routing.md](External-Conversation-Routing.md) for the
+    cross-network model):
+    - Each row: network name + state badge:
+      - **Online** (green) — the current user has an active
+        `chat_user_bindings` row for this network. Clicking opens
+        the existing chat with the bot — `https://t.me/<BotUsername>`
+        for Telegram, the analogous URL for other networks.
+      - **Pending connect** (amber) — a deep-link token has been
+        minted in this session but not yet consumed. Clicking re-opens
+        the deep link.
+      - **Not connected** (grey) — no binding. Clicking calls
+        `ah manager join`'s REST equivalent (mint a start-token,
+        receive the deep link, open the link in a new tab).
+      - **Errored** (red) — last bot worker iteration reported a
+        token/network error. Click opens a tooltip with the error and
+        a "Reconnect" button that revokes the binding and re-mints.
+    - Each row has a kebab menu with: "Copy bot handle", "Disconnect
+      <network>", and (for admins) "Manage bot…" (links to the channel
+      CRUD form).
+  - "Onboard to new channel" option at the bottom — launches the
+    channel onboarding wizard (uses `POST /api/v1/manager/channels`
+    with channel-type-specific config; see
+    [REST-Service/API.md](REST-Service/API.md) Manager Agent section
+    for request/response shapes and per-type config requirements).
+    This is the _operator-level_ surface for registering a new branded
+    bot for the tenant; it is distinct from the _per-user_ "Connect"
+    button described above.
 
 - **Settings** link
 - **About Agent Harbor** link
+
+##### Per-user binding semantics
+
+The presence state shown in this menu is **per-user**, not per-tenant.
+Two members of the same tenant see different states: each connects
+their own AH identity to the platform bot via their own deep link.
+
+For users who belong to **multiple tenants**, each tenant has its own
+row in the binding list. The menu shows one entry per
+`(channel_type, tenant_id)` the user has access to. Clicking "Connect"
+on a tenant whose binding is missing mints a token scoped to that
+tenant.
+
+##### Group chat onboarding (workspace settings page)
+
+Connecting a _group_ room is per-workspace, not per-user. The flow
+lives on the workspace settings page (not the account menu), because:
+
+- The binding scope is `(channel_type, platform_chat_id) → (tenant,
+workspace)`, so the workspace context must be explicit.
+- A workspace admin (not every user) is the appropriate authorizer.
+
+On a workspace's settings page, a "Chat rooms" section shows:
+
+- A table of currently-bound rooms (`channel_type`, room title /
+  platform_chat_id, bound-by user, bound-at timestamp, "Revoke" action).
+- A "Connect a chat room" button per supported network. Clicking it:
+  1. Mints a single-use room-bind token via
+     `POST /api/v1/manager/rooms/invite` for this workspace.
+  2. Shows a modal with the token + per-network instructions:
+     "Add `@AgentHarborBot` to your Telegram group, then send
+     `/connect <token>` in the group within the next hour."
+  3. Optionally polls for the binding to appear and dismisses the modal
+     on success (or surfaces a toast notification).
+
+Group binding can also be initiated _from within the room_ (Flow B in
+[External-Conversation-Routing.md](External-Conversation-Routing.md)): a privately-bound
+user runs `/connect` with no token, the bot replies with a list of
+_that user's_ workspaces, and the user picks one. No WebUI step is
+needed for Flow B — the user's existing private binding proves their
+workspace access. The "Chat rooms" table in WebUI reflects bindings
+created by either flow identically.
+
+##### Group attention model (clarification)
+
+Bots stay in groups with Telegram-style "privacy mode" **off**, so they
+receive every message and the workspace's chat history accumulates full
+context. The agent only **acts** (invokes the LLM, replies, opens a
+task) when explicitly addressed: bot username mention, reply to one of
+the bot's previous messages, or a slash command. Background traffic is
+buffered without burning model tokens — see the
+[External-Conversation-Routing.md](External-Conversation-Routing.md) "Group attention
+model" section.
 
 #### Platform Mode (Multi-User, Multi-Team)
 
@@ -902,8 +977,14 @@ A user avatar/name button opens a dropdown menu with:
     - Grouped by OS with counts
     - Click OS to see individual executors with Copy ID
   - **Manager Agent** sub-section (same as local mode, scoped to team):
-    - Status indicator + channel presence list
-    - "Onboard to new channel" option (same API as local mode: `POST /api/v1/manager/channels`)
+    - Status indicator + chat-network presence list per the four-state
+      model documented above. Bindings are scoped to _this team_; if
+      the user is in three teams, they see the chat-network presence
+      separately under each team section (one private chat per
+      tenant — see "Per-user binding semantics" above).
+    - "Onboard to new channel" option (same API as local mode:
+      `POST /api/v1/manager/channels`) — registers a new branded bot
+      for this team.
 - **Account Settings** link
 - **Sign Out** link
 
@@ -922,17 +1003,35 @@ The Copy ID action copies the identifier to the clipboard with a brief
 
 **Standard REST API** (available in local mode — see [REST-Service/API.md](REST-Service/API.md)):
 
-| Method | Path                                | Description                        |
-| ------ | ----------------------------------- | ---------------------------------- |
-| GET    | `/api/v1/executors/summary`         | Executor counts by OS              |
-| GET    | `/api/v1/executors`                 | List individual executors with IDs |
-| GET    | `/api/v1/manager/status`            | Manager agent online status        |
-| POST   | `/api/v1/manager/channels`          | Register a new channel             |
-| GET    | `/api/v1/manager/channels`          | List registered channels           |
-| GET    | `/api/v1/manager/channels/:id`      | Get channel details                |
-| PATCH  | `/api/v1/manager/channels/:id`      | Update channel config              |
-| DELETE | `/api/v1/manager/channels/:id`      | Unregister a channel               |
-| POST   | `/api/v1/manager/channels/:id/test` | Send test message                  |
+| Method | Path                                    | Description                                                                         |
+| ------ | --------------------------------------- | ----------------------------------------------------------------------------------- |
+| GET    | `/api/v1/executors/summary`             | Executor counts by OS                                                               |
+| GET    | `/api/v1/executors`                     | List individual executors with IDs                                                  |
+| GET    | `/api/v1/manager/status`                | Manager agent online status                                                         |
+| POST   | `/api/v1/manager/channels`              | Register a new channel (bot)                                                        |
+| GET    | `/api/v1/manager/channels`              | List registered channels                                                            |
+| GET    | `/api/v1/manager/channels/:id`          | Get channel details                                                                 |
+| PATCH  | `/api/v1/manager/channels/:id`          | Update channel config                                                               |
+| DELETE | `/api/v1/manager/channels/:id`          | Unregister a channel                                                                |
+| POST   | `/api/v1/manager/channels/:id/test`     | Send test message                                                                   |
+| POST   | `/api/v1/chat/start-tokens`             | Mint per-user private-chat deep-link token (body: `{network, tenant_id}`)           |
+| GET    | `/api/v1/chat/bindings`                 | List current user's private-chat bindings (optional `?network=` filter)             |
+| GET    | `/api/v1/chat/bindings/:id`             | Get one private-chat binding                                                        |
+| DELETE | `/api/v1/chat/bindings/:id`             | Revoke a private-chat binding                                                       |
+| POST   | `/api/v1/chat/room-tokens`              | Mint a group-room bind token (body: `{network, tenant_id, workspace_id}`)           |
+| GET    | `/api/v1/chat/rooms`                    | List group-chat bindings (optional `?network=&workspace_id=` filters)               |
+| GET    | `/api/v1/chat/rooms/:id`                | Get one group-chat binding                                                          |
+| DELETE | `/api/v1/chat/rooms/:id`                | Revoke a group-chat binding                                                         |
+| POST   | `/api/v1/chat/:network/webhook/:secret` | Network → AH inbound delivery (network in path because it's the network's contract) |
+
+The `/chat/*` routes are designed once and shared by every chat
+network. Network selection happens via the **request body** for
+AH-side operations (start-tokens, bindings, rooms) so the schema is
+uniform across Telegram/Slack/Discord; the webhook receiver is the
+only route where the network appears in the **path**, because the URL
+is the contract handed to that network's servers. See the "REST
+surface" section of [External-Conversation-Routing.md](External-Conversation-Routing.md)
+for the rationale and the Telegram-Chat M2 → generic migration table.
 
 **Platform API** (multi-user/team features — see [Platform-Commercial.md](Platform-Commercial.md)):
 

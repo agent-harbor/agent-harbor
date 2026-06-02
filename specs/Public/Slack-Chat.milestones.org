@@ -1,0 +1,266 @@
+#+TITLE: Slack Chat Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin with M1 after Telegram-Chat M6 + M7 land (route unification + ConversationalChannel trait + group routing + chat_org_installs/chat_rbac_mappings/chat_project_bindings schema). Slack is the second chat-platform adapter and the first to exercise the OAuth + webhook + per-tenant org-install path of the unified abstraction.
+  :last_updated: 2026-06-02
+  :current_milestone: pending
+  :executive_summary: Four-milestone plan to ship Slack as a ConversationalChannel: M1 adapter + smoke send/receive, M2 Sign-in-with-Slack OAuth onboarding + bindings, M3 channel/group binding + attention model + Block-Kit picker, M4 production cutover + Marketplace prep. Tests mock only the LLM + Slack's Web/Events APIs; AH runs for real throughout.
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Let any Agent Harbor tenant integrate their Slack workspace with the Manager Agent, with the same UX shape as Telegram: a "Connect Slack" button mints an onboarding flow, users bind their identity, and group channels can be pinned to workspaces. Both single-workspace tenants and Enterprise Grid tenants are supported.
+  :END:
+
+  Slack is the second chat-platform adapter after Telegram. The
+  unified abstractions (=ConversationalChannel= trait, generic
+  =chat_*= schema, =/api/v1/chat/...= REST routes) shipped in
+  Telegram-Chat M6+M7 mean Slack adds **no new abstract surface area**
+  — it adds a new value of =channel_type= and one new adapter crate.
+
+  The two structural differences from Telegram are:
+
+  1. **OAuth-based onboarding** (Sign in with Slack OIDC) replaces
+     Telegram's =?start=<jwt>= deep-link.  Captured by the existing
+     =OnboardingStrategy::OAuth= variant — no new abstraction.
+  2. **Per-workspace install** model (one Slack app, N tenant
+     workspaces) replaces Telegram's per-chat install.  Captured by
+     the existing =chat_org_installs= table (introduced empty in
+     Telegram-Chat M7 specifically to avoid migration churn at this
+     milestone).
+
+  **Mock-first development.**  All M1-M4 functionality is exercised
+  against an in-process =MockSlackApiClient= (the new
+  =SlackApiClient= trait abstraction introduced in M1) plus
+  =wiremock= for the HTTPS edge (=https://slack.com/api/*=).  Real
+  Slack is touched only by:
+  - the existing =chat_slack_roundtrip.rs= wiremock test (analogue of
+    =chat_telegram_roundtrip.rs= from M0).
+  - the production cutover at the end of M4 (a real OAuth install of
+    the "Agent Harbor" Slack app into the Agent Harbor own
+    development workspace, validated manually).
+
+  No live Slack credentials live in the AH crates or test fixtures.
+  Per-tenant bot tokens (=xoxb-...=) are envelope-encrypted in the DB
+  via the TokenCipher + TenantDataKeyManager design from Telegram
+  M1.
+
+  Research that motivated this plan: see =project_chat_platforms_research.md=
+  in the AH memory store for the per-feature breakdown of Slack vs.
+  Telegram (rate-limit deltas, Enterprise Grid, Socket Mode optional
+  transport, etc.).
+
+* Milestones
+
+** M1: SlackApiClient + Events API webhook + smoke round-trip
+   :PROPERTIES:
+   :status: pending
+   :depends_on: Telegram-Chat M6, M7
+   :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
+   :END:
+
+   Ship the adapter and prove it can receive a Slack inbound and emit a Slack outbound, against a mock LLM and a wiremock Slack. No onboarding, no bindings — the test pre-loads a =chat_org_installs= row directly.
+
+*** Deliverables
+    - [ ] =crates/ah-bot-manager/src/adapters/slack/= new module:
+      - [ ] =SlackApiClient= trait (mirrors =TelegramApiClient= shape): =post_message=, =post_ephemeral=, =conversations_open=, =users_info=, =users_lookup_by_email=, =auth_test=, =conversations_history=, =search_messages=
+      - [ ] =RealSlackApiClient= built on =slack-morphism= 2.x with a configurable base URL (so wiremock can substitute)
+      - [ ] =MockSlackApiClient= — recording proxy with expectation builders (per the contract in =External-Conversation-Routing.md= §"Testing strategy")
+    - [ ] =impl ConversationalChannel for RealSlackApiClient= declaring:
+      - [ ] =channel_type() = "slack"=
+      - [ ] =conversation_unit() = SlidingWindow { default_n: 20 }=
+      - [ ] =body_format() = BodyFormat::SlackBlockKit=
+      - [ ] =mention_resolution() = StructuredField { field_path: "authorizations.0.user_id", ... }= plus body-text scan for =<@UBOT>= fallback
+      - [ ] =auth_model() = OAuthWithRefresh { ... }= for Sign-in-with-Slack (per-user) AND per-workspace app install (=xoxb-= token)
+      - [ ] =webhook_signature_scheme() = HmacSha256 { header: "X-Slack-Signature", secret_source: ... }= using the app signing secret + =X-Slack-Request-Timestamp= replay-window enforcement
+      - [ ] =recommended_inbound_transport() = InboundTransport::Webhook=
+      - [ ] =attention_capability() = AttentionCapability::FullReadActOnMention=
+    - [ ] REST handler =crates/ah-rest-server/src/handlers/chat_webhook.rs=: extend the generic =POST /api/v1/chat/{network}/webhook/{secret}= dispatcher to route =network = "slack"= to =RealSlackApiClient::parse_inbound=
+    - [ ] Inbound payload handling: =url_verification= challenge handshake (echo the =challenge= field with 200 OK within 3 s), =event_callback= envelope unwrap, event types =message.channels=, =message.im=, =message.groups=, =message.mpim=, =app_mention=
+    - [ ] Outbound: =SlackApiClient::post_message= via wiremock-friendly =reqwest= client; Markdown→Block Kit rendering of the agent's reply (covered by adapter unit test)
+    - [ ] Per-workspace base configuration: =chat_org_installs.platform_org_id= = =team_id=, =access_token_enc= = envelope-encrypted =xoxb-= token
+
+*** Out of scope (later milestones)
+    - User binding flow (M2)
+    - Channel/group binding flow (M3)
+    - Attention-model classifier (M3 — wired in but not exercised here)
+    - Enterprise Grid org-level installs (M4)
+    - Socket Mode transport (M4 / opt-in)
+    - Slack Connect cross-org channels (deferred indefinitely)
+    - Branded apps / Marketplace listing (M4)
+
+*** Verification
+    - test_name: slack_signature_verification
+      file: crates/ah-bot-manager/src/adapters/slack/tests.rs
+      description: Adapter unit test — given a fixed signing secret + body + timestamp, verify_signature accepts the documented vector and rejects body tampering, timestamp >5 min old, and missing/malformed header
+      status: pending
+    - test_name: slack_block_kit_render
+      file: crates/ah-bot-manager/src/adapters/slack/tests.rs
+      description: Markdown→Block Kit serializer round-trip: headings, code blocks, lists, @mentions, links. Asserts the produced JSON parses as valid Block Kit
+      status: pending
+    - test_name: slack_post_message_roundtrip
+      file: crates/ah-rest-server/tests/chat_slack_roundtrip.rs
+      description: wiremock stubs slack.com/api/chat.postMessage; RealSlackApiClient sends a message; assert the recorded request body has the expected channel, blocks, and Authorization header
+      status: pending
+    - test_name: slack_m1_inbound_to_outbound
+      file: crates/ah-rest-server/tests/slack_m1.rs
+      description: Test boots AH REST server + dispatcher + DB; pre-loads chat_org_installs + chat_user_bindings rows; POSTs a scripted message.im event at /api/v1/chat/slack/webhook/{secret}; mock-agent (driven by scenario) emits a reply; wiremock asserts on the outbound chat.postMessage; channel_messages DB rows reflect the round-trip
+      status: pending
+    - test_name: slack_m1_url_verification_handshake
+      file: crates/ah-rest-server/tests/slack_m1.rs
+      description: POST /api/v1/chat/slack/webhook/{secret} with type:"url_verification" returns 200 with body containing the challenge value within 3 seconds (Slack's SLA)
+      status: pending
+
+** M2: Sign-in-with-Slack OAuth + per-workspace install + user bindings
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M1
+   :END:
+
+   Ship the user-onboarding path: a tenant admin installs the AH Slack app into their workspace via OAuth; team members link their AH identity via Sign-in-with-Slack OIDC. The =chat_user_bindings= and =chat_org_installs= rows are populated by the real flow.
+
+*** Deliverables
+    - [ ] OAuth install flow: =GET /api/v1/chat/slack/install?tenant_id=...= redirects to =https://slack.com/oauth/v2/authorize?...=; callback at =GET /api/v1/chat/slack/oauth-callback= exchanges code at =oauth.v2.access= and inserts the =chat_org_installs= row (envelope-encrypted token, bot user id, scopes)
+    - [ ] User-bind flow: Sign-in-with-Slack (OIDC). =POST /api/v1/chat/start-tokens= with =\{network: "slack", tenant_id\}= returns an =OnboardingStrategy::OAuth { authorize_url, callback_state }=; callback at =GET /api/v1/chat/slack/user-oauth-callback= maps the returned =sub= (Slack user id) to the AH user and inserts =chat_user_bindings=
+    - [ ] Alternative onboarding (Flow B for users who prefer DM): =SlackApiClient::conversations_open= opens an IM channel with the user; bot posts an ephemeral button with the start-token JWT; button click hits =GET /api/v1/chat/slack/start-button?token=...= and binds
+    - [ ] Generic =GET /api/v1/chat/bindings= and =DELETE /api/v1/chat/bindings/{id}= already handle Slack (no new handlers, just verification)
+    - [ ] WebUI surface: the "Connect Slack" button in the AccountMenu (per =WebUI-PRD.md=) calls =POST /chat/start-tokens=, opens the returned =authorize_url= in a new tab
+    - [ ] CLI surface: =ah manager join slack= prints the =authorize_url= (the strategy's =DeepLink=-ish equivalent)
+    - [ ] Replay protection on OAuth callbacks: =state= parameter is a JTI added to =start_token_uses= (the M2 seen-set table generalizes across networks)
+
+*** Out of scope
+    - Channel/group binding (M3)
+    - Enterprise Grid org-wide install (M4)
+
+*** Verification
+    - test_name: slack_oauth_install_roundtrip
+      file: crates/ah-rest-server/tests/slack_m2.rs
+      description: wiremock stubs slack.com/oauth.v2.access; the install flow exchanges a scripted code and writes a chat_org_installs row; the row contains the encrypted xoxb token, team_id, bot user id, and granted scopes
+      status: pending
+    - test_name: slack_user_binding_via_oidc
+      file: crates/ah-rest-server/tests/slack_m2.rs
+      description: wiremock stubs slack.com/openid/connect/* endpoints; user clicks the OIDC link with the AH-minted state; AH receives the code, exchanges for an id_token with `sub` = test Slack user id; chat_user_bindings row is inserted; subsequent message.im event from that user routes to the tenant
+      status: pending
+    - test_name: slack_user_binding_via_dm_button
+      file: crates/ah-rest-server/tests/slack_m2.rs
+      description: Alternative flow — bot posts an ephemeral with start-token; button-click webhook delivers the click event; binding is inserted; replay protection rejects a second click with the same JTI
+      status: pending
+    - test_name: slack_oauth_state_replay_rejected
+      file: crates/ah-rest-server/tests/slack_m2.rs
+      description: Two callbacks with the same `state` value: the second is rejected; start_token_uses table contains the JTI
+      status: pending
+
+** M3: Channel/group binding + attention-model classifier + Block-Kit picker
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M2
+   :END:
+
+   Pin Slack channels to AH workspaces; let the bot read ambient channel traffic (buffer) and invoke the agent on @mention / reply / slash command.
+
+*** Deliverables
+    - [ ] =chat_room_bindings= row insertion via Flow A (workspace admin mints token in WebUI, runs =/connect <token>= in the channel after =/invite @AgentHarborBot=) and Flow B (privately-bound user runs =/connect= bare in the channel, bot replies with =chat.postEphemeral= Block-Kit picker, user selects workspace)
+    - [ ] Dispatcher branch on chat type for Slack: =channel_type = "channel" | "im" | "mpim" | "group"=. =message.im= → existing private-chat path; channel/mpim → new group path consulting =chat_room_bindings=
+    - [ ] Attention-model classifier wiring: =SlackApiClient::parse_inbound= surfaces =mention_user_ids= (from the =authorizations.0.user_id= field + scan of =text= for =<@UBOT>= patterns) + =thread_ts= for reply detection. Classifier returns =Buffer= for ambient messages, =Invoke= for @mention / reply-to-bot / slash-command =/ask= =/work=
+    - [ ] Buffering: ambient channel messages append to =channel_messages= for the bound workspace; invocation reads the recent context
+    - [ ] Block-Kit picker for Flow B: =chat.postEphemeral= with one button per workspace the running user can reach; click handler at =POST /api/v1/chat/slack/interactivity= writes the binding
+    - [ ] Slash-command surface: =/agent-harbor= (or whatever Slack's slash-command naming rules permit) configured in the app manifest; routes to =POST /api/v1/chat/slack/slash-commands=
+
+*** Out of scope
+    - Enterprise Grid + Slack Connect (M4)
+    - Marketplace listing (M4)
+    - Rate-limit handling for =conversations.history= (folded into M4 production-readiness; the agent's =chat_recent_history= tool reads from the buffered store as the primary path, so M3 doesn't depend on this)
+
+*** Verification
+    - test_name: slack_room_flow_a_token_bind
+      file: crates/ah-rest-server/tests/slack_m3.rs
+      description: WebUI session mints a room-bind token via POST /chat/room-tokens; dispatcher receives a scripted /connect <token> message_event from the channel; chat_room_bindings row is inserted with bound_by_ah_user_id matching the token issuer; subsequent channel messages route to the bound workspace
+      status: pending
+    - test_name: slack_room_flow_b_workspace_picker
+      file: crates/ah-rest-server/tests/slack_m3.rs
+      description: A privately-bound user runs bare /connect in a channel; mock receives the chat.postEphemeral call with a Block-Kit picker; the picker shows only the user's reachable workspaces; click event delivers a scripted block_actions payload; chat_room_bindings is inserted for the chosen workspace
+      status: pending
+    - test_name: slack_attention_buffer_vs_invoke
+      file: crates/ah-rest-server/tests/slack_m3.rs
+      description: Table-driven classifier over message types: plain text (no mention) → Buffer; @bot mention → Invoke; reply to one of the bot's messages → Invoke; /ask command → Invoke; messages in unbound channels are silently ignored (not even buffered)
+      status: pending
+    - test_name: slack_buffered_context_visible_to_agent
+      file: crates/ah-rest-server/tests/slack_m3.rs
+      description: 5 un-addressed messages arrive in a bound channel; then a 6th @mentions the bot; the agent invocation sees all 6 messages in chat_recent_history with the 6th flagged as the trigger
+      status: pending
+    - test_name: slack_unbound_channel_silent
+      file: crates/ah-rest-server/tests/slack_m3.rs
+      description: An inbound message in a channel with no chat_room_bindings row generates no outbound call, no LLM invocation, and no channel_messages row
+      status: pending
+
+** M4: Enterprise Grid + Socket Mode + Marketplace prep + production cutover
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M3
+   :END:
+
+   Production-readiness: org-level installs, optional Socket Mode for tenants whose firewall blocks inbound webhooks, =conversations.history= rate-limit handling for non-Marketplace installs, Marketplace listing artifacts, and the documented cutover runbook.
+
+*** Deliverables
+    - [ ] Enterprise Grid support: =chat_org_installs.install_metadata= captures =enterprise_id= alongside =team_id=; dispatcher resolves =enterprise_id-then-team_id= for inbound; OAuth scope adds =org-wide-app= where the tenant opts in
+    - [ ] Socket Mode optional transport: =SocketModeTransport= trait + =RealSocketModeTransport= (built on =slack-morphism= 's WS support) + =MockSocketModeTransport= (in-memory channel); =recommended_inbound_transport()= becomes a tenant-overridable field on =chat_org_installs= via =POST /api/v1/manager/channels/{id}= patch
+    - [ ] Rate-limit guard for =conversations.history= (non-Marketplace ~1/min): adapter caches the last successful response per channel for 70 s and serves stale on rate-limited replies; the agent's =chat_recent_history= tool prefers the buffered =channel_messages= store, =conversations.history= is the cold-cache fallback only
+    - [ ] Slack app manifest: published to the AH infra repo with the OAuth scopes, event subscriptions, slash commands, and Block-Kit interactivity URL. Production manifest installed via Slack's app-manifest CLI workflow
+    - [ ] Marketplace prep: =distribute_to_marketplace= toggle, privacy-policy URL, support-email — non-blocking for the production cutover but required if Slack tightens rate limits further
+    - [ ] Production cutover runbook (analogous to Telegram-Chat's): operator installs the AH Slack app into the Agent Harbor own development workspace via OAuth, validates by sending a DM to the bot, verifies =chat_org_installs= + first =chat_user_bindings= row, swaps the bot's =SlackApiClient= from =MockSlackApiClient= to =RealSlackApiClient= in the supervisor config
+
+*** Verification
+    - test_name: slack_enterprise_grid_routing
+      file: crates/ah-rest-server/tests/slack_m4.rs
+      description: Inbound from an Enterprise Grid workspace carries both enterprise_id and team_id; dispatcher resolves via the enterprise_id-then-team_id chain; the matching chat_org_installs row receives the event
+      status: pending
+    - test_name: slack_socket_mode_transport
+      file: crates/ah-rest-server/tests/slack_m4.rs
+      description: MockSocketModeTransport delivers a scripted message event over the in-memory channel; supervisor's SocketMode worker dispatches it identically to the Events API path; outbound goes through the same SlackApiClient.post_message
+      status: pending
+    - test_name: slack_conversations_history_rate_limit_fallback
+      file: crates/ah-rest-server/tests/slack_m4.rs
+      description: wiremock returns 429 on conversations.history; adapter serves a cached prior response (if any); chat_recent_history tool returns the buffered store entries when the cache is cold; agent invocation completes without error
+      status: pending
+    - test_name: slack_e2e_real_workspace_canary
+      file: docs/operations/slack-cutover.md (manual test plan)
+      description: Operator-driven manual cutover test: install the AH Slack app into a real Slack workspace, verify OAuth callback, send a DM to the bot from a test user, observe agent response in the channel, revoke the install, verify chat_org_installs.revoked_at is set
+      status: pending
+
+** Slack parity in the cross-network matrix
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] Add =Slack= as a column in =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_flow_b.rs= (Flow B in-room workspace picker parity)
+    - [ ] Add =Slack= as a column in =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_attention_model.rs= (FullReadActOnMention parity with Telegram + Discord + Zulip)
+    - [ ] Add =Slack= as a column in =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_rbac.rs= (default-policy + role-mapping parity)
+
+*** Verification
+    - test_name: chat_matrix_flow_b_includes_slack
+      file: tests/e2e-tests/acp-client-runs-scenario/chat_matrix_flow_b.rs
+      description: The Flow B scenario runs identically on Telegram, Slack, and Discord; assertions about which workspace is bound, who is the bound_by user, and what the bot replies are network-agnostic
+      status: pending
+    - test_name: chat_matrix_attention_model_includes_slack
+      file: tests/e2e-tests/acp-client-runs-scenario/chat_matrix_attention_model.rs
+      description: The buffer-vs-invoke classifier table is the same across all FullReadActOnMention networks; only the @mention syntax differs per network
+      status: pending
+
+* Production Cutover Runbook (high level — full detail in =docs/operations/slack-cutover.md= when M4 lands)
+
+  1. Register the "Agent Harbor" Slack app at api.slack.com/apps. Configure OAuth scopes, event subscriptions, slash commands, Block-Kit interactivity URL.
+  2. Publish the app manifest to the AH infra repo (encrypted with age, same pattern as Telegram bot tokens).
+  3. Operator-side: install the app into the AH-internal Slack workspace. Validate via real-Slack canary test (M4 verification entry above).
+  4. Mark the production install in =chat_org_installs= with =distribute_to_marketplace = false= initially; flip to =true= when ready for public listing.
+  5. Other tenants install via the "Add to Slack" button surfaced in the AH WebUI's AccountMenu (each tenant's admin OAuths their own workspace).
+
+* References
+
+  - [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]] — generic routing model, feature matrix entry for Slack.
+  - [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]] — sibling adapter shipped first; structural template for M1-M5 pattern.
+  - Slack API docs: https://docs.slack.dev/
+  - slack-morphism crate: https://crates.io/crates/slack-morphism

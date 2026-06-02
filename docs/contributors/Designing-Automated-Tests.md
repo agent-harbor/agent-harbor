@@ -140,6 +140,147 @@ ls crates/agentfs-core/tests/
 cargo test -p agentfs-core -- --list
 ```
 
+## Mocking Third-Party External Services
+
+When Agent Harbor integrates with an external service that we don't
+control — an LLM, a chat platform (Telegram/Slack/Discord/Teams/Zulip),
+or an issue tracker (GitHub/GitLab/JIRA/Linear/…) — tests follow a
+single rule:
+
+> **Mock only the LLM and the third-party platform. Nothing else.**
+
+This means: AH's REST server, dispatcher, supervisor, message store,
+session machinery, CLI, and WebUI all run for real in the test. The
+agent binary itself runs for real (often via `mock-agent` scripted by
+a YAML scenario, or via the LLM API Proxy in front of a real
+agent). The only fake parts are (a) the LLM's responses and (b) the
+external platform's HTTPS/WebSocket surface. Everything in between
+exercises real code.
+
+**Why this rule:** the failure modes we care about — race conditions
+between supervisor and dispatcher, schema drift between handler and
+DB, end-to-end signature verification — only show up when the
+real components are wired together. A test that mocks the dispatcher
+to prove the dispatcher works is a tautology.
+
+### The standard pattern
+
+For every third-party platform, the adapter ships with **two
+implementations** of a thin client trait:
+
+```rust
+#[async_trait]
+pub trait <Platform>ApiClient: Send + Sync {
+    async fn send_message(&self, ...) -> Result<...>;
+    async fn fetch_thread(&self, ...) -> Result<...>;
+    async fn get_user(&self, ...) -> Result<...>;
+    // platform-specific methods
+}
+
+pub struct Real<Platform>ApiClient { reqwest_client: reqwest::Client, base_url: Url, ... }
+pub struct Mock<Platform>ApiClient { scripted_responses: Mutex<...>, recorded_calls: Mutex<...> }
+```
+
+Production binds `Real<Platform>ApiClient`; tests bind
+`Mock<Platform>ApiClient`. The mock is **driven by a scenario file**
+in the same YAML format as `mock-agent` scenarios — one timeline of
+events the test wants the platform to emit, plus optional assertions
+about outbound calls the adapter should make.
+
+For HTTP-level testing (when we want to exercise the real adapter's
+HTTP serialization + retries + auth headers), `wiremock` stands in
+for the platform's REST surface. The adapter's `base_url` field
+points at the wiremock server's URL; the rest of the adapter runs
+unchanged. This is the layer that catches bugs in our auth header
+construction, JSON serialization, pagination loops, and rate-limit
+backoff.
+
+For inbound webhook delivery, tests POST a scenario-defined payload
+directly at AH's webhook endpoint (`POST /api/v1/chat/{network}/webhook/{secret}`).
+The dispatcher, supervisor, DB, and REST stack all see a real
+request and exercise the full inbound path.
+
+For inbound WebSocket transports (Discord gateway; Slack Socket Mode),
+mocking the WS frames directly is brittle (heartbeats, resume tokens,
+sharding). Instead, define a `<Platform>GatewayTransport` trait
+with `async fn next_event() -> Event` and `async fn send(...) -> ...`,
+back it with `twilight_gateway::Shard` in production and an in-memory
+channel in tests. The framing protocol is not the part of the system
+we care about exercising.
+
+### Per-platform mock surface (entry table)
+
+The table below points at the right mock seam for each adapter we
+plan to ship. Most use wiremock at the HTTP edge plus a thin client
+trait; the deviations are noted.
+
+| Platform                                                            | HTTP edge                                         | Inbound transport                                                                                                               | Auth-stub strategy                                                                       | Special considerations                                                                    |
+| ------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Telegram                                                            | wiremock for Bot API                              | `MockTelegramApiClient` + scenario-POSTs at webhook URL                                                                         | Plaintext bot token in test fixture                                                      | (shipped — reference impl)                                                                |
+| Slack                                                               | wiremock for `slack.com/api/*`                    | Synthetic `application/json` POSTs at Events API receiver; for Socket Mode dev path, `SocketModeTransport` trait + channel mock | Static signing-secret fixture; bot token in test config                                  | `slack-morphism` 2.x for the typed client                                                 |
+| Discord                                                             | wiremock for HTTPS calls                          | `GatewayTransport` trait + in-memory event channel; ignore real WS framing                                                      | Static bot token; signing-key fixture for Interactions webhook                           | `twilight` family (modular, trait-friendly)                                               |
+| Microsoft Teams                                                     | wiremock for Bot Framework activities + Graph API | Synthetic activity POSTs at `/api/messages`                                                                                     | Fixed JWKS test signing key + AAD app-id fixture                                         | Cover ADF round-trip in the adapter's unit tests                                          |
+| Zulip                                                               | wiremock for REST + EventQueue long-poll          | EventQueue `GET /events` returns scripted batches; test simulates `BAD_EVENT_QUEUE_ID` reregister                               | API key fixture; per-realm base URL parameterized                                        | (per-tenant base URL is the only extra knob)                                              |
+| GitHub                                                              | wiremock for `api.github.com` + GraphQL           | Synthetic `issue_comment`/`pull_request_review_comment`/etc. POSTs at the GitHub App webhook URL                                | Fixed RSA keypair fixture for the App PEM; `octocrab` builds installation tokens from it | `octocrab` (typed REST+GraphQL); secondary rate-limit retry path needs dedicated coverage |
+| GitLab                                                              | wiremock for REST + GraphQL                       | Synthetic Note Hook / Issue Hook POSTs at the webhook URL                                                                       | Per-tenant OAuth client_id/secret fixture + Group Access Token fixture                   | Self-hosted base-URL parameterized; HMAC-SHA256 `webhook-signature` verification          |
+| Atlassian (JIRA/Bitbucket/Confluence)                               | wiremock for `*.atlassian.net`                    | Synthetic Connect-app webhook POSTs                                                                                             | Fixed per-install HS256 `sharedSecret` + RS256 JWKS for lifecycle                        | ADF (Markdown→ADF) serializer has its own unit-test budget                                |
+| Linear                                                              | wiremock for `api.linear.app/graphql`             | Synthetic `AppUserNotification` POSTs; payload includes `Linear-Signature` HMAC                                                 | Static webhook secret + OAuth `actor=app` token fixture                                  | Cover the 10-second `thought` acknowledge deadline in the dispatcher harness              |
+| Shortcut, Height, Plane                                             | wiremock for REST                                 | Synthetic webhook POSTs (Plane: per-tenant base URL)                                                                            | Static API token fixture                                                                 | Plane needs per-tenant base URL fixture                                                   |
+| Asana, ClickUp, Monday, ADO Boards, YouTrack, Gitea, Notion, Trello | wiremock for REST/GraphQL                         | Synthetic per-resource webhook POSTs                                                                                            | OAuth refresh-token fixture per platform                                                 | Monday is GraphQL-only; ADO+YouTrack+Gitea need per-tenant base URL                       |
+
+### Test-suite location for adapters
+
+The integration tests for each adapter live in
+`crates/ah-rest-server/tests/<platform>_<milestone>.rs`, following
+the Telegram precedent
+(`chat_telegram_roundtrip.rs`, `telegram_m2.rs`, …, `telegram_m5.rs`).
+Cross-network parity tests (e.g., "Flow B in-room picker works
+identically on Telegram, Slack, and Discord") live under
+`tests/e2e-tests/acp-client-runs-scenario/` in a new `chat_matrix_*.rs`
+group.
+
+For BoundedThread adapters (issue trackers), the canonical test
+shape is:
+
+1. Test boots AH REST server + DB + dispatcher + supervisor.
+2. Test boots `mock-agent` driven by a YAML scenario.
+3. Test boots a wiremock server stubbing the platform's REST/GraphQL
+   responses (issue-fetch, comment-post, user-lookup).
+4. Test pre-loads a `chat_org_installs` row + `chat_project_bindings`
+   row so the dispatcher will route inbound events.
+5. Test POSTs a scenario-defined webhook payload at AH's
+   `/api/v1/chat/{network}/webhook/{secret}` endpoint.
+6. Dispatcher fetches the full thread from wiremock (one round-trip),
+   invokes mock-agent, mock-agent emits a reply via ACP.
+7. Dispatcher's outbound calls `ConversationalChannel::send()` →
+   wiremock receives the comment-post.
+8. Test asserts (a) wiremock received the expected outbound payload,
+   (b) the binding's `last_seen_at` updated, (c) AH's
+   `channel_messages` store reflects the conversation.
+
+For SlidingWindow adapters (chat), the shape is similar but adds the
+attention-model classifier (ambient buffering vs. invoke-on-mention).
+
+### Anti-patterns
+
+- **Mocking AH internals.** If a test needs a "fake dispatcher" or a
+  "fake supervisor", the design is wrong — refactor until the real
+  ones can be wired up under the test. AH internals exercising AH
+  internals is the entire point of these tests.
+- **Real third-party API calls in tests.** Even for a "smoke test."
+  Network flakes, credential rotation, and rate limits will eat the
+  CI budget. The only acceptable real-network test is the manual
+  production cutover step in the milestone's runbook.
+- **Re-implementing the platform's signature scheme in the test.**
+  Use the adapter's own `verify_signature` method to _generate_ the
+  test fixture's signature (one-line helper), then POST the resulting
+  signed body. This guarantees test fixtures stay in lock-step with
+  the real verification path.
+- **Per-test ad-hoc wiremock setup.** Build per-platform helpers in a
+  `<platform>_mock_helpers.rs` module under
+  `crates/ah-rest-server/tests/`. The Telegram-Chat M0-M5 tests are
+  the reference.
+
 ## E2E Test Suites
 
 **Location:** `tests/e2e-tests/`
@@ -150,7 +291,7 @@ Six test suites covering agent integration, delivery mechanisms, and third-party
 
 **Design doc:** [E2E-Test-Design.md](../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md)
 
-Tests mock **only the LLM** via LLM API Proxy. Everything else runs for real: agent binaries, tool execution, filesystem operations.
+Tests mock **only the LLM** via LLM API Proxy. Everything else runs for real: agent binaries, tool execution, filesystem operations. The same principle extends to chat-platform and issue-tracker adapters: see "Mocking Third-Party External Services" above.
 
 **What it tests:**
 
@@ -472,26 +613,27 @@ When you change executor provisioning or network isolation, the fleet suites are
 
 ## Component → Test Location Quick Reference
 
-| Component                    | Unit Tests                                                                              | Integration/E2E                                                      |
-| ---------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `ah-core`                    | `crates/ah-core/src/`                                                                   | `tests/integration/`                                                 |
-| `ah-tui`                     | `crates/ah-tui/src/`                                                                    | `crates/ah-tui/tests/` (golden)                                      |
-| `ah-cli`                     | `crates/ah-cli/src/`                                                                    | `tests/` (vt100 capture)                                             |
-| `ah-cli` (`ah review`)       | `crates/ah-cli/src/review.rs`                                                           | `tests/e2e-tests/review-harness/` (fake-agent + matrix)              |
-| `ah-mux`                     | `crates/ah-mux/src/`                                                                    | `tests/e2e-tests/acp-client-runs-scenario/` (real panes)             |
-| `ah-agents` (claude/codex)   | `crates/ah-agents/src/<agent>.rs`                                                       | `tests/e2e-tests/acp-client-runs-scenario/matrix_*.rs`               |
-| `agentfs-core`               | `crates/agentfs-core/src/`                                                              | pjdfstest                                                            |
-| `ah-rest-server`             | `crates/ah-rest-server/src/`                                                            | `crates/ah-rest-server/tests/`                                       |
-| Snapshot providers           | `crates/ah-fs-snapshots-*/`                                                             | `tests/fs-snapshots-test-harness/`                                   |
-| Working-copy resolver        | `crates/ah-cli/src/agent/workspace.rs` tests                                            | `tests/fs-snapshots-test-harness/`                                   |
-| Session prompt / nudge       | `crates/ah-rest-server/tests/acp_prompt.rs`, `crates/ah-core/src/local_task_manager.rs` | `tests/e2e-tests/acp-client-runs-scenario/` (`nudge_*` group)        |
-| Recorder / `ah agent record` | `crates/ah-cli/src/agent_launchers.rs`                                                  | `tests/e2e-tests/acp-client-runs-scenario/recorder_*.rs`             |
-| WebUI stores                 | `webui/app/src/state/__tests__/`                                                        | -                                                                    |
-| WebUI services               | `webui/app/src/services/*.test.ts`                                                      | -                                                                    |
-| WebUI E2E                    | -                                                                                       | `webui/e2e-tests/tests/`                                             |
-| Agent integration            | -                                                                                       | `tests/e2e-tests/acp-client-runs-scenario/`                          |
-| Task executor                | -                                                                                       | `tests/e2e-tests/task-executor-integration/`                         |
-| Long-horizon driver          | `crates/loop-driver-poc/`                                                               | `tests/unified-e2e/`                                                 |
-| IDE side panel               | per-plugin (vim/emacs)                                                                  | `tests/ide-e2e-harness/`, `tests/ide-e2e-{vim,emacs}/`               |
-| Fleet / executor lifecycle   | `crates/ah-fleet-*/`                                                                    | `tests/e2e-tests/fleet-*/`                                           |
-| Sandbox enforcement          | `crates/ah-sandbox-*/`                                                                  | `tests/sandbox-integration/`, `crates/ah-sandbox-windows-e2e-tests/` |
+| Component                    | Unit Tests                                                                              | Integration/E2E                                                                                                                                                                  |
+| ---------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah-core`                    | `crates/ah-core/src/`                                                                   | `tests/integration/`                                                                                                                                                             |
+| `ah-tui`                     | `crates/ah-tui/src/`                                                                    | `crates/ah-tui/tests/` (golden)                                                                                                                                                  |
+| `ah-cli`                     | `crates/ah-cli/src/`                                                                    | `tests/` (vt100 capture)                                                                                                                                                         |
+| `ah-cli` (`ah review`)       | `crates/ah-cli/src/review.rs`                                                           | `tests/e2e-tests/review-harness/` (fake-agent + matrix)                                                                                                                          |
+| `ah-mux`                     | `crates/ah-mux/src/`                                                                    | `tests/e2e-tests/acp-client-runs-scenario/` (real panes)                                                                                                                         |
+| `ah-agents` (claude/codex)   | `crates/ah-agents/src/<agent>.rs`                                                       | `tests/e2e-tests/acp-client-runs-scenario/matrix_*.rs`                                                                                                                           |
+| `agentfs-core`               | `crates/agentfs-core/src/`                                                              | pjdfstest                                                                                                                                                                        |
+| `ah-rest-server`             | `crates/ah-rest-server/src/`                                                            | `crates/ah-rest-server/tests/`                                                                                                                                                   |
+| Snapshot providers           | `crates/ah-fs-snapshots-*/`                                                             | `tests/fs-snapshots-test-harness/`                                                                                                                                               |
+| Working-copy resolver        | `crates/ah-cli/src/agent/workspace.rs` tests                                            | `tests/fs-snapshots-test-harness/`                                                                                                                                               |
+| Session prompt / nudge       | `crates/ah-rest-server/tests/acp_prompt.rs`, `crates/ah-core/src/local_task_manager.rs` | `tests/e2e-tests/acp-client-runs-scenario/` (`nudge_*` group)                                                                                                                    |
+| Recorder / `ah agent record` | `crates/ah-cli/src/agent_launchers.rs`                                                  | `tests/e2e-tests/acp-client-runs-scenario/recorder_*.rs`                                                                                                                         |
+| WebUI stores                 | `webui/app/src/state/__tests__/`                                                        | -                                                                                                                                                                                |
+| WebUI services               | `webui/app/src/services/*.test.ts`                                                      | -                                                                                                                                                                                |
+| WebUI E2E                    | -                                                                                       | `webui/e2e-tests/tests/`                                                                                                                                                         |
+| Agent integration            | -                                                                                       | `tests/e2e-tests/acp-client-runs-scenario/`                                                                                                                                      |
+| Task executor                | -                                                                                       | `tests/e2e-tests/task-executor-integration/`                                                                                                                                     |
+| Long-horizon driver          | `crates/loop-driver-poc/`                                                               | `tests/unified-e2e/`                                                                                                                                                             |
+| IDE side panel               | per-plugin (vim/emacs)                                                                  | `tests/ide-e2e-harness/`, `tests/ide-e2e-{vim,emacs}/`                                                                                                                           |
+| Fleet / executor lifecycle   | `crates/ah-fleet-*/`                                                                    | `tests/e2e-tests/fleet-*/`                                                                                                                                                       |
+| Sandbox enforcement          | `crates/ah-sandbox-*/`                                                                  | `tests/sandbox-integration/`, `crates/ah-sandbox-windows-e2e-tests/`                                                                                                             |
+| Chat / issue-tracker adapter | `crates/ah-bot-manager/src/adapters/<platform>/` (`<Platform>ApiClient` trait + Mock)   | `crates/ah-rest-server/tests/<platform>_*.rs` + `tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs` (cross-network parity) — see "Mocking Third-Party External Services" |

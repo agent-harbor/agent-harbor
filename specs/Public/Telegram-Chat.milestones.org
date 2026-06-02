@@ -403,6 +403,158 @@
       description: With max_branded_bots_per_tenant=2, the 3rd branded telegram channel for a tenant returns 429; the platform-bot row and a second tenant's branded bots do not count against the cap
       status: passed
 
+** M6: Route + schema unification (network-agnostic refactor)
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M5
+   :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
+   :END:
+
+   Pure refactor: rename the M2-shipped =telegram=-prefixed REST routes
+   and DB tables to the network-agnostic =chat=-prefixed shapes defined
+   in =External-Conversation-Routing.md=.  No new user-visible behaviour.  The
+   migration is destructive (no external clients have shipped against
+   the M2 routes yet) so we cutover rather than alias.  Every M2-M5
+   test must still pass after the rename, with body/URL adjustments
+   only.
+
+*** Deliverables
+    - [ ] Schema migration: rename =telegram_user_bindings= → =chat_user_bindings=; add =channel_type TEXT NOT NULL DEFAULT 'telegram'=; rename =telegram_user_id= → =platform_user_id= and =telegram_chat_id= → =platform_chat_id=; drop the single-tenant PK on =telegram_user_id=; add unique-when-active index on =(channel_type, platform_user_id, tenant_id) WHERE revoked_at IS NULL=
+    - [ ] =crates/ah-bot-manager/src/bindings.rs=: rename =TelegramBindingStore= → =ChatBindingStore=; methods accept =channel_type: &str=; all existing call sites updated to pass ="telegram"=
+    - [ ] =crates/ah-bot-manager/src/start_token.rs=: add =network= claim (string) and =scope= claim (="user-bind"=) to the start-token JWT; signer key and JTI seen-set table unchanged; mock issuer + verifier helpers updated
+    - [ ] =crates/ah-bot-manager/src/lib.rs=: add =ConversationalChannel= trait skeleton (see External-Conversation-Routing.md §"ConversationalChannel abstraction"); =RealTelegramApiClient= and =MockTelegramApiClient= continue to implement =TelegramApiClient= but =ConversationalChannel= is now the *abstract* contract the dispatcher consumes (Telegram is first concrete impl)
+    - [ ] REST handler renames:
+      - [ ] =crates/ah-rest-server/src/handlers/telegram_onboarding.rs= → =chat_onboarding.rs=: =POST /api/v1/chat/start-tokens= (body =\{network, tenant_id\}=); =GET /api/v1/chat/bindings= (optional =?network=&tenant_id== filter); =GET /api/v1/chat/bindings/\{id\}=; =DELETE /api/v1/chat/bindings/\{id\}=
+      - [ ] =crates/ah-rest-server/src/handlers/telegram_webhook.rs= → =chat_webhook.rs=: =POST /api/v1/chat/\{network\}/webhook/\{secret\}=; =\{network\}= dispatched to the right =ConversationalChannel= impl by =manager_channels.type=
+      - [ ] =crates/ah-rest-server/src/handlers/telegram_test.rs= (feature-gated) → =chat_test.rs=: =POST /api/v1/__test/chat/push=
+      - [ ] =crates/ah-rest-server/src/handlers/telegram_branded.rs= (M5 admin surface) — Telegram-specific endpoints retain their =/api/v1/channels/\{id\}/profile|commands|privacy= shape (they wrap Telegram Bot API methods that don't have cross-network analogues yet); the branded-bot quota check moves into a network-agnostic helper
+    - [ ] Remove old =telegram=-prefixed REST routes from the router (no aliases; clean cutover)
+    - [ ] Response shape of =POST /api/v1/chat/start-tokens=: =\{token, deep_link, open_chat_url, expires_at\}=; =deep_link= and =open_chat_url= come from =ConversationalChannel::user_onboarding= and =ConversationalChannel::open_user_chat_url=
+    - [ ] =crates/ah-rest-client/src/=: rename methods + URL builders to the new shape; all existing CLI commands continue to work because they only consumed the high-level methods
+    - [ ] =crates/ah-cli/=: =ah manager join telegram= (existing name preserved, now generic-shaped) wired to =POST /api/v1/chat/start-tokens= with body =\{"network": "telegram", "tenant_id": ...\}=
+    - [ ] =crates/ah-rest-server/tests/telegram_m2.rs= → =chat_onboarding.rs=: same scenarios, new URLs, body adds =network=; M3-M5 test files updated where they touch =/api/v1/telegram/*=
+    - [ ] =Telegram-Chat.milestones.org=: M2-M5 deliverable/verification entries get a one-line "(routes renamed in M6)" annotation; no historical content rewritten
+
+*** Out of scope (tracked elsewhere)
+    - Group rooms / =chat_room_bindings= / room-token JWT scope / Flow A / Flow B / attention model — all M7.
+    - Slack / Discord / Teams / Zulip concrete =ConversationalChannel= implementations — separate per-network milestones once M6+M7 land.
+    - WebUI changes beyond URL updates — the four-state badge UI (online / pending_connect / not_connected / errored) lands with M7's group surface.
+
+*** Verification
+    - test_name: chat_start_token_round_trip
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
+      description: POST /api/v1/chat/start-tokens with body \{"network":"telegram","tenant_id":...\} returns \{token, deep_link, open_chat_url, expires_at\}; user follows deep_link → /start handler validates token → chat_user_bindings row inserted with channel_type='telegram'; subsequent inbound message routes to the bound tenant
+      status: pending
+    - test_name: chat_webhook_routes_by_network_segment
+      file: crates/ah-rest-server/tests/chat_webhook.rs
+      description: POST /api/v1/chat/telegram/webhook/\{secret\} with a Telegram update payload reaches the Telegram parser; the secret resolves to the matching manager_channels row; unknown {network} segments return 404; unknown secrets return 401
+      status: pending
+    - test_name: chat_bindings_list_and_revoke_across_networks
+      file: crates/ah-rest-server/tests/chat_onboarding.rs
+      description: GET /api/v1/chat/bindings returns the current user's bindings filtered by ?network= when provided; DELETE /api/v1/chat/bindings/\{id\} sets revoked_at and a subsequent inbound from that platform_user_id is rejected
+      status: pending
+    - test_name: schema_migration_preserves_m2_bindings
+      file: crates/ah-rest-server/tests/migrations.rs
+      description: Apply M6 migration to a DB populated with M2-style telegram_user_bindings rows; every row appears in chat_user_bindings with channel_type='telegram', platform_user_id = old telegram_user_id, platform_chat_id = old telegram_chat_id; no data loss; new unique-when-active index allows multiple tenant bindings per platform_user_id
+      status: pending
+    - test_name: legacy_telegram_routes_return_404
+      file: crates/ah-rest-server/tests/chat_webhook.rs
+      description: After M6, calls to /api/v1/telegram/start-tokens and /api/v1/channels/telegram/webhook/\{secret\} return 404 (no aliasing); confirms the cutover is clean
+      status: pending
+    - test_name: chat_channel_trait_telegram_impl_compiles
+      file: crates/ah-bot-manager/src/lib.rs
+      description: RealTelegramApiClient implements ConversationalChannel; the dispatcher consumes ConversationalChannel rather than TelegramApiClient directly; doctest exercises user_onboarding (returning OnboardingStrategy::DeepLink) + open_user_chat_url returning the expected t.me/* URLs
+      status: pending
+    - test_name: m2_m5_regression_suite_passes_against_chat_routes
+      file: crates/ah-rest-server/tests/
+      description: All M2-M5 test files, after URL/body updates, still pass against the renamed routes; signal that the rename is behavior-preserving
+      status: pending
+
+** M7: Group rooms + attention model + agent tool surface
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M6
+   :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
+   :END:
+
+   New surface — the functional content of =External-Conversation-Routing.md=
+   that goes beyond a simple route rename: group-chat onboarding (Flow
+   A WebUI-token + Flow B in-room workspace picker), the buffer-vs-
+   invoke attention model, the optional RBAC layer, and the tool
+   surface (message search, user lookup, channel-member listing) that
+   the agent uses when responding in a group.  Telegram is the first
+   concrete implementation; the abstractions are sized to accommodate
+   Slack / Discord / Teams / Zulip from day one (see related research
+   in =External-Conversation-Routing.md=).
+
+*** Deliverables
+    - [ ] Schema: =chat_room_bindings= table per =External-Conversation-Routing.md= §"chat_room_bindings"; unique-when-active index on =(channel_type, platform_chat_id) WHERE revoked_at IS NULL=
+    - [ ] Schema: forward-compatible tables for Slack/Discord/Teams/Zulip — =chat_org_installs= and =chat_rbac_mappings= per =External-Conversation-Routing.md= §"Cross-platform topology" and §"RBAC role-mapping framework".  Both tables remain empty for Telegram (the dispatcher special-cases =channel_type = "telegram"= to skip the org-install lookup and the default-empty RBAC policy means every room member can invoke).  Landing the tables in M7 avoids a schema migration when the first non-Telegram adapter arrives.
+    - [ ] =crates/ah-bot-manager/src/= new =ChatRoomBindingStore= (parallel to =ChatBindingStore=); helper "list workspaces visible to ah_user_id" (existing in =ah-core=, re-exported)
+    - [ ] Room-token JWT shape: claims =\{network, tenant_id, workspace_id, issued_to_ah_user_id, scope: "room-bind", exp, jti\}=; reuses the M2 Ed25519 signer + =start_token_uses= JTI seen-set table
+    - [ ] REST handlers (under =chat_rooms.rs=):
+      - [ ] =POST /api/v1/chat/room-tokens= — Flow A mint; body =\{network, tenant_id, workspace_id\}=; response =\{token, instructions[], expires_at\}= where =instructions[]= is filled per-=ConversationalChannel= impl
+      - [ ] =GET /api/v1/chat/rooms= — list (optional =?network=&workspace_id=&tenant_id== filters)
+      - [ ] =GET /api/v1/chat/rooms/\{id\}=
+      - [ ] =DELETE /api/v1/chat/rooms/\{id\}=
+    - [ ] Dispatcher branch on chat type in =channel_inbound.rs=: =private= → existing M2 path (single-tenant fallback continues); =group | supergroup | channel= → new path that consults =chat_room_bindings=
+    - [ ] =/connect <token>= handler (Flow A): validate JWT (signature, exp, JTI), re-check =issued_to_ah_user_id= still has access to the named workspace, insert =chat_room_bindings= row, confirm in-room
+    - [ ] =/connect= no-arg handler (Flow B): identify the running user via their =chat_user_bindings=, list their reachable workspaces, render a picker (Telegram: inline keyboard; Slack: =chat.postEphemeral= with Block Kit; Discord: ephemeral interaction; Teams: Adaptive Card; Zulip: posted message with bracketed list), bind on selection — no JWT needed because the user's identity is already proven
+    - [ ] Attention-model classifier =crates/ah-rest-server/src/group_attention.rs=: per-message classifier returns =Buffer | Invoke=; inputs are =InboundMessage= + bot's own platform_user_id + the workspace's recognized slash-command prefixes; signals = bot username mention (=entities.mentioned= or =<@bot_id>= form), reply-to-bot, recognized slash command, DM-fallback inside a channel context where applicable
+    - [ ] Buffering: every group inbound is appended to the workspace's =channel_messages= table even when classified =Buffer=; the agent's =Invoke= path reads the recent un-addressed messages as context
+    - [ ] Telegram-specific: =parse_update= surfaces =entities.mentioned= + =reply_to_message= in the network-agnostic =InboundMessage=; M5 branded-bot setMyPrivacyMode(false) admin surface or runbook step so platform bot reads ambient messages
+    - [ ] **Agent tool surface** (the manager agent's MCP / CLI tool set when handling a group inbound):
+      - [ ] =chat_search_messages(query, channel?, since?, limit)= — searches the workspace's =channel_messages= store (cached from gateway/webhook deliveries); falls back to the network's history API where ratelimits permit
+      - [ ] =chat_get_user(platform_user_id | mention | email)= — returns name, email-where-available, network-role-where-available; populated from the network's user-info API (=getChatMember= / =users.info= / =users.get= / =Graph users/\{id\}= / =GET /users/\{id\}=)
+      - [ ] =chat_list_room_members(room_id)= — lists current members of the chat room with their AH-binding-status (bound to which workspace? unbound?); used by the agent to know who's in the room and whom it can DM directly
+      - [ ] =chat_recent_history(room_id, n)= — paginated recent messages from the buffered store; bounded by per-network retention (Slack free-tier 90d is the tightest)
+    - [ ] **Optional RBAC layer** =crates/ah-rest-server/src/chat_rbac.rs=: per-workspace policy object with allow-lists / deny-lists for (a) which AH users can invoke the agent in the room, (b) which workspace operations the agent is allowed to perform on behalf of which users; default policy = "everyone in the room can invoke + the agent acts as the bound workspace's service account"; opt-in stricter policies map per-network roles to AH workspace roles via a tenant-configurable role-mapping table
+    - [ ] WebUI workspace settings: new "Chat rooms" section (per =WebUI-PRD.md= update) — table of bound rooms + "Connect a chat room" modal driving Flow A
+    - [ ] WebUI AccountMenu: four-state badge model (online / pending_connect / not_connected / errored) per =WebUI-PRD.md=
+    - [ ] CLI: wire =ah manager rooms invite/list/show/revoke= to =/chat/rooms*= per =CLI.md=
+
+*** Out of scope (tracked elsewhere)
+    - The =PersonalAssistant= multi-workspace agent role for private chats (the agent that knows about ALL of a user's workspaces and dispatches sub-prompts to each).  This is its own milestone — sketched in =External-Conversation-Routing.md= §"Personal-assistant agent role" — because it's a different scope of work (LLM tooling, not dispatcher plumbing).
+    - Concrete Slack / Discord / Teams / Zulip =ConversationalChannel= implementations.  M7 lands the abstractions and proves them against Telegram; per-network impls are separate downstream milestones with their own research findings already captured in =External-Conversation-Routing.md=.
+
+*** Verification
+    - test_name: room_token_flow_a_round_trip
+      file: crates/ah-rest-server/tests/chat_rooms.rs
+      description: WebUI session mints a room-token via POST /chat/room-tokens; Mock bot dispatches an inbound /connect <token> from a group chat; binding row appears with bound_by_ah_user_id matching the JWT's issued_to_ah_user_id; subsequent group messages route to the bound workspace
+      status: pending
+    - test_name: room_flow_b_in_room_workspace_picker
+      file: crates/ah-rest-server/tests/chat_rooms.rs
+      description: A privately-bound user runs /connect (no token) in a group; the bot replies with a workspace picker listing only the workspaces the running user can reach; selecting workspace #2 inserts a binding for that workspace; a different user running /connect sees their own workspace list, not the first user's
+      status: pending
+    - test_name: room_authorization_invariant_revoked_access_blocks_flow_a
+      file: crates/ah-rest-server/tests/chat_rooms.rs
+      description: User mints a Flow-A token for workspace W; their access to W is revoked before they run /connect <token>; the room dispatcher re-checks access at consumption time and refuses to insert the binding; the JTI is NOT marked seen (so the rejection is final, not "use it later")
+      status: pending
+    - test_name: attention_buffer_vs_invoke_classifier
+      file: crates/ah-rest-server/tests/group_attention.rs
+      description: Table-driven classifier test over the addressed / un-addressed message corpus: plain text → Buffer; @bot mention → Invoke; reply-to-bot → Invoke; /ask command → Invoke; /unrelated command → Buffer; DM → Invoke (no buffering needed). Asserts no false positives on near-misses (e.g. @bot_lookalike)
+      status: pending
+    - test_name: attention_buffer_persists_unaddressed_messages
+      file: crates/ah-rest-server/tests/group_attention.rs
+      description: Bot receives 5 un-addressed messages followed by an @bot question; the workspace's channel_messages table contains all 5 + the question; the agent's invocation receives the 5 messages as context via chat_recent_history
+      status: pending
+    - test_name: agent_tool_chat_search_messages
+      file: crates/ah-rest-server/tests/chat_tools.rs
+      description: chat_search_messages returns matching rows from the workspace's channel_messages store; per-network retention bounds are respected; permission check refuses queries across workspaces the caller can't see
+      status: pending
+    - test_name: agent_tool_chat_get_user_and_list_room_members
+      file: crates/ah-rest-server/tests/chat_tools.rs
+      description: chat_get_user returns the user record from the network adapter (mocked); chat_list_room_members lists current members + their AH-binding-status (bound to workspace X / unbound); used by the agent to know whom it can DM directly
+      status: pending
+    - test_name: rbac_default_policy_allows_room_members
+      file: crates/ah-rest-server/tests/chat_rbac.rs
+      description: Default policy: any platform-side member of a bound room can invoke the agent; the agent executes as the workspace's service account; opt-in policy adds an allow-list and unlisted invokers get a polite "not authorized" reply (not silent ignore — auditable)
+      status: pending
+    - test_name: rbac_role_mapping_table
+      file: crates/ah-rest-server/tests/chat_rbac.rs
+      description: Tenant configures a role-mapping (Telegram chat-admin → AH workspace-admin); a chat-admin in the room can invoke admin-only commands; a regular member is denied; mapping is reloadable without bot restart
+      status: pending
+
 * Production Cutover Runbook
 
   All M1-M5 development runs against =MockTelegramApiClient= and
