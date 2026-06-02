@@ -224,6 +224,13 @@ out/
 # AgentFS runtime state (created during sandbox execution)
 **/.agentfs-runtime/
 
+# AgentFS default backstore + AH per-workspace state (see
+# specs/Public/Configuration.md § "[agentfs]" and the workspace-root
+# definition in specs/Public/Glossary.md).  The new default config
+# from `FsConfig::for_workspace` puts HostFs upper-layer writes
+# under `<workspace>/.ah/backstore/`.
+.ah/
+
 # Packages for third-party agent evals
 .venv-evals
 

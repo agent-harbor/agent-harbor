@@ -63,6 +63,16 @@ class BenchConfig:
     fs_snapshots: str | None  # None → vanilla or in-place
     sandbox: bool = True
     in_place: bool = False
+    # Backstore mode override for AgentFS cells.  `None` means "use
+    # whatever the AgentFS host's default is" (currently HostFs per
+    # `FsConfig::for_workspace` — see specs/Public/Configuration.md
+    # § "[agentfs]").  Set to `"in-memory"` to compare against the
+    # historical pre-`for_workspace` behavior.  Set to `"hostfs"` to
+    # be explicit about the new default.  Forwarded to the AgentFS
+    # host via the `AH_AGENTFS_BACKSTORE` env var, which
+    # `ensure_process_winfsp_host` translates into a `--backstore`
+    # CLI flag.
+    agentfs_backstore: str | None = None
 
 
 CONFIGS: list[BenchConfig] = [
@@ -88,13 +98,27 @@ CONFIGS: list[BenchConfig] = [
     ),
     BenchConfig(
         name="ah-agentfs-fuse",
-        description="Agent Harbor sandbox, AgentFS FUSE overlay",
+        description="Agent Harbor sandbox, AgentFS FUSE overlay (HostFs backstore, default)",
         fs_snapshots="agentfs-fuse",
+        agentfs_backstore="hostfs",
+    ),
+    BenchConfig(
+        name="ah-agentfs-fuse-in-memory",
+        description="Agent Harbor sandbox, AgentFS FUSE overlay (in-memory backstore)",
+        fs_snapshots="agentfs-fuse",
+        agentfs_backstore="in-memory",
     ),
     BenchConfig(
         name="ah-agentfs-interpose",
-        description="Agent Harbor sandbox, AgentFS interpose overlay",
+        description="Agent Harbor sandbox, AgentFS interpose overlay (HostFs backstore, default)",
         fs_snapshots="agentfs-interpose",
+        agentfs_backstore="hostfs",
+    ),
+    BenchConfig(
+        name="ah-agentfs-interpose-in-memory",
+        description="Agent Harbor sandbox, AgentFS interpose overlay (in-memory backstore)",
+        fs_snapshots="agentfs-interpose",
+        agentfs_backstore="in-memory",
     ),
     BenchConfig(
         name="ah-zfs",
@@ -911,6 +935,26 @@ def run_ah_sandbox(
         socket = _find_daemon_socket(ah_binary)
         if socket:
             env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket
+
+    # AgentFS backstore mode override per BenchConfig.  The cell can
+    # request `hostfs` or `in-memory`; the env var is read by the AH
+    # WinFsp / FUSE host launcher in `ah-fs-snapshots` and translated
+    # into a `--backstore` CLI flag on the spawned host.  When
+    # unset, the host picks `FsConfig::for_workspace`'s default
+    # (HostFs at <workspace>/.ah/backstore).
+    #
+    # For comparison cells we use a per-cell backstore root + wipe it
+    # before each run so every measurement starts from a clean slate
+    # (no cross-cell reflink sharing, no stale upper-layer files from
+    # a previous run distorting timings).
+    if config.agentfs_backstore:
+        env["AH_AGENTFS_BACKSTORE"] = config.agentfs_backstore
+        if config.agentfs_backstore == "hostfs":
+            backstore_root = REPO_ROOT / "bench-tmp" / "agentfs-backstore" / config.name
+            if backstore_root.exists():
+                shutil.rmtree(backstore_root, ignore_errors=True)
+            backstore_root.mkdir(parents=True, exist_ok=True)
+            env["AH_AGENTFS_BACKSTORE_ROOT"] = str(backstore_root)
 
     try:
         spawn_ns = time.time_ns()
@@ -1888,7 +1932,9 @@ _CONFIG_FS_ROOTS: dict[str, str | None] = {
     # AgentFS FUSE requires the source repo to reside inside a FUSE mount so
     # that the sandbox can probe ``.agentfs/control`` to discover the host.
     "ah-agentfs-fuse": "fuse",
+    "ah-agentfs-fuse-in-memory": "fuse",
     "ah-agentfs-interpose": None,  # interpose works with any directory (LD_PRELOAD)
+    "ah-agentfs-interpose-in-memory": None,
 }
 
 
@@ -2208,6 +2254,18 @@ def _provider_availability(name: str) -> tuple[bool, str]:
             if ok:
                 return True, f"auto-selects {variant}: {reason}"
         return False, "no agentfs transport available on this platform"
+    # Backstore-mode suffixes on the agentfs providers: just delegate to
+    # the base provider's check.  The bench harness translates the
+    # suffix into an `AH_AGENTFS_BACKSTORE` env var (see
+    # `_build_script_matrix`).
+    for suffix in ("-in-memory", "-hostfs"):
+        if name.endswith(suffix) and name.startswith("agentfs-"):
+            base = name[: -len(suffix)]
+            ok, reason = _provider_availability(base)
+            if ok:
+                bs = suffix[1:]  # strip leading hyphen
+                return True, f"{reason}; backstore={bs}"
+            return ok, reason
     return False, f"unknown provider '{name}'"
 
 
@@ -2521,8 +2579,10 @@ _ALL_FS_PROVIDERS = [
     "zfs",
     "btrfs",
     "agentfs-fuse",
+    "agentfs-fuse-in-memory",
     "agentfs-fskit",
     "agentfs-interpose",
+    "agentfs-interpose-in-memory",
 ]
 
 
@@ -2563,14 +2623,36 @@ def _build_script_matrix(
         ))
 
     # Sandboxed configs — one per fs provider.
+    #
+    # Supports a backstore-mode suffix on agentfs provider names:
+    # `agentfs-fuse-in-memory` and `agentfs-interpose-in-memory` map
+    # to the same fs-snapshots provider (`agentfs-fuse` or
+    # `agentfs-interpose`) but request the in-memory backstore via
+    # the `AH_AGENTFS_BACKSTORE` env var.  Without the suffix the
+    # host picks `FsConfig::for_workspace`'s default (HostFs at
+    # `<workspace>/.ah/backstore`).  Pass both forms to A/B the
+    # backstore modes in one run: e.g.
+    # `--fs agentfs-interpose,agentfs-interpose-in-memory`.
     if sandbox in ("yes", "both"):
         for provider in fs_providers:
+            backstore_override: str | None = None
+            real_provider = provider
+            if provider.endswith("-in-memory") and provider.startswith("agentfs-"):
+                backstore_override = "in-memory"
+                real_provider = provider[: -len("-in-memory")]
+            elif provider.endswith("-hostfs") and provider.startswith("agentfs-"):
+                backstore_override = "hostfs"
+                real_provider = provider[: -len("-hostfs")]
             name = f"sandbox-{provider}" if provider != "disable" else "sandbox-only"
+            desc = f"AH sandbox, fs-snapshots={real_provider}"
+            if backstore_override:
+                desc += f", backstore={backstore_override}"
             configs.append(BenchConfig(
                 name=name,
-                description=f"AH sandbox, fs-snapshots={provider}",
-                fs_snapshots=provider,
+                description=desc,
+                fs_snapshots=real_provider,
                 sandbox=True,
+                agentfs_backstore=backstore_override,
             ))
 
     return configs
