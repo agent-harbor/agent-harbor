@@ -67,9 +67,44 @@ impl ChildHandle {
 impl WinFspHost {
     /// Spawn the host at the canonical default mount point and wait for
     /// `<mount_point>\.agentfs\control` to appear.
+    ///
+    /// The host receives `--workspace-root <ws>` so its
+    /// `FsConfig::for_workspace`-derived defaults (HostFs backstore at
+    /// `<ws>/.ah/backstore`, overlay enabled, materialization=Eager;
+    /// see `specs/Public/Configuration.md` § "[agentfs]") line up with
+    /// the AH-side workspace.  When workspace detection fails (no VCS
+    /// in scope), the host falls back to its own CWD-based detection.
+    ///
+    /// Env-var overrides forwarded to the host (intended for the
+    /// bench harness; not part of any stable API):
+    /// - `AH_AGENTFS_BACKSTORE` — `hostfs` (default) or `in-memory`
+    /// - `AH_AGENTFS_BACKSTORE_ROOT` — path; only meaningful when
+    ///   the backstore mode is `hostfs`.  Defaults to
+    ///   `<workspace>/.ah/backstore`.
+    /// - `AH_AGENTFS_MATERIALIZATION` — `lazy` (default) or `eager`
     pub fn start_at_default() -> Result<Self> {
         let mount_point = ah_domain_types::get_default_mount_point();
-        Self::start(&mount_point, DEFAULT_READY_TIMEOUT)
+        let workspace = agentfs_core::workspace::detect_workspace_root(
+            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        );
+        let mut extra: Vec<OsString> = Vec::new();
+        if let Some(ws) = workspace {
+            extra.push(OsString::from("--workspace-root"));
+            extra.push(ws.into_os_string());
+        }
+        if let Ok(v) = std::env::var("AH_AGENTFS_BACKSTORE") {
+            extra.push(OsString::from("--backstore"));
+            extra.push(OsString::from(v));
+        }
+        if let Ok(v) = std::env::var("AH_AGENTFS_BACKSTORE_ROOT") {
+            extra.push(OsString::from("--backstore-root"));
+            extra.push(OsString::from(v));
+        }
+        if let Ok(v) = std::env::var("AH_AGENTFS_MATERIALIZATION") {
+            extra.push(OsString::from("--materialization-mode"));
+            extra.push(OsString::from(v));
+        }
+        Self::start_with_args(&mount_point, DEFAULT_READY_TIMEOUT, &extra)
     }
 
     /// Spawn the host at a specific mount point with a configurable
@@ -77,35 +112,33 @@ impl WinFspHost {
     /// (`"Z:"`) or an empty directory on an NTFS volume — WinFsp's
     /// `FspFileSystemSetMountPoint` rejects non-empty directories.
     pub fn start(mount_point: &Path, ready_timeout: Duration) -> Result<Self> {
+        Self::start_with_args(mount_point, ready_timeout, &[])
+    }
+
+    /// Like `start`, but appends additional CLI args (verbatim, after
+    /// the positional mount-point arg) to the host's command line.
+    /// Used by `start_at_default` to forward
+    /// `--workspace-root`/`--backstore-*`/`--overlay-*` so the
+    /// lazy-spawned host picks up the AH-side configuration.
+    pub fn start_with_args(
+        mount_point: &Path,
+        ready_timeout: Duration,
+        extra_args: &[OsString],
+    ) -> Result<Self> {
         let host_exe = locate_host_binary().context("locating agentfs-winfsp-host.exe")?;
         prepare_mount_point(mount_point)
             .with_context(|| format!("preparing mount point {}", mount_point.display()))?;
 
         let winfsp_bin = locate_winfsp_bin_dir()?;
 
-        // Build PATH for the child: prepend the WinFsp bin dir so the
-        // load-time link to `winfsp-x64.dll` resolves without the caller
-        // having sourced env.ps1.
         let child_path = compose_child_path(&winfsp_bin);
         let log_path = host_log_path(&host_exe);
-        // Spawn the host using the raw CreateProcessW path so we can
-        // pass STARTUPINFOEX with PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
-        // The default Rust `Command::spawn` on Windows calls
-        // `CreateProcessW(..., bInheritHandles=TRUE, ...)`, which causes
-        // the child to inherit **every** inheritable handle in our
-        // process — most importantly any pipe handles set up by an
-        // outer harness's `subprocess.run(..., stdout=PIPE, stderr=PIPE)`.
-        // Because this host outlives its immediate caller (the `ah`
-        // invocation that auto-spawned it), the harness's pipe write
-        // ends would stay open after `ah` exits, hanging
-        // `communicate()` indefinitely.  By explicitly listing only the
-        // three std-handle replacements in PROC_THREAD_ATTRIBUTE_HANDLE_LIST
-        // we cap the inheritance to exactly those handles.
         let child_pid = spawn_host_isolated(
             &host_exe,
             mount_point.as_os_str(),
             &log_path,
             child_path.as_deref(),
+            extra_args,
         )
         .with_context(|| format!("spawning {}", host_exe.display()))?;
         let child = ChildHandle::from_pid(child_pid);
@@ -367,6 +400,7 @@ fn spawn_host_isolated(
     mount_point_arg: &OsStr,
     stderr_log: &Path,
     child_path_override: Option<&OsStr>,
+    extra_args: &[OsString],
 ) -> Result<u32> {
     use std::iter::once;
     use std::os::windows::ffi::OsStrExt;
@@ -454,14 +488,22 @@ fn spawn_host_isolated(
         }
     }
 
-    // Build command line: quote the exe + mount arg.  WinFsp's host
-    // CLI is parsed by clap with positional args; quoting is enough.
+    // Build command line: quote the exe + mount arg + any extra args.
+    // WinFsp's host CLI is parsed by clap; double-quoting each token is
+    // sufficient because none of the args we pass contain embedded
+    // double-quotes (paths can contain spaces but not `"` — Windows
+    // forbids it in file names).
     let mut cmdline: OsString = OsString::new();
     cmdline.push("\"");
     cmdline.push(host_exe.as_os_str());
     cmdline.push("\" \"");
     cmdline.push(mount_point_arg);
     cmdline.push("\"");
+    for arg in extra_args {
+        cmdline.push(" \"");
+        cmdline.push(arg);
+        cmdline.push("\"");
+    }
     let mut cmdline_w = to_wide(&cmdline);
 
     // Build environment block (UTF-16, NUL-separated, double-NUL terminated)

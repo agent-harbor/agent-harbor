@@ -52,12 +52,41 @@ struct Args {
     ///
     /// Controls whether the entire lower layer is materialized at branch creation time:
     /// - lazy: (default) Files remain in lower layer until first write. O(1) branch creation.
-    /// - eager: Copy all files to upper layer at branch creation. ZFS-like isolation.
-    /// - clone-eager: Use reflink to materialize files. Falls back to eager if unsupported.
+    /// - eager: Copy all files to upper layer at branch creation; uses reflink
+    ///   (APFS clonefile / Btrfs/XFS reflink / ReFS block clone) when the
+    ///   backstore filesystem supports it, otherwise byte-copy.
+    ///
+    /// `clone-eager` is accepted as a deprecated alias for `eager`.
     ///
     /// See AgentFS.md §Overlay Materialization Modes for detailed semantics.
     #[arg(long, value_parser = parse_materialization_mode, default_value = "lazy")]
     overlay_materialization: agentfs_core::MaterializationMode,
+
+    /// Workspace root used to derive defaults when `--config` is not
+    /// supplied.  See `specs/Public/Glossary.md` § "Workspace".
+    /// Only meaningful in the no-`--config` path.
+    #[arg(long)]
+    workspace_root: Option<PathBuf>,
+
+    /// Backstore mode override (no-`--config` path only).  `hostfs`
+    /// (default) stores upper-layer writes under
+    /// `<workspace>/.ah/backstore` and enables the reflink fast
+    /// path.  `in-memory` keeps everything in RAM.
+    #[arg(long, value_parser = ["hostfs", "in-memory"])]
+    backstore: Option<String>,
+
+    /// Backstore root override (default: `<workspace>/.ah/backstore`).
+    /// Only meaningful with `--backstore=hostfs` and no `--config`.
+    #[arg(long)]
+    backstore_root: Option<PathBuf>,
+
+    /// Overlay mode override.  Default: `auto` (enabled, lower=workspace).
+    #[arg(long, value_parser = ["auto", "disabled"])]
+    overlay: Option<String>,
+
+    /// Overlay lower-root override.  Default: workspace root.
+    #[arg(long)]
+    overlay_lower_root: Option<PathBuf>,
 }
 
 /// Parse materialization mode from CLI string
@@ -65,27 +94,89 @@ fn parse_materialization_mode(s: &str) -> Result<agentfs_core::MaterializationMo
     use agentfs_core::MaterializationMode;
     match s.to_lowercase().as_str() {
         "lazy" => Ok(MaterializationMode::Lazy),
-        "eager" => Ok(MaterializationMode::Eager),
-        "clone-eager" | "cloneeager" | "clone_eager" => Ok(MaterializationMode::CloneEager),
+        // The legacy `clone-eager` and its variants now resolve to
+        // `Eager` — the unified mode that uses reflink when available
+        // and falls back to byte-copy otherwise.
+        "eager" | "clone-eager" | "cloneeager" | "clone_eager" => Ok(MaterializationMode::Eager),
         _ => Err(format!(
-            "Invalid materialization mode '{}'. Expected one of: lazy, eager, clone-eager",
+            "Invalid materialization mode '{}'. Expected one of: lazy, eager",
             s
         )),
     }
 }
 
-fn load_config(config_path: Option<PathBuf>) -> Result<FsConfig> {
+/// Load config from a JSON file path, or use `FsConfig::default()`
+/// when `None`.  Test-only thin wrapper preserved for backwards
+/// compatibility — production callers should use `load_config(&args)`
+/// which goes through `FsConfig::for_workspace`.
+#[cfg(test)]
+fn load_config_from_path(config_path: Option<PathBuf>) -> Result<FsConfig> {
     match config_path {
         Some(path) => {
             let content = fs::read_to_string(&path)?;
-            let config: FsConfig = serde_json::from_str(&content)?;
-            Ok(config)
+            Ok(serde_json::from_str(&content)?)
         }
-        None => {
-            // Default configuration
-            Ok(FsConfig::default())
-        }
+        None => Ok(FsConfig::default()),
     }
+}
+
+/// Load config: either deserialize from the supplied JSON file
+/// (caller fully owns the shape) or derive from the workspace +
+/// per-flag overrides via `FsConfig::for_workspace` (the new
+/// user-facing default — see `specs/Public/Configuration.md`
+/// § "[agentfs]" and `agentfs_core::config::FsConfig::for_workspace`).
+fn load_config(args: &Args) -> Result<FsConfig> {
+    if let Some(ref path) = args.config {
+        let content = fs::read_to_string(path)?;
+        return Ok(serde_json::from_str(content.as_str())?);
+    }
+
+    let workspace = match args.workspace_root.clone() {
+        Some(p) => p,
+        None => agentfs_core::workspace::detect_workspace_root(
+            &std::env::current_dir()?,
+        )
+        .ok_or_else(|| anyhow::anyhow!("cannot detect workspace root from CWD"))?,
+    };
+
+    let mut config = FsConfig::for_workspace(&workspace);
+
+    // --backstore / --backstore-root overrides
+    let backstore_mode = args.backstore.as_deref().unwrap_or("hostfs");
+    match backstore_mode {
+        "in-memory" => {
+            config.backstore = agentfs_core::BackstoreMode::InMemory;
+        }
+        "hostfs" => {
+            let root = args.backstore_root.clone()
+                .unwrap_or_else(|| workspace.join(".ah").join("backstore"));
+            fs::create_dir_all(&root)?;
+            config.backstore = agentfs_core::BackstoreMode::HostFs {
+                root,
+                prefer_native_snapshots: true,
+            };
+        }
+        other => anyhow::bail!("unknown --backstore mode: {other}"),
+    }
+
+    // --overlay / --overlay-lower-root overrides
+    match args.overlay.as_deref().unwrap_or("auto") {
+        "auto" => {
+            if let Some(ref lower) = args.overlay_lower_root {
+                config.overlay.lower_root = Some(lower.clone());
+            }
+        }
+        "disabled" => {
+            config.overlay.enabled = false;
+            config.overlay.lower_root = None;
+        }
+        other => anyhow::bail!("unknown --overlay mode: {other}"),
+    }
+
+    // Materialization mode (clap already validated the value)
+    config.overlay.materialization = args.overlay_materialization;
+
+    Ok(config)
 }
 
 fn main() -> Result<()> {
@@ -96,7 +187,7 @@ fn main() -> Result<()> {
     info!("Starting AgentFS FUSE Host");
     info!("Mount point: {}", args.mount_point.display());
 
-    let mut config = load_config(args.config)?;
+    let mut config = load_config(&args)?;
     if args.writeback_cache
         || std::env::var("AGENTFS_FUSE_WRITEBACK_CACHE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -222,7 +313,7 @@ mod tests {
     /// configuration file path is provided.
     #[test]
     fn test_config_loading_default() {
-        let config = load_config(None).unwrap();
+        let config = load_config_from_path(None).unwrap();
         assert!(config.enable_xattrs);
         assert!(!config.enable_ads);
     }
@@ -280,7 +371,7 @@ mod tests {
         temp_file.flush().unwrap();
 
         let config_path = Some(temp_file.path().to_path_buf());
-        let config = load_config(config_path).unwrap();
+        let config = load_config_from_path(config_path).unwrap();
 
         assert_eq!(config.limits.max_open_handles, 100);
         assert_eq!(config.limits.max_branches, 10);

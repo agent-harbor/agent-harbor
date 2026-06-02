@@ -53,9 +53,51 @@ struct Args {
     /// Drive letter to mount (e.g. X:)
     mount_point: String,
     /// Path to a JSON config file (agentfs_core::FsConfig).
-    /// When omitted, built-in defaults are used.
+    /// When supplied, fully replaces the auto-derived defaults; the
+    /// `--workspace-root` / `--backstore-*` / `--overlay-*` flags
+    /// below are ignored.
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Workspace root used to derive defaults.  When omitted, the
+    /// host walks up from CWD per `specs/Public/Glossary.md`
+    /// § "Workspace" — `.ah-workspace` marker → top-most multi-repo
+    /// parent → nearest VCS root → CWD.
+    #[arg(long)]
+    workspace_root: Option<PathBuf>,
+
+    /// Backstore mode.  Default: `hostfs` (writes spill to the
+    /// directory passed via `--backstore-root`, enabling the
+    /// reflink/block-clone fast path on ReFS).  `in-memory` keeps
+    /// upper-layer state in RAM only.
+    #[arg(long, value_parser = ["hostfs", "in-memory"])]
+    backstore: Option<String>,
+
+    /// Backstore root directory.  Default:
+    /// `<workspace-root>/.ah/backstore`.  Created if it does not
+    /// exist.  Only meaningful when `--backstore=hostfs`.
+    #[arg(long)]
+    backstore_root: Option<PathBuf>,
+
+    /// Overlay mode.  Default: `auto` (enabled, lower-root =
+    /// workspace).  `disabled` runs FsCore standalone with no
+    /// read-through to the host filesystem.
+    #[arg(long, value_parser = ["auto", "disabled"])]
+    overlay: Option<String>,
+
+    /// Overlay lower-root override.  Default: workspace root.
+    /// Only meaningful when overlay is enabled.
+    #[arg(long)]
+    overlay_lower_root: Option<PathBuf>,
+
+    /// Branch-creation materialization mode — see
+    /// `agentfs_core::config::MaterializationMode`.  Default:
+    /// `eager` (reflinks the lower tree at branch create time when
+    /// the backstore filesystem supports it; falls back to byte-copy
+    /// otherwise).  `lazy` skips upfront materialization entirely
+    /// (intended for controlled CI environments).
+    #[arg(long, value_parser = ["lazy", "eager"])]
+    materialization_mode: Option<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -1211,6 +1253,95 @@ impl FileSystemContext for AgentFsWinFsp {
     }
 }
 
+/// Build the FsConfig from CLI args when no `--config` JSON is
+/// supplied.  Starts from `FsConfig::for_workspace(workspace)` (the
+/// HostFs + overlay + Eager-with-reflink default — see
+/// `specs/Public/Configuration.md` § "[agentfs]") and overrides the
+/// fields the user passed explicitly.  Also applies the
+/// WinFsp-host-specific Windows tweaks (case-insensitive preserving,
+/// 512 MiB in-memory cap, larger handle/branch/snapshot limits,
+/// 1 s attribute/entry TTL, passthrough enabled, ADS on).
+#[cfg(target_os = "windows")]
+fn build_config_from_cli(args: &Args) -> Result<agentfs_core::FsConfig> {
+    let workspace = match args.workspace_root.clone() {
+        Some(p) => p,
+        None => agentfs_core::workspace::detect_workspace_root(&std::env::current_dir()?)
+            .ok_or_else(|| anyhow::anyhow!("cannot canonicalize CWD for workspace detection"))?,
+    };
+
+    let mut config = agentfs_core::FsConfig::for_workspace(&workspace);
+
+    // Apply --backstore / --backstore-root overrides.
+    let backstore_mode = args.backstore.as_deref().unwrap_or("hostfs");
+    match backstore_mode {
+        "in-memory" => {
+            config.backstore = agentfs_core::BackstoreMode::InMemory;
+        }
+        "hostfs" => {
+            let root = args.backstore_root.clone()
+                .unwrap_or_else(|| workspace.join(".ah").join("backstore"));
+            std::fs::create_dir_all(&root)?;
+            config.backstore = agentfs_core::BackstoreMode::HostFs {
+                root,
+                prefer_native_snapshots: true,
+            };
+        }
+        other => anyhow::bail!("unknown --backstore mode: {other}"),
+    }
+
+    // Apply --overlay / --overlay-lower-root.
+    let overlay_mode = args.overlay.as_deref().unwrap_or("auto");
+    match overlay_mode {
+        "auto" => {
+            if let Some(ref lower) = args.overlay_lower_root {
+                config.overlay.lower_root = Some(lower.clone());
+            }
+            // `for_workspace` already enabled overlay; leave alone.
+        }
+        "disabled" => {
+            config.overlay.enabled = false;
+            config.overlay.lower_root = None;
+        }
+        other => anyhow::bail!("unknown --overlay mode: {other}"),
+    }
+
+    // Apply --materialization-mode.
+    if let Some(ref m) = args.materialization_mode {
+        config.overlay.materialization = match m.as_str() {
+            "lazy" => agentfs_core::MaterializationMode::Lazy,
+            "eager" => agentfs_core::MaterializationMode::Eager,
+            other => anyhow::bail!("unknown --materialization-mode: {other}"),
+        };
+    }
+
+    // WinFsp-host-specific tweaks layered on top of for_workspace defaults.
+    config.case_sensitivity = agentfs_core::CaseSensitivity::InsensitivePreserving;
+    config.memory = agentfs_core::MemoryPolicy {
+        max_bytes_in_memory: Some(512 * 1024 * 1024),
+        spill_directory: None,
+    };
+    config.limits = agentfs_core::FsLimits {
+        max_open_handles: 65536,
+        max_branches: 256,
+        max_snapshots: 4096,
+    };
+    config.cache = agentfs_core::CachePolicy {
+        attr_ttl_ms: 1000,
+        entry_ttl_ms: 1000,
+        negative_ttl_ms: 1000,
+        enable_readdir_plus: true,
+        auto_cache: true,
+        writeback_cache: false,
+        direct_io: false,
+        enable_passthrough: true,
+    };
+    config.enable_xattrs = true;
+    config.enable_ads = true;
+    config.track_events = true;
+
+    Ok(config)
+}
+
 fn main() -> Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -1228,32 +1359,7 @@ fn main() -> Result<()> {
             let data = std::fs::read_to_string(config_path)?;
             serde_json::from_str::<agentfs_core::FsConfig>(&data)?
         } else {
-            agentfs_core::FsConfig {
-                case_sensitivity: agentfs_core::CaseSensitivity::InsensitivePreserving,
-                memory: agentfs_core::MemoryPolicy {
-                    max_bytes_in_memory: Some(512 * 1024 * 1024),
-                    spill_directory: None,
-                },
-                limits: agentfs_core::FsLimits {
-                    max_open_handles: 65536,
-                    max_branches: 256,
-                    max_snapshots: 4096,
-                },
-                cache: agentfs_core::CachePolicy {
-                    attr_ttl_ms: 1000,
-                    entry_ttl_ms: 1000,
-                    negative_ttl_ms: 1000,
-                    enable_readdir_plus: true,
-                    auto_cache: true,
-                    writeback_cache: false,
-                    direct_io: false,
-                    enable_passthrough: true,
-                },
-                enable_xattrs: true,
-                enable_ads: true,
-                track_events: true,
-                ..Default::default()
-            }
+            build_config_from_cli(&args)?
         };
 
         let core = Arc::new(FsCore::new(config)?);

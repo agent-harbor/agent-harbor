@@ -1367,6 +1367,7 @@ version = "0.2.0"
 dependencies = [
  "agentfs",
  "agentfs-client",
+ "agentfs-core",
  "agentfs-daemon",
  "agentfs-e2e-tests",
  "agentfs-proto",
