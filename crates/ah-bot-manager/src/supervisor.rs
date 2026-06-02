@@ -21,10 +21,77 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::notifier::{ChannelChangeEvent, ChannelChangeNotifier, LocalBroadcast};
 use crate::store::{ChannelStore, SupervisorChannelRow};
+use crate::telegram_api::Update;
+
+// ---------------------------------------------------------------------------
+// WebhookInboxRegistry — M4
+// ---------------------------------------------------------------------------
+
+/// Registry of per-worker [`tokio::sync::mpsc::Sender<Update>`]s the M4
+/// webhook handler uses to deliver inbound Telegram updates to the
+/// running worker for a given channel id.
+///
+/// The supervisor's per-bot worker is responsible for inserting its
+/// inbox sender when it spawns and removing it on exit; the webhook
+/// handler looks the entry up by `channel_id` (which it resolved from
+/// the URL path's `webhook_secret`) and pushes the parsed [`Update`].
+///
+/// Both `long_poll` and `webhook` workers should register their senders
+/// — that way a transport flip from `long_poll` to `webhook` (which
+/// does NOT respawn the worker; see [`crate::store::ChannelUpdate`])
+/// finds the inbox already wired up.
+#[derive(Debug, Clone, Default)]
+pub struct WebhookInboxRegistry {
+    inner: Arc<Mutex<HashMap<String, mpsc::Sender<Update>>>>,
+}
+
+impl WebhookInboxRegistry {
+    /// Construct an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert or replace the inbox sender for `channel_id`.
+    pub async fn register(&self, channel_id: &str, tx: mpsc::Sender<Update>) {
+        let mut guard = self.inner.lock().await;
+        guard.insert(channel_id.to_string(), tx);
+    }
+
+    /// Remove the inbox sender for `channel_id`.  No-op when absent.
+    pub async fn unregister(&self, channel_id: &str) {
+        let mut guard = self.inner.lock().await;
+        guard.remove(channel_id);
+    }
+
+    /// Send one [`Update`] to the inbox for `channel_id`.  Returns
+    /// `Err(())` when the inbox is missing or the receiver has been
+    /// dropped (worker exited).  The webhook handler treats both cases
+    /// as "drop the update" — Telegram will retry.
+    pub async fn deliver(&self, channel_id: &str, update: Update) -> Result<(), ()> {
+        let tx = {
+            let guard = self.inner.lock().await;
+            guard.get(channel_id).cloned()
+        };
+        match tx {
+            Some(tx) => tx.send(update).await.map_err(|_| ()),
+            None => Err(()),
+        }
+    }
+
+    /// Snapshot of every channel id currently registered.  Used by
+    /// tests and the observability surface.
+    pub async fn channel_ids(&self) -> Vec<String> {
+        let guard = self.inner.lock().await;
+        let mut ids: Vec<String> = guard.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+}
 
 /// Default reconciliation interval for [`BackstopPoller`].
 pub const DEFAULT_BACKSTOP_INTERVAL: Duration = Duration::from_secs(30);
@@ -441,15 +508,10 @@ mod tests {
 
     fn telegram_params() -> CreateChannelParams {
         CreateChannelParams {
-            id: None,
             channel_type: "telegram".to_string(),
             chat_id: Some("42".to_string()),
-            purpose: None,
             token: Some("abcdef1234567890".to_string()),
-            agent: None,
-            workspace_path: None,
-            model: None,
-            config: Default::default(),
+            ..Default::default()
         }
     }
 

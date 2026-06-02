@@ -192,6 +192,25 @@ pub struct ServerConfig {
     /// pointing at the plaintext token written by the infra-repo's
     /// deployment script after `age -d`.
     pub platform_bot_token_source: Option<ah_bot_manager::PlatformTokenSource>,
+
+    /// M4 public base URL of this REST server, used when constructing
+    /// per-bot webhook URLs to hand to Telegram's `setWebhook`.  Must
+    /// be an HTTPS URL Telegram can reach; defaults to `None`, in
+    /// which case the M4 transport-switch PATCH refuses to flip a row
+    /// to `webhook` (we won't blindly tell Telegram to call a URL we
+    /// can't construct).  Trailing slashes are stripped by the helper.
+    pub public_base_url: Option<String>,
+}
+
+impl ServerConfig {
+    /// Compose the canonical webhook URL Telegram will call when M4's
+    /// transport-switch handler flips a row to `webhook`.  Returns
+    /// `None` when [`Self::public_base_url`] is unset; callers in that
+    /// case should refuse the transport flip with a clear error.
+    pub fn public_url_for_webhook(&self, secret: &str) -> Option<String> {
+        let base = self.public_base_url.as_deref()?.trim_end_matches('/');
+        Some(format!("{base}/api/v1/channels/telegram/webhook/{secret}"))
+    }
 }
 
 /// Execution environment configuration
@@ -289,6 +308,7 @@ impl Default for ServerConfig {
             workspace_root: None,
             token_encryption_key_path: None,
             platform_bot_token_source: None,
+            public_base_url: None,
         }
     }
 }

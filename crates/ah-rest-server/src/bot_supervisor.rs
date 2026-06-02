@@ -26,7 +26,7 @@
 
 use ah_bot_manager::{
     BotWorkerFactory, ChannelStore, ChannelUpdate, SupervisorChannelRow, TelegramApiClient,
-    TelegramApiError,
+    TelegramApiError, Update, WebhookInboxRegistry,
 };
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::{ChannelRouter, CliChannel, CommunicationChannel};
@@ -36,6 +36,7 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::channel_inbound::{
@@ -86,6 +87,10 @@ pub struct DispatcherBotFactory {
     /// Default workspace path for [`RealAgentHandler`] when the row's
     /// `workspace_path` column is unset.
     pub workspace_root: std::path::PathBuf,
+    /// M4 webhook inbox registry.  Each spawned worker registers its
+    /// inbox sender here so the webhook handler can deliver inbound
+    /// updates to the correct per-bot dispatcher.
+    pub webhook_inboxes: Arc<WebhookInboxRegistry>,
 }
 
 /// Factory for the dispatcher's per-row [`MessageHandler`].
@@ -151,6 +156,46 @@ async fn run_bot_worker(
             .map_err(|e| anyhow::anyhow!("invalid tenant_id in row {}: {e}", row.id))?,
     );
 
+    // M4 defense-in-depth: refuse to start a long-poll worker for a
+    // production-tagged row unless the operator explicitly opted in via
+    // AH_ALLOW_PROD_LONGPOLL=1.  This prevents a developer's `cargo run`
+    // from pulling production traffic out from under the live deployment.
+    if row.production && row.transport == "long_poll" && !prod_longpoll_allowed() {
+        let reason = "long_poll disabled in this environment for production-tagged row \
+            (set AH_ALLOW_PROD_LONGPOLL=1 to override)"
+            .to_string();
+        tracing::warn!(
+            channel_id = %row.id,
+            "refusing to start production long_poll worker: {reason}"
+        );
+        if let Err(e) = factory.store.set_last_error(&tenant_ctx, &row.id, &reason).await {
+            tracing::warn!(
+                channel_id = %row.id,
+                error = %e,
+                "set_last_error failed during production long_poll refusal"
+            );
+        }
+        if let Err(e) = factory
+            .store
+            .update(
+                &tenant_ctx,
+                &row.id,
+                &ChannelUpdate {
+                    status: Some("errored".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            tracing::warn!(
+                channel_id = %row.id,
+                error = %e,
+                "update(status=errored) failed during production long_poll refusal"
+            );
+        }
+        return Ok(());
+    }
+
     // Resolve the per-row Telegram API client.
     let api = resolve_api_client(&factory, &row, &tenant_ctx).await?;
 
@@ -196,11 +241,88 @@ async fn run_bot_worker(
         channel_type = %row.channel_type,
         tenant_id = %row.tenant_id,
         platform = is_platform_row,
+        transport = %row.transport,
         "per-bot worker started"
     );
 
-    // Polling loop.  Bypass `TelegramChannel::start_polling` so we can
-    // see Conflict errors directly.
+    // M4: every worker — long_poll OR webhook — owns an inbox mpsc
+    // registered in the [`WebhookInboxRegistry`].  This way the
+    // webhook handler can deliver inbound updates to the right
+    // dispatcher without per-tenant fan-out logic.
+    let (inbox_tx, mut inbox_rx) = mpsc::channel::<Update>(64);
+    factory.webhook_inboxes.register(&row.id, inbox_tx).await;
+
+    // Drop guard so the inbox is deregistered no matter how we exit
+    // (early return, panic, abort).
+    struct InboxGuard {
+        registry: Arc<WebhookInboxRegistry>,
+        channel_id: String,
+    }
+    impl Drop for InboxGuard {
+        fn drop(&mut self) {
+            let registry = self.registry.clone();
+            let channel_id = self.channel_id.clone();
+            // Best-effort deregister.  Spawn so we don't need to await
+            // inside Drop.
+            tokio::spawn(async move {
+                registry.unregister(&channel_id).await;
+            });
+        }
+    }
+    let _inbox_guard = InboxGuard {
+        registry: factory.webhook_inboxes.clone(),
+        channel_id: row.id.clone(),
+    };
+
+    match row.transport.as_str() {
+        "webhook" => {
+            // Webhook transport: do NOT spawn a getUpdates loop.  The
+            // worker simply drains the inbox the webhook handler feeds.
+            while let Some(update) = inbox_rx.recv().await {
+                if let Some(msg) = TelegramChannel::update_to_inbound(&update) {
+                    if let Err(err) = dispatcher.handle_one(msg).await {
+                        tracing::warn!(
+                            channel_id = %row.id,
+                            error = %err,
+                            "dispatcher handle_one error (webhook path)"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            // long_poll (default): the supervisor implements transport
+            // flips by abort-then-respawn, so the long_poll worker does
+            // not also drain the webhook inbox.  Holding the receiver
+            // keeps the registered sender alive until the worker
+            // exits; the inbox guard's Drop tears the registration down.
+            let _inbox_rx_hold = inbox_rx;
+            run_long_poll_loop(
+                factory.clone(),
+                api,
+                row.clone(),
+                tenant_ctx.clone(),
+                &mut dispatcher,
+            )
+            .await
+        }
+    }
+}
+
+/// Returns whether the operator opted into running long-poll workers
+/// against production-tagged rows by setting `AH_ALLOW_PROD_LONGPOLL=1`.
+fn prod_longpoll_allowed() -> bool {
+    std::env::var("AH_ALLOW_PROD_LONGPOLL").map(|v| v == "1").unwrap_or(false)
+}
+
+async fn run_long_poll_loop(
+    factory: DispatcherBotFactory,
+    api: Arc<dyn TelegramApiClient>,
+    row: SupervisorChannelRow,
+    tenant_ctx: TenantContext,
+    dispatcher: &mut crate::channel_inbound::ChannelInboundDispatcher,
+) -> anyhow::Result<()> {
     let mut offset: i64 = 0;
     loop {
         match api.get_updates(offset, 30).await {

@@ -273,6 +273,9 @@ impl DefaultServerDependencies {
             telegram_bindings,
             start_token_signer,
             start_token_seen,
+            webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
+            telegram_api_per_row: None,
+            channel_change_notifier: Arc::new(ah_bot_manager::LocalBroadcast::new()),
         };
 
         Ok(Self {

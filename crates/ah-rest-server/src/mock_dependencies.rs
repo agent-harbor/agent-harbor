@@ -307,6 +307,9 @@ impl MockServerDependencies {
                 ah_bot_manager::StartTokenSigner::generate().expect("generate start-token signer"),
             ),
             start_token_seen: Arc::new(ah_bot_manager::DbJtiSeenSet::new(Arc::clone(&db_for_m2))),
+            webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
+            telegram_api_per_row: None,
+            channel_change_notifier: Arc::new(ah_bot_manager::LocalBroadcast::new()),
         };
 
         Ok(Self {
@@ -1545,6 +1548,9 @@ impl RealAgentDependencies {
                 ah_bot_manager::StartTokenSigner::generate().expect("generate start-token signer"),
             ),
             start_token_seen: Arc::new(ah_bot_manager::DbJtiSeenSet::new(Arc::clone(&db_for_m2))),
+            webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
+            telegram_api_per_row: None,
+            channel_change_notifier: Arc::new(ah_bot_manager::LocalBroadcast::new()),
         };
 
         Ok(Self {

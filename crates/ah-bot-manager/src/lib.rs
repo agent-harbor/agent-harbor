@@ -60,7 +60,7 @@ pub use store::{
 };
 pub use supervisor::{
     BackstopPoller, BotSupervisor, BotSupervisorHandle, BotWorkerFactory,
-    DEFAULT_BACKSTOP_INTERVAL, start_with_local_broadcast,
+    DEFAULT_BACKSTOP_INTERVAL, WebhookInboxRegistry, start_with_local_broadcast,
 };
 pub use telegram_api::{
     BotIdentity, Chat, Message, MockTelegramApiClient, RealTelegramApiClient, SendMessage,

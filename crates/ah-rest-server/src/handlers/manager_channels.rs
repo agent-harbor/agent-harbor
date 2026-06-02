@@ -15,7 +15,8 @@ use crate::ServerResult;
 use crate::error::ServerError;
 use crate::state::AppState;
 use ah_bot_manager::{
-    ChannelStoreError, ChannelUpdate as StoreChannelUpdate, CreateChannelParams, MaskedChannel,
+    ChannelChangeEvent, ChannelStoreError, ChannelUpdate as StoreChannelUpdate,
+    CreateChannelParams, MaskedChannel, SupervisorChannelRow,
 };
 use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 use ah_local_db::TenantContext;
@@ -149,6 +150,11 @@ fn create_params_from_request(req: ChannelRequest) -> CreateChannelParams {
     let workspace_path = config.remove("workspace");
     let model = config.remove("model");
     let purpose = config.remove("purpose");
+    let transport = config.remove("transport");
+    let production = config
+        .remove("production")
+        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        .unwrap_or(false);
     let token = extract_token(&channel_type, &mut config);
     CreateChannelParams {
         id: None,
@@ -160,6 +166,8 @@ fn create_params_from_request(req: ChannelRequest) -> CreateChannelParams {
         workspace_path,
         model,
         config,
+        transport,
+        production,
     }
 }
 
@@ -174,6 +182,9 @@ fn update_payload_from_request(req: ChannelRequest) -> (StoreChannelUpdate, Opti
     let model = config.remove("model").map(Some);
     let purpose = config.remove("purpose").map(Some);
     let status = config.remove("status");
+    let transport = config.remove("transport");
+    let production =
+        config.remove("production").map(|v| v.eq_ignore_ascii_case("true") || v == "1");
     let channel_type_opt = if channel_type.is_empty() {
         None
     } else {
@@ -191,6 +202,10 @@ fn update_payload_from_request(req: ChannelRequest) -> (StoreChannelUpdate, Opti
         workspace_path,
         model,
         config_merge: config,
+        transport,
+        webhook_secret: None,
+        webhook_url: None,
+        production,
     };
     (update, token)
 }
@@ -340,7 +355,43 @@ pub async fn update_channel(
     Path(id): Path<String>,
     Json(request): Json<ChannelRequest>,
 ) -> ServerResult<Json<ChannelResponse>> {
-    let (update, token) = update_payload_from_request(request);
+    let (mut update, token) = update_payload_from_request(request);
+
+    // Snapshot the row BEFORE we apply changes so we can detect a
+    // transport flip and call Telegram's setWebhook / deleteWebhook
+    // appropriately.
+    let pre = state
+        .channel_store
+        .get(&tenant_ctx, &id)
+        .await
+        .map_err(|e| map_store_error(Some(&id), e))?
+        .ok_or_else(|| channel_not_found(&id))?;
+
+    // M4 transport flip: detect whether the PATCH is asking to change
+    // transport, and if so:
+    //   - to `webhook`: generate a fresh secret (if none persisted yet),
+    //     compute the public URL, call setWebhook, and stamp both
+    //     columns in the update payload.
+    //   - to `long_poll`: call deleteWebhook and NULL the webhook_url
+    //     column.
+    let mut transport_flip: Option<TransportFlip> = None;
+    if let Some(new_transport) = update.transport.clone() {
+        let prev_transport = pre.record.transport.clone();
+        if new_transport != prev_transport && pre.record.channel_type == "telegram" {
+            transport_flip = Some(
+                handle_transport_flip(
+                    &state,
+                    &tenant_ctx,
+                    &pre.record.id,
+                    &pre.record,
+                    &new_transport,
+                    &mut update,
+                )
+                .await?,
+            );
+        }
+    }
+
     let updated = state
         .channel_store
         .update(&tenant_ctx, &id, &update)
@@ -353,6 +404,24 @@ pub async fn update_channel(
             .await
             .map_err(|e| map_store_error(Some(&id), e))?;
     }
+
+    // After the row is persisted, publish the supervisor event that
+    // tells the running worker to respawn under the new transport.
+    if let Some(flip) = transport_flip {
+        let event = ChannelChangeEvent::StatusChanged {
+            channel_id: pre.record.id.clone(),
+            new_status: updated.record.status.clone(),
+        };
+        // Best-effort publish; the backstop poller catches anything
+        // dropped on the broadcast queue.
+        let _ = state.channel_change_notifier.publish(event).await;
+        tracing::info!(
+            channel_id = %pre.record.id,
+            new_transport = %flip.new_transport,
+            "channel transport flipped"
+        );
+    }
+
     // Re-fetch so the response includes the freshly-masked token.
     let refreshed = state
         .channel_store
@@ -361,6 +430,113 @@ pub async fn update_channel(
         .map_err(|e| map_store_error(Some(&id), e))?
         .unwrap_or(updated);
     Ok(Json(channel_response_from_masked(refreshed)))
+}
+
+/// Records that a transport flip was applied so the PATCH handler can
+/// publish the supervisor event after the row commit succeeds.
+struct TransportFlip {
+    new_transport: String,
+}
+
+/// Apply the side effects of a transport flip:
+///   - For `→ webhook`: mint a secret if absent, compute the public
+///     URL, call `setWebhook` on the appropriate API client, and stamp
+///     `webhook_secret` + `webhook_url` into `update` so the persisted
+///     row reflects the configured state.
+///   - For `→ long_poll`: call `deleteWebhook`, then stamp
+///     `webhook_url = None` into `update`.  The secret is kept (it
+///     would let the operator flip back to webhook reusing the same
+///     URL Telegram already knows about, if it hasn't been forgotten).
+async fn handle_transport_flip(
+    state: &AppState,
+    _tenant_ctx: &TenantContext,
+    channel_id: &str,
+    pre_record: &ah_bot_manager::ChannelRecord,
+    new_transport: &str,
+    update: &mut StoreChannelUpdate,
+) -> Result<TransportFlip, ServerError> {
+    // Resolve the API client we'll call setWebhook / deleteWebhook on.
+    // Tests inject a per-row mock via state.telegram_api_per_row; in
+    // production the supervisor builds a real client from the row's
+    // token at worker spawn time and the REST handler builds its own
+    // here.  We use the platform-bot override as a last-resort fallback
+    // for the shared-bot case.
+    let row_for_resolver = supervisor_row_from_record(channel_id, pre_record);
+    let api = if let Some(resolver) = state.telegram_api_per_row.as_ref() {
+        resolver.resolve(&row_for_resolver)
+    } else if let Some(api) = state.platform_telegram_client.clone() {
+        api
+    } else {
+        return Err(ServerError::Internal(
+            "transport flip requires a Telegram API client (telegram_api_per_row or platform_telegram_client)".to_string(),
+        ));
+    };
+
+    match new_transport {
+        "webhook" => {
+            // Reuse an existing secret if the row already has one
+            // (operator may have flipped to long_poll then back).
+            // Otherwise mint a fresh 32-hex-char value.
+            let secret = pre_record.webhook_secret.clone().unwrap_or_else(generate_webhook_secret);
+            let url = state.config.public_url_for_webhook(&secret).ok_or_else(|| {
+                ServerError::BadRequest(
+                    "cannot flip transport to webhook: ServerConfig.public_base_url is unset"
+                        .to_string(),
+                )
+            })?;
+            api.set_webhook(&url)
+                .await
+                .map_err(|e| ServerError::Internal(format!("setWebhook failed: {e}")))?;
+            update.webhook_secret = Some(Some(secret));
+            update.webhook_url = Some(Some(url));
+        }
+        "long_poll" => {
+            api.delete_webhook()
+                .await
+                .map_err(|e| ServerError::Internal(format!("deleteWebhook failed: {e}")))?;
+            // Keep the secret so re-flipping back is cheap; only NULL
+            // the URL.
+            update.webhook_url = Some(None);
+        }
+        other => {
+            return Err(ServerError::BadRequest(format!(
+                "invalid transport value: {other:?}"
+            )));
+        }
+    }
+    Ok(TransportFlip {
+        new_transport: new_transport.to_string(),
+    })
+}
+
+fn supervisor_row_from_record(
+    channel_id: &str,
+    rec: &ah_bot_manager::ChannelRecord,
+) -> SupervisorChannelRow {
+    SupervisorChannelRow {
+        id: channel_id.to_string(),
+        tenant_id: String::new(), // resolver is not allowed to leak across tenants in tests; the row id is what indexes the per-row map
+        channel_type: rec.channel_type.clone(),
+        chat_id: rec.chat_id.clone(),
+        purpose: rec.purpose.clone(),
+        status: rec.status.clone(),
+        agent: rec.agent.clone(),
+        workspace_path: rec.workspace_path.clone(),
+        model: rec.model.clone(),
+        config: rec.config.clone(),
+        transport: rec.transport.clone(),
+        webhook_secret: rec.webhook_secret.clone(),
+        webhook_url: rec.webhook_url.clone(),
+        production: rec.production,
+    }
+}
+
+/// Generate a 32-hex-character random secret for use as the unguessable
+/// component of the webhook URL.  Backed by `uuid::Uuid::new_v4().simple()`
+/// (32 hex chars, no hyphens) so we don't pull a new rand_chacha dep in
+/// just for this.
+fn generate_webhook_secret() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 /// `DELETE /api/v1/manager/channels/:id`

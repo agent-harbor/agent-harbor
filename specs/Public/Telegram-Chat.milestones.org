@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Cut M4 — webhook transport.  Add =channels.transport= column (long_poll | webhook), a per-bot webhook URL with an unguessable secret, a POST handler that feeds Update JSON into the dispatcher's existing inbound path, supervisor honoring the column (long_poll workers run a polling task, webhook workers just have the handler live), and an admin client wrapping setWebhook / deleteWebhook / getWebhookInfo / getMe.  Defense-in-depth: refuse to start a long-poll worker for a token tagged =production= unless =AH_ALLOW_PROD_LONGPOLL=1= is set.
+  :next_steps: Cut M5 — per-team branded bots.  Web-UI admin flow to register a per-team token from @BotFather, profile/commands/privacy REST surface (=PUT /api/v1/channels/{id}/{profile,commands,privacy}=), tenant-scoped start-token issuance for the branded bot, and quota / abuse guards.  The supervisor + dispatcher already accept new channels rows generically, so the rest is just the admin-side REST surface, scope-tightening on the start-token signer, and per-tenant bot-count caps.
   :last_updated: 2026-06-02
-  :current_milestone: M4
-  :executive_summary: Multi-tenant Telegram chat, mock-first. M0+M1+M2+M3 done. M4-M5: webhooks, branded bots. Cutover is one config knob.
+  :current_milestone: M5
+  :executive_summary: M0+M1+M2+M3+M4 done
   :END:
 
 * Introduction
@@ -333,35 +333,39 @@
 
 ** M4: Webhook transport
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :END:
 
 *** Deliverables
-    - [ ] =channels.transport= column: =long_poll= | =webhook=; =channels.webhook_secret= random per-bot (unguessable URL component)
-    - [ ] =POST /api/v1/channels/telegram/webhook/{secret}= handler: parses Telegram Update JSON, builds InboundMessage, hands to the same dispatcher path as the long-poll loop
-    - [ ] BotSupervisor honors transport: =long_poll= bots run a polling task; =webhook= bots just have the handler live (no polling)
-    - [ ] Bot API admin client in ah-bot-manager: =setWebhook= / =deleteWebhook= / =getMe= / =getWebhookInfo=
-    - [ ] Transport switch: =PATCH /api/v1/channels/{id} {transport: "webhook"}= calls Telegram's setWebhook with the per-bot URL; reverse switch calls deleteWebhook
-    - [ ] Defense in depth: refuse to start a long-poll worker for a token tagged =production= unless an explicit =AH_ALLOW_PROD_LONGPOLL=1= env is set, so dev environments cannot accidentally knock prod offline
+    - [x] =channels.transport= column: =long_poll= | =webhook=; =channels.webhook_secret= random per-bot (unguessable URL component); =channels.webhook_url=; =channels.production= flag (M4 migration =20260602000001_add_channel_transport=)
+    - [x] =POST /api/v1/channels/telegram/webhook/{secret}= handler: parses Telegram Update JSON, looks the row up by =webhook_secret= cross-tenant, hands it to the per-bot worker's inbox mpsc, and from there to the same dispatcher path as the long-poll loop
+    - [x] BotSupervisor honors transport: =long_poll= bots run a polling task; =webhook= bots just have the handler live (the worker owns the dispatcher + inbox mpsc and never polls)
+    - [x] Bot API admin client in ah-bot-manager: =setWebhook= / =deleteWebhook= / =getMe= / =getWebhookInfo= (lifted from M2 plus a sanity pass; the M4 transport-switch handler calls them)
+    - [x] Transport switch: =PATCH /api/v1/channels/{id} {transport: "webhook"}= mints a 32-hex secret, constructs =ServerConfig::public_url_for_webhook(secret)=, calls =setWebhook=, persists =webhook_secret= + =webhook_url=, publishes =StatusChanged= so the supervisor respawns the worker in webhook mode.  Reverse switch calls =deleteWebhook= and NULLs =webhook_url=
+    - [x] Defense in depth: refuse to start a long-poll worker for a row tagged =production = true= unless =AH_ALLOW_PROD_LONGPOLL=1= is set in the environment.  The worker flips the row to =status='errored'= with =last_error= carrying the refusal reason
 
 *** Verification
     - test_name: webhook_endpoint_routes_to_dispatcher
-      description: POST a fake Telegram Update to the webhook URL → reply lands on outbound wiremock through the same code path long-poll uses
-      status: pending
+      file: crates/ah-rest-server/tests/telegram_m4.rs
+      description: POST a fake Telegram Update to the webhook URL with the row's real secret; the dispatcher's reply lands on the per-row MockTelegramApiClient outbox via the same code path long-poll uses
+      status: passed
     - test_name: webhook_secret_unguessable_url
-      description: POSTing to /webhook/<wrong-secret> returns 404 without leaking which channels exist
-      status: pending
+      file: crates/ah-rest-server/tests/telegram_m4.rs
+      description: POSTing to /webhook/<wrong-secret> returns 404 with a body byte-identical to the axum-generated 404 for an unmatched route — no information about which secrets exist
+      status: passed
     - test_name: switch_transport_long_poll_to_webhook
-      description: PATCH transport=webhook calls setWebhook with the right URL; afterwards the polling task has stopped and the handler accepts pushes
-      status: pending
+      file: crates/ah-rest-server/tests/telegram_m4.rs
+      description: PATCH transport=webhook calls setWebhook on the per-row Mock with the expected URL; the channels row's transport / webhook_secret / webhook_url columns reflect the flip; the supervisor's worker for the row is respawned in webhook mode
+      status: passed
     - test_name: switch_transport_webhook_to_long_poll
-      description: PATCH transport=long_poll calls deleteWebhook; afterwards the polling task is running again
-      status: pending
+      file: crates/ah-rest-server/tests/telegram_m4.rs
+      description: PATCH transport=long_poll calls deleteWebhook on the per-row Mock; channels.transport flips back to long_poll and webhook_url is NULLed; the long_poll worker is up again
+      status: passed
     - test_name: prod_token_refuses_longpoll_in_dev
-      description: A channel tagged production fails to start a long-poll worker without AH_ALLOW_PROD_LONGPOLL=1
-
-      status: pending
+      file: crates/ah-rest-server/tests/telegram_m4.rs
+      description: A channels row with production=true and transport=long_poll cannot start its worker without AH_ALLOW_PROD_LONGPOLL=1; the row's status flips to errored and last_error references the constraint
+      status: passed
 
 ** M5: Per-team branded bots
    :PROPERTIES:

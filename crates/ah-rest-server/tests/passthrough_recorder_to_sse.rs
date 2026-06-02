@@ -137,6 +137,10 @@ impl PassthroughRecorderTestHarness {
             start_token_signer: m2_state_for_test.2.clone(),
 
             start_token_seen: m2_state_for_test.3.clone(),
+
+            webhook_inboxes: std::sync::Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
+            telegram_api_per_row: None,
+            channel_change_notifier: std::sync::Arc::new(ah_bot_manager::LocalBroadcast::new()),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

@@ -1692,4 +1692,41 @@ pub struct AppState {
     /// Persistent anti-replay seen-set for start-token JTIs.  Backed by
     /// the `start_token_uses` table.
     pub start_token_seen: Arc<ah_bot_manager::DbJtiSeenSet>,
+
+    /// M4 webhook inbox registry.  Each running per-bot worker
+    /// registers its inbox mpsc here at spawn time so the
+    /// `/api/v1/channels/telegram/webhook/{secret}` handler can deliver
+    /// inbound Telegram updates to the correct dispatcher without
+    /// per-tenant fan-out logic.
+    pub webhook_inboxes: Arc<ah_bot_manager::WebhookInboxRegistry>,
+
+    /// M4 optional override for resolving a per-row Telegram API
+    /// client.  Tests use this to point each row at a dedicated
+    /// `MockTelegramApiClient` so the transport-switch handler's
+    /// `setWebhook` / `deleteWebhook` calls land on the right mock.
+    /// Production leaves it `None` and the handler builds a real
+    /// client from the row's revealed token.
+    pub telegram_api_per_row: Option<std::sync::Arc<dyn ChannelRowApiClientResolver>>,
+
+    /// M4 notifier used by the manager-channels PATCH handler to
+    /// signal a worker respawn after a transport flip.  The supervisor
+    /// subscribes to the same notifier so events published here flow
+    /// through `BotSupervisor::handle_event` and abort+respawn the
+    /// affected per-bot worker.  Always populated (defaults to a
+    /// process-local [`ah_bot_manager::LocalBroadcast`]); the
+    /// supervisor wiring in `server.rs` shares this same instance.
+    pub channel_change_notifier: std::sync::Arc<dyn ah_bot_manager::ChannelChangeNotifier>,
+}
+
+/// Resolve a Telegram API client for one channel row.  Used by the
+/// M4 transport-switch handler so tests can intercept the
+/// `setWebhook` / `deleteWebhook` calls per-row.
+pub trait ChannelRowApiClientResolver: Send + Sync {
+    /// Return the API client to use for `row` (typically a per-row
+    /// `MockTelegramApiClient` in tests, or the platform-bot client
+    /// in production).
+    fn resolve(
+        &self,
+        row: &ah_bot_manager::SupervisorChannelRow,
+    ) -> std::sync::Arc<dyn ah_bot_manager::TelegramApiClient>;
 }

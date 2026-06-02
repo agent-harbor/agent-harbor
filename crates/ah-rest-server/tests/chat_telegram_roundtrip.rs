@@ -271,15 +271,11 @@ async fn seed_telegram_channel(
     tenant: &ah_local_db::TenantContext,
 ) {
     let params = ah_bot_manager::CreateChannelParams {
-        id: None,
         channel_type: "telegram".to_string(),
         chat_id: Some(CHAT_ID.to_string()),
-        purpose: None,
         token: Some(BOT_TOKEN.to_string()),
-        agent: None,
-        workspace_path: None,
-        model: None,
         config: std::collections::HashMap::new(),
+        ..Default::default()
     };
     store.create(tenant, &params).await.expect("seed telegram channel");
 }

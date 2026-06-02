@@ -72,6 +72,23 @@ pub struct ChannelRecord {
     pub last_error: Option<String>,
     /// RFC3339 timestamp paired with [`Self::last_error`] (M3).
     pub last_error_at: Option<String>,
+    /// M4 transport selector: `"long_poll"` (default) or `"webhook"`.
+    /// Drives whether the per-bot worker runs a polling task or simply
+    /// owns the dispatcher and accepts pushes from the webhook handler.
+    pub transport: String,
+    /// M4 random per-bot secret used to construct an unguessable webhook
+    /// URL.  Populated on the first transport flip to `"webhook"` and
+    /// retained across subsequent flips so the URL is stable for any
+    /// in-flight requests Telegram is mid-delivery on.
+    pub webhook_secret: Option<String>,
+    /// M4 last webhook URL we told Telegram to call.  NULLed back to
+    /// `None` after `deleteWebhook` so the observability surface shows
+    /// "no active webhook".
+    pub webhook_url: Option<String>,
+    /// M4 production marker.  When `true`, the supervisor refuses to
+    /// start a long-poll worker for this row unless the operator has set
+    /// `AH_ALLOW_PROD_LONGPOLL=1` in the process environment.
+    pub production: bool,
 }
 
 /// Channel record returned by `list` / `get`, with the token masked.
@@ -109,6 +126,11 @@ pub struct CreateChannelParams {
     pub model: Option<String>,
     /// Non-sensitive config (webhook URL, SMTP host, …).
     pub config: HashMap<String, String>,
+    /// M4: initial transport (`"long_poll"` or `"webhook"`).  When
+    /// `None`, the DB default (`"long_poll"`) applies.
+    pub transport: Option<String>,
+    /// M4 production marker.  Defaults to `false`.
+    pub production: bool,
 }
 
 /// Update payload for `ChannelStore::update`.  Each field is `Some(_)` to
@@ -133,6 +155,16 @@ pub struct ChannelUpdate {
     /// the existing JSON map (overwriting any colliding key); keys
     /// already in the row but not mentioned here are preserved.
     pub config_merge: HashMap<String, String>,
+    /// M4: replace `transport` (`"long_poll"` | `"webhook"`).
+    pub transport: Option<String>,
+    /// M4: replace `webhook_secret`.  Use `Some(Some(s))` to set,
+    /// `Some(None)` to clear.
+    pub webhook_secret: Option<Option<String>>,
+    /// M4: replace `webhook_url`.  Use `Some(Some(s))` to set,
+    /// `Some(None)` to clear.
+    pub webhook_url: Option<Option<String>>,
+    /// M4: replace `production`.
+    pub production: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -253,6 +285,17 @@ pub trait ChannelStore: Send + Sync {
         &self,
         tenant: &TenantContext,
     ) -> Result<Vec<ChannelStats>, ChannelStoreError>;
+
+    /// M4: cross-tenant lookup of the channel id and tenant that own a
+    /// given `webhook_secret`.  Used by the webhook handler to route an
+    /// incoming Telegram Update to the correct per-bot worker without
+    /// requiring callers to pass the tenant on the URL.  Returns `None`
+    /// when no row carries the supplied secret (including the secret
+    /// being empty or the column being NULL).
+    async fn find_by_webhook_secret(
+        &self,
+        secret: &str,
+    ) -> Result<Option<SupervisorChannelRow>, ChannelStoreError>;
 }
 
 /// A single row returned by [`ChannelStore::list_for_supervisor`].
@@ -282,6 +325,18 @@ pub struct SupervisorChannelRow {
     pub model: Option<String>,
     /// Non-sensitive config.
     pub config: HashMap<String, String>,
+    /// M4 transport selector.
+    pub transport: String,
+    /// M4 unguessable webhook URL secret (populated for `transport =
+    /// "webhook"` rows; may also linger on rows that have flipped back
+    /// to `long_poll`).
+    pub webhook_secret: Option<String>,
+    /// M4 last URL we told Telegram to call.  `None` for `long_poll`
+    /// rows.
+    pub webhook_url: Option<String>,
+    /// M4 production marker.  Defense-in-depth check happens in the
+    /// per-bot worker before any long-poll task spawns.
+    pub production: bool,
 }
 
 /// Per-channel statistics surfaced through the M3 observability endpoint
@@ -353,7 +408,8 @@ impl DbChannelStore {
             r#"
             SELECT id, channel_type, chat_id, purpose, status, agent,
                    workspace_path, model, config_json, created_at, updated_at,
-                   last_error, last_error_at
+                   last_error, last_error_at,
+                   transport, webhook_secret, webhook_url, production
             FROM channels
             WHERE id = ? AND tenant_id = ?
             "#,
@@ -395,6 +451,11 @@ impl DbChannelStore {
         } else {
             serde_json::from_str(&config_json)?
         };
+        // `production` stored as INTEGER 0/1 in SQLite, BOOLEAN in PG —
+        // try the bool decode first and fall back to the int form.
+        let production = row.try_get::<bool, _>("production").unwrap_or_else(|_| {
+            row.try_get::<i64, _>("production").map(|n| n != 0).unwrap_or(false)
+        });
         Ok(ChannelRecord {
             id: row.try_get("id")?,
             channel_type: row.try_get("channel_type")?,
@@ -409,6 +470,10 @@ impl DbChannelStore {
             updated_at: row.try_get("updated_at")?,
             last_error: row.try_get("last_error").ok(),
             last_error_at: row.try_get("last_error_at").ok(),
+            transport: row.try_get("transport")?,
+            webhook_secret: row.try_get("webhook_secret")?,
+            webhook_url: row.try_get("webhook_url")?,
+            production,
         })
     }
 
@@ -458,13 +523,14 @@ impl ChannelStore for DbChannelStore {
         let now = Utc::now().to_rfc3339();
         let config_json = serde_json::to_string(&params.config)?;
 
+        let transport = params.transport.clone().unwrap_or_else(|| "long_poll".to_string());
         sqlx::query(
             r#"
             INSERT INTO channels
                 (id, tenant_id, channel_type, chat_id, purpose, status,
                  agent, workspace_path, model, config_json,
-                 created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
+                 created_at, updated_at, transport, production)
+            VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -478,6 +544,8 @@ impl ChannelStore for DbChannelStore {
         .bind(&config_json)
         .bind(&now)
         .bind(&now)
+        .bind(&transport)
+        .bind(if params.production { 1i64 } else { 0i64 })
         .execute(self.db.pool())
         .await?;
 
@@ -505,7 +573,8 @@ impl ChannelStore for DbChannelStore {
             r#"
             SELECT id, channel_type, chat_id, purpose, status, agent,
                    workspace_path, model, config_json, created_at, updated_at,
-                   last_error, last_error_at
+                   last_error, last_error_at,
+                   transport, webhook_secret, webhook_url, production
             FROM channels
             WHERE tenant_id = ?
             ORDER BY created_at ASC, id ASC
@@ -548,6 +617,10 @@ impl ChannelStore for DbChannelStore {
         let agent = update.agent.clone().unwrap_or(existing.agent);
         let workspace_path = update.workspace_path.clone().unwrap_or(existing.workspace_path);
         let model = update.model.clone().unwrap_or(existing.model);
+        let transport = update.transport.clone().unwrap_or(existing.transport);
+        let webhook_secret = update.webhook_secret.clone().unwrap_or(existing.webhook_secret);
+        let webhook_url = update.webhook_url.clone().unwrap_or(existing.webhook_url);
+        let production = update.production.unwrap_or(existing.production);
 
         let mut merged_config = existing.config;
         for (k, v) in &update.config_merge {
@@ -567,7 +640,11 @@ impl ChannelStore for DbChannelStore {
                 workspace_path = ?,
                 model = ?,
                 config_json = ?,
-                updated_at = ?
+                updated_at = ?,
+                transport = ?,
+                webhook_secret = ?,
+                webhook_url = ?,
+                production = ?
             WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -580,6 +657,10 @@ impl ChannelStore for DbChannelStore {
         .bind(&model)
         .bind(&config_json)
         .bind(&now)
+        .bind(&transport)
+        .bind(&webhook_secret)
+        .bind(&webhook_url)
+        .bind(if production { 1i64 } else { 0i64 })
         .bind(id)
         .bind(tenant.tenant_id().as_str())
         .execute(self.db.pool())
@@ -680,7 +761,8 @@ impl ChannelStore for DbChannelStore {
         let rows = sqlx::query(
             r#"
             SELECT id, tenant_id, channel_type, chat_id, purpose, status, agent,
-                   workspace_path, model, config_json
+                   workspace_path, model, config_json,
+                   transport, webhook_secret, webhook_url, production
             FROM channels
             WHERE status = 'active'
             ORDER BY created_at ASC, id ASC
@@ -697,6 +779,9 @@ impl ChannelStore for DbChannelStore {
             } else {
                 serde_json::from_str(&config_json)?
             };
+            let production = row.try_get::<bool, _>("production").unwrap_or_else(|_| {
+                row.try_get::<i64, _>("production").map(|n| n != 0).unwrap_or(false)
+            });
             out.push(SupervisorChannelRow {
                 id: row.try_get("id")?,
                 tenant_id: row.try_get("tenant_id")?,
@@ -708,6 +793,10 @@ impl ChannelStore for DbChannelStore {
                 workspace_path: row.try_get("workspace_path")?,
                 model: row.try_get("model")?,
                 config,
+                transport: row.try_get("transport")?,
+                webhook_secret: row.try_get("webhook_secret")?,
+                webhook_url: row.try_get("webhook_url")?,
+                production,
             });
         }
         Ok(out)
@@ -740,6 +829,53 @@ impl ChannelStore for DbChannelStore {
             return Err(ChannelStoreError::NotFound(id.to_string()));
         }
         Ok(())
+    }
+
+    async fn find_by_webhook_secret(
+        &self,
+        secret: &str,
+    ) -> Result<Option<SupervisorChannelRow>, ChannelStoreError> {
+        if secret.is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            r#"
+            SELECT id, tenant_id, channel_type, chat_id, purpose, status, agent,
+                   workspace_path, model, config_json,
+                   transport, webhook_secret, webhook_url, production
+            FROM channels
+            WHERE webhook_secret = ?
+            "#,
+        )
+        .bind(secret)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let config_json: String = row.try_get("config_json")?;
+        let config: HashMap<String, String> = if config_json.is_empty() {
+            HashMap::new()
+        } else {
+            serde_json::from_str(&config_json)?
+        };
+        let production = row.try_get::<bool, _>("production").unwrap_or_else(|_| {
+            row.try_get::<i64, _>("production").map(|n| n != 0).unwrap_or(false)
+        });
+        Ok(Some(SupervisorChannelRow {
+            id: row.try_get("id")?,
+            tenant_id: row.try_get("tenant_id")?,
+            channel_type: row.try_get("channel_type")?,
+            chat_id: row.try_get("chat_id")?,
+            purpose: row.try_get("purpose")?,
+            status: row.try_get("status")?,
+            agent: row.try_get("agent")?,
+            workspace_path: row.try_get("workspace_path")?,
+            model: row.try_get("model")?,
+            config,
+            transport: row.try_get("transport")?,
+            webhook_secret: row.try_get("webhook_secret")?,
+            webhook_url: row.try_get("webhook_url")?,
+            production,
+        }))
     }
 
     async fn list_stats(
@@ -824,15 +960,12 @@ mod tests {
         let mut config = HashMap::new();
         config.insert("bot_username".to_string(), "AhBot".to_string());
         CreateChannelParams {
-            id: None,
             channel_type: "telegram".to_string(),
             chat_id: Some("42".to_string()),
-            purpose: None,
             token: Some(token.to_string()),
             agent: Some("mock-agent".to_string()),
-            workspace_path: None,
-            model: None,
             config,
+            ..Default::default()
         }
     }
 
@@ -1069,6 +1202,115 @@ mod tests {
             store.reveal_token(&tenant_t, &id_3).await.unwrap().as_deref(),
             Some(token_3)
         );
+    }
+
+    /// M4: the new transport/webhook columns default to the long-poll
+    /// transport with no webhook URL or secret, and the production flag
+    /// defaults to false.  Both create and update round-trip the columns.
+    #[tokio::test]
+    async fn channel_store_transport_columns_round_trip() {
+        let (store, _dek, _db) = fresh_store().await;
+        let tenant_a = tenant("66666666-6666-6666-6666-666666666666");
+
+        // Defaults on insert.
+        let created = store
+            .create(
+                &tenant_a,
+                &telegram_create_params("token-default-transport"),
+            )
+            .await
+            .expect("create");
+        let id = created.record.id.clone();
+        assert_eq!(
+            created.record.transport, "long_poll",
+            "transport column must default to long_poll"
+        );
+        assert!(created.record.webhook_secret.is_none());
+        assert!(created.record.webhook_url.is_none());
+        assert!(!created.record.production);
+
+        // Explicit transport=webhook on update + populate secret/url.
+        let updated = store
+            .update(
+                &tenant_a,
+                &id,
+                &ChannelUpdate {
+                    transport: Some("webhook".to_string()),
+                    webhook_secret: Some(Some("abcd1234".to_string())),
+                    webhook_url: Some(Some("https://example.test/wh".to_string())),
+                    production: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update");
+        assert_eq!(updated.record.transport, "webhook");
+        assert_eq!(updated.record.webhook_secret.as_deref(), Some("abcd1234"));
+        assert_eq!(
+            updated.record.webhook_url.as_deref(),
+            Some("https://example.test/wh")
+        );
+        assert!(updated.record.production, "production flag must round-trip");
+
+        // Re-fetch via get() to confirm the persisted row matches.
+        let fetched = store.get(&tenant_a, &id).await.unwrap().expect("get");
+        assert_eq!(fetched.record.transport, "webhook");
+        assert_eq!(fetched.record.webhook_secret.as_deref(), Some("abcd1234"));
+        assert_eq!(
+            fetched.record.webhook_url.as_deref(),
+            Some("https://example.test/wh")
+        );
+        assert!(fetched.record.production);
+
+        // Flip back to long_poll, NULL the URL, keep the secret.
+        let flipped = store
+            .update(
+                &tenant_a,
+                &id,
+                &ChannelUpdate {
+                    transport: Some("long_poll".to_string()),
+                    webhook_url: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("flip update");
+        assert_eq!(flipped.record.transport, "long_poll");
+        assert!(
+            flipped.record.webhook_url.is_none(),
+            "webhook_url must be NULLed on flip back"
+        );
+        assert_eq!(
+            flipped.record.webhook_secret.as_deref(),
+            Some("abcd1234"),
+            "secret must be preserved on flip back (cheap re-flip)"
+        );
+
+        // Cross-tenant lookup by webhook secret round-trips, including
+        // returning the right tenant_id even when the caller has no
+        // tenant context of their own.
+        store
+            .update(
+                &tenant_a,
+                &id,
+                &ChannelUpdate {
+                    transport: Some("webhook".to_string()),
+                    webhook_url: Some(Some("https://example.test/wh".to_string())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("re-flip to webhook");
+        let by_secret = store.find_by_webhook_secret("abcd1234").await.expect("find_by_secret");
+        let by_secret = by_secret.expect("must find row by secret");
+        assert_eq!(by_secret.id, id);
+        assert_eq!(by_secret.tenant_id, tenant_a.tenant_id().as_str());
+        assert_eq!(by_secret.transport, "webhook");
+
+        // Wrong secret returns None (and doesn't leak which tenants exist).
+        assert!(store.find_by_webhook_secret("nope-not-a-real-secret").await.unwrap().is_none());
+        // Empty secret returns None without touching the DB.
+        assert!(store.find_by_webhook_secret("").await.unwrap().is_none());
     }
 
     /// `list_for_supervisor` returns only `active` rows, ordered by creation.

@@ -784,6 +784,14 @@ impl Server {
                 "/manager/channels/:id/test",
                 post(handlers::manager_channels::test_channel),
             )
+            // Telegram webhook transport (M4): per-bot URL with an
+            // unguessable secret.  Returns 404 for any secret that is
+            // not currently assigned to a channel (see the handler's
+            // module docs for why the response shape is uniform).
+            .route(
+                "/channels/telegram/webhook/:secret",
+                post(handlers::telegram_webhook::handle_webhook),
+            )
             // Telegram deep-link onboarding (M2)
             .route(
                 "/telegram/start-tokens",
@@ -1190,15 +1198,10 @@ async fn ensure_synthetic_platform_row(state: &AppState) {
         return;
     }
     let params = ah_bot_manager::CreateChannelParams {
-        id: None,
         channel_type: "telegram".to_string(),
-        chat_id: None,
         purpose: Some("platform".to_string()),
-        token: None,
-        agent: None,
-        workspace_path: None,
-        model: None,
         config: HashMap::new(),
+        ..Default::default()
     };
     if let Err(err) = state.channel_store.create(&tenant, &params).await {
         warn!(error = %err, "ensure_synthetic_platform_row: create failed");
@@ -1239,20 +1242,34 @@ async fn start_bot_supervisor_from_state(
             as std::sync::Arc<dyn ah_bot_manager::JtiSeenSet>,
     });
 
+    // If the AppState carries a per-row API resolver (used by M4
+    // tests so PATCH-handler `setWebhook` and per-bot worker outbound
+    // both land on the same Mock), bridge it into the supervisor's
+    // PerRowTelegramApiFactory shape.
+    let supervisor_per_row: Option<crate::bot_supervisor::PerRowTelegramApiFactory> =
+        state.telegram_api_per_row.clone().map(|resolver| {
+            let resolver = resolver.clone();
+            Arc::new(
+                move |row: &ah_bot_manager::SupervisorChannelRow|
+                    -> Arc<dyn ah_bot_manager::TelegramApiClient> {
+                    resolver.resolve(row)
+                },
+            ) as crate::bot_supervisor::PerRowTelegramApiFactory
+        });
     let factory = DispatcherBotFactory {
         db: state.db.clone(),
         store: state.channel_store.clone(),
         platform_hooks,
         handler_factory,
         telegram_api_override: state.platform_telegram_client.clone(),
-        telegram_api_per_row: None,
+        telegram_api_per_row: supervisor_per_row,
         workspace_root,
+        webhook_inboxes: state.webhook_inboxes.clone(),
     };
 
     match ah_bot_manager::BotSupervisor::start(
         state.channel_store.clone(),
-        Arc::new(ah_bot_manager::LocalBroadcast::new())
-            as Arc<dyn ah_bot_manager::ChannelChangeNotifier>,
+        state.channel_change_notifier.clone(),
         Arc::new(factory) as Arc<dyn ah_bot_manager::BotWorkerFactory>,
         ah_bot_manager::DEFAULT_BACKSTOP_INTERVAL,
     )

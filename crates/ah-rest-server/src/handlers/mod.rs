@@ -36,6 +36,7 @@ pub mod tasks;
 pub mod telegram_onboarding;
 #[cfg(feature = "test-mocks")]
 pub mod telegram_test;
+pub mod telegram_webhook;
 pub mod user;
 pub mod voice;
 pub mod workspaces;

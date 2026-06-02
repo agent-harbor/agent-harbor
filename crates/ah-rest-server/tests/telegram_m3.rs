@@ -49,15 +49,10 @@ fn tenant(uuid: &str) -> TenantContext {
 
 fn telegram_params(chat_id: &str, token: &str) -> CreateChannelParams {
     CreateChannelParams {
-        id: None,
         channel_type: "telegram".to_string(),
         chat_id: Some(chat_id.to_string()),
-        purpose: None,
         token: Some(token.to_string()),
-        agent: None,
-        workspace_path: None,
-        model: None,
-        config: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -156,6 +151,7 @@ async fn supervisor_isolates_two_bots() {
         telegram_api_override: None,
         telegram_api_per_row: Some(api_per_row),
         workspace_root: std::env::temp_dir(),
+        webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
     };
 
     let notifier = Arc::new(LocalBroadcast::new());
@@ -300,6 +296,7 @@ async fn token_conflict_marks_row_errored() {
         telegram_api_override: None,
         telegram_api_per_row: Some(api_per_row),
         workspace_root: std::env::temp_dir(),
+        webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
     };
 
     let notifier = Arc::new(LocalBroadcast::new());
