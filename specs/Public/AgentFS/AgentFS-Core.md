@@ -254,57 +254,73 @@ pub enum ForwardingMode {
 pub struct OverlayConfig {
     /// Materialization mode for upper layer entries
     pub materialization: MaterializationMode,
-    /// For CloneEager mode: whether to fail if the filesystem doesn't support clonefile/reflink
-    pub require_clone_support: bool,
+    /// Require filesystem reflink support for `Eager` mode: when true,
+    /// branch creation fails with an actionable error if the backstore
+    /// filesystem doesn't support reflink/clonefile/block-clone.
+    /// Default: false (silently degrade to byte-copy).
+    pub require_reflink: bool,
 }
 
 /// Determines how and when files are copied from the lower layer to the upper layer.
 ///
-/// The choice of materialization mode affects both performance and isolation:
-/// - **Isolation**: Eager modes provide ZFS-like snapshot semantics where the sandbox
-///   sees a frozen view of the filesystem at snapshot time, immune to concurrent
-///   changes in the base layer.
-/// - **Performance**: Lazy modes avoid upfront copying costs but may expose sandbox
-///   processes to base layer changes that occur after branch creation.
+/// Two modes only.  An earlier draft of this spec had a third variant
+/// `CloneEager` for "reflink-based eager"; it was folded into `Eager`
+/// because the reflink-or-fallback-to-copy behavior is the natural
+/// implementation of `Eager` and there is no useful semantic
+/// distinction between them.  `Eager` now uses reflink/clonefile/
+/// block-clone when the backstore filesystem supports it and falls
+/// back to byte-copy otherwise; `require_reflink` lets callers force
+/// a hard failure instead of the silent fallback.
+///
+/// The choice of mode affects both performance and isolation:
+/// - **Isolation**: `Eager` provides ZFS-like snapshot semantics where
+///   the sandbox sees a frozen view of the filesystem at branch-creation
+///   time, immune to concurrent changes in the base layer.
+/// - **Performance**: `Lazy` avoids upfront copying costs but may expose
+///   sandbox processes to base-layer changes that occur after branch
+///   creation.
 pub enum MaterializationMode {
-    /// **Lazy (Copy-on-Write)**: Default mode. Files remain in the lower layer until
-    /// first write; reads pass through to the lower layer. Concurrent modifications
-    /// to the base layer after branch creation MAY be visible to sandbox processes
-    /// that haven't yet read the affected files. This matches classic OverlayFS behavior.
+    /// **Lazy (Copy-on-Write)**: Files remain in the lower layer until
+    /// first write; reads pass through to the lower layer.  Concurrent
+    /// modifications to the base layer after branch creation MAY be
+    /// visible to sandbox processes that haven't yet read the affected
+    /// files.  This matches classic OverlayFS behavior.
     ///
-    /// **Best for**: Controlled environments (CI runners, containers, dedicated build
-    /// machines) where the base layer is stable and not subject to concurrent modifications.
+    /// **Best for**: Controlled environments (CI runners, containers,
+    /// dedicated build machines) where the base layer is stable and not
+    /// subject to concurrent modifications.  This is the right default
+    /// for CI admins.
     ///
-    /// **Trade-offs**: Minimal memory/storage overhead, instant branch creation; requires
-    /// a stable base layer for deterministic results.
+    /// **Trade-offs**: Minimal memory/storage overhead, instant branch
+    /// creation; requires a stable base layer for deterministic results.
     Lazy,
 
-    /// **Eager (Full Copy)**: At branch/snapshot creation time, all files from the
-    /// lower layer are immediately copied into the upper layer (memory or backstore).
-    /// This provides ZFS-like snapshot semantics: the sandbox sees a frozen view
-    /// that is completely independent of subsequent base layer changes.
+    /// **Eager (Snapshot at branch creation, reflink-accelerated)**:
+    /// At branch/snapshot creation time, every file in the lower layer
+    /// is materialized into the upper layer.  This provides ZFS-like
+    /// snapshot semantics: the sandbox sees a frozen view that is
+    /// completely independent of subsequent base-layer changes.
     ///
-    /// **Best for**: User machines where user or background activity (file sync, IDE indexing,
-    /// package managers) may modify the base layer during sandbox execution.
+    /// **Uses reflink/clonefile/block-clone when the backstore
+    /// filesystem supports it** (APFS `clonefile`, Btrfs/XFS reflink,
+    /// ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE`), so per-file
+    /// materialization is metadata-only — branch creation is
+    /// O(file-count) syscalls, not O(bytes).  On a non-reflink
+    /// filesystem the per-file path falls back to byte-copy, which
+    /// makes branch creation O(bytes); set `require_reflink=true` to
+    /// fail loudly instead of degrading silently.
     ///
-    /// **Trade-offs**: Higher memory/storage usage, slower branch creation; provides
-    /// strong isolation guarantees equivalent to ZFS/Btrfs snapshots.
+    /// **Best for**: End-user workstations where background activity
+    /// (file sync, IDE indexing, package managers) may modify the base
+    /// layer during sandbox execution.  When the backstore lives on a
+    /// reflink-capable filesystem this is both fast and strongly
+    /// isolating; this is the user-facing default selected by
+    /// `FsConfig::for_workspace`.
+    ///
+    /// **Trade-offs**: Strong isolation with minimal storage overhead
+    /// on reflink-capable filesystems; degrades to full byte-copy
+    /// elsewhere.
     Eager,
-
-    /// **Clone-Eager (Reflink)**: At branch creation, create upper entries using
-    /// filesystem-native block cloning (APFS `clonefile`, Btrfs/XFS reflink, ReFS
-    /// block cloning). This provides strong isolation with minimal storage overhead
-    /// since unmodified blocks are shared at the filesystem level.
-    ///
-    /// **Best for**: User machines when the backstore resides on APFS, Btrfs, XFS,
-    /// or ReFS—combines the isolation benefits of Eager with storage efficiency.
-    ///
-    /// **Requirements**: Backstore must reside on a filesystem supporting reflink.
-    /// Falls back to `Eager` if reflink fails and `require_clone_support` is false.
-    ///
-    /// **Trade-offs**: Strong isolation with efficient storage; requires filesystem
-    /// with reflink/clonefile support.
-    CloneEager,
 }
 
 pub struct LowerConfig {

@@ -290,7 +290,7 @@ OPTIONS:
   --mount <PATH>         Mount point of AgentFS (required)
   --name <NAME>          Human-friendly branch name
   --from <SNAPSHOT>      Create from snapshot (default: current default branch state)
-  --materialization <MODE>  lazy|eager|clone-eager (default: lazy)
+  --materialization <MODE>  lazy|eager (default: lazy)
 
 OUTPUT:
   Branch ID and path on success

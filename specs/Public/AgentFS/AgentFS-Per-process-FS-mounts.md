@@ -57,7 +57,7 @@ The FUSE/FSKit/WinFsp adapter determines the branch from the path prefix rather 
 AgentFS provides an in-memory overlay on top of the native filesystem. For detailed semantics, see:
 
 - **Copy-on-write behavior**: [AgentFS.md § Copy-up Triggers & Whiteouts](AgentFS.md)
-- **Materialization modes** (Lazy/Eager/CloneEager): [AgentFS.md § Overlay Materialization Modes](AgentFS.md)
+- **Materialization modes** (Lazy/Eager): [AgentFS.md § Overlay Materialization Modes](AgentFS.md)
 - **Branch isolation guarantees**: [AgentFS.md § Branch Isolation Guarantees](AgentFS.md)
 - **Upper/lower layer configuration**: [AgentFS-Core.md § OverlayConfig](AgentFS-Core.md)
 

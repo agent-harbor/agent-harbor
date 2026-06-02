@@ -42,13 +42,12 @@ AgentFS operates as an overlay over your existing workspace:
 
 ## Materialization Modes
 
-AgentFS supports three strategies trading off between performance and isolation:
+AgentFS supports two strategies trading off between performance and isolation:
 
-| Mode               | Isolation         | Branch Creation | Storage           | Best For                                |
-| ------------------ | ----------------- | --------------- | ----------------- | --------------------------------------- |
-| **Lazy** (default) | Conditional       | O(1)            | Minimal           | CI, containers, controlled environments |
-| **Eager**          | Strong (ZFS-like) | O(n) files      | Full copy         | User machines with background activity  |
-| **CloneEager**     | Strong            | O(n) metadata   | Minimal (reflink) | Reflink-capable filesystems             |
+| Mode               | Isolation         | Branch Creation                   | Storage                                  | Best For                                |
+| ------------------ | ----------------- | --------------------------------- | ---------------------------------------- | --------------------------------------- |
+| **Lazy** (default) | Conditional       | O(1)                              | Minimal                                  | CI, containers, controlled environments |
+| **Eager**          | Strong (ZFS-like) | O(n) metadata (reflink) or copy   | Minimal with reflink; full copy fallback | User machines with background activity  |
 
 ### Lazy Mode
 
@@ -56,11 +55,7 @@ Classic overlay behavior: reads pass through to host, writes trigger copy-up. Fa
 
 ### Eager Mode
 
-Copies all files at branch creation. Provides true point-in-time snapshot semantics — agents see exactly what existed when the branch was created, immune to subsequent host changes.
-
-### CloneEager Mode
-
-Uses filesystem-native block cloning (APFS `clonefile()`, Btrfs/XFS reflink, ReFS block cloning) to create branches. Same isolation as Eager with minimal storage overhead.
+Materializes all files at branch creation, providing true point-in-time snapshot semantics — agents see exactly what existed when the branch was created, immune to subsequent host changes. When the backstore filesystem supports it, Eager mode automatically uses filesystem-native block cloning (APFS `clonefile()`, Btrfs/XFS reflink, ReFS block cloning) so unmodified blocks are shared at the filesystem level with minimal storage overhead. On filesystems without reflink support, Eager mode transparently falls back to byte-copy.
 
 ## Platform Implementations
 
