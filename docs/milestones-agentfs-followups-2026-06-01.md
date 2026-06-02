@@ -277,7 +277,7 @@ Status: PASS — proceeding to commit.
 
 ## Milestone 5 — Bench renderer column for `phase_snap_usage.used`
 
-**Status:** PENDING
+**Status:** DONE
 
 **Goal.** Surface the new per-phase snapshot byte counts in the
 human-readable bench result table. Currently only the JSON output
@@ -298,4 +298,29 @@ exposes them.
 - Existing bench-nim output formatting tests (if any) updated.
 - Bench-nim full matrix still passes 11/11.
 
-**Commits:** _populated by impl agent_
+**Implementation notes.**
+
+- Live per-cell row (`bench/ah_bench.py:2895`) now reads
+  `disk=<...> snap_used=<Σ used>` followed by an inline
+  `[csources-clone=<ms>/snap=<bytes>, …]` annotation per phase.
+  Phases without snap data render unchanged.
+- Final `=== Results ===` summary table grows a `SnapUsed`
+  column to the right of `Disk`. Both columns gracefully
+  degrade to `--` for cells without applicable data.
+- Detailed JSON gains an aggregated `phase_snap_usage` entry per
+  cell (median across successful runs), shape-compatible with
+  the existing per-run `phase_snap_usage` dict.
+- HTML report (`bench/report/index.html`) renders a new
+  `↳ snap (used · ref)` sub-row underneath the existing
+  `↳ disk (cum · +Δ)` row, one cell per script-instrumented
+  phase. The summary `Disk` column also stacks a small green
+  `snap=<Σ>` figure under the working-tree size when the cell
+  has numeric data. Metadata-only sessions (interpose) render
+  as a dim `↳ snap (metadata only)` row with a tooltip
+  explaining there's nothing to count.
+- Helpers `_summarize_snap_usage`, `_format_phase_snap_inline`,
+  `aggregate_phase_snap_usage` are covered by an inline
+  `python3 -c` smoke test; no pre-existing pytest harness in
+  `bench/` to extend.
+
+**Commits:** _pending review_

@@ -1698,6 +1698,7 @@ def build_detailed_json(
             phases = aggregate_phases(runs)
             disk = aggregate_disk(runs)
             phase_disk_agg = aggregate_phase_disk(runs)
+            phase_snap_usage_agg = aggregate_phase_snap_usage(runs)
 
             run_details = []
             for r in runs:
@@ -1733,6 +1734,12 @@ def build_detailed_json(
             }
             if phase_disk_agg:
                 cell["phase_disk_bytes"] = phase_disk_agg
+            if phase_snap_usage_agg:
+                # Median per-phase snapshot byte counts. Used by the
+                # HTML report's ↳ snap row and by downstream analyzers
+                # that want a single representative figure per phase
+                # without folding through `runs[*].phase_snap_usage`.
+                cell["phase_snap_usage"] = phase_snap_usage_agg
             project_data[config_name] = cell
         output["projects"][project_name] = project_data
 
@@ -1758,6 +1765,60 @@ def aggregate_phase_disk(runs: list[RunResult]) -> dict[str, int]:
     for name in phase_names:
         values = sorted(r.phase_disk.get(name, 0) for r in ok_runs)
         out[name] = int(_median([float(v) for v in values]))
+    return out
+
+
+def aggregate_phase_snap_usage(
+    runs: list[RunResult],
+) -> dict[str, dict[str, object]]:
+    """Compute median per-phase snapshot byte counts across runs.
+
+    Each entry mirrors the raw `RunResult.phase_snap_usage` shape:
+        {'used': Optional[int], 'referenced': Optional[int],
+         'captures_content': bool}
+
+    The aggregation takes the median across successful runs for each
+    numeric field (None values are dropped before computing the
+    median; if every run reports None the aggregated value stays None).
+    `captures_content` is True if any run reports True — once a
+    backend introspects, it always introspects; mixed values would
+    only happen if the provider changed mid-suite.
+
+    Returns an empty dict when no run carried snap-usage markers
+    (e.g. snap=none mode, or the provider's default trait impl
+    returned None).
+    """
+    ok_runs = [
+        r for r in runs
+        if r.error is None and r.exit_code == 0 and r.phase_snap_usage
+    ]
+    if not ok_runs:
+        return {}
+    phase_names: set[str] = set()
+    for r in ok_runs:
+        phase_names.update(r.phase_snap_usage.keys())
+    out: dict[str, dict[str, object]] = {}
+    for name in phase_names:
+        used_vals: list[float] = []
+        ref_vals: list[float] = []
+        captures = False
+        for r in ok_runs:
+            entry = r.phase_snap_usage.get(name)
+            if not isinstance(entry, dict):
+                continue
+            u = entry.get("used")
+            if isinstance(u, int):
+                used_vals.append(float(u))
+            ref = entry.get("referenced")
+            if isinstance(ref, int):
+                ref_vals.append(float(ref))
+            if bool(entry.get("captures_content")):
+                captures = True
+        out[name] = {
+            "used": int(_median(used_vals)) if used_vals else None,
+            "referenced": int(_median(ref_vals)) if ref_vals else None,
+            "captures_content": captures,
+        }
     return out
 
 
@@ -2598,6 +2659,66 @@ def _format_bytes(b: int) -> str:
     return f"{b} B"
 
 
+def _summarize_snap_usage(
+    phase_snap: dict[str, dict[str, object]],
+) -> tuple[str, bool]:
+    """Sum per-phase `used` bytes for the live + summary table column.
+
+    Returns
+    -------
+    (display_str, captures_content_seen)
+        ``display_str`` is `_format_bytes(total)` when at least one
+        phase reported a numeric `used`; `--` otherwise. The boolean
+        signals whether ANY phase had `captures_content=True` (i.e.
+        the provider can in principle report — useful to distinguish
+        "no data because metadata-only" from "no data because
+        provider doesn't introspect").
+    """
+    if not phase_snap:
+        return ("--", False)
+    total = 0
+    have_any = False
+    captures = False
+    for entry in phase_snap.values():
+        if not isinstance(entry, dict):
+            continue
+        if bool(entry.get("captures_content")):
+            captures = True
+        used = entry.get("used")
+        if isinstance(used, int):
+            total += used
+            have_any = True
+    if not have_any:
+        return ("--", captures)
+    return (_format_bytes(total), captures)
+
+
+def _format_phase_snap_inline(
+    phases: dict[str, float],
+    phase_snap: dict[str, dict[str, object]],
+) -> str:
+    """Render `[csources-clone=123/snap=1.0KB, …]` for the live row.
+
+    The phase-time entries always render (preserving the existing
+    `[phase=ms, …]` layout). When a phase has a recorded snapshot
+    `used` byte count, append `/snap=<fmt>` so the byte cost is
+    visible alongside the time without expanding to a second line.
+    Phases without snap data render unchanged.
+    """
+    if not phases:
+        return ""
+    parts: list[str] = []
+    for k, v in phases.items():
+        snap_entry = phase_snap.get(k) if phase_snap else None
+        snap_str = ""
+        if isinstance(snap_entry, dict):
+            used = snap_entry.get("used")
+            if isinstance(used, int):
+                snap_str = f"/snap={_format_bytes(used)}"
+        parts.append(f"{k}={v:.0f}{snap_str}")
+    return " [" + ", ".join(parts) + "]"
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -2961,11 +3082,27 @@ def main() -> None:
 
                         status = "OK" if result.exit_code == 0 else f"exit={result.exit_code}"
                         disk_str = _format_bytes(result.disk_usage_bytes) if result.disk_usage_bytes else "--"
-                        phases_str = ""
-                        if result.phases:
-                            phases_str = " [" + ", ".join(f"{k}={v:.0f}" for k, v in result.phases.items()) + "]"
+                        # snap_used surfaces the per-phase
+                        # `phase_snap_usage` totals committed by the
+                        # provider after each `ah_snapshot` call —
+                        # the real CoW cost, vs. `disk=` which is the
+                        # logical working-tree upper bound. Renders
+                        # as `--` when the cell ran snap=none, when
+                        # the backend doesn't introspect, or when
+                        # the session is metadata-only (interpose).
+                        snap_used_str, _ = _summarize_snap_usage(
+                            result.phase_snap_usage,
+                        )
+                        phases_str = _format_phase_snap_inline(
+                            result.phases, result.phase_snap_usage,
+                        )
                         snap_tag = f" snap={snap_name}" if len(snapshot_modes) > 1 else ""
-                        print(f"    {config.name:<28}{snap_tag:<14} {result.wall_clock_ms:>8.0f}ms ({status})  disk={disk_str}{phases_str}")
+                        print(
+                            f"    {config.name:<28}{snap_tag:<14} "
+                            f"{result.wall_clock_ms:>8.0f}ms ({status})  "
+                            f"disk={disk_str} snap_used={snap_used_str}"
+                            f"{phases_str}"
+                        )
 
                         if result.workspace_dirty:
                             print(f"      WARNING: {result.workspace_dirty}", file=sys.stderr)
@@ -3015,7 +3152,20 @@ def main() -> None:
         # which is the direct answer to "what does AgentFS + snapshots cost
         # me over a clean worktree?"
         print("=== Results ===\n")
-        header = f"{'Project/Warmup/Snap/Config':<60} {'Time':>10} {'Disk':>12} {'vsVanilla':>10} {'Status':>8}"
+        # `Disk` is the working-tree logical size (du -sb at the end
+        # of the run). `SnapUsed` is the per-phase snapshot byte
+        # cost summed across phases — the real CoW delta committed
+        # to the backing store after each `ah_snapshot` call. They
+        # answer two different questions: Disk is "how big does the
+        # workspace look to the app?" and SnapUsed is "how much did
+        # the snapshot infrastructure actually persist?". For
+        # metadata-only sessions (AgentFS interpose) and snap=none
+        # cells, SnapUsed renders as `--`.
+        header = (
+            f"{'Project/Warmup/Snap/Config':<60} {'Time':>10} "
+            f"{'Disk':>12} {'SnapUsed':>10} "
+            f"{'vsVanilla':>10} {'Status':>8}"
+        )
         print(header)
         print("-" * len(header))
 
@@ -3033,12 +3183,17 @@ def main() -> None:
         for key, r in sorted(all_script_results.items()):
             status = "OK" if r.exit_code == 0 else f"FAIL({r.exit_code})"
             disk_str = _format_bytes(r.disk_usage_bytes) if r.disk_usage_bytes else "--"
+            snap_used_str, _ = _summarize_snap_usage(r.phase_snap_usage)
             proj = key.split("/", 1)[0]
             baseline = per_project_baseline.get(proj)
             ratio_str = "--"
             if baseline and r.exit_code == 0:
                 ratio_str = f"{r.wall_clock_ms / baseline:.2f}x"
-            print(f"{key:<60} {r.wall_clock_ms:>9.0f}ms {disk_str:>12} {ratio_str:>10} {status:>8}")
+            print(
+                f"{key:<60} {r.wall_clock_ms:>9.0f}ms "
+                f"{disk_str:>12} {snap_used_str:>10} "
+                f"{ratio_str:>10} {status:>8}"
+            )
 
         # Reshape run-script results into the same nested dict the
         # detailed/summary/HTML pipeline already understands:

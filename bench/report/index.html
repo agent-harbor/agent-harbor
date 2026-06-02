@@ -208,6 +208,32 @@
         margin-left: 4px;
       }
 
+      /* Per-snapshot byte counts (phase_snap_usage). Distinct from
+         phase-disk above: phase-disk is the logical working-tree
+         size (an upper bound on how much the snapshot could cost),
+         whereas this row is the real bytes the provider committed
+         to the backing store after each `ah_snapshot` call. Tinted
+         green to evoke "real cost paid". */
+      .phase-snap-row > td {
+        background: rgba(63, 185, 80, 0.04);
+        font-size: 11px;
+        color: var(--text-dim);
+        padding-top: 4px;
+        padding-bottom: 10px;
+      }
+      .phase-snap-row .phase-snap-label {
+        color: var(--text-dim);
+        font-style: italic;
+      }
+      .phase-snap-row .phase-snap-cell {
+        font-family: var(--font-mono);
+        color: var(--green);
+      }
+      .phase-snap-row .phase-snap-cell.metadata-only {
+        color: var(--text-dim);
+        font-style: italic;
+      }
+
       .no-data {
         color: var(--text-dim);
         font-style: italic;
@@ -464,13 +490,40 @@
               .map(p => `<td class="num" title="${p}">${fmtMs(phases[p])}</td>`)
               .join('');
 
+            // Sum per-phase snapshot byte counts into a single
+            // headline figure for the Disk column. Two different
+            // bytes-on-disk metrics share that cell:
+            //   • `disk` (the cell's last value) = logical working-
+            //     tree size at end of run — what the app sees.
+            //   • snapSum = real CoW cost committed to the backing
+            //     store across all snapshots — what the storage
+            //     paid for. Stacked vertically so both are visible
+            //     at a glance without growing the table width.
+            const phaseSnapForDiskCell = cfg.phase_snap_usage || {};
+            let snapSum = 0;
+            let snapHasNumeric = false;
+            let snapCaptures = false;
+            for (const e of Object.values(phaseSnapForDiskCell)) {
+              if (!e) continue;
+              if (e.captures_content) snapCaptures = true;
+              if (typeof e.used === 'number') {
+                snapSum += e.used;
+                snapHasNumeric = true;
+              }
+            }
+            const snapSummary = snapHasNumeric
+              ? `<div class="phase-disk-delta" style="display:block;color:var(--green);margin:0" title="Σ per-phase snapshot used bytes (real CoW cost)">snap=${fmtBytes(snapSum)}</div>`
+              : (snapCaptures
+                  ? `<div class="phase-disk-delta" style="display:block;color:var(--text-dim);margin:0" title="Provider returned no numeric data">snap=--</div>`
+                  : '');
+
             const rowClass = isVanilla ? 'vanilla-row' : isInPlace ? 'inplace-row' : '';
             rows += `<tr class="${rowClass}">
         <td class="config-name">${configName}</td>
         <td class="num">${fmtMs(median)}</td>
         ${legacyCells}
         ${extraCells}
-        <td class="num">${fmtBytes(disk)}</td>
+        <td class="num">${fmtBytes(disk)}${snapSummary}</td>
         <td class="ratio ${ratioClass}">${ratioStr}</td>
         <td class="bar-cell"><div class="bar-container">${barSegments}</div></td>
       </tr>`;
@@ -515,6 +568,77 @@
         <td></td>
         <td></td>
       </tr>`;
+            }
+
+            // Per-phase snapshot byte counts (phase_snap_usage).
+            // Provider-reported real on-disk delta committed after
+            // each `ah_snapshot` call. Distinct from phase-disk
+            // above: this is the *actual* CoW cost, not the logical
+            // working-tree size. Renders one cell per extra phase
+            // showing `<used> · ref=<ref>`. Phases without snap
+            // data render blank. When every phase's
+            // `captures_content` is false (metadata-only sessions,
+            // e.g. AgentFS interpose), the label gains a footnote
+            // marker so the reader knows the empty cells aren't a
+            // bug — there's nothing to count.
+            const phaseSnap = cfg.phase_snap_usage || {};
+            const snapPhaseNames = Object.keys(phaseSnap);
+            if (snapPhaseNames.length > 0) {
+              let anyCaptures = false;
+              let anyUsed = false;
+              for (const p of snapPhaseNames) {
+                const e = phaseSnap[p];
+                if (e && e.captures_content) anyCaptures = true;
+                if (e && typeof e.used === 'number') anyUsed = true;
+              }
+              // Skip the row entirely if every entry is metadata-
+              // only AND has no numeric data — that's the "nothing
+              // useful to show" case (interpose snap=taken with
+              // captures_content=false and used=null everywhere).
+              // The summary `disk=` column on the project header
+              // table already conveys "no real cost".
+              if (anyUsed || anyCaptures) {
+                const extraSnapCells = projectPhaseExtras
+                  .map(p => {
+                    const e = phaseSnap[p];
+                    if (!e) return `<td></td>`;
+                    const used = typeof e.used === 'number' ? e.used : null;
+                    const ref = typeof e.referenced === 'number' ? e.referenced : null;
+                    const cap = !!e.captures_content;
+                    if (used == null && ref == null) {
+                      // Provider didn't report (default trait impl
+                      // or metadata-only). Distinguish the two
+                      // visually so a reader scanning the report
+                      // can tell apart "broken" from "by design".
+                      const cls = cap ? '' : 'metadata-only';
+                      const label = cap ? '--' : '—';
+                      const title = cap
+                        ? `${p}: provider returned no data`
+                        : `${p}: metadata-only session (no byte cost to report)`;
+                      return `<td class="num phase-snap-cell ${cls}" title="${title}">${label}</td>`;
+                    }
+                    const usedStr = used != null ? fmtBytes(used) : '--';
+                    const refStr = ref != null ? `ref=${fmtBytes(ref)}` : 'ref=--';
+                    const title = `${p}: used ${usedStr}, ${refStr}, captures_content=${cap}`;
+                    return `<td class="num phase-snap-cell" title="${title}">${usedStr}<span class="phase-disk-delta" style="color:var(--text-dim)"> ${refStr}</span></td>`;
+                  })
+                  .join('');
+                const labelText = anyCaptures
+                  ? '↳ snap (used · ref)'
+                  : '↳ snap (metadata only)';
+                const labelTitle = anyCaptures
+                  ? 'Per-phase snapshot byte counts reported by the provider.'
+                  : 'Session captures metadata only (e.g. AgentFS interpose) — no byte cost to report.';
+                rows += `<tr class="phase-snap-row">
+        <td class="phase-snap-label" title="${labelTitle}">${labelText}</td>
+        <td></td>
+        <td></td><td></td><td></td><td></td><td></td>
+        ${extraSnapCells}
+        <td></td>
+        <td></td>
+        <td></td>
+      </tr>`;
+              }
             }
           }
 
