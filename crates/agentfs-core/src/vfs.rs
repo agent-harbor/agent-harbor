@@ -7479,7 +7479,6 @@ impl FsCore {
         // exists — if the host write fails the VFS state is still correct
         // and most operations will still work through the shim hooks.
         if self.config.interpose.enabled {
-            use std::os::unix::fs::PermissionsExt;
             if let Err(e) = std::fs::create_dir(path) {
                 if e.kind() != std::io::ErrorKind::AlreadyExists {
                     // Log via event — actual error reporting is too aggressive
@@ -7492,21 +7491,42 @@ impl FsCore {
                     });
                 }
             } else {
-                let _ =
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777));
-                let (target_uid, target_gid) =
-                    self.user_for_process(pid).map(|u| (u.uid, u.gid)).unwrap_or((
-                        self.config.security.default_uid,
-                        self.config.security.default_gid,
-                    ));
-                if let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
-                    unsafe {
-                        libc::chown(
-                            c_path.as_ptr(),
-                            target_uid as libc::uid_t,
-                            target_gid as libc::gid_t,
-                        );
+                // POSIX-only: chmod-to-mode + chown.  On Windows the
+                // mkdir already produced a directory with the calling
+                // process's ACL/ownership, which is the closest
+                // analogue to the daemon-acting-on-behalf-of-uid model
+                // and is what interpose mode wants there too.  The
+                // mode-bits and `libc::chown` calls have no Win32
+                // equivalent worth emulating here, so we skip them
+                // entirely under `#[cfg(unix)]`.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        path,
+                        std::fs::Permissions::from_mode(mode & 0o7777),
+                    );
+                    let (target_uid, target_gid) =
+                        self.user_for_process(pid).map(|u| (u.uid, u.gid)).unwrap_or((
+                            self.config.security.default_uid,
+                            self.config.security.default_gid,
+                        ));
+                    if let Ok(c_path) =
+                        std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+                    {
+                        unsafe {
+                            libc::chown(
+                                c_path.as_ptr(),
+                                target_uid as libc::uid_t,
+                                target_gid as libc::gid_t,
+                            );
+                        }
                     }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = mode;
+                    let _ = pid;
                 }
             }
         }

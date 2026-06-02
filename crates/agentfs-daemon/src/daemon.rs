@@ -3644,6 +3644,14 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                 const AT_REMOVEDIR_BIT: u32 = 0x200;
                                 #[cfg(target_os = "macos")]
                                 const AT_REMOVEDIR_BIT: u32 = 0x80;
+                                // Windows builds need a stand-in so the
+                                // arm below compiles; the daemon's
+                                // Unlinkat path is interpose-only and
+                                // never reached on Windows (the
+                                // Windows shim takes its own path), so
+                                // the value is unused at runtime.
+                                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                                const AT_REMOVEDIR_BIT: u32 = 0x200;
                                 let pid = get_client_pid_helper(&daemon, client_pid);
                                 let path = String::from_utf8_lossy(&unlinkat_req.path).to_string();
                                 let result = {
