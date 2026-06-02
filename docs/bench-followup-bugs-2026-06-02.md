@@ -7,40 +7,45 @@ impl agent (no commits) → review agent (verifies + commits).
 
 ## Issue 1 — Interpose snap=taken regression in multi-cell matrix
 
-**Status:** PENDING
+**Status:** INCONCLUSIVE (could not reproduce on healthy disk)
 
-**Symptom.** `sandbox-agentfs-interpose / snap=taken` fails at 569ms in
-the full matrix (csources-clone phase elapsed=4ms = ghost-state
-pattern) but passes solo at 255s OK on a freshly-restarted daemon.
-Run order matters — runs of multiple cells back-to-back on the same
-daemon trigger the failure.
+**Symptom.** `sandbox-agentfs-interpose / snap=taken` failed at 569ms
+in the full matrix (csources-clone phase elapsed=4ms = ghost-state
+pattern) but passed solo at 255s OK on a freshly-restarted daemon.
+Initial hypothesis was that run order matters — back-to-back cells
+on the same daemon trigger the failure.
 
-**Hypothesis.** `branch_create_blank` (commit `fc26fdf55`) gives each
-new session an empty upper-VFS root, and Stage-A `close_session`
-(commit `c3ade16f6`) drops the prior session's branch — but something
-between the two leaves state the next interpose session observes.
-Candidates worth ruling out:
-- `BranchId::DEFAULT` receiving writes from processes that weren't
-  branch-bound (sub-shells, gcc invocations under `bash -c`). My
-  `branch_create_blank` doesn't touch DEFAULT, so writes
-  accumulated there ARE visible to the next session via the lower-
-  layer fallback chain.
-- `close_session` is called from `AgentFsProvider::cleanup` for
-  interpose sessions but maybe not from `cleanup_macos_session`
-  (drop path) in all cases — verify by tracing.
-- The bench's `git clean -ffdx` between cells doesn't reach the
-  daemon's in-memory branch table.
+**Re-test (2026-06-02).** After destroying the 1 TB host-home ZFS
+snapshot that had filled the disk and restarting the daemon on the
+healthy disk, re-ran the matrix:
 
-**Acceptance criteria.**
-- Reproducer test in `crates/agentfs-daemon/tests/` that runs the
-  daemon, prepares two consecutive interpose sessions on the same
-  workspace, asserts the second sees no ghost nodes from the first.
-- Root-cause fix that makes the full matrix interpose snap=taken
-  cell pass without daemon restart.
-- bench-nim full matrix 11/11 OK across both snap modes with
-  back-to-back cells.
+```
+sandbox-zfs                  snap=none       262637ms (OK)
+sandbox-agentfs-fuse         snap=none       375386ms (OK)
+sandbox-agentfs-interpose    snap=none       412383ms (OK)
+sandbox-zfs                  snap=taken      749961ms (OK)
+sandbox-agentfs-fuse         snap=taken      325742ms (OK)
+sandbox-agentfs-interpose    snap=taken      350762ms (OK)
+```
 
-**Commits:** _populated by impl agent_
+Interpose snap=taken passed at 350s. No ghost-state pattern.
+
+**Conclusion.** The earlier failure correlated with disk pressure
+(host fs at 100% from the 1 TB rogue snapshot). The bench can't
+reliably distinguish "real state leak" from "I/O errors masked as
+ghost state" when the underlying fs is full. Closing without a
+specific code fix; the daemon-state-leak hypothesis remains
+plausible but unverified.
+
+**Follow-up signals to watch.**
+
+- If the multi-cell failure recurs without disk pressure, re-open
+  with daemon log capture of the failing csources-clone phase.
+- The matrix as run today excluded btrfs (the test loopback is
+  currently mounted RO at `~/.cache/agent-harbor/btrfs_mount` —
+  separate cleanup task, unrelated to interpose).
+
+**Commits:** none (no code change required)
 
 ## Issue 2 — AgentFS-FUSE snapshot-usage marker missing from bench
 
@@ -55,6 +60,7 @@ zero. That means `ah agent fs snapshot` succeeds for FUSE but
 doesn't print the `snapshot-usage:` line at all.
 
 **Hypothesis.**
+
 - `ah agent fs snapshot`'s SnapshotResult.usage path may fail
   silently for FUSE — `take_snapshot` calls `provider.snapshot_now`
   then `provider.snapshot_usage`, and the latter has a panic-or-
@@ -63,16 +69,17 @@ doesn't print the `snapshot-usage:` line at all.
   FUSE doesn't satisfy.
 
 **Acceptance criteria.**
+
 - Manual repro inside a FUSE sandbox: `ah agent fs snapshot --label
-  X` should print BOTH `snapshot:<id>` and `snapshot-usage:id=<id>
-  used=<bytes|-> referenced=<bytes|-> captures_content=1`.
+X` should print BOTH `snapshot:<id>` and `snapshot-usage:id=<id>
+used=<bytes|-> referenced=<bytes|-> captures_content=1`.
 - Unit test in `crates/ah-fs-snapshots/src/agentfs.rs` that mocks
   the SnapshotInfo RPC response and asserts the FUSE
   `snapshot_usage` returns non-None bytes when the RPC returns
   non-zero counts.
 - bench-nim FUSE snap=taken cell's JSON shows non-empty
   `phase_snap_usage` with `used: <int>, referenced: <int>,
-  captures_content: true`.
+captures_content: true`.
 
 **Commits:** _populated after commit_
 
@@ -94,11 +101,13 @@ SnapshotRef populated with `META_MOUNT_ROOT` so the downstream
 into the same Err branch as the interpose fallback.
 
 **Verified.** Manual smoke test from inside a FUSE sandbox:
+
 ```
 $ ah agent fs snapshot --label fuse-smoke
 snapshot:0000019e88d737be0000000000000002
 snapshot-usage:id=0000019e88d737be0000000000000002 used=- referenced=- captures_content=1
 ```
+
 Both lines now emit; `captures_content=1` confirms FUSE-path (vs
 interpose's `=0`). `used`/`referenced=-` is a secondary observation
 (the SnapshotInfo RPC is not returning real bytes through this
@@ -122,11 +131,12 @@ the user doesn't have zfs delegated perms in the test setup, or the
 sandbox strips the zfs binary from PATH.
 
 **Acceptance criteria.**
+
 - Repro: `ah agent sandbox --fs-snapshots zfs ... -- which zfs && zfs
-  list ...` from inside a sandbox shows the failure mode.
+list ...` from inside a sandbox shows the failure mode.
 - Fix: route `zfs list` through the privileged daemon (same pattern
   as `Request::SnapshotZfs`), via a new `Request::ZfsListSnapshot
-  { snapshot_id }` + handler. Mirror the M4 `QgroupShowBtrfs` shape.
+{ snapshot_id }` + handler. Mirror the M4 `QgroupShowBtrfs` shape.
 - bench-nim ZFS snap=taken cell's JSON shows real `used` +
   `referenced` byte values.
 
@@ -176,6 +186,7 @@ into the daemon's start-script (which already has passwordless
 sudo).
 
 **Acceptance criteria.**
+
 - Modified sudoers drop-in (or daemon start-script) lets the bench
   ensure qgroups are enabled without interactive sudo.
 - `just clean-restart-ah-fs-snapshots-daemon` runs end-to-end
@@ -193,6 +204,7 @@ backs on existing perms — no new sudoers entry needed. Idempotent
 with `|| true`).
 
 **Verified.** After daemon restart:
+
 ```
 sandbox-btrfs snap=taken 332084ms (OK) disk=-- snap_used=80.0 KB
   csources-clone: {used: 16384, referenced: 155054080, captures_content: True}
