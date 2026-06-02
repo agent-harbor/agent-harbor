@@ -2519,10 +2519,8 @@ fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
     // init().  Inherits to ah-cli child via env, ah-cli to sandbox
     // bash via env_vars push, bash to subshells via the standard
     // env inheritance.
-    let fork_probe_dir = std::env::temp_dir().join(format!(
-        "agentfs_fork_probe_{}",
-        std::process::id()
-    ));
+    let fork_probe_dir =
+        std::env::temp_dir().join(format!("agentfs_fork_probe_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&fork_probe_dir);
     std::fs::create_dir_all(&fork_probe_dir).expect("mkdir fork-probe-dir");
     // SAFETY: tests are single-threaded under nextest --profile single;
@@ -2532,10 +2530,7 @@ fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
             "AGENTFS_INTERPOSE_FORK_PROBE_DIR",
             fork_probe_dir.as_os_str(),
         );
-        std::env::set_var(
-            "STACKABLE_HOOKS_FORK_PROBE_DIR",
-            fork_probe_dir.as_os_str(),
-        );
+        std::env::set_var("STACKABLE_HOOKS_FORK_PROBE_DIR", fork_probe_dir.as_os_str());
     }
 
     // Seed `bin/` with the same shape as the Nim csources cache:
@@ -2559,8 +2554,7 @@ fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
     // every time and the link target is `../bin/nim` — this is the
     // exact code path the bug lives on.  Seed a non-empty koch.nim
     // sentinel so our reproducer takes the same path.
-    std::fs::write(ws_path.join("koch.nim"), b"# koch sentinel\n")
-        .expect("seed koch.nim sentinel");
+    std::fs::write(ws_path.join("koch.nim"), b"# koch sentinel\n").expect("seed koch.nim sentinel");
 
     let out_name = "nim";
 

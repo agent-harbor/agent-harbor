@@ -128,9 +128,7 @@ pub fn write_fork_attach_probe(real_fn_name: &str, owner_pid: u32, current_pid: 
     if h == INVALID_HANDLE || h == 0 {
         return;
     }
-    let body = format!(
-        "real_fn={real_fn_name} owner_pid={owner_pid} current_pid={current_pid}\n"
-    );
+    let body = format!("real_fn={real_fn_name} owner_pid={owner_pid} current_pid={current_pid}\n");
     let mut written: u32 = 0;
     unsafe {
         let _ = WriteFile(

@@ -42,6 +42,7 @@
 
 #[cfg(target_os = "windows")]
 fn main() {
+    use std::io::Write;
     use std::os::raw::c_void;
 
     #[link(name = "kernel32")]
@@ -53,20 +54,21 @@ fn main() {
     let wide: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
     let kernel32 = unsafe { GetModuleHandleW(wide.as_ptr()) };
     if kernel32.is_null() {
-        eprintln!("agentfs-interpose-shim32-detect: GetModuleHandleW(kernel32.dll) failed");
+        let _ = writeln!(
+            std::io::stderr(),
+            "agentfs-interpose-shim32-detect: GetModuleHandleW(kernel32.dll) failed"
+        );
         std::process::exit(1);
     }
 
-    let load_lib_a = unsafe {
-        GetProcAddress(kernel32, b"LoadLibraryA\0".as_ptr())
-    };
-    let get_proc_addr = unsafe {
-        GetProcAddress(kernel32, b"GetProcAddress\0".as_ptr())
-    };
+    let load_lib_a = unsafe { GetProcAddress(kernel32, b"LoadLibraryA\0".as_ptr()) };
+    let get_proc_addr = unsafe { GetProcAddress(kernel32, b"GetProcAddress\0".as_ptr()) };
     if load_lib_a.is_null() || get_proc_addr.is_null() {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "agentfs-interpose-shim32-detect: GetProcAddress failed: load_lib_a={:?} get_proc_addr={:?}",
-            load_lib_a, get_proc_addr
+            load_lib_a,
+            get_proc_addr
         );
         std::process::exit(1);
     }
@@ -75,11 +77,20 @@ fn main() {
     // exactly the address layout that the 32-bit child's loader
     // sees.  Lowercase hex, no `0x` prefix — matches the parent's
     // `sscanf "%x-%x"` exactly.
-    println!("{:x}-{:x}", load_lib_a as usize, get_proc_addr as usize);
+    let _ = writeln!(
+        std::io::stdout(),
+        "{:x}-{:x}",
+        load_lib_a as usize,
+        get_proc_addr as usize
+    );
 }
 
 #[cfg(not(target_os = "windows"))]
 fn main() {
-    eprintln!("agentfs-interpose-shim32-detect is Windows-only");
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "agentfs-interpose-shim32-detect is Windows-only"
+    );
     std::process::exit(1);
 }
