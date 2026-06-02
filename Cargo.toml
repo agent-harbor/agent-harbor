@@ -36,6 +36,8 @@ members = [
   "crates/ah-admin-api",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
+  # Shared session-lifecycle primitives for `ah browser` and `ah desktop`
+  "crates/ah-automation-sessions",
   # Interactive background process management for agent systems
   "crates/ah-background-proc",
   "crates/ah-cli",

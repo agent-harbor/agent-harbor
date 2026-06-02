@@ -773,6 +773,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-automation-sessions"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-background-proc"
 version = "0.2.0"
 dependencies = [
