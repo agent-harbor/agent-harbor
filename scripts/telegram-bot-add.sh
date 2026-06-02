@@ -3,20 +3,20 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Add a Telegram dev-bot profile.  Profiles live at
-# ~/.config/agent-harbor-dev/bot-profiles/<nickname>.env and are loaded by
-# .envrc when AH_BOT_NICKNAME=<nickname> is set in the worktree .env.
+# ~/.config/agent-harbor-dev/telegram-bot-profiles/<nickname>.env and are loaded by
+# .envrc when AH_TELEGRAM_BOT_NICKNAME=<nickname> is set in the worktree .env.
 #
 # Usage:
-#   just bot-add <nickname>                       # prompts for token + chat_id
-#   AH_BOT_TOKEN=… just bot-add <nickname>        # token from env, prompts for chat_id
-#   AH_BOT_TOKEN=… AH_BOT_CHAT_ID=… just bot-add <nickname>   # fully non-interactive
+#   just telegram-bot-add <nickname>                       # prompts for token + chat_id
+#   AH_TELEGRAM_BOT_TOKEN=… just telegram-bot-add <nickname>        # token from env, prompts for chat_id
+#   AH_TELEGRAM_BOT_TOKEN=… AH_TELEGRAM_BOT_CHAT_ID=… just telegram-bot-add <nickname>   # fully non-interactive
 #
 # The token is never echoed.  The profile file is mode 0600.
 
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
-  echo "Usage: just bot-add <nickname>" >&2
+  echo "Usage: just telegram-bot-add <nickname>" >&2
   exit 2
 fi
 NICKNAME="$1"
@@ -29,7 +29,7 @@ case "$NICKNAME" in
   ;;
 esac
 
-PROFILE_DIR="${HOME}/.config/agent-harbor-dev/bot-profiles"
+PROFILE_DIR="${HOME}/.config/agent-harbor-dev/telegram-bot-profiles"
 PROFILE_PATH="${PROFILE_DIR}/${NICKNAME}.env"
 
 mkdir -p "$PROFILE_DIR"
@@ -37,15 +37,15 @@ chmod 0700 "$PROFILE_DIR"
 
 if [ -f "$PROFILE_PATH" ]; then
   echo "Profile already exists at ${PROFILE_PATH}"
-  echo "Edit it directly or remove it with: just bot-remove ${NICKNAME}"
+  echo "Edit it directly or remove it with: just telegram-bot-remove ${NICKNAME}"
   exit 1
 fi
 
 # ----- Token: env > prompt -----
-TOKEN="${AH_BOT_TOKEN:-}"
+TOKEN="${AH_TELEGRAM_BOT_TOKEN:-}"
 if [ -z "$TOKEN" ]; then
   if [ ! -t 0 ]; then
-    echo "AH_BOT_TOKEN is required when stdin is not a TTY." >&2
+    echo "AH_TELEGRAM_BOT_TOKEN is required when stdin is not a TTY." >&2
     exit 2
   fi
   echo "Get a fresh token by DMing @BotFather → /newbot."
@@ -64,7 +64,7 @@ if ! printf '%s' "$TOKEN" | grep -qE '^[0-9]+:[A-Za-z0-9_-]+$'; then
 fi
 
 # ----- chat_id: env > prompt > auto-discover -----
-CHAT_ID="${AH_BOT_CHAT_ID:-}"
+CHAT_ID="${AH_TELEGRAM_BOT_CHAT_ID:-}"
 if [ -z "$CHAT_ID" ]; then
   if [ -t 0 ]; then
     echo
@@ -78,7 +78,7 @@ fi
 # Optional auto-discovery: when the user gave a token but no chat_id and
 # asked for it, hit getUpdates once.  We don't do this automatically when
 # they explicitly chose deep-link mode (left chat_id blank).
-if [ -n "${AH_BOT_AUTODISCOVER_CHAT_ID:-}" ] && [ -z "$CHAT_ID" ]; then
+if [ -n "${AH_TELEGRAM_BOT_AUTODISCOVER_CHAT_ID:-}" ] && [ -z "$CHAT_ID" ]; then
   echo "Auto-discovering chat_id via getUpdates..."
   if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
     DISCOVERED=$(curl -sS "https://api.telegram.org/bot${TOKEN}/getUpdates" |
@@ -93,26 +93,26 @@ if [ -n "${AH_BOT_AUTODISCOVER_CHAT_ID:-}" ] && [ -z "$CHAT_ID" ]; then
 fi
 
 # ----- Optional agent / workspace -----
-AGENT="${AH_BOT_AGENT:-claude}"
-WORKSPACE="${AH_BOT_WORKSPACE:-${PWD}}"
-MODEL="${AH_BOT_MODEL:-}"
+AGENT="${AH_TELEGRAM_BOT_AGENT:-claude}"
+WORKSPACE="${AH_TELEGRAM_BOT_WORKSPACE:-${PWD}}"
+MODEL="${AH_TELEGRAM_BOT_MODEL:-}"
 
 # ----- Write the profile file -----
 {
   echo "# Telegram dev-bot profile: ${NICKNAME}"
   echo "# Created: $(date -Iseconds)"
-  echo "# This file is loaded by .envrc when AH_BOT_NICKNAME=${NICKNAME}."
+  echo "# This file is loaded by .envrc when AH_TELEGRAM_BOT_NICKNAME=${NICKNAME}."
   echo "# Mode 0600 — keep the token here, never commit it."
   echo
-  echo "AH_BOT_NICKNAME=${NICKNAME}"
-  echo "AH_BOT_TOKEN=${TOKEN}"
+  echo "AH_TELEGRAM_BOT_NICKNAME=${NICKNAME}"
+  echo "AH_TELEGRAM_BOT_TOKEN=${TOKEN}"
   if [ -n "$CHAT_ID" ]; then
-    echo "AH_BOT_CHAT_ID=${CHAT_ID}"
+    echo "AH_TELEGRAM_BOT_CHAT_ID=${CHAT_ID}"
   fi
-  echo "AH_BOT_AGENT=${AGENT}"
-  echo "AH_BOT_WORKSPACE=${WORKSPACE}"
+  echo "AH_TELEGRAM_BOT_AGENT=${AGENT}"
+  echo "AH_TELEGRAM_BOT_WORKSPACE=${WORKSPACE}"
   if [ -n "$MODEL" ]; then
-    echo "AH_BOT_MODEL=${MODEL}"
+    echo "AH_TELEGRAM_BOT_MODEL=${MODEL}"
   fi
 } >"$PROFILE_PATH"
 chmod 0600 "$PROFILE_PATH"
@@ -129,5 +129,5 @@ fi
 echo "   agent:     ${AGENT}"
 echo "   workspace: ${WORKSPACE}"
 echo
-echo "Switch to this bot with:  just bot-use ${NICKNAME}"
-echo "Then register it with:    just bot-register"
+echo "Switch to this bot with:  just telegram-bot-use ${NICKNAME}"
+echo "Then register it with:    just telegram-bot-register"

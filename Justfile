@@ -433,62 +433,74 @@ user-setup:
 
 # Telegram dev-bot management (Telegram-Chat initiative)
 # ------------------------------------------------------
+# All targets are prefixed `telegram-bot-` so future channel-specific
+# bot managers (Slack, email, …) have their own namespaces.
+#
 # Two-tier per-developer state:
-#   - ~/.config/agent-harbor/token-key.bin        master encryption key
-#   - ~/.config/agent-harbor-dev/bot-profiles/    one .env per bot, named by nickname
+#   - ~/.config/agent-harbor/token-key.bin                  master encryption key
+#   - ~/.config/agent-harbor-dev/telegram-bot-profiles/     one .env per bot, named by nickname
 #
-# The worktree's gitignored .env carries AH_BOT_NICKNAME selecting the active
-# profile; .envrc loads that profile so AH_BOT_TOKEN / AH_BOT_CHAT_ID /
-# AH_BOT_AGENT / AH_BOT_WORKSPACE are exported in this shell.
+# The worktree's gitignored .env carries AH_TELEGRAM_BOT_NICKNAME selecting the
+# active profile; .envrc loads that profile so AH_TELEGRAM_BOT_TOKEN /
+# AH_TELEGRAM_BOT_CHAT_ID / AH_TELEGRAM_BOT_AGENT / AH_TELEGRAM_BOT_WORKSPACE
+# are exported in this shell.
 #
-# See docs/contributors/Telegram-Dev-Workflow.md (if it exists) or
-# specs/Public/Telegram-Chat.milestones.org for the wider initiative.
+# See specs/Public/Telegram-Chat.milestones.org for the wider initiative.
 
 # Generate the 32-byte master encryption key (M1 TokenCipher).  Idempotent.
 [doc('Generate ~/.config/agent-harbor/token-key.bin (idempotent; --force to overwrite)')]
-bot-key-init *args:
-    ./scripts/bot-key-init.sh {{args}}
+telegram-bot-key-init *args:
+    ./scripts/telegram-bot-key-init.sh {{args}}
 
 # Add a new Telegram dev-bot profile.  Prompts for token / chat_id when stdin is a TTY.
-# Override non-interactively with AH_BOT_TOKEN, AH_BOT_CHAT_ID, AH_BOT_AGENT, AH_BOT_WORKSPACE, AH_BOT_MODEL.
-[doc('Create a new bot profile: just bot-add <nickname>')]
-bot-add nickname:
-    ./scripts/bot-add.sh {{nickname}}
+# Override non-interactively with AH_TELEGRAM_BOT_TOKEN, AH_TELEGRAM_BOT_CHAT_ID,
+# AH_TELEGRAM_BOT_AGENT, AH_TELEGRAM_BOT_WORKSPACE, AH_TELEGRAM_BOT_MODEL.
+[doc('Create a new Telegram-bot profile: just telegram-bot-add <nickname>')]
+telegram-bot-add nickname:
+    ./scripts/telegram-bot-add.sh {{nickname}}
 
 # List every Telegram dev-bot profile, marking the currently-active one.
-[doc('List bot profiles, marking the active one')]
-bot-list:
-    ./scripts/bot-list.sh
+[doc('List Telegram-bot profiles, marking the active one')]
+telegram-bot-list:
+    ./scripts/telegram-bot-list.sh
 
 # Show one profile's contents with the token masked.  Defaults to the active profile.
-[doc('Show a bot profile (token masked): just bot-show [<nickname>]')]
-bot-show nickname='':
-    ./scripts/bot-show.sh {{nickname}}
+[doc('Show a Telegram-bot profile (token masked): just telegram-bot-show [<nickname>]')]
+telegram-bot-show nickname='':
+    ./scripts/telegram-bot-show.sh {{nickname}}
 
-# Switch the active bot for this worktree (writes AH_BOT_NICKNAME into the worktree's .env).
-[doc('Switch the active bot for this worktree: just bot-use <nickname>')]
-bot-use nickname:
-    ./scripts/bot-use.sh {{nickname}}
+# Switch the active Telegram bot for this worktree (writes AH_TELEGRAM_BOT_NICKNAME
+# into the worktree's .env).
+[doc('Switch the active Telegram bot for this worktree: just telegram-bot-use <nickname>')]
+telegram-bot-use nickname:
+    ./scripts/telegram-bot-use.sh {{nickname}}
 
-# Print the currently-active bot (reads AH_BOT_NICKNAME from the shell env).
-[doc('Show the currently-active bot')]
-bot-current:
-    ./scripts/bot-current.sh
+# Set the profile-wide default Telegram bot (writes AH_TELEGRAM_BOT_NICKNAME into
+# the shared ~/.config/agent-harbor-dev/env so every worktree without its own
+# `telegram-bot-use` selection inherits it).
+[doc('Set the profile-wide default Telegram bot: just profile-wide-telegram-bot-use <nickname>')]
+profile-wide-telegram-bot-use nickname:
+    ./scripts/profile-wide-telegram-bot-use.sh {{nickname}}
 
-# Register the active bot with the local daemon via REST.
-[doc('Register the active bot with the local daemon (ah manager join telegram)')]
-bot-register:
-    ./scripts/bot-register.sh
+# Print the currently-active Telegram bot (reads AH_TELEGRAM_BOT_NICKNAME from the env).
+[doc('Show the currently-active Telegram bot')]
+telegram-bot-current:
+    ./scripts/telegram-bot-current.sh
+
+# Register the active Telegram bot with the local daemon via REST.
+[doc('Register the active Telegram bot with the local daemon (ah manager join telegram)')]
+telegram-bot-register:
+    ./scripts/telegram-bot-register.sh
 
 # Remove a Telegram dev-bot profile.  Does NOT unregister from the daemon.
-[doc('Remove a bot profile (does not unregister from the daemon)')]
-bot-remove nickname:
-    ./scripts/bot-remove.sh {{nickname}}
+[doc('Remove a Telegram-bot profile (does not unregister from the daemon)')]
+telegram-bot-remove nickname:
+    ./scripts/telegram-bot-remove.sh {{nickname}}
 
 # Fetch per-bot observability stats from the local daemon.
 [doc('Show per-bot stats from /api/v1/manager/bots/stats')]
-bot-stats:
-    ./scripts/bot-stats.sh
+telegram-bot-stats:
+    ./scripts/telegram-bot-stats.sh
 
 # Check Rust code for compilation errors
 check:

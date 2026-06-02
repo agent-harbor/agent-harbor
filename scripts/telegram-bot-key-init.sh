@@ -21,7 +21,7 @@ for arg in "$@"; do
   --force | -f) FORCE=1 ;;
   --help | -h)
     cat <<EOF
-Usage: just bot-key-init [--force]
+Usage: just telegram-bot-key-init [--force]
 
 Generates a 32-byte master encryption key at:
   ${KEY_PATH}
