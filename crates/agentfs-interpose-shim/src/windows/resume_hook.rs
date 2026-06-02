@@ -123,8 +123,12 @@ unsafe extern "system" {
         flAllocationType: u32,
         flProtect: u32,
     ) -> *mut c_void;
-    fn VirtualFreeEx(hProcess: HANDLE, lpAddress: *mut c_void, dwSize: usize, dwFreeType: u32)
-    -> i32;
+    fn VirtualFreeEx(
+        hProcess: HANDLE,
+        lpAddress: *mut c_void,
+        dwSize: usize,
+        dwFreeType: u32,
+    ) -> i32;
     fn WriteProcessMemory(
         hProcess: HANDLE,
         lpBaseAddress: *mut c_void,
@@ -275,9 +279,7 @@ fn dll_already_loaded(process_handle: HANDLE, dll_paths: &[CString]) -> bool {
         .iter()
         .filter_map(|p| {
             let s = p.to_str().ok()?;
-            std::path::Path::new(s)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
+            std::path::Path::new(s).file_name().map(|n| n.to_string_lossy().to_lowercase())
         })
         .collect();
     if wanted.is_empty() {
@@ -380,7 +382,9 @@ fn call_init_remote(process_handle: HANDLE) -> Result<(), String> {
         return Err(format!("WaitForSingleObject(init) wait={wait:#x}"));
     }
     if exit_code != AGENTFS_FORCE_INIT_OK {
-        return Err(format!("agentfs_force_init_in_remote exit_code={exit_code:#x}"));
+        return Err(format!(
+            "agentfs_force_init_in_remote exit_code={exit_code:#x}"
+        ));
     }
     Ok(())
 }

@@ -57,12 +57,8 @@ fn main() {
         std::process::exit(1);
     }
 
-    let load_lib_a = unsafe {
-        GetProcAddress(kernel32, b"LoadLibraryA\0".as_ptr())
-    };
-    let get_proc_addr = unsafe {
-        GetProcAddress(kernel32, b"GetProcAddress\0".as_ptr())
-    };
+    let load_lib_a = unsafe { GetProcAddress(kernel32, b"LoadLibraryA\0".as_ptr()) };
+    let get_proc_addr = unsafe { GetProcAddress(kernel32, b"GetProcAddress\0".as_ptr()) };
     if load_lib_a.is_null() || get_proc_addr.is_null() {
         eprintln!(
             "agentfs-interpose-shim32-detect: GetProcAddress failed: load_lib_a={:?} get_proc_addr={:?}",
@@ -79,6 +75,11 @@ fn main() {
 }
 
 #[cfg(not(target_os = "windows"))]
+// This binary's only purpose is the Windows side (probing the 32-bit
+// shim path); the cfg-not-windows fallback exists so `cargo check` on
+// other platforms doesn't break, and it's never run in production —
+// using `eprintln!` here is fine.
+#[allow(clippy::disallowed_methods)]
 fn main() {
     eprintln!("agentfs-interpose-shim32-detect is Windows-only");
     std::process::exit(1);

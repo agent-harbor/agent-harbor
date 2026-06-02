@@ -709,6 +709,27 @@ pub fn default_recordings_dir() -> PathBuf {
     base.join("agent-harbor").join("recordings")
 }
 
+/// Default daemon-state SQLite path.  Honors `AH_DAEMON_DB_PATH`, then
+/// `AH_HOME/daemon.sqlite`, then `${data_dir}/agent-harbor/daemon.sqlite`.
+///
+/// Returned as a plain path (no `sqlite:` prefix).  The REST server's
+/// connection layer adds the URL scheme.
+pub fn default_daemon_db_path() -> PathBuf {
+    if let Ok(p) = std::env::var("AH_DAEMON_DB_PATH") {
+        return PathBuf::from(p);
+    }
+    if let Ok(ah_home) = std::env::var("AH_HOME") {
+        return PathBuf::from(ah_home).join("daemon.sqlite");
+    }
+    let base = dirs::data_dir().unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".local")
+            .join("share")
+    });
+    base.join("agent-harbor").join("daemon.sqlite")
+}
+
 // ---------------------------------------------------------------------------
 // M9 producer-side: DaemonSessionClient
 // ---------------------------------------------------------------------------

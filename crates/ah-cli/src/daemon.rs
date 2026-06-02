@@ -1148,6 +1148,67 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         drop(probe);
         let started_at = Utc::now().to_rfc3339();
 
+        // Persist the channels DB across daemon restarts.  ServerConfig's
+        // default is `:memory:`, which is fine for tests but wrong for a
+        // long-running daemon — channel registrations and chat history
+        // would vanish on every restart.
+        let daemon_db_path = ah_daemon::recorder::default_daemon_db_path();
+        if let Some(parent) = daemon_db_path.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                warn!(?parent, ?err, "failed to ensure daemon DB parent directory");
+            }
+        }
+        let database_path = daemon_db_path.to_string_lossy().into_owned();
+
+        // Master key for the M1 TokenCipher (encrypts bot tokens at rest).
+        // Honors AH_TOKEN_ENCRYPTION_KEY_PATH; without it the Telegram
+        // channel-store CRUD path can't encrypt new tokens, so the daemon
+        // can still serve non-Telegram traffic but `ah manager join
+        // telegram` will fail.
+        let token_encryption_key_path =
+            std::env::var("AH_TOKEN_ENCRYPTION_KEY_PATH").ok().map(std::path::PathBuf::from);
+        if token_encryption_key_path.is_none() {
+            warn!(
+                "AH_TOKEN_ENCRYPTION_KEY_PATH is not set; Telegram bot registration will fail. \
+                 Generate one with `just telegram-bot-key-init` and add it to ~/.config/agent-harbor-dev/env."
+            );
+        }
+
+        // M4 webhook URL construction needs a public base URL.  Optional —
+        // the long-poll transport works without it; only `transport=webhook`
+        // PATCH calls need it.
+        let public_base_url = std::env::var("AH_PUBLIC_BASE_URL").ok().and_then(|v| {
+            let trimmed = v.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+
+        // M2 shared platform-bot token source.  Either a literal env var
+        // (AH_PLATFORM_BOT_TOKEN) or a file path (AH_PLATFORM_BOT_TOKEN_FILE,
+        // typically populated by the infra repo's deployment script that
+        // ran `age -d` on the encrypted token).  Branded per-team bots
+        // (M5) don't use this path; they live in the channels DB.
+        let platform_bot_token_source =
+            if let Ok(path) = std::env::var("AH_PLATFORM_BOT_TOKEN_FILE") {
+                let trimmed = path.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(ah_bot_manager::PlatformTokenSource::File(
+                        std::path::PathBuf::from(trimmed),
+                    ))
+                }
+            } else if std::env::var_os("AH_PLATFORM_BOT_TOKEN").is_some() {
+                Some(ah_bot_manager::PlatformTokenSource::EnvVar(
+                    "AH_PLATFORM_BOT_TOKEN".to_string(),
+                ))
+            } else {
+                None
+            };
+
         let server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             enable_cors: true,
@@ -1157,6 +1218,10 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 .recordings_dir
                 .clone()
                 .or_else(|| Some(ah_daemon::recorder::default_recordings_dir())),
+            database_path,
+            token_encryption_key_path,
+            public_base_url,
+            platform_bot_token_source,
             ..ah_rest_server::ServerConfig::default()
         };
 
