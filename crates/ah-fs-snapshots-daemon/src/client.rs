@@ -386,6 +386,43 @@ impl DaemonClient {
         }
     }
 
+    /// Query btrfs qgroup usage for a subvolume path.
+    ///
+    /// Returns:
+    /// - `Ok(Some((excl, referenced)))` on success — the unique-to-subvol
+    ///   and total-content byte counts.
+    /// - `Ok(None)` when qgroups aren't enabled on the parent filesystem.
+    ///   `AgentFsProvider::snapshot_usage` translates this to the
+    ///   "captures_content=true, used=None, referenced=None, notes=..."
+    ///   graceful-degrade shape.
+    /// - `Err(_)` for other failures (btrfs not on PATH, parser shape
+    ///   mismatch, daemon transport error).
+    pub fn qgroup_show_btrfs(
+        &self,
+        path: &str,
+    ) -> Result<Option<(u64, u64)>, DaemonError> {
+        // Stable marker the daemon emits when qgroups aren't enabled. Kept
+        // in lockstep with `operations::BTRFS_QGROUP_DISABLED_MARKER` —
+        // when changing either, change both.
+        const DISABLED_MARKER: &str = "btrfs_qgroup_disabled";
+
+        let response = self.send_request(Request::qgroup_show_btrfs(path.to_string()))?;
+        match response {
+            Response::BtrfsQgroupUsage((excl, referenced)) => Ok(Some((excl, referenced))),
+            Response::Error(msg) => {
+                let msg_str = String::from_utf8_lossy(&msg).to_string();
+                if msg_str.contains(DISABLED_MARKER) {
+                    Ok(None)
+                } else {
+                    Err(DaemonError::DaemonError(msg_str))
+                }
+            }
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to Btrfs qgroup show".to_string(),
+            )),
+        }
+    }
+
     pub fn mount_agentfs_fuse(
         &self,
         request: AgentfsFuseMountRequest,

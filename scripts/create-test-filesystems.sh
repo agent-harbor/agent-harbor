@@ -199,6 +199,21 @@ elif command -v mkfs.btrfs >/dev/null 2>&1; then
 
     echo "Btrfs filesystem created and mounted."
   fi
+
+  # Always ensure qgroups are enabled on the parent fs so `btrfs qgroup
+  # show -e --raw <subvol>` has numbers to report. Powers the bench-nim
+  # `phase_snap_usage` column (Milestone 4, 2026-06-02). Runs even when
+  # the fs was already mounted from a previous bootstrap (e.g. existing
+  # installs upgraded into this milestone). Idempotent — re-enabling on
+  # an already-enabled fs is a no-op + warning, swallowed here.
+  if [ -d "$CACHE_DIR/btrfs_mount/test_subvol" ]; then
+    sudo btrfs quota enable "$CACHE_DIR/btrfs_mount" 2>/dev/null || true
+    # Rescan so qgroup counts catch up with existing content. Without the
+    # rescan, freshly-enabled qgroups report 0 for both excl and rfer until
+    # the next snapshot. `-w` waits for the rescan to complete.
+    sudo btrfs quota rescan -w "$CACHE_DIR/btrfs_mount" 2>/dev/null || true
+    echo "Btrfs qgroups enabled on $CACHE_DIR/btrfs_mount."
+  fi
 else
   echo "Btrfs not available, skipping Btrfs setup."
 fi

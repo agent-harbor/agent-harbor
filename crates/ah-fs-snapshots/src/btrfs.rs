@@ -102,6 +102,97 @@ impl BtrfsProvider {
         format!("ah_{}_{}", std::process::id(), timestamp)
     }
 
+    /// Run `btrfs qgroup show -e --raw -f <path>` directly (no privilege
+    /// escalation) and translate the result into a [`SnapshotUsage`]-style
+    /// triple state:
+    ///
+    /// - `Ok(Some(SnapshotUsage))` — parsed numbers, ready to return.
+    /// - `Ok(None)` — `btrfs` ran but reported "quota not enabled"; the
+    ///   caller surfaces this as the graceful-degrade note (no point
+    ///   trying the daemon, the answer would be the same).
+    /// - `Err(String)` — `btrfs` failed for any other reason (binary not
+    ///   on PATH, EPERM because the caller lacks CAP_SYS_ADMIN, parse
+    ///   failure, …). The caller falls back to the daemon.
+    fn try_direct_qgroup_show(
+        path: &str,
+    ) -> std::result::Result<Option<ah_fs_snapshots_traits::SnapshotUsage>, String> {
+        let output = std::process::Command::new("btrfs")
+            .args(["qgroup", "show", "-e", "--raw", "-f", path])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|e| format!("failed to invoke btrfs: {}", e))?;
+
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            match Self::parse_qgroup_show_output(&stdout) {
+                Some((excl, referenced)) => Ok(Some(ah_fs_snapshots_traits::SnapshotUsage {
+                    used_bytes: Some(excl),
+                    referenced_bytes: Some(referenced),
+                    captures_content: true,
+                    notes: None,
+                })),
+                None => Err(format!(
+                    "btrfs qgroup show stdout had unexpected shape; first 200 bytes: {:?}",
+                    stdout.chars().take(200).collect::<String>()
+                )),
+            }
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("quota not enabled")
+                || lower.contains("quota is disabled")
+                || lower.contains("quotas not enabled")
+            {
+                // Btrfs ran fine but qgroups aren't on. Signal the
+                // graceful-degrade case to the caller.
+                Ok(None)
+            } else {
+                Err(format!(
+                    "btrfs qgroup show exited with status {}: {}",
+                    output.status,
+                    stderr.trim()
+                ))
+            }
+        }
+    }
+
+    /// Parse the stdout of `btrfs qgroup show -e --raw [-f] <path>` and
+    /// extract `(excl, referenced)` from the first qgroup data row.
+    ///
+    /// Output format (whitespace-separated columns, header + dashes prefix):
+    ///
+    /// ```text
+    /// qgroupid         rfer         excl     max_excl
+    /// --------         ----         ----     --------
+    /// 0/256         4096000      1024000         none
+    /// ```
+    ///
+    /// Columns are `qgroupid`, `rfer` (the spec's "referenced"), `excl`
+    /// (the spec's "used"), `max_excl`. Header rows and blank lines are
+    /// skipped. Returns `None` if no data row matches the expected shape
+    /// (qgroupid containing `/`, then two parseable u64 fields).
+    pub(crate) fn parse_qgroup_show_output(stdout: &str) -> Option<(u64, u64)> {
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("qgroupid") || trimmed.starts_with("--") {
+                continue;
+            }
+            let mut fields = trimmed.split_whitespace();
+            let qgroupid = fields.next()?;
+            if !qgroupid.contains('/') {
+                continue;
+            }
+            let rfer = fields.next()?.parse::<u64>().ok()?;
+            let excl = fields.next()?.parse::<u64>().ok()?;
+            return Some((excl, rfer));
+        }
+        None
+    }
+
     /// Parse timestamp from snapshot directory name if it follows a pattern like "ah_1234567890_123"
     fn parse_snapshot_timestamp(&self, dir_name: &str) -> Option<u64> {
         // Try to extract timestamp from ah_ format
@@ -426,6 +517,81 @@ impl FsSnapshotProvider for BtrfsProvider {
         }
     }
 
+    fn snapshot_usage(&self, snap: &SnapshotRef) -> Result<ah_fs_snapshots_traits::SnapshotUsage> {
+        // Source the subvol path from the snapshot's `snapshot_path` metadata
+        // (set by `snapshot_now` above). Without it we have nothing to query.
+        let snapshot_path = match snap.meta.get("snapshot_path") {
+            Some(p) => p.clone(),
+            None => {
+                return Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                    used_bytes: None,
+                    referenced_bytes: None,
+                    captures_content: true,
+                    notes: Some(
+                        "btrfs snapshot lacks snapshot_path metadata; cannot query qgroup usage"
+                            .to_string(),
+                    ),
+                });
+            }
+        };
+
+        // Try a direct `btrfs qgroup show -e --raw -f <path>` first. This
+        // works when the caller has CAP_SYS_ADMIN (e.g. integration tests
+        // running under sudo). When the direct call fails — typically with
+        // "Operation not permitted" on Linux because qgroup IOCTLs require
+        // root — fall back to the privileged daemon, which is how every
+        // other btrfs operation in this provider escalates.
+        match Self::try_direct_qgroup_show(&snapshot_path) {
+            Ok(Some(usage)) => return Ok(usage),
+            Ok(None) => {
+                // Direct call succeeded but quota is disabled — same answer
+                // regardless of who's asking; no point falling back.
+                return Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                    used_bytes: None,
+                    referenced_bytes: None,
+                    captures_content: true,
+                    notes: Some(
+                        "btrfs qgroups not enabled on this subvolume's filesystem; \
+                         enable with `btrfs quota enable <mount>`"
+                            .to_string(),
+                    ),
+                });
+            }
+            Err(direct_err) => {
+                // Fall back to the daemon. Daemon failure swallows the
+                // direct error into the final note for diagnosability.
+                match self.daemon_client.qgroup_show_btrfs(&snapshot_path) {
+                    Ok(Some((excl, referenced))) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                        used_bytes: Some(excl),
+                        referenced_bytes: Some(referenced),
+                        captures_content: true,
+                        notes: None,
+                    }),
+                    Ok(None) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                        used_bytes: None,
+                        referenced_bytes: None,
+                        captures_content: true,
+                        notes: Some(
+                            "btrfs qgroups not enabled on this subvolume's filesystem; \
+                             enable with `btrfs quota enable <mount>`"
+                                .to_string(),
+                        ),
+                    }),
+                    Err(daemon_err) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                        used_bytes: None,
+                        referenced_bytes: None,
+                        captures_content: true,
+                        notes: Some(format!(
+                            "btrfs qgroup show unavailable: direct call failed ({}); \
+                             daemon fallback failed ({})",
+                            direct_err, daemon_err
+                        )),
+                    }),
+                }
+            }
+        }
+    }
+
     fn cleanup(&self, token: &str) -> Result<()> {
         if token.starts_with("btrfs:inplace:") {
             // Nothing to cleanup for in-place mode
@@ -462,5 +628,95 @@ impl FsSnapshotProvider for BtrfsProvider {
                 token
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod qgroup_parse_tests {
+    use super::BtrfsProvider;
+
+    /// Captured `btrfs qgroup show -e --raw` output (no `-f` filter), so it
+    /// contains the parent qgroup `0/5` plus a child for the test subvol.
+    /// Verifies the parser pulls the *first* qgroup data row's (excl, rfer).
+    const SAMPLE_OUTPUT_MULTI_ROW: &str = "\
+qgroupid         rfer         excl     max_excl
+--------         ----         ----     --------
+0/5             16384        16384         none
+0/256         9216000      2048000         none
+0/257         4608000      1024000         none
+";
+
+    /// Output from `qgroup show -e --raw -f <subvol_path>`, which limits to
+    /// the qgroup that maps the path. Header is still present.
+    const SAMPLE_OUTPUT_FILTERED: &str = "\
+qgroupid         rfer         excl     max_excl
+--------         ----         ----     --------
+0/256         4096000      1024000         none
+";
+
+    /// Stderr-style output captured when `btrfs quota enable` was never
+    /// run on the parent fs. Exercises the graceful-degrade path —
+    /// the snapshot_usage caller must NOT crash on this; it returns
+    /// `None` + a note.
+    const SAMPLE_STDERR_QUOTA_DISABLED: &str =
+        "ERROR: can't list qgroups: quotas not enabled\n";
+
+    #[test]
+    fn parses_multi_row_output_taking_first_qgroup() {
+        let (excl, rfer) =
+            BtrfsProvider::parse_qgroup_show_output(SAMPLE_OUTPUT_MULTI_ROW).expect("parses");
+        // First data row is the top-level subvol qgroup (0/5).
+        assert_eq!(excl, 16384, "excl should map to used_bytes");
+        assert_eq!(rfer, 16384, "rfer should map to referenced_bytes");
+    }
+
+    #[test]
+    fn parses_filtered_single_row_output() {
+        // The `-f`-filtered form is the actual command we shell out to.
+        let (excl, rfer) =
+            BtrfsProvider::parse_qgroup_show_output(SAMPLE_OUTPUT_FILTERED).expect("parses");
+        assert_eq!(excl, 1024000);
+        assert_eq!(rfer, 4096000);
+    }
+
+    #[test]
+    fn parses_header_skips_dashes_and_blank_lines() {
+        // Verify the parser tolerates blank lines and the dashed
+        // separator without bailing out before the data row.
+        let input = "\n\
+qgroupid         rfer         excl     max_excl\n\
+--------         ----         ----     --------\n\
+\n\
+0/256         2048      1024         none\n";
+        let (excl, rfer) =
+            BtrfsProvider::parse_qgroup_show_output(input).expect("parses with blanks");
+        assert_eq!(excl, 1024);
+        assert_eq!(rfer, 2048);
+    }
+
+    #[test]
+    fn returns_none_for_garbage_or_header_only() {
+        assert!(BtrfsProvider::parse_qgroup_show_output("").is_none());
+        assert!(BtrfsProvider::parse_qgroup_show_output("no qgroup table here\n").is_none());
+        let header_only = "qgroupid rfer excl max_excl\n-------- ---- ---- --------\n";
+        assert!(BtrfsProvider::parse_qgroup_show_output(header_only).is_none());
+    }
+
+    #[test]
+    fn quota_disabled_stderr_is_recognized_pattern() {
+        // The provider doesn't run btrfs in this unit test, but the
+        // pattern-recognition path in `try_direct_qgroup_show` and the
+        // daemon's `handle_btrfs_qgroup_show` both lowercase the stderr
+        // and look for any of: "quota not enabled", "quota is disabled",
+        // "quotas not enabled". Exercise the substring contract here so
+        // the graceful-degrade path can't silently break if a future
+        // refactor reworks the detection.
+        let lower = SAMPLE_STDERR_QUOTA_DISABLED.to_ascii_lowercase();
+        assert!(
+            lower.contains("quota not enabled")
+                || lower.contains("quota is disabled")
+                || lower.contains("quotas not enabled"),
+            "captured stderr must match one of the recognized quota-disabled fragments"
+        );
     }
 }

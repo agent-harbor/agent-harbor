@@ -4,10 +4,11 @@
 use crate::fuse_manager::AgentfsFuseManager;
 use crate::interpose_manager::AgentfsInterposeManager;
 use crate::operations::{
-    handle_btrfs_clone, handle_btrfs_delete, handle_btrfs_snapshot, handle_mount_agentfs_fuse,
-    handle_status_agentfs_fuse, handle_status_agentfs_interpose, handle_unmount_agentfs_fuse,
-    handle_unmount_agentfs_interpose, handle_zfs_clone, handle_zfs_delete,
-    handle_zfs_list_snapshots, handle_zfs_set_mountpoint, handle_zfs_snapshot, handle_zfs_unmount,
+    handle_btrfs_clone, handle_btrfs_delete, handle_btrfs_qgroup_show, handle_btrfs_snapshot,
+    handle_mount_agentfs_fuse, handle_status_agentfs_fuse, handle_status_agentfs_interpose,
+    handle_unmount_agentfs_fuse, handle_unmount_agentfs_interpose, handle_zfs_clone,
+    handle_zfs_delete, handle_zfs_list_snapshots, handle_zfs_set_mountpoint, handle_zfs_snapshot,
+    handle_zfs_unmount,
 };
 use crate::types::{
     AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Request,
@@ -723,6 +724,13 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 handle_btrfs_delete(target_str).await
+            }
+            Request::QgroupShowBtrfs(path) => {
+                let path_str = String::from_utf8_lossy(&path).to_string();
+                if let Err(msg) = self.validate_btrfs_path(&path_str) {
+                    return Response::error(msg);
+                }
+                handle_btrfs_qgroup_show(path_str).await
             }
             Request::MountAgentfsFuse(req) => {
                 self.handle_mount_agentfs_fuse(req, &session_id).await

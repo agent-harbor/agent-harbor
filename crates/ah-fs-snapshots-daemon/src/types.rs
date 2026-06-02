@@ -31,6 +31,15 @@ pub enum Request {
     SetMountpointZfs((Vec<u8>, Vec<u8>)),
     /// Unmount a ZFS dataset.
     UnmountZfs(Vec<u8>),
+    /// Query btrfs qgroup usage for a subvolume path (`btrfs qgroup show -e
+    /// --raw -f <path>`). Returns a `BtrfsQgroupUsage((excl, rfer))` response
+    /// on success, or `Error("quota disabled")` when qgroups aren't enabled
+    /// on the parent filesystem so the caller can degrade gracefully.
+    ///
+    /// Added in Milestone 4 (2026-06-02) for the bench-nim phase_snap_usage
+    /// column. Lives at the end of the union to preserve byte-stable
+    /// selectors for earlier variants.
+    QgroupShowBtrfs(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -44,6 +53,11 @@ pub enum Response {
     AgentfsFuseStatus(AgentfsFuseStatusData),
     AgentfsInterposeStatus(AgentfsInterposeStatusData),
     AgentfsLaunchResult(MacosLaunchResult),
+    /// Result of `Request::QgroupShowBtrfs`: tuple of (`excl`, `referenced`)
+    /// byte counts from the matching qgroup row. Added in Milestone 4
+    /// (2026-06-02) — placed at the end of the union to preserve byte-stable
+    /// selectors for earlier variants.
+    BtrfsQgroupUsage((u64, u64)),
 }
 
 /// macOS privileged launch request (trampoline).
@@ -336,6 +350,11 @@ impl Request {
     pub fn unmount_zfs(dataset: String) -> Self {
         Self::UnmountZfs(dataset.into_bytes())
     }
+
+    /// Create a request to query btrfs qgroup usage for a subvolume path.
+    pub fn qgroup_show_btrfs(path: String) -> Self {
+        Self::QgroupShowBtrfs(path.into_bytes())
+    }
 }
 
 impl Response {
@@ -365,5 +384,9 @@ impl Response {
 
     pub fn agentfs_interpose_status(status: AgentfsInterposeStatusData) -> Self {
         Self::AgentfsInterposeStatus(status)
+    }
+
+    pub fn btrfs_qgroup_usage(excl: u64, referenced: u64) -> Self {
+        Self::BtrfsQgroupUsage((excl, referenced))
     }
 }

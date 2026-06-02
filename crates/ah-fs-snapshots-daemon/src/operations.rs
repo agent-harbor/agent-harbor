@@ -556,6 +556,149 @@ pub async fn handle_btrfs_delete(target: String) -> Response {
     }
 }
 
+/// Marker fragment in [`Response::Error`] returned by
+/// [`handle_btrfs_qgroup_show`] when btrfs reports that qgroups aren't
+/// enabled on the parent filesystem. Stable string the client matches on so
+/// `AgentFsProvider::snapshot_usage` can degrade gracefully (return
+/// `None` + a note) instead of surfacing the error.
+pub const BTRFS_QGROUP_DISABLED_MARKER: &str = "btrfs_qgroup_disabled";
+
+/// Handle a `Request::QgroupShowBtrfs` by shelling out to
+/// `btrfs qgroup show -e --raw -f <path>` and parsing the result.
+///
+/// Returns:
+/// - `Response::BtrfsQgroupUsage((excl, referenced))` on success.
+/// - `Response::Error` containing [`BTRFS_QGROUP_DISABLED_MARKER`] when
+///   quotas aren't enabled on the filesystem (the caller treats this as
+///   "no usage available, not an error").
+/// - `Response::Error` with a human-readable message for other failures
+///   (parser shape mismatch, btrfs not on PATH, etc.).
+pub async fn handle_btrfs_qgroup_show(path: String) -> Response {
+    debug!(operation = "btrfs_qgroup_show", path = %path, "Querying Btrfs qgroup usage");
+
+    // `-f` filters to the qgroup that corresponds to this path's subvolume,
+    // returning a single row instead of every qgroup on the filesystem.
+    // `--raw` emits bytes. `-e` includes the `max_excl` column (we don't
+    // use it, but it matches the spec invocation and is harmless).
+    let output =
+        run_privileged_command("btrfs", &["qgroup", "show", "-e", "--raw", "-f", &path]).await;
+
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            match parse_qgroup_show_output(&stdout) {
+                Some((excl, referenced)) => Response::btrfs_qgroup_usage(excl, referenced),
+                None => Response::error(format!(
+                    "btrfs qgroup show output had unexpected shape; first 200 bytes: {:?}",
+                    stdout.chars().take(200).collect::<String>()
+                )),
+            }
+        }
+        Err(stderr) => {
+            // Btrfs prints variants like "ERROR: can't list qgroups: quota not enabled"
+            // or "Quota is disabled" depending on version/path. Detect either.
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("quota not enabled")
+                || lower.contains("quota is disabled")
+                || lower.contains("quotas not enabled")
+            {
+                Response::error(format!("{}: {}", BTRFS_QGROUP_DISABLED_MARKER, stderr))
+            } else {
+                error!(operation = "btrfs_qgroup_show", path = %path, error = %stderr, "Failed to run btrfs qgroup show");
+                Response::error(format!("btrfs qgroup show failed: {}", stderr))
+            }
+        }
+    }
+}
+
+/// Parse the stdout of `btrfs qgroup show -e --raw -f <path>` and extract
+/// `(excl, referenced)` from the first data row.
+///
+/// Output format (whitespace-separated columns, header + dashes prefix):
+/// ```text
+/// qgroupid         rfer         excl     max_excl
+/// --------         ----         ----     --------
+/// 0/256         4096000      1024000         none
+/// ```
+///
+/// Header rows are skipped. Columns are: `qgroupid`, `rfer` (referenced),
+/// `excl` (exclusive/used delta), `max_excl`. The spec asks for the
+/// `excl` column → `used_bytes` and `referenced` column → `referenced_bytes`.
+pub fn parse_qgroup_show_output(stdout: &str) -> Option<(u64, u64)> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip the header row and its dashed separator.
+        if trimmed.starts_with("qgroupid") || trimmed.starts_with("--") {
+            continue;
+        }
+        let mut fields = trimmed.split_whitespace();
+        let qgroupid = fields.next()?;
+        // Sanity-check: qgroupid looks like "<level>/<id>" (e.g. "0/256").
+        // If the first token doesn't, the row isn't a qgroup data row.
+        if !qgroupid.contains('/') {
+            continue;
+        }
+        let rfer = fields.next()?.parse::<u64>().ok()?;
+        let excl = fields.next()?.parse::<u64>().ok()?;
+        return Some((excl, rfer));
+    }
+    None
+}
+
+#[cfg(test)]
+mod qgroup_parse_tests {
+    use super::{BTRFS_QGROUP_DISABLED_MARKER, parse_qgroup_show_output};
+
+    #[test]
+    fn parses_typical_filtered_output() {
+        // `-f` filters to a single row, but the header is always present.
+        let stdout = "\
+qgroupid         rfer         excl     max_excl
+--------         ----         ----     --------
+0/256         4096000      1024000         none
+";
+        let (excl, rfer) = parse_qgroup_show_output(stdout).expect("parses");
+        assert_eq!(excl, 1024000);
+        assert_eq!(rfer, 4096000);
+    }
+
+    #[test]
+    fn parses_multi_row_output_taking_first_qgroup() {
+        // Without `-f`, `qgroup show` lists multiple rows; we use the first.
+        let stdout = "\
+qgroupid         rfer         excl     max_excl
+--------         ----         ----     --------
+0/5             16384        16384         none
+0/256         9216000      2048000         none
+0/257         9216000          8192        none
+";
+        let (excl, rfer) = parse_qgroup_show_output(stdout).expect("parses");
+        // First data row is 0/5 (the top-level subvol qgroup).
+        assert_eq!(excl, 16384);
+        assert_eq!(rfer, 16384);
+    }
+
+    #[test]
+    fn returns_none_for_garbage() {
+        assert!(parse_qgroup_show_output("not a real qgroup table\n").is_none());
+        assert!(parse_qgroup_show_output("").is_none());
+        // Header only, no rows.
+        let header_only = "qgroupid rfer excl max_excl\n-------- ---- ---- --------\n";
+        assert!(parse_qgroup_show_output(header_only).is_none());
+    }
+
+    #[test]
+    fn quota_disabled_marker_is_stable() {
+        // Smoke-test that the marker constant is non-empty and stable so
+        // the client-side detection won't silently break if it changes.
+        assert!(!BTRFS_QGROUP_DISABLED_MARKER.is_empty());
+        assert_eq!(BTRFS_QGROUP_DISABLED_MARKER, "btrfs_qgroup_disabled");
+    }
+}
+
 fn running_as_root() -> bool {
     unsafe { geteuid() == 0 }
 }
