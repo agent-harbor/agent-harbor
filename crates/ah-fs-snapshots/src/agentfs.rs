@@ -3,10 +3,43 @@
 
 //! AgentFS snapshot provider implementation.
 //!
-//! The provider bootstraps a lightweight AgentFS daemon (macOS only for now),
-//! issues control-plane requests over the SSZ protocol to create snapshots and
-//! branches, and tracks per-workspace cleanup tokens so the orchestrator can
-//! tear down resources even after crashes.
+//! The provider bootstraps a lightweight AgentFS daemon (or attaches to an
+//! existing one — see Auto-Daemonization below), issues control-plane
+//! requests over the SSZ protocol to create snapshots and branches, and
+//! tracks per-workspace cleanup tokens so the orchestrator can tear down
+//! resources even after crashes.
+//!
+//! # Cross-platform model
+//!
+//! All three supported OSes implement the same conceptual model — a
+//! copy-on-write overlay covering the filesystem + a per-process
+//! worldview-swap that points the launched workload at a specific branch.
+//! Only the mechanisms differ:
+//!
+//! - **Linux**: FUSE overlay + user/mount namespaces
+//! - **macOS**: FSKit (or FUSE-T fallback) overlay + `chroot(2)`
+//! - **Windows**: WinFsp overlay + `subst` / `DefineDosDevice`
+//!
+//! See `specs/Public/AgentFS/AgentFS.md` § "Conceptual Model" for the
+//! canonical cross-platform table and
+//! `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md` for the
+//! worldview-swap details. The Windows branch of
+//! `prepare_writable_workspace` below contains a short reprise of the
+//! Windows mechanism specifically — that comment is illustrative; the
+//! cross-platform model is the authoritative one.
+//!
+//! # Auto-spawn of the user-mode filesystem host
+//!
+//! On Windows, if `AGENTFS_CONTROL_PATH` is unset and no WinFsp host is
+//! detected at the default mount, `ensure_process_winfsp_host()` lazily
+//! spawns `agentfs-winfsp-host.exe` and holds it in a process-singleton
+//! `OnceLock<WinFspHost>` (its Drop kills the child on process exit).
+//! This is the Phase-1 plumbing for the unified daemon model described
+//! in `specs/Public/Auto-Daemonization.md`; Phase 2 moves ownership
+//! into `ah daemon serve`'s Windows path so the host outlives a single
+//! CLI invocation. The bench harness exercises this auto-spawn path
+//! when it asks for `--fs agentfs` on Windows — no pre-mounted drive
+//! is required.
 
 use ah_fs_snapshots_traits::{
     Error, FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotInfo,
@@ -826,14 +859,23 @@ impl FsSnapshotProvider for AgentFsProvider {
 
         #[cfg(target_os = "windows")]
         {
-            // Per Local-Sandboxing-on-Windows.md §1 + §5.1, the Windows
-            // developer-illusion model keeps the user's source at its
-            // usual drive letter (e.g. D:\code\repo) and the launcher
-            // drive-substs at launch time into the mount-rooted branch
-            // (Z:\branches\<id>\...). The macOS/Linux pattern of
-            // walking up the source repo's parents to find an
-            // `.agentfs/control` sentinel is the wrong probe here — on
-            // Windows the source is *not* inside the AgentFS mount.
+            // Windows instance of the cross-platform overlay +
+            // worldview-swap model documented in
+            // `specs/Public/AgentFS/AgentFS.md` § "Conceptual Model"
+            // and `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+            // §1 + §5.1. On Windows the worldview-swap is `subst` /
+            // `DefineDosDevice`: the user's source stays at its usual
+            // drive letter (e.g. D:\code\repo) and the launcher
+            // substs at launch time so the process sees its drive
+            // backed by the AgentFS branch overlay
+            // (Z:\branches\<id>\...).
+            //
+            // Concretely: the source repo is NOT inside the AgentFS
+            // mount on Windows — that is a Linux/macOS-specific
+            // launch pattern. The control-plane probe should resolve
+            // the WinFsp control endpoint explicitly rather than
+            // walking up the source repo's parents looking for an
+            // `.agentfs/control` sentinel.
             //
             // Resolve the WinFsp control endpoint explicitly:
             //   1. AGENTFS_CONTROL_PATH env var (used by tests + manual

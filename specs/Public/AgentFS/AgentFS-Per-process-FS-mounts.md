@@ -2,15 +2,18 @@
 
 ## Overview and Motivation
 
-Linux supports **mount namespaces**, which allow different processes to see distinct filesystem mount configurations[\[1\]](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html). This enables scenarios where the same absolute path can refer to different content for different processes. Such per-process filesystem views are trivial on Linux via namespaces, but have no direct equivalent on Windows or macOS.
+AgentFS gives every launched process a **per-process view of the filesystem**: each branch is a complete overlaid filesystem, and a worldview-swap mechanism at process-launch time makes the process see one specific branch as its root. Different processes can therefore operate on different versions of the filesystem concurrently without interfering with each other's view.
 
-**Goal:** Extend our cross-platform user-space filesystem to simulate Linux's per-process mount namespace behavior on all platforms. This enables **isolated filesystem branches per process**, so that different processes can operate on _different versions of the filesystem concurrently_ without interfering with each other's view.
+The same two-piece abstraction (overlay + worldview-swap) applies on every supported OS — the **mechanisms** differ but the conceptual model and CLI surface do not. See [AgentFS.md § Conceptual Model](AgentFS.md) for the cross-platform table; this document covers the per-platform mechanism details (user namespaces on Linux, `chroot(2)` on macOS, `subst` / `DefineDosDevice` on Windows).
+
+Linux happens to provide the worldview-swap primitive natively via **mount namespaces**[\[1\]](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html); macOS and Windows do not, so agent-harbor uses each OS's nearest equivalent. The result is a uniform agent-harbor surface (`ah agent fs branch enter`, REST endpoints, sandbox launchers) regardless of host.
 
 > **Related Specifications:**
 >
-> - [AgentFS.md](AgentFS.md) — High-level overview, I/O modes, materialization modes, performance targets
+> - [AgentFS.md](AgentFS.md) — High-level overview, conceptual model table, I/O modes, materialization modes, performance targets
 > - [AgentFS-Core.md](AgentFS-Core.md) — Rust API, configuration structures, path policies
 > - [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md) — Complete technical specification for branch directories
+> - [Auto-Daemonization.md](../Auto-Daemonization.md) — How the user-mode filesystem host (FUSE/FSKit/WinFsp) is launched on demand by the unified daemon
 
 ## Branch Directory Architecture
 

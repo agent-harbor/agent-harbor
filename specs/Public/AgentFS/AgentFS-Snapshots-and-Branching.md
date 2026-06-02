@@ -305,7 +305,9 @@ Handling permissions is crucial for cross-platform compliance:
 
 ## Platform-Specific Integration Details
 
-This section outlines how the core library will interface with each platform’s filesystem interface, and specific requirements or adaptations for each.
+This section outlines how the core library will interface with each platform's filesystem interface, and specific requirements or adaptations for each.
+
+The integrations below differ in the **kernel-level overlay implementation** (FUSE / WinFsp / FSKit), but all three are paired with a **per-process worldview-swap mechanism** (Linux: user + mount namespaces; Windows: `subst` / `DefineDosDevice`; macOS: `chroot(2)`) that gives each launched process its own view of the chosen branch. The combination — overlay plus worldview-swap — is what makes the cross-platform abstraction work; neither half is sufficient on its own. See [AgentFS.md § Conceptual Model](AgentFS.md) for the cross-platform table and [AgentFS-Per-process-FS-mounts.md](AgentFS-Per-process-FS-mounts.md) for the worldview-swap details.
 
 ### Linux Integration (FUSE)
 

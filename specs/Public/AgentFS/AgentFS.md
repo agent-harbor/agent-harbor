@@ -2,7 +2,27 @@
 
 ## Purpose
 
-AgentFS implements the necessary filesystem snapshot and per-process mounting capabilities on macOS and Windows platforms, where native operating system support for these features is limited or absent. Linux provides these capabilities natively through mount namespaces and filesystem-level snapshots (ZFS/Btrfs/OverlayFS), but macOS and Windows require user-space implementations.
+AgentFS implements snapshot, branching, and per-process filesystem isolation as a **single conceptual model**, applied uniformly on Linux, macOS, and Windows. Native OS support for these capabilities differs widely across platforms (Linux has mount namespaces and ZFS/Btrfs/OverlayFS; macOS/Windows have no equivalent), but agent-harbor presents one abstraction regardless of host.
+
+## Conceptual Model (Cross-Platform)
+
+The same two-piece abstraction underlies every supported OS:
+
+1. **A copy-on-write overlay covering the entire filesystem.** Branches and snapshots are different views into this overlay. Each view is inspectable from the host filesystem as a directory (for tooling, diffing, and debugging — see [AgentFS-Snapshots-and-Branching.md](AgentFS-Snapshots-and-Branching.md)).
+
+2. **A per-process worldview-swap that points the launched process at a specific branch.** The process sees the branch's overlay as its filesystem; the swap is invisible to the workload (paths, drive letters, configs, and caches resolve at their usual locations).
+
+The overlay-implementation and the worldview-swap mechanism are both OS-specific, but interchangeable within the conceptual model:
+
+| OS      | Overlay (kernel-level) implementation | Worldview-swap mechanism      | Spec                                                                                                                                     |
+| ------- | ------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux   | FUSE                                  | User + mount namespaces       | [AgentFS-FUSE-Adapter.md](AgentFS-FUSE-Adapter.md), [Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md)           |
+| macOS   | FSKit (FUSE-T fallback)               | `chroot(2)` (root-privileged) | [AgentFS-FsKit-Adapter.md](AgentFS-FsKit-Adapter.md), [Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md)         |
+| Windows | WinFsp                                | `subst` / `DefineDosDevice`   | [AgentFS-WinFsp-Adapter.md](AgentFS-WinFsp-Adapter.md), [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md)   |
+
+**Implication for callers and benchmarks:** the source repository being launched into AgentFS does not need to "live inside" any platform's mount. The launcher applies the worldview-swap so the process sees the same path it would on the host, served by the branch overlay. See [AgentFS-Per-process-FS-mounts.md](AgentFS-Per-process-FS-mounts.md) for the per-platform mechanism details and [Auto-Daemonization.md](../Auto-Daemonization.md) for how the user-mode filesystem host (FUSE/FSKit/WinFsp) is launched on demand.
+
+An optional **Interpose Mode** replaces the kernel-level overlay with user-mode API hooking when the host system can't run a filesystem driver (e.g. WinFsp is uninstalled) or when zero-overhead data I/O is required. See [Interpose Mode: Critical Requirements](#interpose-mode-critical-requirements) and platform hook specs ([Windows-FS-Hooks.md](Windows-FS-Hooks.md), [macOS-FS-Hooks.md](macOS-FS-Hooks.md)). The conceptual model (overlay + worldview-swap) is unchanged; only the implementation mechanism differs.
 
 ## Key Capabilities
 

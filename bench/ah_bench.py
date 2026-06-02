@@ -1903,17 +1903,32 @@ def _zfs_available() -> bool:
 def _agentfs_fuse_available() -> tuple[bool, str]:
     """Return (available, reason) for the agentfs-fuse provider.
 
-    The FUSE transport is implemented by a different kernel-side stack
-    on each OS:
-      * Linux:   libfuse (always present in a sandboxed dev shell).
-      * macOS:   macFUSE — installed as a kext bundle under
-                 `/Library/Filesystems/macfuse.fs` (or legacy
-                 `osxfuse.fs`). Not present on a stock macOS — many
-                 developer machines have it, others don't.
-      * Windows: WinFsp — installed under `%ProgramFiles%\\WinFsp` and
-                 registers an `winfsp.launcher.exe`.
+    Despite the historical ``-fuse`` suffix the provider is **not**
+    FUSE-specific — it is the "kernel-level overlay" variant of AgentFS,
+    backed by a different driver on each OS. See
+    ``specs/Public/AgentFS/AgentFS.md`` § "Conceptual Model" for the
+    cross-platform table that pairs each kernel overlay with its
+    worldview-swap mechanism.
 
-    The reason string is what gets printed by the new
+      * Linux:   FUSE via libfuse (always present in a sandboxed dev shell).
+                 Worldview-swap: user + mount namespaces.
+      * macOS:   FSKit (with macFUSE/FUSE-T fallback). macFUSE installs
+                 as a kext bundle under `/Library/Filesystems/macfuse.fs`
+                 (or legacy `osxfuse.fs`). Not present on a stock macOS;
+                 many developer machines have it, others don't.
+                 Worldview-swap: ``chroot(2)`` (root-privileged).
+      * Windows: WinFsp — installs under `%ProgramFiles%\\WinFsp` and
+                 ships ``launcher-{x64,a64}.exe`` plus a registry key
+                 at ``HKLM\\SOFTWARE\\WOW6432Node\\WinFsp\\InstallDir``.
+                 Worldview-swap: ``subst`` / ``DefineDosDevice``.
+                 ``agentfs-winfsp-host.exe`` is auto-spawned by the
+                 provider on demand (see
+                 ``crates/ah-fs-snapshots/src/agentfs.rs``
+                 ``ensure_process_winfsp_host``) so a pre-mounted drive
+                 is NOT a prerequisite — WinFsp being *installed* is
+                 the only host-side requirement.
+
+    The reason string is what gets printed by the
     `--list-providers` debug entry so the user can see *why* a
     config is being filtered out.
     """
@@ -2093,7 +2108,23 @@ def _print_provider_availability() -> None:
 
 
 def _fs_key_for_config(config: BenchConfig) -> str | None:
-    """Return the test-filesystem key a config needs, or None for any FS."""
+    """Return the test-filesystem key a config needs, or None for any FS.
+
+    Cross-OS subtlety: ``agentfs`` / ``agentfs-fuse`` on Linux/macOS uses
+    a "source repo lives inside the FUSE/FSKit mount" launch pattern, so
+    those configs need ``test_fs_roots["fuse"]`` to point at the mount.
+    On Windows the same provider name uses ``subst`` / ``DefineDosDevice``
+    instead — the source repo stays at its normal drive letter and the
+    launcher swaps the drive at process-start time
+    (see ``specs/Public/AgentFS/AgentFS.md`` § "Conceptual Model" and the
+    Windows branch of ``prepare_writable_workspace`` in
+    ``crates/ah-fs-snapshots/src/agentfs.rs``). The Windows provider also
+    lazy-spawns ``agentfs-winfsp-host.exe`` via ``ensure_process_winfsp_host``
+    when no mount is detected, so a pre-existing mount is NOT a
+    prerequisite. Returning ``"fuse"`` on Windows would incorrectly gate
+    these cells out of the matrix; return None instead so the cell runs
+    and the provider's lazy-spawn path takes care of bringing WinFsp up.
+    """
     # Check static map first (for the predefined CONFIGS).
     static = _CONFIG_FS_ROOTS.get(config.name)
     if static is not None:
@@ -2104,12 +2135,19 @@ def _fs_key_for_config(config: BenchConfig) -> str | None:
     if config.fs_snapshots == "btrfs":
         return "btrfs"
     if config.fs_snapshots in ("agentfs", "agentfs-fuse"):
-        # FUSE mode requires the source repo to reside inside the AgentFS
-        # mount so the provider can walk up to find `.agentfs/control`
-        # (see FuseWorkspace::discover in crates/ah-fs-snapshots).
+        if IS_WINDOWS:
+            # Windows uses subst, not "repo lives inside the mount"; the
+            # provider auto-spawns the WinFsp host on demand. No
+            # pre-existing test-FS root required.
+            return None
+        # POSIX FUSE/FSKit mode requires the source repo to reside inside
+        # the AgentFS mount so the provider can walk up to find
+        # `.agentfs/control` (see FuseWorkspace::discover in
+        # crates/ah-fs-snapshots).
         return "fuse"
     # agentfs-interpose hooks syscalls in the child process and forwards
-    # them to the daemon — the source repo can live on any filesystem.
+    # them to the daemon — the source repo can live on any filesystem on
+    # every supported OS.
     return None
 
 
