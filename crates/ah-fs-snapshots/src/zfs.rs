@@ -1118,7 +1118,7 @@ impl FsSnapshotProvider for ZfsProvider {
         if let Ok(out) = &direct {
             if out.status.success() {
                 let line = String::from_utf8_lossy(&out.stdout);
-                let mut fields = line.trim().split_whitespace();
+                let mut fields = line.split_whitespace();
                 let used = fields.next().and_then(|s| s.parse::<u64>().ok());
                 let referenced = fields.next().and_then(|s| s.parse::<u64>().ok());
                 if let (Some(u), Some(r)) = (used, referenced) {

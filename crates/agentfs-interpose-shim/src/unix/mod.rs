@@ -1380,10 +1380,48 @@ fn resolve_path_with_dirfd(dirfd: RawFd, path: &CStr) -> Option<PathBuf> {
     }
 }
 
+/// Resolve a `*at` path while preserving the leaf component — that is,
+/// canonicalize the *parent directory* but never follow a symlink at the
+/// leaf.  Used by `utimensat`/`fstatat`/etc. when `AT_SYMLINK_NOFOLLOW`
+/// is set: the daemon needs to see the symlink-as-leaf path, not its
+/// target, so it can apply the operation to the symlink inode itself.
+fn resolve_path_with_dirfd_nofollow_leaf(dirfd: RawFd, path: &CStr) -> Option<PathBuf> {
+    let base_path = resolve_dirfd(dirfd)?;
+    let relative_path = Path::new(path.to_str().ok()?);
+
+    let mut resolved_path = base_path.clone();
+    resolved_path.push(relative_path);
+
+    // Canonicalize the *parent* to handle `.` / `..` / intermediate
+    // symlinks, then rejoin the original leaf.  If canonicalization
+    // of the parent fails (e.g. parent doesn't exist), fall back to
+    // the non-canonical full path — the daemon will surface ENOENT
+    // itself rather than us pretending the path is invalid here.
+    match (resolved_path.parent(), resolved_path.file_name()) {
+        (Some(parent), Some(leaf)) => match parent.canonicalize() {
+            Ok(canonical_parent) => Some(canonical_parent.join(leaf)),
+            Err(_) => Some(resolved_path),
+        },
+        _ => Some(resolved_path),
+    }
+}
+
 /// Helper function to resolve path for *at operations
 fn resolve_at_path(dirfd: RawFd, path: &CStr) -> PathBuf {
     resolve_path_with_dirfd(dirfd, path).unwrap_or_else(|| {
         // Fallback: construct path manually if resolution fails
+        resolve_dirfd(dirfd)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(path.to_str().unwrap_or(""))
+    })
+}
+
+/// Like [`resolve_at_path`] but never follows a symlink at the leaf.
+/// Call this from `*at` hooks when `AT_SYMLINK_NOFOLLOW` is requested
+/// so the daemon receives the symlink path and can apply the operation
+/// to the symlink itself.
+fn resolve_at_path_nofollow_leaf(dirfd: RawFd, path: &CStr) -> PathBuf {
+    resolve_path_with_dirfd_nofollow_leaf(dirfd, path).unwrap_or_else(|| {
         resolve_dirfd(dirfd)
             .unwrap_or_else(|| PathBuf::from("."))
             .join(path.to_str().unwrap_or(""))
@@ -1396,7 +1434,27 @@ fn resolve_fd_open_path(
     path: &CStr,
     operation: &str,
 ) -> Result<(PathBuf, CString), c_int> {
-    let resolved_path = resolve_at_path(dirfd, path);
+    resolve_fd_open_path_with_flags(dirfd, path, operation, 0)
+}
+
+/// Same as [`resolve_fd_open_path`] but honours `O_NOFOLLOW` in `flags`:
+/// when set, the leaf component is preserved as-is so the daemon sees the
+/// symlink path itself and can return `ELOOP`. Without this, the shim's
+/// canonicalisation step would silently follow the leaf symlink and the
+/// daemon would receive (and successfully open) the target — making
+/// `open(O_RDONLY|O_NOFOLLOW)` on a symlink succeed when POSIX requires
+/// `ELOOP`.
+fn resolve_fd_open_path_with_flags(
+    dirfd: RawFd,
+    path: &CStr,
+    operation: &str,
+    flags: c_int,
+) -> Result<(PathBuf, CString), c_int> {
+    let resolved_path = if (flags & libc::O_NOFOLLOW) != 0 {
+        resolve_at_path_nofollow_leaf(dirfd, path)
+    } else {
+        resolve_at_path(dirfd, path)
+    };
     let resolved_cpath =
         CString::new(resolved_path.to_string_lossy().into_owned()).map_err(|_| {
             log_message(&format!(
@@ -3135,7 +3193,7 @@ mod interpose {
         ));
 
         let (resolved_path, resolved_cpath) =
-            match resolve_fd_open_path(libc::AT_FDCWD, c_path, "open") {
+            match resolve_fd_open_path_with_flags(libc::AT_FDCWD, c_path, "open", flags) {
                 Ok(resolved) => resolved,
                 Err(errno) => {
                     unsafe { set_errno(errno) };
@@ -3275,9 +3333,10 @@ mod interpose {
 
             log_message(&format!("interposing openat({}, {}, {:#x}, {:#o})", dirfd, c_path.to_string_lossy(), flags, mode));
 
-            // Resolve the path using dirfd
+            // Resolve the path using dirfd; honour O_NOFOLLOW so symlinks
+            // at the leaf reach the daemon unchanged.
             let (resolved_path, resolved_cpath) =
-                match resolve_fd_open_path(dirfd, c_path, "openat") {
+                match resolve_fd_open_path_with_flags(dirfd, c_path, "openat", flags) {
                     Ok(resolved) => resolved,
                     Err(errno) => {
                         unsafe { set_errno(errno) };
@@ -3348,7 +3407,7 @@ mod interpose {
             log_message(&format!("interposing openat64({}, {}, {:#x}, {:#o})", dirfd, c_path.to_string_lossy(), flags, mode));
 
             let (resolved_path, resolved_cpath) =
-                match resolve_fd_open_path(dirfd, c_path, "openat64") {
+                match resolve_fd_open_path_with_flags(dirfd, c_path, "openat64", flags) {
                     Ok(resolved) => resolved,
                     Err(errno) => {
                         unsafe { set_errno(errno) };
@@ -3396,7 +3455,7 @@ mod interpose {
             }
 
             let (resolved_path, resolved_cpath) =
-                match resolve_fd_open_path(dirfd, c_path, "__openat_2") {
+                match resolve_fd_open_path_with_flags(dirfd, c_path, "__openat_2", flags) {
                     Ok(resolved) => resolved,
                     Err(errno) => {
                         unsafe { set_errno(errno) };
@@ -3444,7 +3503,7 @@ mod interpose {
             }
 
             let (resolved_path, resolved_cpath) =
-                match resolve_fd_open_path(dirfd, c_path, "__openat64_2") {
+                match resolve_fd_open_path_with_flags(dirfd, c_path, "__openat64_2", flags) {
                     Ok(resolved) => resolved,
                     Err(errno) => {
                         unsafe { set_errno(errno) };
@@ -4904,7 +4963,17 @@ mod interpose {
         times: Option<&[timespec; 2]>,
         flags: c_int,
     ) -> Result<(), String> {
-        let resolved_path = resolve_at_path(dirfd, path);
+        // When `AT_SYMLINK_NOFOLLOW` is set the caller wants to update
+        // the symlink's own times, so resolve only the parent — never
+        // follow a leaf symlink in our path-normalisation step (which
+        // would otherwise send the symlink's target to the daemon and
+        // silently break the nofollow contract).
+        let nofollow = (flags & libc::AT_SYMLINK_NOFOLLOW) != 0;
+        let resolved_path = if nofollow {
+            resolve_at_path_nofollow_leaf(dirfd, path)
+        } else {
+            resolve_at_path(dirfd, path)
+        };
         let path_str = resolved_path.to_string_lossy().into_owned();
         let times_data = times.map(|t| {
             (

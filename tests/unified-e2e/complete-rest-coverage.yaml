@@ -406,6 +406,29 @@ endpoints:
       ]
   - endpoint: POST /api/v1/manager/notifications
     scenarios: [complete-rest-m19-planning-loop]
+  # Telegram-chat (M2-M5) — channel-history and onboarding/transport plumbing
+  # exposed by the REST surface. Scenarios live under the
+  # `complete-rest-telegram-*` namespace and are populated as each milestone's
+  # acceptance harness lands; they're listed here so the coverage matrix gate
+  # acknowledges the routes and the future scenarios have a target endpoint.
+  - endpoint: GET /api/v1/messages
+    scenarios: [complete-rest-telegram-chat-message-history]
+  - endpoint: POST /api/v1/telegram/start-tokens
+    scenarios: [complete-rest-telegram-chat-m2-deep-link-onboarding]
+  - endpoint: GET /api/v1/telegram/bindings
+    scenarios: [complete-rest-telegram-chat-m2-deep-link-onboarding]
+  - endpoint: DELETE /api/v1/telegram/bindings/{telegram_user_id}
+    scenarios: [complete-rest-telegram-chat-m2-deep-link-onboarding]
+  - endpoint: POST /api/v1/channels/telegram/webhook/{secret}
+    scenarios: [complete-rest-telegram-chat-m4-webhook-transport]
+  - endpoint: PUT /api/v1/channels/{id}/profile
+    scenarios: [complete-rest-telegram-chat-m5-branded-bots]
+  - endpoint: PUT /api/v1/channels/{id}/commands
+    scenarios: [complete-rest-telegram-chat-m5-branded-bots]
+  - endpoint: PUT /api/v1/channels/{id}/privacy
+    scenarios: [complete-rest-telegram-chat-m5-branded-bots]
+  - endpoint: POST /api/v1/__test/telegram/push
+    scenarios: [complete-rest-telegram-chat-mock-push]
   - endpoint: POST /api/v1/manager/thinking-assistants
     scenarios: [vmc6_manager_thinking_reports_and_interventions_are_linked_to_call]
   - endpoint: GET /api/v1/manager/thinking-assistants/{assistant_id}

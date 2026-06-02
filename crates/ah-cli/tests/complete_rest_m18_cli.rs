@@ -804,8 +804,21 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
             "cli".into(),
         ],
     )?;
-    assert_eq!(channel["id"], "cli");
+    // M1 multi-tenant channel registry (commit 65bb97be0) issues a fresh
+    // UUID per channel rather than reusing `channel_type` as the row id,
+    // so the spec for `ah manager channels test|delete <CHANNEL_ID>` now
+    // requires capturing the real id from the create response. Assert the
+    // type still reflects the request and that the id round-trips through
+    // the subsequent test/delete calls.
     assert_eq!(channel["channel_type"], "cli");
+    let channel_id = channel["id"]
+        .as_str()
+        .expect("create response should expose the channel id as a string")
+        .to_string();
+    assert!(
+        !channel_id.is_empty(),
+        "create response must include a non-empty channel id: {channel}"
+    );
 
     let channel_test = run_ah_json(
         &ah_home,
@@ -817,7 +830,7 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
             "--remote-server".into(),
             server.base_url.clone(),
             "test".into(),
-            "cli".into(),
+            channel_id.clone(),
         ],
     )?;
     assert_eq!(channel_test["success"], true);
@@ -832,10 +845,10 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
             "--remote-server".into(),
             server.base_url.clone(),
             "delete".into(),
-            "cli".into(),
+            channel_id.clone(),
         ],
     )?;
-    assert_eq!(deleted["removed"], "cli");
+    assert_eq!(deleted["removed"], channel_id);
 
     server.stop().await;
     Ok(())

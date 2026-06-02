@@ -118,9 +118,7 @@ fn snapshot_info_round_trip() {
     );
 
     // The actual RPC — Milestone 3's central acceptance test.
-    let info = client
-        .snapshot_info(&snapshot_id)
-        .expect("snapshot_info RPC failed");
+    let info = client.snapshot_info(&snapshot_id).expect("snapshot_info RPC failed");
     let _ = writeln!(
         io::stdout(),
         "snapshot_info: used_bytes={}, referenced_bytes={}",

@@ -1931,20 +1931,14 @@ impl FsSnapshotProvider for AgentFsProvider {
                         used_bytes: None,
                         referenced_bytes: None,
                         captures_content: true,
-                        notes: Some(format!(
-                            "AgentFS snapshot_info RPC failed: {}",
-                            err
-                        )),
+                        notes: Some(format!("AgentFS snapshot_info RPC failed: {}", err)),
                     }),
                 },
                 Err(err) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
                     used_bytes: None,
                     referenced_bytes: None,
                     captures_content: true,
-                    notes: Some(format!(
-                        "AgentFS control client unavailable: {}",
-                        err
-                    )),
+                    notes: Some(format!("AgentFS control client unavailable: {}", err)),
                 }),
             }
         }
@@ -1956,9 +1950,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                 used_bytes: None,
                 referenced_bytes: None,
                 captures_content: true,
-                notes: Some(
-                    "AgentFS snapshot_info is only wired for unix targets".to_string(),
-                ),
+                notes: Some("AgentFS snapshot_info is only wired for unix targets".to_string()),
             })
         }
     }

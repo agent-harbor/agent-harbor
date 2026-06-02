@@ -992,10 +992,13 @@ fn test_fd_open_write_existing_upper_truncate() {
     };
 
     let core = FsCore::new(config).unwrap();
-    let upper_file = backstore_dir.join("existing.txt");
 
     // Create the file using fd_open with O_CREAT | O_WRONLY
     let host_path = lower_dir.join("existing.txt");
+    // After 0edafadc8 the create branch lands the file on the workspace
+    // path (kernel-visible) rather than the backstore upper path; check
+    // the workspace location for the persisted bytes.
+    let upper_file = host_path.clone();
     let fd = core
         .fd_open(
             1,
@@ -1096,10 +1099,12 @@ fn test_fd_open_write_existing_upper_append() {
     };
 
     let core = FsCore::new(config).unwrap();
-    let upper_file = backstore_dir.join("append_test.txt");
 
     // Create the file using fd_open with O_CREAT | O_WRONLY
     let host_path = lower_dir.join("append_test.txt");
+    // After 0edafadc8 the create branch lands the file on the workspace
+    // path (kernel-visible) rather than the backstore upper path.
+    let upper_file = host_path.clone();
     let fd = core
         .fd_open(
             1,
@@ -1401,15 +1406,16 @@ fn test_fd_open_create_new_file_with_write() {
     assert_eq!(bytes_written as usize, content.len());
     unsafe { libc::close(raw_fd) };
 
-    // Verify file was created in backstore
-    let backstore_file = backstore_dir.join("brand_new.txt");
+    // Verify file was created on the workspace lower_dir (the kernel-visible
+    // pathway selected by the create branch after 0edafadc8).
+    let created_file = host_path.clone();
     assert!(
-        backstore_file.exists(),
-        "New file should be created in backstore"
+        created_file.exists(),
+        "New file should be created on the workspace path"
     );
 
     // Verify content
-    let read_content = std::fs::read(&backstore_file).unwrap();
+    let read_content = std::fs::read(&created_file).unwrap();
     assert_eq!(
         read_content, content,
         "Content should match what was written"
@@ -2175,7 +2181,8 @@ fn test_passthrough_fd_caching_answers_stat() {
     }
     let stat_after = core.lstat(&pid, &file_path).expect("lstat must succeed");
     assert_eq!(
-        stat_after.st_size, payload.len() as u64,
+        stat_after.st_size,
+        payload.len() as u64,
         "lstat through cached fd must report {} bytes, got {}",
         payload.len(),
         stat_after.st_size
@@ -2237,7 +2244,8 @@ fn test_passthrough_fd_does_not_share_offset() {
     // Record the caller's offset BEFORE the daemon does anything.
     let off_before = unsafe { libc::lseek(app_fd as libc::c_int, 0, libc::SEEK_CUR) };
     assert_eq!(
-        off_before, payload.len() as libc::off_t,
+        off_before,
+        payload.len() as libc::off_t,
         "after writing {} bytes the caller's offset should be {}",
         payload.len(),
         payload.len()
@@ -2335,9 +2343,7 @@ fn test_passthrough_fd_evicted_by_drop_branch_with_hook() {
     // close-session hook would see it.
     {
         let nodes = core.nodes().lock().unwrap();
-        let node = nodes
-            .get(&crate::vfs::NodeId(node_id))
-            .expect("created node must exist");
+        let node = nodes.get(&crate::vfs::NodeId(node_id)).expect("created node must exist");
         assert!(
             node.passthrough_fd.is_some(),
             "fd_open create branch should have populated passthrough_fd"

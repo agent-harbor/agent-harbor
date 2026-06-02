@@ -542,11 +542,11 @@ impl FsSnapshotProvider for BtrfsProvider {
         // root — fall back to the privileged daemon, which is how every
         // other btrfs operation in this provider escalates.
         match Self::try_direct_qgroup_show(&snapshot_path) {
-            Ok(Some(usage)) => return Ok(usage),
+            Ok(Some(usage)) => Ok(usage),
             Ok(None) => {
                 // Direct call succeeded but quota is disabled — same answer
                 // regardless of who's asking; no point falling back.
-                return Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                Ok(ah_fs_snapshots_traits::SnapshotUsage {
                     used_bytes: None,
                     referenced_bytes: None,
                     captures_content: true,
@@ -555,7 +555,7 @@ impl FsSnapshotProvider for BtrfsProvider {
                          enable with `btrfs quota enable <mount>`"
                             .to_string(),
                     ),
-                });
+                })
             }
             Err(direct_err) => {
                 // Fall back to the daemon. Daemon failure swallows the
@@ -658,8 +658,7 @@ qgroupid         rfer         excl     max_excl
     /// run on the parent fs. Exercises the graceful-degrade path —
     /// the snapshot_usage caller must NOT crash on this; it returns
     /// `None` + a note.
-    const SAMPLE_STDERR_QUOTA_DISABLED: &str =
-        "ERROR: can't list qgroups: quotas not enabled\n";
+    const SAMPLE_STDERR_QUOTA_DISABLED: &str = "ERROR: can't list qgroups: quotas not enabled\n";
 
     #[test]
     fn parses_multi_row_output_taking_first_qgroup() {

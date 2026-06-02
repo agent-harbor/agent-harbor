@@ -2928,7 +2928,13 @@ impl FsCore {
             let snapshots = self.snapshots.lock().unwrap();
             snapshots
                 .iter()
-                .filter_map(|(id, s)| if *id == snapshot_id { None } else { Some(s.root_id) })
+                .filter_map(|(id, s)| {
+                    if *id == snapshot_id {
+                        None
+                    } else {
+                        Some(s.root_id)
+                    }
+                })
                 .collect()
         };
         let branch_roots: Vec<NodeId> = {
@@ -6094,7 +6100,7 @@ impl FsCore {
                                         Ok(file) => {
                                             opened_on_workspace = true;
                                             file
-                                        },
+                                        }
                                         Err(_workspace_err) => {
                                             // Fall back to backstore upper path.
                                             let upper_path = backstore.root_path().join(
@@ -6182,7 +6188,9 @@ impl FsCore {
                                     // pathway); a backstore-fallback create
                                     // gets no cached fd.
                                     if opened_on_workspace {
-                                        let cached: Option<std::sync::Arc<crate::types::MetadataOnlyFd>> = unsafe {
+                                        let cached: Option<
+                                            std::sync::Arc<crate::types::MetadataOnlyFd>,
+                                        > = unsafe {
                                             let c_path = std::ffi::CString::new(
                                                 path.as_os_str().as_encoded_bytes(),
                                             );
@@ -9553,9 +9561,7 @@ impl FsCore {
         {
             let cached = {
                 let nodes = self.nodes.lock().unwrap();
-                nodes
-                    .get(&node_id)
-                    .and_then(|node| node.passthrough_fd.as_ref().cloned())
+                nodes.get(&node_id).and_then(|node| node.passthrough_fd.as_ref().cloned())
             };
             if let Some(fd) = cached {
                 if let Ok(st) = fd.fstat() {
@@ -9565,11 +9571,11 @@ impl FsCore {
                     // the caller writes through the SCM_RIGHTS twin.
                     #[cfg(target_os = "linux")]
                     {
-                        attrs.times.atime = st.st_atime as i64;
+                        attrs.times.atime = st.st_atime;
                         attrs.times.atime_nsec = st.st_atime_nsec as u32;
-                        attrs.times.mtime = st.st_mtime as i64;
+                        attrs.times.mtime = st.st_mtime;
                         attrs.times.mtime_nsec = st.st_mtime_nsec as u32;
-                        attrs.times.ctime = st.st_ctime as i64;
+                        attrs.times.ctime = st.st_ctime;
                         attrs.times.ctime_nsec = st.st_ctime_nsec as u32;
                     }
                     #[cfg(target_os = "macos")]
@@ -9958,7 +9964,82 @@ impl FsCore {
         } else {
             self.resolve_following_symlinks(pid, path, 0)?
         };
-        self.update_node_times_with_specs(pid, node_id, times)
+        // Snapshot `times` for the on-disk propagation that runs
+        // *after* the VFS update consumed it.
+        #[cfg(unix)]
+        let times_for_disk = times.clone();
+        self.update_node_times_with_specs(pid, node_id, times)?;
+        // Also propagate to the on-disk file when running in interpose
+        // mode against a HostFs backstore — the `lstat`/`stat` paths
+        // overlay times from `MetadataOnlyFd::fstat` (cached fd) or
+        // `lower_fs.stat` (path-walk fallback) for workspace files, and
+        // both of those return the kernel's "real" inode times, not the
+        // upper-VFS values we just set. Without this propagation the
+        // VFS update is silently overwritten on the next stat.
+        //
+        // `utimensat` failures here are non-fatal: a daemon-restart
+        // between create and update, an EACCES against a read-only
+        // workspace, or a path that exists only in the VFS (no disk
+        // mirror) are all acceptable degradations — the VFS-side
+        // update still recorded the intent, and the next time the file
+        // materialises on disk we'll re-sync there.
+        #[cfg(unix)]
+        if self.config.interpose.enabled {
+            self.propagate_times_to_disk(path, times_for_disk, flags);
+        }
+        Ok(())
+    }
+
+    /// Apply `times` to the on-disk file at `host_path` via
+    /// `libc::utimensat(AT_FDCWD, …)`. Honours `AT_SYMLINK_NOFOLLOW` by
+    /// passing the flag through to the kernel. Best-effort: errors are
+    /// swallowed, see the call site in `utimensat` for the rationale.
+    #[cfg(unix)]
+    fn propagate_times_to_disk(
+        &self,
+        host_path: &Path,
+        times: Option<(TimespecData, TimespecData)>,
+        flags: u32,
+    ) {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(host_path.as_os_str().as_bytes()) else {
+            return;
+        };
+        // Either `Some((atime, mtime))` from the caller, or `None`
+        // meaning UTIME_NOW for both (POSIX). Convert `TimespecData`
+        // (the daemon-wire format) into kernel `timespec` slots,
+        // preserving `UTIME_NOW`/`UTIME_OMIT` sentinels (the daemon
+        // already encodes them in `tv_nsec`).
+        let ts: [libc::timespec; 2] = match times {
+            Some((at, mt)) => [
+                libc::timespec {
+                    tv_sec: at.tv_sec as libc::time_t,
+                    tv_nsec: at.tv_nsec as i64,
+                },
+                libc::timespec {
+                    tv_sec: mt.tv_sec as libc::time_t,
+                    tv_nsec: mt.tv_nsec as i64,
+                },
+            ],
+            None => [
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_NOW,
+                },
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_NOW,
+                },
+            ],
+        };
+        let kernel_flags = if (flags & crate::platform::AT_SYMLINK_NOFOLLOW) != 0 {
+            libc::AT_SYMLINK_NOFOLLOW
+        } else {
+            0
+        };
+        unsafe {
+            libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), ts.as_ptr(), kernel_flags);
+        }
     }
 
     /// Truncate file by path (truncate syscall).
@@ -10371,6 +10452,14 @@ impl FsCore {
             node.times.ctime = now.0;
             node.times.ctime_nsec = now.1;
         }
+
+        // On-disk propagation for interpose-mode workspace files is
+        // handled by the public `utimensat()` entry point, which has
+        // the host path. Path-less callers (`futimes` via handle id)
+        // are pure VFS today; that's acceptable since the cached fd's
+        // `fstat` then reflects writes the SCM_RIGHTS twin made (size
+        // changes), not future VFS time updates — and writes touching
+        // the file regenerate `ctime`/`mtime` on disk anyway.
 
         Ok(())
     }

@@ -764,6 +764,26 @@ impl MetadataOnlyFd {
         Ok(())
     }
 
+    /// `futimens(2)` on the cached fd.
+    ///
+    /// `times[0]` is the access time, `times[1]` is the modification
+    /// time.  Pass `UTIME_NOW` / `UTIME_OMIT` in `tv_nsec` to request
+    /// "now" / "leave unchanged" respectively (POSIX semantics).
+    ///
+    /// Used by `utimensat`/`futimes` to keep the on-disk inode times
+    /// in sync with the upper VFS node times whenever a workspace
+    /// passthrough file has a cached fd.  Without this, `stat` via
+    /// `MetadataOnlyFd::fstat` would keep returning the kernel's
+    /// "real" times even after a successful `utimensat` because the
+    /// VFS-only update never propagated to disk.
+    pub fn futimens(&self, times: &[libc::timespec; 2]) -> std::io::Result<()> {
+        let rc = unsafe { libc::futimens(self.fd, times.as_ptr()) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Extract the raw fd for `SCM_RIGHTS` shipping.
     ///
     /// **This is the only way out of `MetadataOnlyFd`.**  The

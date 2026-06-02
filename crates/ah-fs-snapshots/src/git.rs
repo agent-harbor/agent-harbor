@@ -1158,8 +1158,15 @@ mod tests {
     /// Verifies that non-git paths report zero capability score.
     #[test]
     fn test_git_capabilities_on_non_git_path() {
+        // Use an isolated tempdir rather than `/tmp` itself: a stray test
+        // can leave a `/tmp/.git` directory behind, and `git rev-parse
+        // --git-dir -C /tmp` happily reports success against it. The
+        // contract under test is "if there is no .git in or above this
+        // path, capabilities.score is 0" — that needs a guaranteed-clean
+        // directory.
+        let temp_dir = tempfile::TempDir::new().expect("create tempdir");
         let provider = GitProvider::new();
-        let capabilities = provider.detect_capabilities(Path::new("/tmp"));
+        let capabilities = provider.detect_capabilities(temp_dir.path());
 
         // On a non-git path, should have low score
         assert_eq!(capabilities.kind, SnapshotProviderKind::Git);
@@ -1293,8 +1300,11 @@ mod tests {
     /// Verifies that detect_repo_state returns "unknown" for non-git paths.
     #[test]
     fn test_detect_repo_state_non_git_dir() {
+        // Isolated tempdir, not `/tmp`: see comment in
+        // test_git_capabilities_on_non_git_path.
+        let temp_dir = tempfile::TempDir::new().expect("create tempdir");
         let provider = GitProvider::new();
-        let state = provider.detect_repo_state(Path::new("/tmp"));
+        let state = provider.detect_repo_state(temp_dir.path());
         assert_eq!(state, "unknown");
     }
 
@@ -1302,8 +1312,11 @@ mod tests {
     /// (score 0) and populated metadata for viable paths.
     #[test]
     fn test_detect_capabilities_metadata_for_non_git_path() {
+        // Isolated tempdir, not `/tmp`: see comment in
+        // test_git_capabilities_on_non_git_path.
+        let temp_dir = tempfile::TempDir::new().expect("create tempdir");
         let provider = GitProvider::new();
-        let capabilities = provider.detect_capabilities(Path::new("/tmp"));
+        let capabilities = provider.detect_capabilities(temp_dir.path());
 
         // Non-git path should have score 0 and empty metadata
         assert_eq!(capabilities.score, 0);

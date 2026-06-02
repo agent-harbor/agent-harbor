@@ -352,7 +352,10 @@ fn string_error_to_errno(msg: &str) -> u32 {
         || msg.contains("Directory not empty")
     {
         libc::ENOTEMPTY as u32
-    } else if msg.contains("TooManySymlinks") || msg.contains("too many levels of symbolic links") {
+    } else if msg.contains("TooManySymlinks")
+        || msg.contains("too many levels of symbolic links")
+        || msg.contains("Too many levels of symbolic links")
+    {
         libc::ELOOP as u32
     } else if msg.contains("InvalidArgument") || msg.contains("Invalid argument") {
         libc::EINVAL as u32
@@ -426,7 +429,10 @@ fn string_error_to_errno_portable(msg: &str) -> u32 {
         || msg.contains("Directory not empty")
     {
         ENOTEMPTY
-    } else if msg.contains("TooManySymlinks") || msg.contains("too many levels of symbolic links") {
+    } else if msg.contains("TooManySymlinks")
+        || msg.contains("too many levels of symbolic links")
+        || msg.contains("Too many levels of symbolic links")
+    {
         ELOOP
     } else if msg.contains("InvalidArgument") || msg.contains("Invalid argument") {
         EINVAL
@@ -2426,10 +2432,7 @@ impl AgentFsDaemon {
     /// Returns an error string if the snapshot id is unknown.  The
     /// `ah-fs-snapshots::AgentFsProvider::snapshot_usage` for FUSE
     /// sessions reflects errors through `SnapshotUsage::notes`.
-    pub fn handle_snapshot_info(
-        &self,
-        snapshot_id: SnapshotId,
-    ) -> Result<(u64, u64), String> {
+    pub fn handle_snapshot_info(&self, snapshot_id: SnapshotId) -> Result<(u64, u64), String> {
         let info = self
             .core
             .lock()

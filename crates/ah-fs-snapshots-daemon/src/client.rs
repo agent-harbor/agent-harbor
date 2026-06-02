@@ -397,10 +397,7 @@ impl DaemonClient {
     ///   graceful-degrade shape.
     /// - `Err(_)` for other failures (btrfs not on PATH, parser shape
     ///   mismatch, daemon transport error).
-    pub fn qgroup_show_btrfs(
-        &self,
-        path: &str,
-    ) -> Result<Option<(u64, u64)>, DaemonError> {
+    pub fn qgroup_show_btrfs(&self, path: &str) -> Result<Option<(u64, u64)>, DaemonError> {
         // Stable marker the daemon emits when qgroups aren't enabled. Kept
         // in lockstep with `operations::BTRFS_QGROUP_DISABLED_MARKER` —
         // when changing either, change both.
@@ -435,10 +432,7 @@ impl DaemonClient {
     ///
     /// Added 2026-06-02 (Issue 3 of bench-followup-bugs) — same shape
     /// as `qgroup_show_btrfs`.
-    pub fn zfs_list_snapshot(
-        &self,
-        snapshot_id: &str,
-    ) -> Result<(u64, u64), DaemonError> {
+    pub fn zfs_list_snapshot(&self, snapshot_id: &str) -> Result<(u64, u64), DaemonError> {
         let response = self.send_request(Request::zfs_list_snapshot(snapshot_id.to_string()))?;
         match response {
             Response::ZfsSnapshotUsage((used, referenced)) => Ok((used, referenced)),

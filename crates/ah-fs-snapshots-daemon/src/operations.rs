@@ -593,7 +593,7 @@ pub async fn handle_zfs_list_snapshot(snapshot_id: String) -> Response {
     match output {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let mut fields = stdout.trim().split_whitespace();
+            let mut fields = stdout.split_whitespace();
             let used = fields.next().and_then(|s| s.parse::<u64>().ok());
             let referenced = fields.next().and_then(|s| s.parse::<u64>().ok());
             match (used, referenced) {
@@ -704,57 +704,6 @@ pub fn parse_qgroup_show_output(stdout: &str) -> Option<(u64, u64)> {
     None
 }
 
-#[cfg(test)]
-mod qgroup_parse_tests {
-    use super::{BTRFS_QGROUP_DISABLED_MARKER, parse_qgroup_show_output};
-
-    #[test]
-    fn parses_typical_filtered_output() {
-        // `-f` filters to a single row, but the header is always present.
-        let stdout = "\
-qgroupid         rfer         excl     max_excl
---------         ----         ----     --------
-0/256         4096000      1024000         none
-";
-        let (excl, rfer) = parse_qgroup_show_output(stdout).expect("parses");
-        assert_eq!(excl, 1024000);
-        assert_eq!(rfer, 4096000);
-    }
-
-    #[test]
-    fn parses_multi_row_output_taking_first_qgroup() {
-        // Without `-f`, `qgroup show` lists multiple rows; we use the first.
-        let stdout = "\
-qgroupid         rfer         excl     max_excl
---------         ----         ----     --------
-0/5             16384        16384         none
-0/256         9216000      2048000         none
-0/257         9216000          8192        none
-";
-        let (excl, rfer) = parse_qgroup_show_output(stdout).expect("parses");
-        // First data row is 0/5 (the top-level subvol qgroup).
-        assert_eq!(excl, 16384);
-        assert_eq!(rfer, 16384);
-    }
-
-    #[test]
-    fn returns_none_for_garbage() {
-        assert!(parse_qgroup_show_output("not a real qgroup table\n").is_none());
-        assert!(parse_qgroup_show_output("").is_none());
-        // Header only, no rows.
-        let header_only = "qgroupid rfer excl max_excl\n-------- ---- ---- --------\n";
-        assert!(parse_qgroup_show_output(header_only).is_none());
-    }
-
-    #[test]
-    fn quota_disabled_marker_is_stable() {
-        // Smoke-test that the marker constant is non-empty and stable so
-        // the client-side detection won't silently break if it changes.
-        assert!(!BTRFS_QGROUP_DISABLED_MARKER.is_empty());
-        assert_eq!(BTRFS_QGROUP_DISABLED_MARKER, "btrfs_qgroup_disabled");
-    }
-}
-
 fn running_as_root() -> bool {
     unsafe { geteuid() == 0 }
 }
@@ -849,4 +798,55 @@ pub async fn zfs_snapshot_exists(snapshot: &str) -> bool {
 pub async fn btrfs_subvolume_exists(path: &str) -> bool {
     // Check if path exists and is a btrfs subvolume
     run_privileged_command("btrfs", &["subvolume", "show", path]).await.is_ok()
+}
+
+#[cfg(test)]
+mod qgroup_parse_tests {
+    use super::{BTRFS_QGROUP_DISABLED_MARKER, parse_qgroup_show_output};
+
+    #[test]
+    fn parses_typical_filtered_output() {
+        // `-f` filters to a single row, but the header is always present.
+        let stdout = "\
+qgroupid         rfer         excl     max_excl
+--------         ----         ----     --------
+0/256         4096000      1024000         none
+";
+        let (excl, rfer) = parse_qgroup_show_output(stdout).expect("parses");
+        assert_eq!(excl, 1024000);
+        assert_eq!(rfer, 4096000);
+    }
+
+    #[test]
+    fn parses_multi_row_output_taking_first_qgroup() {
+        // Without `-f`, `qgroup show` lists multiple rows; we use the first.
+        let stdout = "\
+qgroupid         rfer         excl     max_excl
+--------         ----         ----     --------
+0/5             16384        16384         none
+0/256         9216000      2048000         none
+0/257         9216000          8192        none
+";
+        let (excl, rfer) = parse_qgroup_show_output(stdout).expect("parses");
+        // First data row is 0/5 (the top-level subvol qgroup).
+        assert_eq!(excl, 16384);
+        assert_eq!(rfer, 16384);
+    }
+
+    #[test]
+    fn returns_none_for_garbage() {
+        assert!(parse_qgroup_show_output("not a real qgroup table\n").is_none());
+        assert!(parse_qgroup_show_output("").is_none());
+        // Header only, no rows.
+        let header_only = "qgroupid rfer excl max_excl\n-------- ---- ---- --------\n";
+        assert!(parse_qgroup_show_output(header_only).is_none());
+    }
+
+    #[test]
+    fn quota_disabled_marker_is_stable() {
+        // Smoke-test that the marker constant is non-empty and stable so
+        // the client-side detection won't silently break if it changes.
+        assert!(!BTRFS_QGROUP_DISABLED_MARKER.is_empty());
+        assert_eq!(BTRFS_QGROUP_DISABLED_MARKER, "btrfs_qgroup_disabled");
+    }
 }

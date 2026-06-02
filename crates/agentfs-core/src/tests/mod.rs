@@ -659,7 +659,7 @@ fn test_snapshot_info_single_file() {
     // the file's ContentId.
     core.drop_branch_with_hook(branch_id, |_node_id: u64| {
         /* no-op: this test exercises the refcount-collapse path,
-           not the per-node hook. */
+        not the per-node hook. */
     })
     .expect("drop_branch_with_hook failed");
 
@@ -706,12 +706,8 @@ fn test_snapshot_info_shared_content_not_counted_as_used() {
     core.write(&pid, h, 0, &data).expect("write 1024 bytes");
     core.close(&pid, h).expect("close");
 
-    let snap_a = core
-        .snapshot_create(Some("snapshot-A"))
-        .expect("snapshot_create A failed");
-    let snap_b = core
-        .snapshot_create(Some("snapshot-B"))
-        .expect("snapshot_create B failed");
+    let snap_a = core.snapshot_create(Some("snapshot-A")).expect("snapshot_create A failed");
+    let snap_b = core.snapshot_create(Some("snapshot-B")).expect("snapshot_create B failed");
 
     let info_b = core.snapshot_info(snap_b).expect("snapshot_info B failed");
     // Both snapshots reach the same ContentId (no CoW writes
