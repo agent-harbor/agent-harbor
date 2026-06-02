@@ -27,6 +27,7 @@ members = [
   "crates/agentfs-fuse-stress",
   "crates/agentfs-interpose-shim",
   "crates/agentfs-interpose-shim32-detect",
+  "crates/agentfs-microbench",
   "crates/agentfs-proto",
   "crates/agentfs-test-helper",
   "crates/agentfs-winfsp-host",

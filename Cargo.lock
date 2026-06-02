@@ -604,6 +604,16 @@ name = "agentfs-interpose-shim32-detect"
 version = "0.2.0"
 
 [[package]]
+name = "agentfs-microbench"
+version = "0.2.0"
+dependencies = [
+ "agentfs-core",
+ "anyhow",
+ "clap",
+ "tempfile",
+]
+
+[[package]]
 name = "agentfs-proto"
 version = "0.2.0"
 dependencies = [
