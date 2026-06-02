@@ -792,6 +792,23 @@ impl Server {
                 "/channels/telegram/webhook/:secret",
                 post(handlers::telegram_webhook::handle_webhook),
             )
+            // M5: branded-bot admin endpoints — profile / commands /
+            // privacy.  Each wraps a Bot API admin call against the
+            // row's RealTelegramApiClient.  Tenant-scoped: the row
+            // must belong to the caller's tenant and have a non-
+            // platform purpose.
+            .route(
+                "/channels/:id/profile",
+                put(handlers::telegram_branded::put_channel_profile),
+            )
+            .route(
+                "/channels/:id/commands",
+                put(handlers::telegram_branded::put_channel_commands),
+            )
+            .route(
+                "/channels/:id/privacy",
+                put(handlers::telegram_branded::put_channel_privacy),
+            )
             // Telegram deep-link onboarding (M2)
             .route(
                 "/telegram/start-tokens",
@@ -1235,7 +1252,13 @@ async fn start_bot_supervisor_from_state(
         }),
     };
 
-    let platform_hooks = state.platform_telegram_client.as_ref().map(|_| PlatformBotHooks {
+    // M2 + M5: build the deep-link onboarding hooks unconditionally so
+    // both platform-bot workers (M2) and branded-bot workers (M5) get
+    // their `/start <token>` handler wired up.  The binding store +
+    // start-token signer + jti seen-set are tenant-agnostic primitives
+    // owned by `AppState`; per-row scoping happens via the dispatcher's
+    // `with_bot_channel_id` configuration done inside the supervisor.
+    let platform_hooks = Some(PlatformBotHooks {
         bindings: state.telegram_bindings.clone(),
         start_token_signer: state.start_token_signer.clone(),
         start_token_seen: state.start_token_seen.clone()

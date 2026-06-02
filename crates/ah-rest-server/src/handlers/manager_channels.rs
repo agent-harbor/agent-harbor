@@ -300,6 +300,30 @@ pub async fn create_channel(
         ));
     }
     let params = create_params_from_request(request);
+
+    // M5: enforce the per-tenant branded-bot quota.  A branded bot is a
+    // `telegram` row whose `purpose != "platform"`.  Platform bots
+    // (purpose = "platform") are operator-provisioned and excluded
+    // from the cap.
+    let is_branded_telegram =
+        params.channel_type == "telegram" && params.purpose.as_deref() != Some("platform");
+    if is_branded_telegram {
+        let cap = state.config.max_branded_bots_per_tenant;
+        let current = state
+            .channel_store
+            .count_branded_bots_for_tenant(&tenant_ctx)
+            .await
+            .map_err(|e| map_store_error(None, e))?;
+        if current >= cap {
+            return Err(ServerError::TooManyRequests(format!(
+                "branded-bot quota exhausted: tenant already has {current} branded \
+                 telegram bots (cap is {cap}). Delete an existing bot before \
+                 adding another, or ask an operator to raise \
+                 ServerConfig::max_branded_bots_per_tenant."
+            )));
+        }
+    }
+
     let created = state
         .channel_store
         .create(&tenant_ctx, &params)

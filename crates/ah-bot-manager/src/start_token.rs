@@ -30,8 +30,9 @@ use std::sync::Mutex;
 
 /// Claims encoded into the start-token JWT.
 ///
-/// All fields are required.  `scope` is reserved for future fine-grained
-/// authorization (e.g. read-only bots); M2 always issues `"telegram-bind"`.
+/// All fields are required except [`Self::bot_channel_id`].  `scope` is
+/// reserved for future fine-grained authorization (e.g. read-only bots);
+/// M2 always issues `"telegram-bind"`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StartTokenClaims {
     /// UUID of the tenant the binding will be created under.
@@ -48,6 +49,17 @@ pub struct StartTokenClaims {
     /// Single-use token id (UUID).  Verified against a seen-set on each
     /// consumption to defeat replays.
     pub jti: String,
+    /// M5: when `Some`, the start-token is scoped to a specific
+    /// branded-bot `channels` row.  The dispatcher's `/start` handler
+    /// asserts the inbound row matches before binding.  `None` denotes
+    /// the platform bot (which is tenant-agnostic and accepts tokens
+    /// from any tenant).
+    ///
+    /// Optional on deserialization for forward compatibility with M2
+    /// tokens that pre-date this field — they decode as `None` and
+    /// route through the platform-bot path as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_channel_id: Option<String>,
 }
 
 /// Errors returned by [`StartTokenSigner`] operations.
@@ -284,6 +296,7 @@ mod tests {
             exp: now + exp_offset_secs,
             iat: now,
             jti: fresh_jti(),
+            bot_channel_id: None,
         }
     }
 

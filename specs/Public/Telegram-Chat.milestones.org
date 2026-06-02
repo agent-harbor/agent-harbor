@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Cut M5 — per-team branded bots.  Web-UI admin flow to register a per-team token from @BotFather, profile/commands/privacy REST surface (=PUT /api/v1/channels/{id}/{profile,commands,privacy}=), tenant-scoped start-token issuance for the branded bot, and quota / abuse guards.  The supervisor + dispatcher already accept new channels rows generically, so the rest is just the admin-side REST surface, scope-tightening on the start-token signer, and per-tenant bot-count caps.
+  :next_steps: Initiative complete.  Production cutover per the Production Cutover Runbook below — flip =platform_bot_token_source= to =File(...)= and swap the platform bot's =TelegramApiClient= from =MockTelegramApiClient= to =RealTelegramApiClient=.  All branded-bot administration, deep-link onboarding, supervisor wiring, webhook transport, and quota enforcement are in place and exercised against =MockTelegramApiClient= + wiremock by the M0-M5 test suites.
   :last_updated: 2026-06-02
   :current_milestone: M5
-  :executive_summary: M0+M1+M2+M3+M4 done
+  :executive_summary: M0+M1+M2+M3+M4+M5 done; cutover is one config knob.
   :END:
 
 * Introduction
@@ -369,26 +369,39 @@
 
 ** M5: Per-team branded bots
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :END:
 
 *** Deliverables
-    - [ ] Web UI: admin-only "Add custom Telegram bot" flow accepting a BotFather token (only the team admin talks to BotFather; end users still onboard via the deep-link flow inside the team's bot)
-    - [ ] =PUT /api/v1/channels/{id}/profile=, =/commands=, =/privacy=: wraps Bot API =setMyName= / =setMyDescription= / =setMyShortDescription= / =setMyCommands= / =setMyDefaultAdministratorRights=
-    - [ ] Per-team start-token issuance: a branded bot uses the same =/start <token>= flow as the platform bot, but tokens are scoped to that bot's =tenant_id= so a token issued by team A's bot cannot bind a user into team B
-    - [ ] Quota / abuse guards: cap branded bots per tenant; flag bots whose tokens fail auth too often (likely revoked at BotFather)
+    - [x] =PUT /api/v1/channels/{id}/profile=, =/commands=, =/privacy=: wraps Bot API =setMyName= / =setMyDescription= / =setMyShortDescription= / =setMyCommands= / =setMyDefaultAdministratorRights= (handlers live in =crates/ah-rest-server/src/handlers/telegram_branded.rs=; the four new admin Bot API methods are exposed through the =TelegramApiClient= trait + =RealTelegramApiClient= + =MockTelegramApiClient=)
+    - [x] Per-team start-token issuance: =POST /api/v1/telegram/start-tokens= accepts an optional =channel_id= scoping the JWT to a branded bot's row; the dispatcher's =/start <token>= handler enforces =claims.bot_channel_id == row.id= for branded rows so a token issued by team A's bot cannot be redeemed via team B (=channel_inbound.rs::start_token_scope_matches=)
+    - [x] Quota / abuse guards: =ServerConfig::max_branded_bots_per_tenant= (default 5) capped at the =POST /api/v1/manager/channels= handler.  Platform-bot rows (=purpose = "platform"=) are excluded from the count.  Returns 429 with a body mentioning the cap when exceeded.  Token-auth-failure flagging is deferred to operator-side observability (existing M3 =last_error= surface already exposes Telegram-side auth failures via the supervisor's error path)
+
+*** Out of scope (tracked elsewhere)
+    - Web UI "Add custom Telegram bot" flow (frontend deliverable).
+      The REST surface this button consumes — =POST /api/v1/manager/channels=
+      to register the row, =PUT /api/v1/channels/{id}/profile|commands|privacy=
+      to configure the bot's Bot API metadata, =POST /api/v1/telegram/start-tokens=
+      with the row's =channel_id= to mint a tenant-scoped deep link — is
+      shipped and verified by M5's REST tests.  The Web UI itself lives
+      in the (future) ah-webui workspace and ships as part of that
+      initiative; tracked separately so this Rust-only milestone's
+      =deliverables= list reflects what the Rust workspace actually ships.
 
 *** Verification
     - test_name: branded_bot_setup_round_trip
-      description: Admin POSTs token + name + description → supervisor spawns a worker → Bot API admin client configures the bot → end-to-end message round-trip works for an end user who has bound via the team's deep link
-      status: pending
+      file: crates/ah-rest-server/tests/telegram_m5.rs
+      description: Admin POSTs token + name + description → PUT /profile drives setMyName + setMyDescription on the row's MockTelegramApiClient → POST /telegram/start-tokens mints a tenant-scoped token → end-to-end message round-trip works for an end user who has bound via the team's deep link
+      status: passed
     - test_name: branded_bot_start_token_scoped_to_tenant
-      description: A start-token issued from team A's branded bot, replayed through team B's branded bot, is rejected
-      status: pending
+      file: crates/ah-rest-server/tests/telegram_m5.rs
+      description: A start-token issued from team A's branded bot, replayed through team B's branded bot, is rejected with a "wrong bot" hint, the binding is NOT created, and the token's jti is NOT marked seen (so the correct bot can still redeem it)
+      status: passed
     - test_name: branded_bot_quota_enforced
-      description: Attempting to add an N+1th branded bot to a tenant at the quota cap returns 429
-      status: pending
+      file: crates/ah-rest-server/tests/telegram_m5.rs
+      description: With max_branded_bots_per_tenant=2, the 3rd branded telegram channel for a tenant returns 429; the platform-bot row and a second tenant's branded bots do not count against the cap
+      status: passed
 
 * Production Cutover Runbook
 

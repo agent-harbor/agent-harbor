@@ -112,6 +112,52 @@ pub struct WebhookInfo {
     pub pending_update_count: i64,
 }
 
+/// Bot administrator rights as accepted by `setMyDefaultAdministratorRights`.
+///
+/// Boolean flags are passed through to the Bot API verbatim.  M5 uses
+/// this as the body of `PUT /api/v1/channels/{id}/privacy` so team
+/// admins can configure the default admin rights their branded bot
+/// requests when added to groups / channels.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatAdministratorRights {
+    /// Whether the bot can be hidden from the list of admins.
+    #[serde(default)]
+    pub is_anonymous: bool,
+    /// Access to the chat event log, get chat boost list, ignore slow mode.
+    #[serde(default)]
+    pub can_manage_chat: bool,
+    /// Delete messages of other users.
+    #[serde(default)]
+    pub can_delete_messages: bool,
+    /// Manage video chats.
+    #[serde(default)]
+    pub can_manage_video_chats: bool,
+    /// Restrict, ban or unban chat members.
+    #[serde(default)]
+    pub can_restrict_members: bool,
+    /// Add new administrators.
+    #[serde(default)]
+    pub can_promote_members: bool,
+    /// Change chat title, photo and other settings.
+    #[serde(default)]
+    pub can_change_info: bool,
+    /// Invite new users to the chat.
+    #[serde(default)]
+    pub can_invite_users: bool,
+    /// Post messages in channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_post_messages: Option<bool>,
+    /// Edit messages of other users.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_edit_messages: Option<bool>,
+    /// Pin messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_pin_messages: Option<bool>,
+    /// Manage topics in supergroups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_manage_topics: Option<bool>,
+}
+
 /// Errors returned by Bot API operations.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum TelegramApiError {
@@ -192,6 +238,28 @@ pub trait TelegramApiClient: Send + Sync {
     /// `getWebhookInfo` — useful for the supervisor to diagnose
     /// transport-related drift.
     async fn get_webhook_info(&self) -> Result<WebhookInfo, TelegramApiError>;
+
+    /// M5: `setMyName` — change the bot's display name shown in the
+    /// Telegram UI.  Used by the branded-bot profile REST surface.
+    async fn set_my_name(&self, name: &str) -> Result<(), TelegramApiError>;
+
+    /// M5: `setMyDescription` — change the long bot description shown
+    /// in the "What can this bot do?" section.
+    async fn set_my_description(&self, description: &str) -> Result<(), TelegramApiError>;
+
+    /// M5: `setMyShortDescription` — change the short bot description
+    /// shown on the bot's profile card.
+    async fn set_my_short_description(
+        &self,
+        short_description: &str,
+    ) -> Result<(), TelegramApiError>;
+
+    /// M5: `setMyDefaultAdministratorRights` — change the default admin
+    /// rights the bot requests when added to a group or channel.
+    async fn set_my_default_administrator_rights(
+        &self,
+        rights: &ChatAdministratorRights,
+    ) -> Result<(), TelegramApiError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +410,60 @@ impl TelegramApiClient for RealTelegramApiClient {
         let resp = self.client.get(&endpoint).send().await?;
         Self::decode_response::<WebhookInfo>(resp).await
     }
+
+    async fn set_my_name(&self, name: &str) -> Result<(), TelegramApiError> {
+        let endpoint = self.endpoint("setMyName");
+        let resp = self
+            .client
+            .post(&endpoint)
+            .json(&serde_json::json!({ "name": name }))
+            .send()
+            .await?;
+        let _: serde_json::Value = Self::decode_response(resp).await?;
+        Ok(())
+    }
+
+    async fn set_my_description(&self, description: &str) -> Result<(), TelegramApiError> {
+        let endpoint = self.endpoint("setMyDescription");
+        let resp = self
+            .client
+            .post(&endpoint)
+            .json(&serde_json::json!({ "description": description }))
+            .send()
+            .await?;
+        let _: serde_json::Value = Self::decode_response(resp).await?;
+        Ok(())
+    }
+
+    async fn set_my_short_description(
+        &self,
+        short_description: &str,
+    ) -> Result<(), TelegramApiError> {
+        let endpoint = self.endpoint("setMyShortDescription");
+        let resp = self
+            .client
+            .post(&endpoint)
+            .json(&serde_json::json!({ "short_description": short_description }))
+            .send()
+            .await?;
+        let _: serde_json::Value = Self::decode_response(resp).await?;
+        Ok(())
+    }
+
+    async fn set_my_default_administrator_rights(
+        &self,
+        rights: &ChatAdministratorRights,
+    ) -> Result<(), TelegramApiError> {
+        let endpoint = self.endpoint("setMyDefaultAdministratorRights");
+        let resp = self
+            .client
+            .post(&endpoint)
+            .json(&serde_json::json!({ "rights": rights }))
+            .send()
+            .await?;
+        let _: serde_json::Value = Self::decode_response(resp).await?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -375,6 +497,14 @@ struct MockState {
     /// to exercise error paths such as the M3 token-conflict guard
     /// (HTTP 409 → [`TelegramApiError::Conflict`]).
     next_get_updates_errors: Mutex<std::collections::VecDeque<TelegramApiError>>,
+    /// M5: every `set_my_name` payload, captured in order.
+    name_calls: Mutex<Vec<String>>,
+    /// M5: every `set_my_description` payload, captured in order.
+    description_calls: Mutex<Vec<String>>,
+    /// M5: every `set_my_short_description` payload, captured in order.
+    short_description_calls: Mutex<Vec<String>>,
+    /// M5: every `set_my_default_administrator_rights` payload, in order.
+    default_admin_rights_calls: Mutex<Vec<ChatAdministratorRights>>,
 }
 
 impl MockTelegramApiClient {
@@ -425,6 +555,38 @@ impl MockTelegramApiClient {
             .lock()
             .expect("mock errors lock")
             .push_back(err);
+    }
+
+    /// M5: snapshot of every `set_my_name` payload received so far.
+    pub fn name_calls(&self) -> Vec<String> {
+        self.inner.name_calls.lock().expect("mock name calls lock").clone()
+    }
+
+    /// M5: snapshot of every `set_my_description` payload received so far.
+    pub fn description_calls(&self) -> Vec<String> {
+        self.inner
+            .description_calls
+            .lock()
+            .expect("mock description calls lock")
+            .clone()
+    }
+
+    /// M5: snapshot of every `set_my_short_description` payload received so far.
+    pub fn short_description_calls(&self) -> Vec<String> {
+        self.inner
+            .short_description_calls
+            .lock()
+            .expect("mock short description calls lock")
+            .clone()
+    }
+
+    /// M5: snapshot of every `set_my_default_administrator_rights` payload received so far.
+    pub fn default_admin_rights_calls(&self) -> Vec<ChatAdministratorRights> {
+        self.inner
+            .default_admin_rights_calls
+            .lock()
+            .expect("mock default admin rights calls lock")
+            .clone()
     }
 }
 
@@ -517,6 +679,48 @@ impl TelegramApiClient for MockTelegramApiClient {
             url: self.webhook_url().unwrap_or_default(),
             ..Default::default()
         })
+    }
+
+    async fn set_my_name(&self, name: &str) -> Result<(), TelegramApiError> {
+        self.inner
+            .name_calls
+            .lock()
+            .expect("mock name calls lock")
+            .push(name.to_string());
+        Ok(())
+    }
+
+    async fn set_my_description(&self, description: &str) -> Result<(), TelegramApiError> {
+        self.inner
+            .description_calls
+            .lock()
+            .expect("mock description calls lock")
+            .push(description.to_string());
+        Ok(())
+    }
+
+    async fn set_my_short_description(
+        &self,
+        short_description: &str,
+    ) -> Result<(), TelegramApiError> {
+        self.inner
+            .short_description_calls
+            .lock()
+            .expect("mock short description calls lock")
+            .push(short_description.to_string());
+        Ok(())
+    }
+
+    async fn set_my_default_administrator_rights(
+        &self,
+        rights: &ChatAdministratorRights,
+    ) -> Result<(), TelegramApiError> {
+        self.inner
+            .default_admin_rights_calls
+            .lock()
+            .expect("mock default admin rights calls lock")
+            .push(rights.clone());
+        Ok(())
     }
 }
 

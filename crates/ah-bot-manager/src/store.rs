@@ -296,6 +296,17 @@ pub trait ChannelStore: Send + Sync {
         &self,
         secret: &str,
     ) -> Result<Option<SupervisorChannelRow>, ChannelStoreError>;
+
+    /// M5: count the number of branded (non-platform) Telegram channels
+    /// already registered for `tenant`.  Used by
+    /// `POST /api/v1/manager/channels` to enforce the
+    /// `ServerConfig::max_branded_bots_per_tenant` quota.  Platform-bot
+    /// rows (purpose = "platform") and non-telegram rows are excluded
+    /// from the count.
+    async fn count_branded_bots_for_tenant(
+        &self,
+        tenant: &TenantContext,
+    ) -> Result<u32, ChannelStoreError>;
 }
 
 /// A single row returned by [`ChannelStore::list_for_supervisor`].
@@ -829,6 +840,27 @@ impl ChannelStore for DbChannelStore {
             return Err(ChannelStoreError::NotFound(id.to_string()));
         }
         Ok(())
+    }
+
+    async fn count_branded_bots_for_tenant(
+        &self,
+        tenant: &TenantContext,
+    ) -> Result<u32, ChannelStoreError> {
+        // Branded = telegram + NOT(purpose = 'platform').  NULL purpose
+        // (rare; legacy rows that pre-date the column) is treated as
+        // "branded" so it counts toward the cap — fail-closed.
+        let count: (i64,) = sqlx::query_as(
+            r#"
+            SELECT COUNT(*) FROM channels
+            WHERE tenant_id = ?
+              AND channel_type = 'telegram'
+              AND (purpose IS NULL OR purpose != 'platform')
+            "#,
+        )
+        .bind(tenant.tenant_id().as_str())
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(count.0.max(0) as u32)
     }
 
     async fn find_by_webhook_secret(

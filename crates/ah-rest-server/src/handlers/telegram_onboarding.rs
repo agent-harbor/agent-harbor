@@ -35,6 +35,16 @@ pub struct CreateStartTokenRequest {
     /// side at 1 hour to limit replay window.
     #[serde(default)]
     pub ttl_secs: Option<i64>,
+    /// M5: optional branded-bot channels row id the token must be
+    /// consumed against.  When `Some`, the dispatcher rejects the
+    /// token if the inbound `/start` arrives on any other row.  When
+    /// `None`, the token routes through the platform bot (M2 default).
+    ///
+    /// Validation: when set, the row must exist, be owned by the
+    /// caller's tenant, and have a non-platform purpose (i.e. a
+    /// branded bot).  Any of those checks failing returns 400 / 404.
+    #[serde(default)]
+    pub channel_id: Option<String>,
 }
 
 /// Response from `POST /api/v1/telegram/start-tokens`.
@@ -59,15 +69,46 @@ pub async fn create_start_token(
     Extension(tenant): Extension<TenantContext>,
     Json(req): Json<CreateStartTokenRequest>,
 ) -> Result<Json<CreateStartTokenResponse>, ServerError> {
-    let Some(api) = state.platform_telegram_client.clone() else {
-        return Err(ServerError::NotImplemented(
-            "platform Telegram bot is not configured".to_string(),
-        ));
+    // M5: when `channel_id` is set, mint a branded-bot-scoped start
+    // token; otherwise fall through to the M2 platform-bot path.
+    let (api, bot_channel_id) = if let Some(channel_id) = req.channel_id.as_deref() {
+        let masked = state
+            .channel_store
+            .get(&tenant, channel_id)
+            .await
+            .map_err(|e| ServerError::Internal(format!("channel_store.get: {e}")))?
+            .ok_or_else(|| ServerError::NotFound(format!("channel '{channel_id}' not found")))?;
+        if masked.record.channel_type != "telegram" {
+            return Err(ServerError::BadRequest(format!(
+                "channel '{channel_id}' is not a telegram channel"
+            )));
+        }
+        if masked.record.purpose.as_deref() == Some("platform") {
+            return Err(ServerError::BadRequest(
+                "platform-bot channels do not accept tenant-scoped start tokens; \
+                 omit `channel_id` to use the shared platform bot"
+                    .to_string(),
+            ));
+        }
+        // Resolve the API client used to fetch the bot username for
+        // the deep link.  Tests inject a per-row resolver; production
+        // would build a RealTelegramApiClient from the row's token.
+        let row = crate::bot_supervisor::supervisor_row_for_handler(&masked.record, channel_id);
+        let api = resolve_row_api_client(&state, &tenant, &row).await?;
+        (api, Some(channel_id.to_string()))
+    } else {
+        let Some(api) = state.platform_telegram_client.clone() else {
+            return Err(ServerError::NotImplemented(
+                "platform Telegram bot is not configured".to_string(),
+            ));
+        };
+        (api, None)
     };
+
     let bot = api
         .get_me()
         .await
-        .map_err(|e| ServerError::Internal(format!("getMe on platform bot failed: {e}")))?;
+        .map_err(|e| ServerError::Internal(format!("getMe on bot failed: {e}")))?;
 
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
@@ -86,6 +127,7 @@ pub async fn create_start_token(
         exp: now + ttl,
         iat: now,
         jti: ah_bot_manager::fresh_jti(),
+        bot_channel_id,
     };
     let token = state
         .start_token_signer
@@ -98,6 +140,37 @@ pub async fn create_start_token(
         token,
         expires_at: claims.exp,
     }))
+}
+
+/// Resolve the Telegram API client to use for branded-bot administration.
+///
+/// Mirrors the resolution chain used by the supervisor's per-bot worker
+/// and the M4 transport-switch handler: per-row resolver (tests) →
+/// platform-bot client (rare fallback) → real client built from the
+/// row's revealed token (production).
+async fn resolve_row_api_client(
+    state: &AppState,
+    tenant: &TenantContext,
+    row: &ah_bot_manager::SupervisorChannelRow,
+) -> Result<std::sync::Arc<dyn ah_bot_manager::TelegramApiClient>, ServerError> {
+    if let Some(resolver) = state.telegram_api_per_row.as_ref() {
+        return Ok(resolver.resolve(row));
+    }
+    if let Some(api) = state.platform_telegram_client.clone() {
+        return Ok(api);
+    }
+    let token = state
+        .channel_store
+        .reveal_token(tenant, &row.id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("reveal_token: {e}")))?
+        .ok_or_else(|| {
+            ServerError::BadRequest(format!("channel '{}' has no bot token configured", row.id))
+        })?;
+    Ok(
+        std::sync::Arc::new(ah_bot_manager::RealTelegramApiClient::new(token))
+            as std::sync::Arc<dyn ah_bot_manager::TelegramApiClient>,
+    )
 }
 
 /// JSON view of [`TelegramUserBinding`] for REST responses.

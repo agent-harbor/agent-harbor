@@ -33,6 +33,7 @@ pub mod sessions;
 pub mod snapshots;
 pub mod starting_points;
 pub mod tasks;
+pub mod telegram_branded;
 pub mod telegram_onboarding;
 #[cfg(feature = "test-mocks")]
 pub mod telegram_test;

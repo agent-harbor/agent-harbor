@@ -57,6 +57,7 @@ fn claims_now(jti: &str, exp_offset_secs: i64) -> StartTokenClaims {
         exp: now + exp_offset_secs,
         iat: now,
         jti: jti.to_string(),
+        bot_channel_id: None,
     }
 }
 
@@ -449,6 +450,7 @@ async fn shared_bot_end_to_end_onboarding_mock() {
         exp: chrono::Utc::now().timestamp() + 300,
         iat: chrono::Utc::now().timestamp(),
         jti: fresh_jti(),
+        bot_channel_id: None,
     };
     let token = state.start_token_signer.sign(&claims).expect("sign");
 
@@ -573,6 +575,7 @@ async fn shared_bot_end_to_end_onboarding_wiremock() {
         exp: chrono::Utc::now().timestamp() + 300,
         iat: chrono::Utc::now().timestamp(),
         jti: fresh_jti(),
+        bot_channel_id: None,
     };
     let token = signer.sign(&claims).expect("sign");
 

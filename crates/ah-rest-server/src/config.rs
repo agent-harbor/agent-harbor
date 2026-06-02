@@ -200,6 +200,14 @@ pub struct ServerConfig {
     /// to `webhook` (we won't blindly tell Telegram to call a URL we
     /// can't construct).  Trailing slashes are stripped by the helper.
     pub public_base_url: Option<String>,
+
+    /// M5 cap on the number of branded (non-platform) Telegram bots a
+    /// single tenant may register.  Defaults to 5.  The
+    /// `POST /api/v1/manager/channels` handler returns 429 Too Many
+    /// Requests when a tenant attempts to create the N+1th branded
+    /// telegram row.  The platform-bot row (purpose = "platform") does
+    /// not count against the cap.
+    pub max_branded_bots_per_tenant: u32,
 }
 
 impl ServerConfig {
@@ -309,7 +317,21 @@ impl Default for ServerConfig {
             token_encryption_key_path: None,
             platform_bot_token_source: None,
             public_base_url: None,
+            max_branded_bots_per_tenant: DEFAULT_MAX_BRANDED_BOTS_PER_TENANT,
         }
+    }
+}
+
+/// Default value for [`ServerConfig::max_branded_bots_per_tenant`].
+pub const DEFAULT_MAX_BRANDED_BOTS_PER_TENANT: u32 = 5;
+
+impl ServerConfig {
+    /// Builder-style setter for [`Self::max_branded_bots_per_tenant`].
+    /// Tests use this to tune the cap (and assert the 429 boundary
+    /// without registering five branded bots first).
+    pub fn with_max_branded_bots_per_tenant(mut self, cap: u32) -> Self {
+        self.max_branded_bots_per_tenant = cap;
+        self
     }
 }
 

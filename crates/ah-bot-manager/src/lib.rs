@@ -63,6 +63,7 @@ pub use supervisor::{
     DEFAULT_BACKSTOP_INTERVAL, WebhookInboxRegistry, start_with_local_broadcast,
 };
 pub use telegram_api::{
-    BotIdentity, Chat, Message, MockTelegramApiClient, RealTelegramApiClient, SendMessage,
-    TelegramApiClient, TelegramApiError, Update, User, WebhookInfo,
+    BotIdentity, Chat, ChatAdministratorRights, Message, MockTelegramApiClient,
+    RealTelegramApiClient, SendMessage, TelegramApiClient, TelegramApiError, Update, User,
+    WebhookInfo,
 };

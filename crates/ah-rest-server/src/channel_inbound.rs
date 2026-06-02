@@ -311,6 +311,12 @@ pub struct ChannelInboundDispatcher {
     /// M2 platform-bot hooks.  When `None`, the dispatcher falls back to
     /// the M0/M1 chat_id-gated behavior.
     platform_hooks: Option<PlatformBotHooks>,
+    /// M5: when this dispatcher belongs to a branded-bot worker (per
+    /// `BotSupervisor`), the channels row id is recorded here so the
+    /// `/start <token>` handler can require `claims.bot_channel_id ==
+    /// Some(this_row_id)`.  When `None`, the dispatcher accepts any
+    /// token whose `bot_channel_id` is `None` (M2 platform-bot path).
+    bot_channel_id: Option<String>,
 }
 
 impl ChannelInboundDispatcher {
@@ -330,7 +336,17 @@ impl ChannelInboundDispatcher {
             idle_window: SESSION_IDLE_WINDOW,
             purposes: std::collections::HashMap::new(),
             platform_hooks: None,
+            bot_channel_id: None,
         }
+    }
+
+    /// M5: tag this dispatcher with the `channels` row id it serves.
+    /// Used by branded-bot workers so the `/start` handler can enforce
+    /// per-team start-token scoping (a token minted for team A's bot
+    /// cannot be redeemed via team B's bot).
+    pub fn with_bot_channel_id(mut self, channel_id: impl Into<String>) -> Self {
+        self.bot_channel_id = Some(channel_id.into());
+        self
     }
 
     /// Test-only override for the session-idle window.
@@ -521,6 +537,21 @@ impl ChannelInboundDispatcher {
         self.purposes.get(channel_type).map(|s| s == "platform").unwrap_or(false)
     }
 
+    /// M5: enforce per-team start-token scoping.
+    ///
+    /// - When the dispatcher carries no `bot_channel_id` (it's the
+    ///   platform-bot dispatcher), accept only tokens whose
+    ///   `bot_channel_id` claim is `None` (platform-bot tokens).
+    /// - When the dispatcher belongs to a branded-bot row, accept
+    ///   only tokens whose `bot_channel_id` claim equals the row id.
+    fn start_token_scope_matches(&self, claims: &ah_bot_manager::StartTokenClaims) -> bool {
+        match (&self.bot_channel_id, &claims.bot_channel_id) {
+            (None, None) => true,
+            (Some(our_id), Some(claim_id)) => our_id == claim_id,
+            _ => false,
+        }
+    }
+
     /// M2 platform-bot dispatch path.
     async fn handle_platform_inbound(
         &self,
@@ -623,6 +654,47 @@ impl ChannelInboundDispatcher {
         hooks: &PlatformBotHooks,
         _registration: &ChannelRegistration,
     ) -> anyhow::Result<()> {
+        // M5: verify the token's `bot_channel_id` claim matches the
+        // current dispatcher's row id BEFORE consuming.  Mismatched
+        // tokens are not "used" (their `jti` is not marked seen) so a
+        // user who taps the wrong deep link can still redeem the link
+        // through the right bot.
+        //
+        // verify() is non-consuming (no jti mark); consume() is
+        // consuming.  Split the flow so the scope check happens before
+        // consumption.
+        let pre_claims = match hooks.start_token_signer.verify(token) {
+            Ok(c) => c,
+            Err(err) => {
+                let text = match err {
+                    StartTokenError::Invalid(m) if m.to_lowercase().contains("exp") => {
+                        "This onboarding link has expired. Mint a fresh one from the app's Settings → Connect Telegram page.".to_string()
+                    }
+                    StartTokenError::Invalid(m) => {
+                        format!("This onboarding link is invalid: {m}")
+                    }
+                    other => format!("Couldn't activate this link: {other}"),
+                };
+                let reply = HandlerReply {
+                    content: text,
+                    title: None,
+                    urgency: Urgency::Normal,
+                };
+                let store = ChannelMessageStore::new(self.db.pool(), &self.tenant);
+                return self.route_reply(msg, conv, reply, "platform-start-error", &store).await;
+            }
+        };
+        if !self.start_token_scope_matches(&pre_claims) {
+            let reply = HandlerReply {
+                content: "This onboarding link was minted for a different bot. \
+                     Open it through the bot whose Settings → Connect Telegram page produced it."
+                    .to_string(),
+                title: None,
+                urgency: Urgency::Normal,
+            };
+            let store = ChannelMessageStore::new(self.db.pool(), &self.tenant);
+            return self.route_reply(msg, conv, reply, "branded-start-wrong-bot", &store).await;
+        }
         let claims = match hooks.start_token_signer.consume(
             token,
             TELEGRAM_START_TOKEN_SCOPE,
@@ -634,12 +706,11 @@ impl ChannelInboundDispatcher {
                     StartTokenError::Replayed => {
                         "This onboarding link has already been used. Mint a fresh one from the app's Settings → Connect Telegram page.".to_string()
                     }
-                    StartTokenError::Invalid(msg) => {
-                        if msg.to_lowercase().contains("exp") {
-                            "This onboarding link has expired. Mint a fresh one from the app's Settings → Connect Telegram page.".to_string()
-                        } else {
-                            format!("This onboarding link is invalid: {msg}")
-                        }
+                    StartTokenError::Invalid(m) if m.to_lowercase().contains("exp") => {
+                        "This onboarding link has expired. Mint a fresh one from the app's Settings → Connect Telegram page.".to_string()
+                    }
+                    StartTokenError::Invalid(m) => {
+                        format!("This onboarding link is invalid: {m}")
                     }
                     other => format!("Couldn't activate this link: {other}"),
                 };

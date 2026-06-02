@@ -76,6 +76,9 @@ pub enum ServerError {
     #[error("Rate limited")]
     RateLimited,
 
+    #[error("Too many requests: {0}")]
+    TooManyRequests(String),
+
     #[error("Not implemented: {0}")]
     NotImplemented(String),
 
@@ -223,6 +226,13 @@ impl ServerError {
                 title: "Rate Limited".to_string(),
                 status: Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
                 detail: "Too many requests".to_string(),
+                errors: Default::default(),
+            },
+            ServerError::TooManyRequests(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/too-many-requests".to_string(),
+                title: "Too Many Requests".to_string(),
+                status: Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
+                detail: msg.clone(),
                 errors: Default::default(),
             },
             ServerError::NotImplemented(feature) => ProblemDetails {

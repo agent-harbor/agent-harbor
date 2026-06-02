@@ -234,6 +234,26 @@ async fn run_bot_worker(
         if let Some(hooks) = factory.platform_hooks.clone() {
             dispatcher = dispatcher.with_platform_hooks(hooks);
         }
+    } else if row.chat_id.is_none() {
+        // M5: branded bots that operate in deep-link mode use the same
+        // `/start <token>` flow as the platform bot, with tokens
+        // scoped to their tenant via the `bot_channel_id` claim.
+        // Install the platform hooks (the signer + jti seen-set are
+        // tenant-agnostic primitives) and tag the dispatcher with the
+        // row id so the scope check fires.
+        //
+        // Legacy M0/M1 rows that carry a static `chat_id` keep the
+        // chat-id-gated behavior — they predate the deep-link flow and
+        // their on-prem deployments pair the bot with one chat via
+        // operator-side configuration.  Branded bots in the M5 sense
+        // leave `chat_id` NULL at provisioning time and bind users
+        // dynamically through the deep link.
+        if let Some(hooks) = factory.platform_hooks.clone() {
+            dispatcher = dispatcher
+                .with_platform_purpose(row.channel_type.clone())
+                .with_platform_hooks(hooks)
+                .with_bot_channel_id(row.id.clone());
+        }
     }
 
     tracing::info!(
@@ -429,6 +449,37 @@ async fn resolve_api_client(
         }
     }
     Ok(Arc::new(real) as Arc<dyn TelegramApiClient>)
+}
+
+/// Build a [`SupervisorChannelRow`] from a [`ah_bot_manager::ChannelRecord`].
+///
+/// Helper used by REST handlers (M4 transport flip, M5 profile/commands/
+/// privacy, M5 start-token issuance) that already loaded a row via
+/// [`ah_bot_manager::ChannelStore::get`] and need to hand it to the
+/// per-row API client resolver.
+pub fn supervisor_row_for_handler(
+    rec: &ah_bot_manager::ChannelRecord,
+    channel_id: &str,
+) -> SupervisorChannelRow {
+    SupervisorChannelRow {
+        id: channel_id.to_string(),
+        // The per-row resolver indexes by row id, not tenant id.  Leaving
+        // tenant_id empty matches the legacy `supervisor_row_from_record`
+        // helper inside manager_channels.rs (private peer to this fn).
+        tenant_id: String::new(),
+        channel_type: rec.channel_type.clone(),
+        chat_id: rec.chat_id.clone(),
+        purpose: rec.purpose.clone(),
+        status: rec.status.clone(),
+        agent: rec.agent.clone(),
+        workspace_path: rec.workspace_path.clone(),
+        model: rec.model.clone(),
+        config: rec.config.clone(),
+        transport: rec.transport.clone(),
+        webhook_secret: rec.webhook_secret.clone(),
+        webhook_url: rec.webhook_url.clone(),
+        production: rec.production,
+    }
 }
 
 fn build_registration(row: &SupervisorChannelRow) -> ChannelRegistration {
