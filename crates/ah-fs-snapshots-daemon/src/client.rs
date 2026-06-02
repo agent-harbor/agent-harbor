@@ -423,6 +423,34 @@ impl DaemonClient {
         }
     }
 
+    /// Query ZFS snapshot disk usage via the privileged daemon.
+    ///
+    /// Returns `(used, referenced)` byte counts from
+    /// `zfs list -t snapshot <snapshot_id> -H -p -o used,referenced`,
+    /// or `Err(_)` if the snapshot doesn't exist / `zfs list` fails /
+    /// the daemon's dataset restriction blocks the query. Used by
+    /// `ZfsProvider::snapshot_usage` as the in-sandbox fallback for
+    /// when the direct shell-out can't see the dataset due to ZFS
+    /// delegation perms.
+    ///
+    /// Added 2026-06-02 (Issue 3 of bench-followup-bugs) — same shape
+    /// as `qgroup_show_btrfs`.
+    pub fn zfs_list_snapshot(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<(u64, u64), DaemonError> {
+        let response = self.send_request(Request::zfs_list_snapshot(snapshot_id.to_string()))?;
+        match response {
+            Response::ZfsSnapshotUsage((used, referenced)) => Ok((used, referenced)),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to ZFS list snapshot".to_string(),
+            )),
+        }
+    }
+
     pub fn mount_agentfs_fuse(
         &self,
         request: AgentfsFuseMountRequest,

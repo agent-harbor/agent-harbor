@@ -1093,9 +1093,16 @@ impl FsSnapshotProvider for ZfsProvider {
         // returns two tab-separated integers (bytes when `-p`). `used` is the
         // delta unique to this snapshot — what would be freed if it were
         // destroyed; `referenced` is the total content visible through it.
-        // This is the source-of-truth that the bench attribution column
-        // wants — much better than the working-tree `du -sb` upper bound.
-        let output = std::process::Command::new("zfs")
+        //
+        // Try the direct shell-out first — works when the caller is root or
+        // has ZFS-delegated perms (host shell, integration tests). When that
+        // fails — typically because the in-sandbox user can't see any
+        // datasets without ZFS delegation — fall back to the privileged
+        // daemon, same pattern as M4's btrfs qgroup query. The daemon runs
+        // as root and applies the same `--allowed-zfs-dataset` restriction
+        // it does for snapshot creation, so this doesn't widen the
+        // dataset-visibility blast radius.
+        let direct = std::process::Command::new("zfs")
             .args([
                 "list",
                 "-t",
@@ -1108,35 +1115,52 @@ impl FsSnapshotProvider for ZfsProvider {
             ])
             .output();
 
-        match output {
-            Ok(out) if out.status.success() => {
+        if let Ok(out) = &direct {
+            if out.status.success() {
                 let line = String::from_utf8_lossy(&out.stdout);
                 let mut fields = line.trim().split_whitespace();
                 let used = fields.next().and_then(|s| s.parse::<u64>().ok());
                 let referenced = fields.next().and_then(|s| s.parse::<u64>().ok());
+                if let (Some(u), Some(r)) = (used, referenced) {
+                    return Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                        used_bytes: Some(u),
+                        referenced_bytes: Some(r),
+                        captures_content: true,
+                        notes: None,
+                    });
+                }
+            }
+        }
+
+        // Direct call failed (no perms, no datasets visible, or shape
+        // mismatch). Route through the daemon.
+        match self.daemon_client.zfs_list_snapshot(&snap.id) {
+            Ok((used, referenced)) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
+                used_bytes: Some(used),
+                referenced_bytes: Some(referenced),
+                captures_content: true,
+                notes: None,
+            }),
+            Err(daemon_err) => {
+                let direct_summary = match direct {
+                    Ok(out) if !out.status.success() => format!(
+                        "exit {}: {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                    Ok(_) => "succeeded but output shape unexpected".to_string(),
+                    Err(e) => format!("invocation failed: {}", e),
+                };
                 Ok(ah_fs_snapshots_traits::SnapshotUsage {
-                    used_bytes: used,
-                    referenced_bytes: referenced,
+                    used_bytes: None,
+                    referenced_bytes: None,
                     captures_content: true,
-                    notes: None,
+                    notes: Some(format!(
+                        "zfs list unavailable: direct call ({}); daemon fallback failed ({})",
+                        direct_summary, daemon_err
+                    )),
                 })
             }
-            Ok(out) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
-                used_bytes: None,
-                referenced_bytes: None,
-                captures_content: true,
-                notes: Some(format!(
-                    "zfs list exited with status {}: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )),
-            }),
-            Err(e) => Ok(ah_fs_snapshots_traits::SnapshotUsage {
-                used_bytes: None,
-                referenced_bytes: None,
-                captures_content: true,
-                notes: Some(format!("zfs list invocation failed: {}", e)),
-            }),
         }
     }
 

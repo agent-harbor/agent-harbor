@@ -108,7 +108,7 @@ Status: PASS — proceeding to commit.
 
 ## Issue 3 — ZFS provider in-sandbox `zfs list` returns no bytes
 
-**Status:** PENDING
+**Status:** DONE
 
 **Symptom.** Bench JSON for `sandbox-zfs / snap=taken` has 5 phase
 markers (correct) but all show `used: None, referenced: None`. The
@@ -130,7 +130,34 @@ sandbox strips the zfs binary from PATH.
 - bench-nim ZFS snap=taken cell's JSON shows real `used` +
   `referenced` byte values.
 
-**Commits:** _populated by impl agent_
+**Commits:** _populated after commit_
+
+**Root cause confirmed (2026-06-02).** Inside the sandbox, `zfs list`
+runs but reports "no datasets available" because the unprivileged
+user lacks ZFS-delegated perms on the test dataset. The direct
+shell-out in `ZfsProvider::snapshot_usage` returns success-with-
+empty-stdout, which the parser surfaces as `used=None`.
+
+**Fix.** Add `Request::ZfsListSnapshot { snapshot_id }` →
+`Response::ZfsSnapshotUsage((used, referenced))` to the
+ah-fs-snapshots daemon. Handler shells out to `zfs list -t snapshot
+... -H -p -o used,referenced` as root and parses the two-int reply.
+Dispatch validates the snapshot id's dataset prefix against the
+same `--allowed-zfs-dataset` allowlist used by `Request::SnapshotZfs`
+so this RPC doesn't widen the host-side query surface.
+
+Provider wires the fallback: try direct shell-out first (works for
+host-shell / integration-test invocations); on any failure mode
+(non-zero exit, empty stdout, unparseable), route through the
+daemon. Notes string carries both failure summaries on the
+double-failure path for diagnosability.
+
+**Verified.** Bench-nim ZFS snap=taken cell now reports
+`referenced=557 MB` (real bytes) instead of `--`. `used=0` is
+correct ZFS semantics — identical-to-dataset snapshots have zero
+exclusive bytes until something changes between snapshots.
+
+Status: PASS — proceeding to commit.
 
 ## Issue 4 — btrfs quotas sudoers (configuration, not code)
 

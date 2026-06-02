@@ -5,6 +5,7 @@ use crate::fuse_manager::AgentfsFuseManager;
 use crate::interpose_manager::AgentfsInterposeManager;
 use crate::operations::{
     handle_btrfs_clone, handle_btrfs_delete, handle_btrfs_qgroup_show, handle_btrfs_snapshot,
+    handle_zfs_list_snapshot,
     handle_mount_agentfs_fuse, handle_status_agentfs_fuse, handle_status_agentfs_interpose,
     handle_unmount_agentfs_fuse, handle_unmount_agentfs_interpose, handle_zfs_clone,
     handle_zfs_delete, handle_zfs_list_snapshots, handle_zfs_set_mountpoint, handle_zfs_snapshot,
@@ -731,6 +732,17 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 handle_btrfs_qgroup_show(path_str).await
+            }
+            Request::ZfsListSnapshot(snapshot_id) => {
+                // Snapshot id is `<dataset>@<label>`; validate the
+                // dataset prefix against the allowed list so we don't
+                // leak host-side snapshot bytes through the daemon.
+                let snapshot_str = String::from_utf8_lossy(&snapshot_id).to_string();
+                let dataset = snapshot_str.split('@').next().unwrap_or("");
+                if let Err(msg) = self.validate_zfs_dataset(dataset) {
+                    return Response::error(msg);
+                }
+                handle_zfs_list_snapshot(snapshot_str).await
             }
             Request::MountAgentfsFuse(req) => {
                 self.handle_mount_agentfs_fuse(req, &session_id).await

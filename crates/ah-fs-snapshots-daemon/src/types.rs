@@ -40,6 +40,16 @@ pub enum Request {
     /// column. Lives at the end of the union to preserve byte-stable
     /// selectors for earlier variants.
     QgroupShowBtrfs(Vec<u8>),
+    /// Query ZFS snapshot disk usage (`zfs list -t snapshot <pool>/<ds>@<label>
+    /// -H -p -o used,referenced`). Returns a `ZfsSnapshotUsage((used, referenced))`
+    /// response. Routed through the daemon (which runs as root) because the
+    /// in-sandbox user lacks ZFS-delegated perms to query snapshots directly;
+    /// `zfs list` from inside the sandbox returns "no datasets available".
+    ///
+    /// Added 2026-06-02 (Issue 3 of bench-followup-bugs) — same shape as
+    /// `QgroupShowBtrfs`. Lives at the end of the union to preserve
+    /// byte-stable selectors for earlier variants.
+    ZfsListSnapshot(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -58,6 +68,11 @@ pub enum Response {
     /// (2026-06-02) — placed at the end of the union to preserve byte-stable
     /// selectors for earlier variants.
     BtrfsQgroupUsage((u64, u64)),
+    /// Result of `Request::ZfsListSnapshot`: tuple of (`used`, `referenced`)
+    /// byte counts parsed from `zfs list -p -o used,referenced`. Added
+    /// 2026-06-02 (Issue 3 of bench-followup-bugs) — placed at the end of
+    /// the union to preserve byte-stable selectors for earlier variants.
+    ZfsSnapshotUsage((u64, u64)),
 }
 
 /// macOS privileged launch request (trampoline).
@@ -355,6 +370,12 @@ impl Request {
     pub fn qgroup_show_btrfs(path: String) -> Self {
         Self::QgroupShowBtrfs(path.into_bytes())
     }
+
+    /// Create a request to query ZFS snapshot usage by snapshot id
+    /// (`<pool>/<ds>@<label>`).
+    pub fn zfs_list_snapshot(snapshot_id: String) -> Self {
+        Self::ZfsListSnapshot(snapshot_id.into_bytes())
+    }
 }
 
 impl Response {
@@ -388,5 +409,9 @@ impl Response {
 
     pub fn btrfs_qgroup_usage(excl: u64, referenced: u64) -> Self {
         Self::BtrfsQgroupUsage((excl, referenced))
+    }
+
+    pub fn zfs_snapshot_usage(used: u64, referenced: u64) -> Self {
+        Self::ZfsSnapshotUsage((used, referenced))
     }
 }

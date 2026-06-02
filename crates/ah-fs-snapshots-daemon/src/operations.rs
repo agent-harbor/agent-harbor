@@ -563,6 +563,62 @@ pub async fn handle_btrfs_delete(target: String) -> Response {
 /// `None` + a note) instead of surfacing the error.
 pub const BTRFS_QGROUP_DISABLED_MARKER: &str = "btrfs_qgroup_disabled";
 
+/// Handle a `Request::ZfsListSnapshot` by shelling out to
+/// `zfs list -t snapshot <pool>/<ds>@<label> -H -p -o used,referenced`
+/// and parsing the two tab-separated integer fields. Routed through the
+/// daemon (which runs as root) because the in-sandbox user lacks
+/// ZFS-delegated perms to query snapshots directly — `zfs list` from
+/// inside the sandbox returns "no datasets available".
+///
+/// Added 2026-06-02 (Issue 3 of bench-followup-bugs) — same shape as
+/// [`handle_btrfs_qgroup_show`].
+pub async fn handle_zfs_list_snapshot(snapshot_id: String) -> Response {
+    debug!(operation = "zfs_list_snapshot", snapshot_id = %snapshot_id, "Querying ZFS snapshot usage");
+
+    let output = std::process::Command::new("zfs")
+        .args([
+            "list",
+            "-t",
+            "snapshot",
+            "-H",
+            "-p",
+            "-o",
+            "used,referenced",
+            &snapshot_id,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut fields = stdout.trim().split_whitespace();
+            let used = fields.next().and_then(|s| s.parse::<u64>().ok());
+            let referenced = fields.next().and_then(|s| s.parse::<u64>().ok());
+            match (used, referenced) {
+                (Some(u), Some(r)) => Response::zfs_snapshot_usage(u, r),
+                _ => Response::error(format!(
+                    "zfs list output had unexpected shape; first 200 bytes: {:?}",
+                    stdout.chars().take(200).collect::<String>()
+                )),
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            error!(operation = "zfs_list_snapshot", snapshot_id = %snapshot_id, status = ?out.status, stderr = %stderr, "zfs list exited non-zero");
+            Response::error(format!(
+                "zfs list exited with status {}: {}",
+                out.status, stderr
+            ))
+        }
+        Err(e) => {
+            error!(operation = "zfs_list_snapshot", snapshot_id = %snapshot_id, error = %e, "zfs list invocation failed");
+            Response::error(format!("zfs list invocation failed: {}", e))
+        }
+    }
+}
+
 /// Handle a `Request::QgroupShowBtrfs` by shelling out to
 /// `btrfs qgroup show -e --raw -f <path>` and parsing the result.
 ///
