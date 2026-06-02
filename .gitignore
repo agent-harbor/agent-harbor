@@ -262,7 +262,17 @@ bench-results*.html
 agent-harbor-bench*.json
 agent-harbor-bench*.html
 agent-harbor-full-*.json
+# Per-project bench outputs (Justfile `bench-nim`, `bench-llvm-subset`, etc.
+# write their `<output>.json` / `<output>.html` to the repo root by default).
+bench-nim-*.json
+bench-nim-*.html
+bench-llvm-*.json
+bench-llvm-*.html
 # Bench working tree (worktrees + cargo target output)
 bench-tmp/
 # AgentFS HostFs backstore root used by the self-hosting bench
 /tmp/agentfs-hostfs/
+# Scratch dir used by manual AgentFS interpose repros (see
+# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` and the
+# interpose-shim bench-nim debugging session 2026-06-01).
+tmp-agentfs-repro/
