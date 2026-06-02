@@ -27,6 +27,7 @@ pub mod hooks;
 pub mod log;
 pub mod nt_hooks;
 pub mod process_hooks;
+pub mod resume_hook;
 pub mod skiplist;
 
 use once_cell::sync::OnceCell;
@@ -154,6 +155,22 @@ static CROSS_PROCESS_REVALIDATE_EXHAUSTED_PID: AtomicU32 = AtomicU32::new(0);
 /// Called from `#[ctor::ctor]` during DLL attach. Only reads environment
 /// variables — no I/O or blocking calls (loader lock is held).
 pub fn init() {
+    // Cygwin/MSYS2 fork-child probe — confirmed empirically (2026-06-01)
+    // that this function DOES run in fork-child subshells via Detours'
+    // entry-point injection (33 distinct PIDs across the bench-nim
+    // reproducer).  Stderr eprintln from fork-children is corrupted
+    // by Cygwin's fork-restore copy of Rust's std::io::stderr handle,
+    // but the function body itself executes normally.  See
+    // memory/project_interpose_cygwin_fork_gap.md for the full
+    // diagnostic narrative.
+    //
+    // The file-based probe is kept gated on
+    // `AGENTFS_INTERPOSE_FORK_PROBE_DIR` for future regression
+    // investigations.
+    if let Ok(dir) = std::env::var("AGENTFS_INTERPOSE_FORK_PROBE_DIR") {
+        write_fork_probe_marker(&dir);
+    }
+
     // Detours child-process propagation requires this call BEFORE any
     // other Detours operation.  `DetourRestoreAfterWith()` restores the
     // import table that `DetourCreateProcessWithDllsW` temporarily
@@ -175,6 +192,11 @@ pub fn init() {
     // the hot path free of getenv() calls.
     log::init();
     hooks::attach_msvcrt_hooks();
+    // Keep resume_hook's static items linked in by referencing them
+    // from a live path.  The function itself is a no-op; without this
+    // call the linker can dead-code-eliminate the module's ctors and
+    // hook registrations.
+    resume_hook::touch_resume_hook_module();
 
     // Diagnostic: emit a single pair of lines whenever the shim's ctor fires,
     // gated on AGENTFS_INTERPOSE_LOG=1 to keep production runs silent.  This
@@ -660,6 +682,82 @@ pub(crate) fn backstore_to_workspace_path(path: &str) -> Option<String> {
         out.push(relative);
     }
     Some(out.to_string_lossy().into_owned())
+}
+
+/// Verification probe for the Cygwin-fork DllMain question.
+///
+/// Writes a marker file `<dir>/dllinit_<pid>_<ppid>.txt` using raw
+/// Win32 APIs — no Rust std::fs, no heap allocation beyond a small
+/// stack-bounded UTF-16 path buffer.  Failure is silent (this is
+/// instrumentation, not a feature).  See comment at the call site
+/// in `init()` for why this matters.
+fn write_fork_probe_marker(dir: &str) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *const core::ffi::c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: usize,
+        ) -> usize;
+        fn WriteFile(
+            hFile: usize,
+            lpBuffer: *const u8,
+            nNumberOfBytesToWrite: u32,
+            lpNumberOfBytesWritten: *mut u32,
+            lpOverlapped: *const core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(hObject: usize) -> i32;
+        fn GetCurrentProcessId() -> u32;
+    }
+    const GENERIC_WRITE: u32 = 0x40000000;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const INVALID_HANDLE: usize = usize::MAX;
+
+    let pid = unsafe { GetCurrentProcessId() };
+    let ppid = parent_pid();
+
+    let filename = format!("{}\\dllinit_{}_{}.txt", dir, pid, ppid);
+    let wide: Vec<u16> = filename.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE || handle == 0 {
+        return;
+    }
+
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".into());
+    let cmdline = current_process_cmdline();
+    let body = format!(
+        "pid={} ppid={} exe={} cmdline={:?}\n",
+        pid, ppid, exe, cmdline
+    );
+    let mut written: u32 = 0;
+    unsafe {
+        let _ = WriteFile(
+            handle,
+            body.as_ptr(),
+            body.len() as u32,
+            &mut written,
+            std::ptr::null(),
+        );
+        let _ = CloseHandle(handle);
+    }
 }
 
 /// Best-effort wrapper around `GetCurrentDirectoryW`. Used by

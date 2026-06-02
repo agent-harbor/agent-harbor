@@ -176,6 +176,13 @@ fn payload_dlls() -> &'static Option<Vec<CString>> {
     PAYLOAD_DLLS.get_or_init(load_payload_dlls)
 }
 
+/// Sibling-visible accessor for the DLL list, used by `resume_hook` to
+/// force-inject into Cygwin/MSYS-forked children whose entry point
+/// Detours' standard injection bypasses.
+pub(super) fn payload_dlls_for_resume_inject() -> Option<&'static [CString]> {
+    payload_dlls().as_deref()
+}
+
 /// Read the DLL list from our own payload (written during init).
 /// Format: `n_dlls: u32` little-endian, followed by `n_dlls`
 /// NUL-terminated ASCII strings.
@@ -1714,6 +1721,18 @@ stackable_hooks::hook! {
                 cmd_line.as_deref().unwrap_or("<null>"),
             );
         }
+        // Cygwin/MSYS2 fork-injection gap: see
+        // `crates/agentfs-interpose-shim/src/windows/resume_hook.rs`
+        // for the architectural analysis.  An earlier prototype
+        // force-injected here via `try_force_inject_pid` (LoadLibraryW
+        // + unique per-PID DLL copy to dodge the fork-copied PEB
+        // cache) but it timed out the parent on Cygwin-forked
+        // children whose loader was mid-initialization.  The proper
+        // fix needs SuspendThread-coordinated injection, which is
+        // tracked but not yet implemented.  Until then, AgentFS
+        // interpose mode silently loses coverage of any process
+        // spawned by an MSYS2 bash subshell — including all of
+        // bench-nim's gcc/ld/sh/sed descendants.
         result
     }
 }
