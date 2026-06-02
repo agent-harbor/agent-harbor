@@ -74,6 +74,76 @@ fn auto_enable_hooks() {
     enable_hooks();
 }
 
+/// Diagnostic probe used by `ensure_attached` when a Cygwin/MSYS2
+/// fork-child PID mismatch triggers a re-attach.  Writes a short
+/// marker file to the directory in `STACKABLE_HOOKS_FORK_PROBE_DIR`
+/// (env var); silently noops when the env var is unset.  Used to
+/// validate that the fork-aware re-attach path actually fired in a
+/// given child process.
+///
+/// Uses raw Win32 (no `std::fs`) so we can be called from inside a
+/// `#[ctor::ctor]` running early in `DLL_PROCESS_ATTACH` where heap
+/// allocations may be racing with Cygwin's fork-restore copy.
+pub fn write_fork_attach_probe(real_fn_name: &str, owner_pid: u32, current_pid: u32) {
+    let Ok(dir) = std::env::var("STACKABLE_HOOKS_FORK_PROBE_DIR") else {
+        return;
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *const core::ffi::c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: usize,
+        ) -> usize;
+        fn WriteFile(
+            hFile: usize,
+            lpBuffer: *const u8,
+            nNumberOfBytesToWrite: u32,
+            lpNumberOfBytesWritten: *mut u32,
+            lpOverlapped: *const core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(hObject: usize) -> i32;
+    }
+    const GENERIC_WRITE: u32 = 0x40000000;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const INVALID_HANDLE: usize = usize::MAX;
+    let path = format!("{}\\fork_attach_{}_{}.txt", dir, current_pid, real_fn_name);
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+        )
+    };
+    if h == INVALID_HANDLE || h == 0 {
+        return;
+    }
+    let body = format!(
+        "real_fn={real_fn_name} owner_pid={owner_pid} current_pid={current_pid}\n"
+    );
+    let mut written: u32 = 0;
+    unsafe {
+        let _ = WriteFile(
+            h,
+            body.as_ptr(),
+            body.len() as u32,
+            &mut written,
+            std::ptr::null(),
+        );
+        let _ = CloseHandle(h);
+    }
+}
+
 /// # Safety
 ///
 /// Windows backend currently keeps symbols per-module.
@@ -266,6 +336,17 @@ macro_rules! __stackable_hook_impl {
                 head: *mut [<__StackableNode_ $real_fn>],
                 real: *const ::core::ffi::c_void,
                 attached: ::std::sync::atomic::AtomicBool,
+                // PID that holds the current Detours attachment.  Set
+                // by the first thread that completes `DetourAttach`.
+                // Cygwin/MSYS2 `fork()` copies this whole struct into
+                // the child (writable VM page), so a child sees
+                // `attached: true` + the parent's PID.  We use the
+                // mismatch (current PID != owner_pid) to detect "I'm a
+                // fork child whose trampolines are not actually
+                // installed in my kernel32/ntdll" and force a fresh
+                // attach.  See the MCR Windows-CtMcr-Port spec section
+                // MW55-ADVISORY for the architectural rationale.
+                owner_pid: ::std::sync::atomic::AtomicU32,
             }
 
             impl [<__StackableShared_ $real_fn>] {
@@ -275,6 +356,7 @@ macro_rules! __stackable_hook_impl {
                         head: ::core::ptr::null_mut(),
                         real: ::core::ptr::null(),
                         attached: ::std::sync::atomic::AtomicBool::new(false),
+                        owner_pid: ::std::sync::atomic::AtomicU32::new(0),
                     }
                 }
             }
@@ -292,7 +374,23 @@ macro_rules! __stackable_hook_impl {
                     priority: $priority,
                 };
 
-            extern "C" {
+            // ABI: ``extern "system"`` on Windows resolves to
+            // ``__stdcall`` on x86 (matching the calling convention
+            // every kernel32 / ntdll / user32 export uses) and to the
+            // unified Microsoft x64 calling convention on x86_64.
+            // The previous ``extern "C"`` worked on x64 only because
+            // x64 has a single ABI; on i686 it generated ``_Func``
+            // (cdecl-decorated) link references to functions exported
+            // as ``_Func@N`` (stdcall-decorated), so every Win32 hook
+            // failed to link.  ``extern "system"`` is the
+            // platform-correct choice for both architectures.
+            //
+            // CRT (msvcrt) hooks are cdecl on x86; in this codebase
+            // they go through the separate ``attach_msvcrt_hooks``
+            // path that uses Detours directly, NOT through this
+            // macro, so the macro's ABI choice does not conflict with
+            // them.
+            unsafe extern "system" {
                 fn $real_fn($($v : $t),*) -> $r;
             }
 
@@ -328,6 +426,36 @@ macro_rules! __stackable_hook_impl {
             }
 
             unsafe fn [<__stackable_ensure_attached_ $real_fn>](shared: *mut [<__StackableShared_ $real_fn>]) {
+                // Fork-aware attach: on Windows, Cygwin/MSYS2 `fork()`
+                // copies the parent's writable VM (including this
+                // `__StackableShared` struct) into the child.  The
+                // child therefore sees `attached: true` + the parent's
+                // PID — but the parent's Detours trampolines were
+                // installed in the parent's kernel32/ntdll text
+                // pages, which are NOT copied into the child by
+                // Cygwin's fork-restore (read-only image pages stay
+                // backed by the original section).  So the child has
+                // a stale "I'm attached" flag but no actual hooks.
+                //
+                // Compare current PID against `owner_pid`: on mismatch
+                // we are in a fork-child and must re-attach from
+                // scratch.  Resetting `attached` to false before the
+                // swap below makes the standard "first thread wins"
+                // path do the actual DetourAttach.
+                let current_pid = unsafe {
+                    extern "system" {
+                        fn GetCurrentProcessId() -> u32;
+                    }
+                    GetCurrentProcessId()
+                };
+                let owner = (*shared).owner_pid.load(::std::sync::atomic::Ordering::Acquire);
+                if owner != current_pid {
+                    // Fork-child or first-ever attach.  Drop stale
+                    // attachment flag so the swap below sees `false`
+                    // and one thread proceeds with DetourAttach.
+                    (*shared).attached.store(false, ::std::sync::atomic::Ordering::Release);
+                    (*shared).owner_pid.store(current_pid, ::std::sync::atomic::Ordering::Release);
+                }
                 if (*shared).attached.load(::std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
