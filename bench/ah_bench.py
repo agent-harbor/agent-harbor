@@ -1931,18 +1931,47 @@ def _agentfs_fuse_available() -> tuple[bool, str]:
             "or download from https://osxfuse.github.io/ to enable agentfs-fuse"
         )
     if IS_WINDOWS:
-        # WinFsp's installer drops the launcher into Program Files. The
-        # exact path varies (`Program Files` vs `Program Files (x86)`),
-        # so probe a couple of common locations plus the PATH.
-        if shutil.which("winfsp.launcher.exe") is not None:
-            return True, "WinFsp on PATH"
-        for env in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+        # WinFsp's installer drops:
+        #   * `<InstallDir>\bin\launcher-x64.exe` (or `-a64.exe` on
+        #     arm64; the legacy `-x86.exe` is shipped too but only the
+        #     arch-matched binary actually launches).
+        #   * `<InstallDir>\bin\winfsp-x64.dll` (the user-mode FSP
+        #     runtime our daemon load-links against; without this DLL
+        #     the daemon can't mount).
+        #   * Registry key `HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir`
+        #     pointing at the install root.
+        # The old detection probed for `winfsp.launcher.exe` (a name
+        # that has never existed in any WinFsp release) and so reported
+        # "not installed" on every Windows host that actually had
+        # WinFsp.  Probe the real launcher name + the registry key.
+        import platform as _platform
+        arch_tag = "a64" if _platform.machine().lower() in ("arm64", "aarch64") else "x64"
+        launcher_name = f"launcher-{arch_tag}.exe"
+        # Registry first — definitive, no guessing about Program Files.
+        try:
+            import winreg  # type: ignore
+            for hive in (winreg.HKEY_LOCAL_MACHINE,):
+                for subkey in (r"SOFTWARE\WOW6432Node\WinFsp", r"SOFTWARE\WinFsp"):
+                    try:
+                        with winreg.OpenKey(hive, subkey) as k:
+                            install_dir, _ = winreg.QueryValueEx(k, "InstallDir")
+                            launcher = Path(install_dir) / "bin" / launcher_name
+                            if launcher.exists():
+                                return True, f"WinFsp installed at {install_dir} (registry)"
+                    except OSError:
+                        continue
+        except ImportError:
+            pass
+        # Fall back to Program Files probe with the correct launcher name.
+        for env in ("PROGRAMFILES(X86)", "PROGRAMFILES"):
             base = os.environ.get(env)
-            if base and (Path(base) / "WinFsp" / "bin" / "winfsp.launcher.exe").exists():
+            if base and (Path(base) / "WinFsp" / "bin" / launcher_name).exists():
                 return True, f"WinFsp installed under {base}\\WinFsp"
         return False, (
             "WinFsp not installed — download from https://winfsp.dev/ to "
-            "enable agentfs-fuse on Windows"
+            "enable agentfs-fuse on Windows (provider name `agentfs-fuse` is "
+            "a cross-platform alias that maps to WinFsp on Windows, FUSE on "
+            "Linux, macFUSE on macOS)"
         )
     return False, f"agentfs-fuse not supported on this platform ({platform.system()})"
 
