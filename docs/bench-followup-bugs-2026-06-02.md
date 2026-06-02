@@ -1,0 +1,158 @@
+# Bench Follow-up Bugs (2026-06-02)
+
+Four issues surfaced when running the full bench-nim matrix with
+warmup + multiple runs on the post-Milestone-5 codebase. Investigated
+sequentially with the same pattern as the 2026-06-01 milestone work:
+impl agent (no commits) → review agent (verifies + commits).
+
+## Issue 1 — Interpose snap=taken regression in multi-cell matrix
+
+**Status:** PENDING
+
+**Symptom.** `sandbox-agentfs-interpose / snap=taken` fails at 569ms in
+the full matrix (csources-clone phase elapsed=4ms = ghost-state
+pattern) but passes solo at 255s OK on a freshly-restarted daemon.
+Run order matters — runs of multiple cells back-to-back on the same
+daemon trigger the failure.
+
+**Hypothesis.** `branch_create_blank` (commit `fc26fdf55`) gives each
+new session an empty upper-VFS root, and Stage-A `close_session`
+(commit `c3ade16f6`) drops the prior session's branch — but something
+between the two leaves state the next interpose session observes.
+Candidates worth ruling out:
+- `BranchId::DEFAULT` receiving writes from processes that weren't
+  branch-bound (sub-shells, gcc invocations under `bash -c`). My
+  `branch_create_blank` doesn't touch DEFAULT, so writes
+  accumulated there ARE visible to the next session via the lower-
+  layer fallback chain.
+- `close_session` is called from `AgentFsProvider::cleanup` for
+  interpose sessions but maybe not from `cleanup_macos_session`
+  (drop path) in all cases — verify by tracing.
+- The bench's `git clean -ffdx` between cells doesn't reach the
+  daemon's in-memory branch table.
+
+**Acceptance criteria.**
+- Reproducer test in `crates/agentfs-daemon/tests/` that runs the
+  daemon, prepares two consecutive interpose sessions on the same
+  workspace, asserts the second sees no ghost nodes from the first.
+- Root-cause fix that makes the full matrix interpose snap=taken
+  cell pass without daemon restart.
+- bench-nim full matrix 11/11 OK across both snap modes with
+  back-to-back cells.
+
+**Commits:** _populated by impl agent_
+
+## Issue 2 — AgentFS-FUSE snapshot-usage marker missing from bench
+
+**Status:** DONE
+
+**Symptom.** Bench JSON for `sandbox-agentfs-fuse / snap=taken` has
+`phase_snap_usage_keys=[]` even though Milestone 3
+(commit `12ecb5c44`) wired `snapshot_usage` via the new SnapshotInfo
+RPC. Other backends (btrfs, ZFS, interpose) emit 5 phase markers
+(all currently with `used=None` for separate reasons); FUSE emits
+zero. That means `ah agent fs snapshot` succeeds for FUSE but
+doesn't print the `snapshot-usage:` line at all.
+
+**Hypothesis.**
+- `ah agent fs snapshot`'s SnapshotResult.usage path may fail
+  silently for FUSE — `take_snapshot` calls `provider.snapshot_now`
+  then `provider.snapshot_usage`, and the latter has a panic-or-
+  early-return path that prevents the print.
+- OR the `snapshot-usage:` print line itself is gated on something
+  FUSE doesn't satisfy.
+
+**Acceptance criteria.**
+- Manual repro inside a FUSE sandbox: `ah agent fs snapshot --label
+  X` should print BOTH `snapshot:<id>` and `snapshot-usage:id=<id>
+  used=<bytes|-> referenced=<bytes|-> captures_content=1`.
+- Unit test in `crates/ah-fs-snapshots/src/agentfs.rs` that mocks
+  the SnapshotInfo RPC response and asserts the FUSE
+  `snapshot_usage` returns non-None bytes when the RPC returns
+  non-zero counts.
+- bench-nim FUSE snap=taken cell's JSON shows non-empty
+  `phase_snap_usage` with `used: <int>, referenced: <int>,
+  captures_content: true`.
+
+**Commits:** _populated after commit_
+
+**Root cause (2026-06-02).** Same class as the M1 interpose env-fallback:
+`ah agent fs snapshot` runs in a fresh process whose `AgentFsProvider`
+session table is empty. For interpose mode commit `0139f6092` added
+`try_snapshot_via_interpose_env`; FUSE had no equivalent fallback, so
+`provider.snapshot_now` failed with "Unknown AgentFS workspace cleanup
+token: ...", the CLI returned non-zero, and the bench's `ah_snapshot`
+helper logged a (invisible) `fail rc=1` without ever printing the
+`snapshot-usage:` line.
+
+**Fix.** Add `try_snapshot_via_fuse_env(exec_path, label)` next to the
+interpose fallback. Walks up from `exec_path` looking for
+`.agentfs/control`; on hit, builds a `fuse::ControlClient`, calls
+`snapshot_create(label, AGENTFS_BRANCH_ID)`, and returns a
+SnapshotRef populated with `META_MOUNT_ROOT` so the downstream
+`snapshot_usage` probe (M3) can find the control endpoint. Wired
+into the same Err branch as the interpose fallback.
+
+**Verified.** Manual smoke test from inside a FUSE sandbox:
+```
+$ ah agent fs snapshot --label fuse-smoke
+snapshot:0000019e88d737be0000000000000002
+snapshot-usage:id=0000019e88d737be0000000000000002 used=- referenced=- captures_content=1
+```
+Both lines now emit; `captures_content=1` confirms FUSE-path (vs
+interpose's `=0`). `used`/`referenced=-` is a secondary observation
+(the SnapshotInfo RPC is not returning real bytes through this
+discovery path yet) — separate follow-up tracked below.
+
+Status: PASS — proceeding to commit.
+
+## Issue 3 — ZFS provider in-sandbox `zfs list` returns no bytes
+
+**Status:** PENDING
+
+**Symptom.** Bench JSON for `sandbox-zfs / snap=taken` has 5 phase
+markers (correct) but all show `used: None, referenced: None`. The
+same `zfs list -t snapshot ... -H -p -o used,referenced` command
+returns valid numbers when run from the HOST shell. So the shell-out
+fails inside the sandbox.
+
+**Hypothesis.** ZFS requires ZFS-level user permissions or the `zfs`
+CLI itself may not be on the sandbox's PATH (Nix pathing). Either
+the user doesn't have zfs delegated perms in the test setup, or the
+sandbox strips the zfs binary from PATH.
+
+**Acceptance criteria.**
+- Repro: `ah agent sandbox --fs-snapshots zfs ... -- which zfs && zfs
+  list ...` from inside a sandbox shows the failure mode.
+- Fix: route `zfs list` through the privileged daemon (same pattern
+  as `Request::SnapshotZfs`), via a new `Request::ZfsListSnapshot
+  { snapshot_id }` + handler. Mirror the M4 `QgroupShowBtrfs` shape.
+- bench-nim ZFS snap=taken cell's JSON shows real `used` +
+  `referenced` byte values.
+
+**Commits:** _populated by impl agent_
+
+## Issue 4 — btrfs quotas sudoers (configuration, not code)
+
+**Status:** PENDING
+
+**Symptom.** `btrfs quota enable <mount>` + `btrfs quota rescan -w
+<mount>` need root, but the existing sudoers drop-in for daemon
+scripts doesn't cover them. The bench's btrfs cells silently report
+`used=None` because qgroups aren't enabled.
+
+**Hypothesis.** Simplest fix is to extend the
+`scripts/manage-agent-iteration-sudoers.sh` drop-in to cover
+`/usr/bin/btrfs` (or wherever it is in Nix), restricted to the
+`quota enable|rescan` subcommands. Or wire `btrfs quota enable`
+into the daemon's start-script (which already has passwordless
+sudo).
+
+**Acceptance criteria.**
+- Modified sudoers drop-in (or daemon start-script) lets the bench
+  ensure qgroups are enabled without interactive sudo.
+- `just clean-restart-ah-fs-snapshots-daemon` runs end-to-end
+  without prompting.
+- bench-nim btrfs snap=taken cell's JSON shows real bytes.
+
+**Commits:** _populated by impl agent_

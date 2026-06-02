@@ -159,6 +159,76 @@ fn try_snapshot_via_interpose_env(
     }))
 }
 
+/// In-sandbox FUSE-mode fallback for `ah agent fs snapshot`.
+///
+/// Mirrors `try_snapshot_via_interpose_env` for the FUSE backend.  The
+/// inner `ah agent fs snapshot` runs in a fresh process whose
+/// `AgentFsProvider` state is empty — looking up `ws.cleanup_token` in
+/// the session table misses and the call would fail with
+/// "Unknown AgentFS workspace cleanup token".
+///
+/// Discovery walks up from `exec_path` looking for an `.agentfs/control`
+/// file (the FUSE control endpoint).  When found, connect via
+/// `fuse::ControlClient` and take the snapshot directly through that
+/// channel — no session bookkeeping required, the inner process is
+/// short-lived.
+///
+/// Returns `Ok(Some(snapshot))` when discovery + snapshot creation
+/// succeed, `Ok(None)` when no FUSE mount is reachable from
+/// `exec_path` (caller falls through to the original "unknown token"
+/// error path), or `Err(...)` on a real connection / snapshot failure.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn try_snapshot_via_fuse_env(
+    exec_path: &std::path::Path,
+    label: Option<&str>,
+) -> Result<Option<SnapshotRef>> {
+    // Walk up from exec_path looking for .agentfs/control. Stop at the
+    // filesystem root.
+    let mut cursor: Option<&std::path::Path> = Some(exec_path);
+    let mut mount_root: Option<std::path::PathBuf> = None;
+    let mut control_path: Option<std::path::PathBuf> = None;
+    while let Some(dir) = cursor {
+        let candidate = dir.join(".agentfs").join("control");
+        if candidate.exists() {
+            mount_root = Some(dir.to_path_buf());
+            control_path = Some(candidate);
+            break;
+        }
+        cursor = dir.parent();
+    }
+    let (Some(mount_root), Some(control_path)) = (mount_root, control_path) else {
+        return Ok(None);
+    };
+
+    let control = match fuse::ControlClient::new(control_path) {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+
+    // Branch id is set by the outer sandbox launcher when it bound the
+    // session to a specific branch.  When absent, snapshot the default
+    // branch — same fallback the launcher uses.
+    let branch_id = std::env::var("AGENTFS_BRANCH_ID").ok();
+
+    let snapshot = control
+        .snapshot_create(label, branch_id.as_deref())
+        .map_err(|e| Error::provider(format!("FUSE snapshot_create failed: {}", e)))?;
+
+    let mut meta = HashMap::new();
+    if let Some(b) = branch_id.as_deref() {
+        meta.insert(META_BRANCH_ID.into(), b.into());
+    }
+    meta.insert(META_MOUNT_ROOT.into(), mount_root.display().to_string());
+    meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
+
+    Ok(Some(SnapshotRef {
+        id: snapshot.id,
+        label: snapshot.label,
+        provider: SnapshotProviderKind::AgentFs,
+        meta,
+    }))
+}
+
 /// Compute the VFS-relative path for a workspace directory.
 ///
 /// In interpose mode, the daemon's lower_root is set to AGENTFS_INTERPOSE_REPO_ROOT
@@ -1003,6 +1073,9 @@ impl FsSnapshotProvider for AgentFsProvider {
                     // outlive the snapshot call.
                     drop(state_guard);
                     if let Some(snap) = try_snapshot_via_interpose_env(&ws.exec_path, label)? {
+                        return Ok(snap);
+                    }
+                    if let Some(snap) = try_snapshot_via_fuse_env(&ws.exec_path, label)? {
                         return Ok(snap);
                     }
                     return Err(Error::provider(format!(
