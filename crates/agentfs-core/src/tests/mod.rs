@@ -2910,7 +2910,7 @@ fn test_fd_open_windows_resolve_refuses_blacklisted_path() {
             copyup_mode: crate::config::CopyUpMode::Lazy,
             visible_subdir: None,
             materialization: crate::config::MaterializationMode::Lazy,
-            require_clone_support: false,
+            require_reflink: false,
             path_policy: PathPolicyConfig {
                 workspace_roots: vec![workspace_dir.path().to_path_buf()],
                 writable_carveouts: vec![],
@@ -2974,7 +2974,7 @@ fn windows_interpose_test_core(
             copyup_mode: crate::config::CopyUpMode::Lazy,
             visible_subdir: None,
             materialization: crate::config::MaterializationMode::Lazy,
-            require_clone_support: false,
+            require_reflink: false,
             path_policy: PathPolicyConfig {
                 workspace_roots: vec![workspace_dir.path().to_path_buf()],
                 writable_carveouts: vec![],

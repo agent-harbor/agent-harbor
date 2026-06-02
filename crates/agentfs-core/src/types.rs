@@ -247,7 +247,7 @@ pub struct BranchInfo {
     /// See [AgentFS.md §Overlay Materialization Modes] for semantics.
     pub materialization_mode: crate::config::MaterializationMode,
     /// Whether this branch is "sealed" from lower layer visibility.
-    /// When true (Eager/CloneEager modes), files not in the upper layer are NOT visible.
+    /// When true (Eager mode), files not in the upper layer are NOT visible.
     pub sealed_from_lower: bool,
 }
 
@@ -604,7 +604,7 @@ pub trait Backstore: Send + Sync {
     ) -> crate::error::FsResult<()>;
 
     // -------------------------------------------------------------------------
-    // Materialization support methods (used by Eager/CloneEager modes)
+    // Materialization support methods (used by Eager mode)
     // -------------------------------------------------------------------------
 
     /// Create a directory in the backstore at the given relative path.

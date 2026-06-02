@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tracing::{debug, error};
+use tracing::error;
 
 use crate::config::BackstoreMode;
 use crate::error::FsResult;
@@ -913,110 +913,50 @@ impl Backstore for HostFsBackstore {
     }
 
     fn supports_native_reflink(&self) -> bool {
-        // Detect if the underlying filesystem supports native reflink operations
-        // For now, check if we're on macOS and the path looks like an APFS volume
-        #[cfg(target_os = "macos")]
-        {
-            use std::path::Path;
-            use std::process::Command;
-
-            // Try to find the mount point for this path by walking up the directory tree
-            let mut current_path = self.root.as_path();
-            while let Some(parent) = current_path.parent() {
-                debug!("Checking potential mount point: {}", parent.display());
-                if let Ok(output) =
-                    Command::new("diskutil").args(["info", &parent.to_string_lossy()]).output()
-                {
-                    let output_str = String::from_utf8_lossy(&output.stdout);
-                    debug!(
-                        "diskutil output contains 'apfs': {}",
-                        output_str.contains("apfs")
-                    );
-                    if output_str.contains("File System:") && output_str.contains("apfs") {
-                        debug!("APFS detected at {}, returning true", parent.display());
-                        return true;
-                    }
-                }
-                current_path = parent;
-                // Stop at root to avoid infinite loop
-                if parent == Path::new("/") {
-                    break;
-                }
-            }
-
-            // Also check the mount command to see if our path is on an APFS volume
-            if let Ok(output) = Command::new("mount").output() {
-                let mount_info = String::from_utf8_lossy(&output.stdout);
-                for line in mount_info.lines() {
-                    if line.contains("apfs") && line.contains(&*self.root.to_string_lossy()) {
-                        debug!("Found APFS mount containing our path");
-                        return true;
-                    }
-                }
-            }
-        }
-
-        // Default fallback: no native reflink support
-        debug!("No APFS detected, returning false");
-        false
+        // Delegate to the shared, cached capability probe in
+        // `crate::reflink`.  The first call per backstore root runs
+        // a one-shot probe (and on Windows, a cheap
+        // GetVolumeInformationW check); subsequent calls hit the
+        // process-lifetime cache.  Spec: `MaterializationMode::Eager`
+        // in `specs/Public/AgentFS/AgentFS-Core.md`.
+        crate::reflink::supports_reflink_cached(&self.root)
     }
 
     fn reflink(&self, from_path: &Path, to_path: &Path) -> FsResult<()> {
-        // Attempt to create a reflink/copy-on-write copy
-        if self.supports_native_reflink() {
-            #[cfg(target_os = "macos")]
-            {
-                // Use clonefile syscall on macOS APFS
-                use std::ffi::CString;
-                use std::os::unix::ffi::OsStrExt;
+        // Ensure parent directory exists — `try_reflink` requires
+        // the destination's parent to be present on every platform.
+        if let Some(parent) = to_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
 
-                // Create parent directories for target if needed
-                if let Some(parent) = to_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-
-                // Convert paths to C strings
-                let from_cstr = CString::new(from_path.as_os_str().as_bytes())
-                    .map_err(|_| FsError::InvalidArgument)?;
-                let to_cstr = CString::new(to_path.as_os_str().as_bytes())
-                    .map_err(|_| FsError::InvalidArgument)?;
-
-                // Call clonefile with flags=0 (normal copy-on-write clone)
-                let result = unsafe { libc::clonefile(from_cstr.as_ptr(), to_cstr.as_ptr(), 0) };
-
-                if result == 0 {
-                    // Success
-                    Ok(())
-                } else {
-                    // Error - check errno
-                    let errno = unsafe { *libc::__error() };
-                    match errno {
-                        libc::ENOTSUP => {
-                            // Filesystem doesn't support clonefile, fall back to copy
-                            fs::copy(from_path, to_path)?;
-                            Ok(())
-                        }
-                        libc::ENOSPC => {
-                            // No space left, fall back to copy
-                            fs::copy(from_path, to_path)?;
-                            Ok(())
-                        }
-                        libc::ENOENT => Err(FsError::NotFound),
-                        libc::EEXIST => Err(FsError::AlreadyExists),
-                        _ => Err(FsError::Io(std::io::Error::from_raw_os_error(errno))),
-                    }
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                // On other platforms, fall back to copy for now
+        match crate::reflink::try_reflink(from_path, to_path) {
+            Ok(()) => Ok(()),
+            // Fall back to a plain byte-copy for both "filesystem
+            // doesn't support reflink at all" and "this specific
+            // file is ineligible".  Matches prior behavior where
+            // non-macOS platforms unconditionally fell back.
+            Err(crate::reflink::ReflinkError::Unsupported)
+            | Err(crate::reflink::ReflinkError::NotEligible(_)) => {
                 std::fs::copy(from_path, to_path)?;
                 Ok(())
             }
-        } else {
-            // Fallback to copy
-            std::fs::copy(from_path, to_path)?;
-            Ok(())
+            Err(crate::reflink::ReflinkError::Io(e)) => {
+                match e.raw_os_error() {
+                    Some(code) => {
+                        #[cfg(unix)]
+                        {
+                            match code {
+                                libc::ENOENT => return Err(FsError::NotFound),
+                                libc::EEXIST => return Err(FsError::AlreadyExists),
+                                _ => {}
+                            }
+                        }
+                        let _ = code;
+                    }
+                    None => {}
+                }
+                Err(FsError::Io(e))
+            }
         }
     }
 

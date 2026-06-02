@@ -13,8 +13,8 @@ pub mod types;
 
 // Re-export key types for convenience
 pub use config::{
-    CachePolicy, CaseSensitivity, FsConfig, FsLimits, MaterializationMode, MemoryPolicy,
-    OutsideWorkspacePolicy, PathPolicyConfig,
+    BackstoreMode, CachePolicy, CaseSensitivity, FsConfig, FsLimits, MaterializationMode,
+    MemoryPolicy, OutsideWorkspacePolicy, PathPolicyConfig,
 };
 pub use error::FsError;
 pub use types::*;
@@ -25,8 +25,10 @@ pub mod bump_allocator;
 pub mod device_allocator;
 pub mod overlay;
 pub mod path_classify;
+pub mod reflink;
 pub mod storage;
 pub mod vfs;
+pub mod workspace;
 
 // Re-export main types
 pub use vfs::{DirfdMapping, FsCore, PID};

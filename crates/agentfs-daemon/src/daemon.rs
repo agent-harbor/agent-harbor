@@ -695,7 +695,7 @@ impl AgentFsDaemon {
                     copyup_mode: agentfs_core::config::CopyUpMode::Lazy,
                     visible_subdir: None,
                     materialization: agentfs_core::config::MaterializationMode::Lazy,
-                    require_clone_support: false,
+                    require_reflink: false,
                     path_policy: agentfs_core::config::PathPolicyConfig {
                         workspace_roots: vec![lower],
                         // Allow writes to temp directories (needed for tests and general usage)
@@ -817,7 +817,7 @@ impl AgentFsDaemon {
                     copyup_mode: agentfs_core::config::CopyUpMode::Lazy,
                     visible_subdir: None,
                     materialization: agentfs_core::config::MaterializationMode::Lazy,
-                    require_clone_support: false,
+                    require_reflink: false,
                     path_policy: agentfs_core::config::PathPolicyConfig {
                         workspace_roots: vec![lower],
                         // Allow writes to temp directories (needed for tests and general usage)

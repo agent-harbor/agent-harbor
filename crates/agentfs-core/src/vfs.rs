@@ -274,7 +274,7 @@ pub(crate) struct Branch {
     /// The materialization mode used when this branch was created.
     pub materialization_mode: crate::config::MaterializationMode,
     /// Whether this branch is "sealed" from lower layer visibility.
-    /// When true, files not in the upper layer are NOT visible (Eager/CloneEager isolation).
+    /// When true, files not in the upper layer are NOT visible (Eager mode isolation).
     /// When false, files fall back to the lower layer (Lazy mode behavior).
     pub sealed_from_lower: bool,
     /// Paths that have been deleted from the lower layer (overlay whiteouts).
@@ -690,7 +690,7 @@ impl FsCore {
     }
 
     /// Check if the given process's branch is sealed from lower layer visibility.
-    /// When sealed, files not in the upper layer are NOT visible (Eager/CloneEager isolation).
+    /// When sealed, files not in the upper layer are NOT visible (Eager mode isolation).
     fn is_branch_sealed_for_pid(&self, pid: &PID) -> bool {
         let process_branches = self.process_branches.lock().unwrap();
         if let Some(branch_id) = process_branches.get(&pid.0) {
@@ -3598,13 +3598,10 @@ impl FsCore {
         }
 
         let branch_id = BranchId::new();
-        // Eager and CloneEager modes seal the branch from lower layer visibility,
+        // Eager mode seals the branch from lower-layer visibility,
         // providing ZFS-like point-in-time isolation semantics.
-        let sealed_from_lower = matches!(
-            materialization_mode,
-            crate::config::MaterializationMode::Eager
-                | crate::config::MaterializationMode::CloneEager
-        );
+        let sealed_from_lower =
+            matches!(materialization_mode, crate::config::MaterializationMode::Eager);
         let branch = Branch {
             id: branch_id,
             root_id: branch_root_id, // Branch gets its own copy of the directory structure
@@ -3717,13 +3714,10 @@ impl FsCore {
         }
 
         let branch_id = BranchId::new();
-        // Eager and CloneEager modes seal the branch from lower layer visibility,
+        // Eager mode seals the branch from lower-layer visibility,
         // providing ZFS-like point-in-time isolation semantics.
-        let sealed_from_lower = matches!(
-            materialization_mode,
-            crate::config::MaterializationMode::Eager
-                | crate::config::MaterializationMode::CloneEager
-        );
+        let sealed_from_lower =
+            matches!(materialization_mode, crate::config::MaterializationMode::Eager);
         let new_branch = Branch {
             id: branch_id,
             root_id: new_branch_root_id, // New branch gets its own copy of the directory structure
@@ -4038,7 +4032,8 @@ impl FsCore {
     ///
     /// Returns `(files_materialized, used_reflink)`:
     /// - `files_materialized`: number of files copied from lower to upper layer
-    /// - `used_reflink`: true if reflink/clonefile was used (CloneEager mode)
+    /// - `used_reflink`: true iff the backstore filesystem supported
+    ///   reflink and the `Eager` per-file path used it.
     fn apply_materialization(
         &self,
         branch_root_id: NodeId,
@@ -4052,10 +4047,14 @@ impl FsCore {
                 // until first write triggers copy-up. O(1) branch creation time.
                 Ok((0, false))
             }
-            MaterializationMode::Eager | MaterializationMode::CloneEager => {
-                // Eager/CloneEager mode: copy all files from lower layer to VFS now.
-                // This provides ZFS-like point-in-time snapshot semantics.
-                // The branch will be sealed from lower layer visibility.
+            MaterializationMode::Eager => {
+                // Eager mode: copy every lower-layer file into the upper
+                // layer at branch creation, giving ZFS-like point-in-time
+                // isolation.  Uses reflink/clonefile/block-clone when the
+                // backstore filesystem supports it (metadata-only); falls
+                // back to byte-copy otherwise.  When
+                // `overlay.require_reflink` is set, a non-reflink
+                // backstore fails the operation instead of degrading.
                 let lower_fs = match &self.lower_fs {
                     Some(lower) => lower,
                     None => {
@@ -4064,16 +4063,18 @@ impl FsCore {
                     }
                 };
 
-                // For CloneEager, check if reflink is required but unavailable
-                if mode == MaterializationMode::CloneEager {
-                    if let Some(backstore) = &self.backstore {
-                        let backstore_path = backstore.root_path();
-                        let reflink_supported = Self::can_reflink(&backstore_path);
-                        if !reflink_supported && self.config.overlay.require_clone_support {
-                            return Err(FsError::Unsupported);
-                        }
+                // Compute use_reflink once and short-circuit on policy
+                // violation.  `can_reflink` is cached, so the per-file
+                // path doesn't re-probe.
+                let use_reflink = if let Some(backstore) = &self.backstore {
+                    let supported = Self::can_reflink(&backstore.root_path());
+                    if !supported && self.config.overlay.require_reflink {
+                        return Err(FsError::Unsupported);
                     }
-                }
+                    supported
+                } else {
+                    false
+                };
 
                 // Populate the VFS tree with files from lower layer
                 let mut count = 0;
@@ -4086,10 +4087,6 @@ impl FsCore {
 
                 // Also write to backstore if configured (for persistence)
                 if let Some(backstore) = &self.backstore {
-                    let backstore_path = backstore.root_path();
-                    let use_reflink = mode == MaterializationMode::CloneEager
-                        && Self::can_reflink(&backstore_path);
-
                     let mut _backstore_count = 0;
                     self.materialize_directory_recursive(
                         lower_fs.as_ref(),
@@ -4101,14 +4098,14 @@ impl FsCore {
                     )?;
                 }
 
-                Ok((count, mode == MaterializationMode::CloneEager))
+                Ok((count, use_reflink))
             }
         }
     }
 
     /// Populate the VFS tree with files from the lower layer.
     ///
-    /// This is used by Eager/CloneEager modes to copy all lower layer files into
+    /// This is used by Eager mode to copy all lower layer files into
     /// the VFS, providing point-in-time snapshot isolation.
     fn populate_vfs_from_lower(
         &self,
@@ -4344,117 +4341,27 @@ impl FsCore {
         Ok(())
     }
 
-    /// Check if the filesystem at the given path supports reflink/copy-on-write cloning.
+    /// Check whether the filesystem at `path` supports reflink/copy-on-write cloning.
     ///
-    /// This probes the filesystem by attempting a reflink operation on a temporary file.
-    /// Returns true if reflink is supported (Btrfs, XFS with reflink, APFS, ReFS).
+    /// Delegates to [`crate::reflink::supports_reflink_cached`]: per-backstore
+    /// answer is computed once and cached for the process lifetime.  Spec
+    /// reference: `MaterializationMode::Eager` in
+    /// `specs/Public/AgentFS/AgentFS-Core.md`.
     pub fn can_reflink(path: &Path) -> bool {
-        use std::io::Write;
-
-        // Create a temporary source file
-        let src_path = path.join(".agentfs_reflink_test_src");
-        let dst_path = path.join(".agentfs_reflink_test_dst");
-
-        // Clean up any stale test files
-        let _ = std::fs::remove_file(&src_path);
-        let _ = std::fs::remove_file(&dst_path);
-
-        // Create source file with some content
-        let mut src_file = match std::fs::File::create(&src_path) {
-            Ok(f) => f,
-            Err(_) => return false,
-        };
-        if src_file.write_all(b"reflink test").is_err() {
-            let _ = std::fs::remove_file(&src_path);
-            return false;
-        }
-        drop(src_file);
-
-        // Try reflink
-        let result = Self::try_reflink(&src_path, &dst_path).is_ok();
-
-        // Cleanup
-        let _ = std::fs::remove_file(&src_path);
-        let _ = std::fs::remove_file(&dst_path);
-
-        result
+        crate::reflink::supports_reflink_cached(path)
     }
 
     /// Attempt to create a reflink (copy-on-write clone) of a file.
     ///
-    /// This uses platform-specific mechanisms:
-    /// - Linux: FICLONE ioctl (Btrfs, XFS) or copy_file_range with COPY_FILE_RANGE_REFLINK
-    /// - macOS: clonefile() syscall (APFS)
-    /// - Windows: FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS)
+    /// Delegates to [`crate::reflink::try_reflink`] for the platform-specific
+    /// syscall (Linux FICLONE / macOS clonefile / Windows
+    /// FSCTL_DUPLICATE_EXTENTS_TO_FILE).
     fn try_reflink(src: &Path, dst: &Path) -> FsResult<()> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::io::AsRawFd;
-
-            let src_file = std::fs::File::open(src)?;
-            let dst_file = std::fs::File::create(dst)?;
-
-            // Try FICLONE ioctl first (works on Btrfs, XFS with reflink)
-            // FICLONE = 0x40049409
-            // Note: We use `as _` for the ioctl request parameter because:
-            // - glibc expects `unsigned long` (c_ulong)
-            // - musl expects `int` (c_int)
-            // The `as _` cast lets Rust infer the correct type for each target.
-            const FICLONE: libc::c_ulong = 0x40049409;
-
-            let result =
-                unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
-
-            if result == 0 {
-                return Ok(());
-            }
-
-            // FICLONE failed, clean up and return error
-            drop(dst_file);
-            let _ = std::fs::remove_file(dst);
-            Err(FsError::Unsupported)
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-
-            extern "C" {
-                fn clonefile(
-                    src: *const libc::c_char,
-                    dst: *const libc::c_char,
-                    flags: u32,
-                ) -> libc::c_int;
-            }
-
-            let src_cstr =
-                CString::new(src.as_os_str().as_bytes()).map_err(|_| FsError::InvalidArgument)?;
-            let dst_cstr =
-                CString::new(dst.as_os_str().as_bytes()).map_err(|_| FsError::InvalidArgument)?;
-
-            let result = unsafe { clonefile(src_cstr.as_ptr(), dst_cstr.as_ptr(), 0) };
-
-            if result == 0 {
-                Ok(())
-            } else {
-                Err(FsError::Unsupported)
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            // Windows ReFS block cloning via FSCTL_DUPLICATE_EXTENTS_TO_FILE
-            // This is complex and requires specific alignment, so we'll return
-            // Unsupported for now and let the fallback handle it
-            let _ = (src, dst);
-            Err(FsError::Unsupported)
-        }
-
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            let _ = (src, dst);
-            Err(FsError::Unsupported)
+        match crate::reflink::try_reflink(src, dst) {
+            Ok(()) => Ok(()),
+            Err(crate::reflink::ReflinkError::Unsupported)
+            | Err(crate::reflink::ReflinkError::NotEligible(_)) => Err(FsError::Unsupported),
+            Err(crate::reflink::ReflinkError::Io(e)) => Err(FsError::from(e)),
         }
     }
 
@@ -7763,7 +7670,7 @@ impl FsCore {
                         }
 
                         // In overlay mode with unsealed branch, merge upper and lower entries.
-                        // For sealed branches (Eager/CloneEager), only show upper entries.
+                        // For sealed branches (Eager), only show upper entries.
                         if self.should_fallback_to_lower(pid) {
                             return self.readdir_plus_overlay(pid, path, children, &nodes);
                         }

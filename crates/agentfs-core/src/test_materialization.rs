@@ -3,10 +3,12 @@
 
 //! Tests for overlay materialization modes (F15.5)
 //!
-//! This module tests the three materialization strategies:
+//! This module tests the two materialization strategies:
 //! - **Lazy**: Files remain in lower layer until first write (O(1) branch creation)
-//! - **Eager**: All files copied from lower to upper at branch creation (ZFS-like isolation)
-//! - **CloneEager**: Same as Eager but uses reflink when available
+//! - **Eager**: All files copied from lower to upper at branch creation
+//!   (ZFS-like isolation), using reflink/clonefile/block-clone when the
+//!   backstore filesystem supports it and falling back to byte-copy
+//!   otherwise.
 //!
 //! See [AgentFS.md §Overlay Materialization Modes] for detailed semantics.
 
@@ -37,7 +39,7 @@ fn create_overlay_core(
     lower_dir: &Path,
     backstore_dir: &Path,
     materialization: MaterializationMode,
-    require_clone_support: bool,
+    require_reflink: bool,
 ) -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,
@@ -74,7 +76,7 @@ fn create_overlay_core(
             copyup_mode: CopyUpMode::Lazy,
             visible_subdir: None,
             materialization,
-            require_clone_support,
+            require_reflink,
             path_policy: PathPolicyConfig::default(),
         },
         interpose: InterposeConfig::default(),
@@ -333,7 +335,7 @@ fn test_materialization_clone_eager_fallback_to_eager() {
     let core = create_overlay_core(
         &lower_dir,
         &backstore_dir,
-        MaterializationMode::CloneEager,
+        MaterializationMode::Eager,
         false, // Don't require reflink, allow fallback
     );
 
@@ -350,7 +352,7 @@ fn test_materialization_clone_eager_fallback_to_eager() {
     let branch_info = branches.iter().find(|b| b.id == branch_id).unwrap();
     assert_eq!(
         branch_info.materialization_mode,
-        MaterializationMode::CloneEager
+        MaterializationMode::Eager
     );
 
     // Files should be accessible
@@ -365,12 +367,12 @@ fn test_materialization_clone_eager_fallback_to_eager() {
     }
 }
 
-/// T15.5.7: Branch creation fails when require_clone_support=true and reflink unavailable
+/// T15.5.7: Branch creation fails when require_reflink=true and reflink unavailable
 ///
-/// Properties verified: Branch creation fails when `require_clone_support=true` and reflink unavailable
+/// Properties verified: Branch creation fails when `require_reflink=true` and reflink unavailable
 /// Steps:
 /// 1. Create lower layer on ext4/tmpfs
-/// 2. Attempt branch creation with materialization=CloneEager and require_clone_support=true
+/// 2. Attempt branch creation with materialization=CloneEager and require_reflink=true
 /// 3. Verify creation fails with actionable error message
 #[test]
 fn test_materialization_clone_eager_require_clone_fails() {
@@ -389,7 +391,7 @@ fn test_materialization_clone_eager_require_clone_fails() {
     let core = create_overlay_core(
         &lower_dir,
         &backstore_dir,
-        MaterializationMode::CloneEager,
+        MaterializationMode::Eager,
         true, // Require reflink support
     );
 
@@ -411,7 +413,7 @@ fn test_materialization_clone_eager_require_clone_fails() {
         // On filesystems without reflink, it should fail with Unsupported error
         assert!(
             result.is_err(),
-            "Branch creation should fail when require_clone_support=true and reflink unavailable"
+            "Branch creation should fail when require_reflink=true and reflink unavailable"
         );
     }
 }
@@ -524,7 +526,7 @@ fn test_materialization_mode_persisted_in_branch_metadata() {
         let core = create_overlay_core(
             &lower_dir,
             &backstore_dir_clone,
-            MaterializationMode::CloneEager,
+            MaterializationMode::Eager,
             false,
         );
         let pid = core.register_process(1, 1, 1000, 1000);
@@ -537,7 +539,7 @@ fn test_materialization_mode_persisted_in_branch_metadata() {
         let branch_info = branches.iter().find(|b| b.id == branch_id).unwrap();
         assert_eq!(
             branch_info.materialization_mode,
-            MaterializationMode::CloneEager,
+            MaterializationMode::Eager,
             "CloneEager mode should be recorded in branch metadata"
         );
     }
@@ -621,7 +623,7 @@ fn test_materialization_default_mode() {
         "Default OverlayConfig should have Lazy materialization"
     );
     assert!(
-        !overlay_config.require_clone_support,
+        !overlay_config.require_reflink,
         "Default OverlayConfig should not require clone support"
     );
 }

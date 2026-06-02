@@ -143,12 +143,11 @@ mod unix_only {
         #[default]
         #[value(name = "lazy")]
         Lazy,
-        /// Copy all files to upper layer at branch creation. ZFS-like isolation.
+        /// Copy all files to upper layer at branch creation; uses
+        /// reflink when the backstore filesystem supports it,
+        /// byte-copy otherwise.  ZFS-like isolation.
         #[value(name = "eager")]
         Eager,
-        /// Use reflink to materialize. Falls back to eager if unsupported.
-        #[value(name = "clone-eager")]
-        CloneEager,
     }
 
     impl MaterializationModeKind {
@@ -156,7 +155,6 @@ mod unix_only {
             match self {
                 Self::Lazy => AgentfsMaterializationMode::lazy(),
                 Self::Eager => AgentfsMaterializationMode::eager(),
-                Self::CloneEager => AgentfsMaterializationMode::clone_eager(),
             }
         }
     }

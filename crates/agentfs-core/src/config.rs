@@ -178,6 +178,67 @@ impl Default for FsConfig {
     }
 }
 
+impl FsConfig {
+    /// Build the default user-facing AgentFS configuration for a given workspace.
+    ///
+    /// This is the constructor that **all real entry points** (the WinFsp host,
+    /// the FUSE host(s), and the snapshots daemon) should use — `Default::default()`
+    /// remains the historical InMemory + overlay-off configuration so existing
+    /// unit tests keep compiling unchanged.
+    ///
+    /// Spec: `specs/Public/Configuration.md` § "Filesystem Snapshots" /
+    /// `[agentfs]` section, `specs/Public/AgentFS/AgentFS-Core.md`
+    /// § "Materialization Modes" (the reflink-using `Eager` mode), and
+    /// the workspace-root definition in `specs/Public/Glossary.md`
+    /// § "Workspace".
+    ///
+    /// What this produces (the new default user experience):
+    ///
+    /// - **HostFs backstore** at `<workspace_root>/.ah/backstore`
+    ///   (`prefer_native_snapshots = true`), so upper-layer writes land on a
+    ///   real filesystem and the reflink/clonefile/block-clone optimization
+    ///   in `crate::reflink` can actually fire.
+    /// - **Overlay enabled** with `lower_root = <workspace_root>`, so the
+    ///   user's source tree is visible read-through and per-branch
+    ///   divergence is materialized into the backstore.
+    /// - **Materialization = `Eager`**.  Branch creation reflinks the
+    ///   lower-layer tree into the upper layer (APFS clonefile,
+    ///   Btrfs/XFS reflink, ReFS block clone) — per-file metadata-only
+    ///   work, no byte copies on a reflink-capable backstore.  This
+    ///   gives ZFS-like point-in-time isolation, which is the right
+    ///   choice for end-user workstations where background activity
+    ///   (file sync, IDE indexing, package managers) may mutate the
+    ///   lower layer mid-session.  `require_reflink = false`: on a
+    ///   non-reflink filesystem we transparently degrade to byte-copy.
+    ///   CI admins running in controlled environments should override
+    ///   to `Lazy` to skip materialization entirely — see
+    ///   `MaterializationMode::Lazy`.
+    ///
+    /// Callers that need a different shape (notably `InMemory` backstore for
+    /// unit tests, or a no-overlay raw FsCore) should mutate the returned
+    /// value or use `FsConfig::default()` and set fields explicitly.
+    pub fn for_workspace(workspace_root: impl Into<PathBuf>) -> Self {
+        let workspace_root = workspace_root.into();
+        let backstore_root = workspace_root.join(".ah").join("backstore");
+        Self {
+            backstore: BackstoreMode::HostFs {
+                root: backstore_root,
+                prefer_native_snapshots: true,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(workspace_root),
+                copyup_mode: CopyUpMode::Lazy,
+                visible_subdir: None,
+                materialization: MaterializationMode::Eager,
+                require_reflink: false,
+                path_policy: PathPolicyConfig::default(),
+            },
+            ..Self::default()
+        }
+    }
+}
+
 /// Security/permissions/ownership policy
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -280,13 +341,19 @@ pub struct OverlayConfig {
     /// See `MaterializationMode` for detailed semantics.
     #[serde(default)]
     pub materialization: MaterializationMode,
-    /// Require filesystem clone support for CloneEager mode (default: false)
+    /// Require filesystem reflink support for `Eager` materialization.
+    /// (default: false)
     ///
-    /// When true and `materialization` is `CloneEager`, branch creation fails with
-    /// an actionable error if the backstore filesystem doesn't support reflink.
-    /// When false, CloneEager falls back to Eager mode.
-    #[serde(default)]
-    pub require_clone_support: bool,
+    /// When true and `materialization == Eager`, branch creation fails
+    /// with an actionable error if the backstore filesystem doesn't
+    /// support reflink/clonefile/block-clone.  When false, the per-file
+    /// path silently falls back to byte-copy.
+    ///
+    /// Renamed from `require_clone_support` — the `CloneEager`
+    /// materialization variant was merged into `Eager` (see
+    /// `MaterializationMode`).
+    #[serde(default, alias = "require_clone_support")]
+    pub require_reflink: bool,
     /// Path access policy (writable carve-outs, blacklist, default policy for outside-workspace paths)
     #[serde(default)]
     pub path_policy: PathPolicyConfig,
@@ -300,7 +367,7 @@ impl Default for OverlayConfig {
             copyup_mode: CopyUpMode::Lazy,
             visible_subdir: None,
             materialization: MaterializationMode::default(),
-            require_clone_support: false,
+            require_reflink: false,
             path_policy: PathPolicyConfig::default(),
         }
     }
@@ -327,46 +394,48 @@ pub enum CopyUpMode {
 ///
 /// See [AgentFS.md §Overlay Materialization Modes](specs/Public/AgentFS/AgentFS.md)
 /// for detailed semantics and use case guidance.
+///
+/// **Two modes only.**  An earlier draft of the spec had a third
+/// variant `CloneEager` for "reflink-based eager".  It was folded into
+/// `Eager`: when the backstore filesystem supports reflink/clonefile/
+/// block-clone, `Eager` uses it automatically (cheap, metadata-only);
+/// otherwise it falls back to byte-copy.  `require_reflink` lets the
+/// caller force a hard failure instead of the silent byte-copy
+/// fallback.  See `crate::reflink` for the per-platform syscalls and
+/// the cached capability probe.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum MaterializationMode {
-    /// No upfront materialization - files remain in lower layer until first write.
+    /// No upfront materialization — files remain in the lower layer
+    /// until first write.  O(1) branch creation, minimal storage
+    /// overhead.  Lower-layer mutations after branch creation may
+    /// become visible to branch processes that haven't yet accessed
+    /// the affected files.
     ///
-    /// This is the default mode, providing O(1) branch creation time and minimal
-    /// storage overhead. Files are copied to upper layer on-demand when written.
-    ///
-    /// **Note**: In lazy mode, modifications to the lower layer after branch creation
-    /// may be visible to branch processes that haven't yet accessed those files.
-    /// Use this mode in controlled environments (CI, containers) where the lower
-    /// layer is stable.
+    /// **Best for**: controlled environments (CI runners, containers,
+    /// dedicated build machines) where the lower layer is stable and
+    /// not subject to concurrent modifications.  This is the right
+    /// choice for CI admins.
     #[default]
     Lazy,
 
-    /// Eager materialization - copy all lower layer files to upper at branch creation.
+    /// Eager materialization — copy every lower-layer file into the
+    /// upper layer at branch creation, giving ZFS-like point-in-time
+    /// snapshot semantics: the branch sees a frozen view immune to
+    /// later lower-layer mutations.
     ///
-    /// Provides ZFS-like point-in-time snapshot semantics. The branch sees a frozen
-    /// view of the filesystem as it existed at branch creation time, completely
-    /// immune to subsequent lower layer modifications.
+    /// **Uses reflink/clonefile/block-clone when the backstore
+    /// filesystem supports it** (APFS, Btrfs, XFS-with-reflink, ReFS),
+    /// so per-file materialization is metadata-only — branch creation
+    /// is O(file-count syscalls), not O(bytes).  On a non-reflink
+    /// filesystem the per-file path falls back to a byte-copy, which
+    /// makes branch creation O(bytes); set `require_reflink=true` to
+    /// fail loudly instead of degrading silently.
     ///
-    /// Trade-offs:
-    /// - Branch creation time: O(n) where n = file count
-    /// - Storage overhead: Full copy of all files
-    /// - Use case: User machines where background activity may modify lower layer
+    /// **Best for**: end-user workstations where background activity
+    /// (file sync, IDE indexing, package managers) may modify the
+    /// lower layer during sandbox execution.  This is the user-facing
+    /// default selected by `FsConfig::for_workspace`.
     Eager,
-
-    /// Clone-eager materialization - use filesystem reflink to materialize.
-    ///
-    /// Same strong isolation guarantees as Eager mode, but uses filesystem-native
-    /// block cloning (APFS `clonefile()`, Btrfs/XFS reflink, ReFS block cloning)
-    /// to create upper entries with minimal storage overhead.
-    ///
-    /// Falls back to Eager mode if the backstore filesystem doesn't support reflink.
-    /// If `require_clone_support` is true, branch creation fails instead of falling back.
-    ///
-    /// Trade-offs:
-    /// - Branch creation time: O(n) metadata operations
-    /// - Storage overhead: Minimal (shared blocks via reflink)
-    /// - Use case: User machines with reflink-capable backstore
-    CloneEager,
 }
 
 /// Interpose configuration for FD-forwarding mode
