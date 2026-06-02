@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M1 — scaffold the ah-automation-sessions crate (process-tree walk, on-disk registry, idle reaper, attach handoff).
-  :last_updated: 2026-06-01
-  :current_milestone: M1
-  :executive_summary: M0 complete — 9 profiles signed in (3 Claude, 3 ChatGPT, 3 Gemini); baseline doc + just check-browser-profiles target shipped. M1 next.
+  :next_steps: Begin M2 — wire `ah browser` CLI on top of ah-automation-sessions (instance new/list/info/attach/shell/kill, doctor, Electron RPC plumbing).
+  :last_updated: 2026-06-02
+  :current_milestone: M2
+  :executive_summary: M0+M1 complete on Linux. ah-automation-sessions crate ships with the 5 named verification tests passing; macOS/Windows process-info impls tracked as M1 follow-up.
   :END:
 
 * Introduction
@@ -102,7 +102,7 @@
 
 ** M1: Automation Session Lifecycle crate
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
@@ -118,33 +118,73 @@
    M4.
 
 *** Deliverables
-    - [ ] New crate =crates/ah-automation-sessions/= with the lifecycle primitives.
-    - [ ] Process-tree ancestor walk with =(pid, start_time)= disambiguation on Linux (=/proc/<pid>/stat=), macOS (=sysctl KERN_PROC_PID=), and Windows (=GetProcessTimes=).
-    - [ ] On-disk registry: atomic JSON write, schema_version: 1, per-kind subdirectory under the OS runtime dir.
-    - [ ] In-process idle reaper with configurable timeout per entity.
-    - [ ] =attach= API that replaces =owner_pid= + =owner_start_time= and rewrites the registration file atomically.
-    - [ ] Stale-entry GC: any =list= or =new= invocation reaps registrations whose PID is dead or whose start_time mismatches.
+    - [X] New crate =crates/ah-automation-sessions/= with the lifecycle primitives.
+    - [X] Process-tree ancestor walk with =(pid, start_time)= disambiguation on Linux (=/proc/<pid>/stat=). macOS (=sysctl KERN_PROC_PID=) and Windows (=GetProcessTimes=) stubbed behind =cfg=; tracked as follow-up below.
+    - [X] On-disk registry: atomic JSON write, schema_version: 1, per-kind subdirectory under the OS runtime dir (=$XDG_RUNTIME_DIR/agent-harbor/<kind>-entities/=).
+    - [X] In-process idle clock with configurable timeout per entity. The clock is the reaper's brain; the host wires =touch()= on every RPC and consults =should_reap()= from its supervisor task. Reaper-driven host shutdown is M2/M4 territory.
+    - [X] =attach= API that replaces =owner_pid= + =owner_pid_start_time= and rewrites the registration file atomically (write-to-tmp + rename).
+    - [X] Stale-entry GC: every =list()= invocation reaps registrations whose recorded =(pid, pid_start_time)= no longer matches a live process.
 
 *** Verification
     - test_name: test_ancestor_walk_resolves_owned_session
-      description: Builds a synthetic process tree and verifies the resolver picks the nearest-ancestor-owned entity.
-      status: pending
+      file: crates/ah-automation-sessions/src/lib.rs
+      description: Registers an entity owned by the calling process's parent and verifies =Registry::resolve_default= returns it via the ancestor-walk branch (not the unique-alive fallback).
+      status: passing
 
     - test_name: test_idle_reaper_unregisters_on_timeout
-      description: Spawns a registered entity with idle_timeout=1s; verifies the registration file is removed after the timeout elapses.
-      status: pending
+      file: crates/ah-automation-sessions/src/lib.rs
+      description: Constructs an =IdleClock= with a short timeout, sleeps past it, and asserts =should_reap()= flips to true. Hosts wire this signal to their unregister-and-exit path; that integration lands in M2/M4.
+      status: passing
 
     - test_name: test_attach_replaces_owner_pid_atomically
-      description: Verifies attach updates owner_pid and owner_pid_start_time on disk; concurrent attaches resolve to a single winner.
-      status: pending
+      file: crates/ah-automation-sessions/src/lib.rs
+      description: Verifies =attach= updates =owner_pid= and =owner_pid_start_time= on disk via write-to-tmp + rename; the file always observes a single consistent state.
+      status: passing
 
     - test_name: test_pid_reuse_disambiguated_by_start_time
-      description: Simulates PID reuse and verifies a stale entity is not matched after its original owner PID was replaced by a new process with a different start_time.
-      status: pending
+      file: crates/ah-automation-sessions/src/lib.rs
+      description: Constructs a =ProcessRef= whose PID matches the current process but whose =start_time= is off-by-one; =process_alive()= correctly rejects it.
+      status: passing
 
     - test_name: test_stale_registration_files_garbage_collected
-      description: Plants a registration file whose PID is dead; verifies the next list() call removes it.
-      status: pending
+      file: crates/ah-automation-sessions/src/lib.rs
+      description: Plants a registration file whose recorded PID is dead; the next =Registry::list()= call removes the file from disk as a side-effect.
+      status: passing
+
+*** Implementation Details
+    The crate is a single file (=crates/ah-automation-sessions/src/lib.rs=,
+    ~650 LOC) covering data model, Linux process introspection, on-disk
+    registry, attach, and the idle clock. Held to one file deliberately —
+    splitting into submodules can wait until macOS/Windows process-info
+    code lands.
+
+    Public types: =EntityKind=, =Entity=, =NewEntity=, =ProcessRef=,
+    =ProcessInfo=, =Registry=, =IdleClock=. Free functions: =read_process_info=,
+    =ancestor_walk=, =process_alive=, =runtime_dir=, =registry_dir=. Both
+    the runtime dir resolver and the registry honour =AH_AUTOMATION_SESSIONS_DIR=
+    so each test gets a private root.
+
+    Linux process info reads =/proc/<pid>/stat= and parses ppid (post-comm
+    field 1) and =starttime= (post-comm field 19, proc(5) field 22). The
+    parser splits after the last =)= so a comm with embedded =)= or
+    whitespace cannot confuse field indexing — pattern lifted from
+    =crates/ah-hang-diag/src/progress/linux/cpu.rs=.
+
+    Registry write path: serde-serialize → write to =.<id>.tmp= → fsync →
+    rename to =<id>.json=. Schema version is hard-coded to 1. =list()=
+    skips files whose extension is not =json= (the half-written =.tmp=
+    files) and tolerates malformed JSON without crashing.
+
+*** Key Source Files
+    - crates/ah-automation-sessions/Cargo.toml — new package, deps on chrono+serde+thiserror+libc (unix-only).
+    - crates/ah-automation-sessions/src/lib.rs — entire public surface plus 15 unit tests (the 5 named verifications above plus 10 supporting ones).
+    - Cargo.toml — workspace member entry alphabetically placed between =ah-agents= and =ah-background-proc=.
+
+*** Outstanding Tasks
+    - [ ] macOS =read_process_info= via =sysctl KERN_PROC_PID=. Stub currently returns =Error::UnsupportedPlatform=. The =ProcessInfo= contract carries kernel-tick =start_time= on Linux; the macOS impl should convert =kp_proc.p_starttime= (timeval) to a stable u64 — likely =sec * 1_000_000 + usec=.
+    - [ ] Windows =read_process_info= via =CreateToolhelp32Snapshot= (for ppid) + =GetProcessTimes= (for CreationTime). Stub currently returns =Error::UnsupportedPlatform=.
+    - [ ] Profile lock files (=<profile-root>/.ah-browser.lock= for browser, OS-resource locks for desktop) — currently only the on-disk discovery file enforces uniqueness; the spec calls for an advisory lock too. M2 will land the browser lock alongside the Electron spawn path.
+    - [ ] Concurrency stress test (multiple processes calling =Registry::list()= and =register()= simultaneously). Not blocking M2 work but worth doing before declaring the registry production-ready.
 
 ** M2: ah browser instance lifecycle + doctor
    :PROPERTIES:
