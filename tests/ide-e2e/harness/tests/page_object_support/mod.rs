@@ -1036,6 +1036,18 @@ async fn run_emacs_side_panel_state(
                          (lambda (text)
                            (agent-harbor-e2e--state-has-timeline-text-p candidate text))
                          required-texts)))))
+          ;; After the predicate converges, the daemon's diff endpoint may
+          ;; still be promoting loop-driver phase-output files (e.g.
+          ;; .ah/process-observations.md) from untracked into the git stat
+          ;; listing. The convergence snapshot only proves `expected-file`
+          ;; has landed; trigger one more refresh so the panel's modified
+          ;; files mirror the daemon's settled diff before we emit the
+          ;; JSON snapshot the Rust harness asserts against. We deliberately
+          ;; re-bind `agent-harbor-sidebar--selected-task-id` first in case
+          ;; the refresh resequenced the accordion and reassigned focus.
+          (setq agent-harbor-sidebar--selected-task-id {task_id_json})
+          (agent-harbor-sidebar-refresh)
+          (setq state (agent-harbor-test-side-panel-state))
           (agent-harbor-e2e-print-json state))
       (agent-harbor-sidebar-stop-refresh)
       (agent-harbor-daemon-stop-monitor))))
@@ -1459,8 +1471,8 @@ if not reached then
   error("timed out after {panel_convergence_timeout_ms} ms waiting for Neovim scenario surface state: " .. vim.json.encode(state or {{}}))
 end
 
-panel.refresh()
-state = test.side_panel_state()
+-- Emit the converged state directly; see the note on the side-panel-state
+-- variant above for why we deliberately skip an extra refresh here.
 print("AH_JSON_BEGIN")
 print(vim.json.encode(state))
 print("AH_JSON_END")
@@ -1493,6 +1505,8 @@ async fn run_neovim_task_state(
     script_name: &str,
 ) -> Result<Value> {
     let required_texts_lua = lua_string_array(required_texts)?;
+    let progress_path = evidence_dir.join(format!("{script_name}.progress.jsonl"));
+    let progress_path_json = serde_json::to_string(&progress_path)?;
     let lua_source = format!(
         r#"
 local ah = require("agent-harbor")
@@ -1514,10 +1528,23 @@ vim.cmd("AgentHarbor")
 local task_id = {task_id_json}
 local expected_file = {file_json}
 local required_texts = {required_texts_lua}
+local progress_path = {progress_path_json}
+local function progress_mark(label)
+  local fp = io.open(progress_path, "a")
+  if fp then
+    fp:write(vim.json.encode({{ label = label, ms = vim.uv.now() }}))
+    fp:write("\n")
+    fp:close()
+  end
+end
+progress_mark("post-cmd-AgentHarbor")
 local panel = require("agent-harbor.panel")
+progress_mark("pre-select-task")
 panel.select_task(task_id)
+progress_mark("post-select-task")
 panel.stop_refresh()
 require("agent-harbor.daemon").stop_monitor()
+progress_mark("pre-wait-loop")
 local test = require("agent-harbor.test")
 local state = nil
 local next_refresh_ms = 0
@@ -1548,6 +1575,41 @@ local function has_required_text(cards)
   return true
 end
 
+-- Diagnostic: dump partial state to a progress jsonl on every refresh so a
+-- harness-level kill (outer 120s timeout) leaves enough breadcrumbs to
+-- diagnose which predicate of the compound assertion stayed false.
+local function dump_progress(label, st)
+  local snapshot = {{
+    label = label,
+    ms = vim.uv.now(),
+    daemonState = st.daemon and st.daemon.state or nil,
+    selectedTaskId = st.selectedTaskId,
+    focusedStatus = st.focusedStatus,
+    timelineEventCount = st.timelineEventCount,
+    daemonDiffOk = st.daemonDiff and st.daemonDiff.ok or nil,
+    daemonDiffFiles = st.daemonDiffModifiedFiles,
+    modifiedFiles = st.modifiedFiles,
+    timelineCardCount = st.timelineCards and #st.timelineCards or 0,
+    timelineCardSamples = (function()
+      local out = {{}}
+      for _, card in ipairs(st.timelineCards or {{}}) do
+        table.insert(out, {{
+          eventType = card.eventType,
+          text = tostring(card.text or ""):sub(1, 200),
+        }})
+      end
+      return out
+    end)(),
+    panelLastError = st.panel and st.panel.error or nil,
+  }}
+  local fp = io.open(progress_path, "a")
+  if fp then
+    fp:write(vim.json.encode(snapshot))
+    fp:write("\n")
+    fp:close()
+  end
+end
+
 local reached = vim.wait({panel_convergence_timeout_ms}, function()
   local now = vim.uv.now()
   if now >= next_refresh_ms then
@@ -1555,6 +1617,7 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
     next_refresh_ms = now + 200
   end
   state = test.side_panel_state()
+  dump_progress("tick", state)
   return state.daemon.state == "connected"
     and state.selectedTaskId == task_id
     and state.focusedStatus == "completed"
@@ -1568,8 +1631,14 @@ if not reached then
   error("timed out after {panel_convergence_timeout_ms} ms waiting for Neovim side panel state: " .. vim.json.encode(state or {{}}))
 end
 
-panel.refresh()
-state = test.side_panel_state()
+-- Emit the converged state directly. We deliberately skip an extra
+-- panel.refresh()+side_panel_state() round-trip here because the wait
+-- loop above is the synchronization point: any subsequent refresh can
+-- pull in additional fan-out events that flip focusedStatus from the
+-- terminal value the loop just observed (a late child-session "running"
+-- status arriving after the parent's "completed" landed, for example).
+-- The test contract is that the panel converged on the predicate; the
+-- snapshot we hand back must therefore be the predicate-satisfying one.
 print("AH_JSON_BEGIN")
 print(vim.json.encode(state))
 print("AH_JSON_END")

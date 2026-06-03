@@ -145,8 +145,19 @@
   (or (agent-harbor-sidebar--get "status" session) "unknown"))
 
 (defun agent-harbor-sidebar--event-status (event)
-  "Return status payload from EVENT when it is a status event."
-  (when (equal (agent-harbor-timeline--event-type event) "status")
+  "Return status payload from EVENT when it is a status event.
+
+Intentionally does NOT unwrap sub_agent envelopes. The task's overall
+status is the OUTER task's status, owned by the manager session that
+hosts the task in the daemon. Child-session status transitions (a
+sub-agent flipping from running to completed and back) arrive as
+sub_agent envelopes on the parent's history; folding those into
+`agent-harbor-sidebar--task-status' would make the focused-task status
+oscillate whenever a late child status event lands, even after the
+manager's terminal status has settled. The card-text and modified-files
+paths still unwrap envelopes so the timeline surface mirrors all
+activity."
+  (when (equal (agent-harbor-timeline--text-field "type" event) "status")
     (agent-harbor-timeline--text-field "status" event)))
 
 (defun agent-harbor-sidebar--latest-event-status-for-task (task-id)
@@ -185,6 +196,19 @@
         (mapcar #'agent-harbor-sidebar--session-id
                 (agent-harbor-sidebar--task-sessions-for task-id))))
 
+(defun agent-harbor-sidebar--sanitize-single-line (text)
+  "Return only the first non-empty line of TEXT.
+
+Daemon-supplied task titles can carry multi-line prompts (loop-driver and
+manager-harness sub-tasks embed `# Implementation Task\\n\\n## …' as the
+title fallback).  Accordion rows are single-line by design, so we collapse
+to the first line to keep the buffer write well-formed."
+  (when text
+    (or (and (stringp text)
+             (string-match "[^\r\n]+" text)
+             (match-string 0 text))
+        text)))
+
 (defun agent-harbor-sidebar--task-title (task)
   "Return display title for TASK."
   (let* ((task-id (agent-harbor-sidebar--task-id task))
@@ -192,10 +216,11 @@
          (labels (and sessions
                       (agent-harbor-sidebar--labels-from-full-session
                        (agent-harbor-sidebar--session-id (car sessions))))))
-    (or (and labels (agent-harbor-sidebar--label labels "agentHarbor.taskTitle"))
-        (and labels (agent-harbor-sidebar--label labels "agentHarborTaskTitle"))
-        (agent-harbor-sidebar--get "prompt" task)
-        task-id)))
+    (agent-harbor-sidebar--sanitize-single-line
+     (or (and labels (agent-harbor-sidebar--label labels "agentHarbor.taskTitle"))
+         (and labels (agent-harbor-sidebar--label labels "agentHarborTaskTitle"))
+         (agent-harbor-sidebar--get "prompt" task)
+         task-id))))
 
 (defun agent-harbor-sidebar--branch-id (session)
   "Return branch id for SESSION summary or full session."
@@ -380,11 +405,17 @@
     (nreverse task-ids)))
 
 (defun agent-harbor-sidebar--event-key (session-id event)
-  "Return stable event key for SESSION-ID EVENT."
-  (let* ((event-type (agent-harbor-timeline--event-type event))
+  "Return stable event key for SESSION-ID EVENT.
+
+For sub_agent envelopes we fingerprint on the inner event so the parent
+session's history merge dedupes by the actual fan-out payload — otherwise
+the same inner activity would deduplicate by the wrapper's identical
+\"sub_agent\" type signature."
+  (let* ((effective (agent-harbor-timeline-effective-event event))
+         (event-type (agent-harbor-timeline--event-type effective))
          (timestamp (number-to-string (agent-harbor-timeline-event-timestamp event)))
          (field (lambda (key)
-                  (or (agent-harbor-timeline--text-field key event) "")))
+                  (or (agent-harbor-timeline--text-field key effective) "")))
          (fields
           (pcase event-type
             ("status" (list (funcall field "status")))
@@ -423,7 +454,7 @@
                                 (funcall field "input_type")
                                 (funcall field "user_id")
                                 (funcall field "user_name")))
-            (_ (list (agent-harbor-timeline-event-text event))))))
+            (_ (list (agent-harbor-timeline-event-text effective))))))
     (mapconcat #'identity
                (list (or session-id "")
                      timestamp
@@ -487,10 +518,21 @@
    agent-harbor-sidebar--sse-clients))
 
 (defun agent-harbor-sidebar--refresh-diff-files (task-id)
-  "Refresh modified files for TASK-ID from the diff endpoint when available."
+  "Refresh modified files for TASK-ID from the diff endpoint when available.
+
+The daemon serializes `TaskDiffResponse' via Serde with
+`rename_all = \"camelCase\"', so the JSON field for untracked entries is
+`untrackedFiles', not `untracked_files'. `agent-harbor-sidebar--get'
+accepts both string and symbol keys, but the camelCase-vs-snake_case mix
+is real: query both spellings to stay compatible across the daemon's
+serialization tweaks. We also coerce the untracked payload to a list
+because `json-parse-string' returns either a list (plz backend) or a
+vector (url.el backend) depending on the available HTTP client."
   (condition-case nil
       (let* ((diff (agent-harbor-rest-task-diff task-id))
-             (untracked (or (agent-harbor-sidebar--get "untracked_files" diff) nil))
+             (untracked (or (agent-harbor-sidebar--get "untrackedFiles" diff)
+                            (agent-harbor-sidebar--get "untracked_files" diff)
+                            nil))
              (stat (or (agent-harbor-sidebar--get "stat" diff) ""))
              (stat-files
               (delq nil
@@ -499,7 +541,11 @@
                        (when (string-match "\\`[[:space:]]*\\([^|]+?\\)[[:space:]]*|" line)
                          (string-trim (match-string 1 line))))
                      (split-string stat "\n" t))))
-             (files (append untracked stat-files)))
+             (untracked-list (cond
+                              ((listp untracked) untracked)
+                              ((vectorp untracked) (append untracked nil))
+                              (t nil)))
+             (files (append untracked-list stat-files)))
         (puthash task-id (delete-dups files) agent-harbor-sidebar--task-diff-files))
     (error nil)))
 
@@ -512,8 +558,49 @@
     (error
      (puthash task-id nil agent-harbor-sidebar--task-feedback))))
 
+(defun agent-harbor-sidebar--deep-refresh-task (task-id live-session-ids-cell)
+  "Deep-refresh a single TASK-ID; LIVE-SESSION-IDS-CELL is a list-ref accumulator.
+
+Pulls the task's sessions, branches, diff, feedback, and each session's
+history into the local store. Expensive (5-7 REST round-trips per call), so
+`agent-harbor-sidebar-refresh' only runs it for the focused task to keep
+the panel responsive on daemons that host many task records."
+  (when task-id
+    (let ((sessions (agent-harbor-rest-task-sessions task-id)))
+      (puthash task-id sessions agent-harbor-sidebar--task-sessions)
+      (puthash task-id
+               (cl-loop for session in sessions
+                        for session-id = (agent-harbor-sidebar--session-id session)
+                        when session-id
+                        append (condition-case nil
+                                   (agent-harbor-rest-list-branches-raw session-id)
+                                 (error nil)))
+               agent-harbor-sidebar--task-branches)
+      (agent-harbor-sidebar--refresh-diff-files task-id)
+      (agent-harbor-sidebar--refresh-feedback task-id)
+      (dolist (session sessions)
+        (when-let ((session-id (agent-harbor-sidebar--session-id session)))
+          (when live-session-ids-cell
+            (setcar live-session-ids-cell
+                    (cons session-id (car live-session-ids-cell))))
+          (let* ((history (agent-harbor-rest-session-history session-id))
+                 (events (agent-harbor-sidebar--history-events history)))
+            (puthash session-id
+                     (or (agent-harbor-sidebar--get "total_count" history) 0)
+                     agent-harbor-sidebar--session-history-counts)
+            (agent-harbor-sidebar--merge-events session-id events))
+          (agent-harbor-sidebar--start-sse session-id))))))
+
 (defun agent-harbor-sidebar-refresh ()
-  "Refresh Agent Harbor sidebar model from the daemon."
+  "Refresh Agent Harbor sidebar model from the daemon.
+
+Only the currently focused task is deep-refreshed (sessions / branches /
+diff / feedback / history). Non-focused accordion rows render from the
+cheap `list_tasks' summary (status, title, session ids) so the accordion
+stays fresh without paying for an O(N) blast of per-task fan-out every
+poll cycle. This matches the spec contract that the focused task is the
+source of timeline cards and modified files; other rows are populated on
+demand when the user focuses them via `agent-harbor-sidebar--selected-task-id'."
   (interactive)
   (condition-case err
       (progn
@@ -532,32 +619,11 @@
                            :test #'equal)
             (setq agent-harbor-sidebar--selected-task-id
                   (agent-harbor-sidebar--task-id (car agent-harbor-sidebar--tasks))))
-          (let (live-session-ids)
-            (dolist (task agent-harbor-sidebar--tasks)
-              (let* ((task-id (agent-harbor-sidebar--task-id task))
-                     (sessions (agent-harbor-rest-task-sessions task-id)))
-                (puthash task-id sessions agent-harbor-sidebar--task-sessions)
-                (puthash task-id
-                         (cl-loop for session in sessions
-                                  for session-id = (agent-harbor-sidebar--session-id session)
-                                  when session-id
-                                  append (condition-case nil
-                                             (agent-harbor-rest-list-branches-raw session-id)
-                                           (error nil)))
-                         agent-harbor-sidebar--task-branches)
-                (agent-harbor-sidebar--refresh-diff-files task-id)
-                (agent-harbor-sidebar--refresh-feedback task-id)
-                (dolist (session sessions)
-                  (when-let ((session-id (agent-harbor-sidebar--session-id session)))
-                    (push session-id live-session-ids)
-                    (let* ((history (agent-harbor-rest-session-history session-id))
-                           (events (agent-harbor-sidebar--history-events history)))
-                      (puthash session-id
-                               (or (agent-harbor-sidebar--get "total_count" history) 0)
-                               agent-harbor-sidebar--session-history-counts)
-                      (agent-harbor-sidebar--merge-events session-id events))
-                    (agent-harbor-sidebar--start-sse session-id)))))
-            (agent-harbor-sidebar--stop-stale-sse live-session-ids))))
+          (let ((live-session-ids-cell (list nil)))
+            (agent-harbor-sidebar--deep-refresh-task
+             agent-harbor-sidebar--selected-task-id
+             live-session-ids-cell)
+            (agent-harbor-sidebar--stop-stale-sse (car live-session-ids-cell)))))
     (error
      (setq agent-harbor-sidebar--last-error (error-message-string err))))
   (agent-harbor-sidebar-render))
@@ -568,14 +634,20 @@
     (list (cons session-id (or (gethash session-id agent-harbor-sidebar--session-events) nil)))))
 
 (defun agent-harbor-sidebar--channel-routing-indicator ()
-  "Return the latest user presence route rendered for the focused task."
+  "Return the latest user presence route rendered for the focused task.
+
+Presence-change / notification-route signals can arrive as log /
+tool_output payloads inside a sub_agent envelope (the child session's
+own message).  Unwrap before extracting the indicator text so the focused
+task header surfaces the live route."
   (let (route)
     (dolist (session (agent-harbor-sidebar--selected-sessions))
       (when-let ((session-id (agent-harbor-sidebar--session-id session)))
         (dolist (event (or (gethash session-id agent-harbor-sidebar--session-events) nil))
-          (let ((message (or (agent-harbor-timeline--text-field "message" event)
-                             (agent-harbor-timeline--text-field "tool_output" event)
-                             (agent-harbor-timeline-event-text event))))
+          (let* ((effective (agent-harbor-timeline-effective-event event))
+                 (message (or (agent-harbor-timeline--text-field "message" effective)
+                              (agent-harbor-timeline--text-field "tool_output" effective)
+                              (agent-harbor-timeline-event-text effective))))
             (when (and (stringp message)
                        (string-match
                         "presence change:.*active_channel: \"\\([^\"]+\\)\"" message))
@@ -616,15 +688,27 @@
                (or (agent-harbor-sidebar--get "timestamp" right) 0))))))
 
 (defun agent-harbor-sidebar--modified-files ()
-  "Return modified files for the selected task."
+  "Return modified files for the selected task.
+
+Unwrap sub_agent envelopes so a child session's file_edit / diff events
+still register as modified files under the parent task.
+
+We `copy-sequence' the diff-file list before splicing because `append'
+shares its last argument's tail with the result, and the subsequent
+`delete-dups' / `delq' / `sort' calls below mutate the spine in place.
+Without the copy, those mutations would corrupt the cached value stored
+in `agent-harbor-sidebar--task-diff-files', shrinking it on every
+side-panel render."
   (let ((files nil))
     (dolist (entry (agent-harbor-sidebar--timeline-session-events))
       (dolist (event (cdr entry))
-        (when (equal (agent-harbor-timeline--event-type event) "file_edit")
-          (when-let ((file (agent-harbor-timeline--text-field "file_path" event)))
-            (push file files)))))
+        (let ((effective (agent-harbor-timeline-effective-event event)))
+          (when (equal (agent-harbor-timeline--event-type effective) "file_edit")
+            (when-let ((file (agent-harbor-timeline--text-field "file_path" effective)))
+              (push file files))))))
     (when-let ((task-id (agent-harbor-sidebar--selected-task-id)))
-      (setq files (append files (gethash task-id agent-harbor-sidebar--task-diff-files))))
+      (let ((diff-files (gethash task-id agent-harbor-sidebar--task-diff-files)))
+        (setq files (append files (copy-sequence diff-files)))))
     (sort (delete-dups (delq nil files)) #'string<)))
 
 (defun agent-harbor-sidebar--insert-task-row (task selected)

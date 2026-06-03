@@ -62,9 +62,48 @@
         (if (stringp decoded) decoded (json-encode value))))
      (t (format "%s" value)))))
 
+(defun agent-harbor-timeline-unwrap-sub-agent (event)
+  "Return the inner SessionEvent wrapped inside a sub_agent envelope EVENT.
+
+Sub-agent envelopes are fan-out wrappers the daemon places into a parent
+session's history when a child session emits an event.  The wrapped inner
+event is serialized as a JSON byte vector in the `innerEvent` field.  This
+helper round-trips it through `agent-harbor-timeline--bytes-to-string` and
+`json-read-from-string' to recover the original event, returning nil if
+the field is missing or malformed."
+  (let* ((raw (or (agent-harbor-timeline--get "innerEvent" event)
+                  (agent-harbor-timeline--get "inner_event" event)))
+         (json (cond
+                ((null raw) nil)
+                ((stringp raw) raw)
+                ((listp raw) (agent-harbor-timeline--bytes-to-string raw))
+                (t nil))))
+    (when (and (stringp json) (not (string-empty-p json)))
+      (condition-case nil
+          (let ((json-object-type 'alist)
+                (json-array-type 'list)
+                (json-key-type 'symbol))
+            (json-read-from-string json))
+        (error nil)))))
+
+(defun agent-harbor-timeline-effective-event (event)
+  "Return the effective event for rendering EVENT.
+
+For sub_agent envelopes (fan-out from a child session into the parent
+task's timeline), this returns the inner SessionEvent so the rest of the
+rendering pipeline acts on the actual agent output (\"Review approved\",
+\"Supervisor marked …\", file_edit, tool_use, …).  For non-sub_agent
+events it returns EVENT unchanged."
+  (let ((raw-type (agent-harbor-timeline--text-field "type" event)))
+    (or (when (equal raw-type "sub_agent")
+          (agent-harbor-timeline-unwrap-sub-agent event))
+        event)))
+
 (defun agent-harbor-timeline--event-type (event)
   "Return EVENT type as a string."
-  (or (agent-harbor-timeline--text-field "type" event) "event"))
+  (or (agent-harbor-timeline--text-field "type"
+                                          (agent-harbor-timeline-effective-event event))
+      "event"))
 
 (defun agent-harbor-timeline-card-type (event)
   "Return the display card type for daemon EVENT."
@@ -77,8 +116,9 @@
 
 (defun agent-harbor-timeline--event-file-path (event)
   "Return a daemon file path from EVENT when present."
-  (or (agent-harbor-timeline--text-field "file_path" event)
-      (agent-harbor-timeline--text-field "path" event)))
+  (let ((effective (agent-harbor-timeline-effective-event event)))
+    (or (agent-harbor-timeline--text-field "file_path" effective)
+        (agent-harbor-timeline--text-field "path" effective))))
 
 (defun agent-harbor-timeline-event-timestamp (event)
   "Return EVENT timestamp or zero."
@@ -97,54 +137,63 @@
           index))
 
 (defun agent-harbor-timeline-event-text (event)
-  "Return readable timeline text for daemon EVENT."
-  (let ((type (agent-harbor-timeline--event-type event)))
+  "Return readable timeline text for daemon EVENT.
+
+Sub-agent envelopes are unwrapped via
+`agent-harbor-timeline-effective-event' so the rendered card text reflects
+the inner agent output (\"Review approved\", \"Supervisor marked …\",
+…) rather than an opaque \"sub_agent\" placeholder.  This is how the
+editor side panel surfaces content from manager → reviewer → supervisor
+sequential sub-agents — each child session id is not directly attached
+to the parent task in the REST `/api/v1/tasks/{id}/sessions' listing."
+  (let* ((effective (agent-harbor-timeline-effective-event event))
+         (type (or (agent-harbor-timeline--text-field "type" effective) "event")))
     (string-trim
      (cond
       ((equal type "status")
-       (format "Status: %s" (or (agent-harbor-timeline--text-field "status" event) "unknown")))
+       (format "Status: %s" (or (agent-harbor-timeline--text-field "status" effective) "unknown")))
       ((equal type "thought")
-       (or (agent-harbor-timeline--text-field "thought" event)
-           (agent-harbor-timeline--text-field "reasoning" event)
+       (or (agent-harbor-timeline--text-field "thought" effective)
+           (agent-harbor-timeline--text-field "reasoning" effective)
            "Agent reasoning"))
       ((equal type "tool_use")
        (string-join
         (delq nil (list "Tool started:"
-                        (agent-harbor-timeline--text-field "tool_name" event)
-                        (agent-harbor-timeline--text-field "tool_args" event)))
+                        (agent-harbor-timeline--text-field "tool_name" effective)
+                        (agent-harbor-timeline--text-field "tool_args" effective)))
         " "))
       ((equal type "tool_result")
        (string-join
         (delq nil (list "Tool finished:"
-                        (agent-harbor-timeline--text-field "tool_name" event)
-                        (agent-harbor-timeline--text-field "tool_output" event)))
+                        (agent-harbor-timeline--text-field "tool_name" effective)
+                        (agent-harbor-timeline--text-field "tool_output" effective)))
         " "))
       ((equal type "file_edit")
        (string-join
         (delq nil (list "Edited"
-                        (agent-harbor-timeline--text-field "file_path" event)
-                        (agent-harbor-timeline--text-field "description" event)))
+                        (agent-harbor-timeline--text-field "file_path" effective)
+                        (agent-harbor-timeline--text-field "description" effective)))
         " "))
       ((equal type "file_read")
-       (format "Read %s" (or (agent-harbor-timeline--text-field "file_path" event) "file")))
+       (format "Read %s" (or (agent-harbor-timeline--text-field "file_path" effective) "file")))
       ((equal type "user_input")
-       (or (agent-harbor-timeline--text-field "content" event) "User input"))
+       (or (agent-harbor-timeline--text-field "content" effective) "User input"))
       ((equal type "log")
-       (or (agent-harbor-timeline--text-field "message" event) "Log entry"))
+       (or (agent-harbor-timeline--text-field "message" effective) "Log entry"))
       ((equal type "error")
-       (format "Error: %s" (or (agent-harbor-timeline--text-field "message" event) "unknown")))
+       (format "Error: %s" (or (agent-harbor-timeline--text-field "message" effective) "unknown")))
       ((equal type "orchestration")
-       (or (agent-harbor-timeline--text-field "description" event)
-           (agent-harbor-timeline--text-field "kind" event)
+       (or (agent-harbor-timeline--text-field "description" effective)
+           (agent-harbor-timeline--text-field "kind" effective)
            "Orchestration"))
       ((equal type "delegation")
-       (or (agent-harbor-timeline--text-field "description" event)
-           (agent-harbor-timeline--text-field "kind" event)
+       (or (agent-harbor-timeline--text-field "description" effective)
+           (agent-harbor-timeline--text-field "kind" effective)
            "Delegation"))
       ((equal type "turn_complete")
        (format "Turn complete: %s"
-               (or (agent-harbor-timeline--text-field "stop_reason" event) "complete")))
-      (t (json-encode event))))))
+               (or (agent-harbor-timeline--text-field "stop_reason" effective) "complete")))
+      (t (json-encode effective))))))
 
 (defun agent-harbor-timeline-cards (session-events)
   "Return timeline cards from SESSION-EVENTS.

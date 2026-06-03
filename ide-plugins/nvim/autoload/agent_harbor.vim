@@ -270,12 +270,24 @@ function! s:Label(labels, key) abort
   return s:Get(a:labels, a:key, s:Get(a:labels, substitute(a:key, '\.', '', 'g')))
 endfunction
 
+" Daemon-supplied task titles can carry multi-line prompts (loop-driver and
+" manager-harness sub-tasks embed `# Implementation Task\n\n## …` as the
+" title fallback). Accordion rows are single-line by design, so collapse
+" to the first line to keep buffer writes well-formed.
+function! s:SanitizeSingleLine(text) abort
+  if type(a:text) != v:t_string
+    return a:text
+  endif
+  let l:match = matchstr(a:text, '[^\r\n]\+')
+  return empty(l:match) ? a:text : l:match
+endfunction
+
 function! s:TaskTitle(task) abort
   let l:id = s:TaskId(a:task)
   let l:sessions = l:id is v:null ? [] : s:TaskSessions(l:id)
   let l:first = empty(l:sessions) ? {} : get(s:state.full_sessions, s:SessionId(l:sessions[0]), {})
   let l:labels = s:Get(s:Get(l:first, 'task', {}), 'labels', {})
-  return s:Label(l:labels, 'agentHarbor.taskTitle') ?? s:Label(l:labels, 'agentHarborTaskTitle') ?? s:Get(a:task, 'prompt', l:id)
+  return s:SanitizeSingleLine(s:Label(l:labels, 'agentHarbor.taskTitle') ?? s:Label(l:labels, 'agentHarborTaskTitle') ?? s:Get(a:task, 'prompt', l:id))
 endfunction
 
 function! s:SelectedTask() abort
@@ -412,8 +424,60 @@ function! s:TextField(event, key) abort
   return string(l:value)
 endfunction
 
+" Decode the inner SessionEvent wrapped inside a sub_agent fan-out envelope.
+" The REST contract serializes the wrapped event as a JSON byte vector
+" (`innerEvent`). Round-trip it through `s:TextField` (which decodes byte
+" arrays back into UTF-8) and `json_decode()` to recover the original event.
+" Returns v:null when the field is missing or malformed.
+function! s:UnwrapSubAgent(event) abort
+  let l:raw = s:Get(a:event, 'innerEvent')
+  if l:raw is v:null
+    let l:raw = s:Get(a:event, 'inner_event')
+  endif
+  if l:raw is v:null
+    return v:null
+  endif
+  let l:json = v:null
+  if type(l:raw) == v:t_string
+    let l:json = l:raw
+  elseif type(l:raw) == v:t_list && s:IsByteArray(l:raw)
+    let l:json = join(map(copy(l:raw), 'nr2char(v:val)'), '')
+  endif
+  if type(l:json) != v:t_string || empty(l:json)
+    return v:null
+  endif
+  try
+    let l:decoded = json_decode(l:json)
+  catch
+    return v:null
+  endtry
+  if type(l:decoded) != v:t_dict
+    return v:null
+  endif
+  return l:decoded
+endfunction
+
+" Return the effective event seen by the user. For sub_agent envelopes
+" (fan-out from a child session into the parent task's timeline), this returns
+" the inner SessionEvent so the rest of the rendering pipeline acts on the
+" actual agent output ("Review approved", "Supervisor marked …", a file_edit,
+" a tool_use, …). For non-sub_agent events it returns the event unchanged.
+function! s:EffectiveEvent(event) abort
+  if type(a:event) != v:t_dict
+    return a:event
+  endif
+  let l:raw_type = s:TextField(a:event, 'type')
+  if l:raw_type ==# 'sub_agent'
+    let l:inner = s:UnwrapSubAgent(a:event)
+    if l:inner isnot v:null
+      return l:inner
+    endif
+  endif
+  return a:event
+endfunction
+
 function! s:EventType(event) abort
-  return s:TextField(a:event, 'type') ?? 'event'
+  return s:TextField(s:EffectiveEvent(a:event), 'type') ?? 'event'
 endfunction
 
 function! s:CardType(event) abort
@@ -442,33 +506,37 @@ function! s:EventTimestamp(event) abort
 endfunction
 
 function! s:EventText(event) abort
-  let l:type = s:EventType(a:event)
+  " Sub-agent envelopes are unwrapped via s:EffectiveEvent so the rendered
+  " card text reflects the inner agent output (e.g. "Review approved",
+  " "Supervisor marked …") rather than an opaque "sub_agent" placeholder.
+  let l:effective = s:EffectiveEvent(a:event)
+  let l:type = s:TextField(l:effective, 'type') ?? 'event'
   if l:type ==# 'status'
-    return 'Status: ' .. (s:TextField(a:event, 'status') ?? 'unknown')
+    return 'Status: ' .. (s:TextField(l:effective, 'status') ?? 'unknown')
   elseif l:type ==# 'thought'
-    return s:TextField(a:event, 'thought') ?? s:TextField(a:event, 'reasoning') ?? 'Agent reasoning'
+    return s:TextField(l:effective, 'thought') ?? s:TextField(l:effective, 'reasoning') ?? 'Agent reasoning'
   elseif l:type ==# 'tool_use'
-    return s:Trim(join(filter(['Tool started:', s:TextField(a:event, 'tool_name'), s:TextField(a:event, 'tool_args')], 'v:val isnot v:null'), ' '))
+    return s:Trim(join(filter(['Tool started:', s:TextField(l:effective, 'tool_name'), s:TextField(l:effective, 'tool_args')], 'v:val isnot v:null'), ' '))
   elseif l:type ==# 'tool_result'
-    return s:Trim(join(filter(['Tool finished:', s:TextField(a:event, 'tool_name'), s:TextField(a:event, 'tool_output')], 'v:val isnot v:null'), ' '))
+    return s:Trim(join(filter(['Tool finished:', s:TextField(l:effective, 'tool_name'), s:TextField(l:effective, 'tool_output')], 'v:val isnot v:null'), ' '))
   elseif l:type ==# 'file_edit'
-    return s:Trim(join(filter(['Edited', s:TextField(a:event, 'file_path'), s:TextField(a:event, 'description')], 'v:val isnot v:null'), ' '))
+    return s:Trim(join(filter(['Edited', s:TextField(l:effective, 'file_path'), s:TextField(l:effective, 'description')], 'v:val isnot v:null'), ' '))
   elseif l:type ==# 'diff'
-    return s:Trim(join(filter(['Edited', s:TextField(a:event, 'path'), s:TextField(a:event, 'diff_preview')], 'v:val isnot v:null'), ' '))
+    return s:Trim(join(filter(['Edited', s:TextField(l:effective, 'path'), s:TextField(l:effective, 'diff_preview')], 'v:val isnot v:null'), ' '))
   elseif l:type ==# 'file_read'
-    return 'Read ' .. (s:TextField(a:event, 'file_path') ?? 'file')
+    return 'Read ' .. (s:TextField(l:effective, 'file_path') ?? 'file')
   elseif l:type ==# 'user_input'
-    return s:TextField(a:event, 'content') ?? 'User input'
+    return s:TextField(l:effective, 'content') ?? 'User input'
   elseif l:type ==# 'log'
-    return s:TextField(a:event, 'message') ?? 'Log entry'
+    return s:TextField(l:effective, 'message') ?? 'Log entry'
   elseif l:type ==# 'error'
-    return 'Error: ' .. (s:TextField(a:event, 'message') ?? 'unknown')
+    return 'Error: ' .. (s:TextField(l:effective, 'message') ?? 'unknown')
   elseif index(['orchestration', 'delegation', 'sub_agent'], l:type) >= 0
-    return s:TextField(a:event, 'description') ?? s:TextField(a:event, 'kind') ?? l:type
+    return s:TextField(l:effective, 'description') ?? s:TextField(l:effective, 'kind') ?? l:type
   elseif l:type ==# 'turn_complete'
-    return 'Turn complete: ' .. (s:TextField(a:event, 'stop_reason') ?? 'complete')
+    return 'Turn complete: ' .. (s:TextField(l:effective, 'stop_reason') ?? 'complete')
   endif
-  return json_encode(a:event)
+  return json_encode(l:effective)
 endfunction
 
 function! s:CompareCards(left, right) abort
@@ -487,6 +555,9 @@ function! s:TimelineCards() abort
     for l:event in get(s:state.session_events, l:sid, [])
       let l:index += 1
       let l:order += 1
+      " Unwrap sub_agent envelopes so card metadata (type, file path) tracks
+      " the child session's actual fan-out payload.
+      let l:effective = s:EffectiveEvent(l:event)
       let l:type = s:EventType(l:event)
       call add(l:cards, {
             \ 'id': printf('%s:%s:%s:%s', l:sid, s:EventTimestamp(l:event), l:type, l:index),
@@ -494,7 +565,7 @@ function! s:TimelineCards() abort
             \ 'type': s:CardType(l:event),
             \ 'eventType': l:type,
             \ 'timestamp': s:EventTimestamp(l:event),
-            \ 'filePath': s:TextField(l:event, 'file_path') ?? s:TextField(l:event, 'path'),
+            \ 'filePath': s:TextField(l:effective, 'file_path') ?? s:TextField(l:effective, 'path'),
             \ 'text': s:EventText(l:event),
             \ 'order': l:order,
             \ })
@@ -508,6 +579,10 @@ function! s:TimelineCards() abort
 endfunction
 
 function! s:ChannelRoutingIndicator() abort
+  " Presence-change / notification-route signals can arrive as log /
+  " tool_output payloads inside a sub_agent envelope (the child session's
+  " own message). Unwrap before extracting the indicator text so the
+  " focused task header surfaces the live route.
   let l:route = v:null
   for l:session in s:SelectedSessions()
     let l:sid = s:SessionId(l:session)
@@ -515,7 +590,8 @@ function! s:ChannelRoutingIndicator() abort
       continue
     endif
     for l:event in get(s:state.session_events, l:sid, [])
-      let l:message = s:TextField(l:event, 'message') ?? s:EventText(l:event)
+      let l:effective = s:EffectiveEvent(l:event)
+      let l:message = s:TextField(l:effective, 'message') ?? s:EventText(l:effective)
       let l:match = matchlist(l:message, 'presence change:.*active_channel: "\([^"]\+\)"')
       if !empty(l:match)
         let l:route = l:match[1]
@@ -536,7 +612,15 @@ function! s:TaskStatus(task) abort
   for l:session in s:TaskSessions(l:id)
     let l:sid = s:SessionId(l:session)
     for l:event in get(s:state.session_events, l:sid, [])
-      if s:EventType(l:event) ==# 'status'
+      " Intentionally DO NOT unwrap sub_agent envelopes here. The task's
+      " overall status is the OUTER task's status, owned by the manager
+      " session that hosts the task in the daemon. Child-session status
+      " transitions (a sub-agent flipping from running to completed and
+      " back) arrive as sub_agent envelopes on the parent's history;
+      " folding those in would make the focused-task status oscillate
+      " whenever a late child status event lands, even after the
+      " manager's terminal status has settled.
+      if s:TextField(l:event, 'type') ==# 'status'
         let l:ts = s:EventTimestamp(l:event)
         if l:ts >= l:latest_ts
           let l:latest_ts = l:ts
@@ -712,11 +796,12 @@ function! s:RefreshTaskData() abort
   if !l:selected_exists
     let s:state.selected_task_id = empty(s:state.tasks) ? v:null : s:TaskId(s:state.tasks[0])
   endif
-  for l:task in s:state.tasks
-    let l:id = s:TaskId(l:task)
-    if l:id is v:null
-      continue
-    endif
+  " Only deep-refresh the currently focused task. Non-focused accordion rows
+  " render from the cheap list_tasks summary so the panel stays responsive on
+  " daemons that host many task records (loop-driver PLANNING runs alone can
+  " push the per-tenant task count by an order of magnitude).
+  if s:state.selected_task_id isnot v:null
+    let l:id = s:state.selected_task_id
     let l:task_sessions = s:Get(s:Request('GET', '/tasks/' .. s:PathEscape(l:id) .. '/sessions', v:null, {'timeout_ms': 1500}), 'sessions', [])
     let s:state.task_sessions[l:id] = l:task_sessions
     try
@@ -736,7 +821,7 @@ function! s:RefreshTaskData() abort
       let s:state.session_history_counts[l:sid] = s:Get(l:history, 'total_count', 0)
       let s:state.session_events[l:sid] = s:HistoryEvents(l:history)
     endfor
-  endfor
+  endif
 endfunction
 
 function! s:NormalizeDir(path) abort

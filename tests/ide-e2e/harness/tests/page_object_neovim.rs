@@ -31,12 +31,25 @@ async fn test_page_objects_parse_neovim_side_panel() -> Result<()> {
         SINGLE_TASK_TITLE,
     )
     .await?;
-    let daemon = all_task_history(&harness, &posted.task_id).await?;
-    let daemon_sessions = task_sessions(&harness, &posted.task_id).await?;
-    let daemon_diff_files = task_diff_files(&harness, &posted.task_id).await?;
+    // Wait for terminal status and EXPECTED_FILE in the diff before driving
+    // the lua page-object so the panel observes a settled task.
+    let _initial_daemon = all_task_history(&harness, &posted.task_id).await?;
+    let _initial_diff_files = task_diff_files(&harness, &posted.task_id).await?;
 
     let mut host = RealPanelHost::neovim(&harness, &posted.task_id);
     let parsed = parse_all_page_objects(&mut host).await?;
+    // Re-snapshot the daemon AFTER the panel converges so both sides reflect
+    // the same point in time. Sub-agent fan-out (child sessions wrapping
+    // their events into the parent session via `register_parent_session`)
+    // is asynchronous: the parent's `total_count` keeps growing for a
+    // fraction of a second after the terminal status event lands. The
+    // task-level diff also keeps mutating as the loop driver promotes
+    // untracked phase-output files into git stat. Comparing the panel's
+    // late snapshot against an earlier daemon snapshot races against both,
+    // so re-fetch here to pin the comparison to the converged state.
+    let daemon = all_task_history(&harness, &posted.task_id).await?;
+    let daemon_sessions = task_sessions(&harness, &posted.task_id).await?;
+    let daemon_diff_files = task_diff_files(&harness, &posted.task_id).await?;
     assert_page_objects_match_daemon(
         &parsed,
         &posted,

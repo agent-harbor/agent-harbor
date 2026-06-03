@@ -31,12 +31,23 @@ async fn test_page_objects_parse_emacs_side_panel() -> Result<()> {
         SINGLE_TASK_TITLE,
     )
     .await?;
-    let daemon = all_task_history(&harness, &posted.task_id).await?;
-    let daemon_sessions = task_sessions(&harness, &posted.task_id).await?;
-    let daemon_diff_files = task_diff_files(&harness, &posted.task_id).await?;
+    // Wait for terminal status and EXPECTED_FILE in the diff before driving
+    // the elisp page-object so the panel observes a settled task.
+    let _initial_daemon = all_task_history(&harness, &posted.task_id).await?;
+    let _initial_diff_files = task_diff_files(&harness, &posted.task_id).await?;
 
     let mut host = RealPanelHost::emacs(&harness, &posted.task_id);
     let parsed = parse_all_page_objects(&mut host).await?;
+    // Re-snapshot the daemon AFTER the panel converges so both sides reflect
+    // the same point in time. The panel queries `/tasks/{id}/diff` during
+    // its refresh, but the daemon's diff response keeps mutating after the
+    // first terminal status lands: untracked files can be promoted into git
+    // stat (or vice versa) as the loop driver writes its phase-output JSON
+    // and supervisor decision files. Capturing the daemon snapshot at the
+    // very end pins the comparison to the converged state.
+    let daemon = all_task_history(&harness, &posted.task_id).await?;
+    let daemon_sessions = task_sessions(&harness, &posted.task_id).await?;
+    let daemon_diff_files = task_diff_files(&harness, &posted.task_id).await?;
     assert_page_objects_match_daemon(
         &parsed,
         &posted,

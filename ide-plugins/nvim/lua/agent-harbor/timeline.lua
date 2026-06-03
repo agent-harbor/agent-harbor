@@ -60,8 +60,61 @@ function M.text_field(key, event)
   return tostring(value)
 end
 
+-- Decode the inner SessionEvent wrapped inside a sub_agent / SubAgent fan-out
+-- envelope. The REST API contract serializes the wrapped event as a JSON byte
+-- vector (`innerEvent`), so we round-trip it through `bytes_to_string` (which
+-- turns `[u8]` payloads back into UTF-8 text) and `vim.json.decode` to recover
+-- the original event structure. Returns nil when the field is missing,
+-- malformed JSON, or not the expected byte/string shape. Exposed via `M.` so
+-- the panel's render layer can also see inner events through sub-agent
+-- envelopes (e.g. surfacing reviewer / supervisor text under the parent task
+-- timeline).
+function M.unwrap_sub_agent(event)
+  if type(event) ~= "table" then
+    return nil
+  end
+  local raw = event.innerEvent or event.inner_event
+  if raw == nil or raw == vim.NIL then
+    return nil
+  end
+  local json
+  if type(raw) == "string" then
+    json = raw
+  elseif type(raw) == "table" then
+    json = bytes_to_string(raw)
+  end
+  if type(json) ~= "string" or json == "" then
+    return nil
+  end
+  local ok, decoded = pcall(vim.json.decode, json)
+  if not ok or type(decoded) ~= "table" then
+    return nil
+  end
+  return decoded
+end
+
+-- Returns the "effective" event seen by the user. For sub_agent envelopes
+-- (fan-out from a child session into the parent task's timeline) this
+-- returns the inner SessionEvent so the rest of the render pipeline acts
+-- on the actual agent output ("Review approved", "Supervisor marked …",
+-- a file_edit, a tool_use, …). For non-sub_agent events it returns the
+-- event unchanged.
+function M.effective_event(event)
+  if type(event) ~= "table" then
+    return event
+  end
+  local raw_type = M.text_field("type", event)
+  if raw_type == "sub_agent" then
+    local inner = M.unwrap_sub_agent(event)
+    if inner then
+      return inner
+    end
+  end
+  return event
+end
+
 function M.event_type(event)
-  return M.text_field("type", event) or "event"
+  return M.text_field("type", M.effective_event(event)) or "event"
 end
 
 function M.card_type(event)
@@ -85,7 +138,8 @@ function M.card_type(event)
 end
 
 function M.event_file_path(event)
-  return M.text_field("file_path", event) or M.text_field("path", event)
+  local effective = M.effective_event(event)
+  return M.text_field("file_path", effective) or M.text_field("path", effective)
 end
 
 function M.event_timestamp(event)
@@ -114,34 +168,44 @@ local function joined(parts)
 end
 
 function M.event_text(event)
-  local event_type = M.event_type(event)
+  -- Sub-agent events wrap a child session's original SessionEvent so the
+  -- parent task's timeline can render fan-out activity inline. Recover the
+  -- inner event up-front via `effective_event` so the rendered card text
+  -- surfaces the actual agent output ("Review approved",
+  -- "Supervisor marked …", a file edit, a tool use, …) instead of an
+  -- opaque "sub_agent" placeholder. This is how the editor side panel sees
+  -- content from manager → reviewer → supervisor sequential sub-agents,
+  -- since each child's session id is registered against a separate task
+  -- in the REST `/api/v1/tasks/{id}/sessions` listing.
+  local effective = M.effective_event(event)
+  local event_type = M.text_field("type", effective) or "event"
   local text
   if event_type == "status" then
-    text = "Status: " .. (M.text_field("status", event) or "unknown")
+    text = "Status: " .. (M.text_field("status", effective) or "unknown")
   elseif event_type == "thought" then
-    text = M.text_field("thought", event) or M.text_field("reasoning", event) or "Agent reasoning"
+    text = M.text_field("thought", effective) or M.text_field("reasoning", effective) or "Agent reasoning"
   elseif event_type == "tool_use" then
-    text = joined({ "Tool started:", M.text_field("tool_name", event), M.text_field("tool_args", event) })
+    text = joined({ "Tool started:", M.text_field("tool_name", effective), M.text_field("tool_args", effective) })
   elseif event_type == "tool_result" then
-    text = joined({ "Tool finished:", M.text_field("tool_name", event), M.text_field("tool_output", event) })
+    text = joined({ "Tool finished:", M.text_field("tool_name", effective), M.text_field("tool_output", effective) })
   elseif event_type == "file_edit" then
-    text = joined({ "Edited", M.text_field("file_path", event), M.text_field("description", event) })
+    text = joined({ "Edited", M.text_field("file_path", effective), M.text_field("description", effective) })
   elseif event_type == "diff" then
-    text = joined({ "Edited", M.text_field("path", event), M.text_field("diff_preview", event) })
+    text = joined({ "Edited", M.text_field("path", effective), M.text_field("diff_preview", effective) })
   elseif event_type == "file_read" then
-    text = "Read " .. (M.text_field("file_path", event) or "file")
+    text = "Read " .. (M.text_field("file_path", effective) or "file")
   elseif event_type == "user_input" then
-    text = M.text_field("content", event) or "User input"
+    text = M.text_field("content", effective) or "User input"
   elseif event_type == "log" then
-    text = M.text_field("message", event) or "Log entry"
+    text = M.text_field("message", effective) or "Log entry"
   elseif event_type == "error" then
-    text = "Error: " .. (M.text_field("message", event) or "unknown")
+    text = "Error: " .. (M.text_field("message", effective) or "unknown")
   elseif event_type == "orchestration" or event_type == "delegation" or event_type == "sub_agent" then
-    text = M.text_field("description", event) or M.text_field("kind", event) or event_type
+    text = M.text_field("description", effective) or M.text_field("kind", effective) or event_type
   elseif event_type == "turn_complete" then
-    text = "Turn complete: " .. (M.text_field("stop_reason", event) or "complete")
+    text = "Turn complete: " .. (M.text_field("stop_reason", effective) or "complete")
   else
-    text = vim.json.encode(event)
+    text = vim.json.encode(effective)
   end
   return vim.trim(text or "")
 end

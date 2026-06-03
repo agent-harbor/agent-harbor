@@ -131,14 +131,31 @@ local function label(labels, key)
   return labels[key] or labels[key:gsub("%.", "")]
 end
 
+-- Reduce a daemon-supplied title to its first non-empty line. Loop-driver and
+-- manager-harness tasks routinely carry multi-line prompts ("# Implementation
+-- Task\n\n## Original Task\n…") as the task title fallback, and feeding those
+-- straight to `nvim_buf_set_lines` throws an "item contains newlines" error
+-- that aborts the entire render pass. The accordion row is a single line by
+-- design; truncating to the first line preserves the most informative summary
+-- without breaking the buffer write.
+local function sanitize_single_line(text)
+  if type(text) ~= "string" then
+    return text
+  end
+  local first = text:match("[^\r\n]+")
+  return first or text
+end
+
 local function task_title(task)
   local id = task_id(task)
   local sessions = id and task_sessions_for(id) or {}
   local labels = sessions[1] and labels_from_full_session(session_id(sessions[1])) or nil
-  return label(labels, "agentHarbor.taskTitle")
-    or label(labels, "agentHarborTaskTitle")
-    or get(task, "prompt")
-    or id
+  return sanitize_single_line(
+    label(labels, "agentHarbor.taskTitle")
+      or label(labels, "agentHarborTaskTitle")
+      or get(task, "prompt")
+      or id
+  )
 end
 
 local function selected_task()
@@ -264,7 +281,16 @@ local function pending_feedback_task_ids()
 end
 
 local function event_status(event)
-  if timeline.event_type(event) == "status" then
+  -- Intentionally DO NOT unwrap sub_agent envelopes here. The task's
+  -- overall status is the OUTER task's status, owned by the manager
+  -- session that hosts the task in the daemon. Child-session status
+  -- transitions (a sub-agent flipping from running to completed and back)
+  -- arrive as sub_agent envelopes on the parent's history; folding those
+  -- into `task_status` would make the focused-task status oscillate
+  -- whenever a late child status event lands, even after the manager's
+  -- terminal status has settled. The card-text and modified-files paths
+  -- still unwrap envelopes so the timeline surface mirrors all activity.
+  if timeline.text_field("type", event) == "status" then
     return timeline.text_field("status", event)
   end
   return nil
@@ -331,9 +357,13 @@ local function task_status(task)
 end
 
 local function event_key(session, event)
-  local event_type = timeline.event_type(event)
+  -- For sub_agent envelopes, fingerprint on the inner event so deduping is
+  -- driven by the actual fan-out payload (the wrapper duplicates as the
+  -- parent's history is re-fetched).
+  local effective = timeline.effective_event(event)
+  local event_type = timeline.event_type(effective)
   local function field(key)
-    return timeline.text_field(key, event) or ""
+    return timeline.text_field(key, effective) or ""
   end
   local fields = {}
   if event_type == "status" then
@@ -357,7 +387,7 @@ local function event_key(session, event)
   elseif event_type == "user_input" then
     fields = { field("content"), field("input_type"), field("user_id"), field("user_name") }
   else
-    fields = { timeline.event_text(event) }
+    fields = { timeline.event_text(effective) }
   end
   return table.concat({
     session or "",
@@ -606,6 +636,37 @@ local function refresh_feedback(id)
   end
 end
 
+-- Deep-refresh a single task: pull its sessions, diff, feedback, and stream
+-- each session's history into the local store. Expensive (5-7 REST round-trips
+-- per call), so M.refresh only runs it for the focused task to keep the panel
+-- responsive on daemons that host many task records (the loop driver alone
+-- creates one sub-task per role per iteration, and a PLANNING strategy run
+-- can easily expand the per-tenant task count by an order of magnitude).
+local function deep_refresh_task(id, live_ids)
+  if not id then
+    return
+  end
+  local sessions = rest.task_sessions(daemon.endpoint, id, { timeout_ms = 1500 })
+  state.task_sessions[id] = sessions
+  refresh_diff_files(id)
+  refresh_feedback(id)
+  for _, session in ipairs(sessions) do
+    local sid = session_id(session)
+    if sid then
+      if live_ids then
+        live_ids[sid] = true
+      end
+      local history = rest.session_history(daemon.endpoint, sid, {
+        timeout_ms = 1500,
+        limit = config.get().panel.history_limit,
+      })
+      state.session_history_counts[sid] = get(history, "total_count") or 0
+      merge_events(sid, history_events(history))
+      start_sse(sid)
+    end
+  end
+end
+
 function M.refresh()
   if state.refreshing then
     return
@@ -635,29 +696,17 @@ function M.refresh()
       state.selected_task_id = state.tasks[1] and task_id(state.tasks[1]) or nil
     end
 
+    -- Only deep-refresh the currently focused task. Non-focused tasks render
+    -- from the cheap `list_tasks` summary (status, title, session ids) so the
+    -- accordion stays fresh without paying for an O(N) blast of per-task
+    -- session / diff / feedback / history fan-out every poll cycle. This
+    -- matches the spec contract that the focused task is the source of
+    -- timeline cards and modified files; other accordion rows only show
+    -- their summary line and are populated on demand when the user focuses
+    -- them via `M.select_task`.
     local live_ids = {}
-    for _, task in ipairs(state.tasks) do
-      local id = task_id(task)
-      if id then
-        local sessions = rest.task_sessions(daemon.endpoint, id, { timeout_ms = 1500 })
-        state.task_sessions[id] = sessions
-        refresh_diff_files(id)
-        refresh_feedback(id)
-        for _, session in ipairs(sessions) do
-          local sid = session_id(session)
-          if sid then
-            live_ids[sid] = true
-            local history = rest.session_history(daemon.endpoint, sid, {
-              timeout_ms = 1500,
-              limit = config.get().panel.history_limit,
-            })
-            state.session_history_counts[sid] = get(history, "total_count") or 0
-            merge_events(sid, history_events(history))
-            start_sse(sid)
-          end
-        end
-      end
-    end
+    local focused_id = state.selected_task_id
+    deep_refresh_task(focused_id, live_ids)
     stop_stale_sse(live_ids)
   end)
   if not ok then
@@ -685,7 +734,12 @@ local function channel_routing_indicator()
     local sid = session_id(session)
     if sid then
       for _, event in ipairs(state.session_events[sid] or {}) do
-        local message = timeline.text_field("message", event) or timeline.event_text(event)
+        -- Presence-change / notification-route signals can arrive as
+        -- log/tool_output payloads inside a sub_agent envelope (child
+        -- session's own messages). Unwrap before extracting the indicator
+        -- text so the focused task header surfaces the live route.
+        local effective = timeline.effective_event(event)
+        local message = timeline.text_field("message", effective) or timeline.event_text(effective)
         if message then
           local channel = tostring(message):match('presence change:.*active_channel: "([^"]+)"')
             or tostring(message):match("notification_route=([%w_-]+)")
@@ -741,12 +795,15 @@ local function modified_files()
   local files = {}
   for _, entry in ipairs(timeline_session_events()) do
     for _, event in ipairs(entry.events or {}) do
-      local event_type = timeline.event_type(event)
+      -- Unwrap sub_agent envelopes so a child session's file_edit / diff
+      -- events still register as modified files under the parent task.
+      local effective = timeline.effective_event(event)
+      local event_type = timeline.event_type(effective)
       local file = nil
       if event_type == "file_edit" then
-        file = timeline.text_field("file_path", event)
+        file = timeline.text_field("file_path", effective)
       elseif event_type == "diff" then
-        file = timeline.text_field("path", event)
+        file = timeline.text_field("path", effective)
       end
       if file then
         files[file] = true
@@ -779,9 +836,33 @@ local function selected_task_diff_files()
 end
 
 local function add_line(lines, text, meta)
-  table.insert(lines, text)
-  if meta then
-    state.line_map[#lines] = meta
+  -- `nvim_buf_set_lines` rejects any element that contains embedded `\n`,
+  -- and a single bad line aborts the entire render. Daemon-supplied strings
+  -- (task prompts, diff error messages, last-error stack traces) can be
+  -- multi-line, so split them here defensively. Only the FIRST inserted line
+  -- carries the `meta` (task_id, action handler, …) because subsequent
+  -- continuation lines belong logically to the same row.
+  text = tostring(text or "")
+  if text:find("[\r\n]") then
+    local first = true
+    for part in text:gmatch("[^\r\n]+") do
+      table.insert(lines, part)
+      if first and meta then
+        state.line_map[#lines] = meta
+      end
+      first = false
+    end
+    if first then
+      table.insert(lines, "")
+      if meta then
+        state.line_map[#lines] = meta
+      end
+    end
+  else
+    table.insert(lines, text)
+    if meta then
+      state.line_map[#lines] = meta
+    end
   end
 end
 
