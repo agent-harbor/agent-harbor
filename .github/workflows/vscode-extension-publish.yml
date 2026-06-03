@@ -29,16 +29,16 @@ jobs:
       OVSX_PAT: ${{ secrets.OVSX_PAT }}
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: yarn
 
       - name: Setup just
-        uses: extractions/setup-just@v3
+        uses: extractions/setup-just@v4
 
       - name: Enable Corepack
         run: corepack enable

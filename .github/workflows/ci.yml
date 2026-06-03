@@ -44,7 +44,7 @@ jobs:
       pull-requests: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -129,7 +129,7 @@ jobs:
       AH_DEV_MODE: '1'
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -186,7 +186,7 @@ jobs:
 
       - name: Upload skipped tests report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: skipped-tests-${{ matrix.name }}-${{ matrix.shard }}
           path: .ci-skipped-tests/
@@ -220,10 +220,10 @@ jobs:
       pull-requests: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download all skipped test artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: skipped-tests-*
           path: .ci-skipped-tests
@@ -235,7 +235,7 @@ jobs:
 
       - name: Post skipped tests comment
         if: steps.report.outputs.has_skipped == 'true'
-        uses: marocchino/sticky-pull-request-comment@v2.9.4
+        uses: marocchino/sticky-pull-request-comment@v3.0.4
         with:
           header: 'skipped-tests-report'
           number: ${{ github.event.pull_request.number }}
@@ -243,7 +243,7 @@ jobs:
 
       - name: Remove skipped tests comment if none skipped
         if: steps.report.outputs.has_skipped == 'false'
-        uses: marocchino/sticky-pull-request-comment@v2.9.4
+        uses: marocchino/sticky-pull-request-comment@v3.0.4
         with:
           header: 'skipped-tests-report'
           number: ${{ github.event.pull_request.number }}
@@ -255,7 +255,7 @@ jobs:
     if: ${{ false }} # temporarily disabled
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -284,7 +284,7 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -308,7 +308,7 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -354,7 +354,7 @@ jobs:
       PREK_HOME: ${{ github.workspace }}/.tmp/prek-home
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -381,7 +381,7 @@ jobs:
 
       - name: Upload editor benchmark artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: editor-support-benchmarks
           path: |
@@ -395,10 +395,10 @@ jobs:
     continue-on-error: true
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Cache Windows DIY toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~\AppData\Local\agent-harbor\windows-diy
           key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
@@ -477,7 +477,7 @@ jobs:
           Get-ChildItem dist
 
       - name: Upload Windows Electron artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: electron-windows-x64
           path: dist/*
@@ -501,10 +501,10 @@ jobs:
       AH_DEV_MODE: '1'
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Cache Windows DIY toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~\AppData\Local\agent-harbor\windows-diy
           key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
@@ -548,7 +548,7 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v cargo-nextest >/dev/null 2>&1; then cargo install cargo-nextest --locked; fi"
 
       - name: Cache Cargo build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~\.cargo\registry\index
@@ -591,7 +591,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-windows-x64-${{ matrix.shard }}
           path: |
@@ -609,7 +609,7 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -633,7 +633,7 @@ jobs:
         run: just bundle-apk-all
 
       - name: Upload packages as artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-packages
           path: |
@@ -658,10 +658,10 @@ jobs:
           - debian:11
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           # upload-artifact strips the dist/ prefix, so download to dist/
@@ -704,10 +704,10 @@ jobs:
           - almalinux:9
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           # upload-artifact strips the dist/ prefix, so download to dist/
@@ -740,10 +740,10 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist
@@ -775,10 +775,10 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist
@@ -824,10 +824,10 @@ jobs:
             port: 8084
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist
