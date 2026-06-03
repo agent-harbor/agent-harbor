@@ -258,6 +258,14 @@ pub struct AgentfsInterposeStatusData {
     pub runtime_dir: Vec<u8>,
     pub last_error: Vec<u8>,
     pub repo_root: Vec<u8>,
+    /// Host path to the HostFs backstore upper layer created for this
+    /// session.  The sandbox bind-mounts this over the application's
+    /// workspace path so writes the daemon performs at
+    /// `backstore_root/<vfs_path>` are kernel-visible to the
+    /// interposed process at `workspace/<vfs_path>` while staying
+    /// invisible on the host.  See AgentFS.md §"Interpose Mode
+    /// Critical Requirements" for the isolation contract.
+    pub backstore_root: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

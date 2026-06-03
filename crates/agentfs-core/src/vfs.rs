@@ -1214,15 +1214,10 @@ impl FsCore {
         // Falls through to the byte-copy path on every other
         // configuration (in-memory backstore, non-reflink FS,
         // cross-volume lower/upper, etc.).
-        let abs_lower_path = self
-            .config
-            .overlay
-            .lower_root
-            .as_ref()
-            .map(|root| {
-                let rel = path.strip_prefix("/").unwrap_or(path);
-                root.join(rel)
-            });
+        let abs_lower_path = self.config.overlay.lower_root.as_ref().map(|root| {
+            let rel = path.strip_prefix("/").unwrap_or(path);
+            root.join(rel)
+        });
 
         let (content_id, file_len) = match abs_lower_path
             .as_deref()
@@ -6027,29 +6022,40 @@ impl FsCore {
                                     }
                                 }
 
-                                // Create the file and return a real fd. In
-                                // interpose mode with a HostFs backstore, the
-                                // host's workspace lower_dir is the source of
-                                // truth for kernel-level operations (exec,
-                                // chdir, sandboxed binaries that bypass the
-                                // shim). Writing only to the backstore upper
-                                // path leaves the file invisible to those
-                                // ops, which breaks any toolchain that does
-                                // open+write+exec or open+write+stat outside
-                                // the shim's hook chain (gcc -> ld -> exec
-                                // bin/nim is the canonical bench-nim case;
-                                // git init writing .git/{HEAD,config,…} that
-                                // it then re-reads via stat64 is another).
-                                //
-                                // Prefer the workspace `path` directly so the
-                                // new file is observable on the real fs the
-                                // moment fd_open returns. Fall back to the
-                                // backstore upper path if the workspace
-                                // create fails (read-only mount, permissions,
-                                // etc.) so non-workspace paths still work via
-                                // the backstore.
+                                // Spec: AgentFS.md §"Kernel-Backstore Proxy"
+                                // and §"Interpose Mode Critical Requirements"
+                                // are explicit — new file writes go to the
+                                // backstore upper layer; the backstore path
+                                // is never visible to applications.
+                                // Application-visible kernel paths come
+                                // from the sandbox's bind-mount of
+                                // backstore_root over the workspace path
+                                // (see crates/ah-cli/src/sandbox.rs and
+                                // crates/sandbox-core/src/process/mod.rs
+                                // mount_agentfs_overlay).  Writing the
+                                // create to the workspace path directly
+                                // breaks that isolation: the daemon runs
+                                // outside the sandbox's mount namespace,
+                                // so `open(workspace_path)` lands the file
+                                // on the host workspace, leaking past the
+                                // sandbox.  This is the regression
+                                // exercised by
+                                // `linux_sandbox_agentfs_interpose_does_not_leak_writes`.
                                 if let Some(backstore) = &self.backstore {
                                     use std::os::unix::io::IntoRawFd;
+
+                                    let upper_path = backstore
+                                        .root_path()
+                                        .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
+
+                                    if let Some(parent) = upper_path.parent() {
+                                        if let Err(e) = std::fs::create_dir_all(parent) {
+                                            return Err(format!(
+                                                "Failed to create parent directories: {}",
+                                                e
+                                            ));
+                                        }
+                                    }
 
                                     let mut open_options = std::fs::OpenOptions::new();
                                     open_options.read(read);
@@ -6064,84 +6070,46 @@ impl FsCore {
                                         open_options.append(true);
                                     }
 
-                                    // Try workspace first (the kernel-visible
-                                    // path). Ensure parent dirs exist on the
-                                    // workspace.
-                                    let workspace_open = if let Some(parent) = path.parent() {
-                                        let parent_created =
-                                            std::fs::create_dir_all(parent).is_ok();
-                                        if parent_created {
-                                            open_options.open(path)
-                                        } else {
-                                            Err(std::io::Error::other(
-                                                "parent unavailable on workspace",
-                                            ))
-                                        }
-                                    } else {
-                                        open_options.open(path)
-                                    };
-
-                                    // Track whether we opened on workspace
-                                    // (so we know whether to attempt the
-                                    // metadata-only second open below).
-                                    let mut opened_on_workspace = false;
-                                    let file = match workspace_open {
-                                        Ok(file) => {
-                                            opened_on_workspace = true;
-                                            file
-                                        }
-                                        Err(_workspace_err) => {
-                                            // Fall back to backstore upper path.
-                                            let upper_path = backstore.root_path().join(
-                                                vfs_path.strip_prefix("/").unwrap_or(vfs_path),
-                                            );
-                                            if let Some(parent) = upper_path.parent() {
-                                                if let Err(e) = std::fs::create_dir_all(parent) {
-                                                    return Err(format!(
-                                                        "Failed to create parent directories: {}",
-                                                        e
-                                                    ));
-                                                }
-                                            }
-                                            match open_options.open(&upper_path) {
-                                                Ok(f) => f,
-                                                Err(e) => {
-                                                    return Err(format!(
-                                                        "Failed to create new file: {}",
-                                                        e
-                                                    ));
-                                                }
-                                            }
+                                    let file = match open_options.open(&upper_path) {
+                                        Ok(f) => f,
+                                        Err(e) => {
+                                            return Err(format!(
+                                                "Failed to create new file: {}",
+                                                e
+                                            ));
                                         }
                                     };
 
-                                    // Set the requested creation mode on disk
-                                    // so subsequent kernel-level access(X_OK)
-                                    // and exec see the right bits without
-                                    // needing a separate chmod round-trip.
+                                    // Set the requested creation mode on the
+                                    // backstore file so subsequent
+                                    // kernel-level access(X_OK) and exec see
+                                    // the right bits through the sandbox
+                                    // bind-mount.
                                     {
                                         use std::os::unix::fs::PermissionsExt;
                                         let _ = std::fs::set_permissions(
-                                            path,
+                                            &upper_path,
                                             std::fs::Permissions::from_mode(create_mode & 0o7777),
                                         );
                                     }
 
-                                    // Chown the on-disk file to the caller's
-                                    // identity. The daemon runs as root, so
-                                    // an unqualified create yields a
-                                    // root-owned file that sandboxed processes
-                                    // (running as the host user) can't write
-                                    // to. git's append-style updates (e.g.
-                                    // `.git/logs/HEAD`, `.git/index`) open
-                                    // with O_APPEND|O_WRONLY and the very
-                                    // first `write()` returns EACCES against
-                                    // a root-owned 0644 file. Idempotent —
+                                    // Chown the on-disk backstore file to the
+                                    // caller's identity.  The daemon runs as
+                                    // root, so an unqualified create yields a
+                                    // root-owned file that sandboxed
+                                    // processes (running as the host user)
+                                    // can't write to.  git's append-style
+                                    // updates (e.g. `.git/logs/HEAD`,
+                                    // `.git/index`) open with
+                                    // O_APPEND|O_WRONLY and the very first
+                                    // `write()` returns EACCES against a
+                                    // root-owned 0644 file.  Idempotent —
                                     // chown to (uid, uid) when the daemon
-                                    // and caller are the same UID is a no-op.
-                                    if let Ok(c_path) =
-                                        std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-                                    {
+                                    // and caller are the same UID is a
+                                    // no-op.
+                                    if let Ok(c_path) = std::ffi::CString::new(
+                                        upper_path.as_os_str().as_encoded_bytes(),
+                                    ) {
                                         unsafe {
                                             libc::chown(
                                                 c_path.as_ptr(),
@@ -6155,63 +6123,47 @@ impl FsCore {
                                     self.clear_whiteout(&pid_struct, vfs_path);
 
                                     // Milestone 2 (2026-06-01): open the SAME
-                                    // workspace path a SECOND time and stash
-                                    // the fd as a `MetadataOnlyFd` on the upper
-                                    // VFS node.  The two opens produce
-                                    // independent kernel OFDs that point at
-                                    // the same inode — so the daemon's stat
-                                    // path can answer with `fstat(2)` on its
-                                    // cached fd (seeing any writes the caller
-                                    // makes through the shipped fd) without
-                                    // sharing the caller's file offset.  See
+                                    // backstore upper path a SECOND time and
+                                    // stash the fd as a `MetadataOnlyFd` on
+                                    // the upper VFS node.  The two opens
+                                    // produce independent kernel OFDs that
+                                    // point at the same inode — so the
+                                    // daemon's stat path can answer with
+                                    // `fstat(2)` on its cached fd (seeing
+                                    // any writes the caller makes through
+                                    // the shipped fd) without sharing the
+                                    // caller's file offset.  See
                                     // `MetadataOnlyFd` doc for the
                                     // safety/invariant discussion.
-                                    //
-                                    // Failures here are non-fatal — the
-                                    // existing `overlay_workspace_size_if_passthrough`
-                                    // fallback handles the no-cached-fd case
-                                    // (e.g., a daemon restart between fd_open
-                                    // and lstat).  We only attempt the cache
-                                    // when the primary open landed on the
-                                    // workspace path (the kernel-visible
-                                    // pathway); a backstore-fallback create
-                                    // gets no cached fd.
-                                    if opened_on_workspace {
-                                        let cached: Option<
-                                            std::sync::Arc<crate::types::MetadataOnlyFd>,
-                                        > = unsafe {
-                                            let c_path = std::ffi::CString::new(
-                                                path.as_os_str().as_encoded_bytes(),
-                                            );
-                                            match c_path {
-                                                Ok(c) => {
-                                                    // O_RDONLY + O_CLOEXEC.
-                                                    // O_NOFOLLOW would be
-                                                    // marginally safer but
-                                                    // the file was just
-                                                    // created in this code
-                                                    // path so the symlink
-                                                    // hazard doesn't apply.
-                                                    let raw = libc::open(
-                                                        c.as_ptr(),
-                                                        libc::O_RDONLY | libc::O_CLOEXEC,
-                                                    );
-                                                    if raw < 0 {
-                                                        None
-                                                    } else {
-                                                        Some(std::sync::Arc::new(
-                                                            crate::types::MetadataOnlyFd::from_raw_fd(raw),
-                                                        ))
-                                                    }
+                                    let cached: Option<
+                                        std::sync::Arc<crate::types::MetadataOnlyFd>,
+                                    > = unsafe {
+                                        let c_path = std::ffi::CString::new(
+                                            upper_path.as_os_str().as_encoded_bytes(),
+                                        );
+                                        match c_path {
+                                            Ok(c) => {
+                                                let raw = libc::open(
+                                                    c.as_ptr(),
+                                                    libc::O_RDONLY | libc::O_CLOEXEC,
+                                                );
+                                                if raw < 0 {
+                                                    None
+                                                } else {
+                                                    Some(std::sync::Arc::new(
+                                                        crate::types::MetadataOnlyFd::from_raw_fd(
+                                                            raw,
+                                                        ),
+                                                    ))
                                                 }
-                                                Err(_) => None,
                                             }
-                                        };
-                                        if let Some(arc) = cached {
-                                            let mut nodes = self.nodes.lock().unwrap();
-                                            if let Some(node) = nodes.get_mut(&file_node_id) {
-                                                node.passthrough_fd = Some(arc);
-                                            }
+                                            Err(_) => None,
+                                        }
+                                    };
+                                    if let Some(arc) = cached {
+                                        let mut nodes = self.nodes.lock().unwrap();
+                                        if let Some(node) = nodes.get_mut(&file_node_id) {
+                                            node.passthrough_fd = Some(arc);
                                         }
                                     }
 

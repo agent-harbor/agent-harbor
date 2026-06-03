@@ -75,10 +75,7 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
     /// this to use `crate::reflink::try_reflink`.  Backends that
     /// store content in memory or in formats that can't be reflinked
     /// (in-memory, bump-allocator) inherit the default.
-    fn allocate_from_reflink(
-        &self,
-        _src_path: &std::path::Path,
-    ) -> FsResult<ContentId> {
+    fn allocate_from_reflink(&self, _src_path: &std::path::Path) -> FsResult<ContentId> {
         Err(FsError::Unsupported)
     }
     fn sync(&self, _id: ContentId, _data_only: bool) -> FsResult<()> {
@@ -806,10 +803,7 @@ impl StorageBackend for HostFsBackend {
         Ok(id)
     }
 
-    fn allocate_from_reflink(
-        &self,
-        src_path: &std::path::Path,
-    ) -> FsResult<ContentId> {
+    fn allocate_from_reflink(&self, src_path: &std::path::Path) -> FsResult<ContentId> {
         // Allocate the content id and compute the target path inside
         // the backstore.  `crate::reflink::try_reflink` either creates
         // the destination via FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS),

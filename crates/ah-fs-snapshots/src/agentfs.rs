@@ -2360,15 +2360,39 @@ impl AgentFsProvider {
         // paths like `.agentfs-runtime/agentfs.sock` often exceed this limit. The actual
         // daemon socket path (e.g., in /var/folders/...) is preserved directly.
 
+        // Return the HostFs backstore upper-layer root as `exec_path`
+        // so the Linux sandbox's `workspace_path != exec_dir` check
+        // fires and `mount_agentfs_overlay` bind-mounts the backstore
+        // over the application's workspace path inside the sandbox's
+        // private mount namespace.  The shim sees the original
+        // workspace path; the daemon writes to
+        // `backstore_root/<vfs_path>` on the host fs; the bind-mount
+        // makes those writes kernel-visible inside the sandbox at
+        // `workspace/<vfs_path>` while the host's real workspace
+        // stays untouched.  See AgentFS.md §"Interpose Mode Critical
+        // Requirements" (the backstore path is never visible to
+        // applications — only the workspace path, via bind-mount) and
+        // the linux_sandbox_agentfs_interpose_does_not_leak_writes
+        // regression test.
+        //
+        // If the harness can't surface a backstore_root (e.g. it
+        // connected to an existing daemon that predates this field),
+        // fall back to returning the workspace path so we don't
+        // regress callers — the isolation guarantee is degraded for
+        // that path but writes still succeed.
+        let exec_path = harness.backstore_root().unwrap_or_else(|| workspace_path.clone());
+
         tracing::info!(
             provider = "AgentFS",
             mode = ?requested_mode,
             branch_id = %branch.id,
+            exec_path = %exec_path.display(),
+            workspace_path = %workspace_path.display(),
             "Successfully prepared AgentFS workspace"
         );
 
         Ok(PreparedWorkspace {
-            exec_path: workspace_path,
+            exec_path,
             working_copy: requested_mode,
             provider: SnapshotProviderKind::AgentFs,
             cleanup_token,
@@ -3891,6 +3915,16 @@ mod runtime {
         previous_runtime_dir: Option<OsString>,
         runtime_dir_set: Option<OsString>,
         exe_path: PathBuf,
+        /// HostFs backstore upper-layer root, as reported by the
+        /// supervisor (`AgentfsInterposeStatusData.backstore_root`).
+        /// `prepare_agentfs_workspace` returns this as `exec_path`
+        /// so the sandbox bind-mount path activates and writes the
+        /// daemon performs at `backstore_root/<vfs_path>` become
+        /// kernel-visible at `workspace/<vfs_path>` inside the
+        /// sandbox.  `None` when the daemon predates the
+        /// backstore_root field or when the harness connected to an
+        /// existing daemon that didn't surface it.
+        backstore_root: Mutex<Option<PathBuf>>,
     }
 
     impl Drop for AgentFsHarnessInner {
@@ -4095,6 +4129,20 @@ mod runtime {
             // activate the interpose environment variables and trigger reconnect.
             harness.activate_interpose_env();
 
+            // Capture the HostFs backstore upper-layer root the supervisor
+            // created for this interpose session.  The Linux sandbox uses
+            // it as the bind-mount source in
+            // `mount_agentfs_overlay`, so writes the daemon performs at
+            // `backstore_root/<vfs_path>` become kernel-visible inside the
+            // sandbox at the workspace path without leaking to the host.
+            if !status.backstore_root.is_empty() {
+                let backstore =
+                    PathBuf::from(String::from_utf8_lossy(&status.backstore_root).into_owned());
+                if let Ok(mut guard) = harness.inner.backstore_root.lock() {
+                    *guard = Some(backstore);
+                }
+            }
+
             if let Some(temp_dir) = owned_runtime_dir {
                 if let Ok(mut guard) = harness.inner._temp_dir.lock() {
                     *guard = Some(temp_dir);
@@ -4226,6 +4274,7 @@ mod runtime {
                     runtime_dir_set: runtime_dir_set.map(|p| p.into_os_string()),
                     exe_path: current_exe,
                     _lock: Mutex::new(None),
+                    backstore_root: Mutex::new(None),
                 }),
             })
         }
@@ -4265,6 +4314,21 @@ mod runtime {
 
         pub fn workspace_path(&self) -> Result<PathBuf> {
             Ok(self.inner.workspace_path.clone())
+        }
+
+        /// HostFs backstore upper-layer root, as reported by the
+        /// supervisor at session-mount time.  `Some` for harnesses
+        /// created by `start()` against a supervisor that surfaces
+        /// `backstore_root` in its status; `None` when connected to a
+        /// pre-existing daemon (`connect_to_socket` /
+        /// `connect_to_active_socket`) that hasn't been re-queried,
+        /// or when the daemon ran in a mode without a HostFs
+        /// backstore.  Returned as the `exec_path` of the prepared
+        /// workspace so the sandbox triggers its bind-mount over the
+        /// application's workspace path (see AgentFS.md §"Interpose
+        /// Mode Critical Requirements" for the isolation contract).
+        pub fn backstore_root(&self) -> Option<PathBuf> {
+            self.inner.backstore_root.lock().ok().and_then(|g| g.clone())
         }
 
         #[allow(dead_code)]

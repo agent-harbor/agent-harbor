@@ -203,6 +203,7 @@ mod platform {
                     runtime_dir: runtime_dir_from_env().to_string_lossy().into_owned().into_bytes(),
                     last_error: Vec::new(),
                     repo_root: Vec::new(),
+                    backstore_root: Vec::new(),
                 }
             }
         }
@@ -341,6 +342,7 @@ mod platform {
                 runtime_dir: runtime.root.to_string_lossy().into_owned().into_bytes(),
                 last_error: self.last_error.clone(),
                 repo_root: self.repo_root.clone(),
+                backstore_root: runtime.backstore_root.to_string_lossy().into_owned().into_bytes(),
             }
         }
     }
@@ -1087,6 +1089,7 @@ mod platform {
                 last_error: b"AgentFS interpose mounts are only supported on macOS and Linux"
                     .to_vec(),
                 repo_root: Vec::new(),
+                backstore_root: Vec::new(),
             }
         }
     }

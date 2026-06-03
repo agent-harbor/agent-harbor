@@ -995,10 +995,12 @@ fn test_fd_open_write_existing_upper_truncate() {
 
     // Create the file using fd_open with O_CREAT | O_WRONLY
     let host_path = lower_dir.join("existing.txt");
-    // After 0edafadc8 the create branch lands the file on the workspace
-    // path (kernel-visible) rather than the backstore upper path; check
-    // the workspace location for the persisted bytes.
-    let upper_file = host_path.clone();
+    // AgentFS.md §"Kernel-Backstore Proxy": writes land on the backstore
+    // upper layer — never on the workspace path directly.  The sandbox
+    // makes the backstore visible at the workspace path via bind-mount;
+    // in unit tests there's no sandbox, so we check the backstore path
+    // explicitly to verify the spec contract.
+    let upper_file = backstore_dir.join("existing.txt");
     let fd = core
         .fd_open(
             1,
@@ -1102,9 +1104,9 @@ fn test_fd_open_write_existing_upper_append() {
 
     // Create the file using fd_open with O_CREAT | O_WRONLY
     let host_path = lower_dir.join("append_test.txt");
-    // After 0edafadc8 the create branch lands the file on the workspace
-    // path (kernel-visible) rather than the backstore upper path.
-    let upper_file = host_path.clone();
+    // AgentFS.md §"Kernel-Backstore Proxy": writes land on the backstore
+    // upper layer — never on the workspace path directly.
+    let upper_file = backstore_dir.join("append_test.txt");
     let fd = core
         .fd_open(
             1,
@@ -1406,12 +1408,18 @@ fn test_fd_open_create_new_file_with_write() {
     assert_eq!(bytes_written as usize, content.len());
     unsafe { libc::close(raw_fd) };
 
-    // Verify file was created on the workspace lower_dir (the kernel-visible
-    // pathway selected by the create branch after 0edafadc8).
-    let created_file = host_path.clone();
+    // AgentFS.md §"Kernel-Backstore Proxy" + §"Interpose Mode Critical
+    // Requirements": new file writes land on the backstore upper layer,
+    // not on the workspace lower_dir.  The backstore path is "never
+    // visible to applications" — applications see writes through the
+    // overlay (in interpose mode, via the sandbox's bind-mount of
+    // backstore_root over the workspace path).  In a unit test there's
+    // no sandbox bind-mount, so we check the backstore location
+    // directly to verify the spec contract.
+    let created_file = backstore_dir.join("brand_new.txt");
     assert!(
         created_file.exists(),
-        "New file should be created on the workspace path"
+        "New file should be created on the backstore upper layer"
     );
 
     // Verify content
@@ -1625,6 +1633,19 @@ fn bench_nim_like_config(
     lower_dir: &std::path::Path,
     writable_carveouts: Vec<std::path::PathBuf>,
 ) -> FsConfig {
+    // Use a HostFs backstore (the default in production interpose mode
+    // and the only mode the spec sanctions for kernel-fd forwarding —
+    // see AgentFS.md §"Kernel-Backstore Proxy").  An in-memory
+    // backstore can't honour fd_open's spec contract of returning a
+    // kernel fd that points at a real inode on a real filesystem.
+    // Place the backstore as a sibling of the lower dir so each test's
+    // tempdir owns both layers and tests don't contend over a shared
+    // backstore root.
+    let backstore_root = lower_dir
+        .parent()
+        .map(|p| p.join("agentfs-backstore"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/agentfs-backstore"));
+    let _ = std::fs::create_dir_all(&backstore_root);
     FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,
         memory: MemoryPolicy::default(),
@@ -1641,7 +1662,10 @@ fn bench_nim_like_config(
             enforce_posix_permissions: false,
             ..Default::default()
         },
-        backstore: BackstoreMode::InMemory,
+        backstore: BackstoreMode::HostFs {
+            root: backstore_root,
+            prefer_native_snapshots: false,
+        },
         overlay: OverlayConfig {
             enabled: true,
             lower_root: Some(lower_dir.to_path_buf()),
@@ -2017,9 +2041,11 @@ fn test_lstat_returns_workspace_size_for_passthrough_file() {
     core.register_process(4242, 0, my_uid, my_gid);
     let pid = PID::new(4242);
 
-    // Create + open a new file via fd_open. The create branch writes to
-    // workspace lower_dir directly and returns a real kernel fd; the
-    // upper VFS node is created with empty streams.
+    // Create + open a new file via fd_open.  AgentFS.md §"Kernel-
+    // Backstore Proxy" + §"Interpose Mode Critical Requirements" make
+    // the create branch land on the backstore upper layer (not the
+    // workspace path) and return a real kernel fd; the upper VFS
+    // node is created with empty streams.
     let file_path = lower_dir.join("created-passthrough.txt");
     let o_creat = libc::O_CREAT as u32;
     let o_wronly = libc::O_WRONLY as u32;
@@ -2045,17 +2071,22 @@ fn test_lstat_returns_workspace_size_for_passthrough_file() {
         libc::close(fd as libc::c_int);
     }
 
-    // Sanity: the host fs sees the right size.
-    let host_meta = std::fs::metadata(&file_path).unwrap();
+    // Sanity: the host fs sees the right size on the backstore upper
+    // file (the spec's "create branch writes to backstore" location;
+    // applications see this via the sandbox bind-mount of
+    // backstore_root over the workspace path).
+    let backstore_file = temp_dir.path().join("agentfs-backstore").join("created-passthrough.txt");
+    let host_meta = std::fs::metadata(&backstore_file).unwrap();
     assert_eq!(host_meta.len(), payload.len() as u64);
 
     // The actual regression check: lstat through the VFS must report
-    // the live workspace size, not 0 (the empty-streams default).
+    // the live size, not 0 (the empty-streams default).  Uses the
+    // cached MetadataOnlyFd opened on the backstore upper path.
     let stat = core.lstat(&pid, &file_path).expect("lstat must succeed");
     assert_eq!(
         stat.st_size,
         payload.len() as u64,
-        "lstat returned {} bytes but workspace file is {} bytes — \
+        "lstat returned {} bytes but backstore file is {} bytes — \
          overlay_workspace_size_if_passthrough not active",
         stat.st_size,
         payload.len()

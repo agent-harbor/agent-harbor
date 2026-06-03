@@ -499,10 +499,44 @@ impl Database {
         };
 
         let sqlite_pool_keeper = if backend == DatabaseBackend::Sqlite {
-            // Create a SQLite pool for migrations
+            // Create a SQLite pool for migrations.
+            //
+            // - WAL journal mode lets readers and a single writer make
+            //   progress concurrently; without it the default rollback
+            //   journal serialises every connection and the
+            //   `just test-rust` parallel matrix surfaces `database is
+            //   locked` from every long-running write transaction.  WAL
+            //   files live alongside the DB and are noop'd for
+            //   `:memory:`, which silently falls back to MEMORY journal.
+            //   The mode is persisted in the DB header, so the runtime
+            //   AnyPool inherits it without needing URL-param plumbing.
+            //
+            // - `busy_timeout(5s)` lets a contending writer wait for an
+            //   active write transaction to drain instead of failing
+            //   immediately with SQLITE_BUSY (errno 5, the "database is
+            //   locked" surface).  5s comfortably covers the slowest
+            //   schema-touching transaction in the test suite and is
+            //   well under any client-side request timeout.
+            //
+            // - `wal_autocheckpoint(100)` (pages) flushes WAL frames
+            //   into the main DB after every ~100 pages of writes, so
+            //   AnyPool connections checked out from the pool see
+            //   committed writes from sibling connections on their next
+            //   read instead of returning stale snapshots.  Without
+            //   this, the M17 feedback content-PUT regression
+            //   reappears: the PUT handler's pooled connection had a
+            //   stale read transaction relative to the POST handler's
+            //   writer and the row lookup 404'd on a row that does
+            //   exist on disk (commit 63d822b6d).  100 pages ≈ 400 KiB
+            //   of writes — frequent enough to keep parallel test
+            //   workers coherent, infrequent enough that hot writers
+            //   don't pay a per-statement checkpoint cost.
             let sqlite_options = SqliteConnectOptions::from_str(&migration_url)
                 .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
-                .create_if_missing(true);
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .busy_timeout(Duration::from_secs(5))
+                .pragma("wal_autocheckpoint", "100");
 
             let sqlite_pool = SqlitePoolOptions::new()
                 .min_connections(1)

@@ -13,6 +13,7 @@ use tokio::time::sleep;
 use tracing::{debug, info, warn};
 use url::Url;
 
+use super::binaries::workspace_root;
 use super::resolve_or_build_workspace_binary;
 
 const WEBUI_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -121,6 +122,29 @@ impl AhWebuiDaemon {
             .env("XDG_DATA_HOME", &xdg_data_home)
             .env("HOME", &home)
             .env("TMPDIR", runtime_dir)
+            // Tell every in-daemon TaskExecutor that the REST server
+            // is already bound on this port — skip the chicken-and-egg
+            // `ensure_server_running()` path that would otherwise call
+            // `is_port_available(port)` and trip on the daemon's own
+            // socket, surfacing as "Port X is already in use by another
+            // application".  See crates/ah-core/src/task_executor.rs
+            // line 701 (the AH_SERVER_PORT short-circuit) and
+            // crates/ah-core/src/server_lifecycle.rs::ensure_server_running.
+            .env("AH_SERVER_PORT", port.to_string())
+            // Point the daemon's TaskExecutor at the workspace's built
+            // loop-driver bundle.  Without an absolute path the
+            // executor falls back to the relative `lib/loop-driver/
+            // index.js`, resolved against each task's working dir
+            // (a random session tempdir like
+            // `/run/user/.../ah3/.../`), which doesn't ship the
+            // loop driver and surfaces as a node ENOENT/MODULE_NOT_FOUND
+            // on every AgentHarbor task and a 30s panel-state timeout
+            // in the page-object/scenario tests.  See
+            // `crates/ah-core/src/task_executor.rs::resolve_loop_driver_path`.
+            .env(
+                "AH_LOOP_DRIVER_SCRIPT",
+                workspace_root()?.join("packages/loop-driver/dist/index.js"),
+            )
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
 
