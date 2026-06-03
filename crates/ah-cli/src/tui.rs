@@ -107,11 +107,20 @@ pub enum FsSnapshotsType {
     Zfs,
     /// Btrfs filesystem snapshots
     Btrfs,
-    /// AgentFS overlay filesystem (auto-selects best mode for platform)
+    /// AgentFS overlay filesystem (auto-selects best mode for
+    /// platform: FSKit on macOS 15.4+, WinFSP on Windows, FUSE on
+    /// Linux).
     Agentfs,
-    /// AgentFS using FUSE (requires libfuse on Linux or macFUSE on macOS)
+    /// AgentFS using the kernel-mount overlay backend: libfuse on
+    /// Linux, macFUSE on macOS, **WinFSP on Windows**.  The
+    /// `agentfs-winfsp` spelling is accepted as a Windows-friendly
+    /// alias and decodes to this variant.
+    #[cfg_attr(feature = "clap", value(alias = "agentfs-winfsp"))]
     AgentfsFuse,
-    /// AgentFS using interpose/library injection (macOS and Linux)
+    /// AgentFS using interpose / library injection (macOS and Linux;
+    /// Detours-based DLL injection on Windows is implemented but
+    /// has materially higher per-syscall cost than WinFSP — prefer
+    /// `agentfs-winfsp` on Windows).
     AgentfsInterpose,
     /// AgentFS using FSKit (macOS 15.4+ only, Apple's native filesystem framework)
     AgentfsFskit,

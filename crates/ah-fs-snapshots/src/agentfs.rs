@@ -666,7 +666,7 @@ impl FsSnapshotProvider for AgentFsProvider {
 
                 let mut score = 0;
                 if Self::experimental_flag_enabled() {
-                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    #[cfg(target_os = "linux")]
                     {
                         match fuse::FuseWorkspace::discover(repo) {
                             Ok(workspace) => {
@@ -690,6 +690,34 @@ impl FsSnapshotProvider for AgentFsProvider {
                                 score = 5;
                             }
                         }
+                    }
+
+                    #[cfg(target_os = "windows")]
+                    {
+                        // On Windows, AgentFS uses WinFsp.  The
+                        // `agentfs-winfsp-host.exe` is lazy-spawned by
+                        // `ensure_process_winfsp_host` on first use,
+                        // so we don't need a pre-existing mount to
+                        // score AgentFS as the preferred provider —
+                        // unlike the Linux path which currently
+                        // requires the FUSE mount to already be
+                        // discoverable.  Score 80 unconditionally
+                        // (matching the FSKit-on-macOS pattern below)
+                        // so `--fs-snapshots auto` picks AgentFS by
+                        // default on Windows.  The bench-nim run
+                        // recorded `sandbox-agentfs-fuse` (which on
+                        // Windows is the WinFsp path) at ~1.0× of
+                        // vanilla — the same overlay-and-isolation
+                        // experience as Git/worktree at materially
+                        // lower disk usage.  Spec:
+                        // `specs/Public/CLI.md` § "Global options"
+                        // (`--fs-snapshots`).
+                        let _ = repo;
+                        notes.push(
+                            "WinFsp-backed AgentFS available on Windows \
+                             (host lazy-spawned on first use)".into(),
+                        );
+                        score = 80;
                     }
 
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
