@@ -154,6 +154,7 @@ fn main() -> Result<()> {
     }
 
     print_table(&all_results);
+    report_copy_up_breakdown();
     Ok(())
 }
 
@@ -183,9 +184,32 @@ fn default_corpus() -> Result<PathBuf> {
 /// whose backstore lives in a freshly-created scratch directory.  Both
 /// the backstore dir and a "scratch upper" dir (where write/copy ops
 /// land) are returned so each iteration gets isolated state.
+///
+/// **Backstore + scratch are placed on the same volume as `corpus`** —
+/// matters for reflink-aware backstores (HostFs on ReFS / APFS /
+/// Btrfs).  Putting them in `std::env::temp_dir()` would land them on
+/// a different volume on most Windows boxes (`%TEMP%` is on `C:`,
+/// most agent-harbor checkouts are on `D:`), defeating reflink and
+/// making the microbench measure the wrong thing.  We co-locate them
+/// under `<corpus>/../.ah/microbench-tmp/<uniq>/` so the volume
+/// matches; the `.ah/` prefix keeps `git status` clean per the repo's
+/// `.gitignore`.
 fn fresh_fscore(corpus: &Path) -> Result<(FsCore, tempfile::TempDir, tempfile::TempDir)> {
-    let backstore_dir = tempfile::tempdir().context("creating backstore tempdir")?;
-    let scratch_dir = tempfile::tempdir().context("creating scratch tempdir")?;
+    let parent = corpus
+        .parent()
+        .ok_or_else(|| anyhow!("corpus path has no parent: {}", corpus.display()))?;
+    let scratch_root = parent.join(".ah").join("microbench-tmp");
+    std::fs::create_dir_all(&scratch_root)
+        .with_context(|| format!("creating {}", scratch_root.display()))?;
+
+    let backstore_dir = tempfile::Builder::new()
+        .prefix("backstore-")
+        .tempdir_in(&scratch_root)
+        .context("creating backstore tempdir on corpus volume")?;
+    let scratch_dir = tempfile::Builder::new()
+        .prefix("scratch-")
+        .tempdir_in(&scratch_root)
+        .context("creating scratch tempdir on corpus volume")?;
 
     let config = FsConfig {
         backstore: BackstoreMode::HostFs {
@@ -249,6 +273,23 @@ struct OpReport {
     native: Duration,
     fscore: Duration,
     items: usize,
+}
+
+fn report_copy_up_breakdown() {
+    let r = agentfs_core::copy_up_stats::reflink_count();
+    let c = agentfs_core::copy_up_stats::byte_copy_count();
+    let total = r + c;
+    if total == 0 {
+        return;
+    }
+    let pct_reflink = (r as f64 / total as f64) * 100.0;
+    println!(
+        "copy-up breakdown (all iters): {} reflink ({:.1}%), {} byte-copy ({:.1}%)",
+        r,
+        pct_reflink,
+        c,
+        100.0 - pct_reflink,
+    );
 }
 
 fn print_table(rows: &[OpReport]) {

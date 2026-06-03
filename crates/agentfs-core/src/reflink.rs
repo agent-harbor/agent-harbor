@@ -271,6 +271,26 @@ fn try_reflink_macos(src: &Path, dst: &Path) -> ReflinkResult<()> {
 fn try_reflink_windows(src: &Path, dst: &Path) -> ReflinkResult<()> {
     use std::os::windows::ffi::OsStrExt;
 
+    // Cheap volume mismatch short-circuit.  When src and dst are on
+    // different volumes FSCTL_DUPLICATE_EXTENTS_TO_FILE returns
+    // ERROR_NOT_SAME_DEVICE — but only after we've already opened
+    // both files, set up the dest size, and made the FSCTL call.
+    // For workloads that do many copy-ups (overlay copy-up of
+    // every-file-on-first-open), that wasted setup is the dominant
+    // cost when reflink isn't going to work anyway.  Catching the
+    // mismatch here is a pure-string-compare per call.
+    let src_root = volume_root_for_path(src);
+    let dst_root = volume_root_for_path(dst);
+    if let (Some(s), Some(d)) = (&src_root, &dst_root) {
+        if !s.as_os_str().eq_ignore_ascii_case(d.as_os_str()) {
+            return Err(ReflinkError::NotEligible(format!(
+                "src on {} but dst on {}",
+                s.display(),
+                d.display()
+            )));
+        }
+    }
+
     // Win32 constants pulled in by name rather than via windows-sys
     // to keep this module dependency-free.  The values are stable
     // across all supported Windows versions.

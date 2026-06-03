@@ -1117,14 +1117,52 @@ impl FsCore {
         Some(attrs)
     }
 
-    /// Copy a file from the lower layer to the upper layer (VFS + storage).
-    /// This is the overlay copy-on-write operation: the file is read from the lower
-    /// filesystem and created as a full upper entry so subsequent operations work normally.
-    /// Copies a lower-layer entry into the upper (VFS) layer.
+    /// Materialise a lower-layer entry into the upper (VFS) layer.
     ///
-    /// This is an **internal** operation that materialises already-existing
-    /// content, so it bypasses POSIX permission checks.  Parent directories
-    /// are recursively copied up first.
+    /// This is the overlay copy-on-write operation: the file is read
+    /// from the lower filesystem and created as a full upper entry so
+    /// subsequent operations work normally.  Internal — bypasses
+    /// POSIX permission checks.  Parent directories are recursively
+    /// copied up first.
+    ///
+    /// ## Why we ALWAYS copy up — even for read-only opens
+    ///
+    /// It looks tempting to make `FsCore::open` skip this call for
+    /// read-only opens and instead hand the caller a direct fd to the
+    /// lower-layer file (which would make reads as cheap as
+    /// `std::fs::File::open`, eliminating the dominant overhead the
+    /// microbench in `crates/agentfs-microbench/` measures).  **That
+    /// optimisation does not work under AgentFS's overlay semantics
+    /// and must never be reintroduced.**
+    ///
+    /// Concrete failure mode: client A opens `/foo` read-only.  If we
+    /// returned a direct lower-layer fd, that fd is bound to the
+    /// lower-layer inode.  Later, client B opens `/foo` for write —
+    /// which triggers copy-up here and produces a new upper-layer
+    /// entry that the rest of the VFS treats as the canonical
+    /// `/foo`.  B's subsequent writes go to the upper entry.  But
+    /// A's still-open fd is *not* the upper entry — it's a lower
+    /// fd that nothing else points at.  A holds a stale view that no
+    /// other handle will ever see.  Worse, if A re-stats `/foo` via
+    /// `FsCore::stat` (path-based, not `fstat` on the fd), it gets
+    /// the upper entry's metadata while reading the lower entry's
+    /// bytes — a coherence violation any tool that does
+    /// open → stat → read would notice.
+    ///
+    /// The fix is exactly what this function does: every overlay
+    /// open that resolves to a lower-only entry materialises the
+    /// file into the upper layer first, so all handles — and all
+    /// subsequent stats / reads / writes — agree on a single inode
+    /// identity.
+    ///
+    /// The right way to make this fast is the
+    /// `StorageBackend::allocate_from_reflink` path taken below: on
+    /// reflink-capable backstores (APFS / Btrfs / XFS / ReFS) the
+    /// "byte copy" is a metadata-only block-clone, preserving the
+    /// coherent-inode-identity guarantee at O(metadata) cost.  When
+    /// reflink isn't available we fall back to the read-to-end +
+    /// byte-copy path.  See `specs/Public/AgentFS/AgentFS.md`
+    /// § "Overlay Mode".
     fn copy_up_from_lower(&self, pid: &PID, path: &Path) -> FsResult<()> {
         let lower_fs = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
 
@@ -1170,14 +1208,47 @@ impl FsCore {
             return Ok(());
         }
 
-        // Read file content from lower
-        let mut reader = lower_fs.open_ro(path)?;
-        let mut content = Vec::new();
-        std::io::Read::read_to_end(&mut reader, &mut content)?;
+        // File case.  Try the reflink fast path first: when the
+        // backstore lives on a reflink-capable filesystem and the
+        // lower file is on the same volume, this is metadata-only.
+        // Falls through to the byte-copy path on every other
+        // configuration (in-memory backstore, non-reflink FS,
+        // cross-volume lower/upper, etc.).
+        let abs_lower_path = self
+            .config
+            .overlay
+            .lower_root
+            .as_ref()
+            .map(|root| {
+                let rel = path.strip_prefix("/").unwrap_or(path);
+                root.join(rel)
+            });
+
+        let (content_id, file_len) = match abs_lower_path
+            .as_deref()
+            .and_then(|abs| self.storage.allocate_from_reflink(abs).ok())
+        {
+            Some(id) => {
+                crate::copy_up_stats::record_reflink();
+                tracing::trace!(?path, "copy_up_from_lower: reflink fast path");
+                (id, attrs.len)
+            }
+            None => {
+                // Slow path: read full file into memory, then allocate.
+                // Same byte-for-byte semantics as the fast path — we
+                // just paid for the copy in user space.
+                crate::copy_up_stats::record_byte_copy();
+                tracing::trace!(?path, "copy_up_from_lower: byte-copy slow path");
+                let mut reader = lower_fs.open_ro(path)?;
+                let mut content = Vec::new();
+                std::io::Read::read_to_end(&mut reader, &mut content)?;
+                let file_len = content.len() as u64;
+                let id = self.storage.allocate(&content)?;
+                (id, file_len)
+            }
+        };
 
         // Create the file node directly (bypassing permission-checked create())
-        let file_len = content.len() as u64;
-        let content_id = self.storage.allocate(&content)?;
         let file_id = self.create_file_node(content_id)?;
         {
             let mut nodes = self.nodes.lock().unwrap();
@@ -5152,6 +5223,13 @@ impl FsCore {
         }
     }
 
+    /// Open `path` and return a handle.  When the path resolves
+    /// to a lower-layer entry, this triggers `copy_up_from_lower`
+    /// *even for read-only opens* — that is intentional and the
+    /// reasoning is non-obvious; see the doc comment on
+    /// `copy_up_from_lower` for why a "read-only pass-through" fast
+    /// path that hands out a lower-layer fd directly would break
+    /// overlay coherence and must not be added here.
     pub fn open(&self, pid: &PID, path: &Path, opts: &OpenOptions) -> FsResult<HandleId> {
         match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {

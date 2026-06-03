@@ -22,6 +22,7 @@ pub use types::*;
 // Core implementation modules
 pub mod archive;
 pub mod bump_allocator;
+pub mod copy_up_stats;
 pub mod device_allocator;
 pub mod overlay;
 pub mod path_classify;

@@ -61,6 +61,26 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
     fn truncate(&self, id: ContentId, new_len: u64) -> FsResult<()>;
     fn allocate(&self, initial: &[u8]) -> FsResult<ContentId>;
     fn clone_cow(&self, base: ContentId) -> FsResult<ContentId>;
+
+    /// Allocate a new content slot whose initial bytes are reflinked
+    /// (block-cloned) from `src_path` on the host filesystem.  This is
+    /// the fast path for overlay copy-up from the lower layer: when
+    /// the lower layer and the backstore live on the same
+    /// reflink-capable filesystem (APFS / Btrfs / XFS-with-reflink /
+    /// ReFS), this is metadata-only — no byte copies.
+    ///
+    /// Default impl returns `Unsupported` so callers know to fall
+    /// back to `allocate(read_to_end(src))`.  Backends with a
+    /// path-based on-disk layout (notably `HostFsBackend`) override
+    /// this to use `crate::reflink::try_reflink`.  Backends that
+    /// store content in memory or in formats that can't be reflinked
+    /// (in-memory, bump-allocator) inherit the default.
+    fn allocate_from_reflink(
+        &self,
+        _src_path: &std::path::Path,
+    ) -> FsResult<ContentId> {
+        Err(FsError::Unsupported)
+    }
     fn sync(&self, _id: ContentId, _data_only: bool) -> FsResult<()> {
         Ok(())
     }
@@ -784,6 +804,35 @@ impl StorageBackend for HostFsBackend {
         refcounts.insert(id, 1);
 
         Ok(id)
+    }
+
+    fn allocate_from_reflink(
+        &self,
+        src_path: &std::path::Path,
+    ) -> FsResult<ContentId> {
+        // Allocate the content id and compute the target path inside
+        // the backstore.  `crate::reflink::try_reflink` either creates
+        // the destination via FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS),
+        // `clonefile(2)` (APFS), or FICLONE ioctl (Btrfs/XFS).  All
+        // three are metadata-only — no byte copy from src to dst.
+        let id = self.get_next_id();
+        let dst_path = self.content_path(id);
+        match crate::reflink::try_reflink(src_path, &dst_path) {
+            Ok(()) => {
+                // Refcount setup is the same as the byte-copy path.
+                let mut refcounts = self.refcounts.lock().unwrap();
+                refcounts.insert(id, 1);
+                Ok(id)
+            }
+            Err(crate::reflink::ReflinkError::Unsupported)
+            | Err(crate::reflink::ReflinkError::NotEligible(_)) => {
+                // Caller falls back to read_to_end + allocate.  The id
+                // we reserved is leaked from the monotonic counter,
+                // which is harmless (next_id is just bumped past it).
+                Err(FsError::Unsupported)
+            }
+            Err(crate::reflink::ReflinkError::Io(e)) => Err(FsError::Io(e)),
+        }
     }
 
     fn clone_cow(&self, base: ContentId) -> FsResult<ContentId> {
