@@ -1471,8 +1471,27 @@ if not reached then
   error("timed out after {panel_convergence_timeout_ms} ms waiting for Neovim scenario surface state: " .. vim.json.encode(state or {{}}))
 end
 
--- Emit the converged state directly; see the note on the side-panel-state
--- variant above for why we deliberately skip an extra refresh here.
+-- Post-convergence stabilisation loop: keep refreshing until the
+-- panel's timelineEventCount stops growing for 5 consecutive 100ms
+-- ticks.  See the equivalent block in `run_neovim_task_state` for
+-- the full rationale (race window between lua's last refresh and
+-- the Rust harness's `all_task_history` re-query of the same daemon
+-- endpoint).
+local last_count = state.timelineEventCount or 0
+local stable_ticks = 0
+local stabilise_deadline = vim.uv.now() + 5000
+while stable_ticks < 5 and vim.uv.now() < stabilise_deadline do
+  vim.wait(100, function() return false end, 100)
+  panel.refresh()
+  state = test.side_panel_state()
+  local current = state.timelineEventCount or 0
+  if current == last_count then
+    stable_ticks = stable_ticks + 1
+  else
+    stable_ticks = 0
+    last_count = current
+  end
+end
 print("AH_JSON_BEGIN")
 print(vim.json.encode(state))
 print("AH_JSON_END")
@@ -1631,14 +1650,35 @@ if not reached then
   error("timed out after {panel_convergence_timeout_ms} ms waiting for Neovim side panel state: " .. vim.json.encode(state or {{}}))
 end
 
--- Emit the converged state directly. We deliberately skip an extra
--- panel.refresh()+side_panel_state() round-trip here because the wait
--- loop above is the synchronization point: any subsequent refresh can
--- pull in additional fan-out events that flip focusedStatus from the
--- terminal value the loop just observed (a late child-session "running"
--- status arriving after the parent's "completed" landed, for example).
--- The test contract is that the panel converged on the predicate; the
--- snapshot we hand back must therefore be the predicate-satisfying one.
+-- Post-convergence stabilisation: the daemon keeps emitting cleanup
+-- events for ~hundreds of ms after the parent task hits "completed"
+-- (the final supervisor session ending, the loop driver's terminal
+-- [SESSION] Ended markers, etc.).  Keep refreshing until
+-- `timelineEventCount` stops growing for 5 consecutive 100ms ticks
+-- (~500ms quiescent window).  This guarantees the snapshot we hand
+-- back to the Rust harness reflects the same terminal daemon state
+-- the harness will re-query in `all_task_history`, avoiding the
+-- parsed-vs-daemon event-count race in `assert_page_objects_match_daemon`.
+-- The outer task's `focusedStatus` is owned by the manager session
+-- (panel.lua deliberately does not unwrap sub_agent envelopes for
+-- event_status), so refreshing post-convergence cannot flip the
+-- parent's "completed" back; only stale counts/fan-out events get
+-- freshened.
+local last_count = state.timelineEventCount or 0
+local stable_ticks = 0
+local stabilise_deadline = vim.uv.now() + 5000
+while stable_ticks < 5 and vim.uv.now() < stabilise_deadline do
+  vim.wait(100, function() return false end, 100)
+  panel.refresh()
+  state = test.side_panel_state()
+  local current = state.timelineEventCount or 0
+  if current == last_count then
+    stable_ticks = stable_ticks + 1
+  else
+    stable_ticks = 0
+    last_count = current
+  end
+end
 print("AH_JSON_BEGIN")
 print(vim.json.encode(state))
 print("AH_JSON_END")
