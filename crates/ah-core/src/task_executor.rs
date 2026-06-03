@@ -82,13 +82,18 @@ use crate::server_lifecycle::{ServerLifecycle, ensure_server_running};
 // Constants
 // =============================================================================
 
-/// Path to the TypeScript loop driver script relative to the installation root.
+/// Path to the TypeScript loop driver CLI script relative to the installation root.
+///
+/// The loop driver is a Node.js package built to `dist/`. The `dist/index.js`
+/// file is the library entry point (pure ES exports — no side effects), while
+/// `dist/cli.js` is the actual CLI with the `program.parse()` invocation. The
+/// task executor spawns the CLI, not the library entry point.
 ///
 /// TODO: Implement proper script path resolution based on installation type:
 /// - Development: Use the monorepo path
 /// - GUI installation: Use the bundled path within the app package
 /// - CLI installation: Use the installed path based on platform
-const LOOP_DRIVER_SCRIPT: &str = "lib/loop-driver/index.js";
+const LOOP_DRIVER_SCRIPT: &str = "lib/loop-driver/cli.js";
 
 // =============================================================================
 // Error Types
@@ -667,7 +672,12 @@ impl AgentHarborExecutor {
     ///
     /// Resolution order:
     /// 1. `AH_LOOP_DRIVER_SCRIPT` environment variable (for dev/test overrides)
-    /// 2. Default path `lib/loop-driver/index.js` (production installations)
+    /// 2. Default path `lib/loop-driver/cli.js` (production installations)
+    ///
+    /// Note: the loop driver's library entry point is `index.js`, but the
+    /// CLI with `program.parse()` lives in `cli.js`. The task executor must
+    /// spawn the CLI — spawning `index.js` only loads exports and exits 0
+    /// without ever orchestrating the multi-role pipeline.
     fn resolve_loop_driver_path(&self) -> ExecutorResult<PathBuf> {
         if let Ok(path) = std::env::var("AH_LOOP_DRIVER_SCRIPT") {
             let path = PathBuf::from(path);

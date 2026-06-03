@@ -132,18 +132,28 @@ impl AhWebuiDaemon {
             // crates/ah-core/src/server_lifecycle.rs::ensure_server_running.
             .env("AH_SERVER_PORT", port.to_string())
             // Point the daemon's TaskExecutor at the workspace's built
-            // loop-driver bundle.  Without an absolute path the
+            // loop-driver CLI bundle.  Without an absolute path the
             // executor falls back to the relative `lib/loop-driver/
-            // index.js`, resolved against each task's working dir
+            // cli.js`, resolved against each task's working dir
             // (a random session tempdir like
             // `/run/user/.../ah3/.../`), which doesn't ship the
             // loop driver and surfaces as a node ENOENT/MODULE_NOT_FOUND
             // on every AgentHarbor task and a 30s panel-state timeout
             // in the page-object/scenario tests.  See
             // `crates/ah-core/src/task_executor.rs::resolve_loop_driver_path`.
+            //
+            // Crucially, this must be `dist/cli.js` and not `dist/index.js`:
+            // `index.js` is the library entry point (pure ES exports — no
+            // side effects).  Spawning `node index.js run ...` loads the
+            // exports and exits 0 without ever invoking the CLI, leaving the
+            // multi-role pipeline (manager/implementer/coordinator/reviewer/
+            // supervisor) un-launched and the panel-state test stuck waiting
+            // for "Review approved" cards that no agent ever streams.  The
+            // CLI with `program.parse()` lives in `dist/cli.js` (declared as
+            // `"bin"` in `packages/loop-driver/package.json`).
             .env(
                 "AH_LOOP_DRIVER_SCRIPT",
-                workspace_root()?.join("packages/loop-driver/dist/index.js"),
+                workspace_root()?.join("packages/loop-driver/dist/cli.js"),
             )
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));

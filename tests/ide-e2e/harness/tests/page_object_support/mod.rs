@@ -29,11 +29,19 @@ pub const EXPECTED_FILE: &str = "src/lib.rs";
 
 const JSON_BEGIN: &str = "AH_JSON_BEGIN\n";
 const JSON_END: &str = "\nAH_JSON_END";
-const TASK_HISTORY_TERMINAL_TIMEOUT: Duration = Duration::from_secs(60);
-const TASK_HISTORY_OBSERVING_TIMEOUT: Duration = Duration::from_secs(60);
-const TASK_DIFF_TIMEOUT: Duration = Duration::from_secs(30);
-const PANEL_CONVERGENCE_TIMEOUT_MS: u64 = 30_000;
-const NEOVIM_HARNESS_TIMEOUT: Duration = Duration::from_secs(60);
+const TASK_HISTORY_TERMINAL_TIMEOUT: Duration = Duration::from_secs(120);
+const TASK_HISTORY_OBSERVING_TIMEOUT: Duration = Duration::from_secs(120);
+const TASK_DIFF_TIMEOUT: Duration = Duration::from_secs(60);
+// PLANNING strategy spawns four sequential child ACP sessions (implementation,
+// coordinator, reviewer, supervisor) on top of the outer manager session.
+// Each session takes ~6 seconds (PTY spawn + ACP init + scenario stream),
+// so a single-iteration multi-role run lands around 25–30 seconds end-to-end
+// before the OUTER task is marked completed in the database. The panel then
+// needs at least one full refresh cycle to observe the terminal state and
+// pull in the fanned-out timeline cards. 60 s gives that whole pipeline
+// comfortable head-room without weakening any of the lua assertions.
+const PANEL_CONVERGENCE_TIMEOUT_MS: u64 = 60_000;
+const NEOVIM_HARNESS_TIMEOUT: Duration = Duration::from_secs(120);
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug)]

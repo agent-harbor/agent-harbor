@@ -80,3 +80,50 @@ timeline:
 
     assert_eq!(texts, vec!["base response"]);
 }
+
+#[test]
+fn iteration_role_filter_strips_milestone_suffix_to_match_bare_role() {
+    // Loop driver passes `implementation_m1_iter0` but the scenario uses the
+    // short `implementation` tag — the progressive-suffix fallback must walk
+    // down past the milestone segment to find the match.
+    let texts = live_texts_for_role(
+        r#"
+name: role-filter
+timeline:
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 1
+            content: bare implementation response
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 1
+            content: coordinator response
+"#,
+        "implementation_m1_iter0",
+    );
+
+    assert_eq!(texts, vec!["bare implementation response"]);
+}
+
+#[test]
+fn iteration_role_filter_walks_multi_segment_reviewer_roles_to_bare_reviewer() {
+    // Reviewer roles include a reviewer-type segment that the scenario does
+    // not necessarily distinguish; the fallback chain should still resolve
+    // to the bare `reviewer` tag.
+    let texts = live_texts_for_role(
+        r#"
+name: role-filter
+timeline:
+  - role: reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 1
+            content: bare reviewer response
+"#,
+        "reviewer_code_quality_m1_iter0",
+    );
+
+    assert_eq!(texts, vec!["bare reviewer response"]);
+}

@@ -115,27 +115,39 @@ impl Scenario {
     /// filters events by role. An event is included when:
     /// - it has no role tag (global event, visible to everyone), OR
     /// - its role tag matches `role`, OR
-    /// - `role` has an `_iterN` suffix, no exact role exists in the scenario,
-    ///   and the event role matches the suffix-stripped base role, OR
+    /// - `role` has a synthetic suffix (`_iterN`, milestone id, or both) and no
+    ///   exact match exists, in which case the event role is compared against
+    ///   the role with progressively-stripped trailing `_…` segments until a
+    ///   match is found (or fallback is exhausted), OR
     /// - `role` is `None` (no filter — backwards compat for single-role scenarios).
+    ///
+    /// The progressive-fallback design lets the loop driver construct unique,
+    /// long role names like `implementation_m1_iter0` while the scenario file
+    /// keeps short, human-friendly role tags like `implementation` — the
+    /// mock-agent quietly walks down the chain until it finds events tagged
+    /// with one of the suffix-stripped variants.
     pub fn partition_by_session_start_for_role(&self, role: Option<&str>) -> SessionTimeline<'_> {
         let mut historical = Vec::new();
         let mut live = Vec::new();
         let mut session_start: Option<&SessionStartData> = None;
         let mut session_start_meta: Option<&serde_yaml::Value> = None;
         let mut after_boundary = false;
-        let fallback_role = role.and_then(iteration_role_base);
         let exact_role_exists = role.is_some_and(|filter_role| {
             self.timeline.iter().any(|tagged| tagged.role.as_deref() == Some(filter_role))
         });
+        let fallback_candidates: Vec<&str> = if exact_role_exists {
+            Vec::new()
+        } else {
+            role.map(role_fallback_chain).unwrap_or_default()
+        };
 
         for tagged in &self.timeline {
             // Check role filter: skip events tagged for a different role.
             if let Some(filter_role) = role {
                 if let Some(ref event_role) = tagged.role {
                     let exact_match = event_role == filter_role;
-                    let fallback_match =
-                        !exact_role_exists && fallback_role == Some(event_role.as_str());
+                    let fallback_match = !exact_role_exists
+                        && fallback_candidates.iter().any(|candidate| event_role == candidate);
                     if !exact_match && !fallback_match {
                         continue;
                     }
@@ -1149,6 +1161,44 @@ fn iteration_role_base(role: &str) -> Option<&str> {
         return None;
     }
     iteration.chars().all(|ch| ch.is_ascii_digit()).then_some(base)
+}
+
+/// Build a fallback chain of candidate role names by progressively stripping
+/// synthetic suffixes from the supplied loop-driver role. The chain is
+/// ordered from most-specific to least-specific:
+///
+/// 1. The role with a trailing `_iter<digits>` segment removed (if present).
+/// 2. The role with each trailing `_<segment>` removed, down to and including
+///    the bare first segment.
+///
+/// For example, `implementation_m1_iter0` produces:
+/// `["implementation_m1", "implementation"]`. Likewise
+/// `reviewer_code_quality_m1_iter0` produces
+/// `["reviewer_code_quality_m1", "reviewer_code_quality", "reviewer_code",
+///   "reviewer"]`.
+///
+/// Scenario authors can therefore tag timeline events with either the fully
+/// qualified role (`reviewer_code_quality_m1`), a partially qualified
+/// variant (`reviewer_code_quality`), or the bare role (`reviewer`), and the
+/// loop driver's synthetic per-iteration role will still match. The
+/// progressive walk lets short, single-word scenario tags ("implementation",
+/// "reviewer") work without forcing scenario authors to encode milestone
+/// numbers or reviewer subtypes that the test driver does not care about.
+fn role_fallback_chain(role: &str) -> Vec<&str> {
+    let mut chain = Vec::new();
+    let mut current = role;
+    if let Some(without_iter) = iteration_role_base(current) {
+        chain.push(without_iter);
+        current = without_iter;
+    }
+    while let Some((parent, _suffix)) = current.rsplit_once('_') {
+        if parent.is_empty() {
+            break;
+        }
+        chain.push(parent);
+        current = parent;
+    }
+    chain
 }
 
 pub fn extract_text_from_rich_content_block(block: &RichContentBlock) -> Option<String> {

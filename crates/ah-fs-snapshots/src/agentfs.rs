@@ -715,7 +715,8 @@ impl FsSnapshotProvider for AgentFsProvider {
                         let _ = repo;
                         notes.push(
                             "WinFsp-backed AgentFS available on Windows \
-                             (host lazy-spawned on first use)".into(),
+                             (host lazy-spawned on first use)"
+                                .into(),
                         );
                         score = 80;
                     }

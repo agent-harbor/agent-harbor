@@ -300,3 +300,13 @@ tonic-prost = "0.14"
 tower = "0.5"
 tui-testing = { workspace = true }
 x509-parser = "0.16"
+
+# `cfg(feature = "clap")` is used as a no-op gate by an alias attribute on
+# `FsSnapshotsType::AgentfsFuse` that only matters for downstream re-export
+# users; the ah-cli build itself does not toggle this feature, so register it
+# here to keep `unexpected_cfgs` (a check-cfg lint) quiet without weakening
+# the rest of the workspace's lint posture.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+  'cfg(feature, values("clap"))',
+] }
