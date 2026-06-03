@@ -13,6 +13,7 @@ pub mod handshake;
 pub mod macos;
 #[cfg(windows)]
 pub mod named_pipe;
+pub mod profiler;
 pub mod watch_service;
 
 // Re-export the main daemon types

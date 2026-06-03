@@ -2711,6 +2711,13 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                     ?request,
                     "received daemon request"
                 );
+                // Profiler: snapshot the variant name + start-time
+                // before the match consumes `request`.  Recorded at
+                // the bottom of this branch via `record(name, dur)`.
+                // Cost is a few µs per request; can be disabled with
+                // `AGENTFS_DAEMON_PROFILE=0`.
+                let prof_op_name = crate::profiler::variant_name(&request);
+                let prof_start = std::time::Instant::now();
                 // Fix-3.5 (2026-05-27): the per-request dispatch lives in a
                 // labeled block so handler arms can `break 'dispatch` (the
                 // moral equivalent of the historic `continue;`-on-error
@@ -4730,6 +4737,11 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                         }
                     } // close 'dispatch labeled block
                 })); // close catch_unwind closure
+                // Profiler: record the elapsed wall-clock for this
+                // request, keyed by `Request` variant name.  Runs in
+                // every path (success, structured error, panic) so
+                // the totals reflect actual daemon work.
+                crate::profiler::record(prof_op_name, prof_start.elapsed());
                 if let Err(panic_payload) = dispatch_panic {
                     // Convert the panic into a structured error response so
                     // the shim's `send_request` returns `Ok(Response::Error)`
@@ -4763,6 +4775,17 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
 
     // Cleanup: unregister the connection
     cleanup();
+    // Dump the per-request-type profiler summary on connection close.
+    // The dispatcher serves one connection per call; dumping here gives
+    // per-session totals.  Connections from `agentfs-interpose-shim`
+    // typically live for the duration of a target process (e.g. one
+    // gcc invocation), so this lines up with "per-invocation summary".
+    // Process-global aggregates accumulate across all connections; the
+    // bench-nim runner can read them from the daemon log to see e.g.
+    // "csources-build issued N FdOpen calls totalling M ms of handler
+    // time" — combined with bench-nim's reported wall-clock for the
+    // same phase, the gap is the IPC + shim cost.
+    crate::profiler::dump_to_log();
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
