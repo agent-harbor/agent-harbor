@@ -91,13 +91,91 @@ pub fn record(op_name: String, duration: Duration) {
         return;
     }
     let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
-    let mut m = map().lock().unwrap();
-    let entry = m.entry(op_name).or_default();
-    entry.count += 1;
-    entry.total_ns = entry.total_ns.saturating_add(ns);
-    if ns > entry.max_ns {
-        entry.max_ns = ns;
+    let total_count = {
+        let mut m = map().lock().unwrap();
+        let entry = m.entry(op_name).or_default();
+        entry.count += 1;
+        entry.total_ns = entry.total_ns.saturating_add(ns);
+        if ns > entry.max_ns {
+            entry.max_ns = ns;
+        }
+        m.values().map(|s| s.count).sum::<u64>()
+    };
+
+    // Rate-limited side-channel dump to a known file so the data
+    // survives a `TerminateProcess` kill (the Windows interpose path
+    // currently doesn't gracefully signal the daemon — see
+    // `ah-cli::sandbox::WindowsInterposeDaemon::drop`).  Every 32
+    // requests we rewrite the file with the current aggregates.  The
+    // file is at `<TEMP>/agentfs-daemon-profile.txt` so the bench
+    // harness (or a human) can read it after the daemon dies.  The
+    // threshold is small enough that even a short `ah agent sandbox`
+    // invocation (which issues ~50-100 requests for trivial commands)
+    // produces a populated file.
+    if total_count.is_multiple_of(32) {
+        dump_to_file_quiet();
     }
+}
+
+/// Public wrapper for `dump_to_file_quiet` so the dispatch loop can
+/// force a final flush at connection close.  Idempotent.
+pub fn dump_to_file() {
+    if !enabled() {
+        return;
+    }
+    dump_to_file_quiet();
+}
+
+/// Dump the aggregate table to a file in `std::env::temp_dir()`.
+/// Path: `<TEMP>/agentfs-daemon-profile.txt`.  Best-effort — errors
+/// are swallowed because this is purely diagnostic.  Override the
+/// path with the `AGENTFS_DAEMON_PROFILE_FILE` env var.
+fn dump_to_file_quiet() {
+    let path = match std::env::var("AGENTFS_DAEMON_PROFILE_FILE") {
+        Ok(p) => std::path::PathBuf::from(p),
+        Err(_) => std::env::temp_dir().join("agentfs-daemon-profile.txt"),
+    };
+    let mut s = String::new();
+    {
+        let m = map().lock().unwrap();
+        let mut rows: Vec<(String, OpStats)> =
+            m.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        rows.sort_by(|a, b| b.1.total_ns.cmp(&a.1.total_ns));
+        let grand_total_ns: u64 = rows.iter().map(|(_, s)| s.total_ns).sum();
+        let grand_total_count: u64 = rows.iter().map(|(_, s)| s.count).sum();
+
+        use std::fmt::Write;
+        let _ = writeln!(
+            s,
+            "=== agentfs-daemon profiler ({} requests, {} ms total handler time) ===",
+            grand_total_count,
+            grand_total_ns / 1_000_000,
+        );
+        let _ = writeln!(
+            s,
+            "{:<32} {:>10} {:>12} {:>10} {:>10} {:>7}",
+            "op", "count", "total_ms", "avg_us", "max_us", "pct"
+        );
+        for (name, st) in &rows {
+            let avg_us = if st.count > 0 { st.total_ns / st.count / 1_000 } else { 0 };
+            let pct = if grand_total_ns > 0 {
+                (st.total_ns as f64 / grand_total_ns as f64) * 100.0
+            } else {
+                0.0
+            };
+            let _ = writeln!(
+                s,
+                "{:<32} {:>10} {:>12} {:>10} {:>10} {:>6.1}%",
+                name,
+                st.count,
+                st.total_ns / 1_000_000,
+                avg_us,
+                st.max_ns / 1_000,
+                pct,
+            );
+        }
+    }
+    let _ = std::fs::write(&path, s);
 }
 
 /// Dump the aggregated stats to the tracing log, sorted by total time

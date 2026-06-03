@@ -4781,11 +4781,16 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
     // typically live for the duration of a target process (e.g. one
     // gcc invocation), so this lines up with "per-invocation summary".
     // Process-global aggregates accumulate across all connections; the
-    // bench-nim runner can read them from the daemon log to see e.g.
-    // "csources-build issued N FdOpen calls totalling M ms of handler
-    // time" — combined with bench-nim's reported wall-clock for the
-    // same phase, the gap is the IPC + shim cost.
+    // bench-nim runner can read them from the daemon log (or the
+    // side-channel file under `<TEMP>/agentfs-daemon-profile.txt` —
+    // the file is also rewritten every 32 requests inside `record()`
+    // so the data survives `TerminateProcess` from the Windows
+    // interpose path) to see e.g. "csources-build issued N FdOpen
+    // calls totalling M ms of handler time" — combined with
+    // bench-nim's reported wall-clock for the same phase, the gap is
+    // the IPC + shim cost.
     crate::profiler::dump_to_log();
+    crate::profiler::dump_to_file();
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
