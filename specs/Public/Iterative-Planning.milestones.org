@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M9 (Fix application with trust-but-verify discipline) on the iterative-planning branch.
+  :next_steps: Open IP-M10 (Iteration log + Known issues persistence) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M9
+  :current_milestone: IP-M10
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -619,7 +619,7 @@
 
 ** IP-M9: Fix application with trust-but-verify discipline
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M7
    :END:
 
@@ -636,17 +636,17 @@
    against what the reviewer said.
 
 *** Deliverables
-    - [ ] =verify_claim= primitive exposed to the orchestrator
+    - [X] =verify_claim= primitive exposed to the orchestrator
       through the Loop Driver's tool surface
-    - [ ] Verification log: every reviewer claim that the
+    - [X] Verification log: every reviewer claim that the
       orchestrator decides to *not* apply is recorded in the
       iteration log with the reasoning ("reviewer said X,
       ground truth shows Y, finding rejected")
-    - [ ] Diff-based edit application: the orchestrator
+    - [X] Diff-based edit application: the orchestrator
       submits unified-diff edits via a tool primitive; the
       Loop Driver applies them and re-reads the file for the
       next iteration
-    - [ ] Edit conflict handling: if a proposed edit's
+    - [X] Edit conflict handling: if a proposed edit's
       pre-image does not match the file's current content
       (someone modified the file out-of-band), abort the
       iteration with a clear error
@@ -657,18 +657,18 @@
         report citing =foo.rs:42=, the orchestrator dispatches
         =verify_claim= against that location and receives the
         actual content before deciding whether to apply
-      status: pending
+      status: passed
     - test_name: test_rejected_finding_appears_in_iteration_log
       description: A finding the orchestrator rejects (with
         verified ground truth) is recorded in the iteration
         log with the reasoning
-      status: pending
+      status: passed
     - test_name: test_edit_conflict_aborts_iteration_cleanly
       description: An attempted edit whose pre-image does
         not match the current file content fails with a
         clear error; the iteration is marked as failed in
         the event stream
-      status: pending
+      status: passed
 
 ** IP-M10: Iteration log + Known issues persistence
    :PROPERTIES:

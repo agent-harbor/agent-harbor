@@ -34,6 +34,7 @@
 
 import type { IterativePlanningEvent, IterativePlanningSubAgentRole } from './types.js';
 import type { IterativePlanningEventSink } from './dispatcher.js';
+import type { RejectedFinding } from './verify.js';
 
 // =============================================================================
 // Finding + report types
@@ -157,6 +158,16 @@ export interface IterationFindings {
   technicalReport: ReviewerReport;
   /** Aggregated verdict derived per the IP-M7 rule. */
   verdict: IterationVerdict;
+  /**
+   * Findings the orchestrator decided NOT to apply because ground-truth
+   * verification disagreed with the reviewer's claim. Added by IP-M9 to
+   * carry the trust-but-verify audit trail forward into the iteration
+   * log. Empty when no findings were rejected (or before the orchestrator
+   * has run verification on this iteration's reports).
+   *
+   * @see ./verify.ts - {@link RejectedFinding}
+   */
+  rejectedFindings?: RejectedFinding[];
 }
 
 // =============================================================================

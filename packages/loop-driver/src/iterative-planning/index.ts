@@ -86,3 +86,17 @@ export {
   type RunOrchestratorLoopOptions,
   type StopReason,
 } from './orchestrator.js';
+
+export {
+  EditConflictError,
+  applyEdit,
+  createClaimVerifier,
+  createEditApplier,
+  verifyClaim,
+  type ClaimVerification,
+  type EditResult,
+  type FileAccessOptions,
+  type FileCitation,
+  type RejectedFinding,
+  type UnifiedDiff,
+} from './verify.js';
