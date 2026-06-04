@@ -164,9 +164,10 @@ pub struct PlanArgs {
     pub no_final_review: bool,
 
     /// Produce the draft only and exit before any review dispatch. Useful
-    /// for inspecting the planner's first output.
-    // Note: the actual dry-run branching is implemented in a later milestone;
-    // IP-M1 only wires the flag into the parser surface.
+    /// for inspecting the planner's first output. In the iterative-planning
+    /// surface this also short-circuits provider discovery: the command
+    /// resolves the iteration mode and the inferred output path, prints
+    /// them, and exits with code 0 without contacting any LLM provider.
     #[arg(long)]
     pub dry_run: bool,
 
@@ -595,6 +596,42 @@ impl PlanArgs {
         } else {
             Some(self.description.join(" "))
         };
+
+        // `--dry-run` short-circuit (IP-M1 deliverable, formalised in
+        // IP-M13 end-to-end validation). When set, resolve the inferred
+        // output path and the iteration mode, print them, and exit
+        // without contacting any provider. This is the path the IP-M13
+        // offline-smoke harness exercises so it can run without LLM
+        // credentials.
+        //
+        // The user-facing summary goes to stdout (so test harnesses and
+        // shell pipelines can read the inferred path); structured detail
+        // also goes through `tracing::info!` for log aggregation.
+        if self.dry_run {
+            let goal = description.clone().unwrap_or_default();
+            let inferred = self.resolved_output_path(&goal)?;
+            let mode = self.iteration_mode()?;
+            let mut out = std::io::stdout().lock();
+            use std::io::Write as _;
+            writeln!(
+                out,
+                "ah plan: dry-run (no review iterations dispatched, provider lookup skipped)"
+            )?;
+            writeln!(
+                out,
+                "  goal: {}",
+                if goal.is_empty() {
+                    "<none>"
+                } else {
+                    goal.as_str()
+                },
+            )?;
+            writeln!(out, "  inferred output path: {}", inferred.display())?;
+            writeln!(out, "  iteration mode: {:?}", mode)?;
+            info!("[dry-run] inferred output path: {}", inferred.display());
+            info!("[dry-run] iteration mode: {:?}", mode);
+            return Ok(());
+        }
 
         // At least one source of context is required. With the editor
         // flow above, `description` will always be `Some(_)` on the
