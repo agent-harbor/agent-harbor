@@ -431,21 +431,21 @@
    only.
 
 *** Deliverables
-    - [ ] Schema migration: rename =telegram_user_bindings= → =chat_user_bindings=; add =channel_type TEXT NOT NULL DEFAULT 'telegram'=; rename =telegram_user_id= → =platform_user_id= and =telegram_chat_id= → =platform_chat_id=; drop the single-tenant PK on =telegram_user_id=; add unique-when-active index on =(channel_type, platform_user_id, tenant_id) WHERE revoked_at IS NULL=
-    - [ ] =crates/ah-bot-manager/src/bindings.rs=: rename =TelegramBindingStore= → =ChatBindingStore=; methods accept =channel_type: &str=; all existing call sites updated to pass ="telegram"=
-    - [ ] =crates/ah-bot-manager/src/start_token.rs=: add =network= claim (string) and =scope= claim (="user-bind"=) to the start-token JWT; signer key and JTI seen-set table unchanged; mock issuer + verifier helpers updated
-    - [ ] =crates/ah-bot-manager/src/lib.rs=: add =ConversationalChannel= trait skeleton (see External-Conversation-Routing.md §"ConversationalChannel abstraction"); =RealTelegramApiClient= and =MockTelegramApiClient= continue to implement =TelegramApiClient= but =ConversationalChannel= is now the *abstract* contract the dispatcher consumes (Telegram is first concrete impl)
-    - [ ] REST handler renames:
-      - [ ] =crates/ah-rest-server/src/handlers/telegram_onboarding.rs= → =chat_onboarding.rs=: =POST /api/v1/chat/start-tokens= (body =\{network, tenant_id\}=); =GET /api/v1/chat/bindings= (optional =?network=&tenant_id== filter); =GET /api/v1/chat/bindings/\{id\}=; =DELETE /api/v1/chat/bindings/\{id\}=
-      - [ ] =crates/ah-rest-server/src/handlers/telegram_webhook.rs= → =chat_webhook.rs=: =POST /api/v1/chat/\{network\}/webhook/\{secret\}=; =\{network\}= dispatched to the right =ConversationalChannel= impl by =manager_channels.type=
-      - [ ] =crates/ah-rest-server/src/handlers/telegram_test.rs= (feature-gated) → =chat_test.rs=: =POST /api/v1/__test/chat/push=
-      - [ ] =crates/ah-rest-server/src/handlers/telegram_branded.rs= (M5 admin surface) — Telegram-specific endpoints retain their =/api/v1/channels/\{id\}/profile|commands|privacy= shape (they wrap Telegram Bot API methods that don't have cross-network analogues yet); the branded-bot quota check moves into a network-agnostic helper
-    - [ ] Remove old =telegram=-prefixed REST routes from the router (no aliases; clean cutover)
-    - [ ] Response shape of =POST /api/v1/chat/start-tokens=: =\{token, deep_link, open_chat_url, expires_at\}=; =deep_link= and =open_chat_url= come from =ConversationalChannel::user_onboarding= and =ConversationalChannel::open_user_chat_url=
-    - [ ] =crates/ah-rest-client/src/=: rename methods + URL builders to the new shape; all existing CLI commands continue to work because they only consumed the high-level methods
-    - [ ] =crates/ah-cli/=: =ah manager join telegram= (existing name preserved, now generic-shaped) wired to =POST /api/v1/chat/start-tokens= with body =\{"network": "telegram", "tenant_id": ...\}=
-    - [ ] =crates/ah-rest-server/tests/telegram_m2.rs= → =chat_onboarding.rs=: same scenarios, new URLs, body adds =network=; M3-M5 test files updated where they touch =/api/v1/telegram/*=
-    - [ ] =Telegram-Chat.milestones.org=: M2-M5 deliverable/verification entries get a one-line "(routes renamed in M6)" annotation; no historical content rewritten
+    - [x] Schema migration: rename =telegram_user_bindings= → =chat_user_bindings=; add =channel_type TEXT NOT NULL DEFAULT 'telegram'=; rename =telegram_user_id= → =platform_user_id= and =telegram_chat_id= → =platform_chat_id=; drop the single-tenant PK on =telegram_user_id=; add unique-when-active index on =(channel_type, platform_user_id, tenant_id) WHERE revoked_at IS NULL=
+    - [x] =crates/ah-bot-manager/src/bindings.rs=: rename =TelegramBindingStore= → =ChatBindingStore=; methods accept =channel_type: &str=; all existing call sites updated to pass ="telegram"=
+    - [x] =crates/ah-bot-manager/src/start_token.rs=: add =network= claim (string) and =scope= claim (="user-bind"=) to the start-token JWT; signer key and JTI seen-set table unchanged; mock issuer + verifier helpers updated
+    - [x] =crates/ah-bot-manager/src/lib.rs=: add =ConversationalChannel= trait skeleton (see External-Conversation-Routing.md §"ConversationalChannel abstraction"); =RealTelegramApiClient= and =MockTelegramApiClient= continue to implement =TelegramApiClient= but =ConversationalChannel= is now the *abstract* contract the dispatcher consumes (Telegram is first concrete impl)
+    - [x] REST handler renames:
+      - [x] =crates/ah-rest-server/src/handlers/telegram_onboarding.rs= → =chat_onboarding.rs=: =POST /api/v1/chat/start-tokens= (body =\{network, tenant_id\}=); =GET /api/v1/chat/bindings= (optional =?network=&tenant_id== filter); =GET /api/v1/chat/bindings/\{id\}=; =DELETE /api/v1/chat/bindings/\{id\}=
+      - [x] =crates/ah-rest-server/src/handlers/telegram_webhook.rs= → =chat_webhook.rs=: =POST /api/v1/chat/\{network\}/webhook/\{secret\}=; =\{network\}= dispatched to the right =ConversationalChannel= impl by =manager_channels.type=
+      - [x] =crates/ah-rest-server/src/handlers/telegram_test.rs= (feature-gated) → =chat_test.rs=: =POST /api/v1/__test/chat/push=
+      - [x] =crates/ah-rest-server/src/handlers/telegram_branded.rs= (M5 admin surface) — Telegram-specific endpoints retain their =/api/v1/channels/\{id\}/profile|commands|privacy= shape (they wrap Telegram Bot API methods that don't have cross-network analogues yet); the branded-bot quota check moves into a network-agnostic helper
+    - [x] Remove old =telegram=-prefixed REST routes from the router (no aliases; clean cutover)
+    - [x] Response shape of =POST /api/v1/chat/start-tokens=: =\{token, deep_link, open_chat_url, expires_at\}=; =deep_link= and =open_chat_url= come from =ConversationalChannel::user_onboarding= and =ConversationalChannel::open_user_chat_url=
+    - [x] =crates/ah-rest-client/src/=: rename methods + URL builders to the new shape; all existing CLI commands continue to work because they only consumed the high-level methods
+    - [x] =crates/ah-cli/=: =ah manager join telegram= (existing name preserved, now generic-shaped) wired to =POST /api/v1/chat/start-tokens= with body =\{"network": "telegram", "tenant_id": ...\}=
+    - [x] =crates/ah-rest-server/tests/telegram_m2.rs= → =chat_onboarding.rs=: same scenarios, new URLs, body adds =network=; M3-M5 test files updated where they touch =/api/v1/telegram/*=
+    - [x] =Telegram-Chat.milestones.org=: M2-M5 deliverable/verification entries get a one-line "(routes renamed in M6)" annotation; no historical content rewritten
 
 *** Out of scope (tracked elsewhere)
     - Group rooms / =chat_room_bindings= / room-token JWT scope / Flow A / Flow B / attention model — all M7.
@@ -474,7 +474,7 @@
       description: After M6, calls to /api/v1/telegram/start-tokens and /api/v1/channels/telegram/webhook/\{secret\} return 404 (no aliasing); confirms the cutover is clean
       status: passed
     - test_name: chat_channel_trait_telegram_impl_compiles
-      file: crates/ah-bot-manager/src/lib.rs
+      file: crates/ah-bot-manager/src/conversational_channel.rs
       description: RealTelegramApiClient implements ConversationalChannel; the dispatcher consumes ConversationalChannel rather than TelegramApiClient directly; doctest exercises user_onboarding (returning OnboardingStrategy::DeepLink) + open_user_chat_url returning the expected t.me/* URLs
       status: passed
     - test_name: m2_m5_regression_suite_passes_against_chat_routes
