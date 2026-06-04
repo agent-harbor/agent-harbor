@@ -246,6 +246,31 @@ pub struct ServerConfig {
     /// `openid.connect.token`) and Slack maintains them as distinct
     /// redirect URIs on the app config.
     pub slack_user_oauth_redirect_uri: String,
+
+    /// GitHub-Channel M1: numeric id of the registered GitHub App that
+    /// drives every per-tenant installation.  `None` disables the
+    /// JWT-mint path; tests using `MockGitHubApiClient` don't need it
+    /// (the mock skips the mint endpoint).
+    pub github_app_id: Option<u64>,
+
+    /// GitHub-Channel M1: filesystem path to the registered App's
+    /// PEM-encoded private key (`/run/agent-harbor/github-app.pem` in
+    /// production).  The same PEM signs JWTs for every install — the
+    /// App is the credential, not the install.  `None` disables the
+    /// JWT-mint path.
+    pub github_app_pem_path: Option<std::path::PathBuf>,
+
+    /// GitHub-Channel M2: redirect URI GitHub invokes after a
+    /// successful "Sign in with GitHub" OAuth flow.  M1 doesn't wire
+    /// the OAuth handler yet; this field reserves the config so M2's
+    /// migration is purely additive.
+    pub github_oauth_redirect_uri: String,
+
+    /// GitHub-Channel M1: base URL for GitHub REST + GraphQL
+    /// endpoints.  Defaults to `https://api.github.com`; tests point
+    /// this at a wiremock server, and M3 will wire it to the per-
+    /// install URL for GitHub Enterprise Server.
+    pub github_api_base_url: String,
 }
 
 impl ServerConfig {
@@ -365,6 +390,12 @@ impl Default for ServerConfig {
                 .to_string(),
             slack_user_oauth_redirect_uri:
                 "https://example.test/api/v1/chat/slack/user-oauth-callback".to_string(),
+            github_app_id: None,
+            github_app_pem_path: None,
+            github_oauth_redirect_uri:
+                "https://example.test/api/v1/chat/github/user-oauth-callback".to_string(),
+            github_api_base_url: ah_bot_manager::adapters::github::client::DEFAULT_GITHUB_BASE_URL
+                .to_string(),
         }
     }
 }

@@ -1798,6 +1798,38 @@ pub struct AppState {
     /// [`ah_bot_manager::RealSlackApiClient`]; tests override with a
     /// resolver that returns a per-row `MockSlackApiClient`.
     pub slack_api_per_row: Option<std::sync::Arc<dyn crate::slack_inbound::SlackApiClientResolver>>,
+
+    /// GitHub-Channel M1: store for `chat_project_bindings` rows.
+    /// Always populated; rows are inserted by M2's onboarding flow or
+    /// by tests directly.  GitHub is the first BoundedThread adapter
+    /// to consult this store; SlidingWindow adapters use
+    /// [`Self::chat_room_bindings`] instead.
+    pub chat_project_bindings: std::sync::Arc<ah_bot_manager::ChatProjectBindingStore>,
+
+    /// GitHub-Channel M1: per-network webhook delivery idempotency.
+    /// Backed by the `chat_webhook_deliveries` table; one INSERT OR
+    /// IGNORE per inbound delivery dedups GitHub's retries.
+    pub chat_webhook_deliveries: std::sync::Arc<ah_bot_manager::ChatWebhookDeliveryStore>,
+
+    /// GitHub-Channel M1: optional dispatcher for inbound GitHub
+    /// events.  When `None` the webhook handler 200-accepts the event
+    /// after dedup + signature verification but does not route it
+    /// (mirrors the Slack M1 unset-dispatcher path).
+    pub github_dispatcher:
+        Option<std::sync::Arc<dyn crate::github_inbound::GitHubInboundDispatcher>>,
+
+    /// GitHub-Channel M1: per-row GitHub API client resolver.  When
+    /// `None` the dispatcher receives a freshly-constructed
+    /// [`ah_bot_manager::RealGitHubApiClient`]; tests override with a
+    /// resolver that returns a per-row `MockGitHubApiClient`.
+    pub github_api_per_row:
+        Option<std::sync::Arc<dyn crate::github_inbound::GitHubApiClientResolver>>,
+
+    /// GitHub-Channel M1: production fallback GitHub API client used
+    /// by the webhook handler when no per-row resolver is configured.
+    /// `None` means "construct a fresh `RealGitHubApiClient` on the
+    /// fly" — matches the Slack handler's pattern.
+    pub github_api_client: Option<std::sync::Arc<dyn ah_bot_manager::GitHubApiClient>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

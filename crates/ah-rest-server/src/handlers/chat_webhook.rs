@@ -32,11 +32,14 @@
 //! off MUST be rejected — see
 //! [`ah_bot_manager::adapters::slack::signature::verify_signature`].
 
+use crate::github_inbound::GitHubInboundDispatcher;
 use crate::slack_inbound::SlackInboundDispatcher;
 use crate::state::AppState;
+use ah_bot_manager::adapters::github::events as github_events;
+use ah_bot_manager::adapters::github::signature as github_sig;
 use ah_bot_manager::adapters::slack::events::{ParsedChatKind, ParsedSlackEvent};
 use ah_bot_manager::adapters::slack::{events as slack_events, signature as slack_sig};
-use ah_bot_manager::{ChatOrgInstall, SlackApiClient, Update};
+use ah_bot_manager::{ChatOrgInstall, GitHubApiClient, SlackApiClient, Update};
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -46,7 +49,7 @@ use axum::{
 use std::sync::Arc;
 
 /// Networks the unified webhook handler accepts.
-const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack"];
+const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack", "github"];
 
 /// `POST /api/v1/chat/{network}/webhook/{secret}`.
 ///
@@ -67,6 +70,7 @@ pub async fn handle_webhook(
     match network.as_str() {
         "telegram" => handle_telegram(state, secret, body).await,
         "slack" => handle_slack(state, secret, headers, body).await,
+        "github" => handle_github(state, secret, headers, body).await,
         _ => generic_404(),
     }
 }
@@ -588,6 +592,202 @@ fn ok_empty_json() -> Response {
 
 fn generic_404() -> Response {
     (StatusCode::NOT_FOUND, "").into_response()
+}
+
+// ---------------------------------------------------------------------------
+// GitHub-Channel M1
+// ---------------------------------------------------------------------------
+
+async fn handle_github(
+    state: AppState,
+    secret: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Step 1: dedup BEFORE anything else.  The X-GitHub-Delivery
+    // header is the canonical idempotency key.  Missing header → 400
+    // (we can't dedup without it, and accepting would risk
+    // double-dispatch on a retry).
+    let delivery_id = match headers
+        .get(github_sig::GITHUB_DELIVERY_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => {
+            tracing::warn!("chat_webhook/github: missing X-GitHub-Delivery header; returning 400");
+            return (StatusCode::BAD_REQUEST, "").into_response();
+        }
+    };
+
+    let event_type_header = headers
+        .get(github_sig::GITHUB_EVENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+
+    // Step 2: resolve the install by webhook-routing secret.  We need
+    // the install BEFORE the dedup write so we can record its row id
+    // (helpful for forensics on duplicate deliveries).
+    let install = match state.chat_org_installs.find_by_webhook_secret("github", &secret).await {
+        Ok(Some(i)) => i,
+        Ok(None) => return generic_404(),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/github: find_by_webhook_secret failed; returning 404"
+            );
+            return generic_404();
+        }
+    };
+
+    // Step 3: INSERT OR IGNORE into chat_webhook_deliveries.  When the
+    // row already exists this is a retry — return 200 immediately.
+    match state
+        .chat_webhook_deliveries
+        .record_if_new(
+            &delivery_id,
+            "github",
+            Some(install.id),
+            event_type_header.as_deref(),
+        )
+        .await
+    {
+        Ok(true) => { /* fresh delivery — proceed */ }
+        Ok(false) => {
+            tracing::info!(
+                install_id = install.id,
+                delivery_id = %delivery_id,
+                "chat_webhook/github: duplicate delivery; returning 200 immediately"
+            );
+            return ok_empty_json();
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/github: record_if_new failed; surfacing 500 so GitHub retries"
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+        }
+    }
+
+    // Step 4: verify HMAC-SHA256 signature against the install's
+    // webhook secret.  GitHub publishes the signing secret separately
+    // from the URL-routing secret (the App's "Webhook secret" config);
+    // we store it under `install_metadata.signing_secret`.
+    let metadata = install.metadata_json();
+    let signing_secret = match metadata.get("signing_secret").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => {
+            tracing::warn!(
+                install_id = install.id,
+                "chat_webhook/github: install_metadata missing signing_secret"
+            );
+            return generic_404();
+        }
+    };
+
+    let sig_header = headers
+        .get(github_sig::GITHUB_SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if let Err(err) = github_sig::verify_signature(signing_secret.as_bytes(), &body, sig_header) {
+        tracing::warn!(
+            install_id = install.id,
+            error = ?err,
+            "chat_webhook/github: signature verification failed; returning 401"
+        );
+        return (StatusCode::UNAUTHORIZED, "").into_response();
+    }
+
+    // Step 5: parse the envelope.  Malformed JSON → 400.
+    let envelope: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/github: malformed envelope JSON; returning 400"
+            );
+            return (StatusCode::BAD_REQUEST, "").into_response();
+        }
+    };
+
+    let event_type = event_type_header.as_deref().unwrap_or("");
+    let parsed = match github_events::parse_inbound(event_type, &delivery_id, &envelope) {
+        Some(p) => p,
+        None => {
+            // Acknowledge with 200 — events we don't model are not
+            // errors; GitHub must not retry.
+            return ok_empty_json();
+        }
+    };
+
+    // Step 6: look up the project binding.  Unbound repos are silently
+    // dropped at M1 (M2 adds a polite "this repo isn't bound" hint).
+    let binding = match state.chat_project_bindings.get_active("github", &parsed.repo_id).await {
+        Ok(Some(b)) => Some(b),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(
+                install_id = install.id,
+                error = %err,
+                "chat_webhook/github: chat_project_bindings lookup failed"
+            );
+            None
+        }
+    };
+
+    if binding.is_none() {
+        tracing::info!(
+            install_id = install.id,
+            repo_id = %parsed.repo_id,
+            "chat_webhook/github: no project binding; dropping (M1 silent path)"
+        );
+        return ok_empty_json();
+    }
+
+    let Some(dispatcher) = state.github_dispatcher.clone() else {
+        tracing::info!(
+            install_id = install.id,
+            event_type = %event_type,
+            "chat_webhook/github: parsed event with no dispatcher; accepting"
+        );
+        return (
+            StatusCode::ACCEPTED,
+            [(header::CONTENT_TYPE, "application/json")],
+            "{}",
+        )
+            .into_response();
+    };
+
+    let client = resolve_github_client(&state, &install);
+    if let Err(err) = dispatch_github(dispatcher, install.clone(), parsed, client).await {
+        tracing::warn!(
+            install_id = install.id,
+            error = %err,
+            "chat_webhook/github: dispatcher returned error; surfacing 500"
+        );
+        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+    }
+
+    ok_empty_json()
+}
+
+async fn dispatch_github(
+    dispatcher: Arc<dyn GitHubInboundDispatcher>,
+    install: ChatOrgInstall,
+    event: github_events::ParsedGitHubEvent,
+    client: Arc<dyn GitHubApiClient>,
+) -> anyhow::Result<()> {
+    dispatcher.dispatch(install, event, client).await
+}
+
+fn resolve_github_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn GitHubApiClient> {
+    if let Some(resolver) = state.github_api_per_row.as_ref() {
+        return resolver.resolve(install);
+    }
+    if let Some(client) = state.github_api_client.clone() {
+        return client;
+    }
+    Arc::new(ah_bot_manager::RealGitHubApiClient::new())
 }
 
 // ---------------------------------------------------------------------------

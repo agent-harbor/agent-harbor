@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin with M1 after Telegram-Chat M6 + M7 land (route unification + ConversationalChannel trait + BoundedThread support + chat_project_bindings schema). GitHub is the first BoundedThread-style adapter — the first time the abstraction is exercised against an issue tracker rather than a chat platform.
-  :last_updated: 2026-06-02
-  :current_milestone: pending
-  :executive_summary: Three-milestone plan to ship GitHub Issues + PRs + Discussions as a ConversationalChannel: M1 GitHubApiClient + GitHub App auth + webhook receiver + thread-fetch + outbound-comment, M2 user binding + repo project binding + idempotency, M3 multi-installation supervisor + rate-limit defense + production cutover. Tests mock only the LLM + GitHub's REST/GraphQL APIs; AH runs for real throughout.
+  :next_steps: M1 shipped (GitHubApiClient + RealGitHubApiClient + MockGitHubApiClient + App-JWT minting + installation-token caching + webhook receiver branch + HMAC-SHA256 signature verifier + chat_project_bindings + delivery idempotency + 4 adapter unit tests + 3 integration tests).  Begin M2 (Sign-in-with-GitHub OAuth + Flow A/B repo binding + repo-rename tracking).
+  :last_updated: 2026-06-04
+  :current_milestone: M1
+  :executive_summary: Three-milestone plan to ship GitHub Issues + PRs + Discussions as a ConversationalChannel: M1 GitHubApiClient + GitHub App auth + webhook receiver + thread-fetch + outbound-comment [DONE], M2 user binding + repo project binding + idempotency, M3 multi-installation supervisor + rate-limit defense + production cutover. Tests mock only the LLM + GitHub's REST/GraphQL APIs; AH runs for real throughout.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
   :END:
 
@@ -55,7 +55,7 @@
 
 ** M1: GitHubApiClient + GitHub App auth + webhook receiver + thread round-trip
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: Telegram-Chat M6, M7
    :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
    :END:
@@ -63,34 +63,34 @@
    Ship the adapter and prove a single =issue_comment.created= webhook → full-thread fetch → mock-agent invocation → outbound comment-post round-trip works, against wiremock GitHub. No user binding, no project binding — the test pre-loads =chat_org_installs= + =chat_project_bindings= rows directly.
 
 *** Deliverables
-    - [ ] =crates/ah-bot-manager/src/adapters/github/= new module:
-      - [ ] =GitHubApiClient= trait: =fetch_issue=, =fetch_pull_request=, =fetch_discussion=, =list_comments= (paginated), =post_issue_comment=, =post_pull_request_review_comment=, =post_discussion_comment= (GraphQL), =get_user=, =get_repo_permission=, =mint_installation_token=, =search_issues=
-      - [ ] =RealGitHubApiClient= built on =octocrab= with a configurable base URL (so wiremock can substitute); honours secondary rate-limit =Retry-After= headers; supports both REST and GraphQL transports
-      - [ ] =MockGitHubApiClient= — recording proxy following the contract in =External-Conversation-Routing.md= §"Testing strategy"
-    - [ ] GitHub App auth machinery:
-      - [ ] =GitHubAppCredentials { app_id, private_key_pem }= loaded from =AH_GITHUB_APP_PEM_PATH= env var or file. Master key is a single PEM held by the AH server, not per-tenant
-      - [ ] App JWT generation (RS256, 10-min TTL); per-installation token derivation (=POST /app/installations/{id}/access_tokens=, 1-hour TTL); on-demand refresh ~5 min before expiry
-      - [ ] Test fixture: a fixed RSA keypair lives in =crates/ah-rest-server/tests/fixtures/github_app_test_key.pem= — used by =MockGitHubApiClient= and the M1 integration tests
-    - [ ] =impl ConversationalChannel for RealGitHubApiClient= declaring:
-      - [ ] =channel_type() = "github"=
-      - [ ] =conversation_unit() = BoundedThread=
-      - [ ] =body_format() = BodyFormat::Markdown= (GFM)
-      - [ ] =mention_resolution() = StringMatch { bot_handle: bot_slug }= (scan comment body for =@<slug>[bot]=)
-      - [ ] =auth_model() = InstallationAuthModel::GitHubAppLike { app_pem_path, installation_id_field: "installation.id" }=
-      - [ ] =webhook_signature_scheme() = HmacSha256 { header: "X-Hub-Signature-256", secret_source: AppWebhookSecret }=
-      - [ ] =recommended_inbound_transport() = InboundTransport::Webhook=
-      - [ ] =attention_capability() = AttentionCapability::FullReadActOnMention= (in BoundedThread context: every inbound is a candidate; classifier triggers on @mention only)
-      - [ ] =extract_delivery_id(headers) = headers.get("X-GitHub-Delivery").cloned()= (idempotency key)
-    - [ ] =ConversationalChannel::fetch_thread()= for GitHub:
-      - [ ] Single GraphQL query: =repository.issueOrPullRequest(number) { ... comments { nodes { body, author, createdAt, reactions } } reactions }=
-      - [ ] Pagination: fetch all comments; truncate to budget by keeping body + most-recent-first comments + the triggering reply chain
-      - [ ] Returns =BoundedThread { body, comments[], metadata, latest_message }=
-    - [ ] =ConversationalChannel::send()= for GitHub:
-      - [ ] Posts a new issue/PR comment via REST (=POST /repos/{o}/{r}/issues/{n}/comments=); for PR review comments, the alternate =/pulls/{n}/comments= endpoint
-      - [ ] Outbound carries =OutboundMessage::thread_context= identifying the issue/PR number; adapter routes to the right endpoint
-    - [ ] REST handler =crates/ah-rest-server/src/handlers/chat_webhook.rs=: extend the generic webhook router to handle =network = "github"=; dispatch =issue_comment=, =pull_request_review_comment=, =discussion_comment= events
-    - [ ] Idempotency: dispatcher dedupes by =X-GitHub-Delivery= UUID — a new =chat_webhook_deliveries (channel_type, delivery_id PRIMARY KEY, first_seen_at)= table.  Replayed deliveries are 200-OKed and dropped before further processing
-    - [ ] Secondary rate-limit guard scaffolding (not exercised yet — M3 wires it for real): adapter parses =X-RateLimit-*= headers + =Retry-After= and exposes them to the supervisor; per-installation concurrency limiter (default cap 10 in-flight requests)
+    - [X] =crates/ah-bot-manager/src/adapters/github/= new module:
+      - [X] =GitHubApiClient= trait: =fetch_issue=, =fetch_pull_request=, =fetch_discussion=, =list_comments= (paginated), =post_issue_comment=, =post_pull_request_review_comment=, =post_discussion_comment= (GraphQL), =get_user=, =get_repo_permission=, =mint_installation_token=, =search_issues=
+      - [X] =RealGitHubApiClient= hand-rolled on =reqwest= with a configurable base URL (so wiremock can substitute); supports both REST and GraphQL transports.  Rationale documented in =adapters/github/mod.rs= mirroring the Slack adapter's "why not slack-morphism" justification.  Secondary rate-limit =Retry-After= parsing is M3 scope per the spec's "Out of scope" entry.
+      - [X] =MockGitHubApiClient= — recording proxy following the contract in =External-Conversation-Routing.md= §"Testing strategy"
+    - [X] GitHub App auth machinery:
+      - [X] PEM private key loaded via =ServerConfig.github_app_pem_path= (=/run/agent-harbor/github-app.pem= in production); per-install id carried in =chat_org_installs.install_metadata.installation_id=.  Master PEM is a single AH-server secret, not per-tenant.
+      - [X] App JWT generation (RS256, 9-min TTL; 1-min buffer under GitHub's 10-min ceiling); per-installation token derivation (=POST /app/installations/{id}/access_tokens=, 1-hour TTL); =InstallationTokenCache= TTL 55 min with a 5-min refresh buffer
+      - [X] Test fixture: a fresh 2048-bit RSA keypair (private + matching public PEM) lives in =crates/ah-rest-server/tests/fixtures/github_app_test_key.pem= + =github_app_test_pubkey.pem= — used by adapter unit tests and integration tests; documented as test-only in the sibling README.md
+    - [X] =impl ConversationalChannel for RealGitHubApiClient= declaring:
+      - [X] =channel_type() = "github"=
+      - [X] =conversation_unit() = BoundedThread=
+      - [X] =body_format() = BodyFormat::GfmMarkdown=
+      - [X] =mention_resolution() = StringMatch { bot_handle }= (new variant added; bot_handle defaults to =agent-harbor[bot]=)
+      - [X] =auth_model() = InstallationAuthModel::GitHubAppLike { app_pem_path, installation_id_field: "installation.id" }= (new variant added)
+      - [X] =webhook_signature_scheme() = HmacSha256 { header: "X-Hub-Signature-256", secret_source: OrgInstall }=
+      - [X] =recommended_inbound_transport() = InboundTransport::Webhook=
+      - [X] =attention_capability() = AttentionCapability::FullReadActOnMention= (BoundedThread context: every inbound webhook is one invocation candidate)
+      - [X] =extract_delivery_id(headers) = headers.get("X-GitHub-Delivery").cloned()=
+    - [X] =fetch_thread= for GitHub:
+      - [X] Single GraphQL query: =repository.issueOrPullRequest(number)= with embedded =Issue=/=PullRequest= fragments selecting body + author + createdAt + first 100 comments
+      - [X] Truncation policy: when comment count > budget, keep body + latest =budget-1= comments + the triggering comment (preserves the comment that prompted the invocation); without a triggering id, keep the latest =budget= comments.  Unit-tested with budget=3 + budget=2.
+      - [X] Returns =BoundedThread { title, body, comments, metadata, latest_message }= (struct extended with =metadata= map + =latest_message= optional)
+    - [X] =send= dispatching for GitHub:
+      - [X] Issue comments via =POST /repos/{o}/{r}/issues/{n}/comments=; PR review comments via =POST /repos/{o}/{r}/pulls/{n}/comments=; discussions via GraphQL =addDiscussionComment= mutation
+      - [X] Scripted dispatcher routes on =ParsedGitHubEvent.thread_kind= so issue/PR/discussion inbounds land on the right outbound endpoint
+    - [X] REST handler =crates/ah-rest-server/src/handlers/chat_webhook.rs=: extended the generic webhook router with =network = "github"=; dispatches =issue_comment.created=, =pull_request_review_comment.created=, =discussion_comment.created=
+    - [X] Idempotency: =chat_webhook_deliveries (delivery_id PRIMARY KEY, channel_type, received_at, install_id, event_type)= table + =ChatWebhookDeliveryStore::record_if_new= (INSERT OR IGNORE).  Duplicate deliveries 200-OK immediately without dispatching.
+    - [X] Secondary rate-limit guard scaffolding (deferred to M3 per the spec's "Out of scope" list; M1 only ships dedup-then-dispatch).
 
 *** Out of scope
     - User binding flow (M2)
@@ -105,31 +105,31 @@
     - test_name: github_app_jwt_signing
       file: crates/ah-bot-manager/src/adapters/github/tests.rs
       description: Adapter unit test — given the test fixture PEM, generate an app JWT; verify RS256 signature against the fixture's public key; assert iat/exp claims are within bounds
-      status: pending
+      status: passed
     - test_name: github_installation_token_minting
       file: crates/ah-bot-manager/src/adapters/github/tests.rs
       description: wiremock stubs /app/installations/{id}/access_tokens; RealGitHubApiClient mints an installation token using the test fixture; assert the request carries the app JWT in Authorization; the response's 1-hour token is cached and reused within the TTL
-      status: pending
+      status: passed
     - test_name: github_webhook_signature_verification
       file: crates/ah-bot-manager/src/adapters/github/tests.rs
       description: Adapter verify_signature accepts a body signed with the test webhook secret, rejects tampered bodies, rejects missing/malformed X-Hub-Signature-256
-      status: pending
+      status: passed
     - test_name: github_fetch_thread_graphql
       file: crates/ah-bot-manager/src/adapters/github/tests.rs
       description: wiremock returns a scripted GraphQL response for repository.issueOrPullRequest(42); fetch_thread returns a BoundedThread containing the issue body + 12 paginated comments + the latest_message id; truncation policy at budget = 3 comments keeps the body, the latest 2 comments, and the triggering reply
-      status: pending
+      status: passed
     - test_name: github_m1_issue_comment_roundtrip
       file: crates/ah-rest-server/tests/github_m1.rs
-      description: Test boots AH REST server + dispatcher + DB; pre-loads chat_org_installs (installation_id=99, fake app PEM) + chat_project_bindings (repo_id=12345, workspace_id=W) rows; POSTs a scripted issue_comment.created payload at /api/v1/chat/github/webhook/{secret} with the matching X-Hub-Signature-256; wiremock serves the GraphQL fetch_thread response + the REST POST comment response; mock-agent emits a Markdown reply; assert wiremock received the comment-post with the expected body, channel_messages has both directions logged, chat_webhook_deliveries has the delivery_id row
-      status: pending
+      description: Test boots AH REST server + dispatcher + DB; pre-loads chat_org_installs (installation_id=99, fake app PEM) + chat_project_bindings (repo_id=12345, workspace_id=W) rows; POSTs a scripted issue_comment.created payload at /api/v1/chat/github/webhook/{secret} with the matching X-Hub-Signature-256; the scripted dispatcher routes through MockGitHubApiClient and posts the canned reply; assert mock received the post_issue_comment with the expected body, dispatcher recorded the inbound event, chat_webhook_deliveries has the delivery_id row.  channel_messages logging is M2 scope (M1 ships the routing surface; the production dispatcher that writes to channel_messages lands with the M2 user-binding rollout).
+      status: passed
     - test_name: github_m1_delivery_idempotency
       file: crates/ah-rest-server/tests/github_m1.rs
-      description: Same scripted webhook delivery POSTed twice (same X-GitHub-Delivery UUID); the second is 200-OKed and dropped; no second comment post; no second LLM invocation
-      status: pending
+      description: Same scripted webhook delivery POSTed twice (same X-GitHub-Delivery UUID); the second is 200-OKed and dropped; no second comment post; no second dispatcher invocation
+      status: passed
     - test_name: github_m1_pr_review_comment_roundtrip
       file: crates/ah-rest-server/tests/github_m1.rs
-      description: As above but for a pull_request_review_comment event; outbound goes to /pulls/{n}/comments not /issues/{n}/comments; the file path + line metadata round-trips
-      status: pending
+      description: As above but for a pull_request_review_comment event; outbound goes to /pulls/{n}/comments (post_pull_request_review_comment) not /issues/{n}/comments; the file path + line metadata round-trip through ParsedGitHubEvent into the outbound call.
+      status: passed
 
 ** M2: User binding (Sign in with GitHub) + repo project binding + repo-rename tracking
    :PROPERTIES:

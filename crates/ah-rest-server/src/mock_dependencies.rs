@@ -327,6 +327,15 @@ impl MockServerDependencies {
             ))),
             slack_dispatcher: None,
             slack_api_per_row: None,
+            chat_project_bindings: Arc::new(ah_bot_manager::ChatProjectBindingStore::new(
+                Arc::clone(&db_for_m2),
+            )),
+            chat_webhook_deliveries: Arc::new(ah_bot_manager::ChatWebhookDeliveryStore::new(
+                Arc::clone(&db_for_m2),
+            )),
+            github_dispatcher: None,
+            github_api_per_row: None,
+            github_api_client: None,
         };
 
         Ok(Self {
@@ -1585,6 +1594,15 @@ impl RealAgentDependencies {
             ))),
             slack_dispatcher: None,
             slack_api_per_row: None,
+            chat_project_bindings: Arc::new(ah_bot_manager::ChatProjectBindingStore::new(
+                Arc::clone(&db_for_m2),
+            )),
+            chat_webhook_deliveries: Arc::new(ah_bot_manager::ChatWebhookDeliveryStore::new(
+                Arc::clone(&db_for_m2),
+            )),
+            github_dispatcher: None,
+            github_api_per_row: None,
+            github_api_client: None,
         };
 
         Ok(Self {

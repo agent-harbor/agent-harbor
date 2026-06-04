@@ -60,6 +60,19 @@ pub enum BodyFormat {
 pub enum MentionResolution {
     /// `@<bot_handle>` substring match in the message body.
     AtHandle(String),
+    /// Plain substring match against the bot's configured handle (or
+    /// any rendered variant the network uses — e.g. GitHub's
+    /// `@<slug>[bot]`).  Distinct from [`Self::AtHandle`] in that the
+    /// adapter owns the rendering rule, not the dispatcher.  GitHub
+    /// uses this because the bot handle published in comment bodies
+    /// (e.g. `@agent-harbor[bot]`) is computed from the App's
+    /// configured slug + the platform's `[bot]` suffix convention.
+    StringMatch {
+        /// Bot handle as the platform displays it (no leading `@`).
+        /// GitHub: `"<slug>[bot]"` (or `"<slug>"` — both forms appear
+        /// in user-typed mentions and both must match).
+        bot_handle: String,
+    },
     /// Network-supplied entity list (Slack mentions, Discord
     /// `mentions[]`).
     EntityList,
@@ -103,6 +116,38 @@ pub enum InstallationAuthModel {
         token_url: String,
         /// OAuth scopes the adapter requests.
         scopes: Vec<String>,
+    },
+    /// GitHub App-style installation auth (also: GitLab Apps in the
+    /// "private installation" mode, and any future "App PEM signs a
+    /// JWT, that JWT mints per-install short-lived tokens" provider).
+    ///
+    /// Operationally:
+    ///
+    /// 1. AH server loads a single PEM private key from
+    ///    `app_pem_path` (mounted at deploy time by the infra
+    ///    pipeline).  The same PEM signs every install's JWT — the
+    ///    App is the credential, not the install.
+    /// 2. To call a per-install endpoint, the adapter mints an
+    ///    `app_id`-claimed RS256 JWT (~10-minute TTL) and trades it
+    ///    at `POST /app/installations/{installation_id}/access_tokens`
+    ///    for a short-lived installation token (~1-hour TTL).
+    /// 3. The install row carries the `installation_id` under the
+    ///    JSON path named by `installation_id_field` (e.g.
+    ///    `install_metadata.installation_id`).
+    ///
+    /// `chat_org_installs.access_token_enc` is unused on the inbound
+    /// path because the token is minted on demand; outbound callers
+    /// cache it under a per-`(app_id, installation_id)` key in the
+    /// adapter's process memory.
+    GitHubAppLike {
+        /// Filesystem path the AH server reads the App's PEM private
+        /// key from at boot.  Mirrors GitHub's deployment convention
+        /// (`/run/agent-harbor/github-app.pem`).
+        app_pem_path: String,
+        /// Dotted JSON path inside `install_metadata` carrying the
+        /// per-install id the adapter trades the App JWT for an
+        /// access token (`"installation.id"` on GitHub).
+        installation_id_field: String,
     },
 }
 
@@ -254,6 +299,20 @@ pub struct BoundedThread {
     pub body: String,
     /// Append-only list of comments (most-recent last by convention).
     pub comments: Vec<InboundMessage>,
+    /// Per-platform metadata (state, author, labels, URLs, ...).
+    /// Adapter-defined string→string map; the agent treats values as
+    /// opaque hints in its prompt.  GitHub populates `state`,
+    /// `author`, `html_url`, `created_at`, plus the thread kind
+    /// (`"issue"` | `"pull_request"` | `"discussion"`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub metadata: HashMap<String, String>,
+    /// Platform id of the comment that triggered the current
+    /// invocation, when known.  The dispatcher uses this so the agent
+    /// can resolve "which comment am I responding to" deterministically
+    /// across truncation; in the M1 truncation policy this comment is
+    /// preserved even when older comments are dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_message: Option<String>,
 }
 
 /// Reference identifying a bounded thread.  Opaque to the dispatcher;

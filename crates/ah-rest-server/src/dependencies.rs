@@ -252,6 +252,13 @@ impl DefaultServerDependencies {
         let chat_org_installs_store =
             Arc::new(ah_bot_manager::ChatOrgInstallStore::new(db.clone()));
 
+        // GitHub-Channel M1: stores for project bindings + webhook
+        // delivery dedup.  Empty at boot.
+        let chat_project_bindings_store =
+            Arc::new(ah_bot_manager::ChatProjectBindingStore::new(db.clone()));
+        let chat_webhook_deliveries_store =
+            Arc::new(ah_bot_manager::ChatWebhookDeliveryStore::new(db.clone()));
+
         // Slack-Chat M3: wire the production-shaped Slack dispatcher
         // by default so the webhook handler routes inbound through
         // the chat-type branch + binding lookup + attention classifier
@@ -323,6 +330,16 @@ impl DefaultServerDependencies {
             chat_org_installs: chat_org_installs_store,
             slack_dispatcher: Some(slack_dispatcher),
             slack_api_per_row: None,
+            chat_project_bindings: chat_project_bindings_store,
+            chat_webhook_deliveries: chat_webhook_deliveries_store,
+            // GitHub-Channel M1: dispatcher is `None` by default at
+            // boot so the webhook handler 200-accepts inbound deliveries
+            // (after dedup + signature) until tests inject a
+            // `ScriptedGitHubDispatcher` (M1) or production wires the
+            // `ProductionGitHubDispatcher` (M2).
+            github_dispatcher: None,
+            github_api_per_row: None,
+            github_api_client: None,
         };
 
         Ok(Self {

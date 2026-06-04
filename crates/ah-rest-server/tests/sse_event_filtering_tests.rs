@@ -144,6 +144,15 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         )),
         slack_dispatcher: None,
         slack_api_per_row: None,
+        chat_project_bindings: std::sync::Arc::new(ah_bot_manager::ChatProjectBindingStore::new(
+            Arc::clone(&db),
+        )),
+        chat_webhook_deliveries: std::sync::Arc::new(
+            ah_bot_manager::ChatWebhookDeliveryStore::new(Arc::clone(&db)),
+        ),
+        github_dispatcher: None,
+        github_api_per_row: None,
+        github_api_client: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

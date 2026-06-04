@@ -1,0 +1,235 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! GitHub inbound-event dispatcher.
+//!
+//! The `/api/v1/chat/github/webhook/{secret}` handler verifies the
+//! HMAC signature, dedups by `X-GitHub-Delivery`, parses the envelope
+//! into a [`ParsedGitHubEvent`], then calls
+//! [`GitHubInboundDispatcher::dispatch`] to route the event.
+//!
+//! GitHub is the first BoundedThread adapter so the dispatcher path is
+//! structurally simpler than the SlidingWindow adapters: there is no
+//! buffered context, only the thread itself.  The production-shaped
+//! dispatcher (M2+) follows the pattern:
+//!
+//! 1. Look up `chat_project_bindings(repo_id)`.  If unbound → silent
+//!    drop (M2 adds a polite hint).
+//! 2. `fetch_thread(owner, repo, number)` returns a `BoundedThread`.
+//! 3. Hand the thread + the triggering comment to the agent.
+//! 4. `post_issue_comment` or `post_pull_request_review_comment` based
+//!    on the inbound's `thread_kind`.
+//!
+//! M1 ships [`ScriptedGitHubDispatcher`] (records + canned reply) and
+//! a passthrough resolver; M2 ships the production-shaped variant
+//! that wires the binding lookup + the message store.
+
+use ah_bot_manager::adapters::github::events::{GitHubThreadKind, ParsedGitHubEvent};
+use ah_bot_manager::{ChatOrgInstall, GitHubApiClient};
+use std::sync::Arc;
+
+/// Trait implemented by the per-tenant dispatcher that consumes a
+/// parsed GitHub event.  Production wires
+/// [`ProductionGitHubDispatcher`] (M2); tests inject a
+/// [`ScriptedGitHubDispatcher`].
+#[async_trait::async_trait]
+pub trait GitHubInboundDispatcher: Send + Sync {
+    /// Dispatch one parsed GitHub event for the named install.
+    /// `client` is the per-install API client (production: a shared
+    /// real client; tests: a per-row mock).
+    async fn dispatch(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedGitHubEvent,
+        client: Arc<dyn GitHubApiClient>,
+    ) -> anyhow::Result<()>;
+}
+
+/// Per-row GitHub API client resolver.  Tests use this to point each
+/// `chat_org_installs` row at a dedicated
+/// [`ah_bot_manager::MockGitHubApiClient`] so the dispatcher's outbound
+/// `post_issue_comment` lands on the right mock.  Production returns a
+/// shared [`ah_bot_manager::RealGitHubApiClient`].
+pub trait GitHubApiClientResolver: Send + Sync {
+    /// Resolve the API client for `install`.
+    fn resolve(&self, install: &ChatOrgInstall) -> Arc<dyn GitHubApiClient>;
+}
+
+/// Default per-row resolver that returns a single shared client for
+/// every install.
+pub struct SingleGitHubClientResolver {
+    /// The single API client every install resolves to.
+    pub client: Arc<dyn GitHubApiClient>,
+}
+
+impl GitHubApiClientResolver for SingleGitHubClientResolver {
+    fn resolve(&self, _install: &ChatOrgInstall) -> Arc<dyn GitHubApiClient> {
+        self.client.clone()
+    }
+}
+
+/// Re-shape a [`ChatOrgInstall`] into the
+/// [`ah_bot_manager::OrgInstall`] the GitHub API client expects.  The
+/// helper carries the per-install `access_token` + `installation_id` +
+/// `app_id` + `app_pem` into the `extra` map so the adapter can mint a
+/// fresh installation token on demand.
+pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
+    let mut extra = std::collections::HashMap::new();
+    if !install.access_token_enc.is_empty() {
+        if let Ok(tok) = String::from_utf8(install.access_token_enc.clone()) {
+            if !tok.is_empty() {
+                extra.insert("access_token".to_string(), serde_json::Value::String(tok));
+            }
+        }
+    }
+    let metadata = install.metadata_json();
+    if let Some(installation_id) = metadata.get("installation_id").and_then(|v| v.as_u64()) {
+        extra.insert(
+            "installation_id".to_string(),
+            serde_json::Value::Number(installation_id.into()),
+        );
+    }
+    if let Some(app_id) = metadata.get("app_id").and_then(|v| v.as_u64()) {
+        extra.insert(
+            "app_id".to_string(),
+            serde_json::Value::Number(app_id.into()),
+        );
+    }
+    if let Some(app_pem) = metadata.get("app_pem").and_then(|v| v.as_str()) {
+        extra.insert(
+            "app_pem".to_string(),
+            serde_json::Value::String(app_pem.to_string()),
+        );
+    }
+    if let Some(handle) = metadata.get("bot_handle").and_then(|v| v.as_str()) {
+        extra.insert(
+            "bot_handle".to_string(),
+            serde_json::Value::String(handle.to_string()),
+        );
+    }
+    extra.insert(
+        "platform_org_id".to_string(),
+        serde_json::Value::String(install.platform_org_id.clone()),
+    );
+
+    ah_bot_manager::OrgInstall {
+        id: install.id.to_string(),
+        channel_type: install.channel_type.clone(),
+        bot_handle: metadata
+            .get("bot_handle")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        tenant_id: install.tenant_id.clone(),
+        extra,
+    }
+}
+
+/// Scripted dispatcher for tests: records every event it sees and
+/// emits a canned reply via the supplied API client.  Used by
+/// `github_m1_*` to validate the webhook → dispatch → API-client
+/// round-trip.
+pub struct ScriptedGitHubDispatcher {
+    /// Captured inbound events in arrival order.
+    seen: std::sync::Mutex<Vec<(ChatOrgInstall, ParsedGitHubEvent)>>,
+    /// Reply body to send for every event.
+    reply_body: String,
+}
+
+impl ScriptedGitHubDispatcher {
+    /// Build a scripted dispatcher that replies with `reply_body` for
+    /// every inbound event.
+    pub fn new(reply_body: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            seen: std::sync::Mutex::new(Vec::new()),
+            reply_body: reply_body.into(),
+        })
+    }
+
+    /// Snapshot of events recorded so far.
+    pub fn seen(&self) -> Vec<(ChatOrgInstall, ParsedGitHubEvent)> {
+        self.seen.lock().expect("scripted github dispatcher seen lock").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl GitHubInboundDispatcher for ScriptedGitHubDispatcher {
+    async fn dispatch(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedGitHubEvent,
+        client: Arc<dyn GitHubApiClient>,
+    ) -> anyhow::Result<()> {
+        let org = install_to_org(&install);
+
+        // Record the inbound BEFORE replying so the test sees it even
+        // if the outbound post panics.
+        self.seen
+            .lock()
+            .expect("scripted github dispatcher seen lock")
+            .push((install.clone(), event.clone()));
+
+        match event.thread_kind {
+            GitHubThreadKind::Issue => {
+                client
+                    .post_issue_comment(
+                        &org,
+                        &event.repo_owner,
+                        &event.repo_name,
+                        event.thread_number,
+                        &self.reply_body,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("post_issue_comment: {e}"))?;
+            }
+            GitHubThreadKind::PullRequest => {
+                // The scripted dispatcher only knows how to reply via
+                // the review-comment endpoint when the inbound carries
+                // the commit_sha + path + line metadata; otherwise it
+                // falls back to an issue-style comment (which GitHub
+                // accepts on PRs too).
+                if let (Some(sha), Some(path), Some(line)) = (
+                    event.commit_sha.as_deref(),
+                    event.file_path.as_deref(),
+                    event.line,
+                ) {
+                    client
+                        .post_pull_request_review_comment(
+                            &org,
+                            &event.repo_owner,
+                            &event.repo_name,
+                            event.thread_number,
+                            &self.reply_body,
+                            sha,
+                            path,
+                            line,
+                        )
+                        .await
+                        .map_err(|e| anyhow::anyhow!("post_pull_request_review_comment: {e}"))?;
+                } else {
+                    client
+                        .post_issue_comment(
+                            &org,
+                            &event.repo_owner,
+                            &event.repo_name,
+                            event.thread_number,
+                            &self.reply_body,
+                        )
+                        .await
+                        .map_err(|e| anyhow::anyhow!("post_issue_comment: {e}"))?;
+                }
+            }
+            GitHubThreadKind::Discussion => {
+                let discussion_id = event
+                    .discussion_node_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("discussion event without node_id"))?;
+                client
+                    .post_discussion_comment(&org, discussion_id, &self.reply_body)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("post_discussion_comment: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+}

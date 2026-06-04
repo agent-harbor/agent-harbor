@@ -165,6 +165,15 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         )),
         slack_dispatcher: None,
         slack_api_per_row: None,
+        chat_project_bindings: std::sync::Arc::new(ah_bot_manager::ChatProjectBindingStore::new(
+            Arc::clone(&db),
+        )),
+        chat_webhook_deliveries: std::sync::Arc::new(
+            ah_bot_manager::ChatWebhookDeliveryStore::new(Arc::clone(&db)),
+        ),
+        github_dispatcher: None,
+        github_api_per_row: None,
+        github_api_client: None,
     };
 
     let server = Server::with_state(config, state).await?;

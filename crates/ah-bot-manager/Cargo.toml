@@ -42,9 +42,13 @@ sha2 = { workspace = true }
 # (M1 Slack-Chat).  See `adapters::slack::block_kit`.
 pulldown-cmark = { version = "0.10", default-features = false }
 
-# JWT signing/verification for StartTokenSigner (Ed25519).
+# JWT signing/verification.  Used by:
+# - StartTokenSigner (Ed25519, M1 of Telegram-Chat).
+# - GitHub App JWT minting (RS256, M1 of GitHub-Channel).  Requires the
+#   `use_pem` feature to load the App's PEM private key.
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
+  "use_pem",
 ] }
 
 # Ed25519 keypair generation + PKCS8 encoding for StartTokenSigner.

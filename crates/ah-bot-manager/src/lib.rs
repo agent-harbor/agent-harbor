@@ -42,12 +42,14 @@ pub mod error;
 pub mod notifier;
 pub mod org_installs;
 pub mod platform_token;
+pub mod project_bindings;
 pub mod rbac;
 pub mod room_bindings;
 pub mod start_token;
 pub mod store;
 pub mod supervisor;
 pub mod telegram_api;
+pub mod webhook_deliveries;
 
 pub use bindings::{ChatBindingError, ChatBindingStore, ChatUserBinding, DbJtiSeenSet};
 pub use cipher::{TokenCipher, WrappedSecret};
@@ -84,6 +86,12 @@ pub use telegram_api::{
     Update, User, WebhookInfo,
 };
 
+pub use adapters::github::{
+    GITHUB_CHANNEL_TYPE, GITHUB_DELIVERY_HEADER, GITHUB_EVENT_HEADER, GITHUB_SIGNATURE_HEADER,
+    GitHubApiClient, GitHubComment, GitHubError, GitHubIssue, GitHubThreadKind, GitHubUser,
+    InstallationToken, InstallationTokenCache, MockGitHubApiClient, ParsedGitHubEvent,
+    PostDiscussionCommentCall, PostIssueCommentCall, PostPrReviewCommentCall, RealGitHubApiClient,
+};
 pub use adapters::slack::{
     MockSlackApiClient, MockSocketModeTransport, PostMessageCall, RealSlackApiClient,
     RealSocketModeTransport, SOCKET_MODE_ENVELOPE_ID_KEY, SlackApiClient, SlackAuthTest,
@@ -92,3 +100,8 @@ pub use adapters::slack::{
 pub use org_installs::{
     ChatOrgInstall, ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams,
 };
+pub use project_bindings::{
+    ChatProjectBinding, ChatProjectBindingError, ChatProjectBindingStore,
+    CreateProjectBindingParams,
+};
+pub use webhook_deliveries::{ChatWebhookDeliveryError, ChatWebhookDeliveryStore};
