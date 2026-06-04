@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -61,22 +61,83 @@ impl Vim9Host {
         Ok(Self { servername, runner })
     }
 
-    pub async fn remote_expr(&self, expr: &str) -> Result<String> {
-        let output = Command::new("vim")
-            .args(["--servername", &self.servername, "--remote-expr", expr])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .with_context(|| format!("running Vim --remote-expr {expr:?}"))?;
-        if !output.status.success() {
-            bail!(
-                "vim --remote-expr failed with status {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
+    pub async fn remote_expr(&mut self, expr: &str) -> Result<String> {
+        // Vim's `--remote-expr` is a synchronous IPC: the client connects to
+        // the server's clientserver socket, ships the expression, and waits
+        // for the server to evaluate it inside its main event loop. If the
+        // server is in the middle of executing a long-running Vimscript
+        // command (e.g. the burst of `system('curl ...')` calls inside
+        // `agent_harbor#refresh`), the expression cannot be evaluated yet
+        // and `:help clientserver` documents that the client prints
+        // `Send expression failed.` (E247 / E449) to stderr, leaves stdout
+        // empty, and still exits 0.
+        //
+        // The Vim 9 fallback shim runs the panel refresh through several
+        // sequential synchronous curl calls, each with its own daemon-side
+        // timeout, so under contended CI / parallel-load the server can
+        // stay mid-command for tens of seconds. Treat the busy signature
+        // as transient: drain pending PTY output (so the server flushes
+        // its previous frame and can return to the main loop) and retry
+        // on a short backoff. The 30-second deadline comfortably covers
+        // the worst-case panel refresh observed in CI (six sequential
+        // curl calls × the plugin's 1500ms per-call timeout = 9 s, plus
+        // PTY rendering and contention slack) so each `--remote-expr`
+        // call from the outer poll loop either lands a real answer or
+        // surfaces an unambiguous timeout, rather than masking a busy
+        // server as JSON parse noise upstream.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            // Give the server a chance to finish whatever it was doing
+            // before we try to reach it again. `drain_output` returns as
+            // soon as the PTY goes idle for `idle_ms`, so this is bounded.
+            self.runner.drain_output(20).await?;
+
+            let output = Command::new("vim")
+                .args(["--servername", &self.servername, "--remote-expr", expr])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+                .with_context(|| format!("running Vim --remote-expr {expr:?}"))?;
+            if !output.status.success() {
+                bail!(
+                    "vim --remote-expr failed with status {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            // A non-empty stdout means the server evaluated the expression
+            // (the result may itself be the empty string for valid Vim
+            // expressions, but `json_encode(...)` always emits at least
+            // `null`, `[]`, `{}`, or a quoted value, so stdout will never
+            // legitimately be blank for the JSON-encoded selectors this
+            // host emits).
+            if !stdout.is_empty() {
+                return Ok(stdout);
+            }
+            // Recognise the transient busy-server signature documented in
+            // `:help E247` / `:help E449` (clientserver IPC failures the
+            // client reports without a non-zero exit code).
+            let busy = stderr.contains("Send expression failed.")
+                || stderr.contains("No registered server named")
+                || stderr.contains("E247")
+                || stderr.contains("E449");
+            if !busy {
+                // The server replied with an empty stdout but no
+                // recognised busy marker — treat that as a real protocol
+                // breakage and surface it.
+                bail!(
+                    "vim --remote-expr {expr:?} returned empty stdout with no recognised busy \
+                     marker on stderr: {stderr:?}"
+                );
+            }
+            if Instant::now() >= deadline {
+                bail!("vim --remote-expr {expr:?} stayed busy for 30s; last stderr: {stderr:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
