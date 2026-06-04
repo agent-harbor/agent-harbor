@@ -283,3 +283,7 @@ bench-tmp/
 # `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` and the
 # interpose-shim bench-nim debugging session 2026-06-01).
 tmp-agentfs-repro/
+# agentfs-core compiled binaries placed alongside source for local
+# testing (bench-nim-bootstrap*.{json,html} are already covered by the
+# bench-nim-*.{json,html} patterns above).
+/crates/agentfs-core/bin/
