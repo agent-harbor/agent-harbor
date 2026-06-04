@@ -7,9 +7,9 @@ use anyhow::Context;
 use ci_skip_tracker::skip_in_ci_result;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use fs_snapshots_test_harness::assert_interpose_shim_exists;
-use fs_snapshots_test_harness::{
-    assert_driver_exists, paths, run_subprocess_with_timeout, scenarios,
-};
+#[cfg(target_os = "linux")]
+use fs_snapshots_test_harness::paths;
+use fs_snapshots_test_harness::{assert_driver_exists, run_subprocess_with_timeout, scenarios};
 #[cfg(feature = "btrfs")]
 use fs_snapshots_test_harness::{btrfs_available, btrfs_is_root};
 #[cfg(feature = "zfs")]
@@ -686,7 +686,6 @@ mod agentfs_matrix_result_validation_tests {
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
-    use fs_snapshots_test_harness::run_subprocess_with_timeout;
     use std::time::Duration;
 
     // Check if daemon socket exists before running test
@@ -763,7 +762,6 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
 #[test]
 fn agentfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     use fs_snapshots_test_harness::agentfs;
-    use fs_snapshots_test_harness::run_subprocess_with_timeout;
     use std::time::Duration;
 
     if !agentfs::is_fskit_extension_active() {

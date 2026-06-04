@@ -3,23 +3,29 @@
 
 use ah_activation_store::{
     ActivationStore, ActivationStoreError, CleanupOutcome, LiveReference, LiveReferenceKind,
-    ProcessFileReferenceKind, VersionId, collect_process_file_references_under_root,
+    VersionId,
 };
+#[cfg(target_os = "linux")]
+use ah_activation_store::{ProcessFileReferenceKind, collect_process_file_references_under_root};
+#[cfg(target_os = "linux")]
 use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 // `std::os::fd::AsRawFd` only exists on Unix targets.  All uses in this
-// test file are inside `cfg(unix)` blocks; the import itself was
-// causing E0432 on Windows where `std::os::fd` is absent.
-#[cfg(unix)]
+// test file are inside `cfg(target_os = "linux")` blocks (MappedFile);
+// the import is gated to match.
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tempfile::TempDir;
 
 static TEST_NONCE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Deserialize)]
 struct FuseStatus {
     state: String,
@@ -365,6 +371,7 @@ fn e2e_hot_upgrade_fskit_upgrade_defers_until_mount_drain() {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn stage_agentfs_payload(
     store: &ActivationStore,
     version: &VersionId,
@@ -389,6 +396,7 @@ fn stage_winfsp_payload(
     )
 }
 
+#[cfg(target_os = "linux")]
 fn stage_interpose_payload(
     store: &ActivationStore,
     version: &VersionId,

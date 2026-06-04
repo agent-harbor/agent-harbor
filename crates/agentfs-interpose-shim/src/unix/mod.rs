@@ -3658,7 +3658,7 @@ mod interpose {
 
             let fp = unsafe { libc::fdopen(fd, mode) };
             if fp.is_null() {
-                let saved = unsafe { *libc::__errno_location() };
+                let saved = unsafe { get_errno() };
                 unsafe { libc::close(fd) };
                 unsafe { set_errno(saved) };
             }
@@ -3708,7 +3708,7 @@ mod interpose {
             let proc_cstr = unsafe { CStr::from_bytes_with_nul_unchecked(proc_path.as_bytes()) };
             let fp = unsafe { libc::freopen(proc_cstr.as_ptr(), mode, stream) };
             if fp.is_null() {
-                let saved = unsafe { *libc::__errno_location() };
+                let saved = unsafe { get_errno() };
                 unsafe { libc::close(fd) };
                 unsafe { set_errno(saved) };
             } else {
@@ -4001,7 +4001,14 @@ mod interpose {
             return Err("dirent name overflows libc::dirent::d_name");
         }
         dirent.d_ino = (position as u64).wrapping_add(1);
-        dirent.d_off = position as i64 + 1;
+        #[cfg(target_os = "linux")]
+        {
+            dirent.d_off = position as i64 + 1;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            dirent.d_seekoff = position as u64 + 1;
+        }
         dirent.d_reclen = std::mem::size_of::<libc::dirent>() as u16;
         dirent.d_type = match entry.kind {
             1 => libc::DT_DIR,
@@ -4115,6 +4122,7 @@ mod interpose {
     /// AgentFsDirHandle as if it were a libc `DIR` struct and hang
     /// (or crash, depending on the magic bits at the right offset).
     /// Delegate to the same body as `readdir`.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn readdir64(dirp: *mut libc::DIR) -> *mut libc::dirent64 => my_readdir64 {
             // `libc::dirent64` is layout-identical to `libc::dirent` on
