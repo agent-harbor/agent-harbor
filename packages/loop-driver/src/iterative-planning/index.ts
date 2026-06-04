@@ -55,3 +55,19 @@ export {
   type SpawnSubSessionRequest,
   type SpawnSubSessionResult,
 } from './dispatcher.js';
+
+export {
+  awaitIterationFindings,
+  deriveVerdict,
+  type AwaitIterationFindingsArgs,
+  type Finding,
+  type FindingKind,
+  type IterationFindings,
+  type IterationVerdict,
+  type IterativePlanningReviewIterationEvent,
+  type ReviewFindingsReceivedEvent,
+  type ReviewIterationCompletedEvent,
+  type ReviewIterationStartedEvent,
+  type ReviewerReport,
+  type ReviewerStatus,
+} from './findings.js';

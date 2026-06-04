@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M7 (Sub-agent dispatch primitives + finding aggregation) on the iterative-planning branch.
+  :next_steps: Open IP-M8 (Stop conditions + final review pass) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M7
+  :current_milestone: IP-M8
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -495,7 +495,7 @@
 
 ** IP-M7: Sub-agent dispatch primitives + finding aggregation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M6
    :END:
 
@@ -507,17 +507,17 @@
    orchestrator can act on.
 
 *** Deliverables
-    - [ ] Helper function (TypeScript) that, given two
+    - [X] Helper function (TypeScript) that, given two
       sub-session ids, awaits both completions in parallel and
       returns a typed =IterationFindings= record
-    - [ ] =IterationFindings= type carrying both reports plus
+    - [X] =IterationFindings= type carrying both reports plus
       a derived =verdict: "clean" | "needs-fix" | "blocker"=
-    - [ ] Finding-aggregation rule: a single =BLOCKER= or
+    - [X] Finding-aggregation rule: a single =BLOCKER= or
       =INVALIDATES_MILESTONE= surfaces =verdict = "blocker"=;
       otherwise any =REQUIRED FIX= or =FACTUAL ERROR= surfaces
       =verdict = "needs-fix"=; if both reports are =CLEAN=,
       verdict is =clean=
-    - [ ] Per-iteration emission on the task event stream:
+    - [X] Per-iteration emission on the task event stream:
       =review.iteration.started=,
       =review.findings.received=,
       =review.iteration.completed= with the aggregated verdict
@@ -526,20 +526,20 @@
     - test_name: test_finding_aggregation_clean_when_both_clean
       description: Two =CLEAN= reports produce verdict
         =clean=
-      status: pending
+      status: passed
     - test_name: test_finding_aggregation_blocker_dominates
       description: A =BLOCKER= in either report produces
         verdict =blocker=
-      status: pending
+      status: passed
     - test_name: test_finding_aggregation_needs_fix_otherwise
       description: One =REQUIRED FIX= or =FACTUAL ERROR= and
         no blockers produces verdict =needs-fix=
-      status: pending
+      status: passed
     - test_name: e2e_parallel_review_dispatch_single_message
       description: The dispatcher sends two sub-session
         creation requests in one batch; both sub-sessions
         complete; the iteration record contains both reports
-      status: pending
+      status: passed
 
 ** IP-M8: Stop conditions + final review pass
    :PROPERTIES:
