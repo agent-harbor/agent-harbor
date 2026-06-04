@@ -100,3 +100,16 @@ export {
   type RejectedFinding,
   type UnifiedDiff,
 } from './verify.js';
+
+export {
+  appendIterationLogEntry,
+  buildKnownIssueEntries,
+  detectExistingIterationLog,
+  iterationLogPathFor,
+  renderIterationLogEntry,
+  writeKnownIssues,
+  type IterationLogEntry,
+  type IterationLogPhase,
+  type KnownIssueEntry,
+  type ResumeDetection,
+} from './iteration-log.js';

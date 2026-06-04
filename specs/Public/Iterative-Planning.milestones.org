@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M10 (Iteration log + Known issues persistence) on the iterative-planning branch.
+  :next_steps: Open IP-M11 (TUI dashboard "Plan" action) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M10
+  :current_milestone: IP-M11
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -672,7 +672,7 @@
 
 ** IP-M10: Iteration log + Known issues persistence
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M8 IP-M9
    :END:
 
@@ -682,18 +682,18 @@
    end when the loop exits on cap or repeated-finding.
 
 *** Deliverables
-    - [ ] Iteration-log writer: appends one entry per phase
+    - [X] Iteration-log writer: appends one entry per phase
       completion (Discovery / Draft / Review N / Fix N /
       Final Review)
-    - [ ] Atomic write: the log file is written via a
+    - [X] Atomic write: the log file is written via a
       temp-file + rename pattern so a crash mid-write does
       not corrupt the log
-    - [ ] "Known issues" section: appended to the milestone
+    - [X] "Known issues" section: appended to the milestone
       file just before the =* References= section (or at
       end-of-file if =* References= is absent); each
       unresolved finding listed with its source iteration
       and verdict
-    - [ ] Cross-session resume support: a re-invocation of
+    - [X] Cross-session resume support: a re-invocation of
       =ah plan= with the same =--output= path detects an
       existing iteration log and offers to resume; v1
       may stub this as "not supported, log preserved"
@@ -705,19 +705,19 @@
         process between =temp= and =rename=) leaves the
         existing iteration log unchanged; the new partial
         content is not visible
-      status: pending
+      status: passed
     - test_name: test_iteration_log_appends_one_entry_per_phase
       description: A 3-iteration session produces a log with
         exactly =1 + 1 + 2×3 + 1 + 1= = 10 entries
         (Discovery + Draft + 3 iterations × (Review + Fix) +
         Final Review + Report), matching the phase list in
         =Iterative-Planning-Pattern.md=
-      status: pending
+      status: passed
     - test_name: test_known_issues_section_appended_correctly
       description: A session that exits on cap appends a
         "Known issues" section before =* References=
         listing every unresolved finding
-      status: pending
+      status: passed
 
 ** IP-M11: TUI dashboard "Plan" action
    :PROPERTIES:
