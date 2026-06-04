@@ -4,7 +4,19 @@ This status file tracks implementation progress for VM-based multi-OS testing in
 
 **Integration with `../infra` repo**: Self-hosted GitHub runners (systemd and microvm variants) are managed in `../infra` and will be leveraged for VM image building and testing.
 
-**Implementation Status**: ✅ M0-M16 COMPLETED, 🚧 M17-M22 IN PROGRESS (macOS Multi-Version)
+## 2026-05-31 Update — Tart-based macOS-on-macOS path
+
+A separate research effort ([Tart-Based-macOS-VM-Provisioning.md](../Research/Tart-Based-macOS-VM-Provisioning.md)) established **Tart** ([cirruslabs/tart](https://github.com/cirruslabs/tart)) as the macOS-on-macOS-host backend for Agent Harbor, replacing the OCR + keystroke-injection pipeline for that case. Key implications for the milestones in this file:
+
+- **M0–M16 (Ubuntu, Windows, macOS-on-Linux) remain valid as-is.** Tart does not affect Linux or Windows guests, and it does not affect the macOS-on-Linux-host pipeline (Apple Virtualization.framework is macOS-host only; CI runners on Linux still need the OCR/OpenCore path). The 2026-01-23/24 phase completions stand.
+- **M17–M22 (macOS Multi-Version — Sequoia, Tahoe via OCR)** remain valid *only for the macOS-on-Linux-host* case (CI). For the macOS-on-macOS-host case, the per-version OCR YAML automation is *not* the future path — Tart consumes upstream cirruslabs golden images (`ghcr.io/cirruslabs/macos-{ventura,sonoma,sequoia,tahoe}-base:latest`) directly, so the per-version OOBE work is upstreamed to Cirrus Labs.
+- **A new track** for macOS-on-macOS-host is opened separately in [Multi-OS-VM-Automation-Campaign.milestones.org](./Multi-OS-VM-Automation-Campaign.milestones.org) (M8–M9 use Tart + a fork of `cirruslabs/macos-image-templates` to produce AH-pre-installed golden images). That track is not numbered into this file — it serves a different audience (production AH users with no Nix dependency).
+
+The OCR-based YAML automation engine extracted to `nixos-modules/packages/vm-automation/` retains its value for: (a) Windows OOBE bits that bypass `autounattend.xml`, (b) macOS-on-Linux-host CI, (c) any future guest OS whose unattended-install story requires UI driving.
+
+---
+
+**Implementation Status**: ✅ M0-M16 COMPLETED, 🚧 M17-M22 IN PROGRESS (macOS Multi-Version — OCR path; scoped to macOS-on-Linux-host going forward)
 
 **Phase 1 - Ubuntu VMs (M0-M6)**: ✅ COMPLETED 2026-01-23
 

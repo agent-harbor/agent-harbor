@@ -178,11 +178,12 @@ This separation keeps the low-level trait reusable outside Agent Harbor and allo
 
 ### Tier 1: Primary targets (committed)
 
-| Orchestrator | Platforms | Notes                                                                                 |
-| ------------ | --------- | ------------------------------------------------------------------------------------- |
-| Lima         | macOS     | Native macOS experience, good Linux VM support, cloud-init, rosetta for x86 emulation |
-| QEMU/KVM     | Linux     | Direct hardware virtualization, best performance on Linux                             |
-| Hyper-V      | Windows   | Native Windows hypervisor, good performance                                           |
+| Orchestrator | Host     | Guests supported              | Notes                                                                                                                                  |
+| ------------ | -------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Tart         | macOS    | macOS, Linux (ARM64)          | Apple Silicon only. Wraps Apple Virtualization.framework. OCI image distribution; upstream golden images at `ghcr.io/cirruslabs/`. CLI-first; installable via `brew install cirruslabs/cli/tart` *or* `pkgs.tart` from nixpkgs (the Nix derivation preserves VZ entitlements correctly). AH itself shells out to whichever `tart` is on PATH. See [Tart research](../../Research/Tart-Based-macOS-VM-Provisioning.md). |
+| Lima         | macOS    | Linux (primary), macOS (v2.1) | Native macOS experience, good Linux VM support, cloud-init, rosetta for x86 emulation. For Linux guests on Mac hosts; macOS-guest mode in v2.1 is experimental and Tart is preferred for macOS guests today. |
+| QEMU/KVM     | Linux    | Linux, Windows, macOS         | Direct hardware virtualization, best performance on Linux. Backs the user's `~/dotfiles/windows-vm.nix` via libvirt; backs the NixThePlanet/Apple-Vision OCR pattern for macOS-on-Linux-host CI. |
+| Hyper-V      | Windows  | Windows, Linux                | Native Windows hypervisor, good performance.                                                                                           |
 
 ### Tier 2: Secondary targets (planned)
 
