@@ -1,0 +1,244 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `chat_org_installs` store — per-tenant install of a chat-platform
+//! "org" (Slack workspace, Discord guild, Teams Azure AD tenant, Zulip
+//! realm).
+//!
+//! The table was introduced empty in Telegram-Chat M7 Slice 1
+//! (migration `20260604000001_add_chat_rooms.up.sql`) so the first
+//! non-Telegram adapter could land without a schema bump.
+//! Slack-Chat M1 is the first consumer; it inserts rows directly
+//! (no OAuth flow yet — M2 wires real OAuth into the install path).
+//!
+//! ## Routing
+//!
+//! Inbound Slack webhooks land at
+//! `POST /api/v1/chat/slack/webhook/{secret}`.  The `{secret}`
+//! component is a per-install routing token stored in
+//! `install_metadata.webhook_secret` (JSON).  M1 looks up the
+//! matching install row via [`ChatOrgInstallStore::find_by_webhook_secret`].
+//!
+//! ## Crypto
+//!
+//! For M1 the `access_token_enc` column is opaque: the row carries the
+//! bytes the adapter needs to authenticate outbound calls, the actual
+//! envelope-encryption wrapping lands in M2.  This store treats the
+//! field as a blob — callers decide whether to encrypt before insert.
+
+use ah_local_db::Database;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use std::sync::Arc;
+
+/// One row in the `chat_org_installs` table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatOrgInstall {
+    /// Auto-increment row id (assigned on insert).
+    pub id: i64,
+    /// Channel registry row id this install rolls up under.
+    pub channel_id: String,
+    /// Network identifier (`"slack"`, `"discord"`, ...).
+    pub channel_type: String,
+    /// Platform-side org id (Slack `team_id`, Discord guild id,
+    /// Teams Azure AD tenant id, Zulip realm host).
+    pub platform_org_id: String,
+    /// Per-install base URL when the network exposes one
+    /// (Zulip self-hosted, Teams national clouds).  `None` falls back
+    /// to the adapter's compile-time default.
+    pub platform_base_url: Option<String>,
+    /// Envelope-encrypted (M2+) or opaque (M1) access-token bytes.
+    pub access_token_enc: Vec<u8>,
+    /// Tenant the install belongs to.
+    pub tenant_id: String,
+    /// AH user who initiated the install (audit).
+    pub installed_by_ah_user_id: String,
+    /// RFC3339 timestamp of install.
+    pub installed_at: String,
+    /// RFC3339 timestamp of revocation (or `None` while active).
+    pub revoked_at: Option<String>,
+    /// Free-form JSON metadata (signing secret, bot user id, scopes,
+    /// webhook routing secret, etc.).  Stored as TEXT.
+    pub install_metadata: Option<String>,
+}
+
+impl ChatOrgInstall {
+    /// True when the install is currently routable (not revoked).
+    pub fn is_active(&self) -> bool {
+        self.revoked_at.is_none()
+    }
+
+    /// Parse the [`Self::install_metadata`] column as a JSON object.
+    /// Returns `serde_json::Value::Null` when the column is `None`
+    /// or non-JSON.
+    pub fn metadata_json(&self) -> serde_json::Value {
+        self.install_metadata
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// Parameters used to create a new install row.
+#[derive(Debug, Clone)]
+pub struct CreateOrgInstallParams {
+    /// Channels row id this install rolls up under.
+    pub channel_id: String,
+    /// Network identifier.
+    pub channel_type: String,
+    /// Platform-side org id.
+    pub platform_org_id: String,
+    /// Optional per-install base URL.
+    pub platform_base_url: Option<String>,
+    /// Access-token bytes (opaque for M1; encrypted in M2).
+    pub access_token_enc: Vec<u8>,
+    /// Tenant id.
+    pub tenant_id: String,
+    /// AH user id of the installer.
+    pub installed_by_ah_user_id: String,
+    /// Optional JSON metadata.
+    pub install_metadata: Option<serde_json::Value>,
+}
+
+/// Errors returned by [`ChatOrgInstallStore`] operations.
+#[derive(Debug, thiserror::Error)]
+pub enum ChatOrgInstallError {
+    /// No row matches the lookup key.
+    #[error("org install not found")]
+    NotFound,
+    /// Underlying DB error.
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+/// CRUD store for `chat_org_installs`.
+#[derive(Clone)]
+pub struct ChatOrgInstallStore {
+    db: Arc<Database>,
+}
+
+impl ChatOrgInstallStore {
+    /// Construct a store backed by `db`.
+    pub fn new(db: Arc<Database>) -> Self {
+        Self { db }
+    }
+
+    /// Insert a new install row.  Returns the freshly-assigned row.
+    pub async fn create(
+        &self,
+        params: CreateOrgInstallParams,
+    ) -> Result<ChatOrgInstall, ChatOrgInstallError> {
+        let now = Utc::now().to_rfc3339();
+        let metadata_text = params.install_metadata.as_ref().map(|v| v.to_string());
+
+        sqlx::query(
+            r#"
+            INSERT INTO chat_org_installs
+                (channel_id, channel_type, platform_org_id, platform_base_url,
+                 access_token_enc, tenant_id, installed_by_ah_user_id,
+                 installed_at, revoked_at, install_metadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+            "#,
+        )
+        .bind(&params.channel_id)
+        .bind(&params.channel_type)
+        .bind(&params.platform_org_id)
+        .bind(params.platform_base_url.as_deref())
+        .bind(&params.access_token_enc)
+        .bind(&params.tenant_id)
+        .bind(&params.installed_by_ah_user_id)
+        .bind(&now)
+        .bind(metadata_text.as_deref())
+        .execute(self.db.pool())
+        .await?;
+
+        self.get_active(
+            &params.channel_type,
+            &params.platform_org_id,
+            &params.tenant_id,
+        )
+        .await?
+        .ok_or(ChatOrgInstallError::NotFound)
+    }
+
+    /// Fetch the active install for the given key (or `None`).
+    pub async fn get_active(
+        &self,
+        channel_type: &str,
+        platform_org_id: &str,
+        tenant_id: &str,
+    ) -> Result<Option<ChatOrgInstall>, ChatOrgInstallError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
+                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   installed_at, revoked_at, install_metadata
+            FROM chat_org_installs
+            WHERE channel_type = ? AND platform_org_id = ? AND tenant_id = ?
+              AND revoked_at IS NULL
+            "#,
+        )
+        .bind(channel_type)
+        .bind(platform_org_id)
+        .bind(tenant_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        Ok(row.map(row_to_install))
+    }
+
+    /// Look up an install by its per-install routing secret carried in
+    /// `install_metadata.webhook_secret`.  Scans the table and parses
+    /// each row's metadata.  Suitable for M1 — the row count is small
+    /// and lookups are infrequent (one per inbound webhook).  M3 can
+    /// promote `webhook_secret` to a dedicated column with an index
+    /// if needed.
+    pub async fn find_by_webhook_secret(
+        &self,
+        channel_type: &str,
+        secret: &str,
+    ) -> Result<Option<ChatOrgInstall>, ChatOrgInstallError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
+                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   installed_at, revoked_at, install_metadata
+            FROM chat_org_installs
+            WHERE channel_type = ? AND revoked_at IS NULL
+            "#,
+        )
+        .bind(channel_type)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        for row in rows {
+            let install = row_to_install(row);
+            let metadata = install.metadata_json();
+            if metadata
+                .get("webhook_secret")
+                .and_then(|v| v.as_str())
+                .map(|s| s == secret)
+                .unwrap_or(false)
+            {
+                return Ok(Some(install));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn row_to_install(row: sqlx::any::AnyRow) -> ChatOrgInstall {
+    ChatOrgInstall {
+        id: row.try_get::<i64, _>("id").unwrap_or(0),
+        channel_id: row.try_get("channel_id").unwrap_or_default(),
+        channel_type: row.try_get("channel_type").unwrap_or_default(),
+        platform_org_id: row.try_get("platform_org_id").unwrap_or_default(),
+        platform_base_url: row.try_get("platform_base_url").ok(),
+        access_token_enc: row.try_get::<Vec<u8>, _>("access_token_enc").unwrap_or_default(),
+        tenant_id: row.try_get("tenant_id").unwrap_or_default(),
+        installed_by_ah_user_id: row.try_get("installed_by_ah_user_id").unwrap_or_default(),
+        installed_at: row.try_get("installed_at").unwrap_or_default(),
+        revoked_at: row.try_get("revoked_at").ok(),
+        install_metadata: row.try_get("install_metadata").ok(),
+    }
+}

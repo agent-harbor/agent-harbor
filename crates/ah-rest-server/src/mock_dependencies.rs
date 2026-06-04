@@ -322,6 +322,11 @@ impl MockServerDependencies {
             webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
             telegram_api_per_row: None,
             channel_change_notifier: Arc::new(ah_bot_manager::LocalBroadcast::new()),
+            chat_org_installs: Arc::new(ah_bot_manager::ChatOrgInstallStore::new(Arc::clone(
+                &db_for_m2,
+            ))),
+            slack_dispatcher: None,
+            slack_api_per_row: None,
         };
 
         Ok(Self {
@@ -1575,6 +1580,11 @@ impl RealAgentDependencies {
             webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
             telegram_api_per_row: None,
             channel_change_notifier: Arc::new(ah_bot_manager::LocalBroadcast::new()),
+            chat_org_installs: Arc::new(ah_bot_manager::ChatOrgInstallStore::new(Arc::clone(
+                &db_for_m2,
+            ))),
+            slack_dispatcher: None,
+            slack_api_per_row: None,
         };
 
         Ok(Self {

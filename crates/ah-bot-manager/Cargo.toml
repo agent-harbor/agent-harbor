@@ -32,6 +32,16 @@ chrono = { workspace = true }
 # HTTP client for the RealTelegramApiClient (Bot API send / long-poll).
 reqwest = { workspace = true }
 
+# HMAC-SHA256 for Slack signing-secret webhook verification (M1 of the
+# Slack-Chat initiative).  Hand-rolled in `adapters::slack::signature`
+# per Slack's `v0=HMAC-SHA256(secret, "v0:" + ts + ":" + body)` spec.
+hmac = "0.12"
+sha2 = { workspace = true }
+
+# Markdown → Slack Block Kit transformer for the agent's canonical reply
+# (M1 Slack-Chat).  See `adapters::slack::block_kit`.
+pulldown-cmark = { version = "0.10", default-features = false }
+
 # JWT signing/verification for StartTokenSigner (Ed25519).
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",

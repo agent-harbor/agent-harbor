@@ -247,6 +247,11 @@ impl DefaultServerDependencies {
         );
         let start_token_seen = Arc::new(ah_bot_manager::DbJtiSeenSet::new(db.clone()));
 
+        // Slack-Chat M1: store for `chat_org_installs` rows.  Empty
+        // at boot — populated by M2's OAuth handler or by tests.
+        let chat_org_installs_store =
+            Arc::new(ah_bot_manager::ChatOrgInstallStore::new(db.clone()));
+
         let state = AppState {
             db,
             config,
@@ -294,6 +299,9 @@ impl DefaultServerDependencies {
             webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
             telegram_api_per_row: None,
             channel_change_notifier: Arc::new(ah_bot_manager::LocalBroadcast::new()),
+            chat_org_installs: chat_org_installs_store,
+            slack_dispatcher: None,
+            slack_api_per_row: None,
         };
 
         Ok(Self {

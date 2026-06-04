@@ -33,12 +33,14 @@
 #![deny(rust_2018_idioms)]
 #![warn(missing_docs)]
 
+pub mod adapters;
 pub mod bindings;
 pub mod cipher;
 pub mod conversational_channel;
 pub mod data_keys;
 pub mod error;
 pub mod notifier;
+pub mod org_installs;
 pub mod platform_token;
 pub mod rbac;
 pub mod room_bindings;
@@ -53,7 +55,7 @@ pub use conversational_channel::{
     AttentionCapability, BodyFormat, BoundedThread, ChatError, ChatSearchQuery, ConversationUnit,
     ConversationalChannel, HeaderMap, InboundMessage as ChatInboundMessage, InboundTransport,
     InstallationAuthModel, MentionResolution, OnboardingStrategy, OrgInstall,
-    OutboundMessage as ChatOutboundMessage, ThreadRef, WebhookSignatureScheme,
+    OutboundMessage as ChatOutboundMessage, SecretSource, ThreadRef, WebhookSignatureScheme,
 };
 pub use data_keys::TenantDataKeyManager;
 pub use error::{BotManagerError, BotManagerResult};
@@ -80,4 +82,12 @@ pub use telegram_api::{
     BotIdentity, Chat, ChatAdministratorRights, ChatMember, Message, MessageEntity,
     MockTelegramApiClient, RealTelegramApiClient, SendMessage, TelegramApiClient, TelegramApiError,
     Update, User, WebhookInfo,
+};
+
+pub use adapters::slack::{
+    MockSlackApiClient, PostMessageCall, RealSlackApiClient, SlackApiClient, SlackAuthTest,
+    SlackError, SlackMessage, SlackUser,
+};
+pub use org_installs::{
+    ChatOrgInstall, ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams,
 };

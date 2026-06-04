@@ -1779,6 +1779,25 @@ pub struct AppState {
     /// process-local [`ah_bot_manager::LocalBroadcast`]); the
     /// supervisor wiring in `server.rs` shares this same instance.
     pub channel_change_notifier: std::sync::Arc<dyn ah_bot_manager::ChannelChangeNotifier>,
+
+    /// Slack-Chat M1: store of `chat_org_installs` rows, used by the
+    /// Slack webhook handler to resolve `secret` → install row.
+    /// Always populated; rows are inserted by M2's OAuth handler or
+    /// by tests directly.
+    pub chat_org_installs: std::sync::Arc<ah_bot_manager::ChatOrgInstallStore>,
+
+    /// Slack-Chat M1: optional dispatcher for inbound Slack events.
+    /// When `None` the webhook handler short-circuits to a 202 after
+    /// signature verification (M1 acceptance test for the
+    /// `url_verification` handshake; the `inbound_to_outbound` test
+    /// populates this field).
+    pub slack_dispatcher: Option<std::sync::Arc<dyn crate::slack_inbound::SlackInboundDispatcher>>,
+
+    /// Slack-Chat M1: per-row Slack API client resolver.  When `None`
+    /// the dispatcher receives a freshly-constructed
+    /// [`ah_bot_manager::RealSlackApiClient`]; tests override with a
+    /// resolver that returns a per-row `MockSlackApiClient`.
+    pub slack_api_per_row: Option<std::sync::Arc<dyn crate::slack_inbound::SlackApiClientResolver>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

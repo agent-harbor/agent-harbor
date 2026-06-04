@@ -160,6 +160,11 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         webhook_inboxes: std::sync::Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
         telegram_api_per_row: None,
         channel_change_notifier: std::sync::Arc::new(ah_bot_manager::LocalBroadcast::new()),
+        chat_org_installs: std::sync::Arc::new(ah_bot_manager::ChatOrgInstallStore::new(
+            Arc::clone(&db),
+        )),
+        slack_dispatcher: None,
+        slack_api_per_row: None,
     };
 
     let server = Server::with_state(config, state).await?;

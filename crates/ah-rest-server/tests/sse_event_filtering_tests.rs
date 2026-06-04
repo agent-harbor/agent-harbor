@@ -139,6 +139,11 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         webhook_inboxes: std::sync::Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
         telegram_api_per_row: None,
         channel_change_notifier: std::sync::Arc::new(ah_bot_manager::LocalBroadcast::new()),
+        chat_org_installs: std::sync::Arc::new(ah_bot_manager::ChatOrgInstallStore::new(
+            Arc::clone(&db),
+        )),
+        slack_dispatcher: None,
+        slack_api_per_row: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

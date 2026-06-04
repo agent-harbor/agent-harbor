@@ -37,6 +37,7 @@ pub mod sdk_auth;
 pub mod security_audit;
 pub mod server;
 pub mod services;
+pub mod slack_inbound;
 pub mod state;
 pub mod task_socket;
 pub mod tray_metrics;

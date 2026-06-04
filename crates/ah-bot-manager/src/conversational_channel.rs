@@ -48,6 +48,9 @@ pub enum BodyFormat {
     Html,
     /// Slack's mrkdwn dialect.
     SlackMrkdwn,
+    /// Slack's Block Kit structured JSON (preferred over mrkdwn for
+    /// rich agent replies).  See `adapters::slack::block_kit`.
+    SlackBlockKit,
     /// CommonMark / GitHub-flavoured Markdown.
     GfmMarkdown,
 }
@@ -62,10 +65,22 @@ pub enum MentionResolution {
     EntityList,
     /// DMs are inherently bot-addressed; no mention detection needed.
     DirectMessage,
+    /// Webhook payload includes a structured field at `field_path`
+    /// whose value (the bot's platform user id) the dispatcher should
+    /// match against to detect addressing.  Slack uses
+    /// `authorizations.0.user_id` in event envelopes.
+    StructuredField {
+        /// Dotted JSON path to the field carrying the bot's user id.
+        field_path: String,
+        /// Expected value (the bot's platform user id) — adapters
+        /// fill this from the install's bot identity.  Empty when
+        /// the adapter performs the comparison dynamically.
+        match_value: String,
+    },
 }
 
 /// Installation auth model — how the bot/app obtains credentials.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstallationAuthModel {
     /// A long-lived bot token (Telegram, Discord).
     BotToken,
@@ -75,18 +90,58 @@ pub enum InstallationAuthModel {
     AppRegistration,
     /// Self-hosted webhook with shared-secret signing.
     WebhookSecret,
+    /// OAuth 2.0 with refresh — Slack (Sign-in-with-Slack), Atlassian,
+    /// GitLab, Discord (Sign in with Discord), Notion, etc.  Adapters
+    /// declare the authorize/token endpoints + the scopes they need so
+    /// the supervisor can drive the OAuth flow uniformly.
+    OAuthWithRefresh {
+        /// Per-network authorize endpoint
+        /// (`https://slack.com/oauth/v2/authorize` for Slack).
+        authorize_url: String,
+        /// Per-network token endpoint
+        /// (`https://slack.com/api/oauth.v2.access` for Slack).
+        token_url: String,
+        /// OAuth scopes the adapter requests.
+        scopes: Vec<String>,
+    },
 }
 
 /// Webhook signature verification scheme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WebhookSignatureScheme {
     /// No signature; the secret in the URL path is the only auth gate
     /// (Telegram, GitHub's older webhook style without HMAC).
     SecretInPath,
     /// HMAC-SHA256 over the body with a shared secret in a header.
-    HmacSha256,
-    /// Per-platform proprietary scheme (Slack v0:timestamp:body).
+    ///
+    /// Slack uses a `v0:<timestamp>:<body>` canonical string and
+    /// publishes the digest as `v0=<hex>` in the
+    /// `X-Slack-Signature` header.  Other networks may use raw hex
+    /// without prefix in a differently-named header — the per-adapter
+    /// verifier owns the exact byte layout; this variant just carries
+    /// the routing-time metadata.
+    HmacSha256 {
+        /// Name of the HTTP header that carries the signature
+        /// (e.g. `"X-Slack-Signature"`).
+        header: String,
+        /// Where the verification secret lives.
+        secret_source: SecretSource,
+    },
+    /// Per-platform proprietary scheme (no built-in variant fits).
     Custom,
+}
+
+/// Where the verification secret used by [`WebhookSignatureScheme::HmacSha256`]
+/// is sourced from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecretSource {
+    /// Per-install signing secret stored on the `chat_org_installs`
+    /// row (Slack signing secret, GitHub App webhook secret).
+    OrgInstall,
+    /// Per-row `webhook_secret` from the `channels` table.
+    ChannelRow,
+    /// A static, network-wide secret loaded from server config.
+    StaticConfig,
 }
 
 /// Strategy for binding an end-user to AH.
