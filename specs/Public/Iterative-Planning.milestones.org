@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M3 (output-path inference) on the iterative-planning branch.
+  :next_steps: Open IP-M4 (/plan workflow resolver) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M3
+  :current_milestone: IP-M4
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -268,7 +268,7 @@
 
 ** IP-M3: Output-path inference
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M1
    :END:
 
@@ -284,35 +284,35 @@
    to =<output>.bak=).
 
 *** Deliverables
-    - [ ] =infer_output_path(goal: &str, directory: &Path) ->
+    - [X] =infer_output_path(goal: &str, directory: &Path) ->
       PathBuf= function in =plan.rs= (or a new
       =plan/path_inference.rs= submodule)
-    - [ ] Verb-phrase stripping rule (=Add=, =Implement=,
+    - [X] Verb-phrase stripping rule (=Add=, =Implement=,
       =Introduce=, =Build=, =Plan=, =Design= case-insensitively)
-    - [ ] Kebab-case + truncation logic
-    - [ ] Collision handling with =-2=, =-3=, =-N= suffix
-    - [ ] =--force= moves existing file to =.bak= before write
-    - [ ] =--output= overrides inference entirely
+    - [X] Kebab-case + truncation logic
+    - [X] Collision handling with =-2=, =-3=, =-N= suffix
+    - [X] =--force= moves existing file to =.bak= before write
+    - [X] =--output= overrides inference entirely
 
 *** Verification
     - test_name: test_infer_output_path_strips_verbs
       description: Goals starting with =Implement=, =Add=,
         =Introduce= produce paths without the verb in the
         kebab-cased name
-      status: pending
+      status: passed
     - test_name: test_infer_output_path_truncates_at_60_chars
       description: A goal with many words produces a path whose
         kebab-cased portion is at most 60 characters
-      status: pending
+      status: passed
     - test_name: test_infer_output_path_collision_appends_suffix
       description: When the inferred path exists and =--output=
         + =--force= are absent, the path gains a =-2= suffix
-      status: pending
+      status: passed
     - test_name: test_force_flag_moves_existing_to_bak
       description: =--force= against an existing path renames
         the existing file to =<path>.bak= and writes the new
         file at the original path
-      status: pending
+      status: passed
 
 ** IP-M4: =/plan= workflow command resolution
    :PROPERTIES:

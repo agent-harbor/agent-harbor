@@ -222,11 +222,12 @@ pub const PLAN_EDITOR_HINT: &str =
 
 /// Fill `PLAN_EDITOR_HINT` placeholders for the current flag values.
 ///
-/// `output` is the user's explicit `--output` value (or `None` to show
-/// `<inferred from goal>` until IP-M3 lands the actual inference). The
-/// iteration string is the raw `--iteration` value the user passed, or
-/// `auto` when the flag is omitted (matching the default documented in
-/// the "Flags" table).
+/// `output` is the resolved output path: the user's explicit `--output`
+/// value, or the path inferred from the goal text when one is available,
+/// or `None` to show `<inferred from goal>` (typical when the editor is
+/// opened with no goal yet). The iteration string is the raw
+/// `--iteration` value the user passed, or `auto` when the flag is
+/// omitted (matching the default documented in the "Flags" table).
 pub fn format_plan_editor_hint(output: Option<&Path>, iteration_raw: Option<&str>) -> String {
     let output_str = match output {
         Some(p) => p.display().to_string(),
@@ -249,6 +250,216 @@ pub fn process_plan_template(mut content: String, hint: &str) -> String {
     content = content.replace(&format!("\n{}", hint), "");
     content = content.replace(hint, "");
     content.replace("\r\n", "\n")
+}
+
+/// Verb-phrase prefixes stripped from the start of a goal when inferring
+/// the output filename. Case-insensitive; matched as the leading
+/// whitespace-delimited token. See "Output path" in
+/// `specs/Public/Iterative-Planning.md`.
+const INFER_VERB_PREFIXES: &[&str] = &["add", "implement", "introduce", "build", "plan", "design"];
+
+/// Stopwords dropped before counting "substantive" words for the
+/// inferred filename. Kept intentionally small; the spec only mandates
+/// a 4-7-word window, so dropping a handful of obvious filler words
+/// keeps the inference readable without over-filtering.
+const INFER_STOPWORDS: &[&str] = &[
+    "a", "an", "the", "for", "of", "to", "with", "and", "or", "in", "on", "at", "by",
+];
+
+/// Maximum length (in bytes / ASCII chars) of the kebab-cased portion
+/// of an inferred filename, before the `.milestones.org` suffix.
+const INFER_MAX_LEN: usize = 60;
+
+/// Target window for the number of substantive words drawn from the
+/// goal text. The spec phrases this as "4-7 substantive words"; we use
+/// the upper bound and let truncation handle the long-goal case.
+const INFER_MAX_WORDS: usize = 7;
+
+/// Suffix appended to every inferred (or explicit-without-extension)
+/// milestone path.
+pub const MILESTONES_SUFFIX: &str = ".milestones.org";
+
+/// Infer the output milestone-file path from `goal` under `directory`.
+///
+/// Implements the rule from `specs/Public/Iterative-Planning.md`
+/// ("Output path"):
+///
+/// 1. Strip a leading verb phrase (case-insensitive match against
+///    `INFER_VERB_PREFIXES`).
+/// 2. Take up to `INFER_MAX_WORDS` substantive words (stopwords
+///    dropped).
+/// 3. Convert each word to lowercase ASCII; non-ASCII alphanumerics
+///    are removed.
+/// 4. Join with `-`, collapse runs of `-`, and trim leading/trailing
+///    `-`.
+/// 5. Truncate the result to `INFER_MAX_LEN` characters.
+/// 6. Append `MILESTONES_SUFFIX` and place under `directory`.
+///
+/// If the resulting kebab-cased portion is empty (e.g. the goal is
+/// empty after stripping), the filename falls back to `plan`.
+pub fn infer_output_path(goal: &str, directory: &Path) -> PathBuf {
+    let stem = kebab_stem_from_goal(goal);
+    let stem = if stem.is_empty() {
+        "plan".to_string()
+    } else {
+        stem
+    };
+    let filename = format!("{}{}", stem, MILESTONES_SUFFIX);
+    directory.join(filename)
+}
+
+/// Build the kebab-cased filename stem (before `.milestones.org`) from
+/// a free-form goal string. Exposed at the crate level for tests; the
+/// inference rule lives entirely here.
+fn kebab_stem_from_goal(goal: &str) -> String {
+    let trimmed = goal.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Tokenise on whitespace, preserving hyphenated compounds like
+    // `per-tenant` as a single token.
+    let mut tokens: Vec<&str> = trimmed.split_whitespace().collect();
+
+    // Strip a single leading verb prefix.
+    if let Some(first) = tokens.first() {
+        if INFER_VERB_PREFIXES.iter().any(|v| first.eq_ignore_ascii_case(v)) {
+            tokens.remove(0);
+        }
+    }
+
+    // Drop stopwords and normalise each remaining token to lowercase
+    // ASCII alphanumerics + internal hyphens.
+    let mut words: Vec<String> = Vec::new();
+    for token in tokens {
+        if INFER_STOPWORDS.iter().any(|s| token.eq_ignore_ascii_case(s)) {
+            continue;
+        }
+        let normalised = normalise_token(token);
+        if normalised.is_empty() {
+            continue;
+        }
+        words.push(normalised);
+        if words.len() >= INFER_MAX_WORDS {
+            break;
+        }
+    }
+
+    let mut stem = words.join("-");
+
+    // Collapse any runs of `-` produced by tokens whose interior was
+    // partially stripped, and trim leading/trailing `-`.
+    while stem.contains("--") {
+        stem = stem.replace("--", "-");
+    }
+    let stem = stem.trim_matches('-').to_string();
+
+    // Truncate to INFER_MAX_LEN, breaking at the last `-` boundary
+    // when possible so the suffix doesn't end mid-word.
+    if stem.len() <= INFER_MAX_LEN {
+        return stem;
+    }
+    let cutoff = match stem[..INFER_MAX_LEN].rfind('-') {
+        Some(idx) if idx > 0 => idx,
+        _ => INFER_MAX_LEN,
+    };
+    stem[..cutoff].trim_matches('-').to_string()
+}
+
+/// Normalise a single goal token into the kebab-case alphabet:
+/// lowercase ASCII letters/digits and `-`. Non-ASCII and other
+/// punctuation become `-` boundaries.
+fn normalise_token(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut prev_dash = false;
+    for c in token.chars() {
+        if c.is_ascii_alphanumeric() {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+            prev_dash = false;
+        } else if (c == '-' || c == '_' || c.is_whitespace()) && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        // Other characters (e.g. punctuation, non-ASCII letters) are
+        // dropped without inserting a boundary, mirroring how the spec
+        // example treats `"Postgres"` as a single word.
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Resolve the final output path given the inference inputs, an
+/// optional `--output` override, and the `--force` flag.
+///
+/// Behaviour:
+/// - `output_override.is_some()`: return it unchanged (no collision
+///   handling, no backup; the user is explicit).
+/// - Otherwise, infer a path from `goal` under `directory`.
+///   - If that path does not exist, return it.
+///   - If it exists and `force` is true, move the existing file to
+///     `<inferred>.bak` (overwriting any prior backup) and return the
+///     inferred path.
+///   - If it exists and `force` is false, suffix the stem with `-2`,
+///     `-3`, ... until a free name is found, and return that.
+pub fn prepare_output_path(
+    goal: &str,
+    directory: &Path,
+    output_override: Option<&Path>,
+    force: bool,
+) -> Result<PathBuf> {
+    if let Some(p) = output_override {
+        return Ok(p.to_path_buf());
+    }
+
+    let inferred = infer_output_path(goal, directory);
+
+    if !inferred.exists() {
+        return Ok(inferred);
+    }
+
+    if force {
+        let bak = append_extension(&inferred, "bak");
+        std::fs::rename(&inferred, &bak).with_context(|| {
+            format!(
+                "Failed to move existing milestone file to backup: {} -> {}",
+                inferred.display(),
+                bak.display(),
+            )
+        })?;
+        return Ok(inferred);
+    }
+
+    // Collision: append `-2`, `-3`, ... before the `.milestones.org`
+    // suffix until a free name is found. Bail after a sensible upper
+    // bound to avoid an unbounded loop on a misconfigured tree.
+    let stem = kebab_stem_from_goal(goal);
+    let stem = if stem.is_empty() {
+        "plan".to_string()
+    } else {
+        stem
+    };
+    for n in 2..=999 {
+        let candidate = directory.join(format!("{}-{}{}", stem, n, MILESTONES_SUFFIX));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!(
+        "Could not find a free inferred output path under {} (tried -2..-999)",
+        directory.display()
+    );
+}
+
+/// Append `.<ext>` to a path's existing filename (preserving any
+/// existing extensions). For `foo.milestones.org` + `bak` this yields
+/// `foo.milestones.org.bak`, matching the spec's `<output>.bak`
+/// convention.
+fn append_extension(path: &Path, ext: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".");
+    s.push(ext);
+    PathBuf::from(s)
 }
 
 /// Parsed form of the `--iteration` flag.
@@ -322,6 +533,16 @@ impl PlanArgs {
         parse_iteration_mode(self.iteration.as_deref(), self.max_iterations)
     }
 
+    /// Resolve the final output path for a given goal.
+    ///
+    /// Wraps [`prepare_output_path`] using the flag values on `self`.
+    /// When `--output` is given it wins; otherwise the path is inferred
+    /// from `goal` under `--directory`, with collision-suffix or
+    /// `--force` backup behaviour applied per the spec.
+    pub fn resolved_output_path(&self, goal: &str) -> Result<PathBuf> {
+        prepare_output_path(goal, &self.directory, self.output.as_deref(), self.force)
+    }
+
     /// Open `$EDITOR` with the planning hint, returning the processed
     /// goal text.
     ///
@@ -330,6 +551,10 @@ impl PlanArgs {
     /// `ah_core::editor::edit_content_interactive_with_hint`, and the
     /// returned content is run through `process_plan_template` so the
     /// hint block is stripped before the goal is used.
+    ///
+    /// The hint shows the user's explicit `--output` value when set,
+    /// otherwise `<inferred from goal>` (because the goal isn't known
+    /// yet — inference happens after the editor returns).
     ///
     /// Returns `EditorError::EmptyTaskPrompt` if the user saved an
     /// empty file (after stripping the hint).
@@ -2366,5 +2591,165 @@ mod tests {
 
         let goal = result.expect("editor flow should succeed with non-empty goal");
         assert_eq!(goal, GOAL, "GOAL value should match the editor's output");
+    }
+
+    // ------------------------------------------------------------------
+    // IP-M3: Output-path inference
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_infer_output_path_strips_verbs() {
+        // Each verb prefix listed in the spec must be removed from the
+        // start of the kebab-cased name. Verbs do not appear as the
+        // first segment; the next substantive word does.
+        let cases = [
+            (
+                "Implement per-tenant Postgres sharding for billing",
+                "per-tenant",
+            ),
+            ("Add support for OAuth login flow", "support"),
+            ("Introduce a new metric for the planner", "new"),
+            ("Build the cross-platform installer", "cross-platform"),
+            ("Plan the storage migration", "storage"),
+            ("Design a feature toggle subsystem", "feature"),
+            // Case-insensitive: `IMPLEMENT` also stripped.
+            ("IMPLEMENT the billing rewrite", "billing"),
+        ];
+        for (goal, expected_first_segment) in cases {
+            let path = infer_output_path(goal, Path::new("specs/Public"));
+            let name = path.file_name().and_then(|s| s.to_str()).expect("filename is utf-8");
+            assert!(
+                name.ends_with(MILESTONES_SUFFIX),
+                "filename '{}' must end with '{}'",
+                name,
+                MILESTONES_SUFFIX,
+            );
+            let stem = name.trim_end_matches(MILESTONES_SUFFIX);
+            assert!(
+                stem.starts_with(expected_first_segment),
+                "goal '{}' produced stem '{}', expected to start with '{}'",
+                goal,
+                stem,
+                expected_first_segment,
+            );
+            for verb in INFER_VERB_PREFIXES {
+                let prefix = format!("{}-", verb);
+                assert!(
+                    !stem.starts_with(&prefix),
+                    "stem '{}' must not start with stripped verb '{}'",
+                    stem,
+                    verb,
+                );
+            }
+            assert_eq!(
+                path.parent(),
+                Some(Path::new("specs/Public")),
+                "inferred path must sit under the supplied directory",
+            );
+        }
+    }
+
+    #[test]
+    fn test_infer_output_path_truncates_at_60_chars() {
+        // A long, multi-word goal whose substantive-word join exceeds 60
+        // characters must be truncated. The kebab-cased portion (the
+        // filename minus `.milestones.org`) is bounded by 60 chars.
+        let goal = "Implement the multi-tenant zero-downtime cross-region \
+                    replication subsystem with conflict resolution and \
+                    automatic failover orchestration";
+        let path = infer_output_path(goal, Path::new("specs/Public"));
+        let name = path.file_name().and_then(|s| s.to_str()).expect("filename is utf-8");
+        let stem = name.trim_end_matches(MILESTONES_SUFFIX);
+        assert!(
+            stem.len() <= 60,
+            "kebab-cased stem '{}' has length {}, must be <= 60",
+            stem,
+            stem.len(),
+        );
+        // Truncation must not leave a trailing hyphen.
+        assert!(
+            !stem.ends_with('-'),
+            "truncated stem '{}' must not end with '-'",
+            stem,
+        );
+    }
+
+    #[test]
+    fn test_infer_output_path_collision_appends_suffix() {
+        // When the inferred path already exists and neither `--output`
+        // nor `--force` is set, `prepare_output_path` returns a name
+        // with `-2` appended before the `.milestones.org` suffix.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let goal = "Add per-tenant Postgres sharding";
+
+        // Pre-create the inferred file to force a collision.
+        let collided = infer_output_path(goal, dir.path());
+        std::fs::write(&collided, "existing").expect("write existing file");
+
+        let resolved = prepare_output_path(goal, dir.path(), None, false)
+            .expect("prepare_output_path should resolve collision");
+
+        let name = resolved.file_name().and_then(|s| s.to_str()).expect("filename is utf-8");
+        assert!(
+            name.ends_with(&format!("-2{}", MILESTONES_SUFFIX)),
+            "collided filename '{}' must end with '-2{}'",
+            name,
+            MILESTONES_SUFFIX,
+        );
+        // The resolved path must not exist yet (it's the free name).
+        assert!(
+            !resolved.exists(),
+            "collision-resolved path '{}' should not yet exist",
+            resolved.display(),
+        );
+        // The existing file must still be in place (no implicit
+        // deletion / backup when `--force` is absent).
+        assert!(
+            collided.exists(),
+            "original file '{}' must survive collision handling without --force",
+            collided.display(),
+        );
+    }
+
+    #[test]
+    fn test_force_flag_moves_existing_to_bak() {
+        // With `--force`, `prepare_output_path` moves the existing file
+        // aside to `<output>.bak` and returns the original inferred
+        // path (so the caller writes the fresh plan there).
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let goal = "Implement billing migration plan";
+
+        let inferred = infer_output_path(goal, dir.path());
+        std::fs::write(&inferred, "previous plan contents").expect("write existing file");
+
+        let resolved = prepare_output_path(goal, dir.path(), None, true)
+            .expect("prepare_output_path with --force should succeed");
+
+        assert_eq!(
+            resolved, inferred,
+            "with --force, the resolved path must equal the inferred path",
+        );
+        // The original path is now free for the new write.
+        assert!(
+            !resolved.exists(),
+            "after --force, the inferred path '{}' must be free for the new write",
+            resolved.display(),
+        );
+        // The backup carries the prior contents.
+        let bak = {
+            let mut s = inferred.as_os_str().to_owned();
+            s.push(".bak");
+            std::path::PathBuf::from(s)
+        };
+        assert!(
+            bak.exists(),
+            "backup file '{}' must be created by --force",
+            bak.display(),
+        );
+        let bak_contents = std::fs::read_to_string(&bak).expect("read .bak");
+        assert_eq!(
+            bak_contents, "previous plan contents",
+            ".bak must preserve the prior file contents",
+        );
     }
 }
