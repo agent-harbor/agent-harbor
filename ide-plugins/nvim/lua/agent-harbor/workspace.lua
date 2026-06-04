@@ -115,7 +115,7 @@ local function session_branch_id(session)
 end
 
 local function session_ids_for_task(task_id)
-  local sessions = rest.task_sessions(daemon.endpoint, task_id, { timeout_ms = 1500 })
+  local sessions = rest.task_sessions(daemon.endpoint, task_id, { timeout_ms = 5000 })
   local ids = {}
   for _, session in ipairs(sessions or {}) do
     if session_id(session) then
@@ -136,7 +136,7 @@ end
 local function branches_for_sessions(session_ids, all_branches)
   local wanted = session_id_set(session_ids)
   local branches = {}
-  for _, branch in ipairs(all_branches or rest.list_branches(daemon.endpoint, { timeout_ms = 1500 }) or {}) do
+  for _, branch in ipairs(all_branches or rest.list_branches(daemon.endpoint, { timeout_ms = 5000 }) or {}) do
     if wanted[branch_session_id(branch)] then
       table.insert(branches, branch)
     end
@@ -172,7 +172,7 @@ local function resolve_branch(task_id, requested_branch_id)
   end
 
   local session_ids, sessions = session_ids_for_task(task_id)
-  local all_branches = rest.list_branches(daemon.endpoint, { timeout_ms = 1500 }) or {}
+  local all_branches = rest.list_branches(daemon.endpoint, { timeout_ms = 5000 }) or {}
   local branches = branches_for_sessions(session_ids, all_branches)
   if requested_branch_id then
     local branch = find_branch_by_id(branches, requested_branch_id)

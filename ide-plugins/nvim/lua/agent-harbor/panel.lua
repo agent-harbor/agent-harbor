@@ -546,7 +546,7 @@ local function branch_from_cache(branch_ref)
 end
 
 local function refresh_branches()
-  local ok, branches = pcall(rest.list_branches, daemon.endpoint, { timeout_ms = 1500 })
+  local ok, branches = pcall(rest.list_branches, daemon.endpoint, { timeout_ms = 5000 })
   if ok and type(branches) == "table" then
     state.branches = branches
   else
@@ -559,7 +559,7 @@ local function branch_for_id_or_name(branch_ref)
   if cached then
     return cached
   end
-  local ok, branches = pcall(rest.list_branches, daemon.endpoint, { timeout_ms = 1500 })
+  local ok, branches = pcall(rest.list_branches, daemon.endpoint, { timeout_ms = 5000 })
   if ok and type(branches) == "table" then
     state.branches = branches
     for _, branch in ipairs(branches) do
@@ -600,7 +600,7 @@ local function stop_stale_sse(live_ids)
 end
 
 local function refresh_diff_files(id)
-  local ok, diff = pcall(rest.task_diff, daemon.endpoint, id, { timeout_ms = 1500 })
+  local ok, diff = pcall(rest.task_diff, daemon.endpoint, id, { timeout_ms = 5000 })
   if not ok or type(diff) ~= "table" then
     state.task_diff_status[id] = {
       ok = false,
@@ -628,7 +628,7 @@ local function refresh_diff_files(id)
 end
 
 local function refresh_feedback(id)
-  local ok, feedback = pcall(rest.list_feedback, daemon.endpoint, id, { timeout_ms = 1500 })
+  local ok, feedback = pcall(rest.list_feedback, daemon.endpoint, id, { timeout_ms = 5000 })
   if ok and type(feedback) == "table" then
     state.task_feedback[id] = feedback
   else
@@ -646,7 +646,7 @@ local function deep_refresh_task(id, live_ids)
   if not id then
     return
   end
-  local sessions = rest.task_sessions(daemon.endpoint, id, { timeout_ms = 1500 })
+  local sessions = rest.task_sessions(daemon.endpoint, id, { timeout_ms = 5000 })
   state.task_sessions[id] = sessions
   refresh_diff_files(id)
   refresh_feedback(id)
@@ -657,7 +657,7 @@ local function deep_refresh_task(id, live_ids)
         live_ids[sid] = true
       end
       local history = rest.session_history(daemon.endpoint, sid, {
-        timeout_ms = 1500,
+        timeout_ms = 5000,
         limit = config.get().panel.history_limit,
       })
       state.session_history_counts[sid] = get(history, "total_count") or 0
@@ -679,9 +679,9 @@ function M.refresh()
       return
     end
 
-    state.tasks = rest.list_tasks(daemon.endpoint, { timeout_ms = 1500 })
+    state.tasks = rest.list_tasks(daemon.endpoint, { timeout_ms = 5000 })
     state.full_sessions = {}
-    for _, session in ipairs(rest.list_sessions(daemon.endpoint, { timeout_ms = 1500 })) do
+    for _, session in ipairs(rest.list_sessions(daemon.endpoint, { timeout_ms = 5000 })) do
       if session_id(session) then
         state.full_sessions[session_id(session)] = session
       end

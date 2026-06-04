@@ -14,9 +14,25 @@
 (declare-function magit-status-setup-buffer "ext:magit")
 
 (defun agent-harbor-e2e--configure ()
-  "Configure short polling for batch E2E tests."
+  "Configure short polling for batch E2E tests.
+
+The probe and REST timeouts are deliberately generous (5 s) to
+absorb the daemon-side scheduling jitter that the full
+`just test-rust' parallel matrix exposes — see
+ide-plugins/emacs/agent-harbor-rest.el and agent-harbor-daemon.el
+for the matching rationale.  The polling interval stays aggressive
+(100 ms) so the wait loops still converge quickly when the daemon
+is responsive.
+
+Retries are disabled inside the e2e harness: the wait-state loop
+already re-runs every 100 ms with a fresh refresh, so per-call
+retries (which would multiply the worst-case wall clock by ~4×)
+would only make the wait deadline fire later and cause the outer
+`scenario_emacs_*' harness to hit its 90 s subprocess timeout."
   (setq agent-harbor-daemon-poll-interval 0.1)
-  (setq agent-harbor-daemon-probe-timeout 1.0)
+  (setq agent-harbor-daemon-probe-timeout 5.0)
+  (setq agent-harbor-rest-timeout 5)
+  (setq agent-harbor-rest-retry-delays nil)
   (setq agent-harbor-sidebar-refresh-interval 0.2))
 
 (defmacro agent-harbor-e2e--with-manual-refresh (&rest body)

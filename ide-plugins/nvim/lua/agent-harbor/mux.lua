@@ -110,7 +110,7 @@ local function branches_for_sessions(session_ids)
     wanted[id] = true
   end
   local branches = {}
-  for _, branch in ipairs(rest.list_branches(daemon.endpoint, { timeout_ms = 1500 }) or {}) do
+  for _, branch in ipairs(rest.list_branches(daemon.endpoint, { timeout_ms = 5000 }) or {}) do
     if wanted[branch_session_id(branch)] then
       table.insert(branches, branch)
     end
@@ -126,7 +126,7 @@ local function resolve_root(task)
   if not id then
     error("No Agent Harbor task is selected")
   end
-  local sessions = rest.task_sessions(daemon.endpoint, id, { timeout_ms = 1500 }) or {}
+  local sessions = rest.task_sessions(daemon.endpoint, id, { timeout_ms = 5000 }) or {}
   local session_ids = {}
   for _, session in ipairs(sessions) do
     if session_id(session) then

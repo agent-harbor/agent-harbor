@@ -52,7 +52,7 @@ local ah = require("agent-harbor")
 ah.setup({{
   daemon = {{
     poll_interval_ms = 100,
-    probe_timeout_ms = 1000,
+    probe_timeout_ms = 5000,
     auto_start = false,
   }},
 }})
@@ -238,7 +238,7 @@ local ah = require("agent-harbor")
 ah.setup({{
   daemon = {{
     poll_interval_ms = 100,
-    probe_timeout_ms = 1000,
+    probe_timeout_ms = 5000,
     auto_start = false,
   }},
   workspace = {{
@@ -368,7 +368,7 @@ local ah = require("agent-harbor")
 ah.setup({{
   daemon = {{
     poll_interval_ms = 100,
-    probe_timeout_ms = 1000,
+    probe_timeout_ms = 5000,
     auto_start = false,
   }},
 }})

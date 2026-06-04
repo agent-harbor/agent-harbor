@@ -108,14 +108,17 @@ async fn run_emacs_sample(
     (require 'agent-harbor)
     (ah-bench-trace "require-agent-harbor-complete")
     (setq agent-harbor-daemon-poll-interval 0.1)
-    (setq agent-harbor-daemon-probe-timeout 1.0)
+    (setq agent-harbor-daemon-probe-timeout 5.0)
     (setq agent-harbor-sidebar-refresh-interval 60.0)
     (ah-bench-trace "agent-harbor-open-start")
     (agent-harbor)
     (ah-bench-trace "agent-harbor-open-complete")
     (agent-harbor-sidebar-stop-refresh)
     (ah-bench-trace "initial-sidebar-stop-complete")
-    (let ((deadline (+ (float-time) 5.0)))
+    ;; 15 s window gives the discovery loop enough headroom for a single
+    ;; probe to time out (5 s budget) and retry before this bench cell
+    ;; records its first-paint measurement under full-suite parallel load.
+    (let ((deadline (+ (float-time) 15.0)))
       (while (and (not (eq agent-harbor-daemon-state 'connected))
                   (< (float-time) deadline))
         (ah-bench-trace "daemon-refresh-start")

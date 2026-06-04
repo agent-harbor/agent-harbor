@@ -158,7 +158,7 @@ local function branches_for_sessions(session_ids)
     wanted[id] = true
   end
   local branches = {}
-  for _, branch in ipairs(rest.list_branches(daemon.endpoint, { timeout_ms = 1500 }) or {}) do
+  for _, branch in ipairs(rest.list_branches(daemon.endpoint, { timeout_ms = 5000 }) or {}) do
     if wanted[branch_session_id(branch)] then
       table.insert(branches, branch)
     end
@@ -170,7 +170,7 @@ local function branches_for_sessions(session_ids)
 end
 
 local function task_branch(task_id)
-  local sessions = rest.task_sessions(daemon.endpoint, task_id, { timeout_ms = 1500 }) or {}
+  local sessions = rest.task_sessions(daemon.endpoint, task_id, { timeout_ms = 5000 }) or {}
   local session_ids = {}
   for _, session in ipairs(sessions) do
     if session_id(session) then
@@ -218,7 +218,7 @@ local function import_source_url(route)
 end
 
 local function branch_status_evidence(branch_id)
-  local ok, status = pcall(rest.branch_status, daemon.endpoint, branch_id, { timeout_ms = 1500 })
+  local ok, status = pcall(rest.branch_status, daemon.endpoint, branch_id, { timeout_ms = 5000 })
   if not ok then
     return { error = tostring(status) }
   end
@@ -233,7 +233,7 @@ local function import_fs_route(route)
     sourceUrl = source_url,
   }
   local imported = rest.create_agentfs_import(daemon.endpoint, source_url, route.token, {
-    timeout_ms = 15000,
+    timeout_ms = 50000,
     materialization_mode = "full-ahr",
   })
   local mount_path = get(imported, "mountPath") or get(imported, "mount_path")

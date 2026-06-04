@@ -329,7 +329,7 @@ local ok, err = pcall(function()
   trace("setup-start")
   local ah = require("agent-harbor")
   ah.setup({{
-    daemon = {{ poll_interval_ms = 100, probe_timeout_ms = 1000, auto_start = false }},
+    daemon = {{ poll_interval_ms = 100, probe_timeout_ms = 5000, auto_start = false }},
     panel = {{ refresh_interval_ms = 100, history_limit = 50, mode = "split" }},
     mux = {{
       ah_command = {ah_bin},

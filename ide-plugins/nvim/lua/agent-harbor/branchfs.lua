@@ -92,7 +92,7 @@ local function ensure_daemon()
 end
 
 local function branch_base_snapshot_id(branch_id)
-  local branch = rest.get_branch(daemon.endpoint, branch_id, { timeout_ms = 1500 })
+  local branch = rest.get_branch(daemon.endpoint, branch_id, { timeout_ms = 5000 })
   local base = get(branch, "baseSnapshot")
   return get(base, "id") or get(branch, "baseSnapshotId") or error("branch has no base snapshot: " .. branch_id)
 end
@@ -130,7 +130,7 @@ end
 
 local function read_bytes(resource, allow_missing)
   if resource.kind == "branch" then
-    local status = rest.branch_status(daemon.endpoint, resource.id, { timeout_ms = 1500 })
+    local status = rest.branch_status(daemon.endpoint, resource.id, { timeout_ms = 5000 })
     if status.writable == true then
       local ok, bytes = pcall(rest.branch_file_content, daemon.endpoint, resource.id, resource.path, { timeout_ms = 3000 })
       if not ok then
@@ -209,7 +209,7 @@ local function ensure_writable(resource, bufnr)
   if resource.kind ~= "branch" then
     error("Agent Harbor BranchFS resource is read-only")
   end
-  local status = rest.branch_status(daemon.endpoint, resource.id, { timeout_ms = 1500 })
+  local status = rest.branch_status(daemon.endpoint, resource.id, { timeout_ms = 5000 })
   if status.writable ~= true then
     error("Agent Harbor BranchFS branch is " .. tostring(status.mutationMode or status.mutation_mode) .. "; writes are disabled")
   end

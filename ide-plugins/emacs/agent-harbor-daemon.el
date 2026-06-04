@@ -33,8 +33,14 @@
   :type 'number
   :group 'agent-harbor-daemon)
 
-(defcustom agent-harbor-daemon-probe-timeout 1.0
-  "Timeout in seconds for daemon probe requests."
+(defcustom agent-harbor-daemon-probe-timeout 5.0
+  "Timeout in seconds for daemon probe requests.
+
+Aligned with `agent-harbor-rest-timeout' so a daemon under the
+workspace-wide test load (200+ system load on `just test-rust') still
+completes its healthz/capabilities handshake in time.  Tests previously
+surfaced as `daemon-state=disconnected' followed by `tasks: []' after
+the discovery probe itself raced the 1 s budget."
   :type 'number
   :group 'agent-harbor-daemon)
 

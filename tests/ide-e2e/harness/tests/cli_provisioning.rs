@@ -217,7 +217,7 @@ async fn e2e_ah_editor_install_emacs_melpa() -> Result<()> {
   (setq package-check-signature nil)
   (package-initialize)
   (require 'agent-harbor)
-  (setq agent-harbor-daemon-probe-timeout 1.0)
+  (setq agent-harbor-daemon-probe-timeout 5.0)
   (agent-harbor-daemon-refresh)
   (princ "AH_JSON_BEGIN\n")
   (princ (json-encode `((state . ,(symbol-name agent-harbor-daemon-state))

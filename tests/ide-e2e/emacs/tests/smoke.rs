@@ -31,9 +31,12 @@ async fn scenario_emacs_daemon_smoke() -> Result<()> {
   (require 'json)
   (require 'agent-harbor)
   (setq agent-harbor-daemon-poll-interval 0.1)
-  (setq agent-harbor-daemon-probe-timeout 1.0)
+  (setq agent-harbor-daemon-probe-timeout 5.0)
   (agent-harbor)
-  (let ((deadline (+ (float-time) 5.0)))
+  ;; 15 s window gives the discovery loop enough headroom for a single
+  ;; probe to time out (5 s budget) and retry before this smoke test
+  ;; declares the daemon disconnected under full-suite parallel load.
+  (let ((deadline (+ (float-time) 15.0)))
     (while (and (not (eq agent-harbor-daemon-state 'connected))
                 (< (float-time) deadline))
       (accept-process-output nil 0.05)

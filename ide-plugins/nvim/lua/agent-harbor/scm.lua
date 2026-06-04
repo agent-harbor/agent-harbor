@@ -112,10 +112,10 @@ local function ensure_daemon()
 end
 
 local function task_id_for_session(session_id_value)
-  for _, task in ipairs(rest.list_tasks(daemon.endpoint, { timeout_ms = 1500 }) or {}) do
+  for _, task in ipairs(rest.list_tasks(daemon.endpoint, { timeout_ms = 5000 }) or {}) do
     local task_id = get(task, "id")
     if task_id then
-      for _, session in ipairs(rest.task_sessions(daemon.endpoint, task_id, { timeout_ms = 1500 }) or {}) do
+      for _, session in ipairs(rest.task_sessions(daemon.endpoint, task_id, { timeout_ms = 5000 }) or {}) do
         if session_id(session) == session_id_value then
           return task_id
         end
@@ -127,12 +127,12 @@ end
 
 local function branch_for_workspace(root, selected_branch_id)
   local normalized = normalize_dir(root or vim.fn.getcwd(0, 0))
-  for _, branch in ipairs(rest.list_branches(daemon.endpoint, { timeout_ms = 1500 }) or {}) do
+  for _, branch in ipairs(rest.list_branches(daemon.endpoint, { timeout_ms = 5000 }) or {}) do
     if selected_branch_id and branch_id(branch) == selected_branch_id then
       return branch
     end
   end
-  for _, branch in ipairs(rest.list_branches(daemon.endpoint, { timeout_ms = 1500 }) or {}) do
+  for _, branch in ipairs(rest.list_branches(daemon.endpoint, { timeout_ms = 5000 }) or {}) do
     local candidate = normalize_dir(branch_root(branch))
     if candidate and normalized and (candidate == normalized or normalized:sub(1, #candidate) == candidate) then
       return branch
@@ -145,7 +145,7 @@ local function selected_session_for_task(task_id, branch_id_value)
   if not task_id then
     return nil
   end
-  local sessions = rest.task_sessions(daemon.endpoint, task_id, { timeout_ms = 1500 }) or {}
+  local sessions = rest.task_sessions(daemon.endpoint, task_id, { timeout_ms = 5000 }) or {}
   for _, session in ipairs(sessions) do
     if session_branch_id(session) == branch_id_value then
       return session
@@ -172,7 +172,7 @@ function M.current_state(root)
   if not session_id_value then
     return nil
   end
-  local files_response = rest.session_files(daemon.endpoint, session_id_value, { timeout_ms = 1500, per_page = 100 })
+  local files_response = rest.session_files(daemon.endpoint, session_id_value, { timeout_ms = 5000, per_page = 100 })
   local task_id = workspace.taskId or task_id_for_session(session_id_value)
   local resolved_root = normalize_dir(branch and branch_root(branch) or selected_root)
   return {
@@ -199,7 +199,7 @@ local function snapshot_content(current, file, snapshot)
   if not id then
     error("Agent Harbor snapshot id is unavailable")
   end
-  return rest.session_file_content(daemon.endpoint, current.sessionId, file_path(file), id, { timeout_ms = 1500 })
+  return rest.session_file_content(daemon.endpoint, current.sessionId, file_path(file), id, { timeout_ms = 5000 })
 end
 
 local function file_diff(current, file)

@@ -171,7 +171,7 @@ function! s:BranchFsParse(uri) abort
 endfunction
 
 function! s:BranchFsStatus(branch_id) abort
-  return s:Request('GET', '/agentfs/branches/' .. s:PathEscape(a:branch_id) .. '/status', v:null, {'timeout_ms': 1500})
+  return s:Request('GET', '/agentfs/branches/' .. s:PathEscape(a:branch_id) .. '/status', v:null, {'timeout_ms': 5000})
 endfunction
 
 function! s:ResolvePidFile() abort
@@ -779,16 +779,16 @@ function! s:HistoryEvents(history) abort
 endfunction
 
 function! s:RefreshTaskData() abort
-  let l:task_response = s:Request('GET', '/tasks', v:null, {'timeout_ms': 1500})
+  let l:task_response = s:Request('GET', '/tasks', v:null, {'timeout_ms': 5000})
   let s:state.tasks = s:Get(l:task_response, 'tasks', [])
-  let l:sessions_response = s:Request('GET', '/sessions?perPage=100', v:null, {'timeout_ms': 1500})
+  let l:sessions_response = s:Request('GET', '/sessions?perPage=100', v:null, {'timeout_ms': 5000})
   let s:state.full_sessions = {}
   for l:session in s:Get(l:sessions_response, 'items', [])
     if s:SessionId(l:session) isnot v:null
       let s:state.full_sessions[s:SessionId(l:session)] = l:session
     endif
   endfor
-  let s:state.branches = s:Get(s:Request('GET', '/branches', v:null, {'timeout_ms': 1500}), 'branches', [])
+  let s:state.branches = s:Get(s:Request('GET', '/branches', v:null, {'timeout_ms': 5000}), 'branches', [])
   let l:selected_exists = v:false
   for l:task in s:state.tasks
     let l:selected_exists = l:selected_exists || s:TaskId(l:task) ==# s:state.selected_task_id
@@ -802,10 +802,10 @@ function! s:RefreshTaskData() abort
   " push the per-tenant task count by an order of magnitude).
   if s:state.selected_task_id isnot v:null
     let l:id = s:state.selected_task_id
-    let l:task_sessions = s:Get(s:Request('GET', '/tasks/' .. s:PathEscape(l:id) .. '/sessions', v:null, {'timeout_ms': 1500}), 'sessions', [])
+    let l:task_sessions = s:Get(s:Request('GET', '/tasks/' .. s:PathEscape(l:id) .. '/sessions', v:null, {'timeout_ms': 5000}), 'sessions', [])
     let s:state.task_sessions[l:id] = l:task_sessions
     try
-      let l:diff = s:Request('GET', '/tasks/' .. s:PathEscape(l:id) .. '/diff', v:null, {'timeout_ms': 1500})
+      let l:diff = s:Request('GET', '/tasks/' .. s:PathEscape(l:id) .. '/diff', v:null, {'timeout_ms': 5000})
       let s:state.task_diff_files[l:id] = s:DiffFiles(l:diff)
       let s:state.task_diff_status[l:id] = {'ok': v:true, 'error': v:null}
     catch
@@ -817,7 +817,7 @@ function! s:RefreshTaskData() abort
       if l:sid is v:null
         continue
       endif
-      let l:history = s:Request('GET', '/sessions/' .. s:PathEscape(l:sid) .. '/events/history?limit=' .. s:config.panel.history_limit, v:null, {'timeout_ms': 1500})
+      let l:history = s:Request('GET', '/sessions/' .. s:PathEscape(l:sid) .. '/events/history?limit=' .. s:config.panel.history_limit, v:null, {'timeout_ms': 5000})
       let s:state.session_history_counts[l:sid] = s:Get(l:history, 'total_count', 0)
       let s:state.session_events[l:sid] = s:HistoryEvents(l:history)
     endfor
@@ -961,12 +961,12 @@ function! s:ResolveBranch(task_id, requested_branch_id) abort
   if s:state.daemon.state !=# 'connected'
     call s:DaemonRefresh()
   endif
-  let l:sessions = s:Get(s:Request('GET', '/tasks/' .. s:PathEscape(a:task_id) .. '/sessions', v:null, {'timeout_ms': 1500}), 'sessions', [])
+  let l:sessions = s:Get(s:Request('GET', '/tasks/' .. s:PathEscape(a:task_id) .. '/sessions', v:null, {'timeout_ms': 5000}), 'sessions', [])
   let l:wanted = {}
   for l:session in l:sessions
     let l:wanted[s:SessionId(l:session)] = v:true
   endfor
-  let l:branches = s:Get(s:Request('GET', '/branches', v:null, {'timeout_ms': 1500}), 'branches', [])
+  let l:branches = s:Get(s:Request('GET', '/branches', v:null, {'timeout_ms': 5000}), 'branches', [])
   let l:fallback = v:null
   for l:branch in l:branches
     if has_key(l:wanted, s:BranchSessionId(l:branch))

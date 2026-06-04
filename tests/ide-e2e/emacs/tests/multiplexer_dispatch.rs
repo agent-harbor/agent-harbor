@@ -292,7 +292,7 @@ fn write_emacs_script(script: EmacsScript<'_>) -> Result<()> {
     (progn
       (require 'agent-harbor)
       (setq agent-harbor-daemon-poll-interval 0.1)
-      (setq agent-harbor-daemon-probe-timeout 1.0)
+      (setq agent-harbor-daemon-probe-timeout 5.0)
       (setq agent-harbor-daemon-url {daemon_base_url})
       (setq agent-harbor-mux-ah-command {ah_bin})
       (setq agent-harbor-mux-emacs-client-command {client})

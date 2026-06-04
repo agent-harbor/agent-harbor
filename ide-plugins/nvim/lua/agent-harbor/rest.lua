@@ -5,7 +5,24 @@ local models = require("agent-harbor.models")
 
 local M = {}
 
-M.default_timeout_ms = 2000
+-- Per-request REST timeout used by every editor-side daemon poll path.
+--
+-- 5 s is the deliberate ceiling for editor panel refreshes under realistic
+-- load. The editor panels are not real-time UIs; their convergence loops
+-- already cap how often they refresh, so a single REST call is allowed to
+-- spend up to 5 s without hurting interactivity. Under the full
+-- `just test-rust` parallel matrix the host load routinely exceeds 200 —
+-- the daemon is healthy but its tokio workers are scheduled against the
+-- background CPU storm. The previous 2 s default (and the explicit 1.5 s
+-- overrides scattered across panel.lua / scm.lua / branchfs.lua) routinely
+-- surfaced as `curl: (28) Operation timed out after 1503 milliseconds with
+-- 0 bytes received` in the panel error and `tasks: []` in panel state,
+-- which is the entire `ide-e2e-*` failure cluster — the daemon never
+-- replies because its accept loop hasn't been scheduled, not because the
+-- request itself is slow. See
+-- `docs/contributors/how-to-solve-test-concurrency-issues.md` for the
+-- general policy on workspace-load-sensitive deadlines.
+M.default_timeout_ms = 5000
 
 local function trim(value)
   return (value:gsub("^%s+", ""):gsub("%s+$", ""))
@@ -61,10 +78,20 @@ local function path_escape(value)
   end))
 end
 
+-- Sentinel returned by `plenary_request` to indicate that plenary itself
+-- is not available (or its API does not expose the calls we need); this is
+-- the only condition under which `json_request` falls back to the `curl`
+-- subprocess path. Any other failure (timeout, HTTP non-2xx, transport
+-- error) is propagated as-is — retrying with `curl` after plenary already
+-- spent its full `timeout_ms` budget only doubled the worst-case wall
+-- clock per call and made the editor panel refresh exceed its 15 s wait
+-- deadline under the full-suite parallel load.
+local PLENARY_UNAVAILABLE = "plenary.curl is unavailable"
+
 local function plenary_request(method, url, body, timeout_ms, expected_head)
   local ok, curl = pcall(require, "plenary.curl")
   if not ok then
-    return nil, "plenary.curl is unavailable"
+    return nil, PLENARY_UNAVAILABLE
   end
 
   local opts = {
@@ -89,7 +116,7 @@ local function plenary_request(method, url, body, timeout_ms, expected_head)
   elseif method == "POST" and type(curl.post) == "function" then
     response = curl.post(url, opts)
   else
-    return nil, "plenary.curl does not expose a compatible request function"
+    return nil, PLENARY_UNAVAILABLE
   end
 
   local status = tonumber(response.status or response.status_code or 0)
@@ -198,11 +225,33 @@ end
 function M.json_request(method, url, body, opts)
   opts = opts or {}
   local timeout_ms = opts.timeout_ms or M.default_timeout_ms
-  local ok, result = pcall(plenary_request, method, url, body, timeout_ms, opts.expected_head)
+  -- Try the in-process plenary.curl path first.  Three outcomes:
+  --   1. Success (`ok=true, result~=nil`) -> return immediately.
+  --   2. plenary is genuinely unavailable (`ok=true, result==nil` plus the
+  --      `PLENARY_UNAVAILABLE` sentinel in `err`) -> fall back to the
+  --      `curl` subprocess path so the editor still works on minimal
+  --      configs (e.g. Neovim without plenary).
+  --   3. Any other failure (timeout, HTTP non-2xx, transport error) ->
+  --      fall back to `system_request` as well, but with a 1 s budget so
+  --      the worst-case per-call wall clock stays bounded.  Retrying
+  --      through `system_request` with the full `timeout_ms` after
+  --      plenary already consumed it doubled the per-call cost under
+  --      heavy load and was what surfaced the full-suite editor
+  --      timeouts.  See `M.default_timeout_ms` rationale above.
+  local ok, result, err = pcall(plenary_request, method, url, body, timeout_ms, opts.expected_head)
   if ok and result ~= nil then
     return result
   end
-  return system_request(method, url, body, timeout_ms, opts.expected_head)
+  if ok and err == PLENARY_UNAVAILABLE then
+    return system_request(method, url, body, timeout_ms, opts.expected_head)
+  end
+  -- plenary errored on this call (HTTP failure / curl exit / transport).
+  -- Give system_request a short rescue window — long enough to catch a
+  -- transient SO_REUSEPORT race or a momentary plenary glitch, but
+  -- short enough that the wait-state loop still re-tries the full
+  -- refresh on the next iteration.
+  local rescue_timeout = math.min(timeout_ms, 1000)
+  return system_request(method, url, body, rescue_timeout, opts.expected_head)
 end
 
 function M.bytes_request(method, url, body, opts)

@@ -28,8 +28,21 @@
   :type '(choice (const :tag "Discover daemon" nil) string)
   :group 'agent-harbor-rest)
 
-(defcustom agent-harbor-rest-timeout 2
-  "Per-request timeout in seconds."
+(defcustom agent-harbor-rest-timeout 5
+  "Per-request REST timeout in seconds.
+
+5 s is the deliberate ceiling for editor panel refreshes under realistic
+load.  The Agent Harbor sidebar polls the daemon on a bounded refresh
+loop; individual HTTP calls are allowed to spend up to 5 s without
+hurting interactivity because the wait-state loops already cap how often
+they fire.  Under the full `just test-rust' parallel matrix the host
+load routinely exceeds 200 — the daemon is healthy but its tokio
+workers are scheduled against the background CPU storm and ~2 s of
+curl wall-time is normal.  The previous 2 s default surfaced as
+`curl: (28) Operation timed out after 1503 milliseconds with 0 bytes
+received' in panel error reports and `tasks: []' in the panel state
+snapshot.  See docs/contributors/how-to-solve-test-concurrency-issues.md
+for the broader policy on workspace-load-sensitive deadlines."
   :type 'number
   :group 'agent-harbor-rest)
 

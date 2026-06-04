@@ -717,7 +717,7 @@ fn http_client() -> Result<reqwest::Client> {
 fn neovim_setup() -> &'static str {
     r#"local ah = require("agent-harbor")
 ah.setup({
-  daemon = { poll_interval_ms = 100, probe_timeout_ms = 1000, auto_start = false },
+  daemon = { poll_interval_ms = 100, probe_timeout_ms = 5000, auto_start = false },
   panel = { refresh_interval_ms = 100, history_limit = 200, mode = "split" },
 })"#
 }

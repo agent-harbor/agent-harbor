@@ -275,7 +275,7 @@ async fn scenario_emacs_neovim_remote_branchfs_read_only_import() -> Result<()> 
             r#"
 local ah = require("agent-harbor")
 ah.setup({{
-  daemon = {{ poll_interval_ms = 100, probe_timeout_ms = 1000, auto_start = false }},
+  daemon = {{ poll_interval_ms = 100, probe_timeout_ms = 5000, auto_start = false }},
 }})
 local branchfs = require("agent-harbor.branchfs")
 local uri = {uri_json}
