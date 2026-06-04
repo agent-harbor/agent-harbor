@@ -19,7 +19,7 @@ their isolation environments appropriately and contributors can spot
 new offenders before they land. It serves three downstream readers:
 
 1. **M34** (NixOS AH-test-suite guest recipe in
-   `nixos-modules/vm-images/nixos-ah-test-guest/`) — picks resource
+   `agent-harbor/nix/vm-recipes/ah-test-guest/`) — picks resource
    caps from the table here.
 2. **M37** (host-starvation guard) — uses the per-backend cap
    recommendations to enforce vCPU/RAM/IO ceilings at VM creation
@@ -35,7 +35,7 @@ new offenders before they land. It serves three downstream readers:
 | Concern | Choice |
 |---|---|
 | Host platform | macOS 26 / Apple Silicon (Darwin arm64). |
-| Guest image | **In production:** `nixos-ah-test-guest` (M34, `nixos-modules/vm-images/nixos-ah-test-guest/`) booted under **Tart-Linux-ARM** on the macOS host. **2026-06-01 measurement pass (this doc's numbers):** `ghcr.io/cirruslabs/ubuntu:latest` Tart guest (Ubuntu 24.04.4 LTS aarch64, kernel 6.17) with the AH devshell installed inline because the M34 NixOS QCOW2 cannot be realised on the macOS host (see "Triage path actually used" below). |
+| Guest image | **In production:** `nixos-ah-test-guest` (M34, `agent-harbor/nix/vm-recipes/ah-test-guest/`) booted under **Tart-Linux-ARM** on the macOS host. **2026-06-01 measurement pass (this doc's numbers):** `ghcr.io/cirruslabs/ubuntu:latest` Tart guest (Ubuntu 24.04.4 LTS aarch64, kernel 6.17) with the AH devshell installed inline because the M34 NixOS QCOW2 cannot be realised on the macOS host (see "Triage path actually used" below). |
 | Guest CPU / RAM / disk | 8 vCPU / 16 GiB RAM / 80 GiB disk (matches M34 defaults; Tart disk was resized from the 20 GiB base via `tart set --disk-size 80`). |
 | Host headroom during the run | host kept idle: editor, browser, mail clients closed; host activity monitor sampled by the harness driving the VM. |
 | Test command | Per-target `cargo test -p <crate> -- --test-threads=N` driven over SSH from the host. Workspace-wide `just test-all` is NOT invoked even inside the guest during this pass — the goal is to instrument individual offender targets, not produce a workspace-wide JUnit run. The workspace-wide run is the next phase, after the M34 image lands and the offenders have all been cross-checked individually. |
@@ -496,7 +496,7 @@ synthetic-load probe is rerun, and the M33 + M37 statuses move from
 ## See also
 
 - `reprobuild-specs/Multi-OS-VM-Automation-Campaign.milestones.org` — campaign-level context (M33–M37).
-- `nixos-modules/vm-images/nixos-ah-test-guest/README.md` — the M34 guest image, including its update procedure when AH flake inputs change.
+- `agent-harbor/nix/vm-recipes/ah-test-guest/README.md` — the M34 guest image, including its update procedure when AH flake inputs change.
 - `.config/nextest.toml` — the empirical scheduling table this document codifies.
 - `scripts/run-test-suite.sh` — the canonical workspace wrapper (cgroup limit + worktree-isolated tmux socket).
 - `scripts/check-test-resource-guard.sh` — the `nextest` setup-script that enforces the wrapper-only invocation contract.
