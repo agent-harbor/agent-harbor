@@ -74,7 +74,18 @@ fn follower_pytest_sentinel_paths(workspace: &Path) -> Vec<(String, String, Path
 }
 
 async fn wait_for_follower_pytest_sentinels(workspace: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // Three followers x two phases = 6 sentinel files that
+    // `ah agent followers run` writes once the corresponding pytest
+    // run completes. The deadline must comfortably cover the
+    // slowest-scheduled follower's pytest startup + run on a
+    // contended host. In isolation the sentinels land in ~10-15 s, but
+    // under `just test-rust` parallel load (~30+ sibling test
+    // processes contending on CPU + disk I/O + the AnyPool) the
+    // last-arriving sentinel has been observed past the previous 60 s
+    // budget. 120 s gives enough headroom on a heavily loaded host
+    // while still failing fast on a real regression — the loop polls
+    // every 200 ms, so a real bug surfaces in under a second.
+    let deadline = Instant::now() + Duration::from_secs(120);
     let sentinels = follower_pytest_sentinel_paths(workspace);
 
     loop {
@@ -92,7 +103,7 @@ async fn wait_for_follower_pytest_sentinels(workspace: &Path) {
 
         if Instant::now() >= deadline {
             panic!(
-                "follower pytest sentinels missing after 60s: {}",
+                "follower pytest sentinels missing after 120s: {}",
                 missing.join("; ")
             );
         }

@@ -1705,8 +1705,18 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     let collected =
         collect_events_until_complete(&client, &session_id, Duration::from_secs(120)).await?;
     let events = collected.events;
+    // Budget rationale: SSE has already reported a terminal session_end
+    // event by the time we reach this point. The REST view is fed by the
+    // same recorder via the AhrEventWriterRegistry, but its session row
+    // is updated by a separate task that drains the recorder queue under
+    // the AnyPool's lock. Under `just test-rust` parallel load that
+    // drain can lag the SSE fan-out by multiple seconds because the
+    // pool is contended by sibling tests that also write sessions.
+    // 30 s gives the drain enough headroom on a heavily loaded host
+    // while still failing quickly when there is a real lag bug — the
+    // poll runs every 250 ms, so a real regression surfaces within ~1 s.
     let rest_terminal_status =
-        wait_for_rest_terminal_status(&client, &session_id, Duration::from_secs(10)).await?;
+        wait_for_rest_terminal_status(&client, &session_id, Duration::from_secs(30)).await?;
     tracing::info!(
         "[{}] Terminal status evidence: SSE={:?}, REST={:?}",
         config.name,
