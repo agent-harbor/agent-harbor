@@ -252,6 +252,27 @@ impl DefaultServerDependencies {
         let chat_org_installs_store =
             Arc::new(ah_bot_manager::ChatOrgInstallStore::new(db.clone()));
 
+        // Slack-Chat M3: wire the production-shaped Slack dispatcher
+        // by default so the webhook handler routes inbound through
+        // the chat-type branch + binding lookup + attention classifier
+        // even without explicit per-test wiring.  Tests that want to
+        // pin a scripted handler overwrite `state.slack_dispatcher`
+        // before booting the server.
+        let chat_picker_state = crate::channel_inbound::PickerState::new();
+        let slack_default_handler: Arc<dyn crate::channel_inbound::MessageHandler> =
+            Arc::new(crate::channel_inbound::AckHandler);
+        let slack_dispatcher: Arc<dyn crate::slack_inbound::SlackInboundDispatcher> =
+            Arc::new(crate::slack_inbound::ProductionSlackDispatcher::new(
+                db.clone(),
+                ah_local_db::TenantContext::default(),
+                chat_bindings.clone(),
+                chat_room_bindings.clone(),
+                start_token_signer.clone(),
+                start_token_seen.clone() as Arc<dyn ah_bot_manager::JtiSeenSet>,
+                slack_default_handler,
+                chat_picker_state.clone(),
+            ));
+
         let state = AppState {
             db,
             config,
@@ -289,7 +310,7 @@ impl DefaultServerDependencies {
             chat_room_bindings,
             chat_workspace_access: None,
             chat_workspace_list: None,
-            chat_picker_state: crate::channel_inbound::PickerState::new(),
+            chat_picker_state,
             chat_attention_classifier: None,
             chat_rbac_policy,
             chat_rbac_store,
@@ -300,7 +321,7 @@ impl DefaultServerDependencies {
             telegram_api_per_row: None,
             channel_change_notifier: Arc::new(ah_bot_manager::LocalBroadcast::new()),
             chat_org_installs: chat_org_installs_store,
-            slack_dispatcher: None,
+            slack_dispatcher: Some(slack_dispatcher),
             slack_api_per_row: None,
         };
 

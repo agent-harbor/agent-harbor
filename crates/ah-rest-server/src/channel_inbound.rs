@@ -274,6 +274,45 @@ impl PickerState {
         })
     }
 
+    /// Slack-Chat M3: consume by `workspace_id` instead of by
+    /// position.  The Block-Kit picker delivers a clicked button's
+    /// `value` field which carries the workspace id directly — this
+    /// avoids depending on the ordering of the choices vector.
+    /// Returns `None` when no entry exists, the entry has expired
+    /// (also evicted), or none of the entry's choices match the
+    /// requested `workspace_id`.
+    pub fn consume_by_workspace(
+        &self,
+        channel_type: &str,
+        platform_chat_id: &str,
+        platform_user_id: &str,
+        workspace_id: &str,
+    ) -> Option<ConsumedPick> {
+        let key = PickerKey {
+            channel_type: channel_type.to_string(),
+            platform_chat_id: platform_chat_id.to_string(),
+            platform_user_id: platform_user_id.to_string(),
+        };
+        let mut map = self.inner.lock().expect("picker state lock");
+        let entry = map.remove(&key)?;
+        if entry.inserted_at.elapsed() > Self::TTL {
+            return None;
+        }
+        let position = entry.choices.iter().position(|c| c.workspace_id == workspace_id);
+        let Some(pos) = position else {
+            // Workspace not in the user's picker.  Re-insert so the
+            // user can click a valid button before the TTL expires.
+            map.insert(key, entry);
+            return None;
+        };
+        let choice = entry.choices[pos].clone();
+        Some(ConsumedPick {
+            choice,
+            ah_user_id: entry.ah_user_id,
+            tenant_id: entry.tenant_id,
+        })
+    }
+
     /// Peek without consuming.  Used by tests; production callers go
     /// through [`Self::consume`].
     #[cfg(test)]

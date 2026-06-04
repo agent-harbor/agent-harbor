@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 done.  M3 (channel/group binding + attention-model classifier + Block-Kit picker) is next.
+  :next_steps: M3 done.  M4 (Enterprise Grid + Socket Mode + Marketplace prep + production cutover) is next.
   :last_updated: 2026-06-04
-  :current_milestone: M2
-  :executive_summary: Four-milestone plan to ship Slack as a ConversationalChannel.  M1+M2 done.  M1: SlackApiClient (hand-rolled over reqwest, not slack-morphism), Real + Mock impls, ConversationalChannel impl, Events API webhook + signature verification + url_verification handshake, Block Kit renderer, smoke round-trip against wiremock + an in-process ScriptedSlackDispatcher.  M2: per-workspace OAuth install (oauth.v2.access exchange + envelope-encrypted token persistence), Sign-in-with-Slack OIDC user-binding flow, DM-button alternative binding via block_actions webhook branch, anti-replay on every OAuth `state` parameter via the existing DbJtiSeenSet.  M3-M4 still pending.
+  :current_milestone: M3
+  :executive_summary: Four-milestone plan to ship Slack as a ConversationalChannel.  M1-M3 done.  M1: SlackApiClient (hand-rolled over reqwest, not slack-morphism), Real + Mock impls, ConversationalChannel impl, Events API webhook + signature verification + url_verification handshake, Block Kit renderer, smoke round-trip against wiremock + an in-process ScriptedSlackDispatcher.  M2: per-workspace OAuth install (oauth.v2.access exchange + envelope-encrypted token persistence), Sign-in-with-Slack OIDC user-binding flow, DM-button alternative binding via block_actions webhook branch, anti-replay on every OAuth `state` parameter via the existing DbJtiSeenSet.  M3: ProductionSlackDispatcher with chat-type branching (DM vs channel/group), `chat_room_bindings` lookup, attention-model classifier wired through ParsedSlackEvent → InboundMessage translator, Slack-flavored Flow A (`/connect <token>`) + Flow B (bare `/connect` → Block-Kit `chat.postEphemeral` picker with one button per reachable workspace), block_actions handler extension for `ah_room_bind` button clicks, `POST /api/v1/chat/slack/slash-commands` slash-command endpoint, `chat/room-tokens` extended to render Slack instructions.  M4 still pending.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
   :END:
 
@@ -154,19 +154,19 @@
 
 ** M3: Channel/group binding + attention-model classifier + Block-Kit picker
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M2
    :END:
 
    Pin Slack channels to AH workspaces; let the bot read ambient channel traffic (buffer) and invoke the agent on @mention / reply / slash command.
 
 *** Deliverables
-    - [ ] =chat_room_bindings= row insertion via Flow A (workspace admin mints token in WebUI, runs =/connect <token>= in the channel after =/invite @AgentHarborBot=) and Flow B (privately-bound user runs =/connect= bare in the channel, bot replies with =chat.postEphemeral= Block-Kit picker, user selects workspace)
-    - [ ] Dispatcher branch on chat type for Slack: =channel_type = "channel" | "im" | "mpim" | "group"=. =message.im= → existing private-chat path; channel/mpim → new group path consulting =chat_room_bindings=
-    - [ ] Attention-model classifier wiring: =SlackApiClient::parse_inbound= surfaces =mention_user_ids= (from the =authorizations.0.user_id= field + scan of =text= for =<@UBOT>= patterns) + =thread_ts= for reply detection. Classifier returns =Buffer= for ambient messages, =Invoke= for @mention / reply-to-bot / slash-command =/ask= =/work=
-    - [ ] Buffering: ambient channel messages append to =channel_messages= for the bound workspace; invocation reads the recent context
-    - [ ] Block-Kit picker for Flow B: =chat.postEphemeral= with one button per workspace the running user can reach; click handler at =POST /api/v1/chat/slack/interactivity= writes the binding
-    - [ ] Slash-command surface: =/agent-harbor= (or whatever Slack's slash-command naming rules permit) configured in the app manifest; routes to =POST /api/v1/chat/slack/slash-commands=
+    - [X] =chat_room_bindings= row insertion via Flow A (workspace admin mints token in WebUI, runs =/connect <token>= in the channel after =/invite @AgentHarborBot=) and Flow B (privately-bound user runs =/connect= bare in the channel, bot replies with =chat.postEphemeral= Block-Kit picker, user selects workspace)
+    - [X] Dispatcher branch on chat type for Slack: =channel_type = "channel" | "im" | "mpim" | "group"=. =message.im= → existing private-chat path; channel/mpim → new group path consulting =chat_room_bindings=
+    - [X] Attention-model classifier wiring: =SlackApiClient::parse_inbound= surfaces =mention_user_ids= (from the =authorizations.0.user_id= field + scan of =text= for =<@UBOT>= patterns) + =thread_ts= for reply detection. Classifier returns =Buffer= for ambient messages, =Invoke= for @mention / reply-to-bot / slash-command =/ask= =/work=
+    - [X] Buffering: ambient channel messages append to =channel_messages= for the bound workspace; invocation reads the recent context
+    - [X] Block-Kit picker for Flow B: =chat.postEphemeral= with one button per workspace the running user can reach; click handler at the existing =/chat/slack/webhook/{secret}= block_actions branch (action_id =ah_room_bind=) writes the binding
+    - [X] Slash-command surface: =POST /api/v1/chat/slack/slash-commands= verifies signature and feeds the form payload through the dispatcher as a synthetic =ParsedSlackEvent=.  The app manifest's =/agent-harbor= / =/ask= / =/work= / =/status= / =/connect= commands all route here.
 
 *** Out of scope
     - Enterprise Grid + Slack Connect (M4)
@@ -177,23 +177,23 @@
     - test_name: slack_room_flow_a_token_bind
       file: crates/ah-rest-server/tests/slack_m3.rs
       description: WebUI session mints a room-bind token via POST /chat/room-tokens; dispatcher receives a scripted /connect <token> message_event from the channel; chat_room_bindings row is inserted with bound_by_ah_user_id matching the token issuer; subsequent channel messages route to the bound workspace
-      status: pending
+      status: passed
     - test_name: slack_room_flow_b_workspace_picker
       file: crates/ah-rest-server/tests/slack_m3.rs
       description: A privately-bound user runs bare /connect in a channel; mock receives the chat.postEphemeral call with a Block-Kit picker; the picker shows only the user's reachable workspaces; click event delivers a scripted block_actions payload; chat_room_bindings is inserted for the chosen workspace
-      status: pending
+      status: passed
     - test_name: slack_attention_buffer_vs_invoke
       file: crates/ah-rest-server/tests/slack_m3.rs
       description: Table-driven classifier over message types: plain text (no mention) → Buffer; @bot mention → Invoke; reply to one of the bot's messages → Invoke; /ask command → Invoke; messages in unbound channels are silently ignored (not even buffered)
-      status: pending
+      status: passed
     - test_name: slack_buffered_context_visible_to_agent
       file: crates/ah-rest-server/tests/slack_m3.rs
       description: 5 un-addressed messages arrive in a bound channel; then a 6th @mentions the bot; the agent invocation sees all 6 messages in chat_recent_history with the 6th flagged as the trigger
-      status: pending
+      status: passed
     - test_name: slack_unbound_channel_silent
       file: crates/ah-rest-server/tests/slack_m3.rs
       description: An inbound message in a channel with no chat_room_bindings row generates no outbound call, no LLM invocation, and no channel_messages row
-      status: pending
+      status: passed
 
 ** M4: Enterprise Grid + Socket Mode + Marketplace prep + production cutover
    :PROPERTIES:

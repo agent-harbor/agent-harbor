@@ -35,12 +35,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Networks the M7 room-token endpoint accepts.  Mirrors the
-/// `SUPPORTED_NETWORKS` allow-list in `chat_onboarding.rs`; the M7
-/// abstractions are sized for Slack/Discord/Teams/Zulip from day one
-/// but only Telegram has a concrete `ConversationalChannel` impl in
-/// Slice 1.
-const SUPPORTED_NETWORKS: &[&str] = &["telegram"];
+/// Networks the room-token endpoint accepts.  Slack-Chat M3 adds
+/// `"slack"` to Telegram's M7 Slice 1 list; the Slack instructions
+/// branch does not require a `platform_telegram_client` and uses
+/// generic `@AgentHarborBot` text in place of the per-install bot
+/// handle (which is per-tenant for Slack and not yet surfaced through
+/// the room-token mint endpoint — the user types the handle they see
+/// in their channel's member list).
+const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack"];
 
 const MAX_TTL_SECS: i64 = 60 * 60;
 const DEFAULT_TTL_SECS: i64 = 15 * 60;
@@ -139,17 +141,27 @@ pub async fn create_room_token(
     // dispatcher-side re-check at `/connect` consume time is the
     // authoritative gate.
 
-    // Resolve the bot identity via getMe so the rendered instructions
-    // can name the bot the user must add to the group.
-    let Some(api) = state.platform_telegram_client.clone() else {
-        return Err(ServerError::NotImplemented(
-            "platform Telegram bot is not configured".to_string(),
-        ));
+    // Resolve the bot identity for Telegram via getMe so the rendered
+    // instructions can name the bot the user must add to the group.
+    // Slack instructions don't need a getMe call — the user already
+    // knows the bot handle from their workspace's app directory.
+    let bot_username = if req.network == "telegram" {
+        let Some(api) = state.platform_telegram_client.clone() else {
+            return Err(ServerError::NotImplemented(
+                "platform Telegram bot is not configured".to_string(),
+            ));
+        };
+        let bot = api
+            .get_me()
+            .await
+            .map_err(|e| ServerError::Internal(format!("getMe on bot failed: {e}")))?;
+        bot.username
+    } else {
+        // Slack: the bot handle is per-install (per-workspace OAuth).
+        // We don't surface a network-wide handle here; the WebUI's
+        // Slack-specific copy refers to the install's bot handle.
+        "AgentHarborBot".to_string()
     };
-    let bot = api
-        .get_me()
-        .await
-        .map_err(|e| ServerError::Internal(format!("getMe on bot failed: {e}")))?;
 
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
@@ -175,7 +187,7 @@ pub async fn create_room_token(
     let install = OrgInstall {
         id: "platform-bot".to_string(),
         channel_type: req.network.clone(),
-        bot_handle: bot.username.clone(),
+        bot_handle: bot_username.clone(),
         tenant_id: tenant_id.clone(),
         extra: HashMap::new(),
     };
@@ -229,6 +241,25 @@ fn render_room_onboarding_instructions(
             Some(vec![
                 format!("Add {bot_mention} to your Telegram group."),
                 format!("In the group, send: /connect {jwt}"),
+            ])
+        }
+        "slack" => {
+            // Slack-Chat M3: render `@<bot>` plus the `/connect`
+            // command.  The bot handle defaults to `@AgentHarborBot`
+            // when the install-specific handle wasn't propagated in.
+            let bot_handle = install.bot_handle.trim();
+            let bot_mention = if bot_handle.starts_with('@') || bot_handle.is_empty() {
+                if bot_handle.is_empty() {
+                    "@AgentHarborBot".to_string()
+                } else {
+                    bot_handle.to_string()
+                }
+            } else {
+                format!("@{bot_handle}")
+            };
+            Some(vec![
+                format!("Invite {bot_mention} to your Slack channel."),
+                format!("In the channel, run: /connect {jwt}"),
             ])
         }
         _ => None,

@@ -212,6 +212,33 @@ impl ChatOrgInstallStore {
         Ok(rows.into_iter().map(row_to_install).collect())
     }
 
+    /// Slack-Chat M3: look up the most-recent active install for a
+    /// given `(channel_type, platform_org_id)`.  Used by the slash-
+    /// command endpoint (Slack POSTs `team_id` but no per-install
+    /// secret) so the dispatcher resolves the right install row.
+    pub async fn find_active_by_team(
+        &self,
+        channel_type: &str,
+        platform_org_id: &str,
+    ) -> Result<Option<ChatOrgInstall>, ChatOrgInstallError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
+                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   installed_at, revoked_at, install_metadata
+            FROM chat_org_installs
+            WHERE channel_type = ? AND platform_org_id = ? AND revoked_at IS NULL
+            ORDER BY installed_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(channel_type)
+        .bind(platform_org_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        Ok(row.map(row_to_install))
+    }
+
     /// Look up an install by its per-install routing secret carried in
     /// `install_metadata.webhook_secret`.  Scans the table and parses
     /// each row's metadata.  Suitable for M1 — the row count is small

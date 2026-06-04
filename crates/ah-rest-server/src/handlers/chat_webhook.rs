@@ -34,6 +34,7 @@
 
 use crate::slack_inbound::SlackInboundDispatcher;
 use crate::state::AppState;
+use ah_bot_manager::adapters::slack::events::{ParsedChatKind, ParsedSlackEvent};
 use ah_bot_manager::adapters::slack::{events as slack_events, signature as slack_sig};
 use ah_bot_manager::{ChatOrgInstall, SlackApiClient, Update};
 use axum::{
@@ -263,13 +264,20 @@ async fn dispatch_slack(
     dispatcher.dispatch(install, event, client).await
 }
 
-/// Slack-Chat M2: handle a `block_actions` payload delivered to the
-/// Slack webhook.  M2 only recognizes one action_id —
-/// `ah_connect_bind`, the DM-button binding flow's button.  Other
-/// action_ids land here unmatched and are acknowledged with 200 so
-/// Slack does not retry.  The `value` field carries a start-token JWT
-/// that the server consumes via [`StartTokenSigner::consume`]; a second
-/// click delivers the same JWT and gets rejected at the JTI level.
+/// Slack-Chat M2 + M3: handle a `block_actions` payload delivered to
+/// the Slack webhook.  Recognized action ids:
+///
+/// - `ah_connect_bind` (M2) — DM-button binding flow.  `value` is a
+///   start-token JWT consumed via [`StartTokenSigner::consume`].
+/// - `ah_room_bind` (M3) — Flow B in-channel workspace picker.
+///   `value` is `<workspace_id>|<picker_id>`; the picker state on
+///   `state.chat_picker_state` (keyed by `(channel, user)`) holds the
+///   set of reachable workspaces — the value's `workspace_id` MUST
+///   match one of them.  Re-checks workspace access at click time per
+///   the spec's "Authorization invariant".
+///
+/// Unmatched action ids are acknowledged with 200 so Slack does not
+/// retry.
 async fn handle_slack_block_actions(
     state: AppState,
     install: ChatOrgInstall,
@@ -287,10 +295,24 @@ async fn handle_slack_block_actions(
         .unwrap_or_default()
         .to_string();
 
+    // M3: the Flow B picker click carries channel id in the envelope's
+    // `channel.id` field.
+    let channel_id = envelope
+        .get("channel")
+        .and_then(|c| c.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
     for action in actions {
         let Some(action_id) = action.get("action_id").and_then(|v| v.as_str()) else {
             continue;
         };
+        if action_id == "ah_room_bind" {
+            let _ =
+                handle_slack_ah_room_bind(&state, &install, &user_id, &channel_id, action).await;
+            continue;
+        }
         if action_id != "ah_connect_bind" {
             continue;
         }
@@ -365,6 +387,151 @@ async fn handle_slack_block_actions(
     ok_empty_json()
 }
 
+/// Slack-Chat M3: handle a click on the Flow B workspace picker
+/// (`action_id == "ah_room_bind"`).  The picker state stored at
+/// `state.chat_picker_state` was populated by the bare-`/connect`
+/// dispatcher path when the user opened the picker; clicking a button
+/// here consumes one of those choices.
+async fn handle_slack_ah_room_bind(
+    state: &AppState,
+    install: &ChatOrgInstall,
+    user_id: &str,
+    channel_id: &str,
+    action: &serde_json::Value,
+) -> Result<(), ()> {
+    let raw_value = action.get("value").and_then(|v| v.as_str()).unwrap_or_default();
+    let (workspace_id, _picker_id) = match raw_value.split_once('|') {
+        Some((w, p)) => (w.trim().to_string(), p.trim().to_string()),
+        None => {
+            tracing::warn!(
+                install_id = install.id,
+                value = %raw_value,
+                "chat_webhook/slack: ah_room_bind value missing |<picker_id>"
+            );
+            return Err(());
+        }
+    };
+    if workspace_id.is_empty() || user_id.is_empty() || channel_id.is_empty() {
+        tracing::warn!(
+            install_id = install.id,
+            "chat_webhook/slack: ah_room_bind missing workspace_id/user_id/channel_id"
+        );
+        return Err(());
+    }
+
+    // Peek the picker state to find the user's pending choices, but
+    // we don't have a numbered consume API here — we look up the
+    // matching workspace_id manually so the button click survives
+    // re-orderings of the underlying choices vector.
+    //
+    // We need the captured ah_user_id + tenant_id from the picker
+    // entry to write the binding row.  Drain the user's picker via
+    // PickerState's internal API:
+    let pick = match state.chat_picker_state.consume_by_workspace(
+        "slack",
+        channel_id,
+        user_id,
+        &workspace_id,
+    ) {
+        Some(p) => p,
+        None => {
+            tracing::warn!(
+                install_id = install.id,
+                channel_id = %channel_id,
+                user_id = %user_id,
+                "chat_webhook/slack: ah_room_bind has no pending picker entry"
+            );
+            // Send the user a polite ephemeral so they know to retry.
+            let client = resolve_slack_client(state, install);
+            let org = crate::slack_inbound::install_to_org(install);
+            let blocks = vec![serde_json::json!({
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": "This picker has expired. Run `/connect` again to pick a workspace.",
+                }
+            })];
+            let _ = client.post_ephemeral(&org, channel_id, user_id, &blocks).await;
+            return Err(());
+        }
+    };
+
+    // Re-check workspace access at consume time (Authorization
+    // invariant — mirrors the Flow A path).
+    let access_checker: Arc<dyn crate::channel_inbound::WorkspaceAccessCheck> = state
+        .chat_workspace_access
+        .clone()
+        .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
+    let allowed = match access_checker
+        .has_access(&pick.tenant_id, &workspace_id, &pick.ah_user_id)
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/slack: workspace access check failed");
+            return Err(());
+        }
+    };
+    if !allowed {
+        let client = resolve_slack_client(state, install);
+        let org = crate::slack_inbound::install_to_org(install);
+        let blocks = vec![serde_json::json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": format!(
+                    "You no longer have access to workspace `{}`. \
+                     Ask a workspace admin to restore your access and try again.",
+                    workspace_id
+                ),
+            }
+        })];
+        let _ = client.post_ephemeral(&org, channel_id, user_id, &blocks).await;
+        return Err(());
+    }
+
+    // Insert the binding row.
+    if let Err(err) = state
+        .chat_room_bindings
+        .upsert(
+            "slack",
+            channel_id,
+            &pick.tenant_id,
+            &workspace_id,
+            &pick.ah_user_id,
+        )
+        .await
+    {
+        tracing::warn!(
+            install_id = install.id,
+            error = %err,
+            "chat_webhook/slack: chat_room_bindings.upsert failed"
+        );
+        return Err(());
+    }
+
+    // Confirm via ephemeral so only the clicking user sees the
+    // result (channel-wide announcements would spam).
+    let client = resolve_slack_client(state, install);
+    let org = crate::slack_inbound::install_to_org(install);
+    let blocks = vec![serde_json::json!({
+        "type": "section",
+        "text": {
+            "type": "mrkdwn",
+            "text": format!("Connected to workspace `{}`.", workspace_id),
+        }
+    })];
+    let _ = client.post_ephemeral(&org, channel_id, user_id, &blocks).await;
+    tracing::info!(
+        install_id = install.id,
+        channel_id = %channel_id,
+        workspace_id = %workspace_id,
+        ah_user_id = %pick.ah_user_id,
+        "chat_webhook/slack: ah_room_bind binding created"
+    );
+    Ok(())
+}
+
 fn resolve_slack_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn SlackApiClient> {
     if let Some(resolver) = state.slack_api_per_row.as_ref() {
         return resolver.resolve(install);
@@ -386,4 +553,146 @@ fn ok_empty_json() -> Response {
 
 fn generic_404() -> Response {
     (StatusCode::NOT_FOUND, "").into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Slack-Chat M3: slash-command endpoint
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/chat/slack/slash-commands`.
+///
+/// Slack POSTs `application/x-www-form-urlencoded` payloads here when a
+/// user runs one of the app's registered slash commands (`/agent-harbor`,
+/// `/ask`, `/work`, `/status`, `/connect`).  We verify the signature
+/// against the install matched by `team_id`, then translate the form
+/// payload into a synthetic [`ParsedSlackEvent`] and feed it into the
+/// regular dispatch path (same code path as an `event_callback`
+/// `app_mention`).
+///
+/// Returns 200 with an empty JSON body so Slack does not surface a
+/// transient error to the user — the dispatcher's outbound
+/// `chat.postMessage` carries the actual reply.
+pub async fn handle_slack_slash_command(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Parse the form body first so we can resolve the team and look
+    // up the install before signature verification (the signature
+    // scheme is install-specific because the signing secret is
+    // per-install).
+    let form: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(&body).into_owned().collect();
+
+    let team_id = form.get("team_id").cloned().unwrap_or_default();
+    if team_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, "").into_response();
+    }
+
+    // Look up the install via `team_id` (Slack's per-workspace install
+    // model).  There may be more than one install row for the same
+    // team if the app was re-installed — we pick the most recent
+    // active row.
+    let install = match state.chat_org_installs.find_active_by_team("slack", &team_id).await {
+        Ok(Some(i)) => i,
+        _ => return generic_404(),
+    };
+
+    // Verify signature against the install's signing secret.
+    let metadata = install.metadata_json();
+    let signing_secret = match metadata.get("signing_secret").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => return generic_404(),
+    };
+
+    let sig_header = headers
+        .get(slack_sig::SLACK_SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let ts_header = headers
+        .get(slack_sig::SLACK_TIMESTAMP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let now = chrono::Utc::now().timestamp();
+    if let Err(err) =
+        slack_sig::verify_signature(signing_secret.as_bytes(), ts_header, &body, sig_header, now)
+    {
+        tracing::warn!(
+            install_id = install.id,
+            error = ?err,
+            "chat_webhook/slack/slash: signature verification failed; returning 401"
+        );
+        return (StatusCode::UNAUTHORIZED, "").into_response();
+    }
+
+    // Translate into a synthetic ParsedSlackEvent.  We treat slash
+    // commands as `app_mention`-like events because the user
+    // explicitly addressed the bot.
+    let channel_id = form.get("channel_id").cloned().unwrap_or_default();
+    let user_id = form.get("user_id").cloned().unwrap_or_default();
+    let command = form.get("command").cloned().unwrap_or_default();
+    let text = form.get("text").cloned().unwrap_or_default();
+    let channel_name = form.get("channel_name").cloned().unwrap_or_default();
+    if channel_id.is_empty() {
+        return ok_empty_json();
+    }
+    // Re-assemble the command text the user typed in the channel so
+    // the dispatcher's `/connect <token>` / `/ask <text>` parsing
+    // catches it as if it had come through as a message event.
+    let composed_text = if text.is_empty() {
+        command.clone()
+    } else {
+        format!("{command} {text}")
+    };
+
+    // Infer chat kind: Slack sends `channel_name == "directmessage"`
+    // for DMs, `"privategroup"` for private channels, and a name
+    // (without a prefix) for public channels.  The channel id's
+    // first character is the more authoritative signal.
+    let chat_kind = match channel_id.chars().next() {
+        Some('D') => ParsedChatKind::Private,
+        Some('G') => ParsedChatKind::Group,
+        _ => match channel_name.as_str() {
+            "directmessage" => ParsedChatKind::Private,
+            "privategroup" => ParsedChatKind::Group,
+            _ => ParsedChatKind::Channel,
+        },
+    };
+
+    let now_secs = chrono::Utc::now().timestamp() as u64;
+    let synth = ParsedSlackEvent {
+        channel: channel_id,
+        chat_kind,
+        user: user_id,
+        ts: format!("{}.{:06}", now_secs, 0),
+        thread_ts: None,
+        text: composed_text,
+        mentions: Vec::new(),
+        team_id: team_id.clone(),
+        bot_user_id: metadata.get("bot_user_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        is_app_mention: true,
+        channel_type: ah_bot_manager::adapters::slack::SLACK_CHANNEL_TYPE,
+        timestamp: now_secs,
+    };
+
+    let Some(dispatcher) = state.slack_dispatcher.clone() else {
+        tracing::info!(
+            install_id = install.id,
+            "chat_webhook/slack/slash: parsed slash command with no dispatcher; accepting"
+        );
+        return ok_empty_json();
+    };
+
+    let client = resolve_slack_client(&state, &install);
+    if let Err(err) = dispatcher.dispatch(install.clone(), synth, client).await {
+        tracing::warn!(
+            install_id = install.id,
+            error = %err,
+            "chat_webhook/slack/slash: dispatcher returned error"
+        );
+        // Still 200 — Slack expects the slash endpoint to return 200
+        // even when the underlying handler fails; the user sees the
+        // outbound chat reply if the dispatcher posted one.
+    }
+    ok_empty_json()
 }

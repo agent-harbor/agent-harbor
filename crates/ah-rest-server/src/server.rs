@@ -854,6 +854,16 @@ impl Server {
                 "/chat/slack/invite-dm",
                 post(handlers::slack_oauth::invite_dm),
             )
+            // Slack-Chat M3: slash-command webhook endpoint.  Slack
+            // POSTs form-encoded payloads here when a user runs one
+            // of the app manifest's registered commands
+            // (`/agent-harbor`, `/ask`, `/work`, `/status`,
+            // `/connect`).  Signature-verified against the install
+            // matched by `team_id`.
+            .route(
+                "/chat/slack/slash-commands",
+                post(handlers::chat_webhook::handle_slack_slash_command),
+            )
             // Network-agnostic chat deep-link onboarding (M6, renamed
             // from M2's `/telegram/*` routes).
             .route(
