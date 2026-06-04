@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Land IP-M0 scope freeze; open IP-M1 (CLI surface extension) against the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M0
+  :current_milestone: IP-M1
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -115,7 +115,7 @@
 
 ** IP-M0: Scope freeze + decision record
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
@@ -123,7 +123,7 @@
    records for every open question above. This milestone is docs-only.
 
 *** Deliverables
-    - [ ] =specs/Public/Iterative-Planning-Decisions.md= ruling on
+    - [X] =specs/Public/Iterative-Planning-Decisions.md= ruling on
       each open decision in the Introduction: (a) execution-mode
       placement (recommend extending =taskExecutor= with =mode=);
       (b) discovery-refinement (v1 single pass);
@@ -135,12 +135,12 @@
       driver/= TypeScript, =crates/loop-driver-poc/= out of scope);
       (g) =taskExecutor.mode= shape (new top-level field, valid
       only when =engine = "agent-harbor"=)
-    - [ ] =specs/Public/Iterative-Planning-Risks.md= enumerating
+    - [X] =specs/Public/Iterative-Planning-Risks.md= enumerating
       the risks the implementation must address: reviewer
       hallucination, planner overconfidence, loop non-termination,
       iteration-log race conditions, sub-agent dispatch failure
       handling
-    - [ ] Cross-reference the Loop-Driver and REST API specs:
+    - [X] Cross-reference the Loop-Driver and REST API specs:
       a one-paragraph addition to each pointing at the new
       =iterativePlanning= property bundle and where it is
       processed
@@ -149,7 +149,7 @@
     - test_name: verify_iterative_planning_decisions_doc_present
       description: Scope, risk, and decision docs exist and
         cross-reference this milestone file
-      status: pending
+      status: passed
 
 ** IP-M1: CLI flag surface extension
    :PROPERTIES:

@@ -364,6 +364,7 @@ Notes:
     - `"auto"` (default): Try Electron first, fall back to system `node`
     - `"electron"`: Use bundled Electron binary
     - Path string: Use specific Node.js binary
+  - `mode` (optional, valid only when `engine = "agent-harbor"`): Selects between loop-driver execution flavours. The iterative-planning campaign (see [`../Iterative-Planning.milestones.org`](../Iterative-Planning.milestones.org) and the user-facing spec [`../Iterative-Planning.md`](../Iterative-Planning.md)) adds the value `"iterative-planning"`. When set, the request must also carry a `taskExecutor.iterativePlanning` property bundle describing the output path, iteration mode, and prompt-template paths; the full schema for that bundle lands in IP-M5 and is documented inline in [`../Iterative-Planning.md`](../Iterative-Planning.md) under "Properties surfaced to the backend". Setting `mode` with any other `engine` value is rejected with HTTP 400. Existing requests that omit `mode` continue to behave as before.
 
 Response `201 Created`:
 
