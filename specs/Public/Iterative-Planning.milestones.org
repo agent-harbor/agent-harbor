@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M4 (/plan workflow resolver) on the iterative-planning branch.
+  :next_steps: Open IP-M5 (REST iterativePlanning bundle) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M4
+  :current_milestone: IP-M5
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -316,7 +316,7 @@
 
 ** IP-M4: =/plan= workflow command resolution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M0
    :END:
 
@@ -332,20 +332,20 @@
    uses (the goal block following the directive line).
 
 *** Deliverables
-    - [ ] Resolver extension: when =/plan= appears, capture the
+    - [X] Resolver extension: when =/plan= appears, capture the
       block following it until the next workflow command or end
       of description
-    - [ ] Option parsing on the directive line: =iteration=,
+    - [X] Option parsing on the directive line: =iteration=,
       =output=, =max-iterations=, etc.
-    - [ ] Placeholder substitution: load
+    - [X] Placeholder substitution: load
       =ah-lib/workflows/iterative-planning/outer-agent.md=,
       substitute =GOAL=, =OUTPUT_PATH=, =ITERATION_MODE=,
       =MAX_ITERATIONS=, =REPO_ROOT=, =MILESTONES_SPEC_PATH=,
       =RELATED_SPECS= from the captured block + options
-    - [ ] Set the =taskExecutor.mode = "iterative-planning"=
+    - [X] Set the =taskExecutor.mode = "iterative-planning"=
       property on the resulting REST request (IP-M5
       delivers the backend handler)
-    - [ ] Pass the =iterativePlanning= property bundle per the
+    - [X] Pass the =iterativePlanning= property bundle per the
       shape in =Iterative-Planning.md=
 
 *** Verification
@@ -353,20 +353,20 @@
       description: A task description containing =/plan=
         followed by a goal paragraph and then another workflow
         command captures only the paragraph as the goal
-      status: pending
+      status: passed
     - test_name: test_workflow_resolver_parses_options
       description: =/plan iteration=3 output=specs/Public/X.milestones.org=
         produces an options map with both keys
-      status: pending
+      status: passed
     - test_name: test_workflow_resolver_substitutes_placeholders
       description: The resolved prompt contains the captured
         goal in place of ={{GOAL}}= and the options-derived
         values in their respective placeholders
-      status: pending
+      status: passed
     - test_name: test_workflow_resolver_sets_executor_mode
       description: The resulting REST request body has
         =taskExecutor.mode = "iterative-planning"=
-      status: pending
+      status: passed
 
 ** IP-M5: REST API =iterativePlanning= property bundle
    :PROPERTIES:
