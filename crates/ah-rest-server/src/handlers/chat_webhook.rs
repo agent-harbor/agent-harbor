@@ -204,6 +204,15 @@ async fn handle_slack(
             .into_response();
     }
 
+    // Step 5b: block_actions — Slack's interactive-component callback.
+    // The M2 DM-button flow posts a "Connect" button carrying a start-
+    // token JWT in `value`; clicking it delivers a `block_actions`
+    // payload here.  We consume the JWT via the seen-set and write a
+    // `chat_user_bindings` row.  Replay is caught at the JTI level.
+    if envelope.get("type").and_then(|v| v.as_str()) == Some("block_actions") {
+        return handle_slack_block_actions(state, install, envelope).await;
+    }
+
     // Step 6: event_callback — parse and dispatch (or 202 when no
     // dispatcher is wired).
     let parsed = match slack_events::parse_inbound(&envelope) {
@@ -252,6 +261,108 @@ async fn dispatch_slack(
     client: Arc<dyn SlackApiClient>,
 ) -> anyhow::Result<()> {
     dispatcher.dispatch(install, event, client).await
+}
+
+/// Slack-Chat M2: handle a `block_actions` payload delivered to the
+/// Slack webhook.  M2 only recognizes one action_id —
+/// `ah_connect_bind`, the DM-button binding flow's button.  Other
+/// action_ids land here unmatched and are acknowledged with 200 so
+/// Slack does not retry.  The `value` field carries a start-token JWT
+/// that the server consumes via [`StartTokenSigner::consume`]; a second
+/// click delivers the same JWT and gets rejected at the JTI level.
+async fn handle_slack_block_actions(
+    state: AppState,
+    install: ChatOrgInstall,
+    envelope: serde_json::Value,
+) -> Response {
+    let actions = envelope.get("actions").and_then(|v| v.as_array());
+    let Some(actions) = actions else {
+        return ok_empty_json();
+    };
+
+    let user_id = envelope
+        .get("user")
+        .and_then(|u| u.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    for action in actions {
+        let Some(action_id) = action.get("action_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if action_id != "ah_connect_bind" {
+            continue;
+        }
+        let Some(token) = action.get("value").and_then(|v| v.as_str()) else {
+            tracing::warn!(
+                install_id = install.id,
+                "chat_webhook/slack: ah_connect_bind without value"
+            );
+            continue;
+        };
+        let claims = match state.start_token_signer.consume(
+            token,
+            ah_bot_manager::CHAT_USER_BIND_SCOPE,
+            state.start_token_seen.as_ref(),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(
+                    install_id = install.id,
+                    error = ?err,
+                    "chat_webhook/slack: ah_connect_bind token consume failed"
+                );
+                continue;
+            }
+        };
+        if claims.network != "slack" {
+            tracing::warn!(
+                install_id = install.id,
+                "chat_webhook/slack: token network mismatch ({})",
+                claims.network
+            );
+            continue;
+        }
+
+        // Resolve the IM channel via conversations.open so the binding
+        // row records a useful platform_chat_id.  Falls back to a
+        // synthesized id if the call fails — the binding is still
+        // useful for the dispatcher's user → tenant lookup.
+        let client = resolve_slack_client(&state, &install);
+        let org = crate::slack_inbound::install_to_org(&install);
+        let im_channel_id = client
+            .conversations_open(&org, &user_id)
+            .await
+            .unwrap_or_else(|_| format!("D_PLACEHOLDER_{user_id}"));
+
+        if let Err(err) = state
+            .chat_bindings
+            .upsert(
+                "slack",
+                &user_id,
+                &im_channel_id,
+                &claims.tenant_id,
+                &claims.ah_user_id,
+            )
+            .await
+        {
+            tracing::warn!(
+                install_id = install.id,
+                error = %err,
+                "chat_webhook/slack: chat_bindings.upsert failed"
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+        }
+        tracing::info!(
+            install_id = install.id,
+            slack_user_id = %user_id,
+            ah_user_id = %claims.ah_user_id,
+            tenant_id = %claims.tenant_id,
+            "chat_webhook/slack: ah_connect_bind binding created"
+        );
+    }
+    ok_empty_json()
 }
 
 fn resolve_slack_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn SlackApiClient> {

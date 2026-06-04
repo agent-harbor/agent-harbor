@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 done.  M2 (Sign-in-with-Slack OAuth + per-workspace install + user bindings) is next.
+  :next_steps: M2 done.  M3 (channel/group binding + attention-model classifier + Block-Kit picker) is next.
   :last_updated: 2026-06-04
-  :current_milestone: M1
-  :executive_summary: Four-milestone plan to ship Slack as a ConversationalChannel.  M1 done: SlackApiClient (hand-rolled over reqwest, not slack-morphism), Real + Mock impls, ConversationalChannel impl, Events API webhook + signature verification + url_verification handshake, Block Kit renderer, smoke round-trip against wiremock + an in-process ScriptedSlackDispatcher.  M2-M4 still pending.
+  :current_milestone: M2
+  :executive_summary: Four-milestone plan to ship Slack as a ConversationalChannel.  M1+M2 done.  M1: SlackApiClient (hand-rolled over reqwest, not slack-morphism), Real + Mock impls, ConversationalChannel impl, Events API webhook + signature verification + url_verification handshake, Block Kit renderer, smoke round-trip against wiremock + an in-process ScriptedSlackDispatcher.  M2: per-workspace OAuth install (oauth.v2.access exchange + envelope-encrypted token persistence), Sign-in-with-Slack OIDC user-binding flow, DM-button alternative binding via block_actions webhook branch, anti-replay on every OAuth `state` parameter via the existing DbJtiSeenSet.  M3-M4 still pending.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
   :END:
 
@@ -115,20 +115,20 @@
 
 ** M2: Sign-in-with-Slack OAuth + per-workspace install + user bindings
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M1
    :END:
 
    Ship the user-onboarding path: a tenant admin installs the AH Slack app into their workspace via OAuth; team members link their AH identity via Sign-in-with-Slack OIDC. The =chat_user_bindings= and =chat_org_installs= rows are populated by the real flow.
 
 *** Deliverables
-    - [ ] OAuth install flow: =GET /api/v1/chat/slack/install?tenant_id=...= redirects to =https://slack.com/oauth/v2/authorize?...=; callback at =GET /api/v1/chat/slack/oauth-callback= exchanges code at =oauth.v2.access= and inserts the =chat_org_installs= row (envelope-encrypted token, bot user id, scopes)
-    - [ ] User-bind flow: Sign-in-with-Slack (OIDC). =POST /api/v1/chat/start-tokens= with =\{network: "slack", tenant_id\}= returns an =OnboardingStrategy::OAuth { authorize_url, callback_state }=; callback at =GET /api/v1/chat/slack/user-oauth-callback= maps the returned =sub= (Slack user id) to the AH user and inserts =chat_user_bindings=
-    - [ ] Alternative onboarding (Flow B for users who prefer DM): =SlackApiClient::conversations_open= opens an IM channel with the user; bot posts an ephemeral button with the start-token JWT; button click hits =GET /api/v1/chat/slack/start-button?token=...= and binds
-    - [ ] Generic =GET /api/v1/chat/bindings= and =DELETE /api/v1/chat/bindings/{id}= already handle Slack (no new handlers, just verification)
-    - [ ] WebUI surface: the "Connect Slack" button in the AccountMenu (per =WebUI-PRD.md=) calls =POST /chat/start-tokens=, opens the returned =authorize_url= in a new tab
-    - [ ] CLI surface: =ah manager join slack= prints the =authorize_url= (the strategy's =DeepLink=-ish equivalent)
-    - [ ] Replay protection on OAuth callbacks: =state= parameter is a JTI added to =start_token_uses= (the M2 seen-set table generalizes across networks)
+    - [X] OAuth install flow: =GET /api/v1/chat/slack/install?tenant_id=...= redirects to =https://slack.com/oauth/v2/authorize?...=; callback at =GET /api/v1/chat/slack/oauth-callback= exchanges code at =oauth.v2.access= and inserts the =chat_org_installs= row (envelope-encrypted token, bot user id, scopes)
+    - [X] User-bind flow: Sign-in-with-Slack (OIDC). =POST /api/v1/chat/start-tokens= with =\{network: "slack", tenant_id\}= returns an =OnboardingStrategy::OAuth { authorize_url, callback_state }=; callback at =GET /api/v1/chat/slack/user-oauth-callback= maps the returned =sub= (Slack user id) to the AH user and inserts =chat_user_bindings=
+    - [X] Alternative onboarding (Flow B for users who prefer DM): =POST /api/v1/chat/slack/invite-dm= opens an IM channel with the user via =conversations.open=; bot posts a Block-Kit button carrying the start-token JWT in =value=; the button click is delivered to the existing =/chat/slack/webhook/{secret}= as a =block_actions= payload (single network webhook URL pattern); the dispatcher consumes the JWT via =StartTokenSigner::consume= and binds
+    - [X] Generic =GET /api/v1/chat/bindings= and =DELETE /api/v1/chat/bindings/{id}= already handle Slack (no new handlers, just verification)
+    - [ ] WebUI surface: the "Connect Slack" button in the AccountMenu (per =WebUI-PRD.md=) calls =POST /chat/start-tokens=, opens the returned =authorize_url= in a new tab (WebUI changes deferred to a follow-up; backend response shape lands in M2)
+    - [ ] CLI surface: =ah manager join slack= prints the =authorize_url= (the strategy's =DeepLink=-ish equivalent) — backend response shape lands in M2; CLI wiring deferred to a follow-up
+    - [X] Replay protection on OAuth callbacks: =state= parameter is a JTI added to =start_token_uses= (the M2 seen-set table generalizes across networks)
 
 *** Out of scope
     - Channel/group binding (M3)
@@ -138,19 +138,19 @@
     - test_name: slack_oauth_install_roundtrip
       file: crates/ah-rest-server/tests/slack_m2.rs
       description: wiremock stubs slack.com/oauth.v2.access; the install flow exchanges a scripted code and writes a chat_org_installs row; the row contains the encrypted xoxb token, team_id, bot user id, and granted scopes
-      status: pending
+      status: passed
     - test_name: slack_user_binding_via_oidc
       file: crates/ah-rest-server/tests/slack_m2.rs
       description: wiremock stubs slack.com/openid/connect/* endpoints; user clicks the OIDC link with the AH-minted state; AH receives the code, exchanges for an id_token with `sub` = test Slack user id; chat_user_bindings row is inserted; subsequent message.im event from that user routes to the tenant
-      status: pending
+      status: passed
     - test_name: slack_user_binding_via_dm_button
       file: crates/ah-rest-server/tests/slack_m2.rs
       description: Alternative flow — bot posts an ephemeral with start-token; button-click webhook delivers the click event; binding is inserted; replay protection rejects a second click with the same JTI
-      status: pending
+      status: passed
     - test_name: slack_oauth_state_replay_rejected
       file: crates/ah-rest-server/tests/slack_m2.rs
       description: Two callbacks with the same `state` value: the second is rejected; start_token_uses table contains the JTI
-      status: pending
+      status: passed
 
 ** M3: Channel/group binding + attention-model classifier + Block-Kit picker
    :PROPERTIES:

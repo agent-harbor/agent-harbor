@@ -982,13 +982,15 @@ async fn chat_start_token_round_trip() {
         "open_chat_url must not carry a query string; got {open_chat_url}"
     );
 
-    // (2) Unsupported networks return 400.
+    // (2) Unsupported networks return 400.  Slack-Chat M2 added
+    // "slack" support; use a not-yet-supported network for this
+    // assertion.
     let resp = client
         .post(format!("http://{addr}/api/v1/chat/start-tokens"))
-        .json(&serde_json::json!({ "network": "slack" }))
+        .json(&serde_json::json!({ "network": "discord" }))
         .send()
         .await
-        .expect("POST start-tokens slack");
+        .expect("POST start-tokens discord");
     assert_eq!(
         resp.status().as_u16(),
         400,

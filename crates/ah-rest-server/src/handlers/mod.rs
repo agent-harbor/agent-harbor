@@ -37,6 +37,7 @@ pub mod repositories;
 pub mod sdk;
 pub mod semantic_search;
 pub mod sessions;
+pub mod slack_oauth;
 pub mod snapshots;
 pub mod starting_points;
 pub mod tasks;

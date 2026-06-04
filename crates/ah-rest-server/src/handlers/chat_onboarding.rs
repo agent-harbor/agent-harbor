@@ -37,14 +37,16 @@ use std::collections::HashMap;
 
 /// Networks the M6 onboarding flow accepts.  Cleanly enumerated so the
 /// handler returns a deterministic 400 for unknown values rather than
-/// minting a token that can never be used.
-const SUPPORTED_NETWORKS: &[&str] = &["telegram"];
+/// minting a token that can never be used.  Slack-Chat M2 added
+/// `"slack"`: the response shape is the same envelope but with an
+/// `authorize_url` (OIDC) instead of a `deep_link` (Telegram-style).
+const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack"];
 
 /// Request body for `POST /api/v1/chat/start-tokens`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateStartTokenRequest {
     /// Network this token is bound to (`"telegram"`, `"slack"`, ...).
-    /// M6 only accepts `"telegram"`.
+    /// Slack-Chat M2 adds `"slack"` support.
     pub network: String,
     /// Optional override for the token TTL in seconds.  Capped server-
     /// side at 1 hour to limit replay window.
@@ -60,20 +62,45 @@ pub struct CreateStartTokenRequest {
     /// requested `network`.
     #[serde(default)]
     pub channel_id: Option<String>,
+    /// Slack-Chat M2: optional tenant override for the OIDC user-bind
+    /// flow.  When the caller is a multi-tenant admin minting a token
+    /// for another tenant, the `tenant_id` claim baked into the JWT
+    /// uses this value rather than the caller's TenantContext.
+    /// Telegram path ignores this field.
+    #[serde(default)]
+    pub tenant_id: Option<String>,
 }
 
 /// Response from `POST /api/v1/chat/start-tokens`.
+///
+/// Network-specific fields are mutually exclusive: Telegram uses
+/// `deep_link` + `open_chat_url`; Slack uses `authorize_url` +
+/// `callback_state`.  Both networks return `token` and `expires_at`.
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateStartTokenResponse {
     /// The raw JWT.
     pub token: String,
     /// Pre-rendered deep-link URL ready for the web UI to display.
-    /// Network-specific: Telegram is `t.me/<bot>?start=<token>`.
-    pub deep_link: String,
+    /// Telegram-specific: `t.me/<bot>?start=<token>`.  `None` for
+    /// OAuth networks (Slack).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deep_link: Option<String>,
     /// URL that opens an existing private chat with the bot for the
     /// authenticated user.  Used by the WebUI's "Open chat" affordance
-    /// post-binding.  Network-specific: Telegram is `t.me/<bot>`.
-    pub open_chat_url: String,
+    /// post-binding.  Telegram-specific.  `None` for OAuth networks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_chat_url: Option<String>,
+    /// OAuth `authorize_url` the WebUI opens in a new tab.  Set for
+    /// `network = "slack"` (Sign-in-with-Slack OIDC); `None` for
+    /// deep-link networks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+    /// The `state` parameter Slack will round-trip back to the OAuth
+    /// callback.  Identical to the JWT for the Slack path so the
+    /// callback can verify it via `StartTokenSigner::consume`.  `None`
+    /// for deep-link networks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_state: Option<String>,
     /// Unix-seconds expiry.
     pub expires_at: i64,
 }
@@ -87,14 +114,20 @@ pub async fn create_start_token(
     Extension(tenant): Extension<TenantContext>,
     Json(req): Json<CreateStartTokenRequest>,
 ) -> Result<Json<CreateStartTokenResponse>, ServerError> {
-    // Validate the network.  M6 only ships Telegram; future networks
-    // arrive as separate ConversationalChannel implementations and get
-    // added to SUPPORTED_NETWORKS at the same time.
+    // Validate the network.  Telegram-Chat M6 originally only shipped
+    // Telegram; Slack-Chat M2 added Slack support with a different
+    // response shape (OAuth authorize_url vs deep_link).
     if !SUPPORTED_NETWORKS.contains(&req.network.as_str()) {
         return Err(ServerError::BadRequest(format!(
             "unsupported chat network '{}'; supported: {:?}",
             req.network, SUPPORTED_NETWORKS
         )));
+    }
+
+    // Slack-Chat M2: Slack uses a separate code path that mints an
+    // OIDC-style `authorize_url` instead of a `t.me` deep-link.
+    if req.network == "slack" {
+        return create_slack_start_token(&state, &tenant, &req).await;
     }
 
     // M5: when `channel_id` is set, mint a branded-bot-scoped start
@@ -176,8 +209,70 @@ pub async fn create_start_token(
 
     Ok(Json(CreateStartTokenResponse {
         token,
-        deep_link,
-        open_chat_url,
+        deep_link: Some(deep_link),
+        open_chat_url: Some(open_chat_url),
+        authorize_url: None,
+        callback_state: None,
+        expires_at: claims.exp,
+    }))
+}
+
+/// Slack-Chat M2: mint a Sign-in-with-Slack start token and return the
+/// OIDC authorize URL.  The `state` parameter Slack will round-trip is
+/// the JWT itself, so the OAuth callback handler can consume it via
+/// [`StartTokenSigner::consume`].
+async fn create_slack_start_token(
+    state: &AppState,
+    tenant: &TenantContext,
+    req: &CreateStartTokenRequest,
+) -> Result<Json<CreateStartTokenResponse>, ServerError> {
+    let client_id =
+        state.config.slack_client_id.clone().ok_or_else(|| {
+            ServerError::NotImplemented("slack_client_id not configured".to_string())
+        })?;
+
+    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let target_tenant_id =
+        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+
+    let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
+    let now = chrono::Utc::now().timestamp();
+    let claims = StartTokenClaims {
+        network: "slack".to_string(),
+        tenant_id: target_tenant_id,
+        ah_user_id,
+        scope: CHAT_USER_BIND_SCOPE.to_string(),
+        exp: now + ttl,
+        iat: now,
+        jti: ah_bot_manager::fresh_jti(),
+        bot_channel_id: None,
+        workspace_id: None,
+    };
+    let token = state
+        .start_token_signer
+        .sign(&claims)
+        .map_err(|e| ServerError::Internal(format!("start-token sign failed: {e}")))?;
+
+    // Build the Sign-in-with-Slack authorize URL.  Scopes are the user-
+    // level OIDC subset; the workspace-level OAuth flow uses
+    // `/api/v1/chat/slack/install` instead.
+    let scope = "openid email profile";
+    let redirect_uri = state.config.slack_user_oauth_redirect_uri.clone();
+    let authorize_url = format!(
+        "{base}/openid/connect/authorize?response_type=code&scope={scope}&client_id={cid}&state={st}&redirect_uri={rdr}",
+        base = state.config.slack_oauth_base_url.trim_end_matches('/'),
+        scope = urlencoding::encode(scope),
+        cid = urlencoding::encode(&client_id),
+        st = urlencoding::encode(&token),
+        rdr = urlencoding::encode(&redirect_uri),
+    );
+
+    Ok(Json(CreateStartTokenResponse {
+        token: token.clone(),
+        deep_link: None,
+        open_chat_url: None,
+        authorize_url: Some(authorize_url),
+        callback_state: Some(token),
         expires_at: claims.exp,
     }))
 }

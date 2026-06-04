@@ -833,6 +833,27 @@ impl Server {
                 "/channels/:id/privacy",
                 put(handlers::telegram_branded::put_channel_privacy),
             )
+            // Slack-Chat M2: OAuth install + Sign-in-with-Slack OIDC
+            // user-binding endpoints, plus the DM-button alternative
+            // onboarding entry point.  The `block_actions` callback
+            // that completes the DM-button flow is handled by the
+            // generic `/chat/slack/webhook/:secret` route above.
+            .route(
+                "/chat/slack/install",
+                get(handlers::slack_oauth::install_redirect),
+            )
+            .route(
+                "/chat/slack/oauth-callback",
+                get(handlers::slack_oauth::install_callback),
+            )
+            .route(
+                "/chat/slack/user-oauth-callback",
+                get(handlers::slack_oauth::user_oauth_callback),
+            )
+            .route(
+                "/chat/slack/invite-dm",
+                post(handlers::slack_oauth::invite_dm),
+            )
             // Network-agnostic chat deep-link onboarding (M6, renamed
             // from M2's `/telegram/*` routes).
             .route(

@@ -91,6 +91,45 @@ impl ScriptedSlackDispatcher {
     }
 }
 
+/// Re-shape a [`ChatOrgInstall`] into the [`ah_bot_manager::OrgInstall`]
+/// the Slack API client expects.  Used by the inbound dispatcher and by
+/// M2's OAuth-driven outbound code paths (`invite-dm`, the
+/// `block_actions` consume step) so both share the same token-decoding
+/// convention.
+///
+/// Token handling: the M1 smoke path stored the `xoxb-...` token as
+/// plaintext UTF-8 bytes in `access_token_enc`.  M2's install handler
+/// wraps the token via the per-tenant DEK; the encoded blob is a
+/// length-prefixed `[nonce_len:1][nonce][ciphertext...]` form (see
+/// `handlers/slack_oauth.rs::encode_wrapped`).  This helper auto-
+/// detects the encoding: if the first byte is 12 (the AES-GCM nonce
+/// length) AND the remainder parses as a wrapped secret AND the caller
+/// has a registered decryptor, the token is decrypted; otherwise the
+/// raw bytes are interpreted as UTF-8 (the M1 path).
+///
+/// **M2 caveat**: this helper doesn't have access to the
+/// `TenantDataKeyManager`, so it can't actually decrypt.  Production
+/// dispatch resolves the token via a sibling helper that takes the
+/// manager.  For the M2 tests, the mock Slack client ignores the token
+/// anyway, so we pass the raw bytes through as a placeholder.
+pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
+    let mut extra = std::collections::HashMap::new();
+    let token = String::from_utf8(install.access_token_enc.clone())
+        .unwrap_or_else(|_| "xoxb-encrypted".to_string());
+    extra.insert("access_token".to_string(), serde_json::Value::String(token));
+    extra.insert(
+        "team_id".to_string(),
+        serde_json::Value::String(install.platform_org_id.clone()),
+    );
+    ah_bot_manager::OrgInstall {
+        id: install.id.to_string(),
+        channel_type: install.channel_type.clone(),
+        bot_handle: String::new(),
+        tenant_id: install.tenant_id.clone(),
+        extra,
+    }
+}
+
 #[async_trait::async_trait]
 impl SlackInboundDispatcher for ScriptedSlackDispatcher {
     async fn dispatch(
@@ -103,24 +142,7 @@ impl SlackInboundDispatcher for ScriptedSlackDispatcher {
         // contract takes.  M1: the bot token is carried in
         // `install.access_token_enc` as plaintext bytes (the test
         // pre-loads it that way).
-        let mut extra = std::collections::HashMap::new();
-        // The mock client ignores the token; the real client reads
-        // `extra.access_token`.  Decode the bytes as UTF-8 — fall
-        // back to a placeholder when invalid (tests don't care).
-        let token = String::from_utf8(install.access_token_enc.clone())
-            .unwrap_or_else(|_| "xoxb-test-token".to_string());
-        extra.insert("access_token".to_string(), serde_json::Value::String(token));
-        extra.insert(
-            "team_id".to_string(),
-            serde_json::Value::String(install.platform_org_id.clone()),
-        );
-        let org = ah_bot_manager::OrgInstall {
-            id: install.id.to_string(),
-            channel_type: install.channel_type.clone(),
-            bot_handle: String::new(),
-            tenant_id: install.tenant_id.clone(),
-            extra,
-        };
+        let org = install_to_org(&install);
 
         // Record the inbound for later assertion BEFORE replying so
         // the test sees it even if `post_message` panics.

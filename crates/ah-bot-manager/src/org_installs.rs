@@ -187,6 +187,31 @@ impl ChatOrgInstallStore {
         Ok(row.map(row_to_install))
     }
 
+    /// List every active install for `tenant_id` matching `channel_type`.
+    /// Used by M2's `invite-dm` handler to resolve the workspace token
+    /// when a tenant admin wants to message a Slack user.
+    pub async fn list_active_for_tenant(
+        &self,
+        channel_type: &str,
+        tenant_id: &str,
+    ) -> Result<Vec<ChatOrgInstall>, ChatOrgInstallError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
+                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   installed_at, revoked_at, install_metadata
+            FROM chat_org_installs
+            WHERE channel_type = ? AND tenant_id = ? AND revoked_at IS NULL
+            ORDER BY installed_at DESC
+            "#,
+        )
+        .bind(channel_type)
+        .bind(tenant_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        Ok(rows.into_iter().map(row_to_install).collect())
+    }
+
     /// Look up an install by its per-install routing secret carried in
     /// `install_metadata.webhook_secret`.  Scans the table and parses
     /// each row's metadata.  Suitable for M1 — the row count is small

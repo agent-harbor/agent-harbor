@@ -208,6 +208,44 @@ pub struct ServerConfig {
     /// telegram row.  The platform-bot row (purpose = "platform") does
     /// not count against the cap.
     pub max_branded_bots_per_tenant: u32,
+
+    /// Slack-Chat M2: OAuth2 client id used for the AH Slack app's
+    /// `Add to Slack` flow and Sign-in-with-Slack OIDC.  `None` disables
+    /// the install / user-binding handlers (they return 503).  Production
+    /// reads this from a TOML config or env var; tests inject directly.
+    pub slack_client_id: Option<String>,
+
+    /// Slack-Chat M2: OAuth2 client secret paired with
+    /// [`Self::slack_client_id`].  Stored in plaintext at the
+    /// configuration layer (production reads it from an env var or a
+    /// permission-restricted file path); never written to the DB.
+    pub slack_client_secret: Option<String>,
+
+    /// Slack-Chat M2: per-app signing secret used to seed the per-install
+    /// `signing_secret` baked into the install row's metadata.  Slack
+    /// signs every inbound Events / Interactivity request with this
+    /// secret, so it's also what the webhook handler verifies against.
+    pub slack_signing_secret: Option<String>,
+
+    /// Slack-Chat M2: base URL for the Slack OAuth and Web API endpoints.
+    /// Defaults to `https://slack.com`; tests point this at a wiremock
+    /// server so the OAuth `code` exchange and OIDC token exchange land
+    /// on a fixture rather than the real Slack.
+    pub slack_oauth_base_url: String,
+
+    /// Slack-Chat M2: redirect URI Slack invokes after a successful
+    /// OAuth install.  Slack matches this against the app's configured
+    /// redirect list; tests can leave the default unchanged because the
+    /// wiremock-driven exchange never actually fetches the URL.
+    pub slack_oauth_redirect_uri: String,
+
+    /// Slack-Chat M2: redirect URI Slack invokes for the Sign-in-with-
+    /// Slack OIDC user-bind flow.  Separate from
+    /// [`Self::slack_oauth_redirect_uri`] because the two flows use
+    /// different OAuth endpoints (`oauth.v2.access` vs
+    /// `openid.connect.token`) and Slack maintains them as distinct
+    /// redirect URIs on the app config.
+    pub slack_user_oauth_redirect_uri: String,
 }
 
 impl ServerConfig {
@@ -319,6 +357,14 @@ impl Default for ServerConfig {
             platform_bot_token_source: None,
             public_base_url: None,
             max_branded_bots_per_tenant: DEFAULT_MAX_BRANDED_BOTS_PER_TENANT,
+            slack_client_id: None,
+            slack_client_secret: None,
+            slack_signing_secret: None,
+            slack_oauth_base_url: "https://slack.com".to_string(),
+            slack_oauth_redirect_uri: "https://example.test/api/v1/chat/slack/oauth-callback"
+                .to_string(),
+            slack_user_oauth_redirect_uri:
+                "https://example.test/api/v1/chat/slack/user-oauth-callback".to_string(),
         }
     }
 }
