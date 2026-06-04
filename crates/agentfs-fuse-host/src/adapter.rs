@@ -2153,6 +2153,33 @@ impl AgentFsFuse {
                 let response = Response::snapshot_list(snapshot_infos);
                 Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
             }
+            Request::SnapshotInfo((_, info_req)) => {
+                let id_str = String::from_utf8_lossy(&info_req.id);
+                let snapshot_id = match id_str.parse::<agentfs_core::types::SnapshotId>() {
+                    Ok(id) => id,
+                    Err(_) => {
+                        let response =
+                            Response::error("invalid snapshot id".into(), Some(EINVAL as u32));
+                        return Ok(Self::frame_response_bytes(response.as_ssz_bytes()));
+                    }
+                };
+                match self.core.snapshot_info(snapshot_id) {
+                    Ok(info) => {
+                        let response =
+                            Response::snapshot_info(info.used_bytes, info.referenced_bytes);
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                    Err(e) => {
+                        let errno = match e {
+                            FsError::NotFound => ENOENT,
+                            FsError::InvalidArgument => EINVAL,
+                            _ => EIO,
+                        };
+                        let response = Response::error(format!("{:?}", e), Some(errno as u32));
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                }
+            }
             Request::BranchCreate((_, req)) => {
                 let from_str = String::from_utf8_lossy(&req.from).to_string();
                 let name_str = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
