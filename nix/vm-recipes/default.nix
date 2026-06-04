@@ -393,6 +393,28 @@
         ahFollowerdPath = "${config.legacyPackages.ah-followerd}/bin/ah-followerd";
       };
 
+      # ==========================================================================
+      # AH test-suite guest (M34, Path C)
+      # ==========================================================================
+      #
+      # AH-specific NixOS-ish guest pre-loaded with the agent-harbor test
+      # toolchain: Rust + Nim + just + pixi + mutagen + cargo-nextest, plus
+      # AH_TEST_GUEST_* resource-cap envvars consumed by the in-VM test runner
+      # (M36 `just test-in-vm` + M37 host-starvation guard).  Used by
+      # ah-harness-vm's test-isolation mode (M35) to run heavy AH test
+      # workloads off the host without consuming host RAM / file-handles.
+      #
+      # Lives here (not in nixos-modules/vm-images) because the toolchain
+      # set + cap envvars + cloud-init `install-ah-toolchain.sh` are
+      # specific to AH conventions.  The generic image-building primitives
+      # it depends on (`makeLinuxVM`, `fetchUbuntuCloudImage`) are still
+      # imported from `nixos-modules + /vm-images` above.
+      ahTestGuestRecipe = import ./ah-test-guest {
+        inherit pkgs;
+        lib = pkgs.lib;
+      };
+      ah-test-guest = ahTestGuestRecipe.makeNixosAhTestGuest { };
+
     in
     {
       packages = {
@@ -418,6 +440,7 @@
           ubuntu-2404-vm-with-nix
           ubuntu-2404-vm-with-followerd
           virtio-win-drivers
+          ah-test-guest
           ;
       };
     };
