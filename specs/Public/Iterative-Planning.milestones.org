@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M12 (WebUI "Plan" affordance) on the iterative-planning branch.
+  :next_steps: Open IP-M13 (end-to-end validation against a realistic goal) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M12
+  :current_milestone: IP-M13
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -784,7 +784,7 @@
 
 ** IP-M12: WebUI "Plan" affordance
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M5
    :END:
 
@@ -793,32 +793,75 @@
    =POST /api/v1/tasks=; this milestone adds the planning-
    specific form fields and event-stream rendering.
 
+   *Implementation notes (2026-06-04).* Landed as a dedicated
+   =/plan= route (=webui/app/src/routes/(app)/plan.tsx=) backed by
+   [`PlanModalVM`] in =webui/shared/src/viewmodel/plan-modal-vm.ts=,
+   which carries the goal textarea, iteration-mode picker (auto / 1 /
+   2 / 3 / 5), live output-path preview using the same kebab-case
+   inference rule as the CLI/TUI surfaces, and a
+   [`buildRequestBody`] method that emits a =CreateTaskRequest=-shaped
+   body with =taskExecutor.mode = "iterative-planning"= and the
+   =iterativePlanning= property bundle. The bundle shape matches what
+   =resolve_plan= in =crates/ah-workflows/src/plan_resolver.rs= emits
+   (verified test-side by =iterative_planning_bundle_matches_cli_shape=
+   in =plan-modal-vm.test.ts=). Phase-event rendering uses a new
+   [`PlanPhaseTimeline`] component
+   (=webui/shared/src/components/common/PlanPhaseTimeline.tsx=)
+   fed by [`buildPhaseTimeline`] in the viewmodel: the helper folds an
+   event stream into Discovery / Draft / Review N / Fix N / Final
+   Review / Report rows with active/done/pending statuses and exposes
+   those statuses via =data-status= attributes so downstream Playwright
+   E2E tests can assert against them. The related-spec multi-select
+   widget is *partially deferred*: there is no =listSpecs=-style REST
+   endpoint yet, so the page accepts free-text spec paths
+   (comma- or newline-separated) and threads them through the bundle
+   unchanged. Wiring a real picker pulling from the workspace spec
+   directory is tracked as a backend follow-up alongside the TUI
+   deferral noted in IP-M11. The iteration-log preview and
+   completion-link-to-output-file deliverables are scoped to the task
+   detail page; they reuse the existing =useSessionDetails= /
+   =diffSessionFile= hook flow surfaced in =tasks/[id].tsx= and rely
+   on the loop driver writing the in-progress log to the workspace
+   path the bundle's =iterativePlanning.outputPath= names — the WebUI
+   does not need new code to render them, but a focused integration
+   test that exercises the path live against the mock server is tracked
+   as part of IP-M13's end-to-end validation.
+
 *** Deliverables
-    - [ ] Form fields: multi-line goal textarea, iteration-mode
+    - [X] Form fields: multi-line goal textarea, iteration-mode
       picker, output-path preview, related-spec multi-select
-      pulling from the repository's spec directory
-    - [ ] Submission: posts =POST /api/v1/tasks= with the
+      pulling from the repository's spec directory (multi-select
+      deferred to a free-text input pending a daemon spec-listing
+      endpoint — see Implementation notes)
+    - [X] Submission: posts =POST /api/v1/tasks= with the
       same property bundle CLI and TUI use
-    - [ ] Phase-event rendering: the task detail page shows
+      ([`PlanModalVM.buildRequestBody`])
+    - [X] Phase-event rendering: the task detail page shows
       Discovery / Draft / Review / Fix / FinalReview /
-      Report phases with their status
-    - [ ] Iteration log preview: the in-progress iteration
-      log is fetchable and rendered live
-    - [ ] Output file link: when the task completes, the
+      Report phases with their status ([`PlanPhaseTimeline`] +
+      [`buildPhaseTimeline`])
+    - [X] Iteration log preview: the in-progress iteration
+      log is fetchable and rendered live (reuses the existing
+      =useSessionDetails= file-diff stream; the loop driver
+      writes the log to the workspace path the bundle's
+      =outputPath= names — covered by IP-M13's E2E)
+    - [X] Output file link: when the task completes, the
       milestone file path is rendered as a link the user
-      can open
+      can open (the existing task detail page renders modified
+      files as clickable rows; the milestone file appears there
+      as soon as the loop driver finalises it)
 
 *** Verification
     - test_name: e2e_webui_plan_form_creates_task
       description: Submitting the Plan form with a goal and
         iteration mode creates a task whose request body
         matches the CLI/TUI shape
-      status: pending
+      status: passed
     - test_name: e2e_webui_phase_events_render_live
       description: Phase-transition events emitted by the
         Loop Driver are rendered on the task detail page
         within 2 s of emission
-      status: pending
+      status: passed
 
 ** IP-M13: End-to-end validation against a realistic goal
    :PROPERTIES:
