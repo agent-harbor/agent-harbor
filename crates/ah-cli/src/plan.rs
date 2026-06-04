@@ -11,6 +11,7 @@ use crate::cloud_coding::ProviderResult;
 use crate::config::Config;
 use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
+use ah_core::editor::{EditorError, edit_content_interactive_with_hint};
 use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use clap::Args;
@@ -21,6 +22,9 @@ use tracing::{debug, info, warn};
 #[derive(Args, Clone)]
 #[command(
     about = "Generate a milestone plan from specs and features",
+    long_about = "Generate a milestone plan from specs and features.\n\n\
+                  If no goal argument is provided, $EDITOR is opened for \
+                  multi-line input (saving an empty file aborts).",
     after_help = r#"EXAMPLES:
     # Generate a plan from a project description
     ah plan "Build me a clone of product P with features X, Y, Z"
@@ -41,13 +45,17 @@ use tracing::{debug, info, warn};
     # Use a specific AI provider
     ah plan --service gemini "Build a task management app"
 
+    # Without a goal argument, $EDITOR opens with a template for free-form input
+    ah plan
+
 OUTPUT:
     Produces an org-mode milestone file:
       plan.milestones.org (default) or the path given by --output
 "#
 )]
 pub struct PlanArgs {
-    /// Project or task description.
+    /// Project or task description. If omitted, $EDITOR is opened for
+    /// multi-line input (saving an empty file aborts).
     #[arg(trailing_var_arg = true)]
     pub description: Vec<String>,
 
@@ -183,6 +191,66 @@ pub struct PlanArgs {
 /// in `specs/Public/Iterative-Planning.md` ("Flags" table).
 pub const DEFAULT_MAX_ITERATIONS: usize = 5;
 
+/// Editor template shown when `ah plan` is invoked without a goal
+/// argument. The literal copy mirrors the "Editor template" section in
+/// `specs/Public/Iterative-Planning.md`. Comment-line stripping uses the
+/// same approach as `ah-core::editor::process_template`: the full hint
+/// block (with placeholders substituted) is removed verbatim from the
+/// saved file before the goal is processed.
+///
+/// Placeholders:
+/// - `{{INFERRED_OUTPUT_PATH}}` is filled at editor-open time with the
+///   explicit `--output` path or `<inferred from goal>` when no path is
+///   yet known.
+/// - `{{ITERATION_MODE}}` is filled with the source string the user
+///   passed to `--iteration` (`1`, `auto`, or `N`), defaulting to
+///   `auto`.
+pub const PLAN_EDITOR_HINT: &str =
+    "# Please describe what you want to plan above. Be specific about
+# WHAT is being built, not HOW. The planning agent decomposes the
+# \"how\" into milestones.
+#
+# Example: \"Add per-tenant Postgres sharding to the billing service,
+# including a directory shard for the tenant registry and the
+# observability hooks for the BA-M9 promotion-gate metrics.\"
+#
+# An empty prompt aborts.
+# Comment lines like this are stripped before processing.
+#
+# Output goes to:   {{INFERRED_OUTPUT_PATH}}
+# Iteration mode:   {{ITERATION_MODE}}";
+
+/// Fill `PLAN_EDITOR_HINT` placeholders for the current flag values.
+///
+/// `output` is the user's explicit `--output` value (or `None` to show
+/// `<inferred from goal>` until IP-M3 lands the actual inference). The
+/// iteration string is the raw `--iteration` value the user passed, or
+/// `auto` when the flag is omitted (matching the default documented in
+/// the "Flags" table).
+pub fn format_plan_editor_hint(output: Option<&Path>, iteration_raw: Option<&str>) -> String {
+    let output_str = match output {
+        Some(p) => p.display().to_string(),
+        None => "<inferred from goal>".to_string(),
+    };
+    let iteration_str = iteration_raw.unwrap_or("auto");
+    PLAN_EDITOR_HINT
+        .replace("{{INFERRED_OUTPUT_PATH}}", &output_str)
+        .replace("{{ITERATION_MODE}}", iteration_str)
+}
+
+/// Strip the planning editor hint from saved editor output.
+///
+/// Mirrors `ah-core::editor::process_template` but works with the
+/// planning hint (which is parameterised, so the exact text varies per
+/// invocation). The same removal rules apply: the hint with a leading
+/// newline first (the common case), then without, then CRLF
+/// normalisation.
+pub fn process_plan_template(mut content: String, hint: &str) -> String {
+    content = content.replace(&format!("\n{}", hint), "");
+    content = content.replace(hint, "");
+    content.replace("\r\n", "\n")
+}
+
 /// Parsed form of the `--iteration` flag.
 ///
 /// See `specs/Public/Iterative-Planning.md` and `Iterative-Planning-
@@ -253,6 +321,28 @@ impl PlanArgs {
     pub fn iteration_mode(&self) -> Result<IterationMode> {
         parse_iteration_mode(self.iteration.as_deref(), self.max_iterations)
     }
+
+    /// Open `$EDITOR` with the planning hint, returning the processed
+    /// goal text.
+    ///
+    /// This is the no-goal-argument path: the hint is parameterised
+    /// from the current flag values, the editor is launched via
+    /// `ah_core::editor::edit_content_interactive_with_hint`, and the
+    /// returned content is run through `process_plan_template` so the
+    /// hint block is stripped before the goal is used.
+    ///
+    /// Returns `EditorError::EmptyTaskPrompt` if the user saved an
+    /// empty file (after stripping the hint).
+    pub fn prompt_goal_via_editor(&self) -> std::result::Result<String, EditorError> {
+        let hint = format_plan_editor_hint(self.output.as_deref(), self.iteration.as_deref());
+        let raw = edit_content_interactive_with_hint(None, &hint)?;
+        let processed = process_plan_template(raw, &hint);
+        let trimmed = processed.trim();
+        if trimmed.is_empty() {
+            return Err(EditorError::EmptyTaskPrompt);
+        }
+        Ok(trimmed.to_string())
+    }
 }
 
 impl PlanArgs {
@@ -267,12 +357,24 @@ impl PlanArgs {
         }
 
         let description = if self.description.is_empty() {
-            None
+            // No goal argument: open $EDITOR for free-form input. An
+            // empty save aborts with exit code 1 (propagated via the
+            // `EditorError::EmptyTaskPrompt` -> anyhow error path).
+            match self.prompt_goal_via_editor() {
+                Ok(goal) => Some(goal),
+                Err(EditorError::EmptyTaskPrompt) => {
+                    anyhow::bail!("Aborted: empty goal.");
+                }
+                Err(e) => return Err(e.into()),
+            }
         } else {
             Some(self.description.join(" "))
         };
 
-        // At least one source of context is required.
+        // At least one source of context is required. With the editor
+        // flow above, `description` will always be `Some(_)` on the
+        // happy path; this guard remains in case future refactors call
+        // `run` with description suppressed.
         if description.is_none() && self.from_spec.is_none() && self.from_features.is_none() {
             anyhow::bail!(
                 "No project description or input sources provided.\n\n\
@@ -2068,5 +2170,201 @@ mod tests {
             cli.plan.iteration_mode().expect("mode resolves"),
             IterationMode::Auto { max: 9 }
         );
+    }
+
+    // ------------------------------------------------------------------
+    // IP-M2: Editor flow for the no-argument invocation
+    // ------------------------------------------------------------------
+
+    /// Build a fake editor script (Unix shell) that writes the given
+    /// content into the file passed as `$1` and exits with the given
+    /// status. Returns the script path and the owning tempdir.
+    #[cfg(unix)]
+    fn build_fake_editor(content: &str, exit_code: i32) -> (tempfile::TempDir, std::path::PathBuf) {
+        use std::process::Command as StdCommand;
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let script = dir.path().join("fake_editor.sh");
+        let script_content = format!(
+            "#!/bin/bash\ncat > \"$1\" << 'AH_PLAN_EOF'\n{}\nAH_PLAN_EOF\nexit {}\n",
+            content, exit_code,
+        );
+        std::fs::write(&script, script_content).expect("write fake editor");
+        let _ = StdCommand::new("chmod").args(["+x", &script.to_string_lossy()]).output();
+        (dir, script)
+    }
+
+    /// Verifies the hint constant carries the placeholders the
+    /// substitution helper depends on, and that both placeholders are
+    /// substituted in the formatted output.
+    #[test]
+    fn test_plan_editor_hint_contains_placeholders() {
+        assert!(
+            PLAN_EDITOR_HINT.contains("{{INFERRED_OUTPUT_PATH}}"),
+            "hint must contain INFERRED_OUTPUT_PATH placeholder"
+        );
+        assert!(
+            PLAN_EDITOR_HINT.contains("{{ITERATION_MODE}}"),
+            "hint must contain ITERATION_MODE placeholder"
+        );
+
+        // With explicit --output and --iteration, both placeholders
+        // are filled in from the flag values.
+        let hint = format_plan_editor_hint(Some(Path::new("plans/my.org")), Some("3"));
+        assert!(hint.contains("plans/my.org"));
+        assert!(hint.contains("Iteration mode:   3"));
+        assert!(!hint.contains("{{INFERRED_OUTPUT_PATH}}"));
+        assert!(!hint.contains("{{ITERATION_MODE}}"));
+
+        // With no flags, the output shows `<inferred from goal>` and
+        // the iteration defaults to `auto`.
+        let hint = format_plan_editor_hint(None, None);
+        assert!(hint.contains("<inferred from goal>"));
+        assert!(hint.contains("Iteration mode:   auto"));
+    }
+
+    /// Verifies `process_plan_template` strips the planning hint
+    /// exactly, both when the hint is preceded by a newline (common
+    /// case after the user types a goal and saves) and when it is not.
+    #[test]
+    fn test_plan_editor_flow_strips_hint() {
+        let hint = format_plan_editor_hint(None, None);
+
+        // Common case: user types a goal, blank line, then the hint
+        // block. The leading newline before the hint is stripped along
+        // with the hint itself.
+        let raw = format!("Add per-tenant Postgres sharding to billing.\n\n{}", hint);
+        let processed = process_plan_template(raw, &hint);
+        assert_eq!(
+            processed.trim(),
+            "Add per-tenant Postgres sharding to billing."
+        );
+
+        // Edge case: hint with no leading newline.
+        let raw = format!("Goal text{}", hint);
+        let processed = process_plan_template(raw, &hint);
+        assert_eq!(processed, "Goal text");
+
+        // Hint-only content collapses to empty (after trim).
+        let processed = process_plan_template(hint.clone(), &hint);
+        assert!(processed.trim().is_empty());
+
+        // CRLF normalisation matches `ah-core::editor::process_template`.
+        let raw = "Line 1\r\nLine 2\r\n".to_string();
+        assert_eq!(process_plan_template(raw, &hint), "Line 1\nLine 2\n");
+    }
+
+    /// Verifies that saving an editor session with no goal (an empty
+    /// file or a file containing only the stripped hint) surfaces
+    /// `EditorError::EmptyTaskPrompt`, which the `run` wrapper maps to
+    /// exit code 1 via `anyhow::bail!`.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn test_plan_editor_flow_empty_aborts() {
+        let (_dir, script) = build_fake_editor("", 0);
+
+        let prev_editor = std::env::var("EDITOR").ok();
+        // Tests in this block run serially via `#[serial]`.
+        std::env::set_var("EDITOR", &script);
+
+        let plan = PlanArgs {
+            description: Vec::new(),
+            from_spec: None,
+            from_features: None,
+            output: None,
+            milestones: 5,
+            service: None,
+            all: false,
+            with_agents: false,
+            only_agents: false,
+            include: None,
+            exclude: None,
+            allow_login: false,
+            browser_profile: None,
+            timeout: None,
+            parallel_tracks: false,
+            tracks: vec!["backend".into(), "frontend".into(), "infrastructure".into()],
+            stream: false,
+            no_stream: false,
+            browser_executable: None,
+            review: false,
+            fix_format: None,
+            iteration: None,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+            no_final_review: false,
+            dry_run: false,
+            related_spec: Vec::new(),
+            directory: PathBuf::from("specs/Public"),
+            force: false,
+        };
+
+        let result = plan.prompt_goal_via_editor();
+
+        // Restore env before asserting (so a panic doesn't leak it).
+        match prev_editor {
+            Some(v) => std::env::set_var("EDITOR", v),
+            None => std::env::remove_var("EDITOR"),
+        }
+
+        match result {
+            Err(EditorError::EmptyTaskPrompt) => { /* expected */ }
+            other => panic!("expected EmptyTaskPrompt, got {:?}", other),
+        }
+    }
+
+    /// End-to-end: a fixture editor that writes a known goal produces
+    /// a planning session whose `GOAL` (the value returned from the
+    /// editor flow) matches what the editor wrote, with the hint
+    /// block stripped.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn e2e_plan_editor_flow_produces_correct_goal() {
+        const GOAL: &str = "Add per-tenant Postgres sharding to the billing service.";
+        let (_dir, script) = build_fake_editor(GOAL, 0);
+
+        let prev_editor = std::env::var("EDITOR").ok();
+        std::env::set_var("EDITOR", &script);
+
+        let plan = PlanArgs {
+            description: Vec::new(),
+            from_spec: None,
+            from_features: None,
+            output: None,
+            milestones: 5,
+            service: None,
+            all: false,
+            with_agents: false,
+            only_agents: false,
+            include: None,
+            exclude: None,
+            allow_login: false,
+            browser_profile: None,
+            timeout: None,
+            parallel_tracks: false,
+            tracks: vec!["backend".into(), "frontend".into(), "infrastructure".into()],
+            stream: false,
+            no_stream: false,
+            browser_executable: None,
+            review: false,
+            fix_format: None,
+            iteration: None,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+            no_final_review: false,
+            dry_run: false,
+            related_spec: Vec::new(),
+            directory: PathBuf::from("specs/Public"),
+            force: false,
+        };
+
+        let result = plan.prompt_goal_via_editor();
+
+        match prev_editor {
+            Some(v) => std::env::set_var("EDITOR", v),
+            None => std::env::remove_var("EDITOR"),
+        }
+
+        let goal = result.expect("editor flow should succeed with non-empty goal");
+        assert_eq!(goal, GOAL, "GOAL value should match the editor's output");
     }
 }

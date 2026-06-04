@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M2 (editor flow) on the iterative-planning branch.
+  :next_steps: Open IP-M3 (output-path inference) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M2
+  :current_milestone: IP-M3
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -218,7 +218,7 @@
 
 ** IP-M2: Editor flow for the no-argument invocation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M1
    :END:
 
@@ -236,18 +236,18 @@
    iteration mode they can re-invoke with explicit flags.
 
 *** Deliverables
-    - [ ] Editor template constant in =plan.rs= mirroring
+    - [X] Editor template constant in =plan.rs= mirroring
       =EDITOR_HINT= but carrying the planning-specific copy
       from =Iterative-Planning.md=
-    - [ ] Editor invocation path: when =PlanArgs.description= is
+    - [X] Editor invocation path: when =PlanArgs.description= is
       empty, call =edit_content_interactive_with_hint= passing
       the planning hint
-    - [ ] Empty-after-stripping returns =EditorError::EmptyTaskPrompt=
+    - [X] Empty-after-stripping returns =EditorError::EmptyTaskPrompt=
       (re-use the existing error type from =ah-core::editor=)
-    - [ ] Placeholder substitution in the hint: when the output
+    - [X] Placeholder substitution in the hint: when the output
       path can be inferred from the current flags, fill it in;
       otherwise show =<inferred from goal>=
-    - [ ] Documentation: =ah plan --help= mentions the editor
+    - [X] Documentation: =ah plan --help= mentions the editor
       flow
 
 *** Verification
@@ -255,16 +255,16 @@
       description: Saving an editor session with no goal returns
         =EditorError::EmptyTaskPrompt=; the command exits with
         code 1
-      status: pending
+      status: passed
     - test_name: test_plan_editor_flow_strips_hint
       description: The processed editor output has the planning
         hint removed via =process_template=
-      status: pending
+      status: passed
     - test_name: e2e_plan_editor_flow_produces_correct_goal
       description: A fixture editor that writes a known goal and
         exits produces a planning session with that goal as
         =GOAL=
-      status: pending
+      status: passed
 
 ** IP-M3: Output-path inference
    :PROPERTIES:
