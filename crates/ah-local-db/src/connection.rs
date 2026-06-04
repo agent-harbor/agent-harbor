@@ -596,6 +596,43 @@ impl Database {
             pool_options = pool_options.idle_timeout(Duration::from_secs(idle_timeout));
         }
 
+        // SQLite per-connection PRAGMA hook.
+        //
+        // `busy_timeout` is a per-connection PRAGMA: WAL mode is sticky in
+        // the DB file header (and inherited by AnyPool from the migration
+        // pool that wrote it), but each new AnyPool connection starts with
+        // `busy_timeout = 0` — i.e. it fails immediately with SQLITE_BUSY
+        // if another connection is mid-write.  Under `just test-rust`
+        // parallel load that surfaces as flaky "database is locked"
+        // failures in tests that fire several pooled requests at the same
+        // DB in quick succession (M17 feedback PUT/GET/list/delete cycle,
+        // ide-e2e task creation, etc.).
+        //
+        // The earlier attempt to set this via URL query string
+        // (`?_busy_timeout=5000&_journal_mode=WAL`, commit 8fbc74d0d) was
+        // rejected by `AnyConnectOptions::from_str`'s strict allowlist —
+        // sqlx::any does not forward SQLite-specific query params to
+        // `SqliteConnectOptions` — and had to be reverted (745dbf6aa).
+        // The correct mechanism, called out in that revert as a follow-
+        // up, is the `after_connect` hook on the pool: it runs once on
+        // every new connection and is the canonical sqlx escape hatch
+        // for per-connection PRAGMAs that the URL parser does not
+        // understand.  We issue `PRAGMA busy_timeout` as a raw SQL
+        // statement via the `AnyConnection` since the SQLite driver
+        // accepts it on its `Executor` impl just like any other
+        // statement.  Postgres connections take the same path but the
+        // statement is a no-op there because they never reach the
+        // SQLite branch.
+        if backend == DatabaseBackend::Sqlite {
+            use sqlx::Executor;
+            pool_options = pool_options.after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    conn.execute("PRAGMA busy_timeout = 5000").await?;
+                    Ok(())
+                })
+            });
+        }
+
         // Create pool
         let pool = pool_options
             .connect_with(connect_options)
