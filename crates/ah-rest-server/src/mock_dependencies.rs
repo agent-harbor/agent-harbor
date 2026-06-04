@@ -300,7 +300,7 @@ impl MockServerDependencies {
             channel_store,
             data_key_manager,
             platform_telegram_client: None,
-            telegram_bindings: Arc::new(ah_bot_manager::TelegramBindingStore::new(Arc::clone(
+            chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
             start_token_signer: Arc::new(
@@ -1541,7 +1541,7 @@ impl RealAgentDependencies {
             channel_store,
             data_key_manager,
             platform_telegram_client: None,
-            telegram_bindings: Arc::new(ah_bot_manager::TelegramBindingStore::new(Arc::clone(
+            chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
             start_token_signer: Arc::new(

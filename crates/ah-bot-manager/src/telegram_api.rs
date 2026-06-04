@@ -467,6 +467,84 @@ impl TelegramApiClient for RealTelegramApiClient {
 }
 
 // ---------------------------------------------------------------------------
+// ConversationalChannel impl for Telegram
+// ---------------------------------------------------------------------------
+
+use crate::conversational_channel::{
+    AttentionCapability, BodyFormat, ConversationUnit, ConversationalChannel, InboundTransport,
+    InstallationAuthModel, MentionResolution, OnboardingStrategy, OrgInstall,
+    WebhookSignatureScheme,
+};
+
+/// Network identifier for the Telegram adapter — used by every
+/// `ConversationalChannel::channel_type()` impl.
+pub const TELEGRAM_CHANNEL_TYPE: &str = "telegram";
+
+/// Public base URL used to compose `t.me/<bot>` deep links.  Stored as a
+/// constant so the M6 trait impl below is keyboard-deterministic for
+/// the doctest.
+const TELEGRAM_PUBLIC_BASE: &str = "https://t.me";
+
+impl ConversationalChannel for RealTelegramApiClient {
+    fn channel_type(&self) -> &str {
+        TELEGRAM_CHANNEL_TYPE
+    }
+
+    fn conversation_unit(&self) -> ConversationUnit {
+        ConversationUnit::SlidingWindow
+    }
+
+    fn body_format(&self) -> BodyFormat {
+        BodyFormat::MarkdownV2
+    }
+
+    fn mention_resolution(&self) -> MentionResolution {
+        // Telegram's mention model uses entity lists in the message
+        // payload (`@username` entities).  Direct messages don't need
+        // mentioning; the dispatcher special-cases DMs separately.
+        MentionResolution::EntityList
+    }
+
+    fn auth_model(&self) -> InstallationAuthModel {
+        InstallationAuthModel::BotToken
+    }
+
+    fn webhook_signature_scheme(&self) -> WebhookSignatureScheme {
+        WebhookSignatureScheme::SecretInPath
+    }
+
+    fn bot_handle(&self) -> &str {
+        // The real client doesn't carry the username — it must fetch it
+        // dynamically via `getMe`.  Callers that need the handle for
+        // routing pass an `OrgInstall` whose `bot_handle` is populated;
+        // this accessor exists to satisfy the trait shape for telemetry
+        // / logging and returns the empty string here.
+        ""
+    }
+
+    fn recommended_inbound_transport(&self) -> InboundTransport {
+        InboundTransport::LongPoll
+    }
+
+    fn attention_capability(&self) -> AttentionCapability {
+        AttentionCapability::FullReadActOnMention
+    }
+
+    fn user_onboarding(&self, install: &OrgInstall, jwt: &str) -> OnboardingStrategy {
+        // `t.me/<bot>?start=<jwt>` is the canonical Telegram deep-link
+        // form.  The `?start=<payload>` query becomes the argument to
+        // the bot's `/start <payload>` command on the user side.
+        OnboardingStrategy::DeepLink {
+            url: format!("{TELEGRAM_PUBLIC_BASE}/{}?start={jwt}", install.bot_handle),
+        }
+    }
+
+    fn open_user_chat_url(&self, install: &OrgInstall) -> String {
+        format!("{TELEGRAM_PUBLIC_BASE}/{}", install.bot_handle)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Mock implementation
 // ---------------------------------------------------------------------------
 
@@ -721,6 +799,59 @@ impl TelegramApiClient for MockTelegramApiClient {
             .expect("mock default admin rights calls lock")
             .push(rights.clone());
         Ok(())
+    }
+}
+
+// The mock also satisfies the network-agnostic
+// `ConversationalChannel` contract — handy for tests that need to
+// hand a Telegram channel to dispatcher code which will soon consume
+// the trait directly (M7+).  Behaves identically to the real client
+// for the metadata methods.
+impl ConversationalChannel for MockTelegramApiClient {
+    fn channel_type(&self) -> &str {
+        TELEGRAM_CHANNEL_TYPE
+    }
+
+    fn conversation_unit(&self) -> ConversationUnit {
+        ConversationUnit::SlidingWindow
+    }
+
+    fn body_format(&self) -> BodyFormat {
+        BodyFormat::MarkdownV2
+    }
+
+    fn mention_resolution(&self) -> MentionResolution {
+        MentionResolution::EntityList
+    }
+
+    fn auth_model(&self) -> InstallationAuthModel {
+        InstallationAuthModel::BotToken
+    }
+
+    fn webhook_signature_scheme(&self) -> WebhookSignatureScheme {
+        WebhookSignatureScheme::SecretInPath
+    }
+
+    fn bot_handle(&self) -> &str {
+        ""
+    }
+
+    fn recommended_inbound_transport(&self) -> InboundTransport {
+        InboundTransport::LongPoll
+    }
+
+    fn attention_capability(&self) -> AttentionCapability {
+        AttentionCapability::FullReadActOnMention
+    }
+
+    fn user_onboarding(&self, install: &OrgInstall, jwt: &str) -> OnboardingStrategy {
+        OnboardingStrategy::DeepLink {
+            url: format!("{TELEGRAM_PUBLIC_BASE}/{}?start={jwt}", install.bot_handle),
+        }
+    }
+
+    fn open_user_chat_url(&self, install: &OrgInstall) -> String {
+        format!("{TELEGRAM_PUBLIC_BASE}/{}", install.bot_handle)
     }
 }
 

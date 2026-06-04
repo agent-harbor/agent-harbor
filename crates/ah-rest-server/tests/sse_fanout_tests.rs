@@ -112,7 +112,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
 
         platform_telegram_client: m2_state_for_test.0.clone(),
 
-        telegram_bindings: m2_state_for_test.1.clone(),
+        chat_bindings: m2_state_for_test.1.clone(),
 
         start_token_signer: m2_state_for_test.2.clone(),
 

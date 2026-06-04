@@ -35,6 +35,7 @@
 
 pub mod bindings;
 pub mod cipher;
+pub mod conversational_channel;
 pub mod data_keys;
 pub mod error;
 pub mod notifier;
@@ -44,8 +45,14 @@ pub mod store;
 pub mod supervisor;
 pub mod telegram_api;
 
-pub use bindings::{DbJtiSeenSet, TelegramBindingError, TelegramBindingStore, TelegramUserBinding};
+pub use bindings::{ChatBindingError, ChatBindingStore, ChatUserBinding, DbJtiSeenSet};
 pub use cipher::{TokenCipher, WrappedSecret};
+pub use conversational_channel::{
+    AttentionCapability, BodyFormat, BoundedThread, ChatError, ChatSearchQuery, ConversationUnit,
+    ConversationalChannel, HeaderMap, InboundMessage as ChatInboundMessage, InboundTransport,
+    InstallationAuthModel, MentionResolution, OnboardingStrategy, OrgInstall,
+    OutboundMessage as ChatOutboundMessage, ThreadRef, WebhookSignatureScheme,
+};
 pub use data_keys::TenantDataKeyManager;
 pub use error::{BotManagerError, BotManagerResult};
 pub use notifier::{ChannelChangeEvent, ChannelChangeNotifier, LocalBroadcast, PostgresListen};

@@ -154,7 +154,7 @@ async fn webhook_endpoint_routes_to_dispatcher() {
                 transport: Some("webhook".to_string()),
                 webhook_secret: Some(Some(secret.to_string())),
                 webhook_url: Some(Some(format!(
-                    "https://example.test/api/v1/channels/telegram/webhook/{secret}"
+                    "https://example.test/api/v1/chat/telegram/webhook/{secret}"
                 ))),
                 ..Default::default()
             },
@@ -190,9 +190,7 @@ async fn webhook_endpoint_routes_to_dispatcher() {
 
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!(
-            "{base_url}/api/v1/channels/telegram/webhook/{secret}"
-        ))
+        .post(format!("{base_url}/api/v1/chat/telegram/webhook/{secret}"))
         .json(&make_update(1, 100, 9001, "hello-via-webhook"))
         .send()
         .await
@@ -259,7 +257,7 @@ async fn webhook_secret_unguessable_url() {
                 transport: Some("webhook".to_string()),
                 webhook_secret: Some(Some(known_secret.to_string())),
                 webhook_url: Some(Some(format!(
-                    "https://example.test/api/v1/channels/telegram/webhook/{known_secret}"
+                    "https://example.test/api/v1/chat/telegram/webhook/{known_secret}"
                 ))),
                 ..Default::default()
             },
@@ -273,7 +271,7 @@ async fn webhook_secret_unguessable_url() {
     // (1) POST a payload to a wrong-secret webhook URL.
     let wrong_resp = client
         .post(format!(
-            "{base_url}/api/v1/channels/telegram/webhook/wrongsecretwrongsecretwrongsecre"
+            "{base_url}/api/v1/chat/telegram/webhook/wrongsecretwrongsecretwrongsecre"
         ))
         .json(&payload)
         .send()
@@ -288,7 +286,7 @@ async fn webhook_secret_unguessable_url() {
     // route, bad secret" from "no such route".
     let unknown_resp = client
         .post(format!(
-            "{base_url}/api/v1/channels/telegram/webhook/this-is-not-32-hex-chars"
+            "{base_url}/api/v1/chat/telegram/webhook/this-is-not-32-hex-chars"
         ))
         .json(&payload)
         .send()
@@ -390,7 +388,7 @@ async fn switch_transport_long_poll_to_webhook() {
     // (a) setWebhook was called on the per-row mock with the expected URL.
     let webhook_url = mock.webhook_url().expect("setWebhook must have been called");
     assert!(
-        webhook_url.starts_with("https://example.test/api/v1/channels/telegram/webhook/"),
+        webhook_url.starts_with("https://example.test/api/v1/chat/telegram/webhook/"),
         "webhook URL must use the configured public_base_url + canonical path; got {webhook_url}"
     );
 
@@ -458,7 +456,7 @@ async fn switch_transport_webhook_to_long_poll() {
         .expect("create row");
     let row_id = row.record.id.clone();
     let seed_secret = "seedsecretseedsecretseedsecretab";
-    let seed_url = format!("https://example.test/api/v1/channels/telegram/webhook/{seed_secret}");
+    let seed_url = format!("https://example.test/api/v1/chat/telegram/webhook/{seed_secret}");
     store
         .update(
             &tenant,

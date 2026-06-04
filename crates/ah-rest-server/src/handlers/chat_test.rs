@@ -1,7 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Dev-only endpoint: `POST /api/v1/__test/telegram/push`.
+//! Dev-only endpoint: `POST /api/v1/__test/chat/push`.  (M6: renamed
+//! from `__test/chat/push` as part of the route unification.)
 //!
 //! Gated behind the `test-mocks` Cargo feature so production builds
 //! cannot expose it.  Tests POST a Telegram `Update` JSON here; the
@@ -20,7 +21,7 @@ use crate::state::AppState;
 use ah_bot_manager::{MockTelegramApiClient, Update};
 use axum::{Json, extract::State, http::StatusCode};
 
-/// `POST /api/v1/__test/telegram/push` — push one Update into the
+/// `POST /api/v1/__test/chat/push` — push one Update into the
 /// active mock platform-bot's inbox.
 pub async fn push_update(
     State(state): State<AppState>,
@@ -28,7 +29,7 @@ pub async fn push_update(
 ) -> Result<StatusCode, ServerError> {
     let Some(client) = state.platform_telegram_client.clone() else {
         return Err(ServerError::NotFound(
-            "__test/telegram/push: no platform Telegram client configured".to_string(),
+            "__test/chat/push: no platform Telegram client configured".to_string(),
         ));
     };
     // Downcast to MockTelegramApiClient at runtime.  `Arc<dyn …>` does
@@ -45,7 +46,7 @@ pub async fn push_update(
         // Production-wired (Real) client — deny like the route doesn't
         // exist.
         return Err(ServerError::NotFound(
-            "__test/telegram/push: platform client is not a mock".to_string(),
+            "__test/chat/push: platform client is not a mock".to_string(),
         ));
     };
     mock.push_update(update);

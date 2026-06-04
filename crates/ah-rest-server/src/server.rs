@@ -784,19 +784,27 @@ impl Server {
                 "/manager/channels/:id/test",
                 post(handlers::manager_channels::test_channel),
             )
-            // Telegram webhook transport (M4): per-bot URL with an
-            // unguessable secret.  Returns 404 for any secret that is
-            // not currently assigned to a channel (see the handler's
-            // module docs for why the response shape is uniform).
+            // Chat webhook transport (M6 unified, was M4): per-network
+            // + per-bot URL with an unguessable secret.  Returns 404
+            // for any secret that is not currently assigned to a
+            // channel (see the handler's module docs for why the
+            // response shape is uniform).  The `{network}` segment
+            // validates that the secret belongs to a row of the
+            // matching channel_type.
             .route(
-                "/channels/telegram/webhook/:secret",
-                post(handlers::telegram_webhook::handle_webhook),
+                "/chat/:network/webhook/:secret",
+                post(handlers::chat_webhook::handle_webhook),
             )
             // M5: branded-bot admin endpoints — profile / commands /
             // privacy.  Each wraps a Bot API admin call against the
             // row's RealTelegramApiClient.  Tenant-scoped: the row
             // must belong to the caller's tenant and have a non-
             // platform purpose.
+            //
+            // M6 left these Telegram-specific routes unchanged —
+            // they wrap Bot API methods (`setMyName` / `setMyCommands`
+            // / `setMyDefaultAdministratorRights`) that have no
+            // cross-network analogue.
             .route(
                 "/channels/:id/profile",
                 put(handlers::telegram_branded::put_channel_profile),
@@ -809,20 +817,25 @@ impl Server {
                 "/channels/:id/privacy",
                 put(handlers::telegram_branded::put_channel_privacy),
             )
-            // Telegram deep-link onboarding (M2)
+            // Network-agnostic chat deep-link onboarding (M6, renamed
+            // from M2's `/telegram/*` routes).
             .route(
-                "/telegram/start-tokens",
-                post(handlers::telegram_onboarding::create_start_token),
+                "/chat/start-tokens",
+                post(handlers::chat_onboarding::create_start_token),
             )
             .route(
-                "/telegram/bindings",
-                get(handlers::telegram_onboarding::list_bindings),
+                "/chat/bindings",
+                get(handlers::chat_onboarding::list_bindings),
             )
             .route(
-                "/telegram/bindings/:telegram_user_id",
-                delete(handlers::telegram_onboarding::delete_binding),
+                "/chat/bindings/:id",
+                get(handlers::chat_onboarding::get_binding),
             )
-            // Channel message history (Telegram-chat dispatcher backing)
+            .route(
+                "/chat/bindings/:id",
+                delete(handlers::chat_onboarding::delete_binding),
+            )
+            // Channel message history (chat dispatcher backing)
             .route("/messages", get(handlers::messages::list_messages))
             .route(
                 "/manager/notifications",
@@ -834,15 +847,14 @@ impl Server {
             // Tray-icon metrics SSE feed (M8)
             .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
 
-        // M2 dev-only mock-push endpoint.  Mounted only when the
+        // Dev-only mock-push endpoint.  Mounted only when the
         // `test-mocks` Cargo feature is enabled.  The runtime guard
         // inside the handler returns 404 if the active platform-bot
-        // client is not a MockTelegramApiClient.
+        // client is not a MockTelegramApiClient.  M6: route renamed
+        // from `__test/telegram/push` to `__test/chat/push`.
         #[cfg(feature = "test-mocks")]
-        let api_routes = api_routes.route(
-            "/__test/telegram/push",
-            post(handlers::telegram_test::push_update),
-        );
+        let api_routes =
+            api_routes.route("/__test/chat/push", post(handlers::chat_test::push_update));
 
         // Onboarding routes (separate from /api/v1 namespace)
         let onboard_routes = Router::new()
@@ -1259,7 +1271,7 @@ async fn start_bot_supervisor_from_state(
     // owned by `AppState`; per-row scoping happens via the dispatcher's
     // `with_bot_channel_id` configuration done inside the supervisor.
     let platform_hooks = Some(PlatformBotHooks {
-        bindings: state.telegram_bindings.clone(),
+        bindings: state.chat_bindings.clone(),
         start_token_signer: state.start_token_signer.clone(),
         start_token_seen: state.start_token_seen.clone()
             as std::sync::Arc<dyn ah_bot_manager::JtiSeenSet>,
@@ -1433,7 +1445,7 @@ async fn build_default_chat_dispatcher(
         .fold(dispatcher, |d, ct| d.with_platform_purpose(ct));
     let dispatcher = if !platform_channel_types.is_empty() {
         dispatcher.with_platform_hooks(PlatformBotHooks {
-            bindings: state.telegram_bindings.clone(),
+            bindings: state.chat_bindings.clone(),
             start_token_signer: state.start_token_signer.clone(),
             start_token_seen: state.start_token_seen.clone()
                 as std::sync::Arc<dyn ah_bot_manager::JtiSeenSet>,

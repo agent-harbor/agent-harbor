@@ -1,0 +1,343 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The network-agnostic `ConversationalChannel` trait that every chat
+//! adapter (Telegram, Slack, Discord, Teams, Zulip, ...) implements.
+//!
+//! M6 skeleton: the trait shape and supporting enums land here as a
+//! pure-Rust contract.  The dispatcher and supervisor continue to call
+//! the older [`crate::telegram_api::TelegramApiClient`] surface directly
+//! for now — the abstraction is exercised by the integration tests'
+//! doctest and consumed by the REST onboarding handler so we can prove
+//! the Telegram impl satisfies the shape.  M7+ refactors the dispatcher
+//! to consume `ConversationalChannel` directly.
+//!
+//! Most methods that exist for forward-compatibility (history fetch,
+//! thread fetch, RBAC, search) currently return `unimplemented!()` or
+//! sensible defaults — the M6 cut only needs the metadata accessors and
+//! the deep-link onboarding plumbing to compile and round-trip.
+
+#![allow(missing_docs)]
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+/// The conversation unit a network exposes: a sliding-window stream of
+/// messages (Telegram/Slack/Discord/Zulip) versus a bounded thread
+/// (GitHub/Jira/Linear issues).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConversationUnit {
+    /// Recent messages in a room/channel form a sliding window the
+    /// dispatcher tails and buffers.
+    SlidingWindow,
+    /// A discrete container (issue, PR, page) with a body + an
+    /// append-only list of comments.
+    BoundedThread,
+}
+
+/// Outbound body format the dispatcher must render the agent's
+/// canonical reply into before sending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodyFormat {
+    /// Plain text — no markup interpretation.
+    PlainText,
+    /// Telegram's MarkdownV2 dialect.
+    MarkdownV2,
+    /// Telegram-flavoured HTML (a subset of HTML).
+    Html,
+    /// Slack's mrkdwn dialect.
+    SlackMrkdwn,
+    /// CommonMark / GitHub-flavoured Markdown.
+    GfmMarkdown,
+}
+
+/// How a network identifies "this message is addressed to the bot".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MentionResolution {
+    /// `@<bot_handle>` substring match in the message body.
+    AtHandle(String),
+    /// Network-supplied entity list (Slack mentions, Discord
+    /// `mentions[]`).
+    EntityList,
+    /// DMs are inherently bot-addressed; no mention detection needed.
+    DirectMessage,
+}
+
+/// Installation auth model — how the bot/app obtains credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstallationAuthModel {
+    /// A long-lived bot token (Telegram, Discord).
+    BotToken,
+    /// OAuth installation per workspace / org.
+    OAuthInstall,
+    /// Microsoft Entra app + admin consent (Teams).
+    AppRegistration,
+    /// Self-hosted webhook with shared-secret signing.
+    WebhookSecret,
+}
+
+/// Webhook signature verification scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebhookSignatureScheme {
+    /// No signature; the secret in the URL path is the only auth gate
+    /// (Telegram, GitHub's older webhook style without HMAC).
+    SecretInPath,
+    /// HMAC-SHA256 over the body with a shared secret in a header.
+    HmacSha256,
+    /// Per-platform proprietary scheme (Slack v0:timestamp:body).
+    Custom,
+}
+
+/// Strategy for binding an end-user to AH.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnboardingStrategy {
+    /// Telegram-style: render `t.me/<bot>?start=<jwt>` and let the user
+    /// tap it.  The platform invokes `/start <jwt>` on the bot.
+    DeepLink {
+        /// Pre-rendered URL the WebUI should display.
+        url: String,
+    },
+    /// Slack/Discord/Teams: redirect the browser to the platform's OAuth
+    /// authorization endpoint.
+    OAuthRedirect {
+        /// Pre-rendered URL the WebUI should redirect to.
+        url: String,
+    },
+    /// SAML — the WebUI mints a relay state and redirects to the SAML
+    /// IdP.
+    SamlRelayState {
+        /// Opaque relay-state string.
+        relay_state: String,
+    },
+}
+
+/// Recommended inbound transport on first install.  Tenants may flip
+/// where the network supports multiple (Slack: Events vs. Socket Mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InboundTransport {
+    /// Long-poll via `getUpdates` (Telegram default).
+    LongPoll,
+    /// HTTPS webhook delivery (Telegram via setWebhook, GitHub,
+    /// GitLab).
+    Webhook,
+    /// Persistent WebSocket / gateway connection (Discord, Slack Socket
+    /// Mode).
+    Gateway,
+}
+
+/// What attention model the network supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttentionCapability {
+    /// The bot reads every message in the room and acts when mentioned
+    /// (Telegram, Slack, Discord, Zulip when granted bot scope).
+    FullReadActOnMention,
+    /// The bot only sees messages where it was mentioned + must backfill
+    /// recent history on each invocation (Teams default).
+    MentionOnlyBackfillOnInvoke,
+}
+
+/// Per-tenant installation row.  M6 uses a small subset; expanded in M7.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrgInstall {
+    /// Numeric / UUID row id.
+    pub id: String,
+    /// `"telegram"` / `"slack"` / `"discord"` / ...
+    pub channel_type: String,
+    /// Bot handle as the platform reports it (no `@`).
+    pub bot_handle: String,
+    /// Tenant the install belongs to.
+    pub tenant_id: String,
+    /// Free-form per-network state (workspace_id, oauth tokens,
+    /// installation_id, ...).  Stored as a JSON object so M6's skeleton
+    /// doesn't have to name them all.
+    #[serde(default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Network-agnostic inbound message shape.  Mirrors the M0
+/// `ah_core::communication::InboundMessage` but explicitly carries the
+/// `channel_type` so cross-network dispatch is trivial.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboundMessage {
+    /// Network identifier.
+    pub channel_type: String,
+    /// Platform-side message id (string form).
+    pub platform_message_id: String,
+    /// Where the message came from (chat id / room id).
+    pub platform_chat_id: String,
+    /// Who sent it.
+    pub platform_user_id: String,
+    /// Best-effort author handle / display name.
+    pub author_display: Option<String>,
+    /// Message body in the network's native body format.
+    pub body: String,
+    /// Unix-seconds timestamp.
+    pub timestamp: i64,
+    /// Optional thread / parent message id when the network threads.
+    pub thread_ref: Option<String>,
+}
+
+/// Network-agnostic outbound message shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboundMessage {
+    /// Where to deliver (chat id / room id).
+    pub platform_chat_id: String,
+    /// Body — already rendered into the network's [`BodyFormat`].
+    pub body: String,
+    /// Optional thread / reply-to context.
+    pub thread_ref: Option<String>,
+}
+
+/// Snapshot of a bounded thread (issue / PR / page).  Filled by
+/// adapters whose [`ConversationUnit`] is [`ConversationUnit::BoundedThread`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoundedThread {
+    /// Title / subject.
+    pub title: String,
+    /// Body of the thread.
+    pub body: String,
+    /// Append-only list of comments (most-recent last by convention).
+    pub comments: Vec<InboundMessage>,
+}
+
+/// Reference identifying a bounded thread.  Opaque to the dispatcher;
+/// each adapter shapes it to its own URL scheme.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadRef {
+    /// Adapter-specific id (e.g. `"owner/repo/issues/42"`).
+    pub id: String,
+}
+
+/// Search query shape passed to [`ConversationalChannel::search_messages`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSearchQuery {
+    /// Free-text query.
+    pub query: String,
+    /// Optional channel / room restriction.
+    pub room_id: Option<String>,
+    /// Optional author restriction.
+    pub author_id: Option<String>,
+    /// Cap on result count.
+    pub limit: Option<usize>,
+}
+
+/// Error type returned by [`ConversationalChannel`] methods.
+#[derive(Debug, thiserror::Error)]
+pub enum ChatError {
+    /// Transport / HTTP error.
+    #[error("transport error: {0}")]
+    Transport(String),
+    /// Platform rejected the request.
+    #[error("platform rejected request: {0}")]
+    PlatformRejected(String),
+    /// Method is not implemented for this adapter.
+    #[error("method not supported by this adapter")]
+    NotSupported,
+}
+
+/// Headers map used by [`ConversationalChannel::extract_delivery_id`].
+pub type HeaderMap = HashMap<String, String>;
+
+/// The network-agnostic contract every chat adapter implements.
+///
+/// M6 ships this as a trait skeleton: methods exercised by the M6
+/// onboarding handler (`channel_type`, `conversation_unit`,
+/// `body_format`, `mention_resolution`, `bot_handle`, `user_onboarding`,
+/// `open_user_chat_url`) return real per-adapter values; the rest have
+/// `unimplemented!()` defaults and are fleshed out in M7+ as the
+/// dispatcher gains direct dependence on this trait.
+///
+/// # Example: Telegram impl
+///
+/// ```
+/// use ah_bot_manager::{
+///     ConversationalChannel, OnboardingStrategy, OrgInstall, RealTelegramApiClient,
+/// };
+/// use std::collections::HashMap;
+///
+/// let client = RealTelegramApiClient::new("dummy-token");
+/// let install = OrgInstall {
+///     id: "ch-1".to_string(),
+///     channel_type: "telegram".to_string(),
+///     bot_handle: "AgentHarborBot".to_string(),
+///     tenant_id: "11111111-1111-1111-1111-111111111111".to_string(),
+///     extra: HashMap::new(),
+/// };
+///
+/// // Channel-type metadata is constant per-adapter.
+/// assert_eq!(client.channel_type(), "telegram");
+///
+/// // Deep-link onboarding round-trip: pass a JWT and the adapter
+/// // renders the `t.me/<bot>?start=<token>` URL.
+/// match client.user_onboarding(&install, "tok-123") {
+///     OnboardingStrategy::DeepLink { url } => {
+///         assert_eq!(url, "https://t.me/AgentHarborBot?start=tok-123");
+///     }
+///     _ => panic!("Telegram impl must return DeepLink"),
+/// }
+///
+/// // "Open chat" URL — used by the WebUI's "Online" indicator click
+/// // handler.  No payload, just the bot's t.me page.
+/// assert_eq!(
+///     client.open_user_chat_url(&install),
+///     "https://t.me/AgentHarborBot"
+/// );
+/// ```
+pub trait ConversationalChannel: Send + Sync {
+    /// Channel-type identifier (`"telegram"`, `"slack"`, ...).
+    fn channel_type(&self) -> &str;
+
+    /// The conversation unit this network exposes.
+    fn conversation_unit(&self) -> ConversationUnit;
+
+    /// Outbound body format.  The dispatcher renders the agent's
+    /// canonical Markdown into this before [`Self::send`].
+    fn body_format(&self) -> BodyFormat;
+
+    /// Mention / addressing detection strategy.
+    fn mention_resolution(&self) -> MentionResolution;
+
+    /// Installation auth model.
+    fn auth_model(&self) -> InstallationAuthModel;
+
+    /// Webhook signature scheme.
+    fn webhook_signature_scheme(&self) -> WebhookSignatureScheme;
+
+    /// Bot handle (`@AgentHarborBot` becomes `"AgentHarborBot"`).
+    fn bot_handle(&self) -> &str;
+
+    /// Recommended inbound transport on a fresh install.
+    fn recommended_inbound_transport(&self) -> InboundTransport;
+
+    /// What attention model this network supports.
+    fn attention_capability(&self) -> AttentionCapability;
+
+    /// Render the per-user onboarding strategy.  For Telegram this is a
+    /// deep link built from the bot handle + JWT.
+    fn user_onboarding(&self, install: &OrgInstall, jwt: &str) -> OnboardingStrategy;
+
+    /// Public URL that opens an existing private chat with the bot.
+    /// Telegram: `t.me/<bot>`.
+    fn open_user_chat_url(&self, install: &OrgInstall) -> String;
+
+    /// Public URL that opens an existing group chat when the network
+    /// supports stable per-room URLs.  Returns `None` when the network
+    /// has no such concept (e.g. Telegram private supergroups by id
+    /// alone).  Default: `None`.
+    fn open_room_chat_url(&self, _install: &OrgInstall, _platform_chat_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Parse an inbound payload into the network-agnostic shape.
+    /// Default: `None` — adapters that wire this in M7+ override.
+    fn parse_inbound(&self, _raw: &serde_json::Value) -> Option<InboundMessage> {
+        None
+    }
+
+    /// Idempotency-key extractor from inbound webhook headers.
+    /// Default: `None`.
+    fn extract_delivery_id(&self, _headers: &HeaderMap) -> Option<String> {
+        None
+    }
+}

@@ -6,6 +6,10 @@
 pub mod agentfs;
 pub mod branches;
 pub mod capabilities;
+pub mod chat_onboarding;
+#[cfg(feature = "test-mocks")]
+pub mod chat_test;
+pub mod chat_webhook;
 pub mod context_files;
 pub mod delta;
 pub mod drafts;
@@ -34,10 +38,6 @@ pub mod snapshots;
 pub mod starting_points;
 pub mod tasks;
 pub mod telegram_branded;
-pub mod telegram_onboarding;
-#[cfg(feature = "test-mocks")]
-pub mod telegram_test;
-pub mod telegram_webhook;
 pub mod user;
 pub mod voice;
 pub mod workspaces;
