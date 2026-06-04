@@ -71,3 +71,18 @@ export {
   type ReviewerReport,
   type ReviewerStatus,
 } from './findings.js';
+
+export {
+  EXIT_CLEAN,
+  EXIT_CRITICAL_FAILURE,
+  EXIT_UNRESOLVED,
+  IterationMode as OrchestratorIterationMode,
+  findingIdentity,
+  runOrchestratorLoop,
+  type IterationMode as OrchestratorIterationModeValue,
+  type OrchestratorResult,
+  type RepeatedFinding,
+  type RunIterationFn,
+  type RunOrchestratorLoopOptions,
+  type StopReason,
+} from './orchestrator.js';

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M8 (Stop conditions + final review pass) on the iterative-planning branch.
+  :next_steps: Open IP-M9 (Fix application with trust-but-verify discipline) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M8
+  :current_milestone: IP-M9
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -543,7 +543,7 @@
 
 ** IP-M8: Stop conditions + final review pass
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M7
    :END:
 
@@ -572,18 +572,18 @@
    contain unfixed issues from the prior round.
 
 *** Deliverables
-    - [ ] Loop control logic in the orchestrator (TypeScript)
+    - [X] Loop control logic in the orchestrator (TypeScript)
       implementing the three stop conditions
-    - [ ] Finding-identity hashing so "same finding twice"
+    - [X] Finding-identity hashing so "same finding twice"
       can be detected: hash the structural-review finding's
       line+rule pair, hash the technical-review finding's
       milestone+claim+truth triple
-    - [ ] Final-review pass branch: after the last fix,
+    - [X] Final-review pass branch: after the last fix,
       dispatch reviewers once more without applying fixes;
       append surfaced findings to the milestone file's
       "Known issues" section
-    - [ ] =--no-final-review= short-circuits the final pass
-    - [ ] Exit code mapping: 0 on clean stop, 2 on cap or
+    - [X] =--no-final-review= short-circuits the final pass
+    - [X] Exit code mapping: 0 on clean stop, 2 on cap or
       repeated-finding stop with unresolved issues, 3 on
       sub-session failure during the loop
 
@@ -592,30 +592,30 @@
       description: A fixture session where reviewers return
         =CLEAN= on iteration 1 stops after iteration 1 and
         exits with code 0
-      status: pending
+      status: passed
     - test_name: test_stop_condition_cap_reached
       description: A fixture session where reviewers keep
         returning findings until the cap reaches the cap
         value, appends "Known issues" to the milestone file,
         and exits with code 2
-      status: pending
+      status: passed
     - test_name: test_stop_condition_repeated_finding
       description: A fixture session where iteration 2 and
         iteration 3 produce the same finding from the same
         reviewer triggers the repeated-finding stop and exits
         with code 2
-      status: pending
+      status: passed
     - test_name: e2e_final_review_runs_after_last_fix
       description: After the last fix in =Auto= mode (when
         reviewers report clean), one additional review-only
         sub-session pair is dispatched before the milestone
         file is written
-      status: pending
+      status: passed
     - test_name: test_no_final_review_flag_skips_final_pass
       description: =--no-final-review= produces a session
         that exits immediately after the last fix without
         the additional review pass
-      status: pending
+      status: passed
 
 ** IP-M9: Fix application with trust-but-verify discipline
    :PROPERTIES:
