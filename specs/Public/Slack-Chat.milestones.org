@@ -138,19 +138,19 @@
     - test_name: slack_oauth_install_roundtrip
       file: crates/ah-rest-server/tests/slack_m2.rs
       description: wiremock stubs slack.com/oauth.v2.access; the install flow exchanges a scripted code and writes a chat_org_installs row; the row contains the encrypted xoxb token, team_id, bot user id, and granted scopes
-      status: passed
+      status: pending
     - test_name: slack_user_binding_via_oidc
       file: crates/ah-rest-server/tests/slack_m2.rs
       description: wiremock stubs slack.com/openid/connect/* endpoints; user clicks the OIDC link with the AH-minted state; AH receives the code, exchanges for an id_token with `sub` = test Slack user id; chat_user_bindings row is inserted; subsequent message.im event from that user routes to the tenant
-      status: passed
+      status: pending
     - test_name: slack_user_binding_via_dm_button
       file: crates/ah-rest-server/tests/slack_m2.rs
       description: Alternative flow — bot posts an ephemeral with start-token; button-click webhook delivers the click event; binding is inserted; replay protection rejects a second click with the same JTI
-      status: passed
+      status: pending
     - test_name: slack_oauth_state_replay_rejected
       file: crates/ah-rest-server/tests/slack_m2.rs
       description: Two callbacks with the same `state` value: the second is rejected; start_token_uses table contains the JTI
-      status: passed
+      status: pending
 
 ** M3: Channel/group binding + attention-model classifier + Block-Kit picker
    :PROPERTIES:
@@ -177,23 +177,23 @@
     - test_name: slack_room_flow_a_token_bind
       file: crates/ah-rest-server/tests/slack_m3.rs
       description: WebUI session mints a room-bind token via POST /chat/room-tokens; dispatcher receives a scripted /connect <token> message_event from the channel; chat_room_bindings row is inserted with bound_by_ah_user_id matching the token issuer; subsequent channel messages route to the bound workspace
-      status: passed
+      status: pending
     - test_name: slack_room_flow_b_workspace_picker
       file: crates/ah-rest-server/tests/slack_m3.rs
       description: A privately-bound user runs bare /connect in a channel; mock receives the chat.postEphemeral call with a Block-Kit picker; the picker shows only the user's reachable workspaces; click event delivers a scripted block_actions payload; chat_room_bindings is inserted for the chosen workspace
-      status: passed
+      status: pending
     - test_name: slack_attention_buffer_vs_invoke
       file: crates/ah-rest-server/tests/slack_m3.rs
       description: Table-driven classifier over message types: plain text (no mention) → Buffer; @bot mention → Invoke; reply to one of the bot's messages → Invoke; /ask command → Invoke; messages in unbound channels are silently ignored (not even buffered)
-      status: passed
+      status: pending
     - test_name: slack_buffered_context_visible_to_agent
       file: crates/ah-rest-server/tests/slack_m3.rs
       description: 5 un-addressed messages arrive in a bound channel; then a 6th @mentions the bot; the agent invocation sees all 6 messages in chat_recent_history with the 6th flagged as the trigger
-      status: passed
+      status: pending
     - test_name: slack_unbound_channel_silent
       file: crates/ah-rest-server/tests/slack_m3.rs
       description: An inbound message in a channel with no chat_room_bindings row generates no outbound call, no LLM invocation, and no channel_messages row
-      status: passed
+      status: pending
 
 ** M4: Enterprise Grid + Socket Mode + Marketplace prep + production cutover
    :PROPERTIES:
@@ -215,19 +215,19 @@
     - test_name: slack_enterprise_grid_routing
       file: crates/ah-rest-server/tests/slack_m4.rs
       description: Inbound from an Enterprise Grid workspace carries both enterprise_id and team_id; dispatcher resolves via the enterprise_id-then-team_id chain; the matching chat_org_installs row receives the event
-      status: passed
+      status: pending
     - test_name: slack_socket_mode_transport
       file: crates/ah-rest-server/tests/slack_m4.rs
       description: MockSocketModeTransport delivers a scripted message event over the in-memory channel; supervisor's SocketMode worker dispatches it identically to the Events API path; outbound goes through the same SlackApiClient.post_message
-      status: passed
+      status: pending
     - test_name: slack_conversations_history_rate_limit_fallback
       file: crates/ah-rest-server/tests/slack_m4.rs
       description: wiremock returns 429 on conversations.history; adapter serves a cached prior response (if any); chat_recent_history tool returns the buffered store entries when the cache is cold; agent invocation completes without error
-      status: passed
+      status: pending
     - test_name: slack_e2e_real_workspace_canary
       file: docs/operations/slack-cutover.md (manual test plan)
       description: Operator-driven manual cutover test: install the AH Slack app into a real Slack workspace, verify OAuth callback, send a DM to the bot from a test user, observe agent response in the channel, revoke the install, verify chat_org_installs.revoked_at is set
-      status: passed
+      status: pending
 
 ** Slack parity in the cross-network matrix
    :PROPERTIES:
@@ -244,11 +244,11 @@
     - test_name: chat_matrix_flow_b_includes_slack
       file: tests/e2e-tests/acp-client-runs-scenario/chat_matrix_flow_b.rs
       description: The Flow B scenario runs identically on Telegram, Slack, and Discord; assertions about which workspace is bound, who is the bound_by user, and what the bot replies are network-agnostic
-      status: passed
+      status: pending
     - test_name: chat_matrix_attention_model_includes_slack
       file: tests/e2e-tests/acp-client-runs-scenario/chat_matrix_attention_model.rs
       description: The buffer-vs-invoke classifier table is the same across all FullReadActOnMention networks; only the @mention syntax differs per network
-      status: passed
+      status: pending
 
 * Production Cutover Runbook (high level — full detail in =docs/operations/slack-cutover.md= when M4 lands)
 
