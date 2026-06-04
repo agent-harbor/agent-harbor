@@ -40,20 +40,25 @@
 
       # Ubuntu 24.04 (Noble Numbat) cloud image
       # URL: https://cloud-images.ubuntu.com/releases/noble/release/
-      # SHA256 verified on 2025-01-21
+      # SHA256 last verified 2026-06-04. The release/ URL is republished
+      # in place by Ubuntu on every point release / security respin, so
+      # this hash needs to be bumped (`nix-prefetch-url <url>`) whenever
+      # CI fails with a fixed-output mismatch. Same hash is duplicated
+      # in nixos-modules/checks/linux-vm-cloud-init/default.nix — keep
+      # them in lockstep.
       ubuntu-cloud-image-2404 = vmImages.fetchUbuntuCloudImage {
         version = "24.04";
         codename = "noble";
-        sha256 = "2b5f90ffe8180def601c021c874e55d8303e8bcbfc66fee2b94414f43ac5eb1f";
+        sha256 = "53fdde898feed8b027d94baa9cfe8229867f330a1d9c49dc7d84465ee7f229f7";
       };
 
       # Ubuntu 22.04 (Jammy Jellyfish) cloud image
       # URL: https://cloud-images.ubuntu.com/releases/jammy/release/
-      # SHA256 verified on 2025-01-21
+      # SHA256 last verified 2026-06-04 (same respin-in-place caveat as 24.04 above)
       ubuntu-cloud-image-2204 = vmImages.fetchUbuntuCloudImage {
         version = "22.04";
         codename = "jammy";
-        sha256 = "2cbbe814d84c9dc7d749ea0afda924d9e26f771a3f824b48f33cf3a438a21f4b";
+        sha256 = "f6729b53d930d7f0c6691eb553cfa6be7109de9412125bf1bf2dc6747de8a44d";
       };
 
       # VirtIO drivers ISO for Windows VMs (Linux only - required for QEMU)
