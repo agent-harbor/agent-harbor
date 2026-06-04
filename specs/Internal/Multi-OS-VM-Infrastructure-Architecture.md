@@ -1,8 +1,22 @@
 # Multi-OS VM Infrastructure Architecture
 
-**Status**: Design Document
+**Status**: Design Document — partially superseded for the macOS-on-macOS-host case as of 2026-05-31; see update below.
 **Created**: 2026-01-23
+**Updated**: 2026-05-31 (Tart adoption for macOS-on-macOS-host)
 **Author**: Claude Code (based on research of NixThePlanet, quickemu, user's NixVirt setup, and current VM recipes)
+
+## 2026-05-31 Update — Tart for macOS-on-macOS-host; three-audience scope
+
+This architecture was originally designed assuming a single Nix-centric pipeline could serve all VM-provisioning use cases. The [Tart research](../Research/Tart-Based-macOS-VM-Provisioning.md) (2026-05-31) identified three distinct audiences (reprobuild driver validation, AH production users with no Nix dep, Nix desktop performance tuning) and concluded that **[Tart](https://tart.run) is the right macOS-on-macOS-host backend** for the first two audiences — supplanting the Lume/Apple-Vision/YAML-keystroke-automation path *for that specific case*.
+
+**What this changes in this document:**
+
+- The "Patterns from Lume (cua.ai)" section below describes a YAML+VNC+Apple-Vision automation engine. That engine remains valuable for the macOS-on-Linux-host CI case (where Apple Virtualization.framework is unavailable) and for any future guest OS whose unattended-install story requires UI driving. It is *no longer the recommended path* for macOS-on-macOS-host — that case uses Tart's CLI + fork of [cirruslabs/macos-image-templates](https://github.com/cirruslabs/macos-image-templates).
+- The "Patterns from NixThePlanet" section similarly remains valid for macOS-on-Linux-host CI but is *not* the path for macOS-on-Apple-Silicon-host.
+- The "Two Runtime Modes" (Headless CI vs Desktop workstation) framing is still useful, but Desktop-workstation now means specifically *Linux desktop with libvirt* — the macOS-on-Mac-desktop case uses Tart (Audience 1) or libvirt's macOS-on-Linux-host counterpart (Audience 3 Nix users with Linux desktops who want a macOS guest — rare).
+- All Ubuntu and Windows guidance in this document remains valid across all three audiences.
+
+The campaign tracking the Tart adoption + Nix-desktop-tuning split lives at [Multi-OS-VM-Automation-Campaign.milestones.org](../Public/Multi-OS-VM-Automation-Campaign.milestones.org).
 
 ## Executive Summary
 
@@ -15,6 +29,8 @@ This document proposes a comprehensive, modular architecture for multi-OS VM inf
 - **Two Runtime Modes**: Headless (CI) and Desktop (workstation)
 - **Reproducible Builds**: All VM images as Nix fixed-output derivations
 - **High Reusability**: Builder functions, modules, and templates that compose cleanly
+
+*(2026-05-31 note: the macOS-on-macOS-host case has shifted to a non-Nix Tart-based pipeline; see the update above. The other two OS targets and the two-runtime-modes framing remain as designed.)*
 
 ---
 

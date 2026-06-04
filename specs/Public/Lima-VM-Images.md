@@ -6,6 +6,14 @@
 > rather than Nix-based layered images. See the VM Orchestration spec for
 > current VM provisioning methods including remote provisioning via
 > `ah executor provision` and optional pre-built ZFS images.
+>
+> **Scope note (2026-05-31)**: Lima remains the recommended backend for
+> *Linux guests on macOS hosts*. For *macOS guests on macOS hosts* Agent
+> Harbor uses [Tart](../Research/Tart-Based-macOS-VM-Provisioning.md)
+> instead — Lima's v2.1 macOS-guest mode is still experimental, whereas
+> Tart has mature upstream golden images, OCI-based distribution, and no
+> Nix dependency on the user side. Tart and Lima are complementary on
+> a Mac host, not alternatives.
 
 ## Summary
 
