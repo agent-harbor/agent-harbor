@@ -1,5 +1,21 @@
 # Milestone Plan Feasibility Review
 
+> **Template role:** this is the **single-pass review** template,
+> invoked by `ah plan --review` over an already-generated milestone
+> file. It is distinct from the parallel sub-agent review templates
+> the iterative loop dispatches:
+> [`ah-lib/workflows/iterative-planning/structural-review.md`](iterative-planning/structural-review.md)
+> and
+> [`ah-lib/workflows/iterative-planning/technical-review.md`](iterative-planning/technical-review.md).
+>
+> Use this template when you want a single holistic feasibility pass
+> outside the iterative loop (e.g. ad-hoc review of an
+> externally-authored milestone file). The iterative pipeline runs
+> the structural and technical reviewers in parallel each iteration
+> and merges their findings — see
+> [`ah-lib/guides/Iterative-Planning-Pattern.md`](../guides/Iterative-Planning-Pattern.md)
+> for the loop design.
+
 You are reviewing a milestone plan for a software project. Your job is to
 identify issues that could cause the plan to fail during execution.
 

@@ -1,3 +1,23 @@
+# Command index
+
+Top-level `ah` subcommands relevant to agent-driven work:
+
+- `ah task` — launch a task with an agent; manages branch, recording, sandbox.
+- `ah ask` — long-running AI queries; `--deep-research` for deep research.
+- `ah plan` — generate a milestone file for a goal. Defaults to the
+  iterative discovery → draft → parallel-review → fix loop; pass
+  `--iteration=1` for the legacy single-pass mode, or `--review` to
+  run the standalone review pass over an existing milestone file.
+  See [specs/Public/Iterative-Planning.md](specs/Public/Iterative-Planning.md).
+- `ah research` — feature-discovery research; produces feature catalog.
+- `ah spec` — spec generation from a description plus features.
+- `ah implement` — execute a `.milestones.org` file end-to-end.
+- `ah review` — run code-review agents over a diff.
+- `ah branch` — create / enter / list / delete filesystem branches.
+- `ah claude`, `ah codex`, `ah goose`, `ah opencode` — launch a coding
+  agent with AHR session recording enabled.
+- `ah tui` — open the dashboard TUI.
+
 # Testing your changes
 
 > [!CAUTION]

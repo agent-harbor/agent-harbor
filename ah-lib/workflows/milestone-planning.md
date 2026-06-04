@@ -1,5 +1,23 @@
 # Milestone Planning
 
+> **Template role:** this is the **single-pass generation** template,
+> invoked by `ah plan --iteration=1`. It is the legacy mode retained
+> for callers that explicitly opt out of the iterative discovery →
+> draft → review → fix loop.
+>
+> The default `ah plan` invocation (`--iteration=auto`) uses the
+> iterative-mode templates under
+> [`ah-lib/workflows/iterative-planning/`](iterative-planning/)
+> instead — see
+> [`outer-agent.md`](iterative-planning/outer-agent.md),
+> [`discovery.md`](iterative-planning/discovery.md),
+> [`structural-review.md`](iterative-planning/structural-review.md),
+> and [`technical-review.md`](iterative-planning/technical-review.md).
+> The pattern itself is documented in
+> [`ah-lib/guides/Iterative-Planning-Pattern.md`](../guides/Iterative-Planning-Pattern.md);
+> the user-facing CLI/REST surface lives at
+> [`specs/Public/Iterative-Planning.md`](../../specs/Public/Iterative-Planning.md).
+
 You are an expert test engineer and engineering manager creating a milestone-based
 development plan. Your primary goal is to design **how to verify the software works
 at every step**, not just what to build. The testing strategy IS the plan.

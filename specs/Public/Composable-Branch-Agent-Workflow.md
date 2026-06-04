@@ -97,6 +97,36 @@ This:
 4. Executes the command
 5. Returns the command's exit code
 
+## Planning Entry Point: `ah plan`
+
+`ah plan` is a first-class entry point for creating milestone-driven
+branches. Run inside (or alongside) a branch to generate a
+`*.milestones.org` file that the Manager Agent and Loop Driver can
+execute against. The command defaults to the iterative discovery →
+draft → parallel-review → fix loop documented in
+[Iterative-Planning.md](Iterative-Planning.md); pass
+`--iteration=1` to fall back to the legacy single-pass generation
+template. The produced milestone file lives in the branch and is the
+durable contract every subsequent `ah claude` / `ah codex` invocation
+reads.
+
+```sh
+# Create a milestone-driven branch from a goal
+ah branch create --name new-feature --no-enter
+ah branch exec new-feature -- ah plan \
+  "Add OAuth login with provider X" \
+  --iteration=auto
+
+# The produced .milestones.org becomes the branch's plan-of-record.
+# Subsequent agent invocations consume it:
+ah branch exec new-feature -- ah claude --resume
+```
+
+See [Iterative-Planning.md](Iterative-Planning.md) for the full
+CLI/REST surface and
+[Iterative Planning Pattern Guide](../../ah-lib/guides/Iterative-Planning-Pattern.md)
+for design rationale.
+
 ## Task Executor Integration
 
 The REST server's task executor currently has awkward bifurcated logic for

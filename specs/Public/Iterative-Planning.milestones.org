@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M14 (documentation sync). IP-M13 landed as a two-part validation — offline-smoke harness covers the orchestrator + dispatcher + iteration-log composition and the =ah plan --dry-run= CLI surface; the live =ah plan --iteration=auto= run is documented in =specs/Public/IP-M13-Live-Validation.md= for execution once LLM provider credentials are available.
+  :next_steps: All IP-M0 through IP-M14 complete. Feature ready for live IP-M13 validation when LLM credentials are available.
   :last_updated: 2026-06-05
-  :current_milestone: IP-M14
+  :current_milestone: IP-M14 (done)
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -990,25 +990,53 @@
 
 ** IP-M14: Documentation sync
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M13
    :END:
 
    Sync the documentation surface to reflect the shipped
    feature.
 
+   *Implementation notes (2026-06-05).* All six deliverables
+   landed as documentation-only edits. The project did not
+   previously carry a top-level =CHANGELOG.md= (the convention
+   noted in =AGENTS.md= is conventional-commit messages); to
+   satisfy =verify_changelog_entry_present= and to give the
+   project a single user-facing release ledger going forward,
+   IP-M14 introduces =CHANGELOG.md= at the repo root following
+   the Keep-a-Changelog format, with the =ah plan= iterative
+   mode entry under =## Unreleased / ### Added=. The
+   verification script lives at
+   =specs/Public/tests/verify_iterative_planning_doc_sync.sh=
+   and asserts all three milestone verification tests plus the
+   two banner-template deliverables and the AGENTS.md command
+   index.
+
 *** Deliverables
-    - [ ] =specs/Public/Composable-Branch-Agent-Workflow.md=
+    - [X] =specs/Public/Composable-Branch-Agent-Workflow.md=
       updated to mention =ah plan= as an entry point for
       milestone-driven branches
-    - [ ] =specs/Public/Long-Horizon-Task-Execution.md=
+      (new =Planning Entry Point: ah plan= section with link
+      to =Iterative-Planning.md= and example invocation)
+    - [X] =specs/Public/Long-Horizon-Task-Execution.md=
       updated to mention the new mode and how it composes
       with Manager Agent execution
-    - [ ] =AGENTS.md= updated with =ah plan= in the
+      (new =Iterative-Planning Mode (mode = "iterative-planning")=
+      subsection under the PLANNING strategy)
+    - [X] =AGENTS.md= updated with =ah plan= in the
       command index
-    - [ ] CHANGELOG entry per the project's existing
+      (new =Command index= section at the top of the file
+      listing =ah plan= alongside =ah task=, =ah ask=,
+      =ah research=, =ah spec=, =ah implement=, =ah review=,
+      =ah branch=, =ah claude= / =ah codex= / =ah goose= /
+      =ah opencode=, and =ah tui=)
+    - [X] CHANGELOG entry per the project's existing
       changelog conventions
-    - [ ] The existing =ah-lib/workflows/milestone-planning.md=
+      (no top-level =CHANGELOG.md= existed previously; this
+      milestone introduces one at the repo root with the
+      =ah plan= iterative-mode entry under =## Unreleased /
+      ### Added=)
+    - [X] The existing =ah-lib/workflows/milestone-planning.md=
       template gets a header banner clarifying that it is the
       single-pass *generation* template invoked by
       =--iteration=1=, with the iterative-mode templates
@@ -1025,16 +1053,34 @@
       description: =Composable-Branch-Agent-Workflow.md=
         contains a section linking to =ah plan= as a planning
         entry point
-      status: pending
+      status: passed
+      notes: Asserted by
+        =specs/Public/tests/verify_iterative_planning_doc_sync.sh=
+        which greps for the =Planning Entry Point= heading,
+        the =ah plan= code mention, and the link to
+        =Iterative-Planning.md=.
     - test_name: verify_lhte_doc_mentions_iterative_mode
       description: =Long-Horizon-Task-Execution.md= describes
         how =mode = "iterative-planning"= composes with the
         Manager Agent
-      status: pending
+      status: passed
+      notes: Asserted by
+        =specs/Public/tests/verify_iterative_planning_doc_sync.sh=
+        which greps for the literal =mode = "iterative-planning"=
+        string, the =iterative-planning= token, =Manager Agent=
+        context, and the cross-reference to =Iterative-Planning.md=.
     - test_name: verify_changelog_entry_present
       description: The project changelog has an entry for the
         =ah plan= iterative mode in the appropriate section
-      status: pending
+      status: passed
+      notes: Asserted by
+        =specs/Public/tests/verify_iterative_planning_doc_sync.sh=
+        which greps =CHANGELOG.md= for the =## Unreleased=
+        heading, the =`ah plan` iterative mode= bullet, and
+        the pointer to =specs/Public/Iterative-Planning=.
+        The same script also asserts the AGENTS.md command
+        index lists =ah plan= and that both single-pass
+        workflow templates carry their disambiguation banners.
 
 * References
 

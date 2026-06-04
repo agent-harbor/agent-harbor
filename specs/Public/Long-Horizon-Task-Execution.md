@@ -707,6 +707,28 @@ For complex tasks requiring structured development with milestones and iterative
 - "Add a real-time notification system"
 - "Refactor the database layer to support multiple backends"
 
+#### Iterative-Planning Mode (`mode = "iterative-planning"`)
+
+When the Manager Agent selects the PLANNING strategy and the task
+requests milestone-file generation, the Loop Driver runs in the
+`mode = "iterative-planning"` execution mode. The orchestrator
+dispatches the outer agent through the discovery → draft →
+parallel structural/technical review → fix phases defined in
+[Iterative-Planning.md](Iterative-Planning.md), composing with the
+Manager Agent as follows: the Manager Agent classifies the task and
+opens an iterative-planning session via the REST task contract
+(`taskExecutor.iterativePlanning`), the Loop Driver then drives the
+sub-agent dispatch loop until both reviewers report clean (or the
+safety cap is hit), and the produced milestone file becomes the
+input to a subsequent PLANNING-strategy execution session that
+implements the milestones. The iteration log written alongside the
+milestone file is consumed by the Manager Agent on resume to skip
+already-converged phases. See
+[Iterative-Planning.milestones.org](Iterative-Planning.milestones.org)
+for the implementation campaign and the
+[Iterative Planning Pattern Guide](../../ah-lib/guides/Iterative-Planning-Pattern.md)
+for design rationale.
+
 ### RESEARCH Strategy
 
 For novel tasks requiring domain research before planning.
