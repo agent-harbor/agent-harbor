@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Land IP-M0 scope freeze; open IP-M1 (CLI surface extension) against the iterative-planning branch.
+  :next_steps: Open IP-M2 (editor flow) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M1
+  :current_milestone: IP-M2
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -153,7 +153,7 @@
 
 ** IP-M1: CLI flag surface extension
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M0
    :END:
 
@@ -180,41 +180,41 @@
    time with a clear error.
 
 *** Deliverables
-    - [ ] =PlanArgs= struct fields added with =clap= derive
+    - [X] =PlanArgs= struct fields added with =clap= derive
       annotations matching the spec's flag table, including
       =--directory= and =--force= (consumed by IP-M3)
-    - [ ] Iteration-mode parsing: a =IterationMode= enum with
+    - [X] Iteration-mode parsing: a =IterationMode= enum with
       =Single=, =Auto(max: usize)=, =Fixed(n: usize)= variants;
       parse from the =--iteration= + =--max-iterations= pair
-    - [ ] =--iteration=0= rejected with a clear error message
-    - [ ] Backward-compat: invoking =ah plan= without
+    - [X] =--iteration=0= rejected with a clear error message
+    - [X] Backward-compat: invoking =ah plan= without
       =--iteration= defaults to =auto= (mode change documented
       in the Composable-Branch-Agent-Workflow notes)
-    - [ ] =--dry-run= produces the draft only and exits before
+    - [X] =--dry-run= produces the draft only and exits before
       any review dispatch
-    - [ ] Help text for every new flag
+    - [X] Help text for every new flag
 
 *** Verification
     - test_name: test_plan_args_iteration_parse_single
       description: =ah plan --iteration=1 "goal"= parses to
         =IterationMode::Single=
-      status: pending
+      status: passed
     - test_name: test_plan_args_iteration_parse_auto
       description: =ah plan --iteration=auto= parses to
         =IterationMode::Auto= with the default cap
-      status: pending
+      status: passed
     - test_name: test_plan_args_iteration_parse_fixed
       description: =ah plan --iteration=3= parses to
         =IterationMode::Fixed(3)=
-      status: pending
+      status: passed
     - test_name: test_plan_args_iteration_zero_rejected
       description: =ah plan --iteration=0= is rejected at parse
         time with a clear error
-      status: pending
+      status: passed
     - test_name: test_plan_args_default_is_auto
       description: =ah plan "goal"= (no =--iteration= flag)
         parses to =IterationMode::Auto=
-      status: pending
+      status: passed
 
 ** IP-M2: Editor flow for the no-argument invocation
    :PROPERTIES:

@@ -136,6 +136,123 @@ pub struct PlanArgs {
     /// changing plan substance (milestones, deliverables, verification)
     #[arg(long, value_name = "FILE")]
     pub fix_format: Option<PathBuf>,
+
+    /// Iteration mode: `1` = draft only (no review loop), `auto` = converge
+    /// loop bounded by --max-iterations, or a positive integer N (>=2) for
+    /// exactly N review-and-fix cycles followed by one final review pass.
+    /// The value `0` is rejected. Omitted entirely defaults to `auto`.
+    #[arg(long, value_name = "VALUE")]
+    pub iteration: Option<String>,
+
+    /// Safety cap for `--iteration=auto`. Ignored in `1` and explicit-N
+    /// modes.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_ITERATIONS)]
+    pub max_iterations: usize,
+
+    /// Skip the final review-only pass after the last fix. Reduces token
+    /// cost; the milestone file may contain unverified fixes from the last
+    /// round.
+    #[arg(long)]
+    pub no_final_review: bool,
+
+    /// Produce the draft only and exit before any review dispatch. Useful
+    /// for inspecting the planner's first output.
+    // Note: the actual dry-run branching is implemented in a later milestone;
+    // IP-M1 only wires the flag into the parser surface.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Spec file(s) the planner should treat as pre-identified relevant
+    /// context. Repeatable; discovery still runs but these are reported as
+    /// already in-scope.
+    #[arg(long = "related-spec", value_name = "PATH")]
+    pub related_spec: Vec<PathBuf>,
+
+    /// Directory the inferred output path falls under when `--output` is
+    /// not given.
+    #[arg(long, value_name = "DIR", default_value = "specs/Public")]
+    pub directory: PathBuf,
+
+    /// When the output path already exists, move it to `<output>.bak`
+    /// before writing the new file.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Default safety cap for `--iteration=auto`. Matches the value documented
+/// in `specs/Public/Iterative-Planning.md` ("Flags" table).
+pub const DEFAULT_MAX_ITERATIONS: usize = 5;
+
+/// Parsed form of the `--iteration` flag.
+///
+/// See `specs/Public/Iterative-Planning.md` and `Iterative-Planning-
+/// Decisions.md` D5: `--iteration=1` is the single-pass surface; omitting
+/// the flag entirely defaults to `Auto` with the `--max-iterations` cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IterationMode {
+    /// `--iteration=1`: produce the draft only; skip the review loop.
+    Single,
+    /// `--iteration=auto` (or no `--iteration` flag): converge loop with
+    /// the given safety cap.
+    Auto { max: usize },
+    /// `--iteration=N` for N >= 2: exactly N review-and-fix cycles
+    /// followed by one final review-only pass.
+    Fixed(usize),
+}
+
+/// Parse the `--iteration` flag value (if present) together with the
+/// `--max-iterations` cap into an [`IterationMode`].
+///
+/// Rules:
+/// - `None`             => `Auto { max }` (default when the flag is
+///   absent; see decision D5).
+/// - `Some("auto")`     => `Auto { max }`.
+/// - `Some("1")`        => `Single`.
+/// - `Some("N")` (N>=2) => `Fixed(N)`.
+/// - `Some("0")`        => error (with a clear message).
+/// - Any other string   => error.
+pub fn parse_iteration_mode(
+    iteration: Option<&str>,
+    max_iterations: usize,
+) -> Result<IterationMode> {
+    let raw = match iteration {
+        None => {
+            return Ok(IterationMode::Auto {
+                max: max_iterations,
+            });
+        }
+        Some(s) => s.trim(),
+    };
+
+    if raw.eq_ignore_ascii_case("auto") {
+        return Ok(IterationMode::Auto {
+            max: max_iterations,
+        });
+    }
+
+    let n: usize = raw.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid value for --iteration: '{}': expected '1', 'auto', \
+             or a positive integer",
+            raw
+        )
+    })?;
+
+    if n == 0 {
+        anyhow::bail!("iteration count must be >= 1 or 'auto'");
+    }
+    if n == 1 {
+        Ok(IterationMode::Single)
+    } else {
+        Ok(IterationMode::Fixed(n))
+    }
+}
+
+impl PlanArgs {
+    /// Resolve the iteration mode from the parsed flag values.
+    pub fn iteration_mode(&self) -> Result<IterationMode> {
+        parse_iteration_mode(self.iteration.as_deref(), self.max_iterations)
+    }
 }
 
 impl PlanArgs {
@@ -1876,5 +1993,80 @@ mod tests {
                 ms.id
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // IP-M1: --iteration / --max-iterations parsing
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_plan_args_iteration_parse_single() {
+        let cli = TestCli::try_parse_from(["test", "--iteration=1", "goal"])
+            .expect("--iteration=1 should parse");
+        assert_eq!(cli.plan.iteration.as_deref(), Some("1"));
+        assert_eq!(
+            cli.plan.iteration_mode().expect("mode resolves"),
+            IterationMode::Single
+        );
+    }
+
+    #[test]
+    fn test_plan_args_iteration_parse_auto() {
+        let cli = TestCli::try_parse_from(["test", "--iteration=auto", "goal"])
+            .expect("--iteration=auto should parse");
+        assert_eq!(
+            cli.plan.iteration_mode().expect("mode resolves"),
+            IterationMode::Auto {
+                max: DEFAULT_MAX_ITERATIONS,
+            }
+        );
+    }
+
+    #[test]
+    fn test_plan_args_iteration_parse_fixed() {
+        let cli = TestCli::try_parse_from(["test", "--iteration=3", "goal"])
+            .expect("--iteration=3 should parse");
+        assert_eq!(
+            cli.plan.iteration_mode().expect("mode resolves"),
+            IterationMode::Fixed(3)
+        );
+    }
+
+    #[test]
+    fn test_plan_args_iteration_zero_rejected() {
+        // The flag parses (clap accepts the string), but iteration_mode()
+        // rejects `0` with a clear error.
+        let cli = TestCli::try_parse_from(["test", "--iteration=0", "goal"])
+            .expect("--iteration=0 is accepted by the parser surface");
+        let err = cli.plan.iteration_mode().expect_err("--iteration=0 must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(">= 1") || msg.contains("auto"),
+            "error message should explain the rule, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_plan_args_default_is_auto() {
+        let cli =
+            TestCli::try_parse_from(["test", "goal"]).expect("bare `ah plan goal` should parse");
+        assert!(cli.plan.iteration.is_none());
+        assert_eq!(
+            cli.plan.iteration_mode().expect("mode resolves"),
+            IterationMode::Auto {
+                max: DEFAULT_MAX_ITERATIONS,
+            }
+        );
+    }
+
+    #[test]
+    fn test_plan_args_iteration_with_custom_max() {
+        let cli =
+            TestCli::try_parse_from(["test", "--iteration=auto", "--max-iterations", "9", "goal"])
+                .expect("--iteration=auto with custom cap should parse");
+        assert_eq!(
+            cli.plan.iteration_mode().expect("mode resolves"),
+            IterationMode::Auto { max: 9 }
+        );
     }
 }
