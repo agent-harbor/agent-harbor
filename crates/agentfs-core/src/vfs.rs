@@ -5647,10 +5647,34 @@ impl FsCore {
                 if let Some(backstore) = &self.backstore {
                     use std::os::unix::io::IntoRawFd;
 
-                    // Use effective_vfs_path for constructing the upper path
-                    let upper_path = backstore
-                        .root_path()
-                        .join(effective_vfs_path.strip_prefix("/").unwrap_or(effective_vfs_path));
+                    // Pick the upper-layer host path symmetric with the
+                    // create branch: HostFs backstores get
+                    // `backstore.root_path()/vfs_path`; InMemory backstores
+                    // declare themselves with an empty root_path and fall
+                    // back to the workspace `path` so the open lands on the
+                    // same kernel inode that the create branch left for
+                    // the SCM_RIGHTS twin + cached `MetadataOnlyFd`.
+                    //
+                    // Without this fallback, joining the empty backstore
+                    // root with the vfs_path produces a *relative* path
+                    // like `metadata_test.txt` which the daemon's
+                    // `open(2)` resolves against its own CWD — a different
+                    // inode (or no inode at all) than the cached fd from
+                    // the create branch.  Truncates/writes through that
+                    // bogus fd land on the wrong file, and the cached
+                    // fd's `fstat(2)` keeps reporting the original 21-byte
+                    // size after `truncate(2)` to 10 returns 0 — exactly
+                    // the `truncate verification failed: expected size=10,
+                    // got 21` failure seen in
+                    // `interpose_end_to_end_metadata_operations::case_1`
+                    // (InMemory mode).
+                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                        path.to_path_buf()
+                    } else {
+                        backstore.root_path().join(
+                            effective_vfs_path.strip_prefix("/").unwrap_or(effective_vfs_path),
+                        )
+                    };
 
                     let mut open_options = std::fs::OpenOptions::new();
                     open_options.read(read);
@@ -9954,12 +9978,37 @@ impl FsCore {
         let times_for_disk = times.clone();
         self.update_node_times_with_specs(pid, node_id, times)?;
         // Also propagate to the on-disk file when running in interpose
-        // mode against a HostFs backstore — the `lstat`/`stat` paths
-        // overlay times from `MetadataOnlyFd::fstat` (cached fd) or
-        // `lower_fs.stat` (path-walk fallback) for workspace files, and
-        // both of those return the kernel's "real" inode times, not the
-        // upper-VFS values we just set. Without this propagation the
-        // VFS update is silently overwritten on the next stat.
+        // mode — the `lstat`/`stat` paths overlay times from
+        // `MetadataOnlyFd::fstat` (cached fd, for files created via
+        // interpose fd_open) or `lower_fs.stat` (path-walk fallback for
+        // pre-existing lower-layer files), and both of those return the
+        // kernel's "real" inode times, not the upper-VFS values we just
+        // set. Without this propagation the VFS update is silently
+        // overwritten on the next stat.
+        //
+        // Propagation strategy:
+        //   1. If the node has a cached `passthrough_fd`, prefer
+        //      `futimens(2)` on it.  The cached fd points at the upper
+        //      backstore inode that was just created (see `fd_open`
+        //      create branch), so this hits exactly the same inode that
+        //      `MetadataOnlyFd::fstat` will read from on the next stat
+        //      — regardless of whether the caller-visible host path
+        //      matches the backstore path (it usually doesn't:
+        //      `backstore.root_path = $temp/backstore`, caller-visible
+        //      path = `$workspace/file`).  This is the case for files
+        //      created via interpose; without it,
+        //      `propagate_times_to_disk(path, ...)` below would target
+        //      the workspace path which simply doesn't exist on disk
+        //      and would fail with ENOENT, leaving the next
+        //      `MetadataOnlyFd::fstat` to report the kernel's
+        //      auto-updated wall-clock time.
+        //   2. Otherwise (no cached fd, or `AT_SYMLINK_NOFOLLOW` so we
+        //      must operate on the symlink rather than the cached fd's
+        //      target inode), fall back to
+        //      `propagate_times_to_disk(path, ...)`.  This covers
+        //      pre-existing lower-layer files reached via
+        //      `lower_fs.stat` (they live on the workspace path), and
+        //      symlinks where the cached fd would be the target.
         //
         // `utimensat` failures here are non-fatal: a daemon-restart
         // between create and update, an EACCES against a read-only
@@ -9969,32 +10018,39 @@ impl FsCore {
         // materialises on disk we'll re-sync there.
         #[cfg(unix)]
         if self.config.interpose.enabled {
-            self.propagate_times_to_disk(path, times_for_disk, flags);
+            let mut handled_via_cached_fd = false;
+            if !nofollow {
+                let cached = {
+                    let nodes = self.nodes.lock().unwrap();
+                    nodes.get(&node_id).and_then(|node| node.passthrough_fd.as_ref().cloned())
+                };
+                if let Some(fd) = cached {
+                    let ts = Self::times_to_kernel_timespec(times_for_disk.as_ref());
+                    if fd.futimens(&ts).is_ok() {
+                        handled_via_cached_fd = true;
+                    }
+                    // If futimens(2) failed (e.g. cached fd was closed
+                    // out from under us), fall through to the path-walk
+                    // fallback below.
+                }
+            }
+            if !handled_via_cached_fd {
+                self.propagate_times_to_disk(path, times_for_disk, flags);
+            }
         }
         Ok(())
     }
 
-    /// Apply `times` to the on-disk file at `host_path` via
-    /// `libc::utimensat(AT_FDCWD, …)`. Honours `AT_SYMLINK_NOFOLLOW` by
-    /// passing the flag through to the kernel. Best-effort: errors are
-    /// swallowed, see the call site in `utimensat` for the rationale.
+    /// Convert a `(atime, mtime)` `TimespecData` pair (the daemon-wire
+    /// format) into kernel `libc::timespec` slots, or default to
+    /// `UTIME_NOW` for both when `times` is `None`.  Preserves the
+    /// `UTIME_NOW` / `UTIME_OMIT` sentinels the daemon already encoded
+    /// in `tv_nsec`.
     #[cfg(unix)]
-    fn propagate_times_to_disk(
-        &self,
-        host_path: &Path,
-        times: Option<(TimespecData, TimespecData)>,
-        flags: u32,
-    ) {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(c_path) = std::ffi::CString::new(host_path.as_os_str().as_bytes()) else {
-            return;
-        };
-        // Either `Some((atime, mtime))` from the caller, or `None`
-        // meaning UTIME_NOW for both (POSIX). Convert `TimespecData`
-        // (the daemon-wire format) into kernel `timespec` slots,
-        // preserving `UTIME_NOW`/`UTIME_OMIT` sentinels (the daemon
-        // already encodes them in `tv_nsec`).
-        let ts: [libc::timespec; 2] = match times {
+    fn times_to_kernel_timespec(
+        times: Option<&(TimespecData, TimespecData)>,
+    ) -> [libc::timespec; 2] {
+        match times {
             Some((at, mt)) => [
                 libc::timespec {
                     tv_sec: at.tv_sec as libc::time_t,
@@ -10015,7 +10071,25 @@ impl FsCore {
                     tv_nsec: libc::UTIME_NOW,
                 },
             ],
+        }
+    }
+
+    /// Apply `times` to the on-disk file at `host_path` via
+    /// `libc::utimensat(AT_FDCWD, …)`. Honours `AT_SYMLINK_NOFOLLOW` by
+    /// passing the flag through to the kernel. Best-effort: errors are
+    /// swallowed, see the call site in `utimensat` for the rationale.
+    #[cfg(unix)]
+    fn propagate_times_to_disk(
+        &self,
+        host_path: &Path,
+        times: Option<(TimespecData, TimespecData)>,
+        flags: u32,
+    ) {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(host_path.as_os_str().as_bytes()) else {
+            return;
         };
+        let ts = Self::times_to_kernel_timespec(times.as_ref());
         let kernel_flags = if (flags & crate::platform::AT_SYMLINK_NOFOLLOW) != 0 {
             libc::AT_SYMLINK_NOFOLLOW
         } else {
