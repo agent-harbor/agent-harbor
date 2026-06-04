@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Initiative complete.  Production cutover per the Production Cutover Runbook below — flip =platform_bot_token_source= to =File(...)= and swap the platform bot's =TelegramApiClient= from =MockTelegramApiClient= to =RealTelegramApiClient=.  All branded-bot administration, deep-link onboarding, supervisor wiring, webhook transport, and quota enforcement are in place and exercised against =MockTelegramApiClient= + wiremock by the M0-M5 test suites.
-  :last_updated: 2026-06-02
-  :current_milestone: M5
-  :executive_summary: M0+M1+M2+M3+M4+M5 done; cutover is one config knob.
+  :next_steps: M7 — group rooms + attention model + agent tool surface — is the next functional layer on top of the M6 unified routes.  Production cutover is still one config flip (=platform_bot_token_source= → =File(...)= ; swap =MockTelegramApiClient= for =RealTelegramApiClient= on the platform bot).
+  :last_updated: 2026-06-04
+  :current_milestone: M6
+  :executive_summary: M0-M6 done; M6 unified routes (chat/start-tokens, chat/{network}/webhook, chat/bindings) and renamed the binding store + start-token claim shape network-agnostic.  Cutover remains one config knob.
   :END:
 
 * Introduction
@@ -294,6 +294,9 @@
       description: Same scenario as above but using RealTelegramApiClient against wiremock — one canonical "real wire format" cell
       status: passed
 
+*** Notes
+    The M2 REST routes (=/api/v1/telegram/start-tokens=, =/api/v1/telegram/bindings=, =/api/v1/__test/telegram/push=) were renamed in M6 to =/api/v1/chat/start-tokens=, =/api/v1/chat/bindings=, =/api/v1/__test/chat/push= as part of the network-agnostic unification.  The test file =telegram_m2.rs= was also renamed to =chat_onboarding.rs= and its body shapes updated; the scenario assertions are unchanged.
+
 ** M3: Multi-bot supervisor
    :PROPERTIES:
    :status: completed
@@ -331,6 +334,9 @@
       description: getUpdates returning 409 moves the channels row to status=errored, populates last_error, and (after the StatusChanged notifier event) stops the worker
       status: passed
 
+*** Notes
+    The M3 dispatcher's binding lookup was retargeted in M6 from the single-tenant =TelegramBindingStore::get(telegram_user_id)= API to the network-agnostic =ChatBindingStore::get_active(channel_type, platform_user_id)= API.  Test bodies were updated mechanically; behaviour is unchanged.
+
 ** M4: Webhook transport
    :PROPERTIES:
    :status: completed
@@ -366,6 +372,9 @@
       file: crates/ah-rest-server/tests/telegram_m4.rs
       description: A channels row with production=true and transport=long_poll cannot start its worker without AH_ALLOW_PROD_LONGPOLL=1; the row's status flips to errored and last_error references the constraint
       status: passed
+
+*** Notes
+    The M4 webhook route was renamed in M6 from =POST /api/v1/channels/telegram/webhook/\{secret\}= to =POST /api/v1/chat/\{network\}/webhook/\{secret\}=.  The =ServerConfig::public_url_for_webhook= helper now produces the new shape; existing webhook secrets stored in =channels.webhook_url= rows still resolve because the handler matches by secret against the cross-tenant channels table.  Test URLs were updated; the supervisor + setWebhook/deleteWebhook plumbing is unchanged.
 
 ** M5: Per-team branded bots
    :PROPERTIES:
@@ -403,9 +412,12 @@
       description: With max_branded_bots_per_tenant=2, the 3rd branded telegram channel for a tenant returns 429; the platform-bot row and a second tenant's branded bots do not count against the cap
       status: passed
 
+*** Notes
+    The M5 branded-bot admin routes (=PUT /api/v1/channels/\{id\}/profile|commands|privacy=) were intentionally left under their Telegram-specific shape in M6 — they wrap Bot API methods that have no cross-network analogue yet.  The M5 start-token issuance request body now requires =\{"network": "telegram"\}= alongside the optional =channel_id= (M6 unification); the dispatcher's per-tenant scope enforcement is unchanged.
+
 ** M6: Route + schema unification (network-agnostic refactor)
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M5
    :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
    :END:
@@ -444,31 +456,31 @@
     - test_name: chat_start_token_round_trip
       file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: POST /api/v1/chat/start-tokens with body \{"network":"telegram","tenant_id":...\} returns \{token, deep_link, open_chat_url, expires_at\}; user follows deep_link → /start handler validates token → chat_user_bindings row inserted with channel_type='telegram'; subsequent inbound message routes to the bound tenant
-      status: pending
+      status: passed
     - test_name: chat_webhook_routes_by_network_segment
       file: crates/ah-rest-server/tests/chat_webhook.rs
       description: POST /api/v1/chat/telegram/webhook/\{secret\} with a Telegram update payload reaches the Telegram parser; the secret resolves to the matching manager_channels row; unknown {network} segments return 404; unknown secrets return 401
-      status: pending
+      status: passed
     - test_name: chat_bindings_list_and_revoke_across_networks
       file: crates/ah-rest-server/tests/chat_onboarding.rs
       description: GET /api/v1/chat/bindings returns the current user's bindings filtered by ?network= when provided; DELETE /api/v1/chat/bindings/\{id\} sets revoked_at and a subsequent inbound from that platform_user_id is rejected
-      status: pending
+      status: passed
     - test_name: schema_migration_preserves_m2_bindings
       file: crates/ah-rest-server/tests/migrations.rs
       description: Apply M6 migration to a DB populated with M2-style telegram_user_bindings rows; every row appears in chat_user_bindings with channel_type='telegram', platform_user_id = old telegram_user_id, platform_chat_id = old telegram_chat_id; no data loss; new unique-when-active index allows multiple tenant bindings per platform_user_id
-      status: pending
+      status: passed
     - test_name: legacy_telegram_routes_return_404
       file: crates/ah-rest-server/tests/chat_webhook.rs
       description: After M6, calls to /api/v1/telegram/start-tokens and /api/v1/channels/telegram/webhook/\{secret\} return 404 (no aliasing); confirms the cutover is clean
-      status: pending
+      status: passed
     - test_name: chat_channel_trait_telegram_impl_compiles
       file: crates/ah-bot-manager/src/lib.rs
       description: RealTelegramApiClient implements ConversationalChannel; the dispatcher consumes ConversationalChannel rather than TelegramApiClient directly; doctest exercises user_onboarding (returning OnboardingStrategy::DeepLink) + open_user_chat_url returning the expected t.me/* URLs
-      status: pending
+      status: passed
     - test_name: m2_m5_regression_suite_passes_against_chat_routes
       file: crates/ah-rest-server/tests/
       description: All M2-M5 test files, after URL/body updates, still pass against the renamed routes; signal that the rename is behavior-preserving
-      status: pending
+      status: passed
 
 ** M7: Group rooms + attention model + agent tool surface
    :PROPERTIES:

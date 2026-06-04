@@ -14,9 +14,9 @@
 //! by swapping in `RealTelegramApiClient` against a wiremock server.
 
 use ah_bot_manager::{
-    Chat, DbJtiSeenSet, InMemoryJtiSeenSet, JtiSeenSet, Message, MockTelegramApiClient,
-    RealTelegramApiClient, StartTokenClaims, StartTokenKey, StartTokenSigner, TelegramApiClient,
-    TelegramBindingStore, Update, User, fresh_jti,
+    Chat, ChatBindingStore, DbJtiSeenSet, InMemoryJtiSeenSet, JtiSeenSet, Message,
+    MockTelegramApiClient, RealTelegramApiClient, StartTokenClaims, StartTokenKey,
+    StartTokenSigner, TelegramApiClient, Update, User, fresh_jti,
 };
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::{
@@ -26,8 +26,8 @@ use ah_core::communication::{
 use ah_local_db::{Database, TenantContext};
 use ah_rest_server::Server;
 use ah_rest_server::channel_inbound::{
-    ChannelInboundDispatcher, HandlerReply, PlatformBotHooks, TELEGRAM_LINK_HINT_TEMPLATE,
-    TELEGRAM_START_TOKEN_SCOPE, parse_start_command, test_handler::ScriptedHandler,
+    CHAT_USER_BIND_SCOPE, ChannelInboundDispatcher, HandlerReply, PlatformBotHooks,
+    TELEGRAM_LINK_HINT_TEMPLATE, parse_start_command, test_handler::ScriptedHandler,
 };
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
@@ -51,9 +51,10 @@ fn signer_with_known_keys() -> (Arc<StartTokenSigner>, [u8; 32]) {
 fn claims_now(jti: &str, exp_offset_secs: i64) -> StartTokenClaims {
     let now = chrono::Utc::now().timestamp();
     StartTokenClaims {
+        network: "telegram".to_string(),
         tenant_id: "11111111-1111-1111-1111-111111111111".to_string(),
         ah_user_id: "user-1".to_string(),
-        scope: TELEGRAM_START_TOKEN_SCOPE.to_string(),
+        scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + exp_offset_secs,
         iat: now,
         jti: jti.to_string(),
@@ -148,7 +149,7 @@ async fn start_command_creates_binding() {
     let db = fresh_db().await;
     let (router, capture) = make_router_with_capture();
     let (signer, _) = signer_with_known_keys();
-    let bindings = Arc::new(TelegramBindingStore::new(db.clone()));
+    let bindings = Arc::new(ChatBindingStore::new(db.clone()));
     let seen: Arc<dyn JtiSeenSet> = Arc::new(InMemoryJtiSeenSet::new());
 
     // Mint a fresh token.
@@ -173,10 +174,10 @@ async fn start_command_creates_binding() {
     let msg = telegram_inbound(&format!("/start {token}"), 1001, 42, 7);
     dispatcher.handle_one(msg).await.expect("dispatch");
 
-    let stored = bindings.get("1001").await.expect("get").expect("binding");
+    let stored = bindings.get_active("telegram", "1001").await.expect("get").expect("binding");
     assert_eq!(stored.tenant_id, claims.tenant_id);
     assert_eq!(stored.ah_user_id, claims.ah_user_id);
-    assert_eq!(stored.telegram_chat_id, "42");
+    assert_eq!(stored.platform_chat_id, "42");
     assert!(stored.is_active(), "fresh binding is active");
 
     let sent = capture.sent();
@@ -191,7 +192,7 @@ async fn start_command_rejects_expired_token() {
     let db = fresh_db().await;
     let (router, capture) = make_router_with_capture();
     let (signer, _) = signer_with_known_keys();
-    let bindings = Arc::new(TelegramBindingStore::new(db.clone()));
+    let bindings = Arc::new(ChatBindingStore::new(db.clone()));
     let seen: Arc<dyn JtiSeenSet> = Arc::new(InMemoryJtiSeenSet::new());
 
     let claims = claims_now(&fresh_jti(), -10);
@@ -216,7 +217,7 @@ async fn start_command_rejects_expired_token() {
     dispatcher.handle_one(msg).await.expect("dispatch");
 
     // No binding created.
-    assert!(bindings.get("2002").await.unwrap().is_none());
+    assert!(bindings.get_active("telegram", "2002").await.unwrap().is_none());
 
     // A reply mentioning expiry was sent.
     let sent = capture.sent();
@@ -236,7 +237,7 @@ async fn start_command_rejects_replayed_token() {
     let db = fresh_db().await;
     let (router, capture) = make_router_with_capture();
     let (signer, _) = signer_with_known_keys();
-    let bindings = Arc::new(TelegramBindingStore::new(db.clone()));
+    let bindings = Arc::new(ChatBindingStore::new(db.clone()));
     let seen: Arc<dyn JtiSeenSet> = Arc::new(DbJtiSeenSet::new(db.clone()));
 
     let claims = claims_now(&fresh_jti(), 300);
@@ -260,19 +261,19 @@ async fn start_command_rejects_replayed_token() {
     // First use succeeds (binding created).
     let msg = telegram_inbound(&format!("/start {token}"), 3003, 44, 9);
     dispatcher.handle_one(msg).await.expect("first dispatch");
-    assert!(bindings.get("3003").await.unwrap().is_some());
+    assert!(bindings.get_active("telegram", "3003").await.unwrap().is_some());
 
     // Revoke the binding so the second use, if it created one, would
     // surface clearly.
-    bindings.revoke("3003").await.expect("revoke");
-    let after_revoke = bindings.get("3003").await.unwrap().expect("present");
+    bindings.revoke("telegram", "3003").await.expect("revoke");
+    let after_revoke = bindings.get_active("telegram", "3003").await.unwrap().expect("present");
     assert!(!after_revoke.is_active());
 
     // Second use of the SAME token must fail (replay).
     let msg2 = telegram_inbound(&format!("/start {token}"), 3003, 44, 10);
     dispatcher.handle_one(msg2).await.expect("second dispatch");
     // Binding should still be inactive (no re-binding).
-    let after_replay = bindings.get("3003").await.unwrap().expect("present");
+    let after_replay = bindings.get_active("telegram", "3003").await.unwrap().expect("present");
     assert!(
         !after_replay.is_active(),
         "replayed token must not re-activate the binding"
@@ -298,12 +299,15 @@ async fn dispatcher_routes_by_binding_lookup() {
     let db = fresh_db().await;
     let (router, capture) = make_router_with_capture();
     let (signer, _) = signer_with_known_keys();
-    let bindings = Arc::new(TelegramBindingStore::new(db.clone()));
+    let bindings = Arc::new(ChatBindingStore::new(db.clone()));
     let seen: Arc<dyn JtiSeenSet> = Arc::new(InMemoryJtiSeenSet::new());
 
     // Seed a binding for telegram_user_id=4004 → tenant T_A.
     let tenant_a = "11111111-1111-1111-1111-111111111111";
-    bindings.upsert("4004", "55", tenant_a, "user-a").await.expect("seed binding");
+    bindings
+        .upsert("telegram", "4004", "55", tenant_a, "user-a")
+        .await
+        .expect("seed binding");
 
     let (handler, mut seen_rx) =
         ScriptedHandler::new([Some(HandlerReply::text("from tenant-A agent"))]);
@@ -350,7 +354,7 @@ async fn dispatcher_replies_with_link_hint_for_unbound_user() {
     let db = fresh_db().await;
     let (router, capture) = make_router_with_capture();
     let (signer, _) = signer_with_known_keys();
-    let bindings = Arc::new(TelegramBindingStore::new(db.clone()));
+    let bindings = Arc::new(ChatBindingStore::new(db.clone()));
     let seen: Arc<dyn JtiSeenSet> = Arc::new(InMemoryJtiSeenSet::new());
 
     let (handler, mut seen_rx) = ScriptedHandler::new(Vec::<Option<HandlerReply>>::new());
@@ -398,22 +402,28 @@ async fn dispatcher_replies_with_link_hint_for_unbound_user() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bindings_rest_round_trip() {
     let db = fresh_db().await;
-    let bindings = TelegramBindingStore::new(db.clone());
+    let bindings = ChatBindingStore::new(db.clone());
     let default_tenant = TenantContext::default();
     let ah_user = default_tenant.tenant_id().as_str().to_string();
-    bindings.upsert("11", "100", &ah_user, &ah_user).await.expect("seed 1");
-    bindings.upsert("22", "200", &ah_user, &ah_user).await.expect("seed 2");
+    bindings
+        .upsert("telegram", "11", "100", &ah_user, &ah_user)
+        .await
+        .expect("seed 1");
+    bindings
+        .upsert("telegram", "22", "200", &ah_user, &ah_user)
+        .await
+        .expect("seed 2");
 
     // List returns both.
-    let listed = bindings.list_for_user(&ah_user).await.expect("list");
+    let listed = bindings.list_for_user(&ah_user, None, None).await.expect("list");
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().all(|b| b.is_active()));
 
     // Revoke one.
-    bindings.revoke("11").await.expect("revoke");
-    let after = bindings.list_for_user(&ah_user).await.expect("list after revoke");
+    bindings.revoke("telegram", "11").await.expect("revoke");
+    let after = bindings.list_for_user(&ah_user, None, None).await.expect("list after revoke");
     let by_id: HashMap<String, _> =
-        after.into_iter().map(|b| (b.telegram_user_id.clone(), b)).collect();
+        after.into_iter().map(|b| (b.platform_user_id.clone(), b)).collect();
     assert!(!by_id["11"].is_active(), "revoked binding is inactive");
     assert!(by_id["22"].is_active(), "untouched binding still active");
 }
@@ -444,9 +454,10 @@ async fn shared_bot_end_to_end_onboarding_mock() {
 
     // Mint a start token via the signer that the state already owns.
     let claims = StartTokenClaims {
+        network: "telegram".to_string(),
         tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
         ah_user_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
-        scope: TELEGRAM_START_TOKEN_SCOPE.to_string(),
+        scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: chrono::Utc::now().timestamp() + 300,
         iat: chrono::Utc::now().timestamp(),
         jti: fresh_jti(),
@@ -569,9 +580,10 @@ async fn shared_bot_end_to_end_onboarding_wiremock() {
         Vec::new(),
     ));
     let claims = StartTokenClaims {
+        network: "telegram".to_string(),
         tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
         ah_user_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
-        scope: TELEGRAM_START_TOKEN_SCOPE.to_string(),
+        scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: chrono::Utc::now().timestamp() + 300,
         iat: chrono::Utc::now().timestamp(),
         jti: fresh_jti(),
@@ -726,7 +738,7 @@ async fn shared_bot_end_to_end_onboarding_wiremock() {
 // ---------------------------------------------------------------------------
 
 /// `test_push_endpoint_routes_to_mock_client` — POST
-/// /api/v1/__test/telegram/push surfaces the update in the active
+/// /api/v1/__test/chat/push surfaces the update in the active
 /// MockTelegramApiClient's get_updates stream.
 #[cfg(feature = "test-mocks")]
 #[tokio::test(flavor = "multi_thread")]
@@ -761,7 +773,7 @@ async fn test_push_endpoint_routes_to_mock_client() {
     });
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!("http://{}/api/v1/__test/telegram/push", addr))
+        .post(format!("http://{}/api/v1/__test/chat/push", addr))
         .json(&payload)
         .send()
         .await
@@ -779,7 +791,7 @@ async fn test_push_endpoint_routes_to_mock_client() {
 }
 
 /// `test_push_endpoint_404_when_mocks_disabled` — With the test-mocks
-/// feature off, /api/v1/__test/telegram/push returns 404.
+/// feature off, /api/v1/__test/chat/push returns 404.
 #[cfg(not(feature = "test-mocks"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_push_endpoint_404_when_mocks_disabled() {
@@ -799,7 +811,7 @@ async fn test_push_endpoint_404_when_mocks_disabled() {
     let payload = serde_json::json!({"update_id": 1});
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!("http://{}/api/v1/__test/telegram/push", addr))
+        .post(format!("http://{}/api/v1/__test/chat/push", addr))
         .json(&payload)
         .send()
         .await
@@ -827,4 +839,401 @@ fn parse_start_command_accepts_various_forms() {
     // Non-/start messages return None.
     assert_eq!(parse_start_command("hello"), None);
     assert_eq!(parse_start_command(""), None);
+}
+
+// ---------------------------------------------------------------------------
+// M6 verification tests
+// ---------------------------------------------------------------------------
+
+/// `chat_start_token_round_trip` — POST /api/v1/chat/start-tokens with
+/// body `{"network":"telegram","tenant_id":...}` returns
+/// `{token, deep_link, open_chat_url, expires_at}`; the dispatcher
+/// validates the token via the `/start` handler and a binding row is
+/// persisted; a subsequent inbound from the same platform user routes
+/// to the bound tenant.
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_start_token_round_trip() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let mock = Arc::new(MockTelegramApiClient::new());
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: ":memory:".to_string(),
+        ..ServerConfig::default()
+    };
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    state.platform_telegram_client = Some(mock.clone() as Arc<dyn TelegramApiClient>);
+
+    // Capture references we need to drive the test after the server
+    // takes ownership of the state.
+    let bindings = state.chat_bindings.clone();
+
+    let (handler, _seen_rx) = ScriptedHandler::new(
+        std::iter::repeat_with(|| Some(HandlerReply::text("M6 round-trip agent reply"))).take(4),
+    );
+    let server = Server::with_state(config, state)
+        .await
+        .expect("server")
+        .with_chat_handler(handler);
+    let bound = server.bind().await.expect("bind");
+    let addr = bound.local_addr();
+    let serve = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    // (1) POST /api/v1/chat/start-tokens with body
+    //     `{"network":"telegram"}` returns the new response shape.
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/api/v1/chat/start-tokens"))
+        .json(&serde_json::json!({ "network": "telegram" }))
+        .send()
+        .await
+        .expect("POST start-tokens");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "POST /api/v1/chat/start-tokens with network=telegram must succeed"
+    );
+    let body: serde_json::Value = resp.json().await.expect("json");
+    let token = body
+        .get("token")
+        .and_then(|v| v.as_str())
+        .expect("response.token present")
+        .to_string();
+    let deep_link = body
+        .get("deep_link")
+        .and_then(|v| v.as_str())
+        .expect("response.deep_link present")
+        .to_string();
+    let open_chat_url = body
+        .get("open_chat_url")
+        .and_then(|v| v.as_str())
+        .expect("response.open_chat_url present")
+        .to_string();
+    let _expires_at = body
+        .get("expires_at")
+        .and_then(|v| v.as_i64())
+        .expect("response.expires_at present");
+    assert!(
+        deep_link.starts_with("https://t.me/"),
+        "deep_link must be a t.me URL; got {deep_link}"
+    );
+    assert!(
+        deep_link.contains("?start="),
+        "deep_link must carry ?start=<jwt>; got {deep_link}"
+    );
+    assert!(
+        open_chat_url.starts_with("https://t.me/"),
+        "open_chat_url must be a t.me URL; got {open_chat_url}"
+    );
+    assert!(
+        !open_chat_url.contains("?"),
+        "open_chat_url must not carry a query string; got {open_chat_url}"
+    );
+
+    // (2) Unsupported networks return 400.
+    let resp = client
+        .post(format!("http://{addr}/api/v1/chat/start-tokens"))
+        .json(&serde_json::json!({ "network": "slack" }))
+        .send()
+        .await
+        .expect("POST start-tokens slack");
+    assert_eq!(
+        resp.status().as_u16(),
+        400,
+        "unsupported network must return 400; got {}",
+        resp.status()
+    );
+
+    // (3) Push the /start payload — the dispatcher validates the token
+    //     and persists a chat_user_bindings row with channel_type='telegram'.
+    mock.push_update(Update {
+        update_id: 1,
+        message: Some(Message {
+            message_id: 11,
+            from: Some(User {
+                id: 7777,
+                is_bot: Some(false),
+                username: Some("alice".to_string()),
+            }),
+            chat: Chat {
+                id: 9999,
+                r#type: Some("private".to_string()),
+            },
+            date: 1700000000,
+            text: Some(format!("/start {token}")),
+        }),
+    });
+    // Wait for the binding to land in the DB.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut binding = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(b) = bindings.get_active("telegram", "7777").await.unwrap_or(None) {
+            binding = Some(b);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let binding = binding.expect("binding row not persisted after /start");
+    assert_eq!(binding.channel_type, "telegram");
+    assert_eq!(binding.platform_user_id, "7777");
+    assert_eq!(binding.platform_chat_id, "9999");
+    assert!(binding.is_active(), "fresh binding must be active");
+
+    // (4) A normal message from the same user routes to the bound
+    //     tenant's agent and the scripted reply lands on the mock outbox.
+    mock.push_update(Update {
+        update_id: 2,
+        message: Some(Message {
+            message_id: 12,
+            from: Some(User {
+                id: 7777,
+                is_bot: Some(false),
+                username: Some("alice".to_string()),
+            }),
+            chat: Chat {
+                id: 9999,
+                r#type: Some("private".to_string()),
+            },
+            date: 1700000001,
+            text: Some("hello bound agent".to_string()),
+        }),
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while mock.outbox().len() < 2 {
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "expected 2 outbound sends (start + agent reply); got {}: {:?}",
+                mock.outbox().len(),
+                mock.outbox()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let outbox = mock.outbox();
+    assert!(
+        outbox[0].text.to_lowercase().contains("connected"),
+        "first reply should be /start success, got: {}",
+        outbox[0].text
+    );
+    assert!(
+        outbox[1].text.contains("M6 round-trip agent reply"),
+        "second reply should be the scripted agent text, got: {}",
+        outbox[1].text
+    );
+
+    serve.abort();
+}
+
+/// `chat_bindings_list_and_revoke_across_networks` — GET
+/// /api/v1/chat/bindings returns the authed user's bindings; the
+/// optional `?network=` query filters by channel_type; DELETE
+/// /api/v1/chat/bindings/{id} sets revoked_at and a subsequent
+/// inbound from that platform_user_id is rejected (link-hint
+/// response, no agent dispatch).
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_bindings_list_and_revoke_across_networks() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let mock = Arc::new(MockTelegramApiClient::new());
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: ":memory:".to_string(),
+        ..ServerConfig::default()
+    };
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    state.platform_telegram_client = Some(mock.clone() as Arc<dyn TelegramApiClient>);
+
+    let bindings = state.chat_bindings.clone();
+    let ah_user = ah_local_db::DEFAULT_TENANT_ID;
+    // Seed two telegram + one (hypothetical) slack binding for the
+    // authed user.  The slack binding is a stand-in for the future
+    // cross-network case — its presence proves the filter works.
+    bindings
+        .upsert("telegram", "1111", "100", ah_user, ah_user)
+        .await
+        .expect("seed telegram 1");
+    bindings
+        .upsert("telegram", "2222", "200", ah_user, ah_user)
+        .await
+        .expect("seed telegram 2");
+    bindings
+        .upsert("slack", "U-AAA", "C-AAA", ah_user, ah_user)
+        .await
+        .expect("seed slack 1");
+
+    let (handler, _seen_rx) = ScriptedHandler::new(
+        std::iter::repeat_with(|| Some(HandlerReply::text("M6 list/revoke agent reply"))).take(2),
+    );
+    let server = Server::with_state(config, state)
+        .await
+        .expect("server")
+        .with_chat_handler(handler);
+    let bound = server.bind().await.expect("bind");
+    let addr = bound.local_addr();
+    let serve = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // (a) GET /api/v1/chat/bindings — unfiltered list returns all three.
+    let resp = client
+        .get(format!("http://{addr}/api/v1/chat/bindings"))
+        .send()
+        .await
+        .expect("GET bindings");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: serde_json::Value = resp.json().await.expect("json");
+    let listed = body.get("bindings").and_then(|v| v.as_array()).expect("bindings[]");
+    assert_eq!(
+        listed.len(),
+        3,
+        "unfiltered list should return all 3 seeded rows, got {}",
+        listed.len()
+    );
+    // Confirm the new field shape: channel_type, platform_user_id,
+    // platform_chat_id (not telegram_user_id etc.).
+    for entry in listed {
+        assert!(
+            entry.get("channel_type").is_some(),
+            "binding view must carry channel_type; got {entry:?}"
+        );
+        assert!(
+            entry.get("platform_user_id").is_some(),
+            "binding view must carry platform_user_id; got {entry:?}"
+        );
+        assert!(
+            entry.get("platform_chat_id").is_some(),
+            "binding view must carry platform_chat_id; got {entry:?}"
+        );
+        assert!(
+            entry.get("telegram_user_id").is_none(),
+            "binding view must NOT carry telegram_user_id; got {entry:?}"
+        );
+    }
+
+    // (b) GET /api/v1/chat/bindings?network=telegram — only telegrams.
+    let resp = client
+        .get(format!(
+            "http://{addr}/api/v1/chat/bindings?network=telegram"
+        ))
+        .send()
+        .await
+        .expect("GET bindings?network=telegram");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: serde_json::Value = resp.json().await.expect("json");
+    let listed = body.get("bindings").and_then(|v| v.as_array()).expect("bindings[]");
+    assert_eq!(
+        listed.len(),
+        2,
+        "?network=telegram should return exactly 2 rows, got {}",
+        listed.len()
+    );
+    for entry in listed {
+        assert_eq!(
+            entry.get("channel_type").and_then(|v| v.as_str()),
+            Some("telegram"),
+            "filtered list must be telegram-only; got {entry:?}"
+        );
+    }
+
+    // (c) GET /api/v1/chat/bindings?network=slack — only the slack row.
+    let resp = client
+        .get(format!("http://{addr}/api/v1/chat/bindings?network=slack"))
+        .send()
+        .await
+        .expect("GET bindings?network=slack");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: serde_json::Value = resp.json().await.expect("json");
+    let listed = body.get("bindings").and_then(|v| v.as_array()).expect("bindings[]");
+    assert_eq!(listed.len(), 1, "?network=slack should return 1 row");
+    let slack_row = &listed[0];
+    let slack_id = slack_row.get("id").and_then(|v| v.as_i64()).expect("id");
+
+    // (d) DELETE /api/v1/chat/bindings/{slack_id} — revokes the slack
+    //     row.  Subsequent fetch shows revoked_at populated.
+    let resp = client
+        .delete(format!("http://{addr}/api/v1/chat/bindings/{slack_id}"))
+        .send()
+        .await
+        .expect("DELETE bindings/{id}");
+    assert_eq!(
+        resp.status().as_u16(),
+        204,
+        "DELETE must return 204 on success; got {}",
+        resp.status()
+    );
+    let after = bindings.get_by_id(slack_id).await.expect("get").expect("present");
+    assert!(!after.is_active(), "DELETE must mark the binding revoked");
+    assert!(after.revoked_at.is_some());
+
+    // (e) Cross-tenant 404: DELETE a non-existent id returns 404.
+    let resp = client
+        .delete(format!("http://{addr}/api/v1/chat/bindings/9999999"))
+        .send()
+        .await
+        .expect("DELETE non-existent");
+    assert_eq!(
+        resp.status().as_u16(),
+        404,
+        "DELETE for unknown id must return 404"
+    );
+
+    // (f) After revoking the telegram binding for `1111`, a subsequent
+    //     inbound from that user gets the link-hint and is NOT routed
+    //     to an agent.  Revoke through the REST endpoint to exercise
+    //     the full path.
+    let tg_id = listed.last().is_some(); // placeholder usage; we re-query for the telegram id.
+    let _ = tg_id;
+    let listed_tg = bindings
+        .list_for_user(ah_user, Some("telegram"), None)
+        .await
+        .expect("list telegram");
+    let tg_1111 = listed_tg.iter().find(|b| b.platform_user_id == "1111").expect("1111 binding");
+    let resp = client
+        .delete(format!("http://{addr}/api/v1/chat/bindings/{}", tg_1111.id))
+        .send()
+        .await
+        .expect("DELETE telegram binding");
+    assert_eq!(resp.status().as_u16(), 204);
+
+    mock.push_update(Update {
+        update_id: 99,
+        message: Some(Message {
+            message_id: 50,
+            from: Some(User {
+                id: 1111,
+                is_bot: Some(false),
+                username: Some("zoe".to_string()),
+            }),
+            chat: Chat {
+                id: 100,
+                r#type: Some("private".to_string()),
+            },
+            date: 1700000099,
+            text: Some("ping after revoke".to_string()),
+        }),
+    });
+    // The reply should be the link-hint — wait for one outbound, then
+    // assert its contents.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while mock.outbox().is_empty() {
+        if std::time::Instant::now() >= deadline {
+            panic!("expected a link-hint reply after revoke; outbox is empty");
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let outbox = mock.outbox();
+    let last = outbox.last().expect("at least one outbound");
+    assert!(
+        last.text.to_lowercase().contains("connect") || last.text.to_lowercase().contains("link"),
+        "revoked user should receive the link-hint, got: {}",
+        last.text
+    );
+
+    serve.abort();
 }

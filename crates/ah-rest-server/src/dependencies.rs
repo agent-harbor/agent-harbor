@@ -230,7 +230,7 @@ impl DefaultServerDependencies {
         // `platform_bot_token_source` unset and inject a
         // `MockTelegramApiClient` via `Server::with_platform_telegram_client`.
         let platform_telegram_client = build_platform_telegram_client(&config)?;
-        let telegram_bindings = Arc::new(ah_bot_manager::TelegramBindingStore::new(db.clone()));
+        let chat_bindings = Arc::new(ah_bot_manager::ChatBindingStore::new(db.clone()));
         let start_token_signer = Arc::new(
             ah_bot_manager::StartTokenSigner::generate()
                 .map_err(|e| anyhow::anyhow!("failed to generate StartTokenSigner key: {e}"))?,
@@ -270,7 +270,7 @@ impl DefaultServerDependencies {
             channel_store,
             data_key_manager,
             platform_telegram_client,
-            telegram_bindings,
+            chat_bindings,
             start_token_signer,
             start_token_seen,
             webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
@@ -494,35 +494,49 @@ async fn supervisor_row_to_registration(
     })
 }
 
-/// Test/internal helper: build the M2 deep-link onboarding primitives.
+/// Test/internal helper: build the deep-link onboarding primitives.
 ///
 /// Returns a tuple of:
 /// 1. `Option<Arc<dyn TelegramApiClient>>` — the platform-bot client.
 ///    Always `None` in this helper; tests that need a mock wire it
 ///    explicitly via `Server::with_platform_telegram_client` (or by
 ///    overwriting the field on `AppState` directly).
-/// 2. `Arc<TelegramBindingStore>` — the bindings store.
+/// 2. `Arc<ChatBindingStore>` — the bindings store.
 /// 3. `Arc<StartTokenSigner>` — a freshly-generated signer.
 /// 4. `Arc<DbJtiSeenSet>` — the persistent seen-set.
 ///
 /// Production paths use [`DefaultServerDependencies::new`] which calls
 /// the same helpers but additionally resolves the real platform-bot
 /// token from `ServerConfig::platform_bot_token_source`.
-pub type DefaultTelegramM2State = (
+///
+/// Renamed from `DefaultTelegramM2State` in M6 to reflect the
+/// network-agnostic binding store.
+pub type DefaultChatOnboardingState = (
     Option<Arc<dyn TelegramApiClient>>,
-    Arc<ah_bot_manager::TelegramBindingStore>,
+    Arc<ah_bot_manager::ChatBindingStore>,
     Arc<ah_bot_manager::StartTokenSigner>,
     Arc<ah_bot_manager::DbJtiSeenSet>,
 );
 
-pub fn build_default_telegram_m2_state(db: Arc<Database>) -> DefaultTelegramM2State {
-    let bindings = Arc::new(ah_bot_manager::TelegramBindingStore::new(db.clone()));
+/// Backwards-compatible type alias — points at [`DefaultChatOnboardingState`].
+/// Use the new name in new code.
+pub type DefaultTelegramM2State = DefaultChatOnboardingState;
+
+pub fn build_default_chat_onboarding_state(db: Arc<Database>) -> DefaultChatOnboardingState {
+    let bindings = Arc::new(ah_bot_manager::ChatBindingStore::new(db.clone()));
     let signer = Arc::new(
         ah_bot_manager::StartTokenSigner::generate()
             .expect("generate StartTokenSigner — internal RNG should never fail"),
     );
     let seen = Arc::new(ah_bot_manager::DbJtiSeenSet::new(db));
     (None, bindings, signer, seen)
+}
+
+/// Backwards-compatible alias for the test helper — delegates to the
+/// renamed [`build_default_chat_onboarding_state`].  The M2-era tests
+/// imported the old name; the renamed M6 ones use the new one.
+pub fn build_default_telegram_m2_state(db: Arc<Database>) -> DefaultChatOnboardingState {
+    build_default_chat_onboarding_state(db)
 }
 
 /// Resolve the shared platform-bot Telegram API client at server startup.

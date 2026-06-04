@@ -1,17 +1,30 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Signed start-tokens for the Telegram deep-link onboarding flow.
+//! Signed start-tokens for chat onboarding deep links.
 //!
-//! M2 of the Telegram-Chat initiative: the AH web UI mints a token via
-//! `POST /api/v1/telegram/start-tokens`, renders it as a
-//! `t.me/<bot>?start=<token>` link, the user taps it, Telegram invokes
-//! `/start <token>` on the platform bot, and the dispatcher's
-//! `/start` handler validates the token and persists a
-//! `(telegram_user_id → tenant_id, ah_user_id)` binding.
+//! Shared signer/verifier surface for the per-network deep-link
+//! onboarding flow (Telegram in M6; Slack/Discord/Teams/Zulip in later
+//! milestones).  The AH web UI mints a token via
+//! `POST /api/v1/chat/start-tokens`, renders it as a per-network deep
+//! link (e.g. `t.me/<bot>?start=<token>` for Telegram), the user taps
+//! it, the platform invokes `/start <token>` on the bot, and the
+//! dispatcher's `/start` handler validates the token and persists a
+//! `(channel_type, platform_user_id) → (tenant_id, ah_user_id)`
+//! binding.
 //!
-//! Algorithm: **EdDSA (Ed25519)** JWTs.  Payload mirrors the milestone
-//! file spec: `{tenant_id, ah_user_id, scope, exp, jti}`.
+//! Algorithm: **EdDSA (Ed25519)** JWTs.  Payload carries
+//! `{network, tenant_id, ah_user_id, scope, exp, jti}` plus an optional
+//! `bot_channel_id` for branded-bot binding.
+//!
+//! M6: the `network` claim was promoted to a first-class field
+//! distinguishing the chat platform.  The `scope` claim was generalized
+//! from the M2 `"telegram-bind"` constant to a network-agnostic
+//! `"user-bind"` (group-room binding will use `"room-bind"` in M7).
+//! Older M2 tokens carrying `scope = "telegram-bind"` and no `network`
+//! still verify because the dispatcher accepts both scopes for
+//! backwards compatibility — see the consume-side scope check at the
+//! call site.
 //!
 //! Replay defense: every `verify` checks `claims.jti` against a
 //! caller-provided `JtiSeenSet`.  The [`InMemoryJtiSeenSet`] in this
@@ -30,16 +43,24 @@ use std::sync::Mutex;
 
 /// Claims encoded into the start-token JWT.
 ///
-/// All fields are required except [`Self::bot_channel_id`].  `scope` is
-/// reserved for future fine-grained authorization (e.g. read-only bots);
-/// M2 always issues `"telegram-bind"`.
+/// All fields except [`Self::bot_channel_id`] are required when
+/// signing.  `network` and `scope` together specify the binding flow;
+/// M6 issues `network = "telegram"` and `scope = "user-bind"` for the
+/// shared platform-bot onboarding path.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StartTokenClaims {
+    /// M6: the chat network this token is bound to (`"telegram"`,
+    /// `"slack"`, ...).  Defaults to `"telegram"` on deserialization
+    /// for backwards compatibility with M2 tokens minted before this
+    /// field landed.
+    #[serde(default = "default_network")]
+    pub network: String,
     /// UUID of the tenant the binding will be created under.
     pub tenant_id: String,
     /// UUID (or string ID) of the AH user the binding belongs to.
     pub ah_user_id: String,
-    /// Capability scope.  M2: always `"telegram-bind"`.
+    /// Capability scope.  M6: `"user-bind"` for per-user deep-link
+    /// onboarding; `"room-bind"` (M7+) for per-room group binding.
     pub scope: String,
     /// Expiration (Unix seconds).
     pub exp: i64,
@@ -60,6 +81,10 @@ pub struct StartTokenClaims {
     /// route through the platform-bot path as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_channel_id: Option<String>,
+}
+
+fn default_network() -> String {
+    "telegram".to_string()
 }
 
 /// Errors returned by [`StartTokenSigner`] operations.
@@ -290,9 +315,10 @@ mod tests {
     fn claims_with_exp(exp_offset_secs: i64) -> StartTokenClaims {
         let now = chrono::Utc::now().timestamp();
         StartTokenClaims {
+            network: "telegram".to_string(),
             tenant_id: "11111111-1111-1111-1111-111111111111".to_string(),
             ah_user_id: "user-1".to_string(),
-            scope: "telegram-bind".to_string(),
+            scope: "user-bind".to_string(),
             exp: now + exp_offset_secs,
             iat: now,
             jti: fresh_jti(),
@@ -362,11 +388,11 @@ mod tests {
         let token = signer.sign(&claims).expect("sign");
 
         // First consume succeeds.
-        let first = signer.consume(&token, "telegram-bind", &seen).expect("first");
+        let first = signer.consume(&token, "user-bind", &seen).expect("first");
         assert_eq!(first.jti, claims.jti);
 
         // Second consume must fail with Replayed.
-        let err = signer.consume(&token, "telegram-bind", &seen).expect_err("replay must fail");
+        let err = signer.consume(&token, "user-bind", &seen).expect_err("replay must fail");
         assert!(matches!(err, StartTokenError::Replayed));
 
         // Scope mismatch is a distinct error type.
@@ -399,7 +425,7 @@ mod tests {
             vec![StartTokenKey::from_seed("k1", seed_old).expect("old verify")],
         );
         let decoded = rotated.verify(&token).expect("verify post-rotation");
-        assert_eq!(decoded.scope, "telegram-bind");
+        assert_eq!(decoded.scope, "user-bind");
 
         // Tokens issued by the rotated signer carry the new kid and
         // continue to verify.

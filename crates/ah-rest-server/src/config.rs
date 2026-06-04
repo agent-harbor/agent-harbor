@@ -217,7 +217,8 @@ impl ServerConfig {
     /// case should refuse the transport flip with a clear error.
     pub fn public_url_for_webhook(&self, secret: &str) -> Option<String> {
         let base = self.public_base_url.as_deref()?.trim_end_matches('/');
-        Some(format!("{base}/api/v1/channels/telegram/webhook/{secret}"))
+        // M6: routes were unified under `/api/v1/chat/{network}/webhook/{secret}`.
+        Some(format!("{base}/api/v1/chat/telegram/webhook/{secret}"))
     }
 }
 

@@ -16,9 +16,10 @@
 //!    tenant; the platform-bot row and other-tenant rows do not count.
 
 use ah_bot_manager::{
-    Chat, ChatAdministratorRights, CreateChannelParams, DbJtiSeenSet, InMemoryJtiSeenSet,
-    JtiSeenSet, Message, MockTelegramApiClient, StartTokenClaims, StartTokenKey, StartTokenSigner,
-    SupervisorChannelRow, TelegramApiClient, TelegramBindingStore, Update, User, fresh_jti,
+    Chat, ChatAdministratorRights, ChatBindingStore, CreateChannelParams, DbJtiSeenSet,
+    InMemoryJtiSeenSet, JtiSeenSet, Message, MockTelegramApiClient, StartTokenClaims,
+    StartTokenKey, StartTokenSigner, SupervisorChannelRow, TelegramApiClient, Update, User,
+    fresh_jti,
 };
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::{
@@ -28,7 +29,7 @@ use ah_core::communication::{
 use ah_local_db::{Database, TenantContext, TenantId};
 use ah_rest_server::Server;
 use ah_rest_server::channel_inbound::{
-    ChannelInboundDispatcher, HandlerReply, PlatformBotHooks, TELEGRAM_START_TOKEN_SCOPE,
+    CHAT_USER_BIND_SCOPE, ChannelInboundDispatcher, HandlerReply, PlatformBotHooks,
     test_handler::ScriptedHandler,
 };
 use ah_rest_server::config::ServerConfig;
@@ -272,10 +273,10 @@ async fn branded_bot_setup_round_trip() {
         "set_my_description must be called once with the request description"
     );
 
-    // ---- (c) POST /api/v1/telegram/start-tokens scoped to the row ----
+    // ---- (c) POST /api/v1/chat/start-tokens scoped to the row ----
     let resp = client
-        .post(format!("{url}/api/v1/telegram/start-tokens"))
-        .json(&json!({ "channel_id": row_id }))
+        .post(format!("{url}/api/v1/chat/start-tokens"))
+        .json(&json!({ "network": "telegram", "channel_id": row_id }))
         .send()
         .await
         .expect("POST start-tokens");
@@ -307,7 +308,7 @@ async fn branded_bot_setup_round_trip() {
     // the supervisor would install.
     let db = fresh_db().await;
     let (router, capture) = make_router_with_capture();
-    let bindings = Arc::new(TelegramBindingStore::new(db.clone()));
+    let bindings = Arc::new(ChatBindingStore::new(db.clone()));
     let seen: Arc<dyn JtiSeenSet> = Arc::new(InMemoryJtiSeenSet::new());
     let (script, _seen_rx) = ScriptedHandler::new([Some(HandlerReply::text(
         "branded-agent-reply for normal msg",
@@ -330,7 +331,11 @@ async fn branded_bot_setup_round_trip() {
     // /start <token> creates a binding.
     let start_msg = telegram_inbound(&format!("/start {token}"), 5005, 8888, 1);
     dispatcher.handle_one(start_msg).await.expect("dispatch /start");
-    let stored = bindings.get("5005").await.expect("get").expect("binding present");
+    let stored = bindings
+        .get_active("telegram", "5005")
+        .await
+        .expect("get")
+        .expect("binding present");
     assert_eq!(stored.tenant_id, claims.tenant_id);
     assert!(stored.is_active());
 
@@ -395,9 +400,10 @@ async fn branded_bot_start_token_scoped_to_tenant() {
 
     let now = chrono::Utc::now().timestamp();
     let claims_a = StartTokenClaims {
+        network: "telegram".to_string(),
         tenant_id: tenant_a.tenant_id().as_str().to_string(),
         ah_user_id: "user-A".to_string(),
-        scope: TELEGRAM_START_TOKEN_SCOPE.to_string(),
+        scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + 300,
         iat: now,
         jti: fresh_jti(),
@@ -408,7 +414,7 @@ async fn branded_bot_start_token_scoped_to_tenant() {
     // Tenant B's branded-bot dispatcher: tagged with its own row id
     // ("bot-B-row") so the scope check rejects tokens carrying any
     // other `bot_channel_id` claim.
-    let bindings = Arc::new(TelegramBindingStore::new(db.clone()));
+    let bindings = Arc::new(ChatBindingStore::new(db.clone()));
     let (router_b, capture_b) = make_router_with_capture();
     let (handler_b, mut seen_rx_b) = ScriptedHandler::new(Vec::<Option<HandlerReply>>::new());
     let dispatcher_b = ChannelInboundDispatcher::new(
@@ -432,7 +438,7 @@ async fn branded_bot_start_token_scoped_to_tenant() {
 
     // ---- Assertion 1: NO binding was created. ----
     assert!(
-        bindings.get("7007").await.unwrap().is_none(),
+        bindings.get_active("telegram", "7007").await.unwrap().is_none(),
         "wrong-bot start-token must not create a binding"
     );
 
@@ -484,7 +490,7 @@ async fn branded_bot_start_token_scoped_to_tenant() {
 
     let msg = telegram_inbound(&format!("/start {token_a}"), 7007, 1234, 2);
     dispatcher_a.handle_one(msg).await.expect("dispatch via correct bot");
-    let bound = bindings.get("7007").await.unwrap().expect("binding present");
+    let bound = bindings.get_active("telegram", "7007").await.unwrap().expect("binding present");
     assert_eq!(
         bound.tenant_id,
         tenant_a.tenant_id().as_str(),

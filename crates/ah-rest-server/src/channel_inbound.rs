@@ -18,7 +18,7 @@
 //! as a default and as a smoke test that the inbound→outbound loop works
 //! end-to-end without an agent runtime.
 
-use ah_bot_manager::{JtiSeenSet, StartTokenError, StartTokenSigner, TelegramBindingStore};
+use ah_bot_manager::{ChatBindingStore, JtiSeenSet, StartTokenError, StartTokenSigner};
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::{
     ChannelMessage, ChannelRouter, ConversationContext, InboundMessage, MessageId, Urgency,
@@ -31,8 +31,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-/// Scope embedded in every M2 deep-link onboarding token.
-pub const TELEGRAM_START_TOKEN_SCOPE: &str = "telegram-bind";
+/// Scope embedded in every M6 deep-link onboarding token (per-user
+/// platform-bot binding).  M2 used `"telegram-bind"`; the M6 unification
+/// rename made this network-agnostic so the same scope applies to
+/// future Slack / Discord / Teams onboarding flows.
+pub const CHAT_USER_BIND_SCOPE: &str = "user-bind";
 
 /// Reply text shown to an unbound Telegram user who DMs the platform bot.
 ///
@@ -47,8 +50,10 @@ Open your app and go to Settings → Connect Telegram to mint a one-time link.";
 /// readable.
 #[derive(Clone)]
 pub struct PlatformBotHooks {
-    /// Tenant-agnostic store of telegram_user_id → tenant/user bindings.
-    pub bindings: Arc<TelegramBindingStore>,
+    /// Tenant-agnostic store of `(channel_type, platform_user_id) →
+    /// tenant/user` bindings.  M6 renamed from `TelegramBindingStore`
+    /// to support every chat network.
+    pub bindings: Arc<ChatBindingStore>,
     /// Start-token signer for verifying `/start <token>` payloads.
     pub start_token_signer: Arc<StartTokenSigner>,
     /// Persistent JTI seen-set so replays are caught across restarts.
@@ -588,16 +593,18 @@ impl ChannelInboundDispatcher {
             return self.handle_start_command(token, &msg, &conv, &hooks, &registration).await;
         }
 
-        // Otherwise we need a binding for this telegram_user_id.  Without
-        // one, reply with the hint and do not dispatch.
+        // Otherwise we need a binding for this (channel_type,
+        // platform_user_id).  Without one, reply with the hint and do
+        // not dispatch.
         let Some(user_id) = msg.platform_user_id.as_deref() else {
             debug!("platform-bot inbound has no platform_user_id; dropping");
             return Ok(());
         };
+        let channel_type = msg.channel_type.as_str();
 
         let binding = hooks
             .bindings
-            .get(user_id)
+            .get_active(channel_type, user_id)
             .await
             .map_err(|e| anyhow::anyhow!("binding store lookup: {e}"))?;
 
@@ -606,14 +613,16 @@ impl ChannelInboundDispatcher {
         };
 
         // Update last_seen_at (best-effort).
-        let _ = hooks.bindings.mark_seen(user_id).await;
+        let _ = hooks.bindings.mark_seen(channel_type, user_id).await;
 
         // Route to the bound tenant's agent (replaces the M0 per-channel
         // chat_id gate).
         let target_tenant = TenantContext::new(TenantId::new(&binding.tenant_id).map_err(|e| {
             anyhow::anyhow!(
-                "invalid tenant_id in binding row {}: {e}",
-                binding.telegram_user_id
+                "invalid tenant_id in binding row {} (channel={}, platform_user={}): {e}",
+                binding.id,
+                binding.channel_type,
+                binding.platform_user_id,
             )
         })?);
         self.dispatch_to_handler(msg, conv, registration, target_tenant).await
@@ -697,7 +706,7 @@ impl ChannelInboundDispatcher {
         }
         let claims = match hooks.start_token_signer.consume(
             token,
-            TELEGRAM_START_TOKEN_SCOPE,
+            CHAT_USER_BIND_SCOPE,
             hooks.start_token_seen.as_ref(),
         ) {
             Ok(claims) => claims,
@@ -730,9 +739,16 @@ impl ChannelInboundDispatcher {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("/start without platform_user_id"))?;
         let chat_id = &conv.conversation_id;
+        let channel_type = msg.channel_type.as_str();
         hooks
             .bindings
-            .upsert(user_id, chat_id, &claims.tenant_id, &claims.ah_user_id)
+            .upsert(
+                channel_type,
+                user_id,
+                chat_id,
+                &claims.tenant_id,
+                &claims.ah_user_id,
+            )
             .await
             .map_err(|e| anyhow::anyhow!("binding upsert: {e}"))?;
 

@@ -1678,10 +1678,11 @@ pub struct AppState {
     /// deep-link onboarding endpoints return 503.
     pub platform_telegram_client: Option<Arc<dyn ah_bot_manager::TelegramApiClient>>,
 
-    /// Persistent binding store for telegram_user_id → tenant/user
-    /// mappings.  Backs the M2 dispatcher's binding lookup and the
-    /// `/api/v1/telegram/bindings` REST endpoints.
-    pub telegram_bindings: Arc<ah_bot_manager::TelegramBindingStore>,
+    /// Persistent binding store for `(channel_type, platform_user_id)
+    /// → tenant/user` mappings.  Backs the M6 dispatcher's binding
+    /// lookup and the `/api/v1/chat/bindings` REST endpoints.  Renamed
+    /// from `telegram_bindings` in M6.
+    pub chat_bindings: Arc<ah_bot_manager::ChatBindingStore>,
 
     /// Start-token signer used to mint and verify the JWTs round-tripped
     /// through the `t.me/<bot>?start=<token>` deep link.  Holds a single
@@ -1695,9 +1696,9 @@ pub struct AppState {
 
     /// M4 webhook inbox registry.  Each running per-bot worker
     /// registers its inbox mpsc here at spawn time so the
-    /// `/api/v1/channels/telegram/webhook/{secret}` handler can deliver
-    /// inbound Telegram updates to the correct dispatcher without
-    /// per-tenant fan-out logic.
+    /// `/api/v1/chat/{network}/webhook/{secret}` handler can deliver
+    /// inbound updates to the correct dispatcher without per-tenant
+    /// fan-out logic.
     pub webhook_inboxes: Arc<ah_bot_manager::WebhookInboxRegistry>,
 
     /// M4 optional override for resolving a per-row Telegram API
