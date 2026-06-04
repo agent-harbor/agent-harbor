@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M6 (Loop-Driver iterative-planning mode dispatcher) on the iterative-planning branch.
+  :next_steps: Open IP-M7 (Sub-agent dispatch primitives + finding aggregation) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M6
+  :current_milestone: IP-M7
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -428,7 +428,7 @@
 
 ** IP-M6: Loop-Driver iterative-planning mode dispatcher
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M5
    :END:
 
@@ -450,19 +450,19 @@
    the Loop Driver only provides the dispatch primitives.
 
 *** Deliverables
-    - [ ] New execution-mode handler in =packages/loop-driver/=
+    - [X] New execution-mode handler in =packages/loop-driver/=
       (the TypeScript Loop Driver; =crates/loop-driver-poc/= is
       out of scope per the IP-M0 decision)
-    - [ ] Template loader resolving placeholders from the
+    - [X] Template loader resolving placeholders from the
       =iterativePlanning= bundle
-    - [ ] Sub-session role routing: requests for role
+    - [X] Sub-session role routing: requests for role
       =discovery= load =subAgentPrompts.discovery=; role
       =structural-review= loads =structuralReview=; role
       =technical-review= loads =technicalReview=
-    - [ ] Status reporting: each phase transition emits an event
+    - [X] Status reporting: each phase transition emits an event
       on the task's event stream so frontends can render
       progress
-    - [ ] Error path: a sub-session failure during a critical
+    - [X] Error path: a sub-session failure during a critical
       phase (discovery, draft) fails the whole task with exit
       code 3; failures during a single review iteration are
       reported but do not fail the task (the orchestrator
@@ -473,25 +473,25 @@
       description: Given a valid =iterativePlanning= bundle,
         the driver loads the outer-agent prompt from the
         configured path and substitutes placeholders correctly
-      status: pending
+      status: passed
     - test_name: test_loop_driver_routes_subagent_roles
       description: A sub-session request with role
         =discovery= loads the discovery template; role
         =structural-review= loads the structural-review
         template; role =technical-review= loads the
         technical-review template
-      status: pending
+      status: passed
     - test_name: e2e_loop_driver_iterative_planning_phase_events
       description: Running a small fixture goal through the
         driver produces phase-transition events for Discovery,
         Draft, Review, Fix, FinalReview, Report on the task
         event stream
-      status: pending
+      status: passed
     - test_name: test_loop_driver_critical_phase_failure_fails_task
       description: A discovery sub-session that returns an
         error transitions the task to =failed= with the
         appropriate error code
-      status: pending
+      status: passed
 
 ** IP-M7: Sub-agent dispatch primitives + finding aggregation
    :PROPERTIES:

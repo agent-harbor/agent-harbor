@@ -318,3 +318,48 @@ export {
   getStrategy,
   isStrategyImplemented,
 } from './strategies/index.js';
+
+// =============================================================================
+// Iterative-Planning Execution Mode (IP-M6)
+// =============================================================================
+
+export {
+  CRITICAL_PHASES,
+  CRITICAL_PHASE_FAILURE_EXIT_CODE,
+  IterationModeSchema,
+  IterativePlanningBundleSchema,
+  IterativePlanningPhase,
+  IterativePlanningSubAgentPromptsSchema,
+  IterativePlanningSubAgentRoleSchema,
+  SUB_AGENT_ROLE_TO_BUNDLE_KEY,
+  type IterationMode,
+  type IterativePlanningBundle,
+  type IterativePlanningEvent,
+  type IterativePlanningPhaseEvent,
+  type IterativePlanningResult,
+  type IterativePlanningSubAgentPrompts,
+  type IterativePlanningSubAgentRole,
+  type IterativePlanningSubSessionFailureEvent,
+  type IterativePlanningTaskStatus,
+  hasPlaceholders,
+  loadAllSubAgentPrompts,
+  loadOuterAgentPrompt,
+  loadSubAgentPrompt,
+  looksLikePromptBody,
+  placeholdersFromBundle,
+  resolveTemplatePath,
+  substitutePlaceholders,
+  IterativePlanningDispatcher,
+  createIterativePlanningDispatcher,
+  type IterativePlanningDispatcherOptions,
+  type IterativePlanningEventSink,
+  type IterativePlanningSubSessionSpawner,
+  type IterativePlanningTaskSpawner,
+  type LoadTemplateOptions,
+  type PlaceholderValues,
+  type RouteSubSessionRequest,
+  type SpawnOrchestratorRequest,
+  type SpawnOrchestratorResult,
+  type SpawnSubSessionRequest,
+  type SpawnSubSessionResult,
+} from './iterative-planning/index.js';
