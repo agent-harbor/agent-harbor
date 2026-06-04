@@ -36,17 +36,43 @@ timers; allowing those timers to run inside `sleep-for' or
    (agent-harbor)))
 
 (defun agent-harbor-e2e-wait-single (task-id expected-file timeout)
-  "Return sidebar state after TASK-ID reaches completed with EXPECTED-FILE."
+  "Return sidebar state after TASK-ID reaches completed with EXPECTED-FILE.
+
+Pins the sidebar's focused task to TASK-ID for the lifetime of the wait so
+multi-task scenarios (e.g. the AgentHarbor manager spawns sub-tasks that
+sort ahead of the manager in the daemon's `created_at DESC' ordering)
+cannot drift the selection onto a sibling task between refreshes — the
+`agent-harbor-sidebar-refresh' fallback at line 654 of
+`agent-harbor-sidebar.el' otherwise replaces `--selected-task-id' with
+`(car tasks)' whenever the requested task is briefly absent.  Signals an
+error if the convergence predicate is not satisfied before TIMEOUT —
+silently returning a stale state would mask convergence failures and
+surface as misleading `Session is not part of the selected task' errors
+in callers like `run_emacs_stream_states' that immediately exercise
+`agent-harbor-sidebar-select-stream' against the focused task's session
+list."
   (agent-harbor-e2e--configure)
-  (let ((state nil))
+  (let ((state nil)
+        (converged nil))
     (unwind-protect
         (progn
           (agent-harbor-e2e--open-without-timers)
+          (setq agent-harbor-sidebar--selected-task-id task-id)
           (let ((deadline (+ (float-time) timeout)))
             (while (< (float-time) deadline)
               (accept-process-output nil 0.1)
               (sleep-for 0.1)
+              (setq agent-harbor-sidebar--selected-task-id task-id)
               (agent-harbor-sidebar-refresh)
+              ;; Re-pin after the refresh too: when the target task is not
+              ;; yet visible to the daemon's task list,
+              ;; `agent-harbor-sidebar-refresh' falls back to
+              ;; `(car tasks)' (newest task first under `ORDER BY
+              ;; created_at DESC') and we would otherwise observe a
+              ;; sibling task as the focused one for the remainder of the
+              ;; wait.
+              (setq agent-harbor-sidebar--selected-task-id task-id)
+              (agent-harbor-sidebar-render)
               (setq state (agent-harbor-test-side-panel-state))
               (when (and (equal (alist-get 'selectedTaskId state) task-id)
                          (equal (alist-get 'focusedStatus state) "completed")
@@ -54,7 +80,17 @@ timers; allowing those timers to run inside `sleep-for' or
                          (> (or (alist-get 'sseEventCount state) 0) 0)
                          (member expected-file
                                  (append (alist-get 'modifiedFiles state) nil)))
+                (setq converged t)
                 (setq deadline 0))))
+          (unless converged
+            (error "agent-harbor-e2e-wait-single: timed out after %ss waiting for task %s; last selectedTaskId=%S focusedStatus=%S timelineEventCount=%S sseEventCount=%S modifiedFiles=%S"
+                   timeout
+                   task-id
+                   (alist-get 'selectedTaskId state)
+                   (alist-get 'focusedStatus state)
+                   (alist-get 'timelineEventCount state)
+                   (alist-get 'sseEventCount state)
+                   (alist-get 'modifiedFiles state)))
           state)
       (agent-harbor-sidebar-stop-refresh)
       (agent-harbor-daemon-stop-monitor))))

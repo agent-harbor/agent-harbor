@@ -558,16 +558,42 @@ vector (url.el backend) depending on the available HTTP client."
     (error
      (puthash task-id nil agent-harbor-sidebar--task-feedback))))
 
+(defun agent-harbor-sidebar--shallow-refresh-task (task-id)
+  "Populate session-id metadata for TASK-ID with one REST round-trip.
+
+Every accordion row needs at minimum the list of session ids that back
+the task, otherwise `agent-harbor-sidebar-select-task' cannot resolve
+`session-ids' for the switch target and the
+`agent-harbor-workspace-reroot' call is silently skipped (its
+`(when session-ids ...)' guard fires).  That guard is the spec contract
+from Emacs-Extension-PRD step 1: capture outgoing-branch buffer state
+and run the modified-buffer policy (prompt / stash / keep / kill).
+Skipping it means a dirty-buffer switch never opens the policy dialog,
+which is exactly the regression
+`scenario_emacs_branch_switch_modified_prompt' guards.
+
+This call is one cheap GET per task (a session-summary list, no per-event
+fan-out); the heavy work (history, branches, diff, feedback, SSE) is
+deferred to `agent-harbor-sidebar--deep-refresh-task' for the focused
+task only."
+  (when task-id
+    (let ((sessions (condition-case nil
+                        (agent-harbor-rest-task-sessions task-id)
+                      (error nil))))
+      (puthash task-id sessions agent-harbor-sidebar--task-sessions)
+      sessions)))
+
 (defun agent-harbor-sidebar--deep-refresh-task (task-id live-session-ids-cell)
   "Deep-refresh a single TASK-ID; LIVE-SESSION-IDS-CELL is a list-ref accumulator.
 
-Pulls the task's sessions, branches, diff, feedback, and each session's
-history into the local store. Expensive (5-7 REST round-trips per call), so
+Pulls the task's branches, diff, feedback, and each session's history
+into the local store on top of the shallow session-summary fetch.
+Expensive (5-7 REST round-trips per call), so
 `agent-harbor-sidebar-refresh' only runs it for the focused task to keep
 the panel responsive on daemons that host many task records."
   (when task-id
-    (let ((sessions (agent-harbor-rest-task-sessions task-id)))
-      (puthash task-id sessions agent-harbor-sidebar--task-sessions)
+    (let ((sessions (or (gethash task-id agent-harbor-sidebar--task-sessions)
+                        (agent-harbor-sidebar--shallow-refresh-task task-id))))
       (puthash task-id
                (cl-loop for session in sessions
                         for session-id = (agent-harbor-sidebar--session-id session)
@@ -594,13 +620,20 @@ the panel responsive on daemons that host many task records."
 (defun agent-harbor-sidebar-refresh ()
   "Refresh Agent Harbor sidebar model from the daemon.
 
-Only the currently focused task is deep-refreshed (sessions / branches /
-diff / feedback / history). Non-focused accordion rows render from the
-cheap `list_tasks' summary (status, title, session ids) so the accordion
-stays fresh without paying for an O(N) blast of per-task fan-out every
-poll cycle. This matches the spec contract that the focused task is the
-source of timeline cards and modified files; other rows are populated on
-demand when the user focuses them via `agent-harbor-sidebar--selected-task-id'."
+Every task receives a cheap shallow refresh (one session-summary fetch per
+task) so `agent-harbor-sidebar-select-task' can resolve session ids for
+any accordion row — the spec's switch contract (modified-buffer policy +
+sandbox-diff manifest) needs the target task's session ids to drive
+`agent-harbor-workspace-reroot'.  Without that mapping a dirty-buffer
+switch would silently skip the prompt/stash dialog because the
+`(when session-ids ...)' guard fires before the policy code runs.
+
+Only the currently focused task is deep-refreshed (branches / diff /
+feedback / per-session history + SSE); non-focused accordion rows render
+from the shallow summary plus the `list_tasks' header (status, title,
+session count).  This matches the PRD contract that the focused task is
+the source of timeline cards and modified files while still letting the
+user switch to any visible row at any time."
   (interactive)
   (condition-case err
       (progn
@@ -609,6 +642,7 @@ demand when the user focuses them via `agent-harbor-sidebar--selected-task-id'."
         (when (eq agent-harbor-daemon-state 'connected)
           (setq agent-harbor-sidebar--tasks (agent-harbor-rest-list-tasks-raw))
           (clrhash agent-harbor-sidebar--full-sessions)
+          (clrhash agent-harbor-sidebar--task-sessions)
           (clrhash agent-harbor-sidebar--task-branches)
           (dolist (session (agent-harbor-rest-list-sessions-raw))
             (when-let ((session-id (agent-harbor-sidebar--session-id session)))
@@ -619,6 +653,9 @@ demand when the user focuses them via `agent-harbor-sidebar--selected-task-id'."
                            :test #'equal)
             (setq agent-harbor-sidebar--selected-task-id
                   (agent-harbor-sidebar--task-id (car agent-harbor-sidebar--tasks))))
+          (dolist (task agent-harbor-sidebar--tasks)
+            (agent-harbor-sidebar--shallow-refresh-task
+             (agent-harbor-sidebar--task-id task)))
           (let ((live-session-ids-cell (list nil)))
             (agent-harbor-sidebar--deep-refresh-task
              agent-harbor-sidebar--selected-task-id
