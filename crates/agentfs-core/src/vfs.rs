@@ -6044,9 +6044,33 @@ impl FsCore {
                                 if let Some(backstore) = &self.backstore {
                                     use std::os::unix::io::IntoRawFd;
 
-                                    let upper_path = backstore
-                                        .root_path()
-                                        .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
+                                    // For HostFs backstores `root_path()` returns the
+                                    // upper-layer host root and the create goes there
+                                    // (kernel-invisible on the host; visible inside
+                                    // the sandbox via the bind-mount of
+                                    // backstore_root over the workspace path — see
+                                    // `linux_sandbox_agentfs_interpose_does_not_leak_writes`).
+                                    //
+                                    // For InMemory backstores (development /
+                                    // `shared_fs_tests`'s `case_1_interpose` matrix)
+                                    // `root_path()` is the empty path: there is no
+                                    // host disk path to receive the create.  Fall
+                                    // back to the workspace lower_dir path so the
+                                    // create still hits a real inode and the kernel
+                                    // fd we ship over SCM_RIGHTS is meaningful.
+                                    // That fallback is *only* taken when the
+                                    // backstore declared itself non-disk; it does
+                                    // not weaken the HostFs isolation contract
+                                    // (HostFs is what production sandboxed interpose
+                                    // uses, and HostFs root_path is non-empty).
+                                    let upper_path = if backstore.root_path().as_os_str().is_empty()
+                                    {
+                                        path.to_path_buf()
+                                    } else {
+                                        backstore
+                                            .root_path()
+                                            .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path))
+                                    };
 
                                     if let Some(parent) = upper_path.parent() {
                                         if let Err(e) = std::fs::create_dir_all(parent) {
