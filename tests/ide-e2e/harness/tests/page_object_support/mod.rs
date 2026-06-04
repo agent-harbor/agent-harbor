@@ -609,6 +609,106 @@ pub async fn task_history_until(
     task_history_observing(harness, task_id, min_sessions, required_snippets, true).await
 }
 
+/// Wait until every session's history `total_count` has stayed the same for
+/// `STABLE_TICKS` consecutive polls (default 200 ms apart), then return the
+/// settled `TaskHistoryBySession`.
+///
+/// The AgentHarbor executor (`taskExecutor.engine == "agent-harbor"`) spawns
+/// a chain of sub-agent tasks (implementation / coordinator / reviewer /
+/// supervisor) under the manager's first session.  Those sub-agents fan their
+/// own events back into the parent session via the daemon's
+/// `register_parent_session` plumbing, so the parent's
+/// `/api/v1/sessions/{id}/events/history?total_count` keeps growing well
+/// after the manager's *own* sessions have reached a terminal status.
+///
+/// `task_history_until` returns as soon as the manager's sessions are
+/// terminal — but real editor panels read `timelineEventCount` live from the
+/// same endpoint, so they observe the *current* (post-fan-out) count while
+/// the harness snapshot still holds the early count.  This is the source of
+/// the `panel=60, history={...: 24, ...: 20}` mismatch that
+/// `scenario_all_editors_stream_switching` keeps hitting.
+///
+/// Use this helper instead of `task_history_until` whenever a test will later
+/// compare a frozen `event_count_by_session` snapshot against an editor's
+/// live panel state.
+pub async fn task_history_settled(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    min_sessions: usize,
+    required_snippets: &[&str],
+) -> Result<TaskHistoryBySession> {
+    const STABLE_TICKS: usize = 40;
+    const POLL_INTERVAL: Duration = Duration::from_millis(500);
+    // The AgentHarbor executor's full sub-task chain
+    // (implementation → coordinator → reviewer → supervisor) typically
+    // completes ~35 s after task creation; `task_history_until` already
+    // waits for the manager's *own* sessions to reach terminal status,
+    // but fan-out from those sub-agents keeps appending events to the
+    // parent session in bursts every ~7 s as each downstream sub-task
+    // finishes its own ACP turn.  We additionally wait for the parent
+    // task itself to reach a terminal status (signals the AgentHarbor
+    // executor has drained), then require `event_count_by_session` to
+    // stay byte-for-byte stable across `STABLE_TICKS` consecutive polls
+    // before returning.  `STABLE_TICKS * POLL_INTERVAL = 20 s` is sized
+    // to bridge the longest observed inter-sub-task quiet window so the
+    // detector cannot return mid-chain during a transient lull (the
+    // failing run showed a 21 s gap between successive sub-agent
+    // event bursts).  Give the whole wait 120 s of head-room so the
+    // panel and the harness see the same post-fan-out counts even on
+    // slower CI hosts.
+    const STABILISE_TIMEOUT: Duration = Duration::from_secs(120);
+
+    let mut history = task_history_until(harness, task_id, min_sessions, required_snippets).await?;
+    let stabilise_deadline = Instant::now() + STABILISE_TIMEOUT;
+
+    // First: wait for the parent task itself to reach a terminal status.
+    // While the AgentHarbor executor is still running it keeps spawning
+    // sub-tasks whose events fan-out into the parent session — the
+    // per-session counts are only meaningful after the executor drains.
+    let client = http_client()?;
+    let task_url = format!("{}/api/v1/tasks/{task_id}", harness.daemon_base_url());
+    while Instant::now() < stabilise_deadline {
+        let task: Value = client
+            .get(&task_url)
+            .send()
+            .await
+            .with_context(|| format!("requesting task {task_id} for terminal check"))?
+            .error_for_status()
+            .with_context(|| format!("task status for {task_id}"))?
+            .json()
+            .await
+            .with_context(|| format!("parsing task {task_id} status"))?;
+        let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+        if matches!(status, "completed" | "failed" | "cancelled" | "stopped") {
+            break;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+
+    // Second: require N consecutive polls with identical per-session
+    // counts.  Once the executor is terminal no new events should land,
+    // so this normally converges in `STABLE_TICKS * POLL_INTERVAL` (2.5 s
+    // by default).
+    let mut stable = 0usize;
+    while stable < STABLE_TICKS && Instant::now() < stabilise_deadline {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        // Reuse `task_history_observing` to keep the snippet/terminal
+        // requirements satisfied while we measure stability; passing the
+        // same required_snippets keeps the early-exit fast path so this
+        // helper degrades to a single extra poll when the executor has
+        // already drained.
+        let next =
+            task_history_observing(harness, task_id, min_sessions, required_snippets, true).await?;
+        if next.event_count_by_session == history.event_count_by_session {
+            stable += 1;
+        } else {
+            stable = 0;
+        }
+        history = next;
+    }
+    Ok(history)
+}
+
 pub async fn task_history_observing(
     harness: &ScenarioHarness,
     task_id: &str,
@@ -1211,11 +1311,20 @@ pub async fn run_emacs_stream_states(
             .join(" ")
     );
 
+    // 30 s wait budget: with the AgentHarbor executor, the daemon can hold
+    // hundreds of accumulated tasks by the time we get here (the spawned
+    // sub-task chain plus prior tests under the same daemon process), so a
+    // single sidebar refresh costs ~700 ms × N tasks of `/tasks/{id}/sessions`
+    // round-trips before SSE for the focused task is even started.  The
+    // legacy 15 s budget left too little headroom between SSE subscription
+    // and the wait deadline to let historical event replay flush back into
+    // emacs's curl stream; 30 s reliably clears that without weakening the
+    // convergence predicate.
     let expression = format!(
         r#"
 (progn
   (require 'agent-harbor-e2e)
-  (agent-harbor-e2e-wait-single {task_id_json} {file_json} 15.0)
+  (agent-harbor-e2e-wait-single {task_id_json} {file_json} 30.0)
   (agent-harbor-e2e-print-json
    (vconcat
     (mapcar

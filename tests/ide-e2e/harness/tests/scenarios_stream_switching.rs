@@ -14,7 +14,7 @@ use ide_e2e_harness::ScenarioHarness;
 use ide_e2e_harness::page_objects::SidePanel;
 use page_object_support::{
     TaskHistoryBySession, configure_short_socket_dir, post_task_with_roles,
-    run_emacs_stream_states, run_neovim_stream_states, scenario_path, task_history_until,
+    run_emacs_stream_states, run_neovim_stream_states, scenario_path, task_history_settled,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -43,7 +43,15 @@ async fn scenario_all_editors_stream_switching() -> Result<()> {
         &["implementer", "code_reviewer"],
     )
     .await?;
-    let history = task_history_until(
+    // Use the settled variant: the AgentHarbor executor spawns sub-agent
+    // tasks (implementation / coordinator / reviewer / supervisor) that
+    // fan their events back into the parent session.  `task_history_until`
+    // returns the *early* per-session count as soon as the manager
+    // sessions reach terminal status, but the editor panels later read
+    // the *current* (post-fan-out) count from the same daemon endpoint
+    // and the resulting mismatch breaks `assert_stream_panel`'s
+    // event-count equality check.
+    let history = task_history_settled(
         &harness,
         &posted.task_id,
         2,
