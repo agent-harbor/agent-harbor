@@ -390,6 +390,15 @@ async fn idle_since_ms_set_when_no_active_sessions() {
 
     // Phase 1: drive activity through one session, then poll until
     // the SSE feed reflects it.
+    //
+    // Budget rationale: the daemon publishes a TrayActivity snapshot on
+    // a ~2 s interval, so a single emit-cycle plus the test's polling
+    // jitter already eats most of a 3 s window. Under full workspace
+    // test load (`just test-rust`) the daemon's tokio runtime contends
+    // with dozens of sibling processes, so we widen the phase budgets
+    // to 8 s. The predicate still fails fast on a real regression
+    // because `read_frame_until` polls every 100 ms; it only needs
+    // the budget when the host is heavily loaded.
     let mut s = open_recorder(&env.task_manager_sock, "h3-sess").await;
     TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
         .write_to(&mut s)
@@ -398,7 +407,7 @@ async fn idle_since_ms_set_when_no_active_sessions() {
 
     let frame = read_frame_until(
         &url,
-        std::time::Instant::now() + Duration::from_secs(3),
+        std::time::Instant::now() + Duration::from_secs(8),
         |f| f.active_agents == 1 && f.idle_since_ms.is_none(),
     )
     .await
@@ -408,11 +417,11 @@ async fn idle_since_ms_set_when_no_active_sessions() {
 
     // Phase 2: stop driving activity and poll until the threshold
     // expires from the daemon's perspective. Threshold is 200 ms, so
-    // we give ourselves a generous 4 s budget to absorb test load.
+    // we give ourselves a generous 8 s budget to absorb test load.
     drop(s);
     let frame = read_frame_until(
         &url,
-        std::time::Instant::now() + Duration::from_secs(4),
+        std::time::Instant::now() + Duration::from_secs(8),
         |f| f.active_agents == 0 && f.idle_since_ms.is_some(),
     )
     .await
@@ -430,7 +439,7 @@ async fn idle_since_ms_set_when_no_active_sessions() {
 
     let frame = read_frame_until(
         &url,
-        std::time::Instant::now() + Duration::from_secs(3),
+        std::time::Instant::now() + Duration::from_secs(8),
         |f| f.active_agents >= 1 && f.idle_since_ms.is_none(),
     )
     .await

@@ -2460,8 +2460,18 @@ mod tests {
         );
     }
 
+    // Use `serial(env)` (not the default `serial` key) because this test
+    // mutates `AH_HOME` via `reset_ah_home()` and the eventual
+    // `Database::open_default()` re-reads `AH_HOME` at call time. Tests in
+    // `agent_launchers.rs` use `#[serial_test::serial(env)]` for the same
+    // reason, and unifying the key serialises this test against every
+    // env-mutating sibling in the crate. The default `serial` key shared
+    // a lock only with other default-key tests, which left this test
+    // racing with the env-keyed launcher tests under `just test-rust`
+    // parallel load — the symptom was `expect("voice launch task params
+    // exist")` failing on a row that exists in a different `AH_HOME`.
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     async fn voice_prompt_file_transcript_is_launched_task_content_with_mock_manager() {
         let ah_home_dir = reset_ah_home().expect("reset AH_HOME for voice launch test");
         let (_temp_home, repo_dir, _remote_dir) =
