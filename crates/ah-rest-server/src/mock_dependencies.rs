@@ -303,6 +303,10 @@ impl MockServerDependencies {
             chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
+            chat_room_bindings: Arc::new(ah_bot_manager::ChatRoomBindingStore::new(Arc::clone(
+                &db_for_m2,
+            ))),
+            chat_workspace_access: None,
             start_token_signer: Arc::new(
                 ah_bot_manager::StartTokenSigner::generate().expect("generate start-token signer"),
             ),
@@ -1544,6 +1548,10 @@ impl RealAgentDependencies {
             chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
+            chat_room_bindings: Arc::new(ah_bot_manager::ChatRoomBindingStore::new(Arc::clone(
+                &db_for_m2,
+            ))),
+            chat_workspace_access: None,
             start_token_signer: Arc::new(
                 ah_bot_manager::StartTokenSigner::generate().expect("generate start-token signer"),
             ),

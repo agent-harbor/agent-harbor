@@ -18,10 +18,14 @@
 //! as a default and as a smoke test that the inbound→outbound loop works
 //! end-to-end without an agent runtime.
 
-use ah_bot_manager::{ChatBindingStore, JtiSeenSet, StartTokenError, StartTokenSigner};
+use ah_bot_manager::{
+    CHAT_ROOM_BIND_SCOPE, ChatBindingStore, ChatRoomBindingStore, JtiSeenSet, StartTokenError,
+    StartTokenSigner,
+};
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::{
-    ChannelMessage, ChannelRouter, ConversationContext, InboundMessage, MessageId, Urgency,
+    ChannelMessage, ChannelRouter, ChatKind, ConversationContext, InboundMessage, MessageId,
+    Urgency,
 };
 use ah_local_db::{
     ChannelMessageDirection, ChannelMessageRecord, ChannelMessageStore, Database, TenantContext,
@@ -37,6 +41,54 @@ use tracing::{debug, info, warn};
 /// future Slack / Discord / Teams onboarding flows.
 pub const CHAT_USER_BIND_SCOPE: &str = "user-bind";
 
+/// Workspace-level access check used by the M7 `/connect <token>`
+/// handler at consume time.
+///
+/// The room dispatcher re-verifies that the JWT's
+/// `issued_to_ah_user_id` still has access to the named workspace
+/// before inserting a `chat_room_bindings` row.  If access was revoked
+/// between mint and consumption, the binding MUST NOT be created and
+/// the JTI MUST NOT be marked seen (so the user can retry once access
+/// is restored, before the token expires).  See
+/// `External-Conversation-Routing.md` §"Authorization invariant".
+///
+/// Object-safe and async-friendly: implementors return a future from
+/// `has_access`.  Slice 1 default is [`AllowAllAccess`] which gates only
+/// on tenant membership (any tenant member can mint and consume a
+/// room-token for any workspace in that tenant); Slice 2/3 will tighten
+/// this to a real workspace-membership check once the membership table
+/// surfaces in the relevant trait.
+pub trait WorkspaceAccessCheck: Send + Sync {
+    /// Return `true` when `ah_user_id` currently has access to the
+    /// named `(tenant_id, workspace_id)`.  Concrete impls are expected
+    /// to perform a fast DB lookup; long-running calls block dispatcher
+    /// progress.
+    fn has_access<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        workspace_id: &'a str,
+        ah_user_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, anyhow::Error>> + Send + 'a>>;
+}
+
+/// Default [`WorkspaceAccessCheck`] used by the Slice 1 dispatcher: every
+/// caller is treated as having access to every workspace in their
+/// tenant.  Tests override this to simulate revoked-access scenarios.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AllowAllAccess;
+
+impl WorkspaceAccessCheck for AllowAllAccess {
+    fn has_access<'a>(
+        &'a self,
+        _tenant_id: &'a str,
+        _workspace_id: &'a str,
+        _ah_user_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, anyhow::Error>> + Send + 'a>>
+    {
+        Box::pin(async move { Ok(true) })
+    }
+}
+
 /// Reply text shown to an unbound Telegram user who DMs the platform bot.
 ///
 /// Hard-coded text rather than a config string: M2 is a single shared bot,
@@ -46,18 +98,32 @@ pub const TELEGRAM_LINK_HINT_TEMPLATE: &str = "Hi! This bot needs to be linked t
 Open your app and go to Settings → Connect Telegram to mint a one-time link.";
 
 /// Hooks the dispatcher needs to honor M2's deep-link onboarding flow on
-/// the shared platform bot.  Bundled together so the constructor stays
-/// readable.
+/// the shared platform bot AND the M7 group-room `/connect` flow.
+/// Bundled together so the constructor stays readable.
 #[derive(Clone)]
 pub struct PlatformBotHooks {
     /// Tenant-agnostic store of `(channel_type, platform_user_id) →
     /// tenant/user` bindings.  M6 renamed from `TelegramBindingStore`
     /// to support every chat network.
     pub bindings: Arc<ChatBindingStore>,
-    /// Start-token signer for verifying `/start <token>` payloads.
+    /// Start-token signer for verifying `/start <token>` AND
+    /// `/connect <token>` payloads (both reuse the same Ed25519 key
+    /// material; only the JWT `scope` claim differs).
     pub start_token_signer: Arc<StartTokenSigner>,
     /// Persistent JTI seen-set so replays are caught across restarts.
     pub start_token_seen: Arc<dyn JtiSeenSet>,
+    /// M7 Slice 1: per-room workspace pinning store, consulted by the
+    /// dispatcher on every group inbound.  `None` (legacy) disables the
+    /// group-room path — all inbound is routed through the existing
+    /// per-user binding lookup regardless of chat type.
+    #[allow(missing_docs)] // (the field doc above covers it)
+    pub room_bindings: Option<Arc<ChatRoomBindingStore>>,
+    /// M7 Slice 1: workspace-level access check called at
+    /// `/connect <token>` consume time to re-verify the issuer's
+    /// authorization.  `None` falls back to [`AllowAllAccess`] (every
+    /// caller has access).  See the trait doc for the role this plays
+    /// in the "rejection is final" invariant.
+    pub workspace_access: Option<Arc<dyn WorkspaceAccessCheck>>,
 }
 
 /// Time gap that ends an inbound chat session.  A new inbound message
@@ -72,25 +138,32 @@ pub const SESSION_IDLE_WINDOW: Duration = Duration::from_secs(30 * 60);
 /// `/start@AgentHarborBot foo`).  Strict on the keyword itself —
 /// `/starting` and similar do NOT match.
 pub fn parse_start_command(content: &str) -> Option<&str> {
+    parse_command_with_arg(content, "/start")
+}
+
+/// M7: return `Some(token)` when the message body looks like
+/// `/connect <token>` (the group-room Flow A binding command).  Mirrors
+/// [`parse_start_command`]'s `@bot` tolerance and strict-keyword
+/// matching so `/connecting` (or similar) does not match.  Returning
+/// `Some("")` is impossible — empty/missing argument yields `None`.
+///
+/// Slice 2 will add a no-arg `/connect` form for Flow B; for now we
+/// only recognize the with-token variant.
+pub fn parse_connect_command(content: &str) -> Option<&str> {
+    parse_command_with_arg(content, "/connect")
+}
+
+fn parse_command_with_arg<'a>(content: &'a str, command: &str) -> Option<&'a str> {
     let trimmed = content.trim();
-    let after = trimmed.strip_prefix("/start")?;
-    // The character immediately after `/start` must be either:
-    // - end of string (then there's no token)
-    // - ASCII whitespace (canonical `/start <token>`)
-    // - `@` (mention form `/start@BotName ...`)
-    // Anything else means this isn't the `/start` command (e.g.
-    // `/starting`).
+    let after = trimmed.strip_prefix(command)?;
     let first = after.chars().next();
     let rest = match first {
         None => return None,
         Some(c) if c.is_whitespace() => after,
-        Some('@') => {
-            // Skip the bot mention up to the next whitespace.
-            match after.find(char::is_whitespace) {
-                Some(idx) => &after[idx..],
-                None => "",
-            }
-        }
+        Some('@') => match after.find(char::is_whitespace) {
+            Some(idx) => &after[idx..],
+            None => "",
+        },
         Some(_) => return None,
     };
     let token = rest.trim();
@@ -512,6 +585,7 @@ impl ChannelInboundDispatcher {
                 thread_id: conv.thread_id.clone(),
                 channel_type: msg.channel_type.clone(),
                 reply_to: None,
+                chat_kind: conv.chat_kind,
             }),
         };
 
@@ -586,6 +660,15 @@ impl ChannelInboundDispatcher {
             );
             return Ok(());
         };
+
+        // M7 Slice 1: fork on the inbound chat type.  Group-style chats
+        // (Group / Supergroup / Channel) consult `chat_room_bindings`;
+        // private chats (and any message without a chat_kind, for back-
+        // compat) consult the existing per-user `chat_user_bindings`.
+        let is_group = conv.chat_kind.map(ChatKind::is_group).unwrap_or(false);
+        if is_group {
+            return self.handle_group_inbound(msg, conv, hooks, registration).await;
+        }
 
         // `/start <token>` carves out an onboarding subpath that ignores
         // any pre-existing binding for this user.
@@ -759,6 +842,215 @@ impl ChannelInboundDispatcher {
         };
         let store = ChannelMessageStore::new(self.db.pool(), &self.tenant);
         self.route_reply(msg, conv, reply, "platform-start-ok", &store).await
+    }
+
+    /// M7 Slice 1: group-chat dispatch path.
+    ///
+    /// Looks up the room in `chat_room_bindings`:
+    /// - When found and active, routes the inbound to the bound
+    ///   workspace's agent.  For Slice 1, EVERY inbound in a bound room
+    ///   is dispatched — the attention model (buffer vs. invoke split)
+    ///   lands in Slice 2.
+    /// - When not found, checks for `/connect <token>` (Flow A) which
+    ///   creates the binding.  Any other content in an unbound room is
+    ///   silently ignored at Slice 1; Slice 2 adds the buffer-to-
+    ///   channel_messages path.
+    async fn handle_group_inbound(
+        &self,
+        msg: InboundMessage,
+        conv: ConversationContext,
+        hooks: PlatformBotHooks,
+        registration: ChannelRegistration,
+    ) -> anyhow::Result<()> {
+        let Some(room_store) = hooks.room_bindings.clone() else {
+            // No room-binding store wired up — the dispatcher cannot
+            // route group inbound, so silently drop.  Operator
+            // misconfiguration; surfaces in logs.
+            warn!(
+                channel = %msg.channel_type,
+                "group inbound but no ChatRoomBindingStore configured; dropping"
+            );
+            return Ok(());
+        };
+
+        let channel_type = msg.channel_type.as_str();
+        let platform_chat_id = conv.conversation_id.as_str();
+
+        let existing = room_store
+            .get_active(channel_type, platform_chat_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("room binding lookup: {e}"))?
+            .filter(|b| b.is_active());
+
+        if let Some(binding) = existing {
+            // Bound room: route to the workspace's tenant.
+            let target_tenant =
+                TenantContext::new(TenantId::new(&binding.tenant_id).map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid tenant_id in room binding row {} (channel={}, chat={}): {e}",
+                        binding.id,
+                        binding.channel_type,
+                        binding.platform_chat_id,
+                    )
+                })?);
+            return self.dispatch_to_handler(msg, conv, registration, target_tenant).await;
+        }
+
+        // Unbound room: only `/connect <token>` is meaningful for now.
+        if let Some(token) = parse_connect_command(&msg.content) {
+            return self.handle_connect_command(token, &msg, &conv, &hooks, &room_store).await;
+        }
+
+        // Slice 1: silently ignore non-binding messages in an unbound
+        // room.  Slice 2 will buffer them to channel_messages so the
+        // first agent invocation gets the recent context.
+        debug!(
+            channel = %msg.channel_type,
+            chat = %conv.conversation_id,
+            "ignoring inbound in unbound group room (Slice 1)"
+        );
+        Ok(())
+    }
+
+    /// M7 Slice 1: `/connect <token>` (Flow A) — validate the JWT, re-
+    /// check that `claims.ah_user_id` still has access to
+    /// `claims.workspace_id`, and insert a `chat_room_bindings` row.
+    ///
+    /// On access-revoked (the authorization invariant), the JTI is NOT
+    /// marked seen — the user can retry once access is restored.  See
+    /// `External-Conversation-Routing.md` §"Authorization invariant".
+    async fn handle_connect_command(
+        &self,
+        token: &str,
+        msg: &InboundMessage,
+        conv: &ConversationContext,
+        hooks: &PlatformBotHooks,
+        room_store: &Arc<ChatRoomBindingStore>,
+    ) -> anyhow::Result<()> {
+        let store = ChannelMessageStore::new(self.db.pool(), &self.tenant);
+
+        // Verify (non-consuming) so the access check happens BEFORE the
+        // JTI is marked seen.  Bad signature / expired / scope-mismatch
+        // tokens get a friendly error reply.
+        let pre_claims = match hooks.start_token_signer.verify(token) {
+            Ok(c) => c,
+            Err(err) => {
+                let text = match err {
+                    StartTokenError::Invalid(m) if m.to_lowercase().contains("exp") => {
+                        "This connect link has expired. Mint a fresh one from the workspace's Chat rooms settings.".to_string()
+                    }
+                    StartTokenError::Invalid(m) => {
+                        format!("This connect link is invalid: {m}")
+                    }
+                    other => format!("Couldn't activate this link: {other}"),
+                };
+                let reply = HandlerReply {
+                    content: text,
+                    title: None,
+                    urgency: Urgency::Normal,
+                };
+                return self.route_reply(msg, conv, reply, "room-connect-error", &store).await;
+            }
+        };
+
+        // Enforce the room-bind scope + workspace_id presence invariant
+        // at the claims layer.  We can't call `consume(scope=...)` yet
+        // because we want to defer the JTI mark to AFTER the access
+        // check.
+        let workspace_id = match pre_claims.require_room_bind() {
+            Ok(ws) => ws.to_string(),
+            Err(err) => {
+                let text = match err {
+                    StartTokenError::ScopeMismatch { .. } => {
+                        "This link isn't a room-connect token. Mint a fresh one from the workspace's Chat rooms settings.".to_string()
+                    }
+                    other => format!("Couldn't activate this link: {other}"),
+                };
+                let reply = HandlerReply {
+                    content: text,
+                    title: None,
+                    urgency: Urgency::Normal,
+                };
+                return self.route_reply(msg, conv, reply, "room-connect-error", &store).await;
+            }
+        };
+
+        // Authorization invariant: re-check that the user named in the
+        // JWT still has access to the named workspace.  If not, refuse
+        // the binding and (critically) do NOT mark the JTI seen — the
+        // user can retry once their access is restored before the token
+        // expires.
+        let access_checker: Arc<dyn WorkspaceAccessCheck> = hooks
+            .workspace_access
+            .clone()
+            .unwrap_or_else(|| Arc::new(AllowAllAccess) as Arc<dyn WorkspaceAccessCheck>);
+        let allowed = access_checker
+            .has_access(&pre_claims.tenant_id, &workspace_id, &pre_claims.ah_user_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("workspace access check: {e}"))?;
+        if !allowed {
+            let reply = HandlerReply {
+                content: format!(
+                    "You no longer have access to workspace `{workspace_id}`. \
+                     Ask a workspace admin to restore your access and try again."
+                ),
+                title: None,
+                urgency: Urgency::Normal,
+            };
+            return self.route_reply(msg, conv, reply, "room-connect-access-revoked", &store).await;
+        }
+
+        // Consume the token (this is where the JTI gets marked seen).
+        // The scope check inside `consume` is a defense-in-depth match
+        // against `require_room_bind` above.
+        let claims = match hooks.start_token_signer.consume(
+            token,
+            CHAT_ROOM_BIND_SCOPE,
+            hooks.start_token_seen.as_ref(),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                let text = match err {
+                    StartTokenError::Replayed => {
+                        "This connect link has already been used. Mint a fresh one from the workspace's Chat rooms settings.".to_string()
+                    }
+                    StartTokenError::Invalid(m) if m.to_lowercase().contains("exp") => {
+                        "This connect link has expired. Mint a fresh one from the workspace's Chat rooms settings.".to_string()
+                    }
+                    StartTokenError::Invalid(m) => {
+                        format!("This connect link is invalid: {m}")
+                    }
+                    other => format!("Couldn't activate this link: {other}"),
+                };
+                let reply = HandlerReply {
+                    content: text,
+                    title: None,
+                    urgency: Urgency::Normal,
+                };
+                return self.route_reply(msg, conv, reply, "room-connect-error", &store).await;
+            }
+        };
+
+        // Persist the binding.
+        let channel_type = msg.channel_type.as_str();
+        let platform_chat_id = conv.conversation_id.as_str();
+        room_store
+            .upsert(
+                channel_type,
+                platform_chat_id,
+                &claims.tenant_id,
+                &workspace_id,
+                &claims.ah_user_id,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("room binding upsert: {e}"))?;
+
+        let reply = HandlerReply {
+            content: format!("Connected to workspace `{workspace_id}`."),
+            title: None,
+            urgency: Urgency::Normal,
+        };
+        self.route_reply(msg, conv, reply, "room-connect-ok", &store).await
     }
 
     /// Look up the channel registration that matches this inbound message.

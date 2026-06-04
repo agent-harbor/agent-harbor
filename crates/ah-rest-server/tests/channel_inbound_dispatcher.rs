@@ -112,6 +112,7 @@ fn inbound(channel: &str, chat_id: &str, message_id: &str, text: &str, ts: u64) 
             thread_id: Some(message_id.to_string()),
             channel_type: channel.to_string(),
             reply_to: None,
+            chat_kind: None,
         }),
         timestamp: ts,
     }

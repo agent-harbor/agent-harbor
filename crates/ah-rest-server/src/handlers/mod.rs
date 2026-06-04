@@ -7,6 +7,7 @@ pub mod agentfs;
 pub mod branches;
 pub mod capabilities;
 pub mod chat_onboarding;
+pub mod chat_rooms;
 #[cfg(feature = "test-mocks")]
 pub mod chat_test;
 pub mod chat_webhook;

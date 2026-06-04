@@ -148,6 +148,7 @@ pub async fn create_start_token(
         iat: now,
         jti: ah_bot_manager::fresh_jti(),
         bot_channel_id,
+        workspace_id: None,
     };
     let token = state
         .start_token_signer

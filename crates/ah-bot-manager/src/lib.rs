@@ -40,6 +40,7 @@ pub mod data_keys;
 pub mod error;
 pub mod notifier;
 pub mod platform_token;
+pub mod room_bindings;
 pub mod start_token;
 pub mod store;
 pub mod supervisor;
@@ -57,9 +58,13 @@ pub use data_keys::TenantDataKeyManager;
 pub use error::{BotManagerError, BotManagerResult};
 pub use notifier::{ChannelChangeEvent, ChannelChangeNotifier, LocalBroadcast, PostgresListen};
 pub use platform_token::{PlatformTokenError, PlatformTokenSource};
+pub use room_bindings::{
+    ChatRoomBinding, ChatRoomBindingError, ChatRoomBindingStore,
+    ListFilter as ChatRoomBindingListFilter,
+};
 pub use start_token::{
-    InMemoryJtiSeenSet, JtiSeenSet, StartTokenClaims, StartTokenError, StartTokenKey,
-    StartTokenSigner, fresh_jti,
+    CHAT_ROOM_BIND_SCOPE, CHAT_USER_BIND_SCOPE, InMemoryJtiSeenSet, JtiSeenSet, StartTokenClaims,
+    StartTokenError, StartTokenKey, StartTokenSigner, fresh_jti,
 };
 pub use store::{
     ChannelRecord, ChannelStats, ChannelStore, ChannelStoreError, ChannelUpdate,

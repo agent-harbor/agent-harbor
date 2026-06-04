@@ -75,6 +75,7 @@ impl ChannelTestHarness {
                 thread_id: data.thread_id.clone(),
                 channel_type: data.channel.clone(),
                 reply_to: None,
+                chat_kind: None,
             }),
             timestamp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

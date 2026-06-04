@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 — group rooms + attention model + agent tool surface — is the next functional layer on top of the M6 unified routes.  Production cutover is still one config flip (=platform_bot_token_source= → =File(...)= ; swap =MockTelegramApiClient= for =RealTelegramApiClient= on the platform bot).
+  :next_steps: M7 Slice 1 (room schema + ChatRoomBindingStore + room-token JWT + REST handlers under chat_rooms.rs + dispatcher branch on chat type + /connect Flow A) lands; Slice 2 adds the attention model (buffer vs. invoke classifier) + the agent tool surface (message search, user lookup, room-member listing) + Flow B (in-room workspace picker for already-bound users); Slice 3 adds RBAC enforcement.  Production cutover is still one config flip (=platform_bot_token_source= → =File(...)= ; swap =MockTelegramApiClient= for =RealTelegramApiClient= on the platform bot).
   :last_updated: 2026-06-04
   :current_milestone: M6
-  :executive_summary: M0-M6 done; M6 unified routes (chat/start-tokens, chat/{network}/webhook, chat/bindings) and renamed the binding store + start-token claim shape network-agnostic.  Cutover remains one config knob.
+  :executive_summary: M0-M6 done; M7 Slice 1 (group-room binding schema + ChatRoomBindingStore + room-token JWT + REST handlers + /connect <token> Flow A handler + dispatcher branch on chat type) ships next.  Cutover remains one config knob.
   :END:
 
 * Introduction
@@ -484,9 +484,10 @@
 
 ** M7: Group rooms + attention model + agent tool surface
    :PROPERTIES:
-   :status: pending
+   :status: in_progress
    :depends_on: M6
    :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
+   :slice_1_status: done (room schema + ChatRoomBindingStore + room-token JWT + REST handlers + /connect Flow A + dispatcher chat-type branch)
    :END:
 
    New surface — the functional content of =External-Conversation-Routing.md=
@@ -500,17 +501,17 @@
    in =External-Conversation-Routing.md=).
 
 *** Deliverables
-    - [ ] Schema: =chat_room_bindings= table per =External-Conversation-Routing.md= §"chat_room_bindings"; unique-when-active index on =(channel_type, platform_chat_id) WHERE revoked_at IS NULL=
-    - [ ] Schema: forward-compatible tables for Slack/Discord/Teams/Zulip — =chat_org_installs= and =chat_rbac_mappings= per =External-Conversation-Routing.md= §"Cross-platform topology" and §"RBAC role-mapping framework".  Both tables remain empty for Telegram (the dispatcher special-cases =channel_type = "telegram"= to skip the org-install lookup and the default-empty RBAC policy means every room member can invoke).  Landing the tables in M7 avoids a schema migration when the first non-Telegram adapter arrives.
-    - [ ] =crates/ah-bot-manager/src/= new =ChatRoomBindingStore= (parallel to =ChatBindingStore=); helper "list workspaces visible to ah_user_id" (existing in =ah-core=, re-exported)
-    - [ ] Room-token JWT shape: claims =\{network, tenant_id, workspace_id, issued_to_ah_user_id, scope: "room-bind", exp, jti\}=; reuses the M2 Ed25519 signer + =start_token_uses= JTI seen-set table
-    - [ ] REST handlers (under =chat_rooms.rs=):
-      - [ ] =POST /api/v1/chat/room-tokens= — Flow A mint; body =\{network, tenant_id, workspace_id\}=; response =\{token, instructions[], expires_at\}= where =instructions[]= is filled per-=ConversationalChannel= impl
-      - [ ] =GET /api/v1/chat/rooms= — list (optional =?network=&workspace_id=&tenant_id== filters)
-      - [ ] =GET /api/v1/chat/rooms/\{id\}=
-      - [ ] =DELETE /api/v1/chat/rooms/\{id\}=
-    - [ ] Dispatcher branch on chat type in =channel_inbound.rs=: =private= → existing M2 path (single-tenant fallback continues); =group | supergroup | channel= → new path that consults =chat_room_bindings=
-    - [ ] =/connect <token>= handler (Flow A): validate JWT (signature, exp, JTI), re-check =issued_to_ah_user_id= still has access to the named workspace, insert =chat_room_bindings= row, confirm in-room
+    - [X] Schema: =chat_room_bindings= table per =External-Conversation-Routing.md= §"chat_room_bindings"; unique-when-active index on =(channel_type, platform_chat_id) WHERE revoked_at IS NULL= (Slice 1)
+    - [X] Schema: forward-compatible tables for Slack/Discord/Teams/Zulip — =chat_org_installs= and =chat_rbac_mappings= per =External-Conversation-Routing.md= §"Cross-platform topology" and §"RBAC role-mapping framework".  Both tables remain empty for Telegram (the dispatcher special-cases =channel_type = "telegram"= to skip the org-install lookup and the default-empty RBAC policy means every room member can invoke).  Landing the tables in M7 avoids a schema migration when the first non-Telegram adapter arrives. (Slice 1)
+    - [X] =crates/ah-bot-manager/src/= new =ChatRoomBindingStore= (parallel to =ChatBindingStore=); helper "list workspaces visible to ah_user_id" (existing in =ah-core=, re-exported) (Slice 1)
+    - [X] Room-token JWT shape: claims =\{network, tenant_id, workspace_id, issued_to_ah_user_id, scope: "room-bind", exp, jti\}=; reuses the M2 Ed25519 signer + =start_token_uses= JTI seen-set table (Slice 1)
+    - [X] REST handlers (under =chat_rooms.rs=): (Slice 1)
+      - [X] =POST /api/v1/chat/room-tokens= — Flow A mint; body =\{network, tenant_id, workspace_id\}=; response =\{token, instructions[], expires_at\}= where =instructions[]= is filled per-=ConversationalChannel= impl
+      - [X] =GET /api/v1/chat/rooms= — list (optional =?network=&workspace_id=&tenant_id== filters)
+      - [X] =GET /api/v1/chat/rooms/\{id\}=
+      - [X] =DELETE /api/v1/chat/rooms/\{id\}=
+    - [X] Dispatcher branch on chat type in =channel_inbound.rs=: =private= → existing M2 path (single-tenant fallback continues); =group | supergroup | channel= → new path that consults =chat_room_bindings= (Slice 1)
+    - [X] =/connect <token>= handler (Flow A): validate JWT (signature, exp, JTI), re-check =issued_to_ah_user_id= still has access to the named workspace, insert =chat_room_bindings= row, confirm in-room (Slice 1)
     - [ ] =/connect= no-arg handler (Flow B): identify the running user via their =chat_user_bindings=, list their reachable workspaces, render a picker (Telegram: inline keyboard; Slack: =chat.postEphemeral= with Block Kit; Discord: ephemeral interaction; Teams: Adaptive Card; Zulip: posted message with bracketed list), bind on selection — no JWT needed because the user's identity is already proven
     - [ ] Attention-model classifier =crates/ah-rest-server/src/group_attention.rs=: per-message classifier returns =Buffer | Invoke=; inputs are =InboundMessage= + bot's own platform_user_id + the workspace's recognized slash-command prefixes; signals = bot username mention (=entities.mentioned= or =<@bot_id>= form), reply-to-bot, recognized slash command, DM-fallback inside a channel context where applicable
     - [ ] Buffering: every group inbound is appended to the workspace's =channel_messages= table even when classified =Buffer=; the agent's =Invoke= path reads the recent un-addressed messages as context
@@ -533,7 +534,7 @@
     - test_name: room_token_flow_a_round_trip
       file: crates/ah-rest-server/tests/chat_rooms.rs
       description: WebUI session mints a room-token via POST /chat/room-tokens; Mock bot dispatches an inbound /connect <token> from a group chat; binding row appears with bound_by_ah_user_id matching the JWT's issued_to_ah_user_id; subsequent group messages route to the bound workspace
-      status: pending
+      status: passed
     - test_name: room_flow_b_in_room_workspace_picker
       file: crates/ah-rest-server/tests/chat_rooms.rs
       description: A privately-bound user runs /connect (no token) in a group; the bot replies with a workspace picker listing only the workspaces the running user can reach; selecting workspace #2 inserts a binding for that workspace; a different user running /connect sees their own workspace list, not the first user's
@@ -541,7 +542,7 @@
     - test_name: room_authorization_invariant_revoked_access_blocks_flow_a
       file: crates/ah-rest-server/tests/chat_rooms.rs
       description: User mints a Flow-A token for workspace W; their access to W is revoked before they run /connect <token>; the room dispatcher re-checks access at consumption time and refuses to insert the binding; the JTI is NOT marked seen (so the rejection is final, not "use it later")
-      status: pending
+      status: passed
     - test_name: attention_buffer_vs_invoke_classifier
       file: crates/ah-rest-server/tests/group_attention.rs
       description: Table-driven classifier test over the addressed / un-addressed message corpus: plain text → Buffer; @bot mention → Invoke; reply-to-bot → Invoke; /ask command → Invoke; /unrelated command → Buffer; DM → Invoke (no buffering needed). Asserts no false positives on near-misses (e.g. @bot_lookalike)

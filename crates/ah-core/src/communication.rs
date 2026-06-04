@@ -54,6 +54,48 @@ impl Default for MessageId {
     }
 }
 
+/// Platform-side chat-type discriminator surfaced on
+/// [`ConversationContext`] so the dispatcher can branch private-chat vs.
+/// group-chat handling at message time.
+///
+/// M7 (Telegram-Chat initiative) — Slice 1: the dispatcher routes
+/// `Private` inbound through the existing M2 per-user binding lookup
+/// and `Group`/`Supergroup`/`Channel` inbound through the new
+/// `chat_room_bindings` lookup.  Other networks (Slack, Discord, …) map
+/// their own room-type taxonomy onto this enum when their
+/// `ConversationalChannel` impl lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatKind {
+    /// One-to-one chat between the user and the bot.  Maps to
+    /// Telegram's `private`, Slack's IM, Discord DM, Teams personal
+    /// chat, Zulip private message.
+    Private,
+    /// Small group (Telegram `group`); Slack/Discord/Teams channels
+    /// without supergroup semantics map here too.
+    Group,
+    /// Large group (Telegram `supergroup`).  Distinguished from
+    /// [`ChatKind::Group`] only because Telegram does — the dispatcher
+    /// treats both the same.
+    Supergroup,
+    /// Broadcast channel (Telegram `channel`).  Currently treated the
+    /// same as a group by the dispatcher; future Slice-2 work may
+    /// distinguish them for the attention model.
+    Channel,
+}
+
+impl ChatKind {
+    /// True when the chat is one of the group-style rooms (Group,
+    /// Supergroup, Channel).  Used by the dispatcher to decide between
+    /// the user-binding and room-binding lookup paths.
+    pub fn is_group(self) -> bool {
+        matches!(
+            self,
+            ChatKind::Group | ChatKind::Supergroup | ChatKind::Channel
+        )
+    }
+}
+
 /// Conversation context for threading messages.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConversationContext {
@@ -65,6 +107,13 @@ pub struct ConversationContext {
     pub channel_type: String,
     /// Message this is a reply to (if any).
     pub reply_to: Option<MessageId>,
+    /// M7: platform-side chat type, when the transport surfaces one
+    /// (Telegram `chat.type`, Slack `channel.is_im`/`is_private`, …).
+    /// `None` for transports without a chat-kind concept; the
+    /// dispatcher treats `None` as [`ChatKind::Private`] for backwards
+    /// compatibility with the M2 single-user path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_kind: Option<ChatKind>,
 }
 
 /// An inbound message received from a user through a channel.
@@ -462,6 +511,7 @@ impl ChannelRouter {
             thread_id: None,
             channel_type: String::new(),
             reply_to: None,
+            chat_kind: None,
         }
     }
 
@@ -997,6 +1047,7 @@ mod tests {
                 thread_id: Some("1700000001.000100".to_string()),
                 channel_type: "slack".to_string(),
                 reply_to: None,
+                chat_kind: None,
             }),
             timestamp: 100,
         };
@@ -1024,6 +1075,7 @@ mod tests {
                 thread_id: None,
                 channel_type: "slack".to_string(),
                 reply_to: None,
+                chat_kind: None,
             }),
             timestamp: 200,
         };
@@ -1178,6 +1230,7 @@ mod integration_tests {
                 thread_id: None,
                 channel_type: "slack".to_string(),
                 reply_to: None,
+                chat_kind: None,
             }),
             timestamp: 1700000000,
         };

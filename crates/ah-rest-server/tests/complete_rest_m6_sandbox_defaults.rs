@@ -97,6 +97,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
 
     let m2_state_for_test =
         ah_rest_server::dependencies::build_default_telegram_m2_state(Arc::clone(&db));
+    let chat_room_bindings_for_test =
+        ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
 
     let state = AppState {
         db,
@@ -138,6 +140,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         platform_telegram_client: m2_state_for_test.0.clone(),
 
         chat_bindings: m2_state_for_test.1.clone(),
+        chat_room_bindings: chat_room_bindings_for_test.clone(),
+        chat_workspace_access: None,
 
         start_token_signer: m2_state_for_test.2.clone(),
 

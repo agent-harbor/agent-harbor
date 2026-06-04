@@ -231,6 +231,7 @@ impl DefaultServerDependencies {
         // `MockTelegramApiClient` via `Server::with_platform_telegram_client`.
         let platform_telegram_client = build_platform_telegram_client(&config)?;
         let chat_bindings = Arc::new(ah_bot_manager::ChatBindingStore::new(db.clone()));
+        let chat_room_bindings = Arc::new(ah_bot_manager::ChatRoomBindingStore::new(db.clone()));
         let start_token_signer = Arc::new(
             ah_bot_manager::StartTokenSigner::generate()
                 .map_err(|e| anyhow::anyhow!("failed to generate StartTokenSigner key: {e}"))?,
@@ -271,6 +272,8 @@ impl DefaultServerDependencies {
             data_key_manager,
             platform_telegram_client,
             chat_bindings,
+            chat_room_bindings,
+            chat_workspace_access: None,
             start_token_signer,
             start_token_seen,
             webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
@@ -537,6 +540,17 @@ pub fn build_default_chat_onboarding_state(db: Arc<Database>) -> DefaultChatOnbo
 /// imported the old name; the renamed M6 ones use the new one.
 pub fn build_default_telegram_m2_state(db: Arc<Database>) -> DefaultChatOnboardingState {
     build_default_chat_onboarding_state(db)
+}
+
+/// M7 Slice 1 test helper — construct a fresh
+/// [`ah_bot_manager::ChatRoomBindingStore`] backed by `db`.  Tests use
+/// this to populate the new `chat_room_bindings` field on `AppState`
+/// when they construct one directly rather than going through
+/// [`DefaultServerDependencies`].
+pub fn build_default_chat_room_binding_store(
+    db: Arc<Database>,
+) -> Arc<ah_bot_manager::ChatRoomBindingStore> {
+    Arc::new(ah_bot_manager::ChatRoomBindingStore::new(db))
 }
 
 /// Resolve the shared platform-bot Telegram API client at server startup.

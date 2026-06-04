@@ -835,6 +835,15 @@ impl Server {
                 "/chat/bindings/:id",
                 delete(handlers::chat_onboarding::delete_binding),
             )
+            // M7 (Telegram-Chat initiative) Slice 1: group-room
+            // binding (Flow A) + listing / revocation REST surface.
+            .route(
+                "/chat/room-tokens",
+                post(handlers::chat_rooms::create_room_token),
+            )
+            .route("/chat/rooms", get(handlers::chat_rooms::list_rooms))
+            .route("/chat/rooms/:id", get(handlers::chat_rooms::get_room))
+            .route("/chat/rooms/:id", delete(handlers::chat_rooms::delete_room))
             // Channel message history (chat dispatcher backing)
             .route("/messages", get(handlers::messages::list_messages))
             .route(
@@ -1275,6 +1284,8 @@ async fn start_bot_supervisor_from_state(
         start_token_signer: state.start_token_signer.clone(),
         start_token_seen: state.start_token_seen.clone()
             as std::sync::Arc<dyn ah_bot_manager::JtiSeenSet>,
+        room_bindings: Some(state.chat_room_bindings.clone()),
+        workspace_access: state.chat_workspace_access.clone(),
     });
 
     // If the AppState carries a per-row API resolver (used by M4
@@ -1449,6 +1460,8 @@ async fn build_default_chat_dispatcher(
             start_token_signer: state.start_token_signer.clone(),
             start_token_seen: state.start_token_seen.clone()
                 as std::sync::Arc<dyn ah_bot_manager::JtiSeenSet>,
+            room_bindings: Some(state.chat_room_bindings.clone()),
+            workspace_access: state.chat_workspace_access.clone(),
         })
     } else {
         dispatcher

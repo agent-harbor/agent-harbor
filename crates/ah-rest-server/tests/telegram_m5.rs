@@ -67,6 +67,7 @@ fn telegram_inbound(text: &str, user_id: i64, chat_id: i64, message_id: i64) -> 
             thread_id: Some(message_id.to_string()),
             channel_type: "telegram".to_string(),
             reply_to: None,
+            chat_kind: Some(ah_core::communication::ChatKind::Private),
         }),
         timestamp: chrono::Utc::now().timestamp() as u64,
     }
@@ -325,6 +326,8 @@ async fn branded_bot_setup_round_trip() {
         bindings: bindings.clone(),
         start_token_signer: signer.clone(),
         start_token_seen: seen,
+        room_bindings: None,
+        workspace_access: None,
     })
     .with_bot_channel_id(row_id.clone());
 
@@ -408,6 +411,7 @@ async fn branded_bot_start_token_scoped_to_tenant() {
         iat: now,
         jti: fresh_jti(),
         bot_channel_id: Some("bot-A-row".to_string()),
+        workspace_id: None,
     };
     let token_a = signer.sign(&claims_a).expect("sign tenant A token");
 
@@ -429,6 +433,8 @@ async fn branded_bot_start_token_scoped_to_tenant() {
         bindings: bindings.clone(),
         start_token_signer: signer.clone(),
         start_token_seen: seen.clone(),
+        room_bindings: None,
+        workspace_access: None,
     })
     .with_bot_channel_id("bot-B-row".to_string());
 
@@ -485,6 +491,8 @@ async fn branded_bot_start_token_scoped_to_tenant() {
         bindings: bindings.clone(),
         start_token_signer: signer.clone(),
         start_token_seen: seen.clone(),
+        room_bindings: None,
+        workspace_access: None,
     })
     .with_bot_channel_id("bot-A-row".to_string());
 

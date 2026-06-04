@@ -181,6 +181,17 @@ impl TelegramChannel {
         let chat_id = msg.chat.id;
         let message_id = msg.message_id;
         let date = msg.date;
+        // M7: surface the Telegram-side chat.type as a ChatKind so the
+        // dispatcher can fork private-chat vs. group-chat handling at
+        // message time.  Unknown / missing types fall back to `None`
+        // (the dispatcher treats `None` as `Private` for back-compat).
+        let chat_kind = msg.chat.r#type.as_deref().and_then(|t| match t {
+            "private" => Some(crate::communication::ChatKind::Private),
+            "group" => Some(crate::communication::ChatKind::Group),
+            "supergroup" => Some(crate::communication::ChatKind::Supergroup),
+            "channel" => Some(crate::communication::ChatKind::Channel),
+            _ => None,
+        });
         Some(InboundMessage {
             content: text,
             sender: username,
@@ -191,6 +202,7 @@ impl TelegramChannel {
                 thread_id: Some(message_id.to_string()),
                 channel_type: "telegram".to_string(),
                 reply_to: None,
+                chat_kind,
             }),
             timestamp: date,
         })
@@ -631,6 +643,7 @@ mod tests {
                 thread_id: Some("42".to_string()),
                 channel_type: "telegram".to_string(),
                 reply_to: None,
+                chat_kind: None,
             }),
         };
 
@@ -670,6 +683,7 @@ mod tests {
                 thread_id: Some("not-a-number".to_string()),
                 channel_type: "telegram".to_string(),
                 reply_to: None,
+                chat_kind: None,
             }),
         };
 
@@ -695,6 +709,7 @@ mod tests {
                 thread_id: Some("100".to_string()),
                 channel_type: "telegram".to_string(),
                 reply_to: None,
+                chat_kind: None,
             }),
         };
         channel.send(&msg).expect("send via mock");
@@ -780,6 +795,7 @@ mod e2e_tests {
                 thread_id: Some("42".to_string()),
                 channel_type: "telegram".to_string(),
                 reply_to: None,
+                chat_kind: None,
             }),
         };
 

@@ -81,7 +81,44 @@ pub struct StartTokenClaims {
     /// route through the platform-bot path as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_channel_id: Option<String>,
+    /// M7 (Telegram-Chat initiative) — Slice 1: when `scope ==
+    /// "room-bind"`, identifies the workspace the room is to be pinned
+    /// to.  `None` for `"user-bind"` tokens (the per-user binding flow
+    /// does not name a workspace).
+    ///
+    /// Optional on deserialization for backwards compatibility with M2
+    /// and M5 tokens minted before the room-bind flow landed.  The
+    /// verifier rejects `"room-bind"`-scoped tokens whose
+    /// `workspace_id` is `None` via [`StartTokenClaims::require_room_bind`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
+
+impl StartTokenClaims {
+    /// Verify the claims describe a valid room-bind token: `scope` is
+    /// the room-bind scope and `workspace_id` is populated.  Returns
+    /// the workspace id on success; otherwise [`StartTokenError`]
+    /// (`ScopeMismatch` or `Invalid`).
+    pub fn require_room_bind(&self) -> Result<&str, StartTokenError> {
+        if self.scope != CHAT_ROOM_BIND_SCOPE {
+            return Err(StartTokenError::ScopeMismatch {
+                expected: CHAT_ROOM_BIND_SCOPE.to_string(),
+                actual: self.scope.clone(),
+            });
+        }
+        self.workspace_id.as_deref().ok_or_else(|| {
+            StartTokenError::Invalid("room-bind token missing workspace_id claim".to_string())
+        })
+    }
+}
+
+/// Scope value for per-user deep-link onboarding tokens (M2 / M6).
+pub const CHAT_USER_BIND_SCOPE: &str = "user-bind";
+
+/// Scope value for M7 group-room binding tokens.  When this scope is
+/// set, the JWT also carries a populated `workspace_id` claim naming
+/// the workspace the room will be pinned to.
+pub const CHAT_ROOM_BIND_SCOPE: &str = "room-bind";
 
 fn default_network() -> String {
     "telegram".to_string()
@@ -323,6 +360,7 @@ mod tests {
             iat: now,
             jti: fresh_jti(),
             bot_channel_id: None,
+            workspace_id: None,
         }
     }
 
@@ -398,6 +436,44 @@ mod tests {
         // Scope mismatch is a distinct error type.
         let other_token = signer.sign(&claims_with_exp(300)).expect("sign");
         let err = signer.consume(&other_token, "wrong-scope", &seen).expect_err("scope mismatch");
+        assert!(matches!(err, StartTokenError::ScopeMismatch { .. }));
+    }
+
+    /// `room_bind_scope_requires_workspace_id` — the `require_room_bind`
+    /// helper enforces both the `"room-bind"` scope AND a populated
+    /// `workspace_id` claim, so verifier-side handlers can rely on the
+    /// invariant after a single call.
+    #[test]
+    fn room_bind_scope_requires_workspace_id() {
+        let now = chrono::Utc::now().timestamp();
+        // Happy path: room-bind + workspace_id populated.
+        let claims = StartTokenClaims {
+            network: "telegram".to_string(),
+            tenant_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            ah_user_id: "user-1".to_string(),
+            scope: CHAT_ROOM_BIND_SCOPE.to_string(),
+            exp: now + 300,
+            iat: now,
+            jti: fresh_jti(),
+            bot_channel_id: None,
+            workspace_id: Some("ws-1".to_string()),
+        };
+        assert_eq!(claims.require_room_bind().expect("ok"), "ws-1");
+
+        // Room-bind scope WITHOUT workspace_id → Invalid.
+        let bad = StartTokenClaims {
+            workspace_id: None,
+            ..claims.clone()
+        };
+        let err = bad.require_room_bind().expect_err("missing workspace");
+        assert!(matches!(err, StartTokenError::Invalid(_)));
+
+        // user-bind scope → ScopeMismatch.
+        let wrong_scope = StartTokenClaims {
+            scope: CHAT_USER_BIND_SCOPE.to_string(),
+            ..claims.clone()
+        };
+        let err = wrong_scope.require_room_bind().expect_err("wrong scope");
         assert!(matches!(err, StartTokenError::ScopeMismatch { .. }));
     }
 

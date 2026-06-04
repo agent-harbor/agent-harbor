@@ -59,6 +59,7 @@ fn claims_now(jti: &str, exp_offset_secs: i64) -> StartTokenClaims {
         iat: now,
         jti: jti.to_string(),
         bot_channel_id: None,
+        workspace_id: None,
     }
 }
 
@@ -133,6 +134,7 @@ fn telegram_inbound(text: &str, user_id: i64, chat_id: i64, message_id: i64) -> 
             thread_id: Some(message_id.to_string()),
             channel_type: "telegram".to_string(),
             reply_to: None,
+            chat_kind: Some(ah_core::communication::ChatKind::Private),
         }),
         timestamp: chrono::Utc::now().timestamp() as u64,
     }
@@ -169,6 +171,8 @@ async fn start_command_creates_binding() {
         bindings: bindings.clone(),
         start_token_signer: signer,
         start_token_seen: seen,
+        room_bindings: None,
+        workspace_access: None,
     });
 
     let msg = telegram_inbound(&format!("/start {token}"), 1001, 42, 7);
@@ -211,6 +215,8 @@ async fn start_command_rejects_expired_token() {
         bindings: bindings.clone(),
         start_token_signer: signer,
         start_token_seen: seen,
+        room_bindings: None,
+        workspace_access: None,
     });
 
     let msg = telegram_inbound(&format!("/start {token}"), 2002, 43, 8);
@@ -256,6 +262,8 @@ async fn start_command_rejects_replayed_token() {
         bindings: bindings.clone(),
         start_token_signer: signer,
         start_token_seen: seen,
+        room_bindings: None,
+        workspace_access: None,
     });
 
     // First use succeeds (binding created).
@@ -323,6 +331,8 @@ async fn dispatcher_routes_by_binding_lookup() {
         bindings: bindings.clone(),
         start_token_signer: signer,
         start_token_seen: seen,
+        room_bindings: None,
+        workspace_access: None,
     });
 
     let msg = telegram_inbound("hi from the bound user", 4004, 55, 99);
@@ -370,6 +380,8 @@ async fn dispatcher_replies_with_link_hint_for_unbound_user() {
         bindings: bindings.clone(),
         start_token_signer: signer,
         start_token_seen: seen,
+        room_bindings: None,
+        workspace_access: None,
     });
 
     let msg = telegram_inbound("hello stranger", 9999, 88, 1);
@@ -462,6 +474,7 @@ async fn shared_bot_end_to_end_onboarding_mock() {
         iat: chrono::Utc::now().timestamp(),
         jti: fresh_jti(),
         bot_channel_id: None,
+        workspace_id: None,
     };
     let token = state.start_token_signer.sign(&claims).expect("sign");
 
@@ -588,6 +601,7 @@ async fn shared_bot_end_to_end_onboarding_wiremock() {
         iat: chrono::Utc::now().timestamp(),
         jti: fresh_jti(),
         bot_channel_id: None,
+        workspace_id: None,
     };
     let token = signer.sign(&claims).expect("sign");
 

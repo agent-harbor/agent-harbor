@@ -1684,6 +1684,22 @@ pub struct AppState {
     /// from `telegram_bindings` in M6.
     pub chat_bindings: Arc<ah_bot_manager::ChatBindingStore>,
 
+    /// M7 (Telegram-Chat initiative) — Slice 1: per-room workspace
+    /// pinning store.  Backs the group-room dispatcher path
+    /// (`channel_inbound.rs::handle_group_inbound`) and the
+    /// `/api/v1/chat/rooms*` REST endpoints.  Keyed by
+    /// `(channel_type, platform_chat_id)` with at most one active row
+    /// per room.
+    pub chat_room_bindings: Arc<ah_bot_manager::ChatRoomBindingStore>,
+
+    /// M7 (Telegram-Chat initiative) — Slice 1: workspace-level access
+    /// check, called at `/connect <token>` consume time to re-verify
+    /// the JWT issuer still has access to the named workspace.  `None`
+    /// falls back to [`crate::channel_inbound::AllowAllAccess`] (every
+    /// caller has access — Slice 1 default).  Tests override this to
+    /// simulate revoked-access scenarios.
+    pub chat_workspace_access: Option<Arc<dyn crate::channel_inbound::WorkspaceAccessCheck>>,
+
     /// Start-token signer used to mint and verify the JWTs round-tripped
     /// through the `t.me/<bot>?start=<token>` deep link.  Holds a single
     /// active Ed25519 key plus zero or more verification-only keys for

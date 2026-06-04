@@ -117,6 +117,7 @@ impl SlackChannel {
                 thread_id: thread_ts.or_else(|| Some(ts.to_string())),
                 channel_type: "slack".to_string(),
                 reply_to: None,
+                chat_kind: None,
             }),
             timestamp,
         })
@@ -422,6 +423,7 @@ mod tests {
                 thread_id: Some("1700000001.000100".to_string()),
                 channel_type: "slack".to_string(),
                 reply_to: None,
+                chat_kind: None,
             }),
         };
 
@@ -457,6 +459,7 @@ mod tests {
                 thread_id: None,
                 channel_type: "slack".to_string(),
                 reply_to: None,
+                chat_kind: None,
             }),
         };
 
@@ -526,6 +529,7 @@ mod e2e_tests {
                 thread_id: Some("1700000001.000100".to_string()),
                 channel_type: "slack".to_string(),
                 reply_to: None,
+                chat_kind: None,
             }),
         };
 
