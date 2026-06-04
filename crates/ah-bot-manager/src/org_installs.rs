@@ -309,6 +309,88 @@ impl ChatOrgInstallStore {
         Ok(None)
     }
 
+    /// GitHub-Channel M2: replace the `install_metadata` JSON column for
+    /// a single install row by primary key.  Used by webhook handlers
+    /// that need to refresh metadata cached in JSON (e.g. the
+    /// `installation_repositories.added` event updating the cached
+    /// repo allowlist).  Idempotent — overwrites whatever was there.
+    pub async fn update_install_metadata(
+        &self,
+        id: i64,
+        metadata: &serde_json::Value,
+    ) -> Result<(), ChatOrgInstallError> {
+        let metadata_text = metadata.to_string();
+        sqlx::query(
+            r#"
+            UPDATE chat_org_installs
+            SET install_metadata = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(&metadata_text)
+        .bind(id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// GitHub-Channel M2: look up an install by primary key.  Used by
+    /// the `installation_repositories` webhook handler to refresh the
+    /// cached repo allowlist on an existing row.
+    pub async fn get_by_id(&self, id: i64) -> Result<Option<ChatOrgInstall>, ChatOrgInstallError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
+                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   installed_at, revoked_at, install_metadata, enterprise_id
+            FROM chat_org_installs
+            WHERE id = ?
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        Ok(row.map(row_to_install))
+    }
+
+    /// GitHub-Channel M2: scan active installs for `(channel_type,
+    /// platform_org_id)` and return the first match whose
+    /// `install_metadata.installation_id` equals `installation_id`.
+    /// Used by the `installation_repositories` webhook handler to find
+    /// the install row that matches the inbound event's `installation.id`.
+    pub async fn find_by_installation_id(
+        &self,
+        channel_type: &str,
+        installation_id: u64,
+    ) -> Result<Option<ChatOrgInstall>, ChatOrgInstallError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
+                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   installed_at, revoked_at, install_metadata, enterprise_id
+            FROM chat_org_installs
+            WHERE channel_type = ? AND revoked_at IS NULL
+            "#,
+        )
+        .bind(channel_type)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        for row in rows {
+            let install = row_to_install(row);
+            if install
+                .metadata_json()
+                .get("installation_id")
+                .and_then(|v| v.as_u64())
+                .map(|id| id == installation_id)
+                .unwrap_or(false)
+            {
+                return Ok(Some(install));
+            }
+        }
+        Ok(None)
+    }
+
     /// Look up an install by its per-install routing secret carried in
     /// `install_metadata.webhook_secret`.  Scans the table and parses
     /// each row's metadata.  Suitable for M1 — the row count is small

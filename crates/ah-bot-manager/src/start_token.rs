@@ -120,6 +120,13 @@ pub const CHAT_USER_BIND_SCOPE: &str = "user-bind";
 /// the workspace the room will be pinned to.
 pub const CHAT_ROOM_BIND_SCOPE: &str = "room-bind";
 
+/// Scope value for GitHub-Channel M2 repo project-binding tokens.
+/// When this scope is set, the JWT also carries a populated
+/// `workspace_id` claim naming the workspace the repo will be pinned
+/// to.  Consumed inside `/connect <token>` comments on GitHub issues /
+/// PRs / discussions.
+pub const CHAT_PROJECT_BIND_SCOPE: &str = "project-bind";
+
 fn default_network() -> String {
     "telegram".to_string()
 }

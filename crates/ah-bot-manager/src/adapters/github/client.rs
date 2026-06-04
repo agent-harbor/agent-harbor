@@ -198,6 +198,39 @@ pub struct PostDiscussionCommentCall {
     pub body: String,
 }
 
+/// GitHub-Channel M2: installation account metadata returned by
+/// `GET /app/installations/{id}`.  Carries the fields the install-callback
+/// flow stores in `chat_org_installs.install_metadata`: the account login
+/// (used as `platform_org_id`), the account type (User vs Organization),
+/// and the repository-selection mode.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubInstallationMetadata {
+    /// Installation id (`installation.id`).
+    pub installation_id: u64,
+    /// Account login (`installation.account.login`).
+    pub account_login: String,
+    /// Account numeric id (`installation.account.id`).
+    pub account_id: u64,
+    /// Account type (`"User"` or `"Organization"`).
+    pub account_type: String,
+    /// Repository selection (`"all"` or `"selected"`).
+    pub repository_selection: String,
+}
+
+/// GitHub-Channel M2: one repository visible to an installation, as
+/// returned by `GET /installation/repositories`.  Cached into the
+/// install's metadata JSON so the dispatcher can answer "is this repo
+/// in this install's allowlist?" without re-hitting the GitHub API.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubInstallationRepo {
+    /// Numeric repository id (durable, never changes on rename).
+    pub id: u64,
+    /// Display-friendly short name.
+    pub name: String,
+    /// Display-friendly `owner/name` path.
+    pub full_name: String,
+}
+
 /// The 11-endpoint GitHub REST + GraphQL surface needed by AH's
 /// dispatcher and onboarding flow.  All methods take `&OrgInstall` so
 /// the per-install access token + base URL travel together.
@@ -306,6 +339,41 @@ pub trait GitHubApiClient: Send + Sync {
         install: &OrgInstall,
         query: &str,
     ) -> Result<Vec<GitHubIssue>, GitHubError>;
+
+    /// GitHub-Channel M2: fetch installation metadata via
+    /// `GET /app/installations/{installation_id}`.  Called by the
+    /// install-callback handler with an App-JWT (not an install token);
+    /// returns the account login / type and repository-selection mode.
+    /// `app_jwt` is the bearer token (a fresh App-JWT minted from the
+    /// app PEM).
+    async fn get_installation(
+        &self,
+        app_jwt: &str,
+        installation_id: u64,
+    ) -> Result<GitHubInstallationMetadata, GitHubError>;
+
+    /// GitHub-Channel M2: list every repository this installation can
+    /// access via `GET /installation/repositories`.  Called by the
+    /// install-callback handler with the freshly-minted installation
+    /// token; the result is cached into `install_metadata.repos`.
+    /// `install_token` is the bearer token (the installation's access
+    /// token returned by [`Self::mint_installation_token`]).
+    async fn list_installation_repositories(
+        &self,
+        install_token: &str,
+    ) -> Result<Vec<GitHubInstallationRepo>, GitHubError>;
+
+    /// GitHub-Channel M2: fetch a repository's full record via
+    /// `GET /repos/{owner}/{repo}`.  Returns the numeric id and the
+    /// display path.  Used by the CLI's `projects bind` flow to
+    /// translate a user-typed `owner/repo` into a numeric id before
+    /// minting a project-bind token.
+    async fn get_repo(
+        &self,
+        install: &OrgInstall,
+        owner: &str,
+        repo: &str,
+    ) -> Result<GitHubInstallationRepo, GitHubError>;
 
     /// Downcast support, mirroring the Telegram + Slack adapter pattern.
     fn as_any(&self) -> &dyn std::any::Any {
@@ -729,8 +797,91 @@ impl GitHubApiClient for RealGitHubApiClient {
             .collect())
     }
 
+    async fn get_installation(
+        &self,
+        app_jwt: &str,
+        installation_id: u64,
+    ) -> Result<GitHubInstallationMetadata, GitHubError> {
+        let url = self.endpoint(&format!("/app/installations/{installation_id}"));
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(app_jwt)
+            .header(reqwest::header::USER_AGENT, &self.user_agent)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await?;
+        let value = self.handle_response(resp).await?;
+        Ok(GitHubInstallationMetadata {
+            installation_id: value.get("id").and_then(Value::as_u64).unwrap_or(installation_id),
+            account_login: value
+                .pointer("/account/login")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            account_id: value.pointer("/account/id").and_then(Value::as_u64).unwrap_or(0),
+            account_type: value
+                .pointer("/account/type")
+                .and_then(Value::as_str)
+                .unwrap_or("Organization")
+                .to_string(),
+            repository_selection: value
+                .get("repository_selection")
+                .and_then(Value::as_str)
+                .unwrap_or("all")
+                .to_string(),
+        })
+    }
+
+    async fn list_installation_repositories(
+        &self,
+        install_token: &str,
+    ) -> Result<Vec<GitHubInstallationRepo>, GitHubError> {
+        let url = self.endpoint("/installation/repositories?per_page=100");
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(install_token)
+            .header(reqwest::header::USER_AGENT, &self.user_agent)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await?;
+        let value = self.handle_response(resp).await?;
+        let items =
+            value.get("repositories").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(items.into_iter().map(parse_repo_value).collect())
+    }
+
+    async fn get_repo(
+        &self,
+        install: &OrgInstall,
+        owner: &str,
+        repo: &str,
+    ) -> Result<GitHubInstallationRepo, GitHubError> {
+        let token = self.resolve_install_token(install).await?;
+        let url = self.endpoint(&format!("/repos/{owner}/{repo}"));
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, &self.user_agent)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await?;
+        let value = self.handle_response(resp).await?;
+        Ok(parse_repo_value(value))
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+fn parse_repo_value(value: Value) -> GitHubInstallationRepo {
+    GitHubInstallationRepo {
+        id: value.get("id").and_then(Value::as_u64).unwrap_or(0),
+        name: value.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+        full_name: value.get("full_name").and_then(Value::as_str).unwrap_or("").to_string(),
     }
 }
 
@@ -774,6 +925,21 @@ struct MockState {
     discussion_outbox: Mutex<Vec<PostDiscussionCommentCall>>,
     minted_tokens: Mutex<Vec<(String, u64)>>,
     next_comment_id: Mutex<u64>,
+    /// GitHub-Channel M2: scripted installation metadata responses
+    /// keyed by `installation_id`.
+    installations: Mutex<std::collections::HashMap<u64, GitHubInstallationMetadata>>,
+    /// GitHub-Channel M2: scripted `/installation/repositories` responses
+    /// keyed by the bearer token the call carried.  The install-callback
+    /// handler mints a fresh installation token via
+    /// [`Self::mint_installation_token`] and then calls
+    /// [`Self::list_installation_repositories`] with that token; the
+    /// mock keys on the token so multiple installs can be modelled
+    /// independently.
+    install_repos: Mutex<std::collections::HashMap<String, Vec<GitHubInstallationRepo>>>,
+    /// GitHub-Channel M2: scripted `/repos/{owner}/{repo}` responses
+    /// keyed by `"owner/repo"`.  Used by the CLI's `projects bind`
+    /// flow.
+    repos: Mutex<std::collections::HashMap<String, GitHubInstallationRepo>>,
 }
 
 impl MockGitHubApiClient {
@@ -879,6 +1045,39 @@ impl MockGitHubApiClient {
             .lock()
             .expect("mock discussion node ids lock")
             .insert(thread_key(owner, repo, number), node_id.into());
+    }
+
+    /// GitHub-Channel M2: seed the `GET /app/installations/{id}` response
+    /// for `installation_id`.
+    pub fn set_installation(&self, meta: GitHubInstallationMetadata) {
+        self.inner
+            .installations
+            .lock()
+            .expect("mock installations lock")
+            .insert(meta.installation_id, meta);
+    }
+
+    /// GitHub-Channel M2: seed the `GET /installation/repositories` response
+    /// for the bearer token that will be carried on the call.  The
+    /// install-callback handler uses [`MockGitHubApiClient::mint_installation_token`]'s
+    /// canonical mock token form (`ghs_mock_<installation_id>`); seeding
+    /// the same string here wires the list response.
+    pub fn set_installation_repositories(
+        &self,
+        install_token: impl Into<String>,
+        repos: Vec<GitHubInstallationRepo>,
+    ) {
+        self.inner
+            .install_repos
+            .lock()
+            .expect("mock install repos lock")
+            .insert(install_token.into(), repos);
+    }
+
+    /// GitHub-Channel M2: seed a `GET /repos/{owner}/{repo}` response.
+    pub fn set_repo(&self, owner: &str, repo: &str, value: GitHubInstallationRepo) {
+        let key = format!("{owner}/{repo}");
+        self.inner.repos.lock().expect("mock repos lock").insert(key, value);
     }
 
     fn next_comment_id(&self) -> u64 {
@@ -1085,6 +1284,56 @@ impl GitHubApiClient for MockGitHubApiClient {
             .get(query)
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn get_installation(
+        &self,
+        _app_jwt: &str,
+        installation_id: u64,
+    ) -> Result<GitHubInstallationMetadata, GitHubError> {
+        self.inner
+            .installations
+            .lock()
+            .expect("mock installations lock")
+            .get(&installation_id)
+            .cloned()
+            .ok_or_else(|| GitHubError::Api {
+                status: 404,
+                message: format!("no scripted installation for id={installation_id}"),
+            })
+    }
+
+    async fn list_installation_repositories(
+        &self,
+        install_token: &str,
+    ) -> Result<Vec<GitHubInstallationRepo>, GitHubError> {
+        Ok(self
+            .inner
+            .install_repos
+            .lock()
+            .expect("mock install repos lock")
+            .get(install_token)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn get_repo(
+        &self,
+        _install: &OrgInstall,
+        owner: &str,
+        repo: &str,
+    ) -> Result<GitHubInstallationRepo, GitHubError> {
+        let key = format!("{owner}/{repo}");
+        self.inner
+            .repos
+            .lock()
+            .expect("mock repos lock")
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| GitHubError::Api {
+                status: 404,
+                message: format!("no scripted repo for {key}"),
+            })
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

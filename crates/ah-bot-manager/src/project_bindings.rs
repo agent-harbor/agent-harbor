@@ -169,6 +169,46 @@ impl ChatProjectBindingStore {
         .await?;
         Ok(())
     }
+
+    /// GitHub-Channel M2: alias for [`Self::revoke`] kept for readability
+    /// at call sites that handle `installation_repositories.removed`.
+    /// The numeric `platform_project_id` is the durable key; the display
+    /// `platform_project_path` is a label that may change independently.
+    pub async fn revoke_by_project_id(
+        &self,
+        channel_type: &str,
+        platform_project_id: &str,
+    ) -> Result<(), ChatProjectBindingError> {
+        self.revoke(channel_type, platform_project_id).await
+    }
+
+    /// GitHub-Channel M2: update the display-friendly path column for the
+    /// active binding identified by `(channel_type, platform_project_id)`.
+    /// Used by `repository.renamed` / `repository.transferred` webhook
+    /// handlers — the numeric project id is durable across these events,
+    /// only the display path changes.  No-op when no active binding
+    /// exists.
+    pub async fn update_path(
+        &self,
+        channel_type: &str,
+        platform_project_id: &str,
+        new_path: &str,
+    ) -> Result<(), ChatProjectBindingError> {
+        sqlx::query(
+            r#"
+            UPDATE chat_project_bindings
+            SET platform_project_path = ?
+            WHERE channel_type = ? AND platform_project_id = ?
+              AND revoked_at IS NULL
+            "#,
+        )
+        .bind(new_path)
+        .bind(channel_type)
+        .bind(platform_project_id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
+    }
 }
 
 fn row_to_binding(row: sqlx::any::AnyRow) -> ChatProjectBinding {

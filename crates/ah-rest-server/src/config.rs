@@ -271,6 +271,39 @@ pub struct ServerConfig {
     /// this at a wiremock server, and M3 will wire it to the per-
     /// install URL for GitHub Enterprise Server.
     pub github_api_base_url: String,
+
+    /// GitHub-Channel M2: GitHub App slug (the `<app-slug>` in
+    /// `https://github.com/apps/<app-slug>/installations/new`).  `None`
+    /// disables the install-redirect endpoint with a 501 — production
+    /// sets this from server config to the registered App's slug.
+    pub github_app_slug: Option<String>,
+
+    /// GitHub-Channel M2: OAuth client id of the registered "Sign in
+    /// with GitHub" application.  `None` disables both the install and
+    /// user-binding OAuth flows.
+    pub github_oauth_client_id: Option<String>,
+
+    /// GitHub-Channel M2: OAuth client secret matching
+    /// [`Self::github_oauth_client_id`].  `None` disables the OAuth
+    /// callback's token exchange step.
+    pub github_oauth_client_secret: Option<String>,
+
+    /// GitHub-Channel M2: base URL for GitHub OAuth endpoints
+    /// (`/login/oauth/authorize` + `/login/oauth/access_token`).
+    /// Defaults to `https://github.com`; tests point this at a wiremock
+    /// server so the `code` exchange lands on a fixture rather than the
+    /// real GitHub.
+    pub github_oauth_base_url: String,
+
+    /// GitHub-Channel M2: app-level webhook signing secret.  This is the
+    /// shared HMAC secret GitHub uses for the App's "Webhook secret"
+    /// config (distinct from per-install signing secrets, which live in
+    /// `install_metadata.signing_secret` and may diverge from this value
+    /// when individual installs rotate).  Used as the default seed when
+    /// the install-callback handler stores a per-install signing secret.
+    /// `None` falls back to a per-install secret that callers must
+    /// supply out of band.
+    pub github_webhook_secret: Option<String>,
 }
 
 impl ServerConfig {
@@ -396,6 +429,11 @@ impl Default for ServerConfig {
                 "https://example.test/api/v1/chat/github/user-oauth-callback".to_string(),
             github_api_base_url: ah_bot_manager::adapters::github::client::DEFAULT_GITHUB_BASE_URL
                 .to_string(),
+            github_app_slug: None,
+            github_oauth_client_id: None,
+            github_oauth_client_secret: None,
+            github_oauth_base_url: "https://github.com".to_string(),
+            github_webhook_secret: None,
         }
     }
 }

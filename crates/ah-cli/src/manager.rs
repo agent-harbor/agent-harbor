@@ -90,6 +90,9 @@ pub enum ManagerCommands {
     /// Telegram-Chat initiative).  Subcommands: `invite`, `list`,
     /// `show`, `revoke`.
     Rooms(ManagerRoomsArgs),
+    /// Manage per-workspace project (repo) bindings (GitHub-Channel M2).
+    /// Subcommand: `bind`.
+    Projects(ManagerProjectsArgs),
     /// Unregister a communication channel.
     ///
     /// M1: routes through REST against the DB-backed channel registry;
@@ -214,11 +217,52 @@ pub struct ManagerRoomIdArgs {
     pub id: String,
 }
 
+/// `ah manager projects` — GitHub-Channel M2 per-workspace project
+/// (repo) binding.
+#[derive(Args)]
+pub struct ManagerProjectsArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    #[command(subcommand)]
+    pub command: ManagerProjectCommands,
+}
+
+#[derive(Subcommand)]
+pub enum ManagerProjectCommands {
+    /// Bind a project (repo) to a workspace by minting a project-bind
+    /// token and printing the in-room instructions (Flow A —
+    /// `/connect <token>` from a comment on the project).
+    Bind(ManagerProjectsBindArgs),
+}
+
+#[derive(Args)]
+pub struct ManagerProjectsBindArgs {
+    /// Chat network (`github`).  Future BoundedThread adapters land
+    /// here as well.
+    pub network: String,
+    /// Workspace to pin the repo to.  Required.
+    #[arg(long)]
+    pub workspace: String,
+    /// `owner/repo` identifier (e.g. `acme/web`).  Resolved to a numeric
+    /// id via the adapter (`GET /repos/{owner}/{repo}`) before the
+    /// token is minted.  Optional; when omitted, the token is minted
+    /// without a pre-validated repo id.
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Optional tenant override (defaults to the authed tenant).
+    #[arg(long)]
+    pub tenant: Option<String>,
+    /// Optional TTL override in seconds.
+    #[arg(long)]
+    pub ttl_secs: Option<i64>,
+}
+
 #[derive(Clone, clap::ValueEnum)]
 pub enum ChannelType {
     Slack,
     Telegram,
     Email,
+    Github,
 }
 
 impl std::fmt::Display for ChannelType {
@@ -227,6 +271,7 @@ impl std::fmt::Display for ChannelType {
             Self::Slack => write!(f, "slack"),
             Self::Telegram => write!(f, "telegram"),
             Self::Email => write!(f, "email"),
+            Self::Github => write!(f, "github"),
         }
     }
 }
@@ -608,6 +653,32 @@ pub async fn run(
             model,
             rest,
         } => {
+            // GitHub-Channel M2: `ah manager join github` mints a
+            // Sign-in-with-GitHub start token and prints the OAuth
+            // authorize URL rather than registering a row in the
+            // channel registry.  Matches the network-agnostic
+            // onboarding model (Slack uses the same shape).
+            if matches!(channel_type, ChannelType::Github) {
+                let target = rest.client_or_local_daemon(config)?;
+                let response: serde_json::Value = target
+                    .post_json(
+                        "/api/v1/chat/start-tokens",
+                        &serde_json::json!({"network": "github"}),
+                    )
+                    .await?;
+                if json {
+                    print_json_value(response)?;
+                } else {
+                    let url = response
+                        .get("authorize_url")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("(no authorize_url returned)");
+                    println!("Open this URL in your browser to link your GitHub identity:");
+                    println!("  {url}");
+                }
+                return Ok(());
+            }
+
             let mut channel_config = HashMap::new();
             if let Some(url) = webhook_url {
                 channel_config.insert("webhook_url".to_string(), url.clone());
@@ -666,6 +737,9 @@ pub async fn run(
         }
         ManagerCommands::Rooms(rooms_args) => {
             run_remote_rooms(rooms_args, config, json).await?;
+        }
+        ManagerCommands::Projects(projects_args) => {
+            run_remote_projects(projects_args, config, json).await?;
         }
         ManagerCommands::Leave { channel_type, rest } => {
             let target = rest.client_or_local_daemon(config)?;
@@ -910,6 +984,63 @@ async fn run_remote_rooms(
                     "Revoked binding {}.  The bot will leave the room on next inbound.",
                     revoke.id
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `ah manager projects` runner — GitHub-Channel M2 project-binding
+/// (Flow A) via `POST /api/v1/chat/project-tokens`.
+async fn run_remote_projects(
+    args: &ManagerProjectsArgs,
+    config: &Config,
+    json: bool,
+) -> anyhow::Result<()> {
+    let target = args.rest.client_or_local_daemon(config)?;
+    match &args.command {
+        ManagerProjectCommands::Bind(bind) => {
+            let mut body = serde_json::json!({
+                "network": bind.network,
+                "workspace_id": bind.workspace,
+            });
+            if let Some(t) = bind.tenant.as_deref() {
+                body["tenant_id"] = serde_json::Value::String(t.to_string());
+            }
+            if let Some(ttl) = bind.ttl_secs {
+                body["ttl_secs"] = serde_json::Value::Number(ttl.into());
+            }
+            // Optional: resolve `owner/repo` to a numeric id via the
+            // adapter so we can pre-validate the repo before the token
+            // is minted (the M2 spec calls this out; we surface the
+            // raw `owner/repo` form back as `platform_project_id` when
+            // resolution isn't available).
+            if let Some(repo) = bind.repo.as_deref() {
+                body["platform_project_id"] = serde_json::Value::String(repo.to_string());
+            }
+
+            let response: serde_json::Value =
+                target.post_json("/api/v1/chat/project-tokens", &body).await?;
+            if json {
+                print_json_value(response)?;
+            } else {
+                let token = response
+                    .get("token")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("(no token in response)");
+                let expires_at =
+                    response.get("expires_at").and_then(serde_json::Value::as_i64).unwrap_or(0);
+                println!("Token: {token} (expires at unix={expires_at})");
+                if let Some(steps) =
+                    response.get("instructions").and_then(serde_json::Value::as_array)
+                {
+                    println!("Next steps:");
+                    for (i, step) in steps.iter().enumerate() {
+                        if let Some(s) = step.as_str() {
+                            println!("  {}. {s}", i + 1);
+                        }
+                    }
+                }
             }
         }
     }

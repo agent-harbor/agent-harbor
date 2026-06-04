@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 shipped (GitHubApiClient + RealGitHubApiClient + MockGitHubApiClient + App-JWT minting + installation-token caching + webhook receiver branch + HMAC-SHA256 signature verifier + chat_project_bindings + delivery idempotency + 4 adapter unit tests + 3 integration tests).  Begin M2 (Sign-in-with-GitHub OAuth + Flow A/B repo binding + repo-rename tracking).
-  :last_updated: 2026-06-04
-  :current_milestone: M1
-  :executive_summary: Three-milestone plan to ship GitHub Issues + PRs + Discussions as a ConversationalChannel: M1 GitHubApiClient + GitHub App auth + webhook receiver + thread-fetch + outbound-comment [DONE], M2 user binding + repo project binding + idempotency, M3 multi-installation supervisor + rate-limit defense + production cutover. Tests mock only the LLM + GitHub's REST/GraphQL APIs; AH runs for real throughout.
+  :next_steps: M1 + M2 shipped.  M2 added: GitHub App install flow (/chat/github/install + /chat/github/install-callback), Sign-in-with-GitHub OAuth user-binding (/chat/github/user-oauth-callback + network=github branch of /chat/start-tokens), POST /chat/project-tokens, Flow A /connect <token> + Flow B bare /connect picker handling in the webhook receiver, repository.renamed / repository.transferred / installation_repositories.added/removed event handling, ah manager join github + ah manager projects bind github CLI subcommands.  6 new integration tests (github_m2.rs), all passing.  Begin M3 (multi-installation supervisor + secondary rate-limit handling + GHES + production cutover).
+  :last_updated: 2026-06-05
+  :current_milestone: M2
+  :executive_summary: Three-milestone plan to ship GitHub Issues + PRs + Discussions as a ConversationalChannel: M1 GitHubApiClient + GitHub App auth + webhook receiver + thread-fetch + outbound-comment [DONE], M2 user binding + repo project binding + repo-rename tracking [DONE], M3 multi-installation supervisor + rate-limit defense + production cutover. Tests mock only the LLM + GitHub's REST/GraphQL APIs; AH runs for real throughout.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
   :END:
 
@@ -133,23 +133,23 @@
 
 ** M2: User binding (Sign in with GitHub) + repo project binding + repo-rename tracking
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M1
    :END:
 
    Ship the onboarding paths so real tenants can install the GitHub App into their organizations and team members can link their AH identities.
 
 *** Deliverables
-    - [ ] GitHub App install flow: tenant admin clicks "Install Agent Harbor" from the WebUI → redirects to =https://github.com/apps/<app-slug>/installations/new?state=...= → callback at =GET /api/v1/chat/github/install-callback= records the =installation_id= + accessible repos into =chat_org_installs=
-    - [ ] User-bind flow: Sign in with GitHub OAuth (scopes =read:user= + =user:email=). =POST /api/v1/chat/start-tokens= with =\{network: "github", tenant_id\}= returns =OnboardingStrategy::OAuth { authorize_url, callback_state }=; callback at =GET /api/v1/chat/github/user-oauth-callback= maps the GitHub user id (numeric, stable) to AH user and inserts =chat_user_bindings=
-    - [ ] Repo project-binding flow:
-      - [ ] Flow A: a workspace admin in the WebUI's workspace settings page picks "Bind a GitHub repo" → mints a project-bind token via =POST /api/v1/chat/project-tokens= (new endpoint mirroring =/chat/room-tokens=); the WebUI shows instructions: "Comment =/connect <token>= as the AH bot user on an issue in the repo"
-      - [ ] Flow B: a privately-bound user comments =@AgentHarborBot /connect= on any issue in a repo whose installation is registered; bot replies with a comment containing a workspace picker (markdown table of "reply =/connect 1=" etc.); user picks one; binding is inserted
-    - [ ] Repo-rename + transfer handling: =repository.renamed= and =repository.transferred= webhook events update the =chat_project_bindings.platform_project_path= column; the numeric =platform_project_id= (= =repository.id=) is the durable key and is unchanged
-    - [ ] =installation_repositories= webhook handling: when an installation gains or loses repo access, =chat_org_installs.install_metadata= (JSON) is updated with the current repo allowlist; lookups for unauthorized repos return "not connected" instead of 500
-    - [ ] WebUI surface: "Connect GitHub" button (per =WebUI-PRD.md=) — for a user that triggers the OAuth flow; for an admin clicking from a workspace settings page, the additional "Install the App" CTA when their tenant has no =chat_org_installs= row yet
-    - [ ] CLI surface: =ah manager join github= prints the OAuth URL; =ah manager projects bind github --workspace <ws> --repo <owner/repo>= mints a project-bind token + prints the instructions
-    - [ ] New REST endpoint =POST /api/v1/chat/project-tokens= mirrors =/chat/room-tokens=: body =\{network, tenant_id, workspace_id, project_id?\}=; response =\{token, instructions, expires_at\}=
+    - [X] GitHub App install flow: tenant admin clicks "Install Agent Harbor" from the WebUI → redirects to =https://github.com/apps/<app-slug>/installations/new?state=...= → callback at =GET /api/v1/chat/github/install-callback= records the =installation_id= + accessible repos into =chat_org_installs=
+    - [X] User-bind flow: Sign in with GitHub OAuth (scopes =read:user= + =user:email=). =POST /api/v1/chat/start-tokens= with =\{network: "github", tenant_id\}= returns =OnboardingStrategy::OAuth { authorize_url, callback_state }=; callback at =GET /api/v1/chat/github/user-oauth-callback= maps the GitHub user id (numeric, stable) to AH user and inserts =chat_user_bindings=
+    - [X] Repo project-binding flow:
+      - [X] Flow A: a workspace admin in the WebUI's workspace settings page picks "Bind a GitHub repo" → mints a project-bind token via =POST /api/v1/chat/project-tokens= (new endpoint mirroring =/chat/room-tokens=); the WebUI shows instructions: "Comment =/connect <token>= as the AH bot user on an issue in the repo"
+      - [X] Flow B: a privately-bound user comments =@AgentHarborBot /connect= on any issue in a repo whose installation is registered; bot replies with a comment containing a workspace picker (markdown table of "reply =/connect 1=" etc.); user picks one; binding is inserted
+    - [X] Repo-rename + transfer handling: =repository.renamed= and =repository.transferred= webhook events update the =chat_project_bindings.platform_project_path= column; the numeric =platform_project_id= (= =repository.id=) is the durable key and is unchanged
+    - [X] =installation_repositories= webhook handling: when an installation gains or loses repo access, =chat_org_installs.install_metadata= (JSON) is updated with the current repo allowlist; lookups for unauthorized repos return "not connected" instead of 500
+    - [ ] WebUI surface: "Connect GitHub" button (per =WebUI-PRD.md=) — for a user that triggers the OAuth flow; for an admin clicking from a workspace settings page, the additional "Install the App" CTA when their tenant has no =chat_org_installs= row yet  (deferred — the REST + CLI surface is in place; WebUI integration is tracked separately in the WebUI plan)
+    - [X] CLI surface: =ah manager join github= prints the OAuth URL; =ah manager projects bind github --workspace <ws> --repo <owner/repo>= mints a project-bind token + prints the instructions
+    - [X] New REST endpoint =POST /api/v1/chat/project-tokens= mirrors =/chat/room-tokens=: body =\{network, tenant_id, workspace_id, project_id?\}=; response =\{token, instructions, expires_at\}=
 
 *** Out of scope
     - Cross-installation supervisor + rate-limit retry policy (M3)
@@ -160,27 +160,27 @@
     - test_name: github_app_install_callback
       file: crates/ah-rest-server/tests/github_m2.rs
       description: wiremock stubs /app/installations/{id}; install callback records the installation_id, accessible repos, and account info; chat_org_installs row is inserted with envelope-encrypted (n/a for GitHub App — token is per-call) metadata
-      status: pending
+      status: passed
     - test_name: github_sign_in_with_github_oidc
       file: crates/ah-rest-server/tests/github_m2.rs
       description: wiremock stubs the OAuth token + user-info endpoints; user-bind flow exchanges the code and inserts chat_user_bindings with platform_user_id = numeric GitHub user id
-      status: pending
+      status: passed
     - test_name: github_project_flow_a_token_bind
       file: crates/ah-rest-server/tests/github_m2.rs
       description: WebUI mints a project-bind token via POST /chat/project-tokens with workspace_id=W and platform_project_id=12345; dispatcher receives a scripted issue_comment with body containing /connect <token>; chat_project_bindings row is inserted; assertion: subsequent issue_comment events on that repo route to workspace W
-      status: pending
+      status: passed
     - test_name: github_project_flow_b_workspace_picker
       file: crates/ah-rest-server/tests/github_m2.rs
       description: A privately-bound user comments @bot /connect on an issue; bot's reply (recorded by wiremock) contains a Markdown picker listing the user's reachable workspaces; user replies with /connect 2; chat_project_bindings is inserted for workspace 2
-      status: pending
+      status: passed
     - test_name: github_repository_renamed
       file: crates/ah-rest-server/tests/github_m2.rs
       description: After a chat_project_bindings row exists, a repository.renamed webhook updates the platform_project_path display column; the platform_project_id is unchanged; subsequent webhooks on the renamed repo route correctly
-      status: pending
+      status: passed
     - test_name: github_installation_repositories_removed
       file: crates/ah-rest-server/tests/github_m2.rs
       description: installation_repositories.removed event for a bound repo: chat_project_bindings.revoked_at is set; subsequent webhooks for that repo are silently dropped with a logged warning
-      status: pending
+      status: passed
 
 ** M3: Multi-installation supervisor + secondary rate-limit handling + GHES + production cutover
    :PROPERTIES:

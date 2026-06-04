@@ -14,6 +14,15 @@
 //! - `discussion_comment` with `action == "created"` — a comment on
 //!   a discussion (GraphQL node id, no REST endpoint).
 //!
+//! M2 adds the maintenance-event surface, parsed via
+//! [`parse_management_event`]:
+//!
+//! - `repository.renamed` / `repository.transferred` — update the
+//!   binding's display path (numeric id is durable).
+//! - `installation_repositories.added` / `installation_repositories.removed`
+//!   — refresh the install's repo allowlist; for `removed`, also
+//!   revoke any matching project bindings.
+//!
 //! Every other event kind / action returns `None` from
 //! [`parse_inbound`]; the webhook handler 200-OKs them to suppress
 //! retries (GitHub treats anything in `[200, 299]` as a successful
@@ -238,4 +247,127 @@ fn parse_rfc3339(input: &str) -> u64 {
     chrono::DateTime::parse_from_rfc3339(input)
         .map(|dt| dt.timestamp() as u64)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// M2: maintenance-event surface (rename / transfer / install-repos)
+// ---------------------------------------------------------------------------
+
+/// GitHub-Channel M2: a parsed maintenance event.  These are events
+/// that update the dispatcher's caches (project bindings + install
+/// metadata) rather than triggering an agent invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedGitHubManagementEvent {
+    /// `repository.renamed` or `repository.transferred` — the numeric
+    /// `repo_id` is durable; the display `new_full_name` should be
+    /// stamped into `chat_project_bindings.platform_project_path`.
+    RepositoryRenamed {
+        /// Numeric repo id (`repository.id`).
+        repo_id: String,
+        /// New display-friendly path (`repository.full_name`).
+        new_full_name: String,
+        /// Installation id, when carried (`installation.id`).
+        installation_id: Option<u64>,
+    },
+    /// `installation_repositories.added` — repos newly accessible to the
+    /// install.  Updates the install's cached allowlist.
+    InstallationRepositoriesAdded {
+        /// Installation id.
+        installation_id: u64,
+        /// Repos added in this event.
+        repositories_added: Vec<GitHubInstallRepoRef>,
+    },
+    /// `installation_repositories.removed` — repos the install lost
+    /// access to.  Bindings on these repos are revoked.
+    InstallationRepositoriesRemoved {
+        /// Installation id.
+        installation_id: u64,
+        /// Repos removed in this event.
+        repositories_removed: Vec<GitHubInstallRepoRef>,
+    },
+}
+
+/// GitHub-Channel M2: lightweight reference to a repo carried inside
+/// an `installation_repositories` event.  Same shape as the install
+/// metadata's `repos[]` entries.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GitHubInstallRepoRef {
+    /// Numeric repo id (durable).
+    pub id: u64,
+    /// Display-friendly name.
+    pub name: String,
+    /// Display-friendly `owner/name` path.
+    pub full_name: String,
+}
+
+/// GitHub-Channel M2: parse a maintenance-event envelope.  Returns
+/// `None` for any `(event_type, action)` combination M2 does not
+/// handle.
+pub fn parse_management_event(
+    event_type: &str,
+    raw: &serde_json::Value,
+) -> Option<ParsedGitHubManagementEvent> {
+    let action = raw.get("action").and_then(serde_json::Value::as_str).unwrap_or("");
+    match (event_type, action) {
+        ("repository", "renamed") | ("repository", "transferred") => parse_repo_renamed(raw),
+        ("installation_repositories", "added") => parse_install_repos_added(raw),
+        ("installation_repositories", "removed") => parse_install_repos_removed(raw),
+        _ => None,
+    }
+}
+
+fn parse_repo_renamed(raw: &serde_json::Value) -> Option<ParsedGitHubManagementEvent> {
+    let repo = raw.get("repository")?;
+    let repo_id = repo.get("id").map(|v| v.to_string())?;
+    let new_full_name = repo
+        .get("full_name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let installation_id = raw.pointer("/installation/id").and_then(serde_json::Value::as_u64);
+    Some(ParsedGitHubManagementEvent::RepositoryRenamed {
+        repo_id,
+        new_full_name,
+        installation_id,
+    })
+}
+
+fn parse_install_repos_added(raw: &serde_json::Value) -> Option<ParsedGitHubManagementEvent> {
+    let installation_id = raw.pointer("/installation/id").and_then(serde_json::Value::as_u64)?;
+    let repos = raw
+        .get("repositories_added")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Some(ParsedGitHubManagementEvent::InstallationRepositoriesAdded {
+        installation_id,
+        repositories_added: repos.iter().map(parse_repo_ref).collect(),
+    })
+}
+
+fn parse_install_repos_removed(raw: &serde_json::Value) -> Option<ParsedGitHubManagementEvent> {
+    let installation_id = raw.pointer("/installation/id").and_then(serde_json::Value::as_u64)?;
+    let repos = raw
+        .get("repositories_removed")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Some(
+        ParsedGitHubManagementEvent::InstallationRepositoriesRemoved {
+            installation_id,
+            repositories_removed: repos.iter().map(parse_repo_ref).collect(),
+        },
+    )
+}
+
+fn parse_repo_ref(value: &serde_json::Value) -> GitHubInstallRepoRef {
+    GitHubInstallRepoRef {
+        id: value.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0),
+        name: value.get("name").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+        full_name: value
+            .get("full_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    }
 }

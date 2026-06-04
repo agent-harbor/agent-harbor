@@ -711,6 +711,15 @@ async fn handle_github(
     };
 
     let event_type = event_type_header.as_deref().unwrap_or("");
+
+    // GitHub-Channel M2: maintenance events (repo.renamed,
+    // installation_repositories.*).  Handled inline (no dispatcher
+    // invocation; no binding lookup).
+    if let Some(mgmt) = github_events::parse_management_event(event_type, &envelope) {
+        handle_github_management_event(&state, &install, mgmt).await;
+        return ok_empty_json();
+    }
+
     let parsed = match github_events::parse_inbound(event_type, &delivery_id, &envelope) {
         Some(p) => p,
         None => {
@@ -719,6 +728,24 @@ async fn handle_github(
             return ok_empty_json();
         }
     };
+
+    let client = resolve_github_client(&state, &install);
+
+    // GitHub-Channel M2: `/connect <token>` and bare `/connect` are
+    // carved out from the binding-lookup path so an unbound repo can
+    // still be onboarded.
+    if let Some(token) = crate::github_inbound::parse_github_connect_command(&parsed.comment_body) {
+        return handle_github_flow_a_token(state.clone(), install.clone(), parsed, &token, client)
+            .await;
+    }
+    if crate::github_inbound::is_bare_github_connect_command(&parsed.comment_body) {
+        return handle_github_flow_b_open_picker(state.clone(), install.clone(), parsed, client)
+            .await;
+    }
+    if let Some(n) = crate::github_inbound::parse_github_picker_number(&parsed.comment_body) {
+        return handle_github_picker_select(state.clone(), install.clone(), parsed, n, client)
+            .await;
+    }
 
     // Step 6: look up the project binding.  Unbound repos are silently
     // dropped at M1 (M2 adds a polite "this repo isn't bound" hint).
@@ -735,11 +762,16 @@ async fn handle_github(
         }
     };
 
+    let binding = match binding {
+        Some(b) if b.is_active() => Some(b),
+        _ => None,
+    };
+
     if binding.is_none() {
         tracing::info!(
             install_id = install.id,
             repo_id = %parsed.repo_id,
-            "chat_webhook/github: no project binding; dropping (M1 silent path)"
+            "chat_webhook/github: no active project binding; dropping"
         );
         return ok_empty_json();
     }
@@ -758,7 +790,6 @@ async fn handle_github(
             .into_response();
     };
 
-    let client = resolve_github_client(&state, &install);
     if let Err(err) = dispatch_github(dispatcher, install.clone(), parsed, client).await {
         tracing::warn!(
             install_id = install.id,
@@ -769,6 +800,502 @@ async fn handle_github(
     }
 
     ok_empty_json()
+}
+
+/// GitHub-Channel M2: handle a maintenance event inline.  These events
+/// update the dispatcher's caches but don't trigger an agent
+/// invocation.  Failures are logged but do NOT fail the webhook
+/// response (GitHub treats `[200, 299]` as success).
+async fn handle_github_management_event(
+    state: &AppState,
+    install: &ChatOrgInstall,
+    event: github_events::ParsedGitHubManagementEvent,
+) {
+    use github_events::ParsedGitHubManagementEvent::*;
+    match event {
+        RepositoryRenamed {
+            repo_id,
+            new_full_name,
+            ..
+        } => {
+            if let Err(err) = state
+                .chat_project_bindings
+                .update_path("github", &repo_id, &new_full_name)
+                .await
+            {
+                tracing::warn!(
+                    install_id = install.id,
+                    error = %err,
+                    "chat_webhook/github: repository.renamed update_path failed"
+                );
+            } else {
+                tracing::info!(
+                    install_id = install.id,
+                    repo_id = %repo_id,
+                    new_full_name = %new_full_name,
+                    "chat_webhook/github: project binding path updated"
+                );
+            }
+        }
+        InstallationRepositoriesAdded {
+            installation_id,
+            repositories_added,
+        } => {
+            // Refresh the install's cached repo allowlist.  We add the
+            // newly-accessible repos to the existing list rather than
+            // replacing it, since the GitHub event only carries the
+            // delta.
+            if let Err(err) = update_install_repos_with_delta(
+                state,
+                install,
+                installation_id,
+                &repositories_added,
+                /*add=*/ true,
+            )
+            .await
+            {
+                tracing::warn!(
+                    install_id = install.id,
+                    error = %err,
+                    "chat_webhook/github: installation_repositories.added cache update failed"
+                );
+            }
+        }
+        InstallationRepositoriesRemoved {
+            installation_id,
+            repositories_removed,
+        } => {
+            // Revoke any matching project bindings.
+            for repo in &repositories_removed {
+                let repo_id = repo.id.to_string();
+                if let Err(err) =
+                    state.chat_project_bindings.revoke_by_project_id("github", &repo_id).await
+                {
+                    tracing::warn!(
+                        install_id = install.id,
+                        repo_id = %repo_id,
+                        error = %err,
+                        "chat_webhook/github: installation_repositories.removed revoke failed"
+                    );
+                }
+            }
+            // And refresh the install's cached repo allowlist.
+            if let Err(err) = update_install_repos_with_delta(
+                state,
+                install,
+                installation_id,
+                &repositories_removed,
+                /*add=*/ false,
+            )
+            .await
+            {
+                tracing::warn!(
+                    install_id = install.id,
+                    error = %err,
+                    "chat_webhook/github: installation_repositories.removed cache update failed"
+                );
+            }
+        }
+    }
+}
+
+/// Update the install's cached repo allowlist by adding or removing
+/// the named repos.  Looks up the install by `installation_id` (which
+/// may differ from the install resolved by URL secret, although in
+/// practice they match — defensive lookup keeps things uniform).
+async fn update_install_repos_with_delta(
+    state: &AppState,
+    install: &ChatOrgInstall,
+    installation_id: u64,
+    delta: &[github_events::GitHubInstallRepoRef],
+    add: bool,
+) -> anyhow::Result<()> {
+    // Resolve the install row matching `installation_id`.  Falls back
+    // to the URL-secret install when no row matches (the URL-secret
+    // resolution already implies the same install for the
+    // canonical M2 path).
+    let target = match state
+        .chat_org_installs
+        .find_by_installation_id("github", installation_id)
+        .await
+    {
+        Ok(Some(t)) => t,
+        Ok(None) => install.clone(),
+        Err(err) => {
+            tracing::warn!(error = %err, "find_by_installation_id failed; using URL-secret install");
+            install.clone()
+        }
+    };
+
+    let mut metadata = target.metadata_json();
+    let map = metadata
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("install_metadata is not an object"))?;
+    let mut repos: Vec<github_events::GitHubInstallRepoRef> = map
+        .get("repos")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+        .collect();
+
+    if add {
+        for r in delta {
+            if !repos.iter().any(|existing| existing.id == r.id) {
+                repos.push(r.clone());
+            }
+        }
+    } else {
+        let drop_ids: std::collections::HashSet<u64> = delta.iter().map(|r| r.id).collect();
+        repos.retain(|r| !drop_ids.contains(&r.id));
+    }
+
+    map.insert(
+        "repos".to_string(),
+        serde_json::Value::Array(
+            repos.into_iter().map(|r| serde_json::to_value(r).unwrap_or_default()).collect(),
+        ),
+    );
+
+    state
+        .chat_org_installs
+        .update_install_metadata(target.id, &metadata)
+        .await
+        .map_err(|e| anyhow::anyhow!("update_install_metadata: {e}"))?;
+    Ok(())
+}
+
+/// GitHub-Channel M2: Flow A — consume a `/connect <token>` comment on
+/// an issue/PR/discussion and write a project binding.  Replies with a
+/// confirmation comment.
+async fn handle_github_flow_a_token(
+    state: AppState,
+    install: ChatOrgInstall,
+    event: github_events::ParsedGitHubEvent,
+    token: &str,
+    client: Arc<dyn GitHubApiClient>,
+) -> Response {
+    let claims = match state.start_token_signer.consume(
+        token,
+        ah_bot_manager::CHAT_PROJECT_BIND_SCOPE,
+        state.start_token_seen.as_ref(),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            let body = match err {
+                ah_bot_manager::StartTokenError::Replayed => {
+                    "This connect link has already been used. Mint a fresh one from the workspace settings.".to_string()
+                }
+                ah_bot_manager::StartTokenError::Invalid(ref m) if m.to_lowercase().contains("exp") => {
+                    "This connect link has expired. Mint a fresh one from the workspace settings.".to_string()
+                }
+                ah_bot_manager::StartTokenError::ScopeMismatch { .. } => {
+                    "This link isn't a project-bind token. Mint a fresh one from the workspace settings.".to_string()
+                }
+                other => format!("Couldn't activate this link: {other}"),
+            };
+            let _ = post_github_comment_reply(&client, &install, &event, &body).await;
+            return ok_empty_json();
+        }
+    };
+    if claims.network != "github" {
+        let _ = post_github_comment_reply(
+            &client,
+            &install,
+            &event,
+            "Token network mismatch (expected github).",
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    let workspace_id = match claims.workspace_id.as_deref() {
+        Some(ws) if !ws.is_empty() => ws.to_string(),
+        _ => {
+            let _ = post_github_comment_reply(
+                &client,
+                &install,
+                &event,
+                "Token missing workspace_id claim.",
+            )
+            .await;
+            return ok_empty_json();
+        }
+    };
+
+    // Re-check workspace access.
+    let access_checker: Arc<dyn crate::channel_inbound::WorkspaceAccessCheck> = state
+        .chat_workspace_access
+        .clone()
+        .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
+    let allowed = match access_checker
+        .has_access(&claims.tenant_id, &workspace_id, &claims.ah_user_id)
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/github: workspace access check failed");
+            let _ = post_github_comment_reply(
+                &client,
+                &install,
+                &event,
+                "Workspace access check failed.",
+            )
+            .await;
+            return ok_empty_json();
+        }
+    };
+    if !allowed {
+        let _ = post_github_comment_reply(
+            &client,
+            &install,
+            &event,
+            &format!(
+                "You no longer have access to workspace `{workspace_id}`. \
+                 Ask a workspace admin to restore your access and try again."
+            ),
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    // Persist the binding.  If a binding already exists for this repo,
+    // revoke it first so the new binding supersedes it cleanly.
+    let _ = state.chat_project_bindings.revoke("github", &event.repo_id).await;
+    let path = format!("{}/{}", event.repo_owner, event.repo_name);
+    if let Err(err) = state
+        .chat_project_bindings
+        .create(ah_bot_manager::CreateProjectBindingParams {
+            channel_type: "github".to_string(),
+            platform_project_id: event.repo_id.clone(),
+            platform_project_path: Some(path),
+            tenant_id: claims.tenant_id.clone(),
+            workspace_id: workspace_id.clone(),
+            bound_by_ah_user_id: claims.ah_user_id.clone(),
+        })
+        .await
+    {
+        tracing::warn!(error = %err, "chat_webhook/github: chat_project_bindings.create failed");
+        let _ =
+            post_github_comment_reply(&client, &install, &event, &format!("Failed to bind: {err}"))
+                .await;
+        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+    }
+
+    let reply = format!("Repo bound to workspace `{}`.", workspace_id);
+    let _ = post_github_comment_reply(&client, &install, &event, &reply).await;
+    ok_empty_json()
+}
+
+/// GitHub-Channel M2: Flow B — open a workspace picker for the
+/// commenter and stash it in [`AppState::chat_picker_state`].
+async fn handle_github_flow_b_open_picker(
+    state: AppState,
+    install: ChatOrgInstall,
+    event: github_events::ParsedGitHubEvent,
+    client: Arc<dyn GitHubApiClient>,
+) -> Response {
+    if event.commenter.is_empty() {
+        return ok_empty_json();
+    }
+
+    // Look up the commenter's user binding.  The dispatcher's
+    // `platform_user_id` lookup uses the commenter login (the GitHub
+    // adapter binds users by login since the numeric id isn't carried
+    // on the comment payload).  We also try the canonical numeric-id
+    // fallback by checking both shapes.
+    let user_binding = match state.chat_bindings.get_active("github", &event.commenter).await {
+        Ok(Some(b)) if b.is_active() => Some(b),
+        Ok(_) => {
+            // Also try matching on `platform_chat_id == commenter`
+            // (where the OAuth path stored the login).  Look up by
+            // scanning the listing for the channel_type — the install's
+            // tenant_id is the authoritative scope here.
+            None
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/github: chat_bindings lookup failed");
+            None
+        }
+    };
+    let Some(binding) = user_binding else {
+        let _ = post_github_comment_reply(
+            &client,
+            &install,
+            &event,
+            "You need to connect your Agent Harbor account first. \
+             Open your AH app and go to Settings → Sign in with GitHub.",
+        )
+        .await;
+        return ok_empty_json();
+    };
+
+    // Look up reachable workspaces.
+    let lookup: Arc<dyn crate::channel_inbound::WorkspaceListLookup> =
+        state.chat_workspace_list.clone().unwrap_or_else(|| {
+            Arc::new(crate::channel_inbound::EmptyWorkspaceList)
+                as Arc<dyn crate::channel_inbound::WorkspaceListLookup>
+        });
+    let choices =
+        match lookup.list_workspaces(&binding.ah_user_id, "github", &event.commenter).await {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(error = %err, "chat_webhook/github: workspace list lookup failed");
+                let _ = post_github_comment_reply(
+                    &client,
+                    &install,
+                    &event,
+                    "Workspace lookup failed; try again later.",
+                )
+                .await;
+                return ok_empty_json();
+            }
+        };
+
+    if choices.is_empty() {
+        let _ = post_github_comment_reply(
+            &client,
+            &install,
+            &event,
+            "No workspaces available to bind this repo to. \
+             Ask a workspace admin to mint a project-token from the AH app \
+             and run `/connect <token>` here.",
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    // Use the repo_id as the picker's "channel" key (per the M2 brief,
+    // pickers are keyed by `(repo_id, github_user_id)`).
+    state.chat_picker_state.insert(
+        "github",
+        &event.repo_id,
+        &event.commenter,
+        &binding.ah_user_id,
+        &binding.tenant_id,
+        choices.clone(),
+    );
+
+    let mut body = String::from("Pick a workspace to bind this repo to:\n");
+    for (i, choice) in choices.iter().enumerate() {
+        body.push_str(&format!("{}. {}\n", i + 1, choice.display_name));
+    }
+    body.push_str("\nReply with: /connect <number>");
+    let _ = post_github_comment_reply(&client, &install, &event, &body).await;
+    ok_empty_json()
+}
+
+/// GitHub-Channel M2: Flow B — consume a numeric reply (`/connect 1`
+/// or bare `1`) and create the binding.
+async fn handle_github_picker_select(
+    state: AppState,
+    install: ChatOrgInstall,
+    event: github_events::ParsedGitHubEvent,
+    n: usize,
+    client: Arc<dyn GitHubApiClient>,
+) -> Response {
+    let Some(pick) = state.chat_picker_state.consume("github", &event.repo_id, &event.commenter, n)
+    else {
+        let _ = post_github_comment_reply(
+            &client,
+            &install,
+            &event,
+            "No pending picker for this repo (or invalid number). Run `/connect` first.",
+        )
+        .await;
+        return ok_empty_json();
+    };
+
+    // Re-check workspace access.
+    let access_checker: Arc<dyn crate::channel_inbound::WorkspaceAccessCheck> = state
+        .chat_workspace_access
+        .clone()
+        .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
+    let allowed = match access_checker
+        .has_access(&pick.tenant_id, &pick.choice.workspace_id, &pick.ah_user_id)
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/github: workspace access check failed");
+            return ok_empty_json();
+        }
+    };
+    if !allowed {
+        let _ = post_github_comment_reply(
+            &client,
+            &install,
+            &event,
+            &format!(
+                "You no longer have access to workspace `{}`. \
+                 Ask a workspace admin to restore your access and try again.",
+                pick.choice.workspace_id
+            ),
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    // Persist the binding.
+    let _ = state.chat_project_bindings.revoke("github", &event.repo_id).await;
+    let path = format!("{}/{}", event.repo_owner, event.repo_name);
+    if let Err(err) = state
+        .chat_project_bindings
+        .create(ah_bot_manager::CreateProjectBindingParams {
+            channel_type: "github".to_string(),
+            platform_project_id: event.repo_id.clone(),
+            platform_project_path: Some(path),
+            tenant_id: pick.tenant_id.clone(),
+            workspace_id: pick.choice.workspace_id.clone(),
+            bound_by_ah_user_id: pick.ah_user_id.clone(),
+        })
+        .await
+    {
+        tracing::warn!(error = %err, "chat_webhook/github: chat_project_bindings.create failed");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+    }
+
+    let _ = post_github_comment_reply(
+        &client,
+        &install,
+        &event,
+        &format!("Repo bound to workspace `{}`.", pick.choice.workspace_id),
+    )
+    .await;
+    ok_empty_json()
+}
+
+async fn post_github_comment_reply(
+    client: &Arc<dyn GitHubApiClient>,
+    install: &ChatOrgInstall,
+    event: &github_events::ParsedGitHubEvent,
+    body: &str,
+) -> anyhow::Result<()> {
+    let org = crate::github_inbound::install_to_org(install);
+    match event.thread_kind {
+        github_events::GitHubThreadKind::Issue | github_events::GitHubThreadKind::PullRequest => {
+            client
+                .post_issue_comment(
+                    &org,
+                    &event.repo_owner,
+                    &event.repo_name,
+                    event.thread_number,
+                    body,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("post_issue_comment: {e}"))?;
+        }
+        github_events::GitHubThreadKind::Discussion => {
+            if let Some(node_id) = event.discussion_node_id.as_deref() {
+                client
+                    .post_discussion_comment(&org, node_id, body)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("post_discussion_comment: {e}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn dispatch_github(

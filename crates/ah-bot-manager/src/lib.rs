@@ -69,8 +69,8 @@ pub use room_bindings::{
     ListFilter as ChatRoomBindingListFilter,
 };
 pub use start_token::{
-    CHAT_ROOM_BIND_SCOPE, CHAT_USER_BIND_SCOPE, InMemoryJtiSeenSet, JtiSeenSet, StartTokenClaims,
-    StartTokenError, StartTokenKey, StartTokenSigner, fresh_jti,
+    CHAT_PROJECT_BIND_SCOPE, CHAT_ROOM_BIND_SCOPE, CHAT_USER_BIND_SCOPE, InMemoryJtiSeenSet,
+    JtiSeenSet, StartTokenClaims, StartTokenError, StartTokenKey, StartTokenSigner, fresh_jti,
 };
 pub use store::{
     ChannelRecord, ChannelStats, ChannelStore, ChannelStoreError, ChannelUpdate,
@@ -88,9 +88,10 @@ pub use telegram_api::{
 
 pub use adapters::github::{
     GITHUB_CHANNEL_TYPE, GITHUB_DELIVERY_HEADER, GITHUB_EVENT_HEADER, GITHUB_SIGNATURE_HEADER,
-    GitHubApiClient, GitHubComment, GitHubError, GitHubIssue, GitHubThreadKind, GitHubUser,
-    InstallationToken, InstallationTokenCache, MockGitHubApiClient, ParsedGitHubEvent,
-    PostDiscussionCommentCall, PostIssueCommentCall, PostPrReviewCommentCall, RealGitHubApiClient,
+    GitHubApiClient, GitHubComment, GitHubError, GitHubInstallationMetadata,
+    GitHubInstallationRepo, GitHubIssue, GitHubThreadKind, GitHubUser, InstallationToken,
+    InstallationTokenCache, MockGitHubApiClient, ParsedGitHubEvent, PostDiscussionCommentCall,
+    PostIssueCommentCall, PostPrReviewCommentCall, RealGitHubApiClient,
 };
 pub use adapters::slack::{
     MockSlackApiClient, MockSocketModeTransport, PostMessageCall, RealSlackApiClient,

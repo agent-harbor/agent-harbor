@@ -40,7 +40,7 @@ use std::collections::HashMap;
 /// minting a token that can never be used.  Slack-Chat M2 added
 /// `"slack"`: the response shape is the same envelope but with an
 /// `authorize_url` (OIDC) instead of a `deep_link` (Telegram-style).
-const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack"];
+const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack", "github"];
 
 /// Request body for `POST /api/v1/chat/start-tokens`.
 #[derive(Debug, Clone, Deserialize)]
@@ -128,6 +128,12 @@ pub async fn create_start_token(
     // OIDC-style `authorize_url` instead of a `t.me` deep-link.
     if req.network == "slack" {
         return create_slack_start_token(&state, &tenant, &req).await;
+    }
+
+    // GitHub-Channel M2: GitHub uses an OAuth `authorize_url` (Sign in
+    // with GitHub) like Slack but with different scopes and endpoint.
+    if req.network == "github" {
+        return create_github_start_token(&state, &tenant, &req).await;
     }
 
     // M5: when `channel_id` is set, mint a branded-bot-scoped start
@@ -263,6 +269,62 @@ async fn create_slack_start_token(
         base = state.config.slack_oauth_base_url.trim_end_matches('/'),
         scope = urlencoding::encode(scope),
         cid = urlencoding::encode(&client_id),
+        st = urlencoding::encode(&token),
+        rdr = urlencoding::encode(&redirect_uri),
+    );
+
+    Ok(Json(CreateStartTokenResponse {
+        token: token.clone(),
+        deep_link: None,
+        open_chat_url: None,
+        authorize_url: Some(authorize_url),
+        callback_state: Some(token),
+        expires_at: claims.exp,
+    }))
+}
+
+/// GitHub-Channel M2: mint a Sign-in-with-GitHub start token and return
+/// the OAuth authorize URL.  The `state` parameter is the JWT itself,
+/// so the OAuth callback handler can consume it via
+/// [`StartTokenSigner::consume`].
+async fn create_github_start_token(
+    state: &AppState,
+    tenant: &TenantContext,
+    req: &CreateStartTokenRequest,
+) -> Result<Json<CreateStartTokenResponse>, ServerError> {
+    let client_id = state.config.github_oauth_client_id.clone().ok_or_else(|| {
+        ServerError::NotImplemented("github_oauth_client_id not configured".to_string())
+    })?;
+
+    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let target_tenant_id =
+        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+
+    let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
+    let now = chrono::Utc::now().timestamp();
+    let claims = StartTokenClaims {
+        network: "github".to_string(),
+        tenant_id: target_tenant_id,
+        ah_user_id,
+        scope: CHAT_USER_BIND_SCOPE.to_string(),
+        exp: now + ttl,
+        iat: now,
+        jti: ah_bot_manager::fresh_jti(),
+        bot_channel_id: None,
+        workspace_id: None,
+    };
+    let token = state
+        .start_token_signer
+        .sign(&claims)
+        .map_err(|e| ServerError::Internal(format!("start-token sign failed: {e}")))?;
+
+    let scope = "read:user user:email";
+    let redirect_uri = state.config.github_oauth_redirect_uri.clone();
+    let authorize_url = format!(
+        "{base}/login/oauth/authorize?client_id={cid}&scope={scope}&state={st}&redirect_uri={rdr}",
+        base = state.config.github_oauth_base_url.trim_end_matches('/'),
+        cid = urlencoding::encode(&client_id),
+        scope = urlencoding::encode(scope),
         st = urlencoding::encode(&token),
         rdr = urlencoding::encode(&redirect_uri),
     );

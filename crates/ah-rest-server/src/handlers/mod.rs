@@ -7,6 +7,7 @@ pub mod agentfs;
 pub mod branches;
 pub mod capabilities;
 pub mod chat_onboarding;
+pub mod chat_projects;
 pub mod chat_rbac;
 pub mod chat_rooms;
 #[cfg(feature = "test-mocks")]
@@ -20,6 +21,7 @@ pub mod editor_support;
 pub mod executors;
 pub mod feedback;
 pub mod file_content;
+pub mod github_oauth;
 pub mod health;
 pub mod hosted_platform;
 pub mod manager_agent;

@@ -28,6 +28,85 @@ use ah_bot_manager::adapters::github::events::{GitHubThreadKind, ParsedGitHubEve
 use ah_bot_manager::{ChatOrgInstall, GitHubApiClient};
 use std::sync::Arc;
 
+// ---------------------------------------------------------------------------
+// M2: comment-body command parsers
+// ---------------------------------------------------------------------------
+
+/// GitHub-Channel M2: return `Some(token)` when the comment body
+/// contains `/connect <token>` somewhere (the GitHub project-bind Flow
+/// A trigger).  Tolerates leading `@bot` mentions and arbitrary
+/// surrounding markdown — GitHub comments don't have a clean "command"
+/// model the way Slack slash-commands do, so we scan the text for the
+/// canonical `/connect <token>` form.
+pub fn parse_github_connect_command(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        // Strip leading `@bot` mention if present.
+        let after_mention = match trimmed.split_once(char::is_whitespace) {
+            Some((first, rest)) if first.starts_with('@') => rest.trim_start(),
+            _ => trimmed,
+        };
+        // Accept `/connect TOKEN` (single argument).  Bare `/connect`
+        // is treated as Flow B (handled by [`is_bare_github_connect_command`]).
+        if let Some(rest) = after_mention.strip_prefix("/connect") {
+            let arg = rest.trim();
+            // Skip numeric pickers (handled by [`parse_github_picker_number`]).
+            if arg.is_empty() || arg.parse::<usize>().is_ok() {
+                continue;
+            }
+            return Some(arg.to_string());
+        }
+    }
+    None
+}
+
+/// GitHub-Channel M2: return `true` when the comment body is a bare
+/// `/connect` invocation (no argument), the Flow B trigger.  Tolerates
+/// a leading `@bot` mention.
+pub fn is_bare_github_connect_command(content: &str) -> bool {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let after_mention = match trimmed.split_once(char::is_whitespace) {
+            Some((first, rest)) if first.starts_with('@') => rest.trim_start(),
+            _ => trimmed,
+        };
+        if let Some(rest) = after_mention.strip_prefix("/connect") {
+            let tail = rest.trim();
+            if tail.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// GitHub-Channel M2: parse a comment as a Flow-B picker selection.
+/// Accepts:
+/// - `/connect <N>` (with optional `@bot` prefix) → that number,
+/// - a bare `<N>` reply → that number.
+///
+/// Returns `None` for anything else (including `/connect <jwt>` which
+/// goes through [`parse_github_connect_command`]).
+pub fn parse_github_picker_number(content: &str) -> Option<usize> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Ok(n) = trimmed.parse::<usize>() {
+            return Some(n);
+        }
+        let after_mention = match trimmed.split_once(char::is_whitespace) {
+            Some((first, rest)) if first.starts_with('@') => rest.trim_start(),
+            _ => trimmed,
+        };
+        if let Some(rest) = after_mention.strip_prefix("/connect") {
+            let arg = rest.trim();
+            if let Ok(n) = arg.parse::<usize>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 /// Trait implemented by the per-tenant dispatcher that consumes a
 /// parsed GitHub event.  Production wires
 /// [`ProductionGitHubDispatcher`] (M2); tests inject a

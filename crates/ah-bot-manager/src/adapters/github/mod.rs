@@ -54,10 +54,14 @@ pub use auth::{
 };
 pub use client::{
     DEFAULT_GITHUB_BASE_URL, DEFAULT_THREAD_BUDGET, GITHUB_CHANNEL_TYPE, GitHubApiClient,
-    GitHubComment, GitHubError, GitHubIssue, GitHubUser, MockGitHubApiClient,
-    PostDiscussionCommentCall, PostIssueCommentCall, PostPrReviewCommentCall, RealGitHubApiClient,
+    GitHubComment, GitHubError, GitHubInstallationMetadata, GitHubInstallationRepo, GitHubIssue,
+    GitHubUser, MockGitHubApiClient, PostDiscussionCommentCall, PostIssueCommentCall,
+    PostPrReviewCommentCall, RealGitHubApiClient,
 };
-pub use events::{GitHubThreadKind, ParsedGitHubEvent, parse_inbound};
+pub use events::{
+    GitHubInstallRepoRef, GitHubThreadKind, ParsedGitHubEvent, ParsedGitHubManagementEvent,
+    parse_inbound, parse_management_event,
+};
 pub use graphql::{
     DISCUSSION_QUERY, ISSUE_OR_PULL_REQUEST_QUERY, apply_truncation, build_discussion_query,
     build_issue_or_pull_request_query, parse_thread_response,

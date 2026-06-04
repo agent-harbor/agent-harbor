@@ -854,6 +854,22 @@ impl Server {
                 "/chat/slack/invite-dm",
                 post(handlers::slack_oauth::invite_dm),
             )
+            // GitHub-Channel M2: App install flow + Sign-in-with-GitHub
+            // OAuth user-binding endpoints.  Install-callback inserts a
+            // `chat_org_installs` row; user-oauth-callback inserts a
+            // `chat_user_bindings` row.
+            .route(
+                "/chat/github/install",
+                get(handlers::github_oauth::install_redirect),
+            )
+            .route(
+                "/chat/github/install-callback",
+                get(handlers::github_oauth::install_callback),
+            )
+            .route(
+                "/chat/github/user-oauth-callback",
+                get(handlers::github_oauth::user_oauth_callback),
+            )
             // Slack-Chat M3: slash-command webhook endpoint.  Slack
             // POSTs form-encoded payloads here when a user runs one
             // of the app manifest's registered commands
@@ -887,6 +903,14 @@ impl Server {
             .route(
                 "/chat/room-tokens",
                 post(handlers::chat_rooms::create_room_token),
+            )
+            // GitHub-Channel M2: per-workspace project (repo) binding
+            // Flow A.  Returns a JWT the WebUI hands to a workspace
+            // admin who runs `/connect <token>` on any issue in the
+            // target repo.
+            .route(
+                "/chat/project-tokens",
+                post(handlers::chat_projects::create_project_token),
             )
             .route("/chat/rooms", get(handlers::chat_rooms::list_rooms))
             .route("/chat/rooms/:id", get(handlers::chat_rooms::get_room))
