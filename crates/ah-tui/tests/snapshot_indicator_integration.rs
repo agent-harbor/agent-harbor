@@ -66,9 +66,16 @@ const CODEX_ALL_EVENTS_PROMPT: &str = "Create a data validation module for the p
 const CURSOR_ALL_EVENTS_PROMPT: &str =
     "Create a file named test.txt with content hello, then update it to hello cursor";
 const OPENCODE_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
-// Keep this below the nextest timeout so headless validation failures return
-// artifact paths and cleanup instead of being killed by the test harness.
-const HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(210);
+// Keep this below the nextest snapshot-indicator-heavy slow-timeout budget
+// (8 × 60s = 480s) so headless validation failures return artifact paths and
+// cleanup instead of being killed by the test harness. Under full-workspace
+// parallel load opencode and gemini can take noticeably longer than in
+// isolation to complete the scripted scenario through transparent
+// request-capture MITM (mock proxy + provider passthrough + Node connect shim);
+// 210s previously bordered the slow path. 360s leaves comfortable headroom
+// for startup, scenario execution, and post-exit drain without giving up on a
+// scenario that is still making progress.
+const HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(360);
 const HEADLESS_OUTPUT_PUMP_IDLE_MS: u64 = 50;
 const HEADLESS_OUTPUT_PUMP_MAX_WAIT: Duration = Duration::from_millis(500);
 const HEADLESS_CHILD_EXIT_VALIDATION_GRACE: Duration = Duration::from_secs(2);
@@ -2104,8 +2111,17 @@ impl TestHarness {
 
         // Wait for the agent to actually produce output through the recorder.
         // The status bar renders immediately but agent content takes a few
-        // seconds to start.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        // seconds to start. Under full-workspace parallel load some agent
+        // TUIs (most notably the OpenCode TUI through its real session
+        // bootstrap and the Gemini TUI through Google's onboarding flow) can
+        // take well over 60s before they render visible content; the
+        // deadline used to be 60s and produced flakes of the
+        // "<agent> content not found within 60s. dialog_dismissed=false"
+        // shape under `just test-rust`. Extending the deadline keeps the
+        // assertion intact (we still bail loudly if visible content never
+        // appears) while accommodating real bootstrap latency on contended
+        // hosts.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         let mut dialog_dismissed = false;
         let mut pty_closed = false;
         loop {
@@ -2279,7 +2295,7 @@ impl TestHarness {
 
             if tokio::time::Instant::now() >= deadline {
                 anyhow::bail!(
-                    "{} content not found within 60s. dialog_dismissed={}\nScreen:\n{}",
+                    "{} content not found within 180s. dialog_dismissed={}\nScreen:\n{}",
                     self.agent_name,
                     dialog_dismissed,
                     screen_prefix(&screen, 1000)
