@@ -61,6 +61,13 @@ pub struct ChatOrgInstall {
     /// Free-form JSON metadata (signing secret, bot user id, scopes,
     /// webhook routing secret, etc.).  Stored as TEXT.
     pub install_metadata: Option<String>,
+    /// Slack-Chat M4: Enterprise Grid org id (`E…`) when this install
+    /// is org-wide.  `None` for single-workspace installs (the default
+    /// pre-M4 shape).  The dispatcher resolves
+    /// `(channel_type, enterprise_id)` BEFORE
+    /// `(channel_type, platform_org_id)` so Grid events route to the
+    /// org-level install even when they also carry a `team_id`.
+    pub enterprise_id: Option<String>,
 }
 
 impl ChatOrgInstall {
@@ -99,6 +106,10 @@ pub struct CreateOrgInstallParams {
     pub installed_by_ah_user_id: String,
     /// Optional JSON metadata.
     pub install_metadata: Option<serde_json::Value>,
+    /// Slack-Chat M4: Enterprise Grid org id (`E…`), `None` for
+    /// single-workspace installs.  Defaults to `None` so existing
+    /// call-sites compile without modification.
+    pub enterprise_id: Option<String>,
 }
 
 /// Errors returned by [`ChatOrgInstallStore`] operations.
@@ -137,8 +148,8 @@ impl ChatOrgInstallStore {
             INSERT INTO chat_org_installs
                 (channel_id, channel_type, platform_org_id, platform_base_url,
                  access_token_enc, tenant_id, installed_by_ah_user_id,
-                 installed_at, revoked_at, install_metadata)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                 installed_at, revoked_at, install_metadata, enterprise_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
             "#,
         )
         .bind(&params.channel_id)
@@ -150,6 +161,7 @@ impl ChatOrgInstallStore {
         .bind(&params.installed_by_ah_user_id)
         .bind(&now)
         .bind(metadata_text.as_deref())
+        .bind(params.enterprise_id.as_deref())
         .execute(self.db.pool())
         .await?;
 
@@ -173,7 +185,7 @@ impl ChatOrgInstallStore {
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
                    access_token_enc, tenant_id, installed_by_ah_user_id,
-                   installed_at, revoked_at, install_metadata
+                   installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
             WHERE channel_type = ? AND platform_org_id = ? AND tenant_id = ?
               AND revoked_at IS NULL
@@ -199,7 +211,7 @@ impl ChatOrgInstallStore {
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
                    access_token_enc, tenant_id, installed_by_ah_user_id,
-                   installed_at, revoked_at, install_metadata
+                   installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
             WHERE channel_type = ? AND tenant_id = ? AND revoked_at IS NULL
             ORDER BY installed_at DESC
@@ -225,7 +237,7 @@ impl ChatOrgInstallStore {
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
                    access_token_enc, tenant_id, installed_by_ah_user_id,
-                   installed_at, revoked_at, install_metadata
+                   installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
             WHERE channel_type = ? AND platform_org_id = ? AND revoked_at IS NULL
             ORDER BY installed_at DESC
@@ -237,6 +249,64 @@ impl ChatOrgInstallStore {
         .fetch_optional(self.db.pool())
         .await?;
         Ok(row.map(row_to_install))
+    }
+
+    /// Slack-Chat M4: look up the most-recent active install for a
+    /// given `(channel_type, enterprise_id)`.  Used by the dispatcher
+    /// to resolve Enterprise Grid events that carry both an
+    /// `enterprise_id` AND a `team_id` — the org-level install wins
+    /// over the per-workspace install.
+    pub async fn find_active_by_enterprise_id(
+        &self,
+        channel_type: &str,
+        enterprise_id: &str,
+    ) -> Result<Option<ChatOrgInstall>, ChatOrgInstallError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
+                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   installed_at, revoked_at, install_metadata, enterprise_id
+            FROM chat_org_installs
+            WHERE channel_type = ? AND enterprise_id = ? AND revoked_at IS NULL
+            ORDER BY installed_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(channel_type)
+        .bind(enterprise_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        Ok(row.map(row_to_install))
+    }
+
+    /// Slack-Chat M4: Enterprise Grid-aware event resolution.
+    ///
+    /// Resolution precedence:
+    /// 1. If `enterprise_id` is `Some` AND a row matches
+    ///    `(channel_type, enterprise_id)` → return that row (org-level
+    ///    install wins).
+    /// 2. Else if `team_id` is `Some` AND a row matches
+    ///    `(channel_type, platform_org_id = team_id)` → return that row
+    ///    (single-workspace install).
+    /// 3. Else `None`.
+    ///
+    /// This is the dispatcher's primary lookup once it has parsed the
+    /// inbound envelope's `enterprise_id` + `team_id` fields.
+    pub async fn find_by_event(
+        &self,
+        channel_type: &str,
+        enterprise_id: Option<&str>,
+        team_id: Option<&str>,
+    ) -> Result<Option<ChatOrgInstall>, ChatOrgInstallError> {
+        if let Some(ent) = enterprise_id.filter(|s| !s.is_empty()) {
+            if let Some(install) = self.find_active_by_enterprise_id(channel_type, ent).await? {
+                return Ok(Some(install));
+            }
+        }
+        if let Some(team) = team_id.filter(|s| !s.is_empty()) {
+            return self.find_active_by_team(channel_type, team).await;
+        }
+        Ok(None)
     }
 
     /// Look up an install by its per-install routing secret carried in
@@ -254,7 +324,7 @@ impl ChatOrgInstallStore {
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
                    access_token_enc, tenant_id, installed_by_ah_user_id,
-                   installed_at, revoked_at, install_metadata
+                   installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
             WHERE channel_type = ? AND revoked_at IS NULL
             "#,
@@ -292,5 +362,6 @@ fn row_to_install(row: sqlx::any::AnyRow) -> ChatOrgInstall {
         installed_at: row.try_get("installed_at").unwrap_or_default(),
         revoked_at: row.try_get("revoked_at").ok(),
         install_metadata: row.try_get("install_metadata").ok(),
+        enterprise_id: row.try_get("enterprise_id").ok(),
     }
 }

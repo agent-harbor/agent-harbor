@@ -1,0 +1,103 @@
+{
+  "_metadata": {
+    "major_version": 1,
+    "minor_version": 1,
+    "_comment": "Slack-Chat M4 production manifest for the Agent Harbor Slack app. Upload via https://api.slack.com/apps?new_app=1 -> 'From an app manifest'. Substitute ${AH_PUBLIC_BASE_URL} and ${INSTALL_SECRET} placeholders before submission. ${INSTALL_SECRET} is per-tenant — production uses the OAuth-install endpoint to mint a fresh secret per install."
+  },
+  "display_information": {
+    "name": "Agent Harbor",
+    "description": "Agent Harbor's manager agent inside your Slack workspace — connect channels and DM the bot to spin up coding sessions, ask questions, and pair on tasks with autonomous agents.",
+    "background_color": "#1f2937",
+    "long_description": "Agent Harbor lets your team work with autonomous coding agents directly from Slack. Connect a channel via /connect, mint room-bind tokens from the AH webUI, and run /ask, /work, or /status to interact with the AH manager agent. The bot reads ambient channel context (no message body is persisted outside your tenant's AH workspace), invokes the agent on @mention or slash command, and posts replies in-thread."
+  },
+  "features": {
+    "app_home": {
+      "home_tab_enabled": false,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
+    "bot_user": {
+      "display_name": "AgentHarbor",
+      "always_online": true
+    },
+    "slash_commands": [
+      {
+        "command": "/connect",
+        "url": "${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/slash-commands",
+        "description": "Bind this channel to an AH workspace (token-based) or open the workspace picker.",
+        "usage_hint": "[token]",
+        "should_escape": false
+      },
+      {
+        "command": "/ask",
+        "url": "${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/slash-commands",
+        "description": "Ask the bound AH workspace's agent a question.",
+        "usage_hint": "<your question>",
+        "should_escape": false
+      },
+      {
+        "command": "/work",
+        "url": "${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/slash-commands",
+        "description": "Kick off a new coding session in the bound AH workspace.",
+        "usage_hint": "<task description>",
+        "should_escape": false
+      },
+      {
+        "command": "/status",
+        "url": "${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/slash-commands",
+        "description": "Show the current AH session status for this channel.",
+        "should_escape": false
+      }
+    ]
+  },
+  "oauth_config": {
+    "redirect_urls": [
+      "${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/oauth-callback",
+      "${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/user-oauth-callback"
+    ],
+    "scopes": {
+      "user": [
+        "openid",
+        "email",
+        "profile"
+      ],
+      "bot": [
+        "app_mentions:read",
+        "channels:history",
+        "channels:read",
+        "chat:write",
+        "chat:write.public",
+        "commands",
+        "groups:history",
+        "groups:read",
+        "im:history",
+        "im:read",
+        "im:write",
+        "mpim:history",
+        "mpim:read",
+        "mpim:write",
+        "users:read",
+        "users:read.email"
+      ]
+    }
+  },
+  "settings": {
+    "event_subscriptions": {
+      "request_url": "${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/webhook/${INSTALL_SECRET}",
+      "bot_events": [
+        "app_mention",
+        "message.channels",
+        "message.groups",
+        "message.im",
+        "message.mpim"
+      ]
+    },
+    "interactivity": {
+      "is_enabled": true,
+      "request_url": "${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/webhook/${INSTALL_SECRET}"
+    },
+    "org_deploy_enabled": true,
+    "socket_mode_enabled": false,
+    "token_rotation_enabled": false
+  }
+}

@@ -225,12 +225,47 @@ async fn handle_slack(
         }
     };
 
+    // Slack-Chat M4: Enterprise Grid routing.  The URL-secret lookup
+    // identified an install matching this AH app's webhook secret.
+    // For Grid events, however, the install that should actually
+    // receive the dispatch is the one whose `enterprise_id` matches
+    // the envelope.  If no enterprise-level install exists, fall back
+    // to the team_id-matched install (or the URL-secret install when
+    // neither precedence rule resolves).  Using `find_by_event` here
+    // unifies the M1-M3 single-workspace path (enterprise_id is None,
+    // team_id matches) with the M4 Grid path (enterprise_id wins).
+    let dispatch_install = match state
+        .chat_org_installs
+        .find_by_event(
+            "slack",
+            parsed.enterprise_id.as_deref(),
+            Some(parsed.team_id.as_str()),
+        )
+        .await
+    {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            // The event doesn't resolve to any active install; fall
+            // back to the URL-secret install so single-workspace
+            // smoke tests (which don't seed `enterprise_id`) keep
+            // working when `team_id` is empty.
+            install.clone()
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/slack: find_by_event failed; falling back to URL-secret install"
+            );
+            install.clone()
+        }
+    };
+
     let Some(dispatcher) = state.slack_dispatcher.clone() else {
         // Signature verified, payload parsed — we accept the event
         // but have no dispatcher to route it.  Return 202 so Slack
         // does NOT retry (200/202 both suppress retry).
         tracing::info!(
-            install_id = install.id,
+            install_id = dispatch_install.id,
             event_channel = %parsed.channel,
             "chat_webhook/slack: parsed event with no dispatcher; accepting"
         );
@@ -242,10 +277,10 @@ async fn handle_slack(
             .into_response();
     };
 
-    let client = resolve_slack_client(&state, &install);
-    if let Err(err) = dispatch_slack(dispatcher, install.clone(), parsed, client).await {
+    let client = resolve_slack_client(&state, &dispatch_install);
+    if let Err(err) = dispatch_slack(dispatcher, dispatch_install.clone(), parsed, client).await {
         tracing::warn!(
-            install_id = install.id,
+            install_id = dispatch_install.id,
             error = %err,
             "chat_webhook/slack: dispatcher returned error; surfacing 500"
         );
@@ -589,11 +624,17 @@ pub async fn handle_slack_slash_command(
         return (StatusCode::BAD_REQUEST, "").into_response();
     }
 
-    // Look up the install via `team_id` (Slack's per-workspace install
-    // model).  There may be more than one install row for the same
-    // team if the app was re-installed — we pick the most recent
-    // active row.
-    let install = match state.chat_org_installs.find_active_by_team("slack", &team_id).await {
+    // Look up the install via `(enterprise_id, team_id)` (Slack-Chat M4:
+    // Enterprise Grid precedence — org-level installs win over per-
+    // workspace installs).  Slack delivers `enterprise_id` as a form
+    // field on Grid installs; absence (empty/missing) flows the lookup
+    // through the M1-M3 team_id path.
+    let enterprise_id = form.get("enterprise_id").filter(|s| !s.is_empty()).cloned();
+    let install = match state
+        .chat_org_installs
+        .find_by_event("slack", enterprise_id.as_deref(), Some(team_id.as_str()))
+        .await
+    {
         Ok(Some(i)) => i,
         _ => return generic_404(),
     };
@@ -669,6 +710,9 @@ pub async fn handle_slack_slash_command(
         text: composed_text,
         mentions: Vec::new(),
         team_id: team_id.clone(),
+        // Slash commands carry `enterprise_id` only on Grid installs;
+        // form field name is `enterprise_id`.  Treat empty as None.
+        enterprise_id: form.get("enterprise_id").filter(|s| !s.is_empty()).cloned(),
         bot_user_id: metadata.get("bot_user_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
         is_app_mention: true,
         channel_type: ah_bot_manager::adapters::slack::SLACK_CHANNEL_TYPE,

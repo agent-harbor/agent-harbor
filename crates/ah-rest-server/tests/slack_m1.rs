@@ -79,6 +79,7 @@ async fn seed_slack_install(channel_store: &dyn ChannelStore, install_store: &Ch
                 "signing_secret": SIGNING_SECRET,
                 "bot_user_id": BOT_USER_ID,
             })),
+            enterprise_id: None,
         })
         .await
         .expect("create chat_org_installs row");

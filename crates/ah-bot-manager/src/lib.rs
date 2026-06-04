@@ -85,8 +85,9 @@ pub use telegram_api::{
 };
 
 pub use adapters::slack::{
-    MockSlackApiClient, PostMessageCall, RealSlackApiClient, SlackApiClient, SlackAuthTest,
-    SlackError, SlackMessage, SlackUser,
+    MockSlackApiClient, MockSocketModeTransport, PostMessageCall, RealSlackApiClient,
+    RealSocketModeTransport, SOCKET_MODE_ENVELOPE_ID_KEY, SlackApiClient, SlackAuthTest,
+    SlackError, SlackMessage, SlackUser, SocketModeAck, SocketModeTransport,
 };
 pub use org_installs::{
     ChatOrgInstall, ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams,

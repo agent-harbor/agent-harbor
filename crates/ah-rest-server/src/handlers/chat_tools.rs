@@ -352,6 +352,18 @@ pub struct RecentHistoryResponse {
 }
 
 /// `POST /api/v1/chat/tools/recent-history`.
+///
+/// Slack-Chat M4: when the buffered `channel_messages` store has no
+/// rows for a Slack room (e.g. the bot was just invited; nothing has
+/// been buffered yet), fall back to the Slack adapter's
+/// `conversations.history` call.  The adapter consults its own
+/// rate-limit cache (see [`crate::handlers::chat_tools::recent_history`]
+/// implementation and `ah_bot_manager::RealSlackApiClient`'s history
+/// cache) so a 429 reply from Slack does not surface to the agent —
+/// the cached (or empty) result is served instead.  Errors from the
+/// adapter are swallowed; the tool returns whatever the buffered
+/// store had (possibly empty) rather than failing the agent's
+/// invocation.
 pub async fn recent_history(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
@@ -374,7 +386,75 @@ pub async fn recent_history(
         .map_err(|e| ServerError::Internal(format!("channel_messages list: {e}")))?;
     let take = limit as usize;
     let start = rows.len().saturating_sub(take);
-    let messages: Vec<SearchedMessage> =
+    let buffered: Vec<SearchedMessage> =
         rows.into_iter().skip(start).map(SearchedMessage::from).collect();
-    Ok(Json(RecentHistoryResponse { messages }))
+
+    // Slack-Chat M4 cold-cache fallback: when the buffered store is
+    // empty AND the caller asked for Slack history, try the adapter's
+    // `conversations.history`.  Any error (including rate-limit) is
+    // swallowed — the agent gets back whatever the buffered store had.
+    if buffered.is_empty() && req.channel_type.as_deref() == Some("slack") {
+        let merged =
+            try_slack_conversations_history_fallback(&state, &tenant, &req.room_id, limit).await;
+        return Ok(Json(RecentHistoryResponse { messages: merged }));
+    }
+
+    Ok(Json(RecentHistoryResponse { messages: buffered }))
+}
+
+/// Best-effort cold-cache fallback: query the Slack adapter's
+/// `conversations.history` for `room_id`.  Returns an empty vec on
+/// any error (rate-limit, network failure, missing install) — the
+/// agent's invocation MUST NOT fail just because Slack throttled us.
+async fn try_slack_conversations_history_fallback(
+    state: &AppState,
+    tenant: &TenantContext,
+    room_id: &str,
+    limit: i64,
+) -> Vec<SearchedMessage> {
+    // Resolve any active Slack install for this tenant — the
+    // `conversations.history` call uses the install's token + the
+    // configured Slack API base URL.
+    let install = match state
+        .chat_org_installs
+        .list_active_for_tenant("slack", tenant.tenant_id().as_str())
+        .await
+    {
+        Ok(mut rows) if !rows.is_empty() => rows.remove(0),
+        _ => return Vec::new(),
+    };
+    let Some(resolver) = state.slack_api_per_row.as_ref() else {
+        // No per-row resolver wired (e.g. production without a
+        // dispatcher).  We could construct a fresh RealSlackApiClient
+        // here, but without a cache it would be useless — and any
+        // production path with Slack installed will have configured a
+        // resolver.
+        return Vec::new();
+    };
+    let client = resolver.resolve(&install);
+    let org = crate::slack_inbound::install_to_org(&install);
+    let take = limit.clamp(1, 200) as usize;
+    match client.conversations_history(&org, room_id, take).await {
+        Ok(messages) => messages
+            .into_iter()
+            .map(|m| SearchedMessage {
+                id: 0,
+                channel_type: "slack".to_string(),
+                room_id: room_id.to_string(),
+                external_message_id: Some(m.ts),
+                timestamp: 0,
+                direction: "inbound".to_string(),
+                sender: m.user,
+                content: m.text,
+            })
+            .collect(),
+        Err(err) => {
+            tracing::info!(
+                error = ?err,
+                channel = %room_id,
+                "recent_history: conversations.history fallback failed; returning empty"
+            );
+            Vec::new()
+        }
+    }
 }

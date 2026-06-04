@@ -158,12 +158,25 @@ struct OauthV2AccessResponse {
     team: Option<OauthV2Team>,
     #[serde(default)]
     authed_user: Option<OauthV2AuthedUser>,
+    /// Slack-Chat M4: Enterprise Grid id (when the install is org-wide).
+    /// Present on `oauth.v2.access` responses for Grid-installed apps.
+    #[serde(default)]
+    enterprise: Option<OauthV2Enterprise>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct OauthV2Team {
     id: String,
     #[serde(default)]
+    name: Option<String>,
+}
+
+/// Slack-Chat M4: Enterprise Grid org descriptor on `oauth.v2.access`.
+#[derive(Debug, Clone, Deserialize)]
+struct OauthV2Enterprise {
+    id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
     name: Option<String>,
 }
 
@@ -296,7 +309,11 @@ pub async fn install_callback(
         .await
         .map_err(|e| ServerError::Internal(format!("channel_store.create: {e}")))?;
 
-    // Insert the org install row.
+    // Insert the org install row.  Slack-Chat M4: when the install
+    // response carries an `enterprise.id`, persist it so the
+    // dispatcher's `find_by_event` lookup can resolve Grid events to
+    // this row.
+    let enterprise_id = parsed.enterprise.as_ref().map(|e| e.id.clone());
     state
         .chat_org_installs
         .create(CreateOrgInstallParams {
@@ -308,6 +325,7 @@ pub async fn install_callback(
             tenant_id: tenant_id.clone(),
             installed_by_ah_user_id: installed_by_user_oauth_id.clone(),
             install_metadata: Some(install_metadata),
+            enterprise_id,
         })
         .await
         .map_err(|e| ServerError::Internal(format!("chat_org_installs.create: {e}")))?;

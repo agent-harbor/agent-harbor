@@ -81,6 +81,12 @@ pub struct ParsedSlackEvent {
     pub mentions: Vec<String>,
     /// `event.team_id`.
     pub team_id: String,
+    /// Slack-Chat M4: `event.enterprise_id` (or top-level
+    /// `enterprise_id`) when the event originates from an Enterprise
+    /// Grid workspace.  `None` for single-workspace installs.  Used by
+    /// the dispatcher's `find_by_event` lookup to resolve the org-level
+    /// install ahead of the per-team install.
+    pub enterprise_id: Option<String>,
     /// `authorizations[0].user_id` when present (the bot's own id).
     pub bot_user_id: Option<String>,
     /// True when the event is `app_mention` (vs. plain `message`).
@@ -135,6 +141,17 @@ pub fn parse_inbound(raw: &Value) -> Option<ParsedSlackEvent> {
 
     let team_id = raw.get("team_id").and_then(Value::as_str).unwrap_or("").to_string();
 
+    // Slack-Chat M4: an Enterprise Grid envelope carries
+    // `enterprise_id` either at the top level or under
+    // `authorizations[0].enterprise_id`.  Either is authoritative; if
+    // both are present they agree.
+    let enterprise_id = raw
+        .get("enterprise_id")
+        .and_then(Value::as_str)
+        .or_else(|| raw.pointer("/authorizations/0/enterprise_id").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
     let bot_user_id = raw
         .pointer("/authorizations/0/user_id")
         .and_then(Value::as_str)
@@ -151,6 +168,7 @@ pub fn parse_inbound(raw: &Value) -> Option<ParsedSlackEvent> {
         text,
         mentions,
         team_id,
+        enterprise_id,
         bot_user_id,
         is_app_mention: event_type == "app_mention",
         channel_type: SLACK_CHANNEL_TYPE,

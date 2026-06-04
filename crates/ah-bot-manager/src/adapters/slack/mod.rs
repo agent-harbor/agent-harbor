@@ -33,6 +33,7 @@ pub mod block_kit;
 pub mod client;
 pub mod events;
 pub mod signature;
+pub mod socket_mode;
 
 #[cfg(test)]
 mod tests;
@@ -45,4 +46,8 @@ pub use events::{ParsedChatKind, ParsedSlackEvent, parse_inbound};
 pub use signature::{
     SLACK_REPLAY_WINDOW_SECS, SLACK_SIGNATURE_HEADER, SLACK_TIMESTAMP_HEADER, SignatureError,
     verify_signature,
+};
+pub use socket_mode::{
+    MockSocketModeTransport, RealSocketModeTransport, SOCKET_MODE_ENVELOPE_ID_KEY, SocketModeAck,
+    SocketModeTransport,
 };

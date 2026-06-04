@@ -38,12 +38,23 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::conversational_channel::{
     AttentionCapability, BodyFormat, ConversationUnit, ConversationalChannel, InboundTransport,
     InstallationAuthModel, MentionResolution, OnboardingStrategy, OrgInstall, SecretSource,
     WebhookSignatureScheme,
 };
+
+/// Slack-Chat M4: TTL for the `conversations.history` rate-limit cache.
+///
+/// Slack's non-Marketplace tier limits `conversations.history` to ~1
+/// request per minute per app per workspace.  When we hit a 429, we
+/// fall back to the most-recent cached response for up to 70 s — a
+/// 10 s grace window over Slack's window so we don't synchronously
+/// retry into the same throttle.  This is documented in the
+/// "Rate-limit guard" deliverable of M4.
+pub const CONVERSATIONS_HISTORY_CACHE_TTL: Duration = Duration::from_secs(70);
 
 /// The network identifier for this adapter.
 pub const SLACK_CHANNEL_TYPE: &str = "slack";
@@ -225,10 +236,30 @@ pub trait SlackApiClient: Send + Sync {
 // ---------------------------------------------------------------------------
 
 /// Production [`SlackApiClient`] that talks to `https://slack.com/api/`.
+///
+/// Slack-Chat M4: this client also owns a small per-channel cache for
+/// `conversations.history` responses (the only Slack endpoint AH calls
+/// today whose rate limit is realistic to hit under load).  Successful
+/// responses are stored with their fetch timestamp; on a 429 the
+/// cached value is served if it's within
+/// [`CONVERSATIONS_HISTORY_CACHE_TTL`].  The agent's
+/// `chat_recent_history` tool prefers the buffered `channel_messages`
+/// store (the PRIMARY path) — this cache is the COLD-CACHE fallback
+/// for newly-added channels that haven't buffered any traffic yet.
 #[derive(Debug, Clone)]
 pub struct RealSlackApiClient {
     base_url: String,
     client: reqwest::Client,
+    history_cache: Arc<Mutex<std::collections::HashMap<String, ConversationsHistoryCacheEntry>>>,
+}
+
+/// One entry in [`RealSlackApiClient`]'s `conversations.history` cache.
+#[derive(Debug, Clone)]
+struct ConversationsHistoryCacheEntry {
+    /// Fetch timestamp (monotonic).
+    fetched_at: Instant,
+    /// Cached messages.
+    messages: Vec<SlackMessage>,
 }
 
 impl Default for RealSlackApiClient {
@@ -243,6 +274,7 @@ impl RealSlackApiClient {
         Self {
             base_url: DEFAULT_SLACK_BASE_URL.to_string(),
             client: reqwest::Client::new(),
+            history_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -250,6 +282,50 @@ impl RealSlackApiClient {
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
         self
+    }
+
+    /// Cache key combining the install id and channel id so two
+    /// installs that happen to share a channel id don't trample each
+    /// other's caches.
+    fn history_cache_key(install: &OrgInstall, channel: &str) -> String {
+        format!("{}::{}", install.id, channel)
+    }
+
+    /// Look up a fresh cache entry (returns `None` when missing or
+    /// past TTL).  Public for tests.
+    pub fn cached_conversations_history(
+        &self,
+        install: &OrgInstall,
+        channel: &str,
+    ) -> Option<Vec<SlackMessage>> {
+        let key = Self::history_cache_key(install, channel);
+        let cache = self.history_cache.lock().expect("history cache lock");
+        let entry = cache.get(&key)?;
+        if entry.fetched_at.elapsed() <= CONVERSATIONS_HISTORY_CACHE_TTL {
+            Some(entry.messages.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Insert an entry into the history cache.  Used internally on
+    /// successful responses; exposed for tests that want to pre-warm
+    /// the cache without driving a successful HTTP call.
+    pub fn prime_conversations_history_cache(
+        &self,
+        install: &OrgInstall,
+        channel: &str,
+        messages: Vec<SlackMessage>,
+    ) {
+        let key = Self::history_cache_key(install, channel);
+        let mut cache = self.history_cache.lock().expect("history cache lock");
+        cache.insert(
+            key,
+            ConversationsHistoryCacheEntry {
+                fetched_at: Instant::now(),
+                messages,
+            },
+        );
     }
 
     fn token<'a>(&self, install: &'a OrgInstall) -> Result<&'a str, SlackError> {
@@ -439,8 +515,31 @@ impl SlackApiClient for RealSlackApiClient {
         struct Resp {
             messages: Vec<SlackMessage>,
         }
-        let r: Resp = Self::decode(resp).await?;
-        Ok(r.messages)
+        match Self::decode::<Resp>(resp).await {
+            Ok(r) => {
+                // Cache on success.
+                self.prime_conversations_history_cache(install, channel, r.messages.clone());
+                Ok(r.messages)
+            }
+            Err(SlackError::Api { error }) if error == "ratelimited" || error == "rate_limited" => {
+                // Serve from cache when available and fresh.
+                if let Some(cached) = self.cached_conversations_history(install, channel) {
+                    tracing::info!(
+                        channel = %channel,
+                        install_id = %install.id,
+                        "conversations.history rate-limited; serving cached response"
+                    );
+                    return Ok(cached);
+                }
+                tracing::warn!(
+                    channel = %channel,
+                    install_id = %install.id,
+                    "conversations.history rate-limited; no cache available"
+                );
+                Err(SlackError::Api { error })
+            }
+            Err(other) => Err(other),
+        }
     }
 
     async fn search_messages(
@@ -494,6 +593,11 @@ pub struct MockSlackApiClient {
 /// accessor — install id, channel, target user, blocks).
 type EphemeralCall = (String, String, String, Vec<serde_json::Value>);
 
+/// Mock `conversations.history` reply slot: either a scripted error
+/// (e.g. 429) or a scripted vec.  When `None` the default path returns
+/// an empty vec (M1-M3 behavior).
+type HistoryReply = Result<Vec<SlackMessage>, SlackError>;
+
 #[derive(Debug, Default)]
 struct MockState {
     post_message_calls: Mutex<Vec<PostMessageCall>>,
@@ -503,6 +607,13 @@ struct MockState {
     conv_open: Mutex<std::collections::HashMap<String, String>>, // user -> channel id
     auth_test: Mutex<Option<SlackAuthTest>>,
     history: Mutex<std::collections::HashMap<String, Vec<SlackMessage>>>,
+    /// Slack-Chat M4: scripted Result-flavored history reply per
+    /// channel.  Takes precedence over `history` when set.
+    history_replies: Mutex<std::collections::HashMap<String, HistoryReply>>,
+    /// Slack-Chat M4: count of `conversations_history` calls per
+    /// channel so tests can assert the cache-fallback didn't hit the
+    /// network a second time.
+    history_calls: Mutex<std::collections::HashMap<String, u32>>,
     search: Mutex<std::collections::HashMap<String, Vec<SlackMessage>>>,
     next_ts: Mutex<u64>,
 }
@@ -562,6 +673,41 @@ impl MockSlackApiClient {
             .lock()
             .expect("mock history lock")
             .insert(channel.to_string(), messages);
+    }
+
+    /// Slack-Chat M4: script a Result-flavored history response per
+    /// channel.  Use this to simulate a 429 (rate limit) without
+    /// touching the network:
+    ///
+    /// ```ignore
+    /// mock.set_conversations_history_response(
+    ///     "C123",
+    ///     Err(SlackError::Api { error: "ratelimited".to_string() }),
+    /// );
+    /// ```
+    pub fn set_conversations_history_response(
+        &self,
+        channel: &str,
+        response: Result<Vec<SlackMessage>, SlackError>,
+    ) {
+        self.inner
+            .history_replies
+            .lock()
+            .expect("mock history-replies lock")
+            .insert(channel.to_string(), response);
+    }
+
+    /// Snapshot of the per-channel `conversations.history` call count.
+    /// Used by M4 tests to assert that the rate-limit fallback didn't
+    /// silently retry.
+    pub fn conversations_history_calls(&self, channel: &str) -> u32 {
+        *self
+            .inner
+            .history_calls
+            .lock()
+            .expect("mock history-calls lock")
+            .get(channel)
+            .unwrap_or(&0)
     }
 
     /// Script a search response.
@@ -676,6 +822,26 @@ impl SlackApiClient for MockSlackApiClient {
         channel: &str,
         _limit: usize,
     ) -> Result<Vec<SlackMessage>, SlackError> {
+        // Bump per-channel call counter so tests can assert call counts.
+        {
+            let mut calls = self.inner.history_calls.lock().expect("mock history-calls lock");
+            *calls.entry(channel.to_string()).or_insert(0) += 1;
+        }
+
+        // Slack-Chat M4: scripted Result responses (which may carry a
+        // `Err(SlackError::Api { error: "ratelimited" })`) take
+        // precedence over the legacy plain `history` map.
+        let scripted: Option<Result<Vec<SlackMessage>, SlackError>> = self
+            .inner
+            .history_replies
+            .lock()
+            .expect("mock history-replies lock")
+            .get(channel)
+            .cloned();
+        if let Some(result) = scripted {
+            return result;
+        }
+
         Ok(self
             .inner
             .history
