@@ -86,6 +86,10 @@ pub enum ManagerCommands {
     },
     /// List registered communication channels
     Channels(ManagerChannelsArgs),
+    /// Manage per-workspace group-chat room bindings (M7 of the
+    /// Telegram-Chat initiative).  Subcommands: `invite`, `list`,
+    /// `show`, `revoke`.
+    Rooms(ManagerRoomsArgs),
     /// Unregister a communication channel.
     ///
     /// M1: routes through REST against the DB-backed channel registry;
@@ -154,6 +158,60 @@ pub struct ManagerChannelUpdateArgs {
     pub channel_type: Option<String>,
     #[arg(long = "config", value_parser = parse_key_value)]
     pub config: Vec<(String, String)>,
+}
+
+/// `ah manager rooms` — M7 group-chat room binding management.
+#[derive(Args)]
+pub struct ManagerRoomsArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    #[command(subcommand)]
+    pub command: ManagerRoomCommands,
+}
+
+#[derive(Subcommand)]
+pub enum ManagerRoomCommands {
+    /// Mint a room-bind token and print the in-room instructions
+    /// (Flow A — `/connect <token>` from the chat room).
+    Invite(ManagerRoomInviteArgs),
+    /// List per-workspace group-chat room bindings.
+    List(ManagerRoomListArgs),
+    /// Show one room binding by id.
+    Show(ManagerRoomIdArgs),
+    /// Revoke one room binding by id.
+    Revoke(ManagerRoomIdArgs),
+}
+
+#[derive(Args)]
+pub struct ManagerRoomInviteArgs {
+    /// Chat network (`telegram`, `slack`, ...).
+    pub network: String,
+    /// Workspace to pin the room to.  Required.
+    #[arg(long)]
+    pub workspace: String,
+    /// Optional tenant override (defaults to the authed tenant).
+    #[arg(long)]
+    pub tenant: Option<String>,
+    /// Optional TTL override in seconds.
+    #[arg(long)]
+    pub ttl_secs: Option<i64>,
+}
+
+#[derive(Args)]
+pub struct ManagerRoomListArgs {
+    /// Optional network filter (`telegram`, ...).
+    #[arg(long)]
+    pub network: Option<String>,
+    /// Optional workspace filter.
+    #[arg(long)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Args)]
+pub struct ManagerRoomIdArgs {
+    /// Room-binding id (the integer primary key from
+    /// `/api/v1/chat/rooms`).
+    pub id: String,
 }
 
 #[derive(Clone, clap::ValueEnum)]
@@ -606,6 +664,9 @@ pub async fn run(
             // read in "local mode" anymore.
             run_remote_channels(channels_args, config, json).await?;
         }
+        ManagerCommands::Rooms(rooms_args) => {
+            run_remote_rooms(rooms_args, config, json).await?;
+        }
         ManagerCommands::Leave { channel_type, rest } => {
             let target = rest.client_or_local_daemon(config)?;
             let name = channel_type.to_string();
@@ -721,6 +782,136 @@ async fn run_remote_channels(
         println!("{id}");
     } else {
         println!("{response}");
+    }
+    Ok(())
+}
+
+/// `ah manager rooms` runner.  Mints / lists / shows / revokes per-
+/// workspace group-chat room bindings via the M7 REST surface
+/// (`/api/v1/chat/rooms*` and `/api/v1/chat/room-tokens`).
+async fn run_remote_rooms(
+    args: &ManagerRoomsArgs,
+    config: &Config,
+    json: bool,
+) -> anyhow::Result<()> {
+    let target = args.rest.client_or_local_daemon(config)?;
+    match &args.command {
+        ManagerRoomCommands::Invite(invite) => {
+            // Mint a room-bind token (Flow A).  Server returns
+            // `{token, instructions[], expires_at}`.
+            let mut body = serde_json::json!({
+                "network": invite.network,
+                "workspace_id": invite.workspace,
+            });
+            if let Some(t) = invite.tenant.as_deref() {
+                body["tenant_id"] = serde_json::Value::String(t.to_string());
+            }
+            if let Some(ttl) = invite.ttl_secs {
+                body["ttl_secs"] = serde_json::Value::Number(ttl.into());
+            }
+            let response: serde_json::Value =
+                target.post_json("/api/v1/chat/room-tokens", &body).await?;
+            if json {
+                print_json_value(response)?;
+            } else {
+                let token = response
+                    .get("token")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("(no token in response)");
+                let expires_at =
+                    response.get("expires_at").and_then(serde_json::Value::as_i64).unwrap_or(0);
+                println!("Token: {token} (expires at unix={expires_at})");
+                if let Some(steps) =
+                    response.get("instructions").and_then(serde_json::Value::as_array)
+                {
+                    println!("Next steps:");
+                    for (i, step) in steps.iter().enumerate() {
+                        if let Some(s) = step.as_str() {
+                            println!("  {}. {s}", i + 1);
+                        }
+                    }
+                }
+            }
+        }
+        ManagerRoomCommands::List(list) => {
+            let mut path = String::from("/api/v1/chat/rooms");
+            let mut query = Vec::new();
+            if let Some(n) = list.network.as_deref() {
+                query.push(format!(
+                    "network={}",
+                    crate::rest_cli::encode_path_segment_path(n)
+                ));
+            }
+            if let Some(w) = list.workspace.as_deref() {
+                query.push(format!(
+                    "workspace_id={}",
+                    crate::rest_cli::encode_path_segment_path(w)
+                ));
+            }
+            if !query.is_empty() {
+                path.push('?');
+                path.push_str(&query.join("&"));
+            }
+            let response: serde_json::Value = target.get_json(&path).await?;
+            if json {
+                print_json_value(response)?;
+            } else {
+                let rooms = response
+                    .get("rooms")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                println!(
+                    "{:<6} {:<10} {:<24} {:<20} {:<26} BOUND_BY",
+                    "ID", "NETWORK", "WORKSPACE", "PLATFORM_CHAT_ID", "BOUND_AT"
+                );
+                for row in rooms {
+                    let id = row.get("id").map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+                    let network =
+                        row.get("channel_type").and_then(serde_json::Value::as_str).unwrap_or("?");
+                    let workspace =
+                        row.get("workspace_id").and_then(serde_json::Value::as_str).unwrap_or("?");
+                    let chat = row
+                        .get("platform_chat_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("?");
+                    let bound_at =
+                        row.get("bound_at").and_then(serde_json::Value::as_str).unwrap_or("?");
+                    let bound_by = row
+                        .get("bound_by_ah_user_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("?");
+                    println!(
+                        "{id:<6} {network:<10} {workspace:<24} {chat:<20} {bound_at:<26} {bound_by}"
+                    );
+                }
+            }
+        }
+        ManagerRoomCommands::Show(show) => {
+            let response: serde_json::Value =
+                target.get_json(&format!("/api/v1/chat/rooms/{}", show.id)).await?;
+            if json {
+                print_json_value(response)?;
+            } else {
+                println!("{response:#}");
+            }
+        }
+        ManagerRoomCommands::Revoke(revoke) => {
+            // The REST handler returns 204 No Content on success; the
+            // CLI's `delete_json` deserializes into a Value (empty
+            // body parses as `null`).
+            let _ = target
+                .delete_json::<serde_json::Value>(&format!("/api/v1/chat/rooms/{}", revoke.id))
+                .await?;
+            if json {
+                print_json_value(serde_json::json!({"revoked_id": revoke.id}))?;
+            } else {
+                println!(
+                    "Revoked binding {}.  The bot will leave the room on next inbound.",
+                    revoke.id
+                );
+            }
+        }
     }
     Ok(())
 }

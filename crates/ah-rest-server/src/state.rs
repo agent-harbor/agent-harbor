@@ -1723,6 +1723,29 @@ pub struct AppState {
     /// behaviour for Slice 1 back-compat.
     pub chat_attention_classifier: Option<Arc<crate::group_attention::AttentionClassifier>>,
 
+    /// M7 (Telegram-Chat initiative) — Slice 3: per-workspace RBAC
+    /// policy backed by `chat_rbac_mappings`.  Wired into the
+    /// platform-bot dispatcher so every `Invoke` classification passes
+    /// through the policy gate before reaching the agent handler.
+    /// Always populated by `DefaultServerDependencies`; only the test
+    /// path constructs an `AppState` without one.
+    pub chat_rbac_policy: Option<Arc<crate::chat_rbac::ChatRbacPolicy>>,
+
+    /// M7 (Telegram-Chat initiative) — Slice 3: persistent store for
+    /// the RBAC mapping table.  Surfaced separately from the policy so
+    /// the REST handlers can manage rows without going through the
+    /// policy's decide() codepath.
+    pub chat_rbac_store: Arc<ah_bot_manager::ChatRbacStore>,
+
+    /// M7 (Telegram-Chat initiative) — Slice 3: per-network roles
+    /// lookup the policy consults when resolving a user's platform
+    /// roles.  For Telegram this is a
+    /// [`crate::chat_rbac::TelegramRolesLookup`] wrapping the platform
+    /// bot's API client; the field is left `None` when no platform-bot
+    /// client is configured (in which case the policy falls back to
+    /// the "empty roles" path and, under an opt-in policy, denies).
+    pub chat_roles_lookup: Option<Arc<dyn crate::chat_rbac::PlatformRolesLookup>>,
+
     /// Start-token signer used to mint and verify the JWTs round-tripped
     /// through the `t.me/<bot>?start=<token>` deep link.  Holds a single
     /// active Ed25519 key plus zero or more verification-only keys for

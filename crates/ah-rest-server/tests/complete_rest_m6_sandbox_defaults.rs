@@ -101,7 +101,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
 
     let state = AppState {
-        db,
+        db: Arc::clone(&db),
         config: config.clone(),
         session_store,
         agentfs_snapshots: Arc::new(
@@ -145,6 +145,13 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         chat_workspace_list: None,
         chat_picker_state: ah_rest_server::channel_inbound::PickerState::new(),
         chat_attention_classifier: None,
+        chat_rbac_policy: Some(
+            ah_rest_server::dependencies::build_default_chat_rbac_policy(Arc::clone(&db)),
+        ),
+        chat_rbac_store: ah_rest_server::dependencies::build_default_chat_rbac_store(Arc::clone(
+            &db,
+        )),
+        chat_roles_lookup: None,
 
         start_token_signer: m2_state_for_test.2.clone(),
 

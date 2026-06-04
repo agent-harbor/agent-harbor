@@ -178,6 +178,8 @@ async fn start_command_creates_binding() {
         workspace_list: None,
         picker_state: None,
         attention: None,
+        rbac_policy: None,
+        roles_lookup: None,
     });
 
     let msg = telegram_inbound(&format!("/start {token}"), 1001, 42, 7);
@@ -225,6 +227,8 @@ async fn start_command_rejects_expired_token() {
         workspace_list: None,
         picker_state: None,
         attention: None,
+        rbac_policy: None,
+        roles_lookup: None,
     });
 
     let msg = telegram_inbound(&format!("/start {token}"), 2002, 43, 8);
@@ -275,6 +279,8 @@ async fn start_command_rejects_replayed_token() {
         workspace_list: None,
         picker_state: None,
         attention: None,
+        rbac_policy: None,
+        roles_lookup: None,
     });
 
     // First use succeeds (binding created).
@@ -347,6 +353,8 @@ async fn dispatcher_routes_by_binding_lookup() {
         workspace_list: None,
         picker_state: None,
         attention: None,
+        rbac_policy: None,
+        roles_lookup: None,
     });
 
     let msg = telegram_inbound("hi from the bound user", 4004, 55, 99);
@@ -399,6 +407,8 @@ async fn dispatcher_replies_with_link_hint_for_unbound_user() {
         workspace_list: None,
         picker_state: None,
         attention: None,
+        rbac_policy: None,
+        roles_lookup: None,
     });
 
     let msg = telegram_inbound("hello stranger", 9999, 88, 1);

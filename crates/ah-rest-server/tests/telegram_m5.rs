@@ -333,6 +333,8 @@ async fn branded_bot_setup_round_trip() {
         workspace_list: None,
         picker_state: None,
         attention: None,
+        rbac_policy: None,
+        roles_lookup: None,
     })
     .with_bot_channel_id(row_id.clone());
 
@@ -443,6 +445,8 @@ async fn branded_bot_start_token_scoped_to_tenant() {
         workspace_list: None,
         picker_state: None,
         attention: None,
+        rbac_policy: None,
+        roles_lookup: None,
     })
     .with_bot_channel_id("bot-B-row".to_string());
 
@@ -504,6 +508,8 @@ async fn branded_bot_start_token_scoped_to_tenant() {
         workspace_list: None,
         picker_state: None,
         attention: None,
+        rbac_policy: None,
+        roles_lookup: None,
     })
     .with_bot_channel_id("bot-A-row".to_string());
 

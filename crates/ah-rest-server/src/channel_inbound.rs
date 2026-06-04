@@ -157,6 +157,22 @@ impl WorkspaceListLookup for EmptyWorkspaceList {
     }
 }
 
+/// Default [`crate::chat_rbac::PlatformRolesLookup`] used when an RBAC
+/// policy is configured but the per-network roles lookup is missing.
+/// Returns an empty role list — under an opt-in policy this surfaces as
+/// `Deny`, which is the conservative default.  Production paths always
+/// pair the policy with a real roles lookup (e.g.
+/// [`crate::chat_rbac::TelegramRolesLookup`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct EmptyRolesLookup;
+
+#[async_trait::async_trait]
+impl crate::chat_rbac::PlatformRolesLookup for EmptyRolesLookup {
+    async fn get_roles(&self, _platform_user_id: &str, _room_id: &str) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 /// In-memory short-lived store of pending Flow B pickers.
 ///
 /// Keyed by `(channel_type, platform_chat_id, platform_user_id)`: each
@@ -338,6 +354,19 @@ pub struct PlatformBotHooks {
     /// compatibility); production paths populate this from the
     /// platform-bot's `getMe()`.
     pub attention: Option<Arc<crate::group_attention::AttentionClassifier>>,
+    /// M7 Slice 3: per-workspace RBAC policy.  Consulted on every
+    /// `Attention::Invoke` to decide Allow/Deny.  `None` falls back to
+    /// "always allow as operator" — equivalent to the spec's default
+    /// policy when the mapping table is empty.  Production paths
+    /// populate this with a policy backed by the real
+    /// [`ah_bot_manager::ChatRbacStore`].
+    pub rbac_policy: Option<Arc<crate::chat_rbac::ChatRbacPolicy>>,
+    /// M7 Slice 3: adapter-provided "what platform roles does this
+    /// user hold in this room?" lookup.  Wired up in tandem with
+    /// `rbac_policy`; if `rbac_policy` is `Some` but this is `None`
+    /// (misconfiguration) the policy's role lookup yields an empty
+    /// list, which under an opt-in policy means Deny.
+    pub roles_lookup: Option<Arc<dyn crate::chat_rbac::PlatformRolesLookup>>,
 }
 
 /// Time gap that ends an inbound chat session.  A new inbound message
@@ -1191,6 +1220,53 @@ impl ChannelInboundDispatcher {
                     "group inbound classified as Buffer; persisted but not dispatched"
                 );
                 return Ok(());
+            }
+
+            // M7 Slice 3: RBAC gate.  When a policy + roles lookup are
+            // wired up, consult them now (after Invoke classification,
+            // before agent dispatch).  Deny replies politely so the
+            // refusal is auditable (no silent ignore).  When the policy
+            // is not wired up (Slice 1/2 back-compat or pre-Slice 3
+            // tests), fall through to the agent — equivalent to the
+            // spec's default policy.
+            if let (Some(policy), Some(platform_user_id)) =
+                (hooks.rbac_policy.as_ref(), msg.platform_user_id.as_deref())
+            {
+                let empty_lookup: Arc<dyn crate::chat_rbac::PlatformRolesLookup> =
+                    Arc::new(EmptyRolesLookup);
+                let roles_lookup: &dyn crate::chat_rbac::PlatformRolesLookup =
+                    hooks.roles_lookup.as_deref().unwrap_or(empty_lookup.as_ref());
+                let decision = policy
+                    .decide(
+                        &binding.tenant_id,
+                        &binding.workspace_id,
+                        &msg.channel_type,
+                        platform_user_id,
+                        &conv.conversation_id,
+                        roles_lookup,
+                    )
+                    .await;
+                if matches!(decision, crate::chat_rbac::RbacDecision::Deny) {
+                    debug!(
+                        channel = %msg.channel_type,
+                        chat = %conv.conversation_id,
+                        platform_user_id,
+                        "group inbound denied by RBAC policy"
+                    );
+                    let reply = HandlerReply {
+                        content: "You are not authorized to invoke the agent in this room."
+                            .to_string(),
+                        title: None,
+                        urgency: Urgency::Normal,
+                    };
+                    return self.route_reply(&msg, &conv, reply, &session_id, &store).await;
+                }
+                // Allow path falls through; the decided role is
+                // available via decision.role() if the agent handler
+                // needs it.  Slice 3 does not yet thread the role into
+                // the HandlerContext (the agent's tool surface enforces
+                // its own per-tool authorization); this is a
+                // straightforward forward-compat hook.
             }
 
             // Invoke path: hand off to the agent handler.  The handler

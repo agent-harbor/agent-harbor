@@ -16,6 +16,7 @@ pub mod auth;
 pub mod auto_snapshot;
 pub mod bot_supervisor;
 pub mod channel_inbound;
+pub mod chat_rbac;
 pub mod config;
 pub mod conversation_export;
 pub mod dependencies;

@@ -860,6 +860,23 @@ impl Server {
             .route("/chat/rooms", get(handlers::chat_rooms::list_rooms))
             .route("/chat/rooms/:id", get(handlers::chat_rooms::get_room))
             .route("/chat/rooms/:id", delete(handlers::chat_rooms::delete_room))
+            // M7 (Telegram-Chat initiative) Slice 3: RBAC role-mapping
+            // table.  Reads and writes are tenant-scoped via
+            // TenantContext; the policy object reads from the same
+            // store on every dispatcher call so mutations take effect
+            // on the next inbound (no bot restart required).
+            .route(
+                "/chat/rbac/mappings",
+                get(handlers::chat_rbac::list_mappings),
+            )
+            .route(
+                "/chat/rbac/mappings",
+                post(handlers::chat_rbac::create_mapping),
+            )
+            .route(
+                "/chat/rbac/mappings/:id",
+                delete(handlers::chat_rbac::delete_mapping),
+            )
             // M7 (Telegram-Chat initiative) Slice 2: agent-facing
             // tools the manager agent invokes when handling a group
             // inbound (message search, user lookup, room-member
@@ -1322,6 +1339,8 @@ async fn start_bot_supervisor_from_state(
         workspace_list: state.chat_workspace_list.clone(),
         picker_state: Some(state.chat_picker_state.clone()),
         attention: state.chat_attention_classifier.clone(),
+        rbac_policy: state.chat_rbac_policy.clone(),
+        roles_lookup: state.chat_roles_lookup.clone(),
     });
 
     // If the AppState carries a per-row API resolver (used by M4
@@ -1501,6 +1520,8 @@ async fn build_default_chat_dispatcher(
             workspace_list: state.chat_workspace_list.clone(),
             picker_state: Some(state.chat_picker_state.clone()),
             attention: state.chat_attention_classifier.clone(),
+            rbac_policy: state.chat_rbac_policy.clone(),
+            roles_lookup: state.chat_roles_lookup.clone(),
         })
     } else {
         dispatcher

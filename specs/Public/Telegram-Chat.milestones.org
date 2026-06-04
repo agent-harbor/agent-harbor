@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 Slice 1 (room schema + ChatRoomBindingStore + room-token JWT + REST handlers under chat_rooms.rs + dispatcher branch on chat type + /connect Flow A) done; Slice 2 (attention model buffer-vs-invoke classifier + agent tool surface + Flow B in-room workspace picker + Telegram entities.mentioned/reply_to_message parsing) done; Slice 3 adds RBAC enforcement.  Production cutover is still one config flip (=platform_bot_token_source= → =File(...)= ; swap =MockTelegramApiClient= for =RealTelegramApiClient= on the platform bot).
+  :next_steps: M7 is complete (all three slices landed: room schema + Flow A in Slice 1, attention model + tool surface + Flow B picker in Slice 2, RBAC policy + role-mapping table + CLI surface in Slice 3).  The Telegram-Chat initiative's next milestone family is Slack-Chat M1-M4 — concrete =ConversationalChannel= implementation against the network-agnostic abstractions M6/M7 landed.  Production cutover for the Telegram path remains one config flip (=platform_bot_token_source= → =File(...)= ; swap =MockTelegramApiClient= for =RealTelegramApiClient= on the platform bot).
   :last_updated: 2026-06-04
-  :current_milestone: M6
-  :executive_summary: M0-M6 done; M7 Slice 1 + Slice 2 done (group-room binding schema, ChatRoomBindingStore, room-token JWT, REST handlers, /connect <token> Flow A, dispatcher chat-type branch, attention classifier with Buffer/Invoke split, channel_messages buffering, Telegram entities.mentioned + reply_to_message surfaced, agent tool surface under /api/v1/chat/tools/*, Flow B in-room workspace picker).  Slice 3 (RBAC) still pending.  Cutover remains one config knob.
+  :current_milestone: M7
+  :executive_summary: M0-M7 done.  M7's three slices landed in sequence: Slice 1 (group-room binding schema, ChatRoomBindingStore, room-token JWT, REST handlers, /connect <token> Flow A, dispatcher chat-type branch), Slice 2 (attention classifier with Buffer/Invoke split, channel_messages buffering on the group path, Telegram entities.mentioned + reply_to_message surfaced, agent tool surface under /api/v1/chat/tools/*, Flow B in-room workspace picker), Slice 3 (ChatRbacStore + ChatRbacPolicy with default-allow / opt-in-deny semantics, /api/v1/chat/rbac/mappings REST surface with reload-without-bot-restart, =ah manager rooms invite/list/show/revoke= CLI).  Cutover remains one config knob.
   :END:
 
 * Introduction
@@ -484,11 +484,12 @@
 
 ** M7: Group rooms + attention model + agent tool surface
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M6
    :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
    :slice_1_status: done (room schema + ChatRoomBindingStore + room-token JWT + REST handlers + /connect Flow A + dispatcher chat-type branch)
    :slice_2_status: done (attention classifier Buffer/Invoke split, channel_messages buffering on the group path, Telegram entities.mentioned + reply_to_message surfaced on InboundMessage, Flow B in-room workspace picker, agent tool surface /api/v1/chat/tools/{search-messages,get-user,list-room-members,recent-history} backed by tenant-scoped ChannelMessageStore + extended TelegramApiClient {get_chat_member, get_chat_administrators, get_chat_members_count})
+   :slice_3_status: done (ChatRbacStore + ChatRbacPolicy + TelegramRolesLookup + dispatcher RBAC gate + /api/v1/chat/rbac/mappings REST surface + ah manager rooms invite/list/show/revoke CLI; the WebUI workspace-settings "Chat rooms" section + AccountMenu four-state badge are out-of-scope frontend deliverables)
    :END:
 
    New surface — the functional content of =External-Conversation-Routing.md=
@@ -522,14 +523,20 @@
       - [X] =chat_get_user(platform_user_id | mention | email)= — returns name, email-where-available, network-role-where-available; populated from the network's user-info API (=getChatMember= / =users.info= / =users.get= / =Graph users/\{id\}= / =GET /users/\{id\}=)
       - [X] =chat_list_room_members(room_id)= — lists current members of the chat room with their AH-binding-status (bound to which workspace? unbound?); used by the agent to know who's in the room and whom it can DM directly
       - [X] =chat_recent_history(room_id, n)= — paginated recent messages from the buffered store; bounded by per-network retention (Slack free-tier 90d is the tightest)
-    - [ ] **Optional RBAC layer** =crates/ah-rest-server/src/chat_rbac.rs=: per-workspace policy object with allow-lists / deny-lists for (a) which AH users can invoke the agent in the room, (b) which workspace operations the agent is allowed to perform on behalf of which users; default policy = "everyone in the room can invoke + the agent acts as the bound workspace's service account"; opt-in stricter policies map per-network roles to AH workspace roles via a tenant-configurable role-mapping table
-    - [ ] WebUI workspace settings: new "Chat rooms" section (per =WebUI-PRD.md= update) — table of bound rooms + "Connect a chat room" modal driving Flow A
-    - [ ] WebUI AccountMenu: four-state badge model (online / pending_connect / not_connected / errored) per =WebUI-PRD.md=
-    - [ ] CLI: wire =ah manager rooms invite/list/show/revoke= to =/chat/rooms*= per =CLI.md=
+    - [X] **Optional RBAC layer** =crates/ah-rest-server/src/chat_rbac.rs=: per-workspace policy object with allow-lists / deny-lists for (a) which AH users can invoke the agent in the room, (b) which workspace operations the agent is allowed to perform on behalf of which users; default policy = "everyone in the room can invoke + the agent acts as the bound workspace's service account"; opt-in stricter policies map per-network roles to AH workspace roles via a tenant-configurable role-mapping table (Slice 3)
+    - [X] CLI: wire =ah manager rooms invite/list/show/revoke= to =/chat/rooms*= per =CLI.md= (Slice 3)
 
 *** Out of scope (tracked elsewhere)
     - The =PersonalAssistant= multi-workspace agent role for private chats (the agent that knows about ALL of a user's workspaces and dispatches sub-prompts to each).  This is its own milestone — sketched in =External-Conversation-Routing.md= §"Personal-assistant agent role" — because it's a different scope of work (LLM tooling, not dispatcher plumbing).
     - Concrete Slack / Discord / Teams / Zulip =ConversationalChannel= implementations.  M7 lands the abstractions and proves them against Telegram; per-network impls are separate downstream milestones with their own research findings already captured in =External-Conversation-Routing.md=.
+    - WebUI workspace settings "Chat rooms" section + AccountMenu
+      four-state badge (frontend deliverables).  The REST surface
+      these UI components consume — =/api/v1/chat/rooms[*]=,
+      =/api/v1/chat/room-tokens=, =/api/v1/chat/bindings= (M6 carried
+      presence-state via the bindings list) — is shipped and
+      verified by M7's REST tests.  The WebUI itself lives in the
+      (future) ah-webui workspace and ships as part of that
+      initiative.
 
 *** Verification
     - test_name: room_token_flow_a_round_trip
@@ -563,11 +570,11 @@
     - test_name: rbac_default_policy_allows_room_members
       file: crates/ah-rest-server/tests/chat_rbac.rs
       description: Default policy: any platform-side member of a bound room can invoke the agent; the agent executes as the workspace's service account; opt-in policy adds an allow-list and unlisted invokers get a polite "not authorized" reply (not silent ignore — auditable)
-      status: pending
+      status: passed
     - test_name: rbac_role_mapping_table
       file: crates/ah-rest-server/tests/chat_rbac.rs
       description: Tenant configures a role-mapping (Telegram chat-admin → AH workspace-admin); a chat-admin in the room can invoke admin-only commands; a regular member is denied; mapping is reloadable without bot restart
-      status: pending
+      status: passed
 
 * Production Cutover Runbook
 

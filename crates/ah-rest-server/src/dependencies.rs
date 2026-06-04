@@ -232,6 +232,15 @@ impl DefaultServerDependencies {
         let platform_telegram_client = build_platform_telegram_client(&config)?;
         let chat_bindings = Arc::new(ah_bot_manager::ChatBindingStore::new(db.clone()));
         let chat_room_bindings = Arc::new(ah_bot_manager::ChatRoomBindingStore::new(db.clone()));
+        let chat_rbac_store = Arc::new(ah_bot_manager::ChatRbacStore::new(db.clone()));
+        let chat_rbac_policy = Some(Arc::new(crate::chat_rbac::ChatRbacPolicy::new(
+            (*chat_rbac_store).clone(),
+        )));
+        let chat_roles_lookup: Option<Arc<dyn crate::chat_rbac::PlatformRolesLookup>> =
+            platform_telegram_client.as_ref().map(|api| {
+                Arc::new(crate::chat_rbac::TelegramRolesLookup::new(api.clone()))
+                    as Arc<dyn crate::chat_rbac::PlatformRolesLookup>
+            });
         let start_token_signer = Arc::new(
             ah_bot_manager::StartTokenSigner::generate()
                 .map_err(|e| anyhow::anyhow!("failed to generate StartTokenSigner key: {e}"))?,
@@ -277,6 +286,9 @@ impl DefaultServerDependencies {
             chat_workspace_list: None,
             chat_picker_state: crate::channel_inbound::PickerState::new(),
             chat_attention_classifier: None,
+            chat_rbac_policy,
+            chat_rbac_store,
+            chat_roles_lookup,
             start_token_signer,
             start_token_seen,
             webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
@@ -554,6 +566,24 @@ pub fn build_default_chat_room_binding_store(
     db: Arc<Database>,
 ) -> Arc<ah_bot_manager::ChatRoomBindingStore> {
     Arc::new(ah_bot_manager::ChatRoomBindingStore::new(db))
+}
+
+/// M7 Slice 3 test helper — construct a fresh
+/// [`ah_bot_manager::ChatRbacStore`] backed by `db`.  Tests use this to
+/// populate the new `chat_rbac_store` field on `AppState` when they
+/// construct one directly rather than going through
+/// [`DefaultServerDependencies`].
+pub fn build_default_chat_rbac_store(db: Arc<Database>) -> Arc<ah_bot_manager::ChatRbacStore> {
+    Arc::new(ah_bot_manager::ChatRbacStore::new(db))
+}
+
+/// M7 Slice 3 test helper — construct a fresh
+/// [`crate::chat_rbac::ChatRbacPolicy`] backed by `db`.  Pairs with
+/// [`build_default_chat_rbac_store`] when callers need both.
+pub fn build_default_chat_rbac_policy(db: Arc<Database>) -> Arc<crate::chat_rbac::ChatRbacPolicy> {
+    Arc::new(crate::chat_rbac::ChatRbacPolicy::new(
+        ah_bot_manager::ChatRbacStore::new(db),
+    ))
 }
 
 /// Resolve the shared platform-bot Telegram API client at server startup.

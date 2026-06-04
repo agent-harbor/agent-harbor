@@ -124,6 +124,13 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         chat_workspace_list: None,
         chat_picker_state: ah_rest_server::channel_inbound::PickerState::new(),
         chat_attention_classifier: None,
+        chat_rbac_policy: Some(
+            ah_rest_server::dependencies::build_default_chat_rbac_policy(Arc::clone(&db)),
+        ),
+        chat_rbac_store: ah_rest_server::dependencies::build_default_chat_rbac_store(Arc::clone(
+            &db,
+        )),
+        chat_roles_lookup: None,
 
         start_token_signer: m2_state_for_test.2.clone(),
 
