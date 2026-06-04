@@ -8,9 +8,18 @@ use crate::types::*;
 use ah_domain_types::AgentChoice;
 use validator::Validate;
 
-/// Validate a create task request
+/// Validate a create task request.
+///
+/// In addition to the structural `validator` checks, this also validates
+/// the optional `taskExecutor` bundle (engine/mode/iterativePlanning
+/// invariants). A failed task-executor validation maps to a
+/// `ApiContractError::Validation` so the REST layer can return HTTP
+/// 400 with a problem-details body.
 pub fn validate_create_task_request(request: &CreateTaskRequest) -> Result<(), ApiContractError> {
     request.validate()?;
+    if let Some(ref executor) = request.task_executor {
+        validate_task_executor(executor)?;
+    }
     Ok(())
 }
 
@@ -93,12 +102,11 @@ pub fn validate_idempotency_key(key: &IdempotencyKey) -> Result<(), ApiContractE
 pub fn validate_task_executor(
     executor: &TaskExecutorRequest,
 ) -> Result<Vec<String>, ApiContractError> {
-    executor.validate().map_err(|_msg| {
+    executor.validate().map_err(|msg| {
         let mut errors = validator::ValidationErrors::new();
-        errors.add(
-            "taskExecutor",
-            validator::ValidationError::new("invalid_task_executor"),
-        );
+        let mut err = validator::ValidationError::new("invalid_task_executor");
+        err.message = Some(msg.into());
+        errors.add("taskExecutor", err);
         ApiContractError::Validation(errors)
     })
 }
@@ -446,6 +454,8 @@ mod tests {
         let executor = TaskExecutorRequest {
             engine: TaskExecutorEngineConfig::Native,
             nodejs_interpreter: Some(NodejsInterpreterConfig::Electron),
+            mode: None,
+            iterative_planning: None,
         };
         let result = validate_task_executor(&executor);
         assert!(result.is_ok());
@@ -460,6 +470,8 @@ mod tests {
         let executor = TaskExecutorRequest {
             engine: TaskExecutorEngineConfig::AgentHarbor,
             nodejs_interpreter: Some(NodejsInterpreterConfig::Path("".to_string())),
+            mode: None,
+            iterative_planning: None,
         };
         let result = validate_task_executor(&executor);
         assert!(result.is_err());
@@ -559,6 +571,8 @@ mod tests {
             nodejs_interpreter: Some(NodejsInterpreterConfig::Path(
                 "/opt/node/bin/node".to_string(),
             )),
+            mode: None,
+            iterative_planning: None,
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -746,5 +760,325 @@ mod tests {
             NodejsInterpreterConfig::from_str("/usr/bin/node").unwrap(),
             path
         );
+    }
+
+    // =============================================================================
+    // IP-M5 — Iterative-planning property bundle tests
+    // =============================================================================
+
+    /// Build a baseline well-formed `CreateTaskRequest` for IP-M5 tests.
+    /// Callers mutate the returned value to exercise specific scenarios.
+    fn baseline_create_task_request() -> CreateTaskRequest {
+        CreateTaskRequest {
+            tenant_id: Some("acme".to_string()),
+            project_id: Some("storefront".to_string()),
+            prompt: "Plan the per-tenant sharding work".to_string(),
+            repo: RepoConfig {
+                mode: RepoMode::Git,
+                url: Some("https://github.com/acme/storefront.git".parse().unwrap()),
+                branch: Some("main".to_string()),
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Devcontainer,
+                devcontainer_path: Some(".devcontainer/devcontainer.json".to_string()),
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
+            sandbox: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: Default::default(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: OutputConfig::default(),
+            task_executor: None,
+            labels: Default::default(),
+            webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        }
+    }
+
+    fn well_formed_iterative_planning() -> IterativePlanningOptions {
+        let mut sub_agent_prompts = std::collections::HashMap::new();
+        sub_agent_prompts.insert(
+            "discovery".to_string(),
+            "ah-lib/workflows/iterative-planning/discovery.md".to_string(),
+        );
+        sub_agent_prompts.insert(
+            "structuralReview".to_string(),
+            "ah-lib/workflows/iterative-planning/structural-review.md".to_string(),
+        );
+        sub_agent_prompts.insert(
+            "technicalReview".to_string(),
+            "ah-lib/workflows/iterative-planning/technical-review.md".to_string(),
+        );
+        IterativePlanningOptions {
+            output_path: "specs/Public/Per-Tenant-Sharding.milestones.org".to_string(),
+            iteration: IterationMode::String("auto".to_string()),
+            max_iterations: Some(5),
+            no_final_review: Some(false),
+            outer_agent_prompt: "ah-lib/workflows/iterative-planning/outer-agent.md".to_string(),
+            sub_agent_prompts,
+            related_specs: vec!["specs/Public/Long-Horizon-Task-Execution.md".to_string()],
+        }
+    }
+
+    /// IP-M5: A well-formed request with `mode = "iterative-planning"` +
+    /// `iterativePlanning` passes validation.
+    #[test]
+    fn test_rest_iterative_planning_payload_validates() {
+        let mut request = baseline_create_task_request();
+        request.task_executor = Some(TaskExecutorRequest {
+            engine: TaskExecutorEngineConfig::AgentHarbor,
+            nodejs_interpreter: Some(NodejsInterpreterConfig::Auto),
+            mode: Some("iterative-planning".to_string()),
+            iterative_planning: Some(well_formed_iterative_planning()),
+        });
+
+        let result = validate_create_task_request(&request);
+        assert!(
+            result.is_ok(),
+            "expected well-formed iterative-planning request to validate, got {:?}",
+            result
+        );
+
+        // Roundtrip the camelCase JSON shape documented in the spec.
+        let json = serde_json::to_string(&request).expect("serialize");
+        assert!(
+            json.contains("\"iterativePlanning\""),
+            "JSON must use camelCase field name iterativePlanning; got {json}"
+        );
+        assert!(
+            json.contains("\"mode\":\"iterative-planning\""),
+            "JSON must include the mode discriminator; got {json}"
+        );
+        let deserialized: CreateTaskRequest = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(request, deserialized);
+    }
+
+    /// IP-M5: `mode = "iterative-planning"` without `iterativePlanning`
+    /// returns HTTP 400 with a clear error.
+    #[test]
+    fn test_rest_iterative_planning_missing_bundle_rejected() {
+        let mut request = baseline_create_task_request();
+        request.task_executor = Some(TaskExecutorRequest {
+            engine: TaskExecutorEngineConfig::AgentHarbor,
+            nodejs_interpreter: None,
+            mode: Some("iterative-planning".to_string()),
+            iterative_planning: None,
+        });
+
+        let err = validate_create_task_request(&request)
+            .expect_err("missing iterativePlanning bundle must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("iterativePlanning"),
+            "error message must mention iterativePlanning bundle; got: {message}"
+        );
+    }
+
+    /// IP-M5: `iterativePlanning.iteration = "0"` returns 400.
+    #[test]
+    fn test_rest_iteration_zero_rejected() {
+        // String "0" is rejected.
+        let mut request = baseline_create_task_request();
+        let mut bundle = well_formed_iterative_planning();
+        bundle.iteration = IterationMode::String("0".to_string());
+        request.task_executor = Some(TaskExecutorRequest {
+            engine: TaskExecutorEngineConfig::AgentHarbor,
+            nodejs_interpreter: None,
+            mode: Some("iterative-planning".to_string()),
+            iterative_planning: Some(bundle),
+        });
+        let err =
+            validate_create_task_request(&request).expect_err("iteration = \"0\" must be rejected");
+        assert!(
+            err.to_string().contains("iteration"),
+            "error must mention iteration; got: {err}"
+        );
+
+        // Literal integer 0 is also rejected.
+        let mut request = baseline_create_task_request();
+        let mut bundle = well_formed_iterative_planning();
+        bundle.iteration = IterationMode::Count(0);
+        request.task_executor = Some(TaskExecutorRequest {
+            engine: TaskExecutorEngineConfig::AgentHarbor,
+            nodejs_interpreter: None,
+            mode: Some("iterative-planning".to_string()),
+            iterative_planning: Some(bundle),
+        });
+        let err =
+            validate_create_task_request(&request).expect_err("iteration = 0 must be rejected");
+        assert!(
+            err.to_string().contains("iteration"),
+            "error must mention iteration; got: {err}"
+        );
+    }
+
+    /// IP-M5: Pre-existing `taskExecutor.engine = "agent-harbor"` requests
+    /// without the new fields validate identically to before the milestone.
+    #[test]
+    fn test_rest_existing_requests_unchanged() {
+        // Case 1: no taskExecutor at all (the most common pre-existing shape).
+        let request = baseline_create_task_request();
+        assert!(validate_create_task_request(&request).is_ok());
+
+        // Case 2: taskExecutor with engine = agent-harbor but no mode and no bundle.
+        let mut request = baseline_create_task_request();
+        request.task_executor = Some(TaskExecutorRequest::agent_harbor());
+        assert!(
+            validate_create_task_request(&request).is_ok(),
+            "pre-existing agent-harbor requests without mode must still validate"
+        );
+
+        // Case 3: agent-harbor with the Electron interpreter, no mode/bundle.
+        let mut request = baseline_create_task_request();
+        request.task_executor = Some(TaskExecutorRequest::agent_harbor_with_electron());
+        assert!(validate_create_task_request(&request).is_ok());
+
+        // Case 4: explicit JSON that pre-dates IP-M5 — no mode, no iterativePlanning.
+        let json = r#"{
+            "prompt": "Fix the bug",
+            "repo": {
+                "mode": "git",
+                "url": "https://github.com/acme/storefront.git",
+                "branch": "main"
+            },
+            "runtime": {
+                "type": "local"
+            },
+            "agents": [{
+                "agent": {
+                    "software": "Claude",
+                    "version": "latest"
+                },
+                "model": "sonnet",
+                "count": 1,
+                "settings": {}
+            }],
+            "output": {
+                "format": "text",
+                "flavor": "native",
+                "nonInteractive": false
+            },
+            "taskExecutor": {
+                "engine": "agent-harbor",
+                "nodejsInterpreter": "auto"
+            }
+        }"#;
+        let request: CreateTaskRequest = serde_json::from_str(json).expect("parse");
+        assert!(
+            validate_create_task_request(&request).is_ok(),
+            "pre-IP-M5 agent-harbor JSON requests must still validate"
+        );
+        let executor = request.task_executor.expect("executor present");
+        assert!(executor.mode.is_none());
+        assert!(executor.iterative_planning.is_none());
+    }
+
+    /// IP-M5: setting `mode` with any engine other than `agent-harbor`
+    /// is rejected with a validation error.
+    #[test]
+    fn test_rest_mode_requires_agent_harbor_engine() {
+        let mut request = baseline_create_task_request();
+        request.task_executor = Some(TaskExecutorRequest {
+            engine: TaskExecutorEngineConfig::Native,
+            nodejs_interpreter: None,
+            mode: Some("iterative-planning".to_string()),
+            iterative_planning: Some(well_formed_iterative_planning()),
+        });
+
+        let err = validate_create_task_request(&request)
+            .expect_err("mode with engine != agent-harbor must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("agent-harbor"),
+            "error must mention engine constraint; got: {message}"
+        );
+    }
+
+    /// IP-M5: an unknown `mode` value is rejected.
+    #[test]
+    fn test_rest_unknown_mode_rejected() {
+        let mut request = baseline_create_task_request();
+        request.task_executor = Some(TaskExecutorRequest {
+            engine: TaskExecutorEngineConfig::AgentHarbor,
+            nodejs_interpreter: None,
+            mode: Some("not-a-real-mode".to_string()),
+            iterative_planning: None,
+        });
+        assert!(validate_create_task_request(&request).is_err());
+    }
+
+    /// IP-M5: well-formed integer iteration counts (e.g. `1`, `5`) are accepted.
+    #[test]
+    fn test_rest_iteration_positive_integer_accepted() {
+        for count in [1u32, 3, 5, 10] {
+            let mut request = baseline_create_task_request();
+            let mut bundle = well_formed_iterative_planning();
+            bundle.iteration = IterationMode::Count(count);
+            request.task_executor = Some(TaskExecutorRequest {
+                engine: TaskExecutorEngineConfig::AgentHarbor,
+                nodejs_interpreter: None,
+                mode: Some("iterative-planning".to_string()),
+                iterative_planning: Some(bundle),
+            });
+            assert!(
+                validate_create_task_request(&request).is_ok(),
+                "iteration = {count} should validate"
+            );
+        }
+
+        // Numeric strings are also accepted.
+        for s in ["1", "3", "auto", "AUTO", "Auto"] {
+            let mut request = baseline_create_task_request();
+            let mut bundle = well_formed_iterative_planning();
+            bundle.iteration = IterationMode::String(s.to_string());
+            request.task_executor = Some(TaskExecutorRequest {
+                engine: TaskExecutorEngineConfig::AgentHarbor,
+                nodejs_interpreter: None,
+                mode: Some("iterative-planning".to_string()),
+                iterative_planning: Some(bundle),
+            });
+            assert!(
+                validate_create_task_request(&request).is_ok(),
+                "iteration = {s:?} should validate"
+            );
+        }
+    }
+
+    /// IP-M5: the `iteration` field deserializes from both bare integers
+    /// and strings, matching the JSON shape in the spec.
+    #[test]
+    fn test_iteration_mode_deserialization() {
+        let auto: IterationMode = serde_json::from_str("\"auto\"").unwrap();
+        assert_eq!(auto, IterationMode::String("auto".to_string()));
+        assert!(auto.is_auto());
+
+        let five: IterationMode = serde_json::from_str("5").unwrap();
+        assert_eq!(five, IterationMode::Count(5));
+        assert_eq!(five.as_count(), Some(5));
+
+        let five_string: IterationMode = serde_json::from_str("\"5\"").unwrap();
+        assert_eq!(five_string, IterationMode::String("5".to_string()));
+        assert_eq!(five_string.as_count(), Some(5));
     }
 }

@@ -2789,6 +2789,144 @@ impl std::str::FromStr for NodejsInterpreterConfig {
     }
 }
 
+/// Iteration mode for the iterative-planning execution flavour.
+///
+/// Mirrors the `--iteration` flag documented in
+/// `specs/Public/Iterative-Planning.md`:
+///
+/// - `"auto"` — loop until both reviewers report clean (with a safety cap)
+/// - A positive integer `N >= 1` — exactly `N` review-and-fix cycles
+///   followed by one final review-only pass; `N = 1` means draft only
+///
+/// The literal integer `0` and the string `"0"` are rejected by the
+/// contract validator (see `IterativePlanningOptions::validate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum IterationMode {
+    /// A positive integer iteration count (`>= 1`). The value `0` is
+    /// rejected at validation time.
+    Count(u32),
+    /// A string-encoded mode: either `"auto"` or a positive integer.
+    /// Strings of the form `"0"` are rejected at validation time.
+    String(String),
+}
+
+impl IterationMode {
+    /// Returns true if this value represents the `"auto"` mode.
+    pub fn is_auto(&self) -> bool {
+        matches!(self, IterationMode::String(s) if s.eq_ignore_ascii_case("auto"))
+    }
+
+    /// Returns the iteration count if this value represents a positive
+    /// integer (either as a `Count(n)` or as a numeric string).
+    pub fn as_count(&self) -> Option<u32> {
+        match self {
+            IterationMode::Count(n) => Some(*n),
+            IterationMode::String(s) => s.parse::<u32>().ok(),
+        }
+    }
+}
+
+/// Property bundle describing an iterative-planning run.
+///
+/// This is the contract surfaced to the backend when
+/// `taskExecutor.mode = "iterative-planning"`. The full user-facing
+/// schema is documented in `specs/Public/Iterative-Planning.md` under
+/// "Properties surfaced to the backend".
+///
+/// ## Example JSON
+/// ```json
+/// {
+///   "outputPath": "specs/Public/Per-Tenant-Sharding.milestones.org",
+///   "iteration": "auto",
+///   "maxIterations": 5,
+///   "noFinalReview": false,
+///   "outerAgentPrompt": "ah-lib/workflows/iterative-planning/outer-agent.md",
+///   "subAgentPrompts": {
+///     "discovery": "ah-lib/workflows/iterative-planning/discovery.md",
+///     "structuralReview": "ah-lib/workflows/iterative-planning/structural-review.md",
+///     "technicalReview": "ah-lib/workflows/iterative-planning/technical-review.md"
+///   },
+///   "relatedSpecs": [
+///     "specs/Public/Long-Horizon-Task-Execution.md"
+///   ]
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct IterativePlanningOptions {
+    /// Resolved milestone-file output path (workspace-relative).
+    pub output_path: String,
+    /// Iteration mode: string `"auto"` or a positive integer `>= 1`.
+    pub iteration: IterationMode,
+    /// Safety cap for `auto` mode. Ignored in fixed-count modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<u32>,
+    /// When true, suppress the final review-only pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_final_review: Option<bool>,
+    /// Path to the outer-agent prompt template
+    /// (`ah-lib/workflows/iterative-planning/outer-agent.md`).
+    pub outer_agent_prompt: String,
+    /// Map of sub-agent role (`discovery`, `structuralReview`,
+    /// `technicalReview`, ...) to prompt-template path.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub sub_agent_prompts: HashMap<String, String>,
+    /// Workspace-relative paths to specs that should be surfaced to the
+    /// outer agent as related reading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_specs: Vec<String>,
+}
+
+impl IterativePlanningOptions {
+    /// Validate the bundle's invariants.
+    ///
+    /// Returns `Err(message)` if any field is malformed. The caller is
+    /// expected to surface this as an HTTP 400 problem-details response.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.output_path.trim().is_empty() {
+            return Err("iterativePlanning.outputPath must be a non-empty path".to_string());
+        }
+        if self.outer_agent_prompt.trim().is_empty() {
+            return Err("iterativePlanning.outerAgentPrompt must be a non-empty path".to_string());
+        }
+        match &self.iteration {
+            IterationMode::Count(0) => {
+                return Err(
+                    "iterativePlanning.iteration must be a positive integer (>= 1) or the string \"auto\"; got 0"
+                        .to_string(),
+                );
+            }
+            IterationMode::Count(_) => {}
+            IterationMode::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.eq_ignore_ascii_case("auto") {
+                    // ok
+                } else {
+                    match trimmed.parse::<u32>() {
+                        Ok(0) => {
+                            return Err(
+                                "iterativePlanning.iteration must be a positive integer (>= 1) or the string \"auto\"; got \"0\""
+                                    .to_string(),
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            return Err(format!(
+                                "iterativePlanning.iteration must be a positive integer (>= 1) or the string \"auto\"; got {:?}",
+                                s
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Task executor configuration for API requests.
 ///
 /// Combines the executor engine selection with Node.js interpreter settings.
@@ -2808,6 +2946,15 @@ impl std::str::FromStr for NodejsInterpreterConfig {
 ///   }
 /// }
 /// ```
+///
+/// ## Iterative-planning mode
+/// When `engine = "agent-harbor"`, the optional `mode` field selects
+/// between loop-driver execution flavours. The value
+/// `"iterative-planning"` activates the iterative discovery → draft →
+/// review → fix workflow and requires an accompanying
+/// `iterativePlanning` property bundle. The schema for the bundle is
+/// documented in `specs/Public/Iterative-Planning.md` under
+/// "Properties surfaced to the backend".
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -2818,6 +2965,20 @@ pub struct TaskExecutorRequest {
     /// Node.js interpreter for agent-harbor executor: "auto", "electron", or a path
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nodejs_interpreter: Option<NodejsInterpreterConfig>,
+    /// Loop-driver execution flavour. Valid only when
+    /// `engine = "agent-harbor"`. Currently the only recognised value
+    /// is `"iterative-planning"`, which requires a matching
+    /// `iterativePlanning` property bundle on this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Property bundle for the iterative-planning execution mode.
+    ///
+    /// Required when `mode = "iterative-planning"`. Ignored otherwise.
+    /// The full schema lives in
+    /// `specs/Public/Iterative-Planning.md` under "Properties
+    /// surfaced to the backend".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterative_planning: Option<IterativePlanningOptions>,
 }
 
 impl TaskExecutorRequest {
@@ -2826,6 +2987,8 @@ impl TaskExecutorRequest {
         Self {
             engine: TaskExecutorEngineConfig::Native,
             nodejs_interpreter: None,
+            mode: None,
+            iterative_planning: None,
         }
     }
 
@@ -2834,6 +2997,8 @@ impl TaskExecutorRequest {
         Self {
             engine: TaskExecutorEngineConfig::AgentHarbor,
             nodejs_interpreter: Some(NodejsInterpreterConfig::Auto),
+            mode: None,
+            iterative_planning: None,
         }
     }
 
@@ -2842,6 +3007,8 @@ impl TaskExecutorRequest {
         Self {
             engine: TaskExecutorEngineConfig::AgentHarbor,
             nodejs_interpreter: Some(NodejsInterpreterConfig::Electron),
+            mode: None,
+            iterative_planning: None,
         }
     }
 
@@ -2850,6 +3017,8 @@ impl TaskExecutorRequest {
         Self {
             engine: TaskExecutorEngineConfig::ManagerHarness,
             nodejs_interpreter: Some(NodejsInterpreterConfig::Auto),
+            mode: None,
+            iterative_planning: None,
         }
     }
 
@@ -2878,6 +3047,38 @@ impl TaskExecutorRequest {
             if path.trim().is_empty() {
                 return Err("Node.js interpreter path cannot be empty".to_string());
             }
+        }
+
+        // The `mode` field is only valid when engine is `agent-harbor`.
+        if let Some(mode) = self.mode.as_deref() {
+            if self.engine != TaskExecutorEngineConfig::AgentHarbor {
+                return Err(format!(
+                    "taskExecutor.mode = {:?} is only valid when engine = \"agent-harbor\"; got engine = \"{}\"",
+                    mode, self.engine
+                ));
+            }
+            match mode {
+                "iterative-planning" => {
+                    let Some(options) = self.iterative_planning.as_ref() else {
+                        return Err(
+                            "taskExecutor.mode = \"iterative-planning\" requires a taskExecutor.iterativePlanning property bundle"
+                                .to_string(),
+                        );
+                    };
+                    options.validate()?;
+                }
+                other => {
+                    return Err(format!(
+                        "Unknown taskExecutor.mode {:?}; expected \"iterative-planning\"",
+                        other
+                    ));
+                }
+            }
+        } else if self.iterative_planning.is_some() {
+            warnings.push(
+                "The 'iterativePlanning' bundle is ignored when 'taskExecutor.mode' is not set to \"iterative-planning\"."
+                    .to_string(),
+            );
         }
 
         Ok(warnings)

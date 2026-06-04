@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M5 (REST iterativePlanning bundle) on the iterative-planning branch.
+  :next_steps: Open IP-M6 (Loop-Driver iterative-planning mode dispatcher) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M5
+  :current_milestone: IP-M6
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -370,7 +370,7 @@
 
 ** IP-M5: REST API =iterativePlanning= property bundle
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M0
    :END:
 
@@ -386,23 +386,23 @@
    execution path.
 
 *** Deliverables
-    - [ ] OpenAPI / type-definition update in
+    - [X] OpenAPI / type-definition update in
       =crates/ah-rest-api-contract= for =IterativePlanningOptions=
       and the new =taskExecutor.mode= field (per the IP-M0
       decision: =mode= is a new top-level string field on
       =taskExecutor=, valid only when =engine = "agent-harbor"=)
-    - [ ] Validation: =mode = "iterative-planning"= requires
+    - [X] Validation: =mode = "iterative-planning"= requires
       =iterativePlanning= present and well-formed; reject with
       400 otherwise. =mode= present with any
       =engine != "agent-harbor"= is also rejected with 400.
-    - [ ] =iteration= field accepts string =auto= or a
+    - [X] =iteration= field accepts string =auto= or a
       positive integer ≥1; the literal integer =0= and the
       string ="0"= are both rejected with 400
-    - [ ] Spec update: append a subsection to the
+    - [X] Spec update: append a subsection to the
       =taskExecutor= documentation in
       =specs/Public/REST-Service/API.md= describing the new
       mode
-    - [ ] Backwards compatibility: existing
+    - [X] Backwards compatibility: existing
       =taskExecutor.engine = "agent-harbor"= requests without
       =mode= or =iterativePlanning= behave as before
 
@@ -410,21 +410,21 @@
     - test_name: test_rest_iterative_planning_payload_validates
       description: A well-formed request with =mode = "iterative-
         planning"= + =iterativePlanning= passes validation
-      status: pending
+      status: passed
     - test_name: test_rest_iterative_planning_missing_bundle_rejected
       description: =mode = "iterative-planning"= without
         =iterativePlanning= returns 400 with a clear error
-      status: pending
+      status: passed
     - test_name: test_rest_iteration_zero_rejected
       description: =iterativePlanning.iteration = "0"= returns
         400
-      status: pending
+      status: passed
     - test_name: test_rest_existing_requests_unchanged
       description: Pre-existing =taskExecutor.engine = "agent-
         harbor"= requests without the new fields produce
         identical task creation behaviour to before this
         milestone
-      status: pending
+      status: passed
 
 ** IP-M6: Loop-Driver iterative-planning mode dispatcher
    :PROPERTIES:

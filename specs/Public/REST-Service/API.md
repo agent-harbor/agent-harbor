@@ -364,7 +364,44 @@ Notes:
     - `"auto"` (default): Try Electron first, fall back to system `node`
     - `"electron"`: Use bundled Electron binary
     - Path string: Use specific Node.js binary
-  - `mode` (optional, valid only when `engine = "agent-harbor"`): Selects between loop-driver execution flavours. The iterative-planning campaign (see [`../Iterative-Planning.milestones.org`](../Iterative-Planning.milestones.org) and the user-facing spec [`../Iterative-Planning.md`](../Iterative-Planning.md)) adds the value `"iterative-planning"`. When set, the request must also carry a `taskExecutor.iterativePlanning` property bundle describing the output path, iteration mode, and prompt-template paths; the full schema for that bundle lands in IP-M5 and is documented inline in [`../Iterative-Planning.md`](../Iterative-Planning.md) under "Properties surfaced to the backend". Setting `mode` with any other `engine` value is rejected with HTTP 400. Existing requests that omit `mode` continue to behave as before.
+  - `mode` (optional, valid only when `engine = "agent-harbor"`): Selects between loop-driver execution flavours. The iterative-planning campaign (see [`../Iterative-Planning.milestones.org`](../Iterative-Planning.milestones.org) and the user-facing spec [`../Iterative-Planning.md`](../Iterative-Planning.md)) adds the value `"iterative-planning"`. When set, the request must also carry a `taskExecutor.iterativePlanning` property bundle describing the output path, iteration mode, and prompt-template paths; the full schema for that bundle is documented inline in [`../Iterative-Planning.md`](../Iterative-Planning.md) under "Properties surfaced to the backend". Setting `mode` with any other `engine` value is rejected with HTTP 400. Existing requests that omit `mode` continue to behave as before.
+
+  ##### `mode = "iterative-planning"` and the `iterativePlanning` bundle
+
+  When `taskExecutor.mode = "iterative-planning"` the request MUST also carry a `taskExecutor.iterativePlanning` object. The REST server validates the bundle at task-creation time and rejects malformed payloads with HTTP 400 (RFC 7807 problem-details body).
+
+  ```json
+  "taskExecutor": {
+    "engine": "agent-harbor",
+    "mode": "iterative-planning",
+    "iterativePlanning": {
+      "outputPath": "specs/Public/Per-Tenant-Sharding.milestones.org",
+      "iteration": "auto",
+      "maxIterations": 5,
+      "noFinalReview": false,
+      "outerAgentPrompt": "ah-lib/workflows/iterative-planning/outer-agent.md",
+      "subAgentPrompts": {
+        "discovery": "ah-lib/workflows/iterative-planning/discovery.md",
+        "structuralReview": "ah-lib/workflows/iterative-planning/structural-review.md",
+        "technicalReview": "ah-lib/workflows/iterative-planning/technical-review.md"
+      },
+      "relatedSpecs": [
+        "specs/Public/Long-Horizon-Task-Execution.md"
+      ]
+    }
+  }
+  ```
+
+  Field summary (the canonical schema lives in [`../Iterative-Planning.md`](../Iterative-Planning.md) under "Properties surfaced to the backend"):
+  - `outputPath` (required, string): Workspace-relative path the resulting milestone file should be written to.
+  - `iteration` (required, string `"auto"` or positive integer `>= 1`): Iteration policy. `"1"` (draft only) and `"auto"` (loop with safety cap) are common; literal integer `0` and the string `"0"` are rejected with HTTP 400.
+  - `maxIterations` (optional, integer): Safety cap for `"auto"` mode.
+  - `noFinalReview` (optional, boolean): When true, skip the final review-only pass.
+  - `outerAgentPrompt` (required, string): Workspace-relative path to the outer-agent prompt template.
+  - `subAgentPrompts` (optional, object): Map of sub-agent role (`discovery`, `structuralReview`, `technicalReview`, ...) to the matching prompt-template path.
+  - `relatedSpecs` (optional, array of strings): Workspace-relative paths to specs the outer agent should surface as related reading.
+
+  Backwards compatibility: requests with `engine = "agent-harbor"` that omit both `mode` and `iterativePlanning` continue to dispatch to the default loop-driver flow exactly as before this milestone landed.
 
 Response `201 Created`:
 
