@@ -165,6 +165,16 @@ impl TelegramChannel {
     /// `"unknown"` when absent) to preserve M0/M1 compatibility.  The
     /// stable Telegram-side user id used by M2's binding lookup is
     /// surfaced via [`telegram_user_id_for_update`] below.
+    ///
+    /// M7 Slice 2 additionally surfaces:
+    /// - [`InboundMessage::mentions`]: a mix of `@username` strings (from
+    ///   `entities.type = "mention"`) and stringified numeric user ids
+    ///   (from `entities.type = "text_mention"` where the entity carries
+    ///   a resolved `user`).  The dispatcher's attention classifier
+    ///   matches both forms so callers do not need to resolve
+    ///   `@username` → numeric id up-front.
+    /// - [`InboundMessage::reply_to`]: when the message is a direct
+    ///   reply, the original sender's platform_user_id + message_id.
     pub fn update_to_inbound(update: &Update) -> Option<InboundMessage> {
         let msg = update.message.as_ref()?;
         let text = msg.text.as_deref()?.to_string();
@@ -192,6 +202,52 @@ impl TelegramChannel {
             "channel" => Some(crate::communication::ChatKind::Channel),
             _ => None,
         });
+
+        // M7 Slice 2: extract entity-level mentions.
+        //
+        // `mention` entities carry the `@username` slice from the text;
+        // `text_mention` entities carry a resolved `user` payload.  We
+        // surface both forms in `InboundMessage::mentions` so the
+        // attention classifier (which knows both the bot's
+        // platform_user_id and its `@handle`) can match either way.
+        let mut mentions: Vec<String> = Vec::new();
+        for ent in &msg.entities {
+            match ent.kind.as_str() {
+                "mention" => {
+                    // The `@username` substring lives in the text at
+                    // `[offset, offset+length)` measured in UTF-16 code
+                    // units (per the Bot API).  For tests + simple
+                    // ASCII handles, byte-indexing the UTF-8 string
+                    // produces the same slice.  We do a best-effort
+                    // UTF-16-aware slice and fall back to a regex-style
+                    // scan if needed.
+                    if let Some(slice) =
+                        utf16_substring(&text, ent.offset as usize, ent.length as usize)
+                    {
+                        let trimmed = slice.trim();
+                        if !trimmed.is_empty() {
+                            mentions.push(trimmed.to_string());
+                        }
+                    }
+                }
+                "text_mention" => {
+                    if let Some(u) = ent.user.as_ref() {
+                        mentions.push(u.id.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // M7 Slice 2: extract reply-to metadata.
+        let reply_to = msg.reply_to_message.as_ref().and_then(|rep| {
+            let from_id = rep.from.as_ref().map(|u| u.id.to_string())?;
+            Some(crate::communication::MessageReplyContext {
+                platform_user_id: from_id,
+                message_id: rep.message_id.to_string(),
+            })
+        });
+
         Some(InboundMessage {
             content: text,
             sender: username,
@@ -205,6 +261,8 @@ impl TelegramChannel {
                 chat_kind,
             }),
             timestamp: date,
+            mentions,
+            reply_to,
         })
     }
 
@@ -349,6 +407,21 @@ impl CommunicationChannel for TelegramChannel {
         *self.inbound_rx.lock().unwrap() = Some(rx);
         *handle_slot = Some(handle);
     }
+}
+
+/// Extract a substring of `s` whose offset+length are expressed in
+/// UTF-16 code units (the unit the Telegram Bot API uses for `entities`).
+///
+/// Returns `None` if the offset / length fall outside the string or
+/// land mid-surrogate.  For ASCII-only handles (the common case for
+/// `@username` mentions) this is equivalent to byte slicing.
+fn utf16_substring(s: &str, offset_u16: usize, length_u16: usize) -> Option<String> {
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    if offset_u16 + length_u16 > utf16.len() {
+        return None;
+    }
+    let slice = &utf16[offset_u16..offset_u16 + length_u16];
+    String::from_utf16(slice).ok()
 }
 
 #[cfg(test)]
@@ -626,6 +699,110 @@ mod tests {
         let msgs = TelegramChannel::parse_updates(&json);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].sender, "unknown");
+    }
+
+    /// M7 Slice 2: `parse_update` surfaces `entities.mentioned` as
+    /// platform-native mention strings in `InboundMessage::mentions`.
+    /// The classifier matches both `@username` (mention entities) and
+    /// the resolved user-id (text_mention entities) against the bot's
+    /// configured identity.
+    #[test]
+    fn test_parse_updates_surfaces_mention_entity() {
+        let json: serde_json::Value = serde_json::json!({
+            "ok": true,
+            "result": [
+                {
+                    "update_id": 200,
+                    "message": {
+                        "message_id": 42,
+                        "from": { "id": 5005, "username": "alice" },
+                        "chat": { "id": -100200300, "type": "group" },
+                        "date": 1700001234,
+                        "text": "@AgentHarborBot ping",
+                        "entities": [
+                            {"type": "mention", "offset": 0, "length": 15}
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let msgs = TelegramChannel::parse_updates(&json);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].mentions,
+            vec!["@AgentHarborBot".to_string()],
+            "the @bot mention substring must surface verbatim"
+        );
+        assert!(
+            msgs[0].reply_to.is_none(),
+            "no reply_to_message means no reply_to"
+        );
+    }
+
+    /// M7 Slice 2: `parse_update` surfaces `text_mention` entities with
+    /// the resolved user's numeric id (stringified) in the mentions list.
+    #[test]
+    fn test_parse_updates_surfaces_text_mention_user_id() {
+        let json: serde_json::Value = serde_json::json!({
+            "ok": true,
+            "result": [
+                {
+                    "update_id": 300,
+                    "message": {
+                        "message_id": 44,
+                        "from": { "id": 5005, "username": "alice" },
+                        "chat": { "id": -100200300, "type": "group" },
+                        "date": 1700001234,
+                        "text": "Agent please reply",
+                        "entities": [
+                            {
+                                "type": "text_mention", "offset": 0, "length": 5,
+                                "user": {"id": 99, "username": "AgentHarborBot"}
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let msgs = TelegramChannel::parse_updates(&json);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].mentions, vec!["99".to_string()]);
+    }
+
+    /// M7 Slice 2: `parse_update` surfaces `reply_to_message` as a
+    /// `MessageReplyContext { platform_user_id, message_id }`.
+    #[test]
+    fn test_parse_updates_surfaces_reply_to() {
+        let json: serde_json::Value = serde_json::json!({
+            "ok": true,
+            "result": [
+                {
+                    "update_id": 400,
+                    "message": {
+                        "message_id": 88,
+                        "from": { "id": 5005, "username": "alice" },
+                        "chat": { "id": -100200300, "type": "group" },
+                        "date": 1700001234,
+                        "text": "yes",
+                        "reply_to_message": {
+                            "message_id": 70,
+                            "from": { "id": 99, "username": "AgentHarborBot" },
+                            "chat": { "id": -100200300, "type": "group" },
+                            "date": 1700000000,
+                            "text": "do the thing?"
+                        }
+                    }
+                }
+            ]
+        });
+
+        let msgs = TelegramChannel::parse_updates(&json);
+        assert_eq!(msgs.len(), 1);
+        let reply = msgs[0].reply_to.as_ref().expect("reply_to populated");
+        assert_eq!(reply.platform_user_id, "99");
+        assert_eq!(reply.message_id, "70");
     }
 
     #[test]

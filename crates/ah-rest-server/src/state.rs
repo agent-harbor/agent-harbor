@@ -1700,6 +1700,29 @@ pub struct AppState {
     /// simulate revoked-access scenarios.
     pub chat_workspace_access: Option<Arc<dyn crate::channel_inbound::WorkspaceAccessCheck>>,
 
+    /// M7 (Telegram-Chat initiative) — Slice 2: lookup of workspaces
+    /// the running user can pick in the Flow B in-room picker.  `None`
+    /// falls back to [`crate::channel_inbound::EmptyWorkspaceList`]
+    /// which renders a polite "no workspaces available" reply.  Tests
+    /// inject a fixture impl that returns known choices.
+    pub chat_workspace_list: Option<Arc<dyn crate::channel_inbound::WorkspaceListLookup>>,
+
+    /// M7 (Telegram-Chat initiative) — Slice 2: shared in-memory
+    /// picker state.  Persists pending Flow B pickers
+    /// (`(channel_type, platform_chat_id, platform_user_id) → list
+    /// of choices`) for up to 5 minutes so the user's follow-up
+    /// numeric reply can resolve the original picker.  Always
+    /// populated (defaults to an empty store) so the dispatcher and
+    /// tests share a single instance.
+    pub chat_picker_state: crate::channel_inbound::PickerState,
+
+    /// M7 (Telegram-Chat initiative) — Slice 2: group-chat attention
+    /// classifier (buffer vs. invoke) for the platform-bot dispatcher.
+    /// Built lazily at supervisor start time once the bot's identity
+    /// (`getMe`) is known.  `None` falls back to "always invoke"
+    /// behaviour for Slice 1 back-compat.
+    pub chat_attention_classifier: Option<Arc<crate::group_attention::AttentionClassifier>>,
+
     /// Start-token signer used to mint and verify the JWTs round-tripped
     /// through the `t.me/<bot>?start=<token>` deep link.  Holds a single
     /// active Ed25519 key plus zero or more verification-only keys for

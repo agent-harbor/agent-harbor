@@ -89,6 +89,206 @@ impl WorkspaceAccessCheck for AllowAllAccess {
     }
 }
 
+/// One workspace choice rendered to the user in the M7 Slice 2 Flow B
+/// picker.  The dispatcher uses `display_name` for the numbered list
+/// shown in-room and persists `(tenant_id, workspace_id)` into
+/// `chat_room_bindings` once the user selects an entry.
+#[derive(Debug, Clone)]
+pub struct WorkspaceChoice {
+    /// Owning tenant id (UUID).
+    pub tenant_id: String,
+    /// Workspace id.
+    pub workspace_id: String,
+    /// Human-readable label rendered in the picker (e.g.
+    /// `"acme/web"`).
+    pub display_name: String,
+}
+
+/// Look up the workspaces the running user can bind a room to.
+///
+/// Used by the M7 Slice 2 Flow B picker: when a privately-bound user
+/// runs `/connect` (no token) in a group, the dispatcher calls
+/// [`Self::list_workspaces`] to discover what to put in the picker.
+/// Each tenant the user belongs to may contribute multiple workspaces.
+///
+/// Object-safe and async-friendly.  Slice 2 ships an empty-list default
+/// ([`EmptyWorkspaceList`]) so production paths fail closed until a
+/// real impl lands; tests inject their own.
+pub trait WorkspaceListLookup: Send + Sync {
+    /// Return the workspaces `ah_user_id` can currently access.
+    /// `platform_user_id` + `channel_type` are passed for adapters that
+    /// surface the user's reachable workspaces via the platform
+    /// (Slack's per-workspace identity, …); Slice 2's default impl
+    /// ignores them.
+    fn list_workspaces<'a>(
+        &'a self,
+        ah_user_id: &'a str,
+        channel_type: &'a str,
+        platform_user_id: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<WorkspaceChoice>, anyhow::Error>>
+                + Send
+                + 'a,
+        >,
+    >;
+}
+
+/// Default [`WorkspaceListLookup`] used by the Slice 2 dispatcher when
+/// no concrete impl is wired up.  Returns an empty list; the picker
+/// then surfaces a polite "no workspaces available" reply.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EmptyWorkspaceList;
+
+impl WorkspaceListLookup for EmptyWorkspaceList {
+    fn list_workspaces<'a>(
+        &'a self,
+        _ah_user_id: &'a str,
+        _channel_type: &'a str,
+        _platform_user_id: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<WorkspaceChoice>, anyhow::Error>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+}
+
+/// In-memory short-lived store of pending Flow B pickers.
+///
+/// Keyed by `(channel_type, platform_chat_id, platform_user_id)`: each
+/// user in each room can have at most one open picker.  Entries expire
+/// after [`PickerState::TTL`] (5 minutes per the M7 brief) so a user who
+/// abandons a picker doesn't leak state.
+///
+/// Cheap to clone (holds an `Arc<Mutex<...>>`).
+#[derive(Debug, Clone, Default)]
+pub struct PickerState {
+    inner: Arc<std::sync::Mutex<std::collections::HashMap<PickerKey, PickerEntry>>>,
+}
+
+/// Composite key used by [`PickerState`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PickerKey {
+    channel_type: String,
+    platform_chat_id: String,
+    platform_user_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct PickerEntry {
+    choices: Vec<WorkspaceChoice>,
+    /// ah_user_id captured at picker-render time, so the consumption
+    /// path can re-check workspace access without a second lookup.
+    ah_user_id: String,
+    /// Owning tenant id (mirrors the captured ah_user_id binding row).
+    tenant_id: String,
+    inserted_at: std::time::Instant,
+}
+
+impl PickerState {
+    /// Time-to-live for pending pickers (5 minutes per the M7 brief).
+    pub const TTL: Duration = Duration::from_secs(5 * 60);
+
+    /// Construct a fresh, empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert (or replace) a pending picker.  Returns the prior
+    /// entry's choice count when overwriting, else `None`.
+    pub fn insert(
+        &self,
+        channel_type: &str,
+        platform_chat_id: &str,
+        platform_user_id: &str,
+        ah_user_id: &str,
+        tenant_id: &str,
+        choices: Vec<WorkspaceChoice>,
+    ) -> Option<usize> {
+        let mut map = self.inner.lock().expect("picker state lock");
+        let key = PickerKey {
+            channel_type: channel_type.to_string(),
+            platform_chat_id: platform_chat_id.to_string(),
+            platform_user_id: platform_user_id.to_string(),
+        };
+        let entry = PickerEntry {
+            choices,
+            ah_user_id: ah_user_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            inserted_at: std::time::Instant::now(),
+        };
+        let prior = map.insert(key, entry);
+        prior.map(|e| e.choices.len())
+    }
+
+    /// Consume a pending picker.  Returns `None` when no entry exists,
+    /// when the entry has expired (it's also evicted in that case), or
+    /// when `n` falls outside the choice range (1-based).
+    pub fn consume(
+        &self,
+        channel_type: &str,
+        platform_chat_id: &str,
+        platform_user_id: &str,
+        n: usize,
+    ) -> Option<ConsumedPick> {
+        let key = PickerKey {
+            channel_type: channel_type.to_string(),
+            platform_chat_id: platform_chat_id.to_string(),
+            platform_user_id: platform_user_id.to_string(),
+        };
+        let mut map = self.inner.lock().expect("picker state lock");
+        let entry = map.remove(&key)?;
+        if entry.inserted_at.elapsed() > Self::TTL {
+            return None;
+        }
+        if n == 0 || n > entry.choices.len() {
+            // Re-insert so the user can retry with a valid number.
+            map.insert(key, entry);
+            return None;
+        }
+        let choice = entry.choices[n - 1].clone();
+        Some(ConsumedPick {
+            choice,
+            ah_user_id: entry.ah_user_id,
+            tenant_id: entry.tenant_id,
+        })
+    }
+
+    /// Peek without consuming.  Used by tests; production callers go
+    /// through [`Self::consume`].
+    #[cfg(test)]
+    pub fn peek_count(
+        &self,
+        channel_type: &str,
+        platform_chat_id: &str,
+        platform_user_id: &str,
+    ) -> Option<usize> {
+        let map = self.inner.lock().expect("picker state lock");
+        let key = PickerKey {
+            channel_type: channel_type.to_string(),
+            platform_chat_id: platform_chat_id.to_string(),
+            platform_user_id: platform_user_id.to_string(),
+        };
+        map.get(&key).map(|e| e.choices.len())
+    }
+}
+
+/// What [`PickerState::consume`] returns when a valid number is picked.
+#[derive(Debug, Clone)]
+pub struct ConsumedPick {
+    /// The picked workspace.
+    pub choice: WorkspaceChoice,
+    /// The ah_user_id that opened the picker (the dispatcher uses this
+    /// to re-verify workspace access at consume time).
+    pub ah_user_id: String,
+    /// The tenant the binding will be inserted under.
+    pub tenant_id: String,
+}
+
 /// Reply text shown to an unbound Telegram user who DMs the platform bot.
 ///
 /// Hard-coded text rather than a config string: M2 is a single shared bot,
@@ -124,6 +324,20 @@ pub struct PlatformBotHooks {
     /// caller has access).  See the trait doc for the role this plays
     /// in the "rejection is final" invariant.
     pub workspace_access: Option<Arc<dyn WorkspaceAccessCheck>>,
+    /// M7 Slice 2: list of workspaces the inbound user can pick in the
+    /// Flow B in-room picker (`/connect` no-token).  `None` falls back
+    /// to [`EmptyWorkspaceList`] — the picker then replies with a
+    /// "no workspaces available" hint.
+    pub workspace_list: Option<Arc<dyn WorkspaceListLookup>>,
+    /// M7 Slice 2: shared short-lived store of pending Flow B pickers.
+    /// `None` disables the picker; the dispatcher then treats `/connect`
+    /// (no token) as a no-op apart from buffering the message.
+    pub picker_state: Option<PickerState>,
+    /// M7 Slice 2: group-chat attention classifier (buffer vs. invoke).
+    /// `None` falls back to "always invoke" behaviour (Slice 1
+    /// compatibility); production paths populate this from the
+    /// platform-bot's `getMe()`.
+    pub attention: Option<Arc<crate::group_attention::AttentionClassifier>>,
 }
 
 /// Time gap that ends an inbound chat session.  A new inbound message
@@ -147,10 +361,51 @@ pub fn parse_start_command(content: &str) -> Option<&str> {
 /// matching so `/connecting` (or similar) does not match.  Returning
 /// `Some("")` is impossible — empty/missing argument yields `None`.
 ///
-/// Slice 2 will add a no-arg `/connect` form for Flow B; for now we
-/// only recognize the with-token variant.
+/// M7 Slice 2 adds the no-arg `/connect` form (Flow B picker); use
+/// [`is_bare_connect_command`] to detect that variant.
 pub fn parse_connect_command(content: &str) -> Option<&str> {
     parse_command_with_arg(content, "/connect")
+}
+
+/// M7 Slice 2: return `true` when the message is `/connect` (or
+/// `/connect@<bot>`) with NO argument.  This is the Flow B trigger —
+/// opens the in-room workspace picker for the running user.
+pub fn is_bare_connect_command(content: &str) -> bool {
+    let trimmed = content.trim();
+    // Accept the literal command (with optional `@bot` suffix) and
+    // nothing else.
+    let after = match trimmed.strip_prefix("/connect") {
+        Some(s) => s,
+        None => return false,
+    };
+    match after.chars().next() {
+        None => true,
+        Some('@') => {
+            // `/connect@bot` with nothing after is also bare.
+            match after.find(char::is_whitespace) {
+                Some(idx) => after[idx..].trim().is_empty(),
+                None => true,
+            }
+        }
+        Some(c) if c.is_whitespace() => after.trim().is_empty(),
+        Some(_) => false,
+    }
+}
+
+/// M7 Slice 2: parse a message body as a Flow-B picker selection.
+///
+/// Accepts:
+/// - a pure numeric reply (`"1"`, `"  2  "`) → that number,
+/// - `/connect <N>` (with optional `@bot` suffix) → that number,
+///
+/// Returns `None` for anything else.
+pub fn parse_picker_number(content: &str) -> Option<usize> {
+    let trimmed = content.trim();
+    if let Ok(n) = trimmed.parse::<usize>() {
+        return Some(n);
+    }
+    let arg = parse_connect_command(content)?;
+    arg.trim().parse::<usize>().ok()
 }
 
 fn parse_command_with_arg<'a>(content: &'a str, command: &str) -> Option<&'a str> {
@@ -844,17 +1099,22 @@ impl ChannelInboundDispatcher {
         self.route_reply(msg, conv, reply, "platform-start-ok", &store).await
     }
 
-    /// M7 Slice 1: group-chat dispatch path.
+    /// M7 Slice 1+2: group-chat dispatch path.
     ///
     /// Looks up the room in `chat_room_bindings`:
-    /// - When found and active, routes the inbound to the bound
-    ///   workspace's agent.  For Slice 1, EVERY inbound in a bound room
-    ///   is dispatched — the attention model (buffer vs. invoke split)
-    ///   lands in Slice 2.
+    /// - When found and active, BUFFERS the inbound to
+    ///   `channel_messages` first (so the agent's invoke path always
+    ///   sees the full turn-cluster), then consults the
+    ///   `AttentionClassifier`:
+    ///   * `Attention::Buffer` → stop (DB write done; no agent dispatch).
+    ///   * `Attention::Invoke` → dispatch to the bound workspace's agent
+    ///     (the agent reads the recent un-addressed messages from
+    ///     `channel_messages` as context).
     /// - When not found, checks for `/connect <token>` (Flow A) which
-    ///   creates the binding.  Any other content in an unbound room is
-    ///   silently ignored at Slice 1; Slice 2 adds the buffer-to-
-    ///   channel_messages path.
+    ///   creates the binding, or `/connect` no-token (Flow B picker, M7
+    ///   Slice 2).  A pure-numeric reply (`"1"`, `"2"`, …) consumes any
+    ///   pending picker the same user opened.  Any other content in an
+    ///   unbound room is buffered to `channel_messages` (Slice 2).
     async fn handle_group_inbound(
         &self,
         msg: InboundMessage,
@@ -883,7 +1143,7 @@ impl ChannelInboundDispatcher {
             .filter(|b| b.is_active());
 
         if let Some(binding) = existing {
-            // Bound room: route to the workspace's tenant.
+            // Bound room: buffer + classify + (maybe) dispatch.
             let target_tenant =
                 TenantContext::new(TenantId::new(&binding.tenant_id).map_err(|e| {
                     anyhow::anyhow!(
@@ -893,22 +1153,303 @@ impl ChannelInboundDispatcher {
                         binding.platform_chat_id,
                     )
                 })?);
-            return self.dispatch_to_handler(msg, conv, registration, target_tenant).await;
+
+            // Always persist the inbound row first so the agent's
+            // invoke path can read the recent un-addressed messages.
+            // We do this BEFORE the classifier so the `Buffer` branch
+            // still records the message.
+            let store = ChannelMessageStore::new(self.db.pool(), &target_tenant);
+            let session_id = self
+                .resolve_session_id(&store, &msg.channel_type, &conv.conversation_id)
+                .await?;
+            store
+                .insert(&ChannelMessageRecord {
+                    id: 0,
+                    channel_type: msg.channel_type.clone(),
+                    conversation_id: conv.conversation_id.clone(),
+                    external_message_id: conv.thread_id.clone(),
+                    timestamp: msg.timestamp as i64,
+                    direction: ChannelMessageDirection::Inbound,
+                    sender: msg.sender.clone(),
+                    content: msg.content.clone(),
+                    session_id: Some(session_id.clone()),
+                    created_at: String::new(),
+                })
+                .await?;
+
+            // Classify.  When no classifier is wired up (Slice 1 back-
+            // compat), fall back to "always invoke" so existing tests
+            // (`room_token_flow_a_round_trip`) keep working.
+            let attention = match hooks.attention.as_ref() {
+                Some(c) => c.classify(&msg),
+                None => crate::group_attention::Attention::Invoke,
+            };
+            if matches!(attention, crate::group_attention::Attention::Buffer) {
+                debug!(
+                    channel = %msg.channel_type,
+                    chat = %conv.conversation_id,
+                    "group inbound classified as Buffer; persisted but not dispatched"
+                );
+                return Ok(());
+            }
+
+            // Invoke path: hand off to the agent handler.  The handler
+            // sees the message as-is; the recent buffered context is
+            // available to it via `chat_recent_history` / direct
+            // `ChannelMessageStore` reads.
+            let ctx = HandlerContext {
+                session_id: session_id.clone(),
+                registration: registration.clone(),
+                tenant: target_tenant.clone(),
+            };
+            let reply = match self.handler.handle(&msg, &ctx).await {
+                Ok(Some(reply)) => reply,
+                Ok(None) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            if reply.content.is_empty() {
+                return Ok(());
+            }
+            return self.route_reply(&msg, &conv, reply, &session_id, &store).await;
         }
 
-        // Unbound room: only `/connect <token>` is meaningful for now.
+        // Unbound room.
+        //
+        // Order matters here.  Picker selections (`/connect <N>` or a
+        // pure-numeric reply) MUST be tested BEFORE Flow A's
+        // `/connect <token>` because a small integer "1" is a valid
+        // `parse_connect_command` result and we don't want to attempt
+        // a JWT decode on it.
+        if let Some(n) = parse_picker_number(&msg.content) {
+            return self.handle_flow_b_select_picker(n, &msg, &conv, &hooks, &room_store).await;
+        }
+        if is_bare_connect_command(&msg.content) {
+            return self.handle_flow_b_open_picker(&msg, &conv, &hooks, &room_store).await;
+        }
         if let Some(token) = parse_connect_command(&msg.content) {
+            // `/connect <token>` (Flow A) — Slice 1 path.
             return self.handle_connect_command(token, &msg, &conv, &hooks, &room_store).await;
         }
 
-        // Slice 1: silently ignore non-binding messages in an unbound
-        // room.  Slice 2 will buffer them to channel_messages so the
-        // first agent invocation gets the recent context.
-        debug!(
-            channel = %msg.channel_type,
-            chat = %conv.conversation_id,
-            "ignoring inbound in unbound group room (Slice 1)"
+        // Buffer the message under the dispatcher's default tenant so
+        // we still preserve channel history in case a binding is set
+        // up later.  Use `self.tenant` (typically the platform-bot's
+        // default tenant) since the room has no bound workspace yet.
+        let store = ChannelMessageStore::new(self.db.pool(), &self.tenant);
+        let session_id = self
+            .resolve_session_id(&store, &msg.channel_type, &conv.conversation_id)
+            .await?;
+        store
+            .insert(&ChannelMessageRecord {
+                id: 0,
+                channel_type: msg.channel_type.clone(),
+                conversation_id: conv.conversation_id.clone(),
+                external_message_id: conv.thread_id.clone(),
+                timestamp: msg.timestamp as i64,
+                direction: ChannelMessageDirection::Inbound,
+                sender: msg.sender.clone(),
+                content: msg.content.clone(),
+                session_id: Some(session_id),
+                created_at: String::new(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// M7 Slice 2 Flow B: `/connect` (no token) opens an in-room
+    /// picker so the running user can bind the room to one of their
+    /// reachable workspaces.
+    async fn handle_flow_b_open_picker(
+        &self,
+        msg: &InboundMessage,
+        conv: &ConversationContext,
+        hooks: &PlatformBotHooks,
+        _room_store: &Arc<ChatRoomBindingStore>,
+    ) -> anyhow::Result<()> {
+        let store = ChannelMessageStore::new(self.db.pool(), &self.tenant);
+        let Some(user_id) = msg.platform_user_id.as_deref() else {
+            return Ok(());
+        };
+        let channel_type = msg.channel_type.as_str();
+
+        // Look up the user's identity via chat_user_bindings.  Without
+        // an active binding, the user has no identity to act with —
+        // reply with the polite hint and stop.
+        let binding = hooks
+            .bindings
+            .get_active(channel_type, user_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("binding store lookup: {e}"))?
+            .filter(|b| b.is_active());
+        let Some(binding) = binding else {
+            let reply = HandlerReply {
+                content: "You need to connect your account privately first. \
+                          DM me and run /start <token> from the app's Settings → Connect Telegram \
+                          to bind, then run /connect here again."
+                    .to_string(),
+                title: None,
+                urgency: Urgency::Normal,
+            };
+            return self.route_reply(msg, conv, reply, "room-flow-b-unbound", &store).await;
+        };
+
+        // List the workspaces this user can pick.
+        let lookup: Arc<dyn WorkspaceListLookup> = hooks
+            .workspace_list
+            .clone()
+            .unwrap_or_else(|| Arc::new(EmptyWorkspaceList) as Arc<dyn WorkspaceListLookup>);
+        let choices = lookup
+            .list_workspaces(&binding.ah_user_id, channel_type, user_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("workspace list lookup: {e}"))?;
+
+        if choices.is_empty() {
+            let reply = HandlerReply {
+                content: "No workspaces available to bind this room to. \
+                          Ask a workspace admin to mint a room-token from the app's \
+                          Chat rooms settings and run /connect <token> here."
+                    .to_string(),
+                title: None,
+                urgency: Urgency::Normal,
+            };
+            return self.route_reply(msg, conv, reply, "room-flow-b-empty", &store).await;
+        }
+
+        // Render the picker text and stash the pending picker.
+        let mut lines = Vec::with_capacity(choices.len() + 1);
+        lines.push("Pick a workspace to bind this room to:".to_string());
+        for (i, choice) in choices.iter().enumerate() {
+            lines.push(format!("{}) {}", i + 1, choice.display_name));
+        }
+        lines.push(
+            "Reply with the number (e.g. \"1\") or send /connect <N> within 5 minutes.".to_string(),
         );
+        let text = lines.join("\n");
+
+        let Some(picker) = hooks.picker_state.as_ref().cloned() else {
+            // Misconfiguration: workspace_list present but no picker
+            // state to remember the user's pending choice.  Bail with
+            // a diagnostic.
+            let reply = HandlerReply {
+                content: "Picker state is not configured. Please contact your admin.".to_string(),
+                title: None,
+                urgency: Urgency::Normal,
+            };
+            return self.route_reply(msg, conv, reply, "room-flow-b-no-state", &store).await;
+        };
+        picker.insert(
+            channel_type,
+            &conv.conversation_id,
+            user_id,
+            &binding.ah_user_id,
+            &binding.tenant_id,
+            choices,
+        );
+
+        let reply = HandlerReply {
+            content: text,
+            title: None,
+            urgency: Urgency::Normal,
+        };
+        self.route_reply(msg, conv, reply, "room-flow-b-picker", &store).await
+    }
+
+    /// M7 Slice 2 Flow B: handle a numeric reply that selects one of
+    /// the pending picker's choices.  Validates the running user has
+    /// access to the picked workspace BEFORE inserting the binding
+    /// (defense-in-depth against access revoked between picker render
+    /// and selection).
+    async fn handle_flow_b_select_picker(
+        &self,
+        n: usize,
+        msg: &InboundMessage,
+        conv: &ConversationContext,
+        hooks: &PlatformBotHooks,
+        room_store: &Arc<ChatRoomBindingStore>,
+    ) -> anyhow::Result<()> {
+        let store = ChannelMessageStore::new(self.db.pool(), &self.tenant);
+        let Some(user_id) = msg.platform_user_id.as_deref() else {
+            return Ok(());
+        };
+        let channel_type = msg.channel_type.as_str();
+
+        let Some(picker) = hooks.picker_state.as_ref().cloned() else {
+            // No picker state: numeric replies are not picker
+            // selections.  Silently buffer.
+            return self.buffer_inbound_no_binding(msg, conv, &store).await;
+        };
+        let Some(pick) = picker.consume(channel_type, &conv.conversation_id, user_id, n) else {
+            // Either no pending picker or n is out of range; buffer.
+            return self.buffer_inbound_no_binding(msg, conv, &store).await;
+        };
+
+        // Re-verify workspace access at consume time.  Mirrors the
+        // Flow A authorization invariant.
+        let access_checker: Arc<dyn WorkspaceAccessCheck> = hooks
+            .workspace_access
+            .clone()
+            .unwrap_or_else(|| Arc::new(AllowAllAccess) as Arc<dyn WorkspaceAccessCheck>);
+        let allowed = access_checker
+            .has_access(&pick.tenant_id, &pick.choice.workspace_id, &pick.ah_user_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("workspace access check: {e}"))?;
+        if !allowed {
+            let reply = HandlerReply {
+                content: format!(
+                    "You no longer have access to workspace `{}`. \
+                     Ask a workspace admin to restore your access and try again.",
+                    pick.choice.workspace_id
+                ),
+                title: None,
+                urgency: Urgency::Normal,
+            };
+            return self.route_reply(msg, conv, reply, "room-flow-b-revoked", &store).await;
+        }
+
+        room_store
+            .upsert(
+                channel_type,
+                &conv.conversation_id,
+                &pick.tenant_id,
+                &pick.choice.workspace_id,
+                &pick.ah_user_id,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("room binding upsert: {e}"))?;
+
+        let reply = HandlerReply {
+            content: format!("Connected to workspace `{}`.", pick.choice.workspace_id),
+            title: None,
+            urgency: Urgency::Normal,
+        };
+        self.route_reply(msg, conv, reply, "room-flow-b-ok", &store).await
+    }
+
+    /// Persist `msg` to `channel_messages` under the dispatcher's
+    /// default tenant (used when the room has no binding and we don't
+    /// have a workspace tenant to attribute the message to).
+    async fn buffer_inbound_no_binding(
+        &self,
+        msg: &InboundMessage,
+        conv: &ConversationContext,
+        store: &ChannelMessageStore<'_>,
+    ) -> anyhow::Result<()> {
+        let session_id =
+            self.resolve_session_id(store, &msg.channel_type, &conv.conversation_id).await?;
+        store
+            .insert(&ChannelMessageRecord {
+                id: 0,
+                channel_type: msg.channel_type.clone(),
+                conversation_id: conv.conversation_id.clone(),
+                external_message_id: conv.thread_id.clone(),
+                timestamp: msg.timestamp as i64,
+                direction: ChannelMessageDirection::Inbound,
+                sender: msg.sender.clone(),
+                content: msg.content.clone(),
+                session_id: Some(session_id),
+                created_at: String::new(),
+            })
+            .await?;
         Ok(())
     }
 

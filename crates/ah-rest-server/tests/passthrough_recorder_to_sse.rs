@@ -137,6 +137,9 @@ impl PassthroughRecorderTestHarness {
             chat_bindings: m2_state_for_test.1.clone(),
             chat_room_bindings: chat_room_bindings_for_test.clone(),
             chat_workspace_access: None,
+            chat_workspace_list: None,
+            chat_picker_state: ah_rest_server::channel_inbound::PickerState::new(),
+            chat_attention_classifier: None,
 
             start_token_signer: m2_state_for_test.2.clone(),
 

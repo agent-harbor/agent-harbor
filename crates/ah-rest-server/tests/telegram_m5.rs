@@ -70,6 +70,8 @@ fn telegram_inbound(text: &str, user_id: i64, chat_id: i64, message_id: i64) -> 
             chat_kind: Some(ah_core::communication::ChatKind::Private),
         }),
         timestamp: chrono::Utc::now().timestamp() as u64,
+        mentions: Vec::new(),
+        reply_to: None,
     }
 }
 
@@ -328,6 +330,9 @@ async fn branded_bot_setup_round_trip() {
         start_token_seen: seen,
         room_bindings: None,
         workspace_access: None,
+        workspace_list: None,
+        picker_state: None,
+        attention: None,
     })
     .with_bot_channel_id(row_id.clone());
 
@@ -435,6 +440,9 @@ async fn branded_bot_start_token_scoped_to_tenant() {
         start_token_seen: seen.clone(),
         room_bindings: None,
         workspace_access: None,
+        workspace_list: None,
+        picker_state: None,
+        attention: None,
     })
     .with_bot_channel_id("bot-B-row".to_string());
 
@@ -493,6 +501,9 @@ async fn branded_bot_start_token_scoped_to_tenant() {
         start_token_seen: seen.clone(),
         room_bindings: None,
         workspace_access: None,
+        workspace_list: None,
+        picker_state: None,
+        attention: None,
     })
     .with_bot_channel_id("bot-A-row".to_string());
 
@@ -694,6 +705,8 @@ fn _unused_imports_guard() -> (Update, Message, Chat, User, ChatAdministratorRig
             },
             date: 0,
             text: None,
+            entities: Vec::new(),
+            reply_to_message: None,
         },
         Chat {
             id: 0,
@@ -703,6 +716,8 @@ fn _unused_imports_guard() -> (Update, Message, Chat, User, ChatAdministratorRig
             id: 0,
             is_bot: None,
             username: None,
+            first_name: None,
+            last_name: None,
         },
         ChatAdministratorRights::default(),
     )

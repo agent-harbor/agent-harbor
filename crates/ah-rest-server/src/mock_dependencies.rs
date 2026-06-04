@@ -307,6 +307,9 @@ impl MockServerDependencies {
                 &db_for_m2,
             ))),
             chat_workspace_access: None,
+            chat_workspace_list: None,
+            chat_picker_state: crate::channel_inbound::PickerState::new(),
+            chat_attention_classifier: None,
             start_token_signer: Arc::new(
                 ah_bot_manager::StartTokenSigner::generate().expect("generate start-token signer"),
             ),
@@ -1552,6 +1555,9 @@ impl RealAgentDependencies {
                 &db_for_m2,
             ))),
             chat_workspace_access: None,
+            chat_workspace_list: None,
+            chat_picker_state: crate::channel_inbound::PickerState::new(),
+            chat_attention_classifier: None,
             start_token_signer: Arc::new(
                 ah_bot_manager::StartTokenSigner::generate().expect("generate start-token signer"),
             ),

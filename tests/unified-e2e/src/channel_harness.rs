@@ -81,6 +81,8 @@ impl ChannelTestHarness {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
+            mentions: Vec::new(),
+            reply_to: None,
         }
     }
 

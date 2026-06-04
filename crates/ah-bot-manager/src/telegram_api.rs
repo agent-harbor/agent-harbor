@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
 /// Minimal Telegram `Chat` representation used by the connector layer.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Chat {
     /// Telegram chat id.
     pub id: i64,
@@ -35,7 +35,7 @@ pub struct Chat {
 }
 
 /// Minimal `User` representation (used as `from` on inbound messages).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct User {
     /// Telegram user id.
     pub id: i64,
@@ -45,10 +45,41 @@ pub struct User {
     /// Optional username.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    /// Optional first name (Telegram's `first_name` is technically
+    /// required by the API but defensive code allows it to be absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    /// Optional last name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+}
+
+/// Telegram message entity (a typed slice of the message text).
+///
+/// M7 (Slice 2) surfaces the subset relevant to the attention model:
+/// `"mention"` (a `@username` substring whose user we don't know yet)
+/// and `"text_mention"` (a substring with a resolved `user` payload).
+/// All other entity types are accepted by serde but ignored by the
+/// dispatcher.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageEntity {
+    /// Entity type (`"mention"`, `"text_mention"`, `"hashtag"`, …).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Byte offset (in UTF-16 code units, per the Bot API) where the
+    /// entity starts.  Carried through verbatim for completeness.
+    #[serde(default)]
+    pub offset: i64,
+    /// Length of the entity (in UTF-16 code units).
+    #[serde(default)]
+    pub length: i64,
+    /// For `text_mention` entities only: the resolved user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<User>,
 }
 
 /// Minimal `Message` representation.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Message {
     /// Telegram-side message id.
     pub message_id: i64,
@@ -63,6 +94,27 @@ pub struct Message {
     /// Optional message text (None for non-text messages such as photos).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Special entities (mentions, hashtags, URLs, …) that appear inside
+    /// the text.  Empty when the message has no entities or when the
+    /// payload omits the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<MessageEntity>,
+    /// If this message is a direct reply, the message it replies to.
+    /// Boxed to keep `Message`'s size finite (Telegram allows arbitrary
+    /// reply nesting on the wire; we only inspect one level).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message: Option<Box<Message>>,
+}
+
+/// One member of a chat (returned by `getChatMember` / `getChatAdministrators`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMember {
+    /// The user record.
+    pub user: User,
+    /// Member status — `"creator"`, `"administrator"`, `"member"`,
+    /// `"restricted"`, `"left"`, `"kicked"`.
+    #[serde(default)]
+    pub status: String,
 }
 
 /// Minimal `Update` representation.  Mirrors the `getUpdates` array elements.
@@ -260,6 +312,26 @@ pub trait TelegramApiClient: Send + Sync {
         &self,
         rights: &ChatAdministratorRights,
     ) -> Result<(), TelegramApiError>;
+
+    /// M7 Slice 2: `getChatMember` — fetch one member's record.  Used
+    /// by the `chat_get_user` agent tool.
+    async fn get_chat_member(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+    ) -> Result<ChatMember, TelegramApiError>;
+
+    /// M7 Slice 2: `getChatAdministrators` — list administrators of a
+    /// chat.  Used by the `chat_list_room_members` agent tool.
+    async fn get_chat_administrators(
+        &self,
+        chat_id: i64,
+    ) -> Result<Vec<ChatMember>, TelegramApiError>;
+
+    /// M7 Slice 2: `getChatMembersCount` — total members in the chat.
+    /// Used as a sidecar to `getChatAdministrators` so callers can
+    /// report `N admins / M members`.
+    async fn get_chat_members_count(&self, chat_id: i64) -> Result<u32, TelegramApiError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -464,6 +536,49 @@ impl TelegramApiClient for RealTelegramApiClient {
         let _: serde_json::Value = Self::decode_response(resp).await?;
         Ok(())
     }
+
+    async fn get_chat_member(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+    ) -> Result<ChatMember, TelegramApiError> {
+        let endpoint = self.endpoint("getChatMember");
+        let resp = self
+            .client
+            .get(&endpoint)
+            .query(&[
+                ("chat_id", chat_id.to_string()),
+                ("user_id", user_id.to_string()),
+            ])
+            .send()
+            .await?;
+        Self::decode_response::<ChatMember>(resp).await
+    }
+
+    async fn get_chat_administrators(
+        &self,
+        chat_id: i64,
+    ) -> Result<Vec<ChatMember>, TelegramApiError> {
+        let endpoint = self.endpoint("getChatAdministrators");
+        let resp = self
+            .client
+            .get(&endpoint)
+            .query(&[("chat_id", chat_id.to_string())])
+            .send()
+            .await?;
+        Self::decode_response::<Vec<ChatMember>>(resp).await
+    }
+
+    async fn get_chat_members_count(&self, chat_id: i64) -> Result<u32, TelegramApiError> {
+        let endpoint = self.endpoint("getChatMembersCount");
+        let resp = self
+            .client
+            .get(&endpoint)
+            .query(&[("chat_id", chat_id.to_string())])
+            .send()
+            .await?;
+        Self::decode_response::<u32>(resp).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -583,6 +698,13 @@ struct MockState {
     short_description_calls: Mutex<Vec<String>>,
     /// M5: every `set_my_default_administrator_rights` payload, in order.
     default_admin_rights_calls: Mutex<Vec<ChatAdministratorRights>>,
+    /// M7 Slice 2: scripted `getChatMember` responses keyed by
+    /// `(chat_id, user_id)`.
+    chat_members: Mutex<std::collections::HashMap<(i64, i64), ChatMember>>,
+    /// M7 Slice 2: scripted `getChatAdministrators` responses keyed by `chat_id`.
+    chat_administrators: Mutex<std::collections::HashMap<i64, Vec<ChatMember>>>,
+    /// M7 Slice 2: scripted `getChatMembersCount` responses keyed by `chat_id`.
+    chat_members_count: Mutex<std::collections::HashMap<i64, u32>>,
 }
 
 impl MockTelegramApiClient {
@@ -665,6 +787,44 @@ impl MockTelegramApiClient {
             .lock()
             .expect("mock default admin rights calls lock")
             .clone()
+    }
+
+    /// M7 Slice 2: register a single `(chat_id, user)` mapping that
+    /// `get_chat_member` will return.  Tests seed expectations via this.
+    pub fn set_chat_member(&self, chat_id: i64, member: ChatMember) {
+        let user_id = member.user.id;
+        self.inner
+            .chat_members
+            .lock()
+            .expect("mock chat_members lock")
+            .insert((chat_id, user_id), member);
+    }
+
+    /// M7 Slice 2: register the full member list returned by
+    /// `get_chat_administrators(chat_id)`.  Tests seed expectations via this.
+    /// Also pre-populates `get_chat_member` lookups for each listed user.
+    pub fn set_chat_administrators(&self, chat_id: i64, members: Vec<ChatMember>) {
+        {
+            let mut by_user = self.inner.chat_members.lock().expect("mock chat_members lock");
+            for m in &members {
+                by_user.insert((chat_id, m.user.id), m.clone());
+            }
+        }
+        self.inner
+            .chat_administrators
+            .lock()
+            .expect("mock chat_administrators lock")
+            .insert(chat_id, members);
+    }
+
+    /// M7 Slice 2: register the total-member-count that
+    /// `get_chat_members_count(chat_id)` returns.
+    pub fn set_chat_members_count(&self, chat_id: i64, count: u32) {
+        self.inner
+            .chat_members_count
+            .lock()
+            .expect("mock chat_members_count lock")
+            .insert(chat_id, count);
     }
 }
 
@@ -800,6 +960,34 @@ impl TelegramApiClient for MockTelegramApiClient {
             .push(rights.clone());
         Ok(())
     }
+
+    async fn get_chat_member(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+    ) -> Result<ChatMember, TelegramApiError> {
+        let by_user = self.inner.chat_members.lock().expect("mock chat_members lock");
+        by_user
+            .get(&(chat_id, user_id))
+            .cloned()
+            .ok_or_else(|| TelegramApiError::BotApi {
+                status: 400,
+                description: format!("user {user_id} not found in chat {chat_id}"),
+            })
+    }
+
+    async fn get_chat_administrators(
+        &self,
+        chat_id: i64,
+    ) -> Result<Vec<ChatMember>, TelegramApiError> {
+        let admins = self.inner.chat_administrators.lock().expect("mock chat_administrators lock");
+        Ok(admins.get(&chat_id).cloned().unwrap_or_default())
+    }
+
+    async fn get_chat_members_count(&self, chat_id: i64) -> Result<u32, TelegramApiError> {
+        let counts = self.inner.chat_members_count.lock().expect("mock chat_members_count lock");
+        Ok(counts.get(&chat_id).copied().unwrap_or(0))
+    }
 }
 
 // The mock also satisfies the network-agnostic
@@ -879,6 +1067,7 @@ mod tests {
                     id: 1,
                     is_bot: Some(false),
                     username: Some("alice".to_string()),
+                    ..Default::default()
                 }),
                 chat: Chat {
                     id: 42,
@@ -886,6 +1075,7 @@ mod tests {
                 },
                 date: 1700000000,
                 text: Some("hello".to_string()),
+                ..Default::default()
             }),
         });
         mock.push_update(Update {
@@ -896,6 +1086,7 @@ mod tests {
                     id: 2,
                     is_bot: Some(false),
                     username: Some("bob".to_string()),
+                    ..Default::default()
                 }),
                 chat: Chat {
                     id: 42,
@@ -903,6 +1094,7 @@ mod tests {
                 },
                 date: 1700000001,
                 text: Some("world".to_string()),
+                ..Default::default()
             }),
         });
 

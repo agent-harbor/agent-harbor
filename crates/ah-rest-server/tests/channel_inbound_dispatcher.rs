@@ -115,6 +115,8 @@ fn inbound(channel: &str, chat_id: &str, message_id: &str, text: &str, ts: u64) 
             chat_kind: None,
         }),
         timestamp: ts,
+        mentions: Vec::new(),
+        reply_to: None,
     }
 }
 

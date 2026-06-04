@@ -121,6 +121,22 @@ impl Server {
         if state.platform_telegram_client.is_some() {
             ensure_synthetic_platform_row(&state).await;
         }
+        // M7 Slice 2: build the group-chat attention classifier from
+        // the platform bot's identity (`getMe`).  This stays a best-
+        // effort step — if the call fails, the dispatcher falls back
+        // to "always invoke" so the M0/M1 / Slice-1 paths still work.
+        if state.chat_attention_classifier.is_none() {
+            if let Some(api) = state.platform_telegram_client.as_ref() {
+                if let Ok(identity) = api.get_me().await {
+                    let classifier = crate::group_attention::AttentionClassifier::new(
+                        identity.id.to_string(),
+                        identity.username,
+                        crate::group_attention::AttentionClassifier::default_slash_commands(),
+                    );
+                    state.chat_attention_classifier = Some(std::sync::Arc::new(classifier));
+                }
+            }
+        }
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
         let app = Self::build_app(state.clone(), &config);
         Ok(Self {
@@ -844,6 +860,23 @@ impl Server {
             .route("/chat/rooms", get(handlers::chat_rooms::list_rooms))
             .route("/chat/rooms/:id", get(handlers::chat_rooms::get_room))
             .route("/chat/rooms/:id", delete(handlers::chat_rooms::delete_room))
+            // M7 (Telegram-Chat initiative) Slice 2: agent-facing
+            // tools the manager agent invokes when handling a group
+            // inbound (message search, user lookup, room-member
+            // listing, recent-history paging).
+            .route(
+                "/chat/tools/search-messages",
+                post(handlers::chat_tools::search_messages),
+            )
+            .route("/chat/tools/get-user", post(handlers::chat_tools::get_user))
+            .route(
+                "/chat/tools/list-room-members",
+                post(handlers::chat_tools::list_room_members),
+            )
+            .route(
+                "/chat/tools/recent-history",
+                post(handlers::chat_tools::recent_history),
+            )
             // Channel message history (chat dispatcher backing)
             .route("/messages", get(handlers::messages::list_messages))
             .route(
@@ -1286,6 +1319,9 @@ async fn start_bot_supervisor_from_state(
             as std::sync::Arc<dyn ah_bot_manager::JtiSeenSet>,
         room_bindings: Some(state.chat_room_bindings.clone()),
         workspace_access: state.chat_workspace_access.clone(),
+        workspace_list: state.chat_workspace_list.clone(),
+        picker_state: Some(state.chat_picker_state.clone()),
+        attention: state.chat_attention_classifier.clone(),
     });
 
     // If the AppState carries a per-row API resolver (used by M4
@@ -1462,6 +1498,9 @@ async fn build_default_chat_dispatcher(
                 as std::sync::Arc<dyn ah_bot_manager::JtiSeenSet>,
             room_bindings: Some(state.chat_room_bindings.clone()),
             workspace_access: state.chat_workspace_access.clone(),
+            workspace_list: state.chat_workspace_list.clone(),
+            picker_state: Some(state.chat_picker_state.clone()),
+            attention: state.chat_attention_classifier.clone(),
         })
     } else {
         dispatcher

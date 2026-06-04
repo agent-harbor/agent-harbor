@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 Slice 1 (room schema + ChatRoomBindingStore + room-token JWT + REST handlers under chat_rooms.rs + dispatcher branch on chat type + /connect Flow A) lands; Slice 2 adds the attention model (buffer vs. invoke classifier) + the agent tool surface (message search, user lookup, room-member listing) + Flow B (in-room workspace picker for already-bound users); Slice 3 adds RBAC enforcement.  Production cutover is still one config flip (=platform_bot_token_source= → =File(...)= ; swap =MockTelegramApiClient= for =RealTelegramApiClient= on the platform bot).
+  :next_steps: M7 Slice 1 (room schema + ChatRoomBindingStore + room-token JWT + REST handlers under chat_rooms.rs + dispatcher branch on chat type + /connect Flow A) done; Slice 2 (attention model buffer-vs-invoke classifier + agent tool surface + Flow B in-room workspace picker + Telegram entities.mentioned/reply_to_message parsing) done; Slice 3 adds RBAC enforcement.  Production cutover is still one config flip (=platform_bot_token_source= → =File(...)= ; swap =MockTelegramApiClient= for =RealTelegramApiClient= on the platform bot).
   :last_updated: 2026-06-04
   :current_milestone: M6
-  :executive_summary: M0-M6 done; M7 Slice 1 (group-room binding schema + ChatRoomBindingStore + room-token JWT + REST handlers + /connect <token> Flow A handler + dispatcher branch on chat type) ships next.  Cutover remains one config knob.
+  :executive_summary: M0-M6 done; M7 Slice 1 + Slice 2 done (group-room binding schema, ChatRoomBindingStore, room-token JWT, REST handlers, /connect <token> Flow A, dispatcher chat-type branch, attention classifier with Buffer/Invoke split, channel_messages buffering, Telegram entities.mentioned + reply_to_message surfaced, agent tool surface under /api/v1/chat/tools/*, Flow B in-room workspace picker).  Slice 3 (RBAC) still pending.  Cutover remains one config knob.
   :END:
 
 * Introduction
@@ -488,6 +488,7 @@
    :depends_on: M6
    :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
    :slice_1_status: done (room schema + ChatRoomBindingStore + room-token JWT + REST handlers + /connect Flow A + dispatcher chat-type branch)
+   :slice_2_status: done (attention classifier Buffer/Invoke split, channel_messages buffering on the group path, Telegram entities.mentioned + reply_to_message surfaced on InboundMessage, Flow B in-room workspace picker, agent tool surface /api/v1/chat/tools/{search-messages,get-user,list-room-members,recent-history} backed by tenant-scoped ChannelMessageStore + extended TelegramApiClient {get_chat_member, get_chat_administrators, get_chat_members_count})
    :END:
 
    New surface — the functional content of =External-Conversation-Routing.md=
@@ -512,15 +513,15 @@
       - [X] =DELETE /api/v1/chat/rooms/\{id\}=
     - [X] Dispatcher branch on chat type in =channel_inbound.rs=: =private= → existing M2 path (single-tenant fallback continues); =group | supergroup | channel= → new path that consults =chat_room_bindings= (Slice 1)
     - [X] =/connect <token>= handler (Flow A): validate JWT (signature, exp, JTI), re-check =issued_to_ah_user_id= still has access to the named workspace, insert =chat_room_bindings= row, confirm in-room (Slice 1)
-    - [ ] =/connect= no-arg handler (Flow B): identify the running user via their =chat_user_bindings=, list their reachable workspaces, render a picker (Telegram: inline keyboard; Slack: =chat.postEphemeral= with Block Kit; Discord: ephemeral interaction; Teams: Adaptive Card; Zulip: posted message with bracketed list), bind on selection — no JWT needed because the user's identity is already proven
-    - [ ] Attention-model classifier =crates/ah-rest-server/src/group_attention.rs=: per-message classifier returns =Buffer | Invoke=; inputs are =InboundMessage= + bot's own platform_user_id + the workspace's recognized slash-command prefixes; signals = bot username mention (=entities.mentioned= or =<@bot_id>= form), reply-to-bot, recognized slash command, DM-fallback inside a channel context where applicable
-    - [ ] Buffering: every group inbound is appended to the workspace's =channel_messages= table even when classified =Buffer=; the agent's =Invoke= path reads the recent un-addressed messages as context
-    - [ ] Telegram-specific: =parse_update= surfaces =entities.mentioned= + =reply_to_message= in the network-agnostic =InboundMessage=; M5 branded-bot setMyPrivacyMode(false) admin surface or runbook step so platform bot reads ambient messages
-    - [ ] **Agent tool surface** (the manager agent's MCP / CLI tool set when handling a group inbound):
-      - [ ] =chat_search_messages(query, channel?, since?, limit)= — searches the workspace's =channel_messages= store (cached from gateway/webhook deliveries); falls back to the network's history API where ratelimits permit
-      - [ ] =chat_get_user(platform_user_id | mention | email)= — returns name, email-where-available, network-role-where-available; populated from the network's user-info API (=getChatMember= / =users.info= / =users.get= / =Graph users/\{id\}= / =GET /users/\{id\}=)
-      - [ ] =chat_list_room_members(room_id)= — lists current members of the chat room with their AH-binding-status (bound to which workspace? unbound?); used by the agent to know who's in the room and whom it can DM directly
-      - [ ] =chat_recent_history(room_id, n)= — paginated recent messages from the buffered store; bounded by per-network retention (Slack free-tier 90d is the tightest)
+    - [X] =/connect= no-arg handler (Flow B): identify the running user via their =chat_user_bindings=, list their reachable workspaces, render a picker (Telegram: numbered in-room list with =Reply with N= / =/connect <N>= selection; Slack: =chat.postEphemeral= with Block Kit; Discord: ephemeral interaction; Teams: Adaptive Card; Zulip: posted message with bracketed list), bind on selection — no JWT needed because the user's identity is already proven (Slice 2)
+    - [X] Attention-model classifier =crates/ah-rest-server/src/group_attention.rs=: per-message classifier returns =Buffer | Invoke=; inputs are =InboundMessage= + bot's own platform_user_id + the workspace's recognized slash-command prefixes; signals = bot username mention (=entities.mentioned= or =<@bot_id>= form), reply-to-bot, recognized slash command, DM-fallback inside a channel context where applicable (Slice 2)
+    - [X] Buffering: every group inbound is appended to the workspace's =channel_messages= table even when classified =Buffer=; the agent's =Invoke= path reads the recent un-addressed messages as context (Slice 2)
+    - [X] Telegram-specific: =parse_update= surfaces =entities.mentioned= + =reply_to_message= in the network-agnostic =InboundMessage=; M5 branded-bot setMyPrivacyMode(false) admin surface or runbook step so platform bot reads ambient messages (Slice 2)
+    - [X] **Agent tool surface** (the manager agent's MCP / CLI tool set when handling a group inbound) — implemented as tenant-scoped REST endpoints under =/api/v1/chat/tools/*=: (Slice 2)
+      - [X] =chat_search_messages(query, channel?, since?, limit)= — searches the workspace's =channel_messages= store (cached from gateway/webhook deliveries); falls back to the network's history API where ratelimits permit
+      - [X] =chat_get_user(platform_user_id | mention | email)= — returns name, email-where-available, network-role-where-available; populated from the network's user-info API (=getChatMember= / =users.info= / =users.get= / =Graph users/\{id\}= / =GET /users/\{id\}=)
+      - [X] =chat_list_room_members(room_id)= — lists current members of the chat room with their AH-binding-status (bound to which workspace? unbound?); used by the agent to know who's in the room and whom it can DM directly
+      - [X] =chat_recent_history(room_id, n)= — paginated recent messages from the buffered store; bounded by per-network retention (Slack free-tier 90d is the tightest)
     - [ ] **Optional RBAC layer** =crates/ah-rest-server/src/chat_rbac.rs=: per-workspace policy object with allow-lists / deny-lists for (a) which AH users can invoke the agent in the room, (b) which workspace operations the agent is allowed to perform on behalf of which users; default policy = "everyone in the room can invoke + the agent acts as the bound workspace's service account"; opt-in stricter policies map per-network roles to AH workspace roles via a tenant-configurable role-mapping table
     - [ ] WebUI workspace settings: new "Chat rooms" section (per =WebUI-PRD.md= update) — table of bound rooms + "Connect a chat room" modal driving Flow A
     - [ ] WebUI AccountMenu: four-state badge model (online / pending_connect / not_connected / errored) per =WebUI-PRD.md=
@@ -538,7 +539,7 @@
     - test_name: room_flow_b_in_room_workspace_picker
       file: crates/ah-rest-server/tests/chat_rooms.rs
       description: A privately-bound user runs /connect (no token) in a group; the bot replies with a workspace picker listing only the workspaces the running user can reach; selecting workspace #2 inserts a binding for that workspace; a different user running /connect sees their own workspace list, not the first user's
-      status: pending
+      status: passed
     - test_name: room_authorization_invariant_revoked_access_blocks_flow_a
       file: crates/ah-rest-server/tests/chat_rooms.rs
       description: User mints a Flow-A token for workspace W; their access to W is revoked before they run /connect <token>; the room dispatcher re-checks access at consumption time and refuses to insert the binding; the JTI is NOT marked seen (so the rejection is final, not "use it later")
@@ -546,19 +547,19 @@
     - test_name: attention_buffer_vs_invoke_classifier
       file: crates/ah-rest-server/tests/group_attention.rs
       description: Table-driven classifier test over the addressed / un-addressed message corpus: plain text → Buffer; @bot mention → Invoke; reply-to-bot → Invoke; /ask command → Invoke; /unrelated command → Buffer; DM → Invoke (no buffering needed). Asserts no false positives on near-misses (e.g. @bot_lookalike)
-      status: pending
+      status: passed
     - test_name: attention_buffer_persists_unaddressed_messages
       file: crates/ah-rest-server/tests/group_attention.rs
       description: Bot receives 5 un-addressed messages followed by an @bot question; the workspace's channel_messages table contains all 5 + the question; the agent's invocation receives the 5 messages as context via chat_recent_history
-      status: pending
+      status: passed
     - test_name: agent_tool_chat_search_messages
       file: crates/ah-rest-server/tests/chat_tools.rs
       description: chat_search_messages returns matching rows from the workspace's channel_messages store; per-network retention bounds are respected; permission check refuses queries across workspaces the caller can't see
-      status: pending
+      status: passed
     - test_name: agent_tool_chat_get_user_and_list_room_members
       file: crates/ah-rest-server/tests/chat_tools.rs
       description: chat_get_user returns the user record from the network adapter (mocked); chat_list_room_members lists current members + their AH-binding-status (bound to workspace X / unbound); used by the agent to know whom it can DM directly
-      status: pending
+      status: passed
     - test_name: rbac_default_policy_allows_room_members
       file: crates/ah-rest-server/tests/chat_rbac.rs
       description: Default policy: any platform-side member of a bound room can invoke the agent; the agent executes as the workspace's service account; opt-in policy adds an allow-list and unlisted invokers get a polite "not authorized" reply (not silent ignore — auditable)

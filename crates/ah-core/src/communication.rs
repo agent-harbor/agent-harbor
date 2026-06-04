@@ -116,6 +116,20 @@ pub struct ConversationContext {
     pub chat_kind: Option<ChatKind>,
 }
 
+/// Reference to a message that was directly replied to.
+///
+/// Populated by transports that surface a reply-to relationship at the
+/// message level (Telegram `reply_to_message`, Slack `thread_ts`, …).
+/// M7 (Slice 2): used by the group attention model to detect "reply to
+/// bot" as an Invoke trigger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageReplyContext {
+    /// Platform-side user id of the user whose message was replied to.
+    pub platform_user_id: String,
+    /// Platform-side message id of the replied-to message.
+    pub message_id: String,
+}
+
 /// An inbound message received from a user through a channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundMessage {
@@ -139,6 +153,24 @@ pub struct InboundMessage {
     pub conversation: Option<ConversationContext>,
     /// When the message was received (Unix timestamp).
     pub timestamp: u64,
+    /// M7 (Slice 2): native mention list surfaced by the transport.
+    ///
+    /// For Telegram: a mix of `@username` strings (from `entities.mention`)
+    /// and numeric Telegram user ids stringified (from
+    /// `entities.text_mention`).  The dispatcher's
+    /// `AttentionClassifier` matches BOTH the bot's `platform_user_id`
+    /// AND its `@bot_handle` against this list, so callers do not need
+    /// to resolve `@username` → numeric id up-front.
+    ///
+    /// Empty when no mentions are present or when the transport does
+    /// not surface entity-level mention metadata (e.g. plain SMTP).
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    /// M7 (Slice 2): when the message is a direct reply, the original
+    /// message's sender platform_user_id + message id.  `None` for
+    /// non-reply messages.
+    #[serde(default)]
+    pub reply_to: Option<MessageReplyContext>,
 }
 
 /// Agent status events reported through channels.
@@ -810,6 +842,8 @@ mod tests {
             conversation: None,
             timestamp: 1234567890,
             platform_user_id: None,
+            mentions: Vec::new(),
+            reply_to: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let deserialized: InboundMessage = serde_json::from_str(&json).unwrap();
@@ -866,6 +900,8 @@ mod tests {
             conversation: None,
             timestamp: 100,
             platform_user_id: None,
+            mentions: Vec::new(),
+            reply_to: None,
         })
         .await
         .unwrap();
@@ -927,6 +963,8 @@ mod tests {
             conversation: None,
             timestamp: 1,
             platform_user_id: None,
+            mentions: Vec::new(),
+            reply_to: None,
         })
         .await
         .unwrap();
@@ -938,6 +976,8 @@ mod tests {
             conversation: None,
             timestamp: 2,
             platform_user_id: None,
+            mentions: Vec::new(),
+            reply_to: None,
         })
         .await
         .unwrap();
@@ -1050,6 +1090,8 @@ mod tests {
                 chat_kind: None,
             }),
             timestamp: 100,
+            mentions: Vec::new(),
+            reply_to: None,
         };
 
         let result = router.route_inbound(msg);
@@ -1078,6 +1120,8 @@ mod tests {
                 chat_kind: None,
             }),
             timestamp: 200,
+            mentions: Vec::new(),
+            reply_to: None,
         };
 
         assert!(router.route_inbound(msg).is_none());
@@ -1096,6 +1140,8 @@ mod tests {
             conversation: None,
             timestamp: 300,
             platform_user_id: None,
+            mentions: Vec::new(),
+            reply_to: None,
         };
 
         assert!(router.route_inbound(msg).is_none());
@@ -1233,6 +1279,8 @@ mod integration_tests {
                 chat_kind: None,
             }),
             timestamp: 1700000000,
+            mentions: Vec::new(),
+            reply_to: None,
         };
 
         let routed = router.route_inbound(inbound);

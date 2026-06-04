@@ -12,12 +12,13 @@
 //! attention model, agent tools, RBAC) live in their own files.
 
 use ah_bot_manager::{
-    CHAT_ROOM_BIND_SCOPE, Chat, ChatRoomBindingStore, JtiSeenSet, Message, MockTelegramApiClient,
-    StartTokenClaims, TelegramApiClient, Update, User, fresh_jti,
+    CHAT_ROOM_BIND_SCOPE, Chat, ChatBindingStore, ChatRoomBindingStore, JtiSeenSet, Message,
+    MockTelegramApiClient, StartTokenClaims, TelegramApiClient, Update, User, fresh_jti,
 };
 use ah_rest_server::Server;
 use ah_rest_server::channel_inbound::{
-    HandlerReply, WorkspaceAccessCheck, test_handler::ScriptedHandler,
+    HandlerReply, WorkspaceAccessCheck, WorkspaceChoice, WorkspaceListLookup,
+    test_handler::ScriptedHandler,
 };
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
@@ -80,6 +81,8 @@ fn push_group_message(
                 id: user_id,
                 is_bot: Some(false),
                 username: Some("alice".to_string()),
+                first_name: None,
+                last_name: None,
             }),
             chat: Chat {
                 id: chat_id,
@@ -87,6 +90,8 @@ fn push_group_message(
             },
             date: 1700000000 + update_id as u64,
             text: Some(text.to_string()),
+            entities: Vec::new(),
+            reply_to_message: None,
         }),
     });
 }
@@ -227,14 +232,15 @@ async fn room_token_flow_a_round_trip() {
     )
     .await;
 
-    // Step 2: a normal group message — the dispatcher should route it
-    // through the bound workspace's agent.  The scripted handler will
-    // receive the message.
-    push_group_message(&mock, 2, 12, group_chat_id, 5005, "hello agent");
+    // Step 2: an explicitly-addressed group message (M7 Slice 2's
+    // attention classifier requires an Invoke-trigger: `/ask`, `@bot`,
+    // or reply-to-bot).  The dispatcher should route this to the
+    // bound workspace's agent and the scripted handler will receive it.
+    push_group_message(&mock, 2, 12, group_chat_id, 5005, "/ask hello agent");
 
     let seen = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv()).await;
     let (inbound, ctx) = seen.expect("handler observed inbound within timeout").expect("recv");
-    assert_eq!(inbound.content, "hello agent");
+    assert_eq!(inbound.content, "/ask hello agent");
     assert_eq!(ctx.tenant.tenant_id().as_str(), claims.tenant_id);
 
     // The agent reply also went out.
@@ -371,4 +377,283 @@ async fn m7_migration_chat_rooms_table_round_trips() {
         .expect("upsert against freshly-migrated DB");
     assert!(binding.is_active());
     assert_eq!(binding.workspace_id, "ws-migration-test");
+}
+
+/// Fixed lookup that returns a different workspace list per
+/// `ah_user_id`.  Used by `room_flow_b_in_room_workspace_picker` to
+/// prove the picker filters per user.
+struct PerUserWorkspaceList {
+    by_user: std::collections::HashMap<String, Vec<WorkspaceChoice>>,
+}
+
+impl WorkspaceListLookup for PerUserWorkspaceList {
+    fn list_workspaces<'a>(
+        &'a self,
+        ah_user_id: &'a str,
+        _channel_type: &'a str,
+        _platform_user_id: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<WorkspaceChoice>, anyhow::Error>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let choices = self.by_user.get(ah_user_id).cloned().unwrap_or_default();
+        Box::pin(async move { Ok(choices) })
+    }
+}
+
+fn push_group_message_with_user(
+    mock: &MockTelegramApiClient,
+    update_id: i64,
+    message_id: i64,
+    chat_id: i64,
+    user_id: i64,
+    username: &str,
+    text: &str,
+) {
+    mock.push_update(Update {
+        update_id,
+        message: Some(Message {
+            message_id,
+            from: Some(User {
+                id: user_id,
+                is_bot: Some(false),
+                username: Some(username.to_string()),
+                ..Default::default()
+            }),
+            chat: Chat {
+                id: chat_id,
+                r#type: Some("group".to_string()),
+            },
+            date: 1700000000 + update_id as u64,
+            text: Some(text.to_string()),
+            ..Default::default()
+        }),
+    });
+}
+
+/// M7 Slice 2 verification: `room_flow_b_in_room_workspace_picker`.
+///
+/// Two users, each privately bound under the default tenant.  Inject a
+/// `WorkspaceListLookup` that gives user 1 two workspaces and user 2
+/// one workspace.  Run `/connect` in two different groups and assert:
+/// - user 1's picker lists `acme/web` + `acme/infra`,
+/// - user 1's selection of `2` binds `ws-b`,
+/// - user 2's picker lists only `beta-corp/api` (NOT user 1's
+///   workspaces — cross-user contamination check),
+/// - user 2's selection binds `ws-c` to a DIFFERENT room.
+#[tokio::test(flavor = "multi_thread")]
+async fn room_flow_b_in_room_workspace_picker() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let mock = Arc::new(MockTelegramApiClient::new());
+    mock.set_identity(ah_bot_manager::BotIdentity {
+        id: 99,
+        username: "AgentHarborBot".to_string(),
+    });
+
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: ":memory:".to_string(),
+        ..ServerConfig::default()
+    };
+    let mut state = DefaultServerDependencies::new(config).await.expect("deps").into_state();
+    state.platform_telegram_client = Some(mock.clone() as Arc<dyn TelegramApiClient>);
+
+    // Seed per-user workspace lookups.
+    let mut by_user: std::collections::HashMap<String, Vec<WorkspaceChoice>> =
+        std::collections::HashMap::new();
+    by_user.insert(
+        "ah-user-1".to_string(),
+        vec![
+            WorkspaceChoice {
+                tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                workspace_id: "ws-a".to_string(),
+                display_name: "acme/web".to_string(),
+            },
+            WorkspaceChoice {
+                tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                workspace_id: "ws-b".to_string(),
+                display_name: "acme/infra".to_string(),
+            },
+        ],
+    );
+    by_user.insert(
+        "ah-user-2".to_string(),
+        vec![WorkspaceChoice {
+            tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+            workspace_id: "ws-c".to_string(),
+            display_name: "beta-corp/api".to_string(),
+        }],
+    );
+    state.chat_workspace_list =
+        Some(Arc::new(PerUserWorkspaceList { by_user }) as Arc<dyn WorkspaceListLookup>);
+
+    // Pre-seed both users' private bindings so `/connect` (no-token)
+    // recognizes them as known identities.
+    let bindings: Arc<ChatBindingStore> = state.chat_bindings.clone();
+    bindings
+        .upsert(
+            "telegram",
+            "1001", // user 1's platform_user_id
+            "8001", // private DM chat
+            ah_local_db::DEFAULT_TENANT_ID,
+            "ah-user-1",
+        )
+        .await
+        .expect("user 1 binding");
+    bindings
+        .upsert(
+            "telegram",
+            "2002",
+            "8002",
+            ah_local_db::DEFAULT_TENANT_ID,
+            "ah-user-2",
+        )
+        .await
+        .expect("user 2 binding");
+
+    let room_store: Arc<ChatRoomBindingStore> = state.chat_room_bindings.clone();
+
+    let (handler, _seen_rx) = ScriptedHandler::new(Vec::<Option<HandlerReply>>::new());
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: ":memory:".to_string(),
+        ..ServerConfig::default()
+    };
+    let server = Server::with_state(config, state)
+        .await
+        .expect("server")
+        .with_chat_handler(handler);
+    let bound = server.bind().await.expect("bind");
+    let serve_handle = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    // User 1's group.
+    let group_a: i64 = -100000001;
+    // User 2's (different) group.
+    let group_b: i64 = -100000002;
+
+    // ---- User 1 runs /connect ----
+    push_group_message_with_user(&mock, 1, 11, group_a, 1001, "alice", "/connect");
+
+    // Wait for the picker reply listing acme/web + acme/infra.
+    poll_until(
+        "user 1 picker listed acme/web + acme/infra",
+        Duration::from_secs(10),
+        || {
+            let mock = mock.clone();
+            async move {
+                let out = mock.outbox();
+                out.iter().any(|m| {
+                    m.chat_id == group_a.to_string()
+                        && m.text.contains("acme/web")
+                        && m.text.contains("acme/infra")
+                })
+            }
+        },
+    )
+    .await;
+    // Cross-user contamination guard: user 1's picker MUST NOT include
+    // beta-corp/api.
+    let user1_picker_text = mock
+        .outbox()
+        .iter()
+        .find(|m| m.chat_id == group_a.to_string() && m.text.contains("acme/web"))
+        .map(|m| m.text.clone())
+        .expect("user 1 picker text");
+    assert!(
+        !user1_picker_text.contains("beta-corp/api"),
+        "user 1's picker leaked user 2's workspaces; text was: {user1_picker_text}"
+    );
+
+    // User 1 picks #2 (acme/infra → ws-b).
+    push_group_message_with_user(&mock, 2, 12, group_a, 1001, "alice", "2");
+    poll_until(
+        "user 1 binding lands for ws-b",
+        Duration::from_secs(10),
+        || {
+            let room_store = room_store.clone();
+            async move {
+                room_store
+                    .get_active("telegram", &group_a.to_string())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|b| b.is_active() && b.workspace_id == "ws-b")
+                    .unwrap_or(false)
+            }
+        },
+    )
+    .await;
+
+    let binding_a = room_store
+        .get_active("telegram", &group_a.to_string())
+        .await
+        .expect("get")
+        .expect("present");
+    assert_eq!(binding_a.workspace_id, "ws-b");
+    assert_eq!(binding_a.bound_by_ah_user_id, "ah-user-1");
+    assert_eq!(binding_a.tenant_id, ah_local_db::DEFAULT_TENANT_ID);
+
+    // ---- User 2 runs /connect in a DIFFERENT group ----
+    push_group_message_with_user(&mock, 3, 13, group_b, 2002, "bob", "/connect");
+    poll_until(
+        "user 2 picker listed beta-corp/api",
+        Duration::from_secs(10),
+        || {
+            let mock = mock.clone();
+            async move {
+                let out = mock.outbox();
+                out.iter()
+                    .any(|m| m.chat_id == group_b.to_string() && m.text.contains("beta-corp/api"))
+            }
+        },
+    )
+    .await;
+    let user2_picker_text = mock
+        .outbox()
+        .iter()
+        .find(|m| m.chat_id == group_b.to_string() && m.text.contains("beta-corp/api"))
+        .map(|m| m.text.clone())
+        .expect("user 2 picker text");
+    // Cross-user contamination guard the other way: user 2's picker
+    // MUST NOT include acme/web or acme/infra.
+    assert!(
+        !user2_picker_text.contains("acme/web") && !user2_picker_text.contains("acme/infra"),
+        "user 2's picker leaked user 1's workspaces; text was: {user2_picker_text}"
+    );
+
+    // User 2 selects #1 → ws-c.  Use the `/connect 1` form to exercise
+    // the alternative selection syntax.
+    push_group_message_with_user(&mock, 4, 14, group_b, 2002, "bob", "/connect 1");
+    poll_until(
+        "user 2 binding lands for ws-c",
+        Duration::from_secs(10),
+        || {
+            let room_store = room_store.clone();
+            async move {
+                room_store
+                    .get_active("telegram", &group_b.to_string())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|b| b.is_active() && b.workspace_id == "ws-c")
+                    .unwrap_or(false)
+            }
+        },
+    )
+    .await;
+    let binding_b = room_store
+        .get_active("telegram", &group_b.to_string())
+        .await
+        .expect("get")
+        .expect("present");
+    assert_eq!(binding_b.workspace_id, "ws-c");
+    assert_eq!(binding_b.bound_by_ah_user_id, "ah-user-2");
+
+    serve_handle.abort();
 }

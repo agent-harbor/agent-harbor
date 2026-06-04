@@ -51,6 +51,8 @@ fn make_update(update_id: i64, chat_id: i64, user_id: i64, text: &str) -> Update
                 id: user_id,
                 is_bot: Some(false),
                 username: Some(format!("user{user_id}")),
+                first_name: None,
+                last_name: None,
             }),
             chat: Chat {
                 id: chat_id,
@@ -58,6 +60,8 @@ fn make_update(update_id: i64, chat_id: i64, user_id: i64, text: &str) -> Update
             },
             date: 1700000000,
             text: Some(text.to_string()),
+            entities: Vec::new(),
+            reply_to_message: None,
         }),
     }
 }

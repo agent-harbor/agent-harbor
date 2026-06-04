@@ -137,6 +137,8 @@ fn telegram_inbound(text: &str, user_id: i64, chat_id: i64, message_id: i64) -> 
             chat_kind: Some(ah_core::communication::ChatKind::Private),
         }),
         timestamp: chrono::Utc::now().timestamp() as u64,
+        mentions: Vec::new(),
+        reply_to: None,
     }
 }
 
@@ -173,6 +175,9 @@ async fn start_command_creates_binding() {
         start_token_seen: seen,
         room_bindings: None,
         workspace_access: None,
+        workspace_list: None,
+        picker_state: None,
+        attention: None,
     });
 
     let msg = telegram_inbound(&format!("/start {token}"), 1001, 42, 7);
@@ -217,6 +222,9 @@ async fn start_command_rejects_expired_token() {
         start_token_seen: seen,
         room_bindings: None,
         workspace_access: None,
+        workspace_list: None,
+        picker_state: None,
+        attention: None,
     });
 
     let msg = telegram_inbound(&format!("/start {token}"), 2002, 43, 8);
@@ -264,6 +272,9 @@ async fn start_command_rejects_replayed_token() {
         start_token_seen: seen,
         room_bindings: None,
         workspace_access: None,
+        workspace_list: None,
+        picker_state: None,
+        attention: None,
     });
 
     // First use succeeds (binding created).
@@ -333,6 +344,9 @@ async fn dispatcher_routes_by_binding_lookup() {
         start_token_seen: seen,
         room_bindings: None,
         workspace_access: None,
+        workspace_list: None,
+        picker_state: None,
+        attention: None,
     });
 
     let msg = telegram_inbound("hi from the bound user", 4004, 55, 99);
@@ -382,6 +396,9 @@ async fn dispatcher_replies_with_link_hint_for_unbound_user() {
         start_token_seen: seen,
         room_bindings: None,
         workspace_access: None,
+        workspace_list: None,
+        picker_state: None,
+        attention: None,
     });
 
     let msg = telegram_inbound("hello stranger", 9999, 88, 1);
@@ -499,6 +516,8 @@ async fn shared_bot_end_to_end_onboarding_mock() {
                 id: 5005,
                 is_bot: Some(false),
                 username: Some("alice".to_string()),
+                first_name: None,
+                last_name: None,
             }),
             chat: Chat {
                 id: 7777,
@@ -506,6 +525,8 @@ async fn shared_bot_end_to_end_onboarding_mock() {
             },
             date: 1700000000,
             text: Some(format!("/start {token}")),
+            entities: Vec::new(),
+            reply_to_message: None,
         }),
     });
 
@@ -518,6 +539,8 @@ async fn shared_bot_end_to_end_onboarding_mock() {
                 id: 5005,
                 is_bot: Some(false),
                 username: Some("alice".to_string()),
+                first_name: None,
+                last_name: None,
             }),
             chat: Chat {
                 id: 7777,
@@ -525,6 +548,8 @@ async fn shared_bot_end_to_end_onboarding_mock() {
             },
             date: 1700000001,
             text: Some("hello agent".to_string()),
+            entities: Vec::new(),
+            reply_to_message: None,
         }),
     });
 
@@ -971,6 +996,8 @@ async fn chat_start_token_round_trip() {
                 id: 7777,
                 is_bot: Some(false),
                 username: Some("alice".to_string()),
+                first_name: None,
+                last_name: None,
             }),
             chat: Chat {
                 id: 9999,
@@ -978,6 +1005,8 @@ async fn chat_start_token_round_trip() {
             },
             date: 1700000000,
             text: Some(format!("/start {token}")),
+            entities: Vec::new(),
+            reply_to_message: None,
         }),
     });
     // Wait for the binding to land in the DB.
@@ -1006,6 +1035,8 @@ async fn chat_start_token_round_trip() {
                 id: 7777,
                 is_bot: Some(false),
                 username: Some("alice".to_string()),
+                first_name: None,
+                last_name: None,
             }),
             chat: Chat {
                 id: 9999,
@@ -1013,6 +1044,8 @@ async fn chat_start_token_round_trip() {
             },
             date: 1700000001,
             text: Some("hello bound agent".to_string()),
+            entities: Vec::new(),
+            reply_to_message: None,
         }),
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
@@ -1223,6 +1256,8 @@ async fn chat_bindings_list_and_revoke_across_networks() {
                 id: 1111,
                 is_bot: Some(false),
                 username: Some("zoe".to_string()),
+                first_name: None,
+                last_name: None,
             }),
             chat: Chat {
                 id: 100,
@@ -1230,6 +1265,8 @@ async fn chat_bindings_list_and_revoke_across_networks() {
             },
             date: 1700000099,
             text: Some("ping after revoke".to_string()),
+            entities: Vec::new(),
+            reply_to_message: None,
         }),
     });
     // The reply should be the link-hint — wait for one outbound, then

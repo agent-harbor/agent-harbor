@@ -120,6 +120,8 @@ impl SlackChannel {
                 chat_kind: None,
             }),
             timestamp,
+            mentions: Vec::new(),
+            reply_to: None,
         })
     }
 

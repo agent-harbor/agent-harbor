@@ -23,6 +23,7 @@ pub mod editor_retarget;
 pub mod error;
 pub mod executor;
 pub mod fleet_assignment;
+pub mod group_attention;
 pub mod handlers;
 pub mod middleware;
 pub mod milestone_parser;

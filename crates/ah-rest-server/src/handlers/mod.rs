@@ -10,6 +10,7 @@ pub mod chat_onboarding;
 pub mod chat_rooms;
 #[cfg(feature = "test-mocks")]
 pub mod chat_test;
+pub mod chat_tools;
 pub mod chat_webhook;
 pub mod context_files;
 pub mod delta;
