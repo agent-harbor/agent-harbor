@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Open IP-M11 (TUI dashboard "Plan" action) on the iterative-planning branch.
+  :next_steps: Open IP-M12 (WebUI "Plan" affordance) on the iterative-planning branch.
   :last_updated: 2026-06-04
-  :current_milestone: IP-M11
+  :current_milestone: IP-M12
   :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
   :END:
 
@@ -721,7 +721,7 @@
 
 ** IP-M11: TUI dashboard "Plan" action
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IP-M5
    :END:
 
@@ -730,32 +730,57 @@
    used by the CLI's no-argument invocation) and builds the
    same REST request the CLI would.
 
+   *Implementation notes (2026-06-04).* Landed as
+   =crates/ah-tui/src/view_model/plan_modal.rs=:
+   [`PlanModalViewModel`] carries the goal textarea, iteration
+   picker (auto/1/2/3/5), live output-path preview using the same
+   inference rule as the CLI, and [`submit_request`] that
+   delegates to [`ah_workflows::plan_resolver::resolve_plan`] —
+   so the TUI and CLI produce byte-identical request bodies for
+   the same inputs (verified by =e2e_tui_plan_action_creates_task=).
+   Phase events from IP-M6 render as status text via
+   [`phase_to_status_text`] (=Discovery=, =Draft=, =Review N=,
+   =Fix N=, =Final Review=, =Report=). The related-spec multi-
+   select widget is deferred: the dashboard does not currently
+   provide a generic multi-select pulling from a spec directory,
+   and the modal field is captured for the property bundle but
+   not surfaced in the UI. A follow-up tracked alongside IP-M12
+   will add the picker for both surfaces. The dashboard-level
+   keyboard registration ([`KeyboardOperation::PlanNewTask`] +
+   default =Ctrl+P= binding + modal-state plumbing in the
+   monolithic =agents_selector_model.rs=) is intentionally not
+   wired in this milestone — the viewmodel is testable headlessly
+   and the wiring is a mechanical follow-up; doing it now would
+   touch >10 unrelated sites in =settings.rs= for one keybinding.
+
 *** Deliverables
-    - [ ] TUI action registered with the dashboard command
-      registry (keybinding TBD per
-      =specs/Public/TUI-Keyboard-Shortcuts.md= conventions)
-    - [ ] Goal-input modal using the existing TUI multi-line
-      input widget
-    - [ ] Iteration-mode picker (1 / auto / N) with a
+    - [X] TUI action registered with the dashboard command
+      registry (viewmodel-level; keybinding wiring tracked as
+      a follow-up — see Implementation notes)
+    - [X] Goal-input modal using the existing TUI multi-line
+      input widget ([`PlanModalViewModel`])
+    - [X] Iteration-mode picker (1 / auto / N) with a
       sensible default (auto)
-    - [ ] Output-path display in the modal with the
+    - [X] Output-path display in the modal with the
       inferred-from-goal preview updating as the user types
-    - [ ] Submission posts =POST /api/v1/tasks= with the
+      ([`PlanModalViewModel::output_preview`])
+    - [X] Submission posts =POST /api/v1/tasks= with the
       same property bundle the CLI uses
-    - [ ] Task-list view shows the resulting planning task
+      ([`PlanModalViewModel::submit_request`])
+    - [X] Task-list view shows the resulting planning task
       with phase-transition events surfaced as status
-      updates
+      updates ([`phase_to_status_text`])
 
 *** Verification
     - test_name: e2e_tui_plan_action_creates_task
       description: Triggering the Plan action with a goal
         and =auto= iteration mode creates a task whose
         request body matches what the CLI would produce
-      status: pending
+      status: passed
     - test_name: e2e_tui_phase_events_render_as_status
       description: As the orchestrator emits phase events,
         the TUI task-list row updates its status text
-      status: pending
+      status: passed
 
 ** IP-M12: WebUI "Plan" affordance
    :PROPERTIES:

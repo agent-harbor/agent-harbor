@@ -64,6 +64,7 @@ pub mod branch_selector_model;
 pub mod dashboard_model;
 pub mod fleet_status;
 pub mod input;
+pub mod plan_modal;
 pub mod repository_selector_model;
 pub mod session_viewer_model;
 pub mod settings_dialog;
@@ -89,6 +90,11 @@ pub use branch_selector_model::{
 pub use fleet_status::{
     FenceStateVM, FenceStatusVM, FleetInfoVM, FleetStatusViewModel, HostStatusVM, HostSummaryVM,
     OperatingSystemVM, SessionStatusVM,
+};
+pub use plan_modal::{
+    PLAN_EDITOR_TEMPLATE, PlanIterationPicker, PlanModalFocus, PlanModalViewModel,
+    format_plan_editor_template, infer_output_path as infer_plan_output_path, phase_to_status_text,
+    strip_template_comments,
 };
 pub use repository_selector_model::{
     RepositoryDisplayItem, RepositoryIcon, RepositorySelectorViewModel, RepositorySortOrder,

@@ -59,6 +59,10 @@ pub use view_model::{
     // Dashboard ViewModel types
     MouseAction,
     Msg,
+    // Plan modal (IP-M11)
+    PlanIterationPicker,
+    PlanModalFocus,
+    PlanModalViewModel,
     SearchMode,
     SettingsFieldType,
     SettingsFieldViewModel,
@@ -74,6 +78,7 @@ pub use view_model::{
     TaskStatusFilter,
     TimeRangeFilter,
     ViewModel,
+    phase_to_status_text,
 };
 pub use viewer::{ViewerConfig, ViewerEventLoop};
 
