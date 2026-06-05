@@ -224,24 +224,85 @@ where
             continue;
         }
 
-        // Run the test function
-        match test_fn(*agent_type, scenario_path.to_path_buf()).await {
-            Ok(()) => {
-                info!("Matrix test: {:?} PASSED", agent_type);
-                results.record_pass(*agent_type);
+        // Run the test function. OpenCode (and occasionally other
+        // ACP-mode agents) has a documented transient where its
+        // internal server exits during ACP `initialize`, surfacing as
+        // `Initialize failed: Internal error: "server shut down
+        // unexpectedly"`. The single-shot tests in
+        // `tests/live_api_styles.rs` and `tests/live_translation.rs`
+        // already retry once on exactly this signature; we apply the
+        // same retry inside the matrix runner so every scenario it
+        // drives gets the same robustness. The retry only triggers on
+        // the documented transient signature — any other failure is
+        // surfaced on the first attempt as before.
+        const MAX_ATTEMPTS: usize = 2;
+        let mut last_outcome: Option<anyhow::Error> = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match test_fn(*agent_type, scenario_path.to_path_buf()).await {
+                Ok(()) => {
+                    if attempt > 1 {
+                        info!(
+                            "Matrix test: {:?} recovered on retry attempt {}",
+                            agent_type, attempt
+                        );
+                    } else {
+                        info!("Matrix test: {:?} PASSED", agent_type);
+                    }
+                    results.record_pass(*agent_type);
+                    last_outcome = None;
+                    break;
+                }
+                Err(e) if attempt < MAX_ATTEMPTS && is_transient_initialize_failure(&e) => {
+                    warn!(
+                        attempt,
+                        max_attempts = MAX_ATTEMPTS,
+                        error = %e,
+                        agent = ?agent_type,
+                        "Transient ACP initialize failure detected; retrying matrix test"
+                    );
+                    last_outcome = Some(e);
+                    continue;
+                }
+                Err(e) => {
+                    // `{:#}` renders the full anyhow context chain on
+                    // one line so the recorded failure names the
+                    // underlying cause, not just the outermost
+                    // `.context(...)` label.
+                    warn!("Matrix test: {:?} FAILED: {:#}", agent_type, e);
+                    results.record_failure(*agent_type, format!("{e:#}"));
+                    last_outcome = None;
+                    break;
+                }
             }
-            Err(e) => {
-                // `{:#}` renders the full anyhow context chain on one line so
-                // the recorded failure names the underlying cause, not just
-                // the outermost `.context(...)` label.
-                warn!("Matrix test: {:?} FAILED: {:#}", agent_type, e);
-                results.record_failure(*agent_type, format!("{e:#}"));
-            }
+        }
+        if let Some(err) = last_outcome {
+            warn!(
+                "Matrix test: {:?} FAILED after {} attempts: {:#}",
+                agent_type, MAX_ATTEMPTS, err
+            );
+            results.record_failure(*agent_type, format!("{err:#}"));
         }
     }
 
     debug!("Matrix test complete: {}", results.summary());
     results
+}
+
+/// Recognize the documented "OpenCode (and friends) startup transient":
+/// the agent's internal server occasionally exits during ACP `initialize`
+/// before the handshake completes, and the client reports
+/// `Initialize failed: Internal error: "server shut down unexpectedly"`.
+/// This helper is the single, shared signature check used by both the
+/// matrix runner and the per-API-style integration tests
+/// (`tests/live_api_styles.rs`, `tests/live_translation.rs`) so retry
+/// policy stays consistent across the test suite.
+///
+/// Any other initialize failure is left alone — only this one specific
+/// race is recognized as retry-eligible. The retry is one-shot in every
+/// call site that uses it.
+pub fn is_transient_initialize_failure(err: &anyhow::Error) -> bool {
+    let message = format!("{err:#}");
+    message.contains("Initialize failed") && message.contains("server shut down unexpectedly")
 }
 
 /// Assert that every configured matrix agent executed and passed.

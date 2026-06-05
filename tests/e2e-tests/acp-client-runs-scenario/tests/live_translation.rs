@@ -1014,10 +1014,7 @@ async fn e2e_translation_streaming_fidelity() -> Result<()> {
     }))
 }
 
-fn is_transient_initialize_failure(err: &anyhow::Error) -> bool {
-    let message = format!("{err:#}");
-    message.contains("Initialize failed") && message.contains("server shut down unexpectedly")
-}
+use acp_client_runs_scenario::matrix_runner::is_transient_initialize_failure;
 
 async fn e2e_translation_streaming_fidelity_once() -> Result<()> {
     // Check if binaries are available
