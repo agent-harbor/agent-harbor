@@ -145,17 +145,13 @@ pub struct PlanArgs {
     #[arg(long, value_name = "FILE")]
     pub fix_format: Option<PathBuf>,
 
-    /// Iteration mode: `1` = draft only (no review loop), `auto` = converge
-    /// loop bounded by --max-iterations, or a positive integer N (>=2) for
-    /// exactly N review-and-fix cycles followed by one final review pass.
-    /// The value `0` is rejected. Omitted entirely defaults to `auto`.
+    /// Iteration mode: `1` = draft only (no review loop), `auto` = the
+    /// agent reviews and refines until it judges the milestone file
+    /// clean, or a positive integer N (>=2) for exactly N review-and-fix
+    /// cycles followed by one final review pass. The value `0` is
+    /// rejected. Omitted entirely defaults to `auto`.
     #[arg(long, value_name = "VALUE")]
-    pub iteration: Option<String>,
-
-    /// Safety cap for `--iteration=auto`. Ignored in `1` and explicit-N
-    /// modes.
-    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_ITERATIONS)]
-    pub max_iterations: usize,
+    pub iterations: Option<String>,
 
     /// Skip the final review-only pass after the last fix. Reduces token
     /// cost; the milestone file may contain unverified fixes from the last
@@ -163,11 +159,11 @@ pub struct PlanArgs {
     #[arg(long)]
     pub no_final_review: bool,
 
-    /// Produce the draft only and exit before any review dispatch. Useful
-    /// for inspecting the planner's first output. In the iterative-planning
-    /// surface this also short-circuits provider discovery: the command
-    /// resolves the iteration mode and the inferred output path, prints
-    /// them, and exits with code 0 without contacting any LLM provider.
+    /// Produce the draft only and exit before launching the planning
+    /// agent. Useful for inspecting flag parsing and path inference. The
+    /// command resolves the iteration mode and the inferred output path,
+    /// prints them, and exits with code 0 without contacting any LLM
+    /// provider.
     #[arg(long)]
     pub dry_run: bool,
 
@@ -188,10 +184,6 @@ pub struct PlanArgs {
     pub force: bool,
 }
 
-/// Default safety cap for `--iteration=auto`. Matches the value documented
-/// in `specs/Public/Iterative-Planning.md` ("Flags" table).
-pub const DEFAULT_MAX_ITERATIONS: usize = 5;
-
 /// Editor template shown when `ah plan` is invoked without a goal
 /// argument. The literal copy mirrors the "Editor template" section in
 /// `specs/Public/Iterative-Planning.md`. Comment-line stripping uses the
@@ -203,8 +195,8 @@ pub const DEFAULT_MAX_ITERATIONS: usize = 5;
 /// - `{{INFERRED_OUTPUT_PATH}}` is filled at editor-open time with the
 ///   explicit `--output` path or `<inferred from goal>` when no path is
 ///   yet known.
-/// - `{{ITERATION_MODE}}` is filled with the source string the user
-///   passed to `--iteration` (`1`, `auto`, or `N`), defaulting to
+/// - `{{ITERATIONS}}` is filled with the source string the user
+///   passed to `--iterations` (`1`, `auto`, or `N`), defaulting to
 ///   `auto`.
 pub const PLAN_EDITOR_HINT: &str =
     "# Please describe what you want to plan above. Be specific about
@@ -219,7 +211,7 @@ pub const PLAN_EDITOR_HINT: &str =
 # Comment lines like this are stripped before processing.
 #
 # Output goes to:   {{INFERRED_OUTPUT_PATH}}
-# Iteration mode:   {{ITERATION_MODE}}";
+# Iterations:       {{ITERATIONS}}";
 
 /// Fill `PLAN_EDITOR_HINT` placeholders for the current flag values.
 ///
@@ -227,17 +219,17 @@ pub const PLAN_EDITOR_HINT: &str =
 /// value, or the path inferred from the goal text when one is available,
 /// or `None` to show `<inferred from goal>` (typical when the editor is
 /// opened with no goal yet). The iteration string is the raw
-/// `--iteration` value the user passed, or `auto` when the flag is
+/// `--iterations` value the user passed, or `auto` when the flag is
 /// omitted (matching the default documented in the "Flags" table).
-pub fn format_plan_editor_hint(output: Option<&Path>, iteration_raw: Option<&str>) -> String {
+pub fn format_plan_editor_hint(output: Option<&Path>, iterations_raw: Option<&str>) -> String {
     let output_str = match output {
         Some(p) => p.display().to_string(),
         None => "<inferred from goal>".to_string(),
     };
-    let iteration_str = iteration_raw.unwrap_or("auto");
+    let iterations_str = iterations_raw.unwrap_or("auto");
     PLAN_EDITOR_HINT
         .replace("{{INFERRED_OUTPUT_PATH}}", &output_str)
-        .replace("{{ITERATION_MODE}}", iteration_str)
+        .replace("{{ITERATIONS}}", iterations_str)
 }
 
 /// Strip the planning editor hint from saved editor output.
@@ -463,56 +455,47 @@ fn append_extension(path: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Parsed form of the `--iteration` flag.
+/// Parsed form of the `--iterations` flag.
 ///
 /// See `specs/Public/Iterative-Planning.md` and `Iterative-Planning-
-/// Decisions.md` D5: `--iteration=1` is the single-pass surface; omitting
-/// the flag entirely defaults to `Auto` with the `--max-iterations` cap.
+/// Decisions.md` D5: `--iterations=1` is the single-pass surface;
+/// omitting the flag entirely defaults to `Auto`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IterationMode {
-    /// `--iteration=1`: produce the draft only; skip the review loop.
+    /// `--iterations=1`: produce the draft only; skip the review loop.
     Single,
-    /// `--iteration=auto` (or no `--iteration` flag): converge loop with
-    /// the given safety cap.
-    Auto { max: usize },
-    /// `--iteration=N` for N >= 2: exactly N review-and-fix cycles
+    /// `--iterations=auto` (or no `--iterations` flag): the agent
+    /// reviews and refines until it judges the milestone file clean.
+    Auto,
+    /// `--iterations=N` for N >= 2: exactly N review-and-fix cycles
     /// followed by one final review-only pass.
     Fixed(usize),
 }
 
-/// Parse the `--iteration` flag value (if present) together with the
-/// `--max-iterations` cap into an [`IterationMode`].
+/// Parse the `--iterations` flag value (if present) into an
+/// [`IterationMode`].
 ///
 /// Rules:
-/// - `None`             => `Auto { max }` (default when the flag is
-///   absent; see decision D5).
-/// - `Some("auto")`     => `Auto { max }`.
+/// - `None`             => `Auto` (default when the flag is absent;
+///   see decision D5).
+/// - `Some("auto")`     => `Auto`.
 /// - `Some("1")`        => `Single`.
 /// - `Some("N")` (N>=2) => `Fixed(N)`.
 /// - `Some("0")`        => error (with a clear message).
 /// - Any other string   => error.
-pub fn parse_iteration_mode(
-    iteration: Option<&str>,
-    max_iterations: usize,
-) -> Result<IterationMode> {
-    let raw = match iteration {
-        None => {
-            return Ok(IterationMode::Auto {
-                max: max_iterations,
-            });
-        }
+pub fn parse_iteration_mode(iterations: Option<&str>) -> Result<IterationMode> {
+    let raw = match iterations {
+        None => return Ok(IterationMode::Auto),
         Some(s) => s.trim(),
     };
 
     if raw.eq_ignore_ascii_case("auto") {
-        return Ok(IterationMode::Auto {
-            max: max_iterations,
-        });
+        return Ok(IterationMode::Auto);
     }
 
     let n: usize = raw.parse().map_err(|_| {
         anyhow::anyhow!(
-            "invalid value for --iteration: '{}': expected '1', 'auto', \
+            "invalid value for --iterations: '{}': expected '1', 'auto', \
              or a positive integer",
             raw
         )
@@ -531,7 +514,7 @@ pub fn parse_iteration_mode(
 impl PlanArgs {
     /// Resolve the iteration mode from the parsed flag values.
     pub fn iteration_mode(&self) -> Result<IterationMode> {
-        parse_iteration_mode(self.iteration.as_deref(), self.max_iterations)
+        parse_iteration_mode(self.iterations.as_deref())
     }
 
     /// Resolve the final output path for a given goal.
@@ -560,7 +543,7 @@ impl PlanArgs {
     /// Returns `EditorError::EmptyTaskPrompt` if the user saved an
     /// empty file (after stripping the hint).
     pub fn prompt_goal_via_editor(&self) -> std::result::Result<String, EditorError> {
-        let hint = format_plan_editor_hint(self.output.as_deref(), self.iteration.as_deref());
+        let hint = format_plan_editor_hint(self.output.as_deref(), self.iterations.as_deref());
         let raw = edit_content_interactive_with_hint(None, &hint)?;
         let processed = process_plan_template(raw, &hint);
         let trimmed = processed.trim();
@@ -2360,14 +2343,14 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // IP-M1: --iteration / --max-iterations parsing
+    // IP-M1: --iterations parsing
     // ------------------------------------------------------------------
 
     #[test]
-    fn test_plan_args_iteration_parse_single() {
-        let cli = TestCli::try_parse_from(["test", "--iteration=1", "goal"])
-            .expect("--iteration=1 should parse");
-        assert_eq!(cli.plan.iteration.as_deref(), Some("1"));
+    fn test_plan_args_iterations_parse_single() {
+        let cli = TestCli::try_parse_from(["test", "--iterations=1", "goal"])
+            .expect("--iterations=1 should parse");
+        assert_eq!(cli.plan.iterations.as_deref(), Some("1"));
         assert_eq!(
             cli.plan.iteration_mode().expect("mode resolves"),
             IterationMode::Single
@@ -2375,21 +2358,19 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_args_iteration_parse_auto() {
-        let cli = TestCli::try_parse_from(["test", "--iteration=auto", "goal"])
-            .expect("--iteration=auto should parse");
+    fn test_plan_args_iterations_parse_auto() {
+        let cli = TestCli::try_parse_from(["test", "--iterations=auto", "goal"])
+            .expect("--iterations=auto should parse");
         assert_eq!(
             cli.plan.iteration_mode().expect("mode resolves"),
-            IterationMode::Auto {
-                max: DEFAULT_MAX_ITERATIONS,
-            }
+            IterationMode::Auto
         );
     }
 
     #[test]
-    fn test_plan_args_iteration_parse_fixed() {
-        let cli = TestCli::try_parse_from(["test", "--iteration=3", "goal"])
-            .expect("--iteration=3 should parse");
+    fn test_plan_args_iterations_parse_fixed() {
+        let cli = TestCli::try_parse_from(["test", "--iterations=3", "goal"])
+            .expect("--iterations=3 should parse");
         assert_eq!(
             cli.plan.iteration_mode().expect("mode resolves"),
             IterationMode::Fixed(3)
@@ -2397,12 +2378,12 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_args_iteration_zero_rejected() {
+    fn test_plan_args_iterations_zero_rejected() {
         // The flag parses (clap accepts the string), but iteration_mode()
         // rejects `0` with a clear error.
-        let cli = TestCli::try_parse_from(["test", "--iteration=0", "goal"])
-            .expect("--iteration=0 is accepted by the parser surface");
-        let err = cli.plan.iteration_mode().expect_err("--iteration=0 must be rejected");
+        let cli = TestCli::try_parse_from(["test", "--iterations=0", "goal"])
+            .expect("--iterations=0 is accepted by the parser surface");
+        let err = cli.plan.iteration_mode().expect_err("--iterations=0 must be rejected");
         let msg = err.to_string();
         assert!(
             msg.contains(">= 1") || msg.contains("auto"),
@@ -2414,23 +2395,10 @@ mod tests {
     fn test_plan_args_default_is_auto() {
         let cli =
             TestCli::try_parse_from(["test", "goal"]).expect("bare `ah plan goal` should parse");
-        assert!(cli.plan.iteration.is_none());
+        assert!(cli.plan.iterations.is_none());
         assert_eq!(
             cli.plan.iteration_mode().expect("mode resolves"),
-            IterationMode::Auto {
-                max: DEFAULT_MAX_ITERATIONS,
-            }
-        );
-    }
-
-    #[test]
-    fn test_plan_args_iteration_with_custom_max() {
-        let cli =
-            TestCli::try_parse_from(["test", "--iteration=auto", "--max-iterations", "9", "goal"])
-                .expect("--iteration=auto with custom cap should parse");
-        assert_eq!(
-            cli.plan.iteration_mode().expect("mode resolves"),
-            IterationMode::Auto { max: 9 }
+            IterationMode::Auto
         );
     }
 
@@ -2465,23 +2433,23 @@ mod tests {
             "hint must contain INFERRED_OUTPUT_PATH placeholder"
         );
         assert!(
-            PLAN_EDITOR_HINT.contains("{{ITERATION_MODE}}"),
-            "hint must contain ITERATION_MODE placeholder"
+            PLAN_EDITOR_HINT.contains("{{ITERATIONS}}"),
+            "hint must contain ITERATIONS placeholder"
         );
 
-        // With explicit --output and --iteration, both placeholders
+        // With explicit --output and --iterations, both placeholders
         // are filled in from the flag values.
         let hint = format_plan_editor_hint(Some(Path::new("plans/my.org")), Some("3"));
         assert!(hint.contains("plans/my.org"));
-        assert!(hint.contains("Iteration mode:   3"));
+        assert!(hint.contains("Iterations:       3"));
         assert!(!hint.contains("{{INFERRED_OUTPUT_PATH}}"));
-        assert!(!hint.contains("{{ITERATION_MODE}}"));
+        assert!(!hint.contains("{{ITERATIONS}}"));
 
         // With no flags, the output shows `<inferred from goal>` and
-        // the iteration defaults to `auto`.
+        // the iterations setting defaults to `auto`.
         let hint = format_plan_editor_hint(None, None);
         assert!(hint.contains("<inferred from goal>"));
-        assert!(hint.contains("Iteration mode:   auto"));
+        assert!(hint.contains("Iterations:       auto"));
     }
 
     /// Verifies `process_plan_template` strips the planning hint
@@ -2551,8 +2519,7 @@ mod tests {
             browser_executable: None,
             review: false,
             fix_format: None,
-            iteration: None,
-            max_iterations: DEFAULT_MAX_ITERATIONS,
+            iterations: None,
             no_final_review: false,
             dry_run: false,
             related_spec: Vec::new(),
@@ -2610,8 +2577,7 @@ mod tests {
             browser_executable: None,
             review: false,
             fix_format: None,
-            iteration: None,
-            max_iterations: DEFAULT_MAX_ITERATIONS,
+            iterations: None,
             no_final_review: false,
             dry_run: false,
             related_spec: Vec::new(),

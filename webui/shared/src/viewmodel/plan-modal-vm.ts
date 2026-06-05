@@ -4,30 +4,27 @@
  *
  * Plan Modal ViewModel (IP-M12)
  *
- * Powers the WebUI "Plan" affordance introduced by IP-M12 of the
- * iterative-planning campaign. Mirrors the Rust
+ * Powers the WebUI "Plan" affordance. Mirrors the Rust
  * `crates/ah-tui/src/view_model/plan_modal.rs` viewmodel so the WebUI,
- * the TUI, and the CLI produce byte-identical request bodies for the
- * same inputs (the contract is enforced by
- * `plan-modal-vm.test.ts::iterative_planning_bundle_matches_cli_shape`).
+ * the TUI, and the CLI surfaces all kick off equivalent planning tasks.
+ *
+ * Architecturally the iterative-planning feature is a *prompt generator*
+ * driving a single agent invocation. The WebUI does not assemble the
+ * outer-agent prompt itself; instead it submits a standard
+ * `CreateTaskRequest` whose `prompt` field is a `/plan iterations=<v>`
+ * workflow directive followed by the goal text. The daemon resolves the
+ * directive on the server side (via the shared
+ * `crates/ah-workflows/src/plan_resolver.rs` helper) so the WebUI, TUI,
+ * and CLI all share one substitution path.
  *
  * Responsibilities:
  *   - hold the multi-line goal textarea state,
- *   - hold the iteration-mode picker (1 / auto / N),
+ *   - hold the iteration picker (1 / auto / N),
  *   - derive a live output-path preview from the (comment-stripped) goal
  *     using the same kebab-case inference rule as the CLI surface,
  *   - hold the (currently optional) related-spec multi-select list,
  *   - build the `CreateTaskRequest`-shaped body the WebUI POSTs to
- *     `/api/v1/tasks` so the planning loop driver receives the same
- *     property bundle (`taskExecutor.iterativePlanning`) as the CLI.
- *
- * **Why a separate viewmodel?** The existing `DraftCardVM` powers the
- * generic Task Feed draft cards (single-line prompt, no iteration
- * mode, no output preview). Planning has a distinct surface — a
- * dedicated multi-line goal editor, iteration picker, and live output
- * inference — so a separate viewmodel keeps both surfaces simple and
- * lets the planning page have its own test surface for the
- * CLI/TUI/WebUI equivalence test.
+ *     `/api/v1/tasks`.
  */
 
 // =============================================================================
@@ -35,28 +32,11 @@
 // =============================================================================
 
 /**
- * Default safety cap for the auto-iteration loop. Mirrors
- * `DEFAULT_MAX_ITERATIONS` in
- * `crates/ah-workflows/src/plan_resolver.rs`.
- */
-export const DEFAULT_MAX_ITERATIONS = 5;
-
-/**
  * Default directory under which inferred output paths live, mirroring
  * `DEFAULT_OUTPUT_DIRECTORY` in
  * `crates/ah-workflows/src/plan_resolver.rs`.
  */
 export const DEFAULT_OUTPUT_DIRECTORY = 'specs/Public';
-
-/** Sub-agent prompt paths surfaced into the `iterativePlanning` bundle. */
-export const SUB_AGENT_PROMPT_DISCOVERY = 'ah-lib/workflows/iterative-planning/discovery.md';
-export const SUB_AGENT_PROMPT_STRUCTURAL_REVIEW =
-  'ah-lib/workflows/iterative-planning/structural-review.md';
-export const SUB_AGENT_PROMPT_TECHNICAL_REVIEW =
-  'ah-lib/workflows/iterative-planning/technical-review.md';
-
-/** Path to the outer-agent prompt template, surfaced into the bundle. */
-export const OUTER_AGENT_PROMPT_PATH = 'ah-lib/workflows/iterative-planning/outer-agent.md';
 
 /**
  * Editor template prefixed into the goal textarea when the modal opens
@@ -77,19 +57,15 @@ export const PLAN_EDITOR_TEMPLATE = [
   '# Comment lines like this are stripped before submission.',
   '#',
   '# Output goes to:   {{INFERRED_OUTPUT_PATH}}',
-  '# Iteration mode:   {{ITERATION_MODE}}',
+  '# Iterations:       {{ITERATIONS}}',
 ].join('\n');
 
 /**
  * Fill `PLAN_EDITOR_TEMPLATE` placeholders with current modal state.
- *
- * @param outputPreview - The live inferred path or the user's explicit
- *   override.
- * @param iteration - The picker's current selection.
  */
 export function formatPlanEditorTemplate(outputPreview: string, iteration: string): string {
   return PLAN_EDITOR_TEMPLATE.replace('{{INFERRED_OUTPUT_PATH}}', outputPreview).replace(
-    '{{ITERATION_MODE}}',
+    '{{ITERATIONS}}',
     iteration,
   );
 }
@@ -108,27 +84,21 @@ export function stripTemplateComments(content: string): string {
 }
 
 // =============================================================================
-// Iteration mode picker
+// Iteration picker
 // =============================================================================
 
-/**
- * Iteration mode picker value carried by the modal. `Auto` is the
- * default per `specs/Public/Iterative-Planning.md`.
- */
 export type PlanIteration = { kind: 'single' } | { kind: 'auto' } | { kind: 'fixed'; n: number };
 
 export const PLAN_ITERATION_AUTO: PlanIteration = { kind: 'auto' };
 export const PLAN_ITERATION_SINGLE: PlanIteration = { kind: 'single' };
 
-/** Construct a `Fixed(n)` iteration value. */
 export function planIterationFixed(n: number): PlanIteration {
   return { kind: 'fixed', n };
 }
 
 /**
- * Render the picker value as the string the REST contract expects in
- * `iterativePlanning.iteration` (see `IterationMode` in
- * `crates/ah-rest-api-contract/src/types.rs`).
+ * Render the picker value as the string used in the `/plan iterations=<v>`
+ * workflow directive (consumed server-side by `plan_resolver`).
  */
 export function planIterationAsRequestValue(p: PlanIteration): string {
   switch (p.kind) {
@@ -155,7 +125,7 @@ export function planIterationAsDisplayLabel(p: PlanIteration): string {
 
 /**
  * Cycle to the next picker option in the order
- * `auto → 1 → 2 → 3 → 5 → auto` (the CLI's documented common counts).
+ * `auto → 1 → 2 → 3 → 5 → auto`.
  */
 export function planIterationNext(p: PlanIteration): PlanIteration {
   switch (p.kind) {
@@ -171,7 +141,6 @@ export function planIterationNext(p: PlanIteration): PlanIteration {
   }
 }
 
-/** Cycle in the reverse direction of `planIterationNext`. */
 export function planIterationPrev(p: PlanIteration): PlanIteration {
   switch (p.kind) {
     case 'auto':
@@ -186,7 +155,6 @@ export function planIterationPrev(p: PlanIteration): PlanIteration {
   }
 }
 
-/** Parse the canonical four picker options the picker UI exposes. */
 export const PLAN_ITERATION_OPTIONS: readonly PlanIteration[] = [
   { kind: 'auto' },
   { kind: 'single' },
@@ -198,9 +166,6 @@ export const PLAN_ITERATION_OPTIONS: readonly PlanIteration[] = [
 // =============================================================================
 // Output-path inference (mirrors the Rust CLI / TUI surface)
 // =============================================================================
-//
-// Same rule as `ah-cli::plan::infer_output_path` and
-// `crates/ah-tui/src/view_model/plan_modal.rs::infer_output_path`.
 
 const INFER_VERB_PREFIXES = ['add', 'implement', 'introduce', 'build', 'plan', 'design'];
 
@@ -231,7 +196,6 @@ export function inferOutputPath(goal: string, directory: string): string {
     stem = 'plan';
   }
   const filename = `${stem}${MILESTONES_SUFFIX}`;
-  // Mimic Rust's PathBuf::join — no double-slash even if directory ends with `/`.
   const trimmedDir = directory.replace(/\/+$/, '');
   return trimmedDir.length === 0 ? filename : `${trimmedDir}/${filename}`;
 }
@@ -283,24 +247,17 @@ function normaliseToken(token: string): string {
 }
 
 // =============================================================================
-// Plan request bundle (CLI / TUI / WebUI shared shape)
+// Plan request body builder (CLI / TUI / WebUI shared shape)
 // =============================================================================
 
-/**
- * Inputs to `buildPlanCreateTaskRequest`. The fields mirror the
- * options carried by the `PlanModalViewModel` in the Rust TUI.
- */
+/** Inputs to `buildPlanCreateTaskRequest`. */
 export interface PlanRequestInputs {
   /** The user's goal text (already comment-stripped). */
   goal: string;
   /** Resolved output milestone-file path. */
   outputPath: string;
-  /** Iteration mode picker as a request value: `"1"`, `"auto"`, or `"N"`. */
+  /** Iteration picker as a request value: `"1"`, `"auto"`, or `"N"`. */
   iteration: string;
-  /** Safety cap (only used in `auto` mode but always surfaced). */
-  maxIterations: number;
-  /** Whether to skip the final review pass. */
-  noFinalReview?: boolean;
   /** Workspace-relative directory under which the output lives. */
   directory: string;
   /** Workspace-relative spec paths surfaced to the outer agent. */
@@ -308,51 +265,34 @@ export interface PlanRequestInputs {
 }
 
 /**
- * Build the `iterativePlanning` property bundle the REST backend
- * consumes via `taskExecutor.iterativePlanning`. Mirrors the JSON shape
- * produced by `ah_workflows::plan_resolver::resolve_plan`.
+ * Build the `/plan iterations=<v>` workflow directive that becomes the
+ * task description. The daemon's plan resolver substitutes this into
+ * the outer-agent prompt template (server side), keeping the WebUI,
+ * TUI, and CLI surfaces consistent without each one having to load the
+ * template.
  */
-export function buildIterativePlanningBundle(inputs: PlanRequestInputs): Record<string, unknown> {
-  return {
-    goal: inputs.goal,
-    outputPath: inputs.outputPath,
-    iteration: inputs.iteration,
-    maxIterations: inputs.maxIterations,
-    noFinalReview: inputs.noFinalReview ?? false,
-    outerAgentPrompt: OUTER_AGENT_PROMPT_PATH,
-    subAgentPrompts: {
-      discovery: SUB_AGENT_PROMPT_DISCOVERY,
-      structuralReview: SUB_AGENT_PROMPT_STRUCTURAL_REVIEW,
-      technicalReview: SUB_AGENT_PROMPT_TECHNICAL_REVIEW,
-    },
-    relatedSpecs: inputs.relatedSpecs,
-    directory: inputs.directory,
-  };
+export function buildPlanDirective(inputs: PlanRequestInputs): string {
+  const directiveOptions: string[] = [`iterations=${inputs.iteration}`];
+  directiveOptions.push(`output=${inputs.outputPath}`);
+  directiveOptions.push(`directory=${inputs.directory}`);
+  if (inputs.relatedSpecs.length > 0) {
+    directiveOptions.push(`related-specs=${inputs.relatedSpecs.join(',')}`);
+  }
+  return `/plan ${directiveOptions.join(' ')}\n${inputs.goal}`;
 }
 
 /**
  * Build the full `CreateTaskRequest`-shaped body the WebUI POSTs to
- * `/api/v1/tasks`. Type-erased to `Record<string, unknown>` because the
- * existing `CreateTaskRequest` interface in the rest-client package
- * does not yet describe the `iterativePlanning` extension (that
- * extension lives in the REST contract spec; updating the TS surface
- * across packages is tracked as a backend follow-up — see IP-M5
- * implementation notes).
- *
- * The body matches what the CLI's `ah plan` and the TUI's
- * `PlanModalViewModel::submit_request` emit, so an end-to-end client
- * round-trip test can compare bytes between the three surfaces.
+ * `/api/v1/tasks`. The body is a standard task-creation request whose
+ * description (`prompt` field) is the `/plan iterations=<v>` directive.
+ * The daemon resolves the directive server-side via the shared
+ * `plan_resolver` helper.
  */
-export function buildPlanCreateTaskRequest(
-  inputs: PlanRequestInputs,
-  outerAgentPrompt: string,
-): Record<string, unknown> {
+export function buildPlanCreateTaskRequest(inputs: PlanRequestInputs): Record<string, unknown> {
   return {
-    prompt: outerAgentPrompt,
+    prompt: buildPlanDirective(inputs),
     taskExecutor: {
       engine: 'agent-harbor',
-      mode: 'iterative-planning',
-      iterativePlanning: buildIterativePlanningBundle(inputs),
     },
   };
 }
@@ -375,8 +315,6 @@ export interface PlanModalVMConfig {
   goal: string;
   /** Current iteration picker value. */
   iteration: PlanIteration;
-  /** Optional safety cap override; defaults to {@link DEFAULT_MAX_ITERATIONS}. */
-  maxIterations?: number;
   /** Optional override of {@link DEFAULT_OUTPUT_DIRECTORY}. */
   directory?: string;
   /** When set, beats the inference and is returned verbatim by `outputPreview`. */
@@ -385,8 +323,6 @@ export interface PlanModalVMConfig {
   relatedSpecs?: string[];
   /** Available related specs to surface in the multi-select (may be empty). */
   availableRelatedSpecs?: RelatedSpecItem[];
-  /** Whether to skip the final review pass (rare; off by default). */
-  noFinalReview?: boolean;
   /** Whether a submission is in progress. */
   isSubmitting?: boolean;
 }
@@ -418,10 +354,6 @@ export class PlanModalVM {
     return this.config.iteration;
   }
 
-  get maxIterations(): number {
-    return this.config.maxIterations ?? DEFAULT_MAX_ITERATIONS;
-  }
-
   get directory(): string {
     return this.config.directory ?? DEFAULT_OUTPUT_DIRECTORY;
   }
@@ -438,10 +370,6 @@ export class PlanModalVM {
     return this.config.availableRelatedSpecs ?? [];
   }
 
-  get noFinalReview(): boolean {
-    return this.config.noFinalReview ?? false;
-  }
-
   get isSubmitting(): boolean {
     return this.config.isSubmitting ?? false;
   }
@@ -455,10 +383,9 @@ export class PlanModalVM {
 
   /**
    * Live output-path preview. Returns the override unchanged when set;
-   * otherwise infers from the comment-stripped goal under
-   * `directory`. When the goal is empty after stripping, returns the
-   * placeholder `<inferred from goal>` so the user sees what the
-   * inference will do.
+   * otherwise infers from the comment-stripped goal under `directory`.
+   * When the goal is empty after stripping, returns the placeholder
+   * `<inferred from goal>` so the user sees what the inference will do.
    */
   get outputPreview(): string {
     if (this.config.outputOverride !== undefined) {
@@ -469,12 +396,7 @@ export class PlanModalVM {
     return inferOutputPath(goal, this.directory);
   }
 
-  /**
-   * Resolved output path that goes into the request body. Unlike
-   * {@link outputPreview}, never returns the `<inferred from goal>`
-   * placeholder — callers are expected to have verified
-   * {@link isSubmittable} first.
-   */
+  /** Resolved output path that goes into the request body. */
   get resolvedOutputPath(): string {
     if (this.config.outputOverride !== undefined) {
       return this.config.outputOverride;
@@ -535,40 +457,30 @@ export class PlanModalVM {
    * Build the `CreateTaskRequest`-shaped body to POST. Throws when the
    * modal is not submittable; callers should check {@link isSubmittable}
    * first.
-   *
-   * `outerAgentPrompt` is supplied by the caller — typically loaded
-   * from the embedded ah-lib bundle or, in WebUI integration tests, a
-   * placeholder string. Passing it in keeps this method headlessly
-   * testable.
    */
-  buildRequestBody(outerAgentPrompt: string): Record<string, unknown> {
+  buildRequestBody(): Record<string, unknown> {
     if (this.strippedGoal.length === 0) {
       throw new Error('Plan goal is empty');
     }
-    return buildPlanCreateTaskRequest(
-      {
-        goal: this.strippedGoal,
-        outputPath: this.resolvedOutputPath,
-        iteration: this.iterationRequestValue,
-        maxIterations: this.maxIterations,
-        noFinalReview: this.noFinalReview,
-        directory: this.directory,
-        relatedSpecs: this.relatedSpecs,
-      },
-      outerAgentPrompt,
-    );
+    return buildPlanCreateTaskRequest({
+      goal: this.strippedGoal,
+      outputPath: this.resolvedOutputPath,
+      iteration: this.iterationRequestValue,
+      directory: this.directory,
+      relatedSpecs: this.relatedSpecs,
+    });
   }
 }
 
 // =============================================================================
-// Phase-event rendering (IP-M6 / IP-M7 — used by the task detail view)
+// Phase-event rendering (used by the task detail view)
 // =============================================================================
 
 /**
- * Canonical phase names emitted by the planning loop driver. Order
- * matches the `Discovery → Draft → Review → Fix → FinalReview →
- * Report` sequence documented in `specs/Public/Iterative-Planning-
- * Pattern.md`.
+ * Canonical phase names emitted by the planning agent as part of its
+ * streamed output. Order matches the `Discovery → Draft → Review → Fix
+ * → FinalReview → Report` sequence documented in
+ * `specs/Public/Iterative-Planning.md`.
  */
 export type PlanPhaseName = 'Discovery' | 'Draft' | 'Review' | 'Fix' | 'FinalReview' | 'Report';
 
@@ -583,13 +495,13 @@ export const PLAN_PHASE_ORDER: readonly PlanPhaseName[] = [
 ];
 
 /**
- * Map a phase identifier coming off the orchestrator event stream into
- * the human-friendly status text the task detail page should display.
+ * Map a phase identifier coming off the agent's streamed output into the
+ * human-friendly status text the task detail page should display.
  *
  * Mirrors `phase_to_status_text` in
  * `crates/ah-tui/src/view_model/plan_modal.rs` (a TUI/WebUI shared
  * mapping). Unknown phases fall through unchanged so future phases
- * added by the orchestrator render reasonably out of the box.
+ * added by the agent render reasonably out of the box.
  */
 export function phaseToStatusText(phase: string, iteration?: number): string {
   const canonical = phase.trim();
@@ -626,18 +538,13 @@ export interface PlanPhaseRow {
 }
 
 /**
- * Build a phase-timeline view by folding a chronological stream of
- * phase events into a list of rows. The most recent event determines
- * which phase is active; earlier phases are marked `done`, later
- * phases `pending`.
- *
- * Each `Review N` / `Fix N` pair is collapsed to a single row labelled
- * `Review N` / `Fix N`. Unknown phases are passed through verbatim and
- * placed at the end of the list (after the canonical phases) so they
- * remain visible even when the orchestrator adds new phases.
+ * A phase event consumed by `buildPhaseTimeline`. The agent emits these
+ * as part of its streamed output (typically by writing a recognised
+ * line such as `[phase] Review 2`); the WebUI's event router parses
+ * them out of the generic task event stream and feeds them here.
  */
 export interface PlanPhaseEvent {
-  /** Phase name as emitted by the orchestrator. */
+  /** Phase name as emitted by the agent. */
   phase: string;
   /** Iteration index for `Review` / `Fix` (1-based). Optional. */
   iteration?: number;
@@ -645,20 +552,21 @@ export interface PlanPhaseEvent {
   ts?: number | string | undefined;
 }
 
+/**
+ * Build a phase-timeline view by folding a chronological stream of
+ * phase events into a list of rows. The most recent event determines
+ * which phase is active; earlier phases are marked `done`, later
+ * phases `pending`.
+ */
 export function buildPhaseTimeline(events: PlanPhaseEvent[]): PlanPhaseRow[] {
-  // Stable sort by ts (numeric or ISO string). Events without ts keep
-  // their insertion order, so the caller can pre-sort if they want.
   const ordered = [...events].sort((a, b) => compareTs(a.ts, b.ts));
   const lastEvent = ordered[ordered.length - 1];
 
-  // Track for each canonical (or iteration-indexed) row whether the
-  // orchestrator has visited it at any point in the stream.
   const visitedRows = new Set<string>();
   for (const ev of ordered) {
     visitedRows.add(rowKey(ev.phase, ev.iteration));
   }
 
-  // The "active" row is the one matching the most recent event.
   const activeKey =
     lastEvent !== undefined ? rowKey(lastEvent.phase, lastEvent.iteration) : undefined;
 
@@ -695,7 +603,7 @@ export function buildPhaseTimeline(events: PlanPhaseEvent[]): PlanPhaseRow[] {
   }
 
   // Append any unknown (non-canonical) phases at the end so future
-  // orchestrator phases still render.
+  // agent phases still render.
   for (const ev of ordered) {
     const isCanonical = (PLAN_PHASE_ORDER as readonly string[]).includes(ev.phase);
     if (isCanonical) continue;
@@ -736,17 +644,6 @@ function collectIterations(events: PlanPhaseEvent[], phase: PlanPhaseName): numb
   return [...set].sort((a, b) => a - b);
 }
 
-/**
- * Classify a single row's status. A row is `active` when its key
- * matches the latest event, `done` when the orchestrator has visited
- * it at some prior point, and `pending` otherwise.
- *
- * We rely on the visited-set rather than canonical phase indices
- * because the orchestrator alternates `Review N` / `Fix N` across
- * iterations, and a strict canonical-index comparison would
- * incorrectly mark earlier `Fix` rows as `pending` after a later
- * `Review` event with a higher iteration index.
- */
 function classifyRow(
   key: string,
   activeKey: string | undefined,

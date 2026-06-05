@@ -3,8 +3,7 @@
 You are the orchestrator of an iterative planning session. Your job is to
 produce a milestone file that captures a plan for the goal stated below, then
 refine it through one or more rounds of independent review until it converges
-on a clean, factually-grounded plan — or until the configured iteration budget
-is exhausted.
+on a clean, factually-grounded plan.
 
 You do not implement the plan. You produce the milestone file. Implementation
 happens later, in separate sessions consuming the file you write.
@@ -13,10 +12,11 @@ happens later, in separate sessions consuming the file you write.
 
 - **Goal**: `{{GOAL}}`
 - **Output path**: `{{OUTPUT_PATH}}` (a `.milestones.org` file)
-- **Iteration mode**: `{{ITERATION_MODE}}` — one of:
+- **Iterations**: `{{ITERATIONS}}` — one of:
   - `1` — draft only; no review loop
-  - `auto` — review and refine until two reviewers report clean, with a
-    safety cap of `{{MAX_ITERATIONS}}` (default 5) iterations
+  - `auto` — review and refine until two reviewers report clean. Use
+    your judgment about when further iteration won't help; stop when
+    you have a clean draft.
   - `<N>` — exactly N review-and-fix iterations followed by one final
     review-only pass to confirm the last fix landed cleanly
 - **Repository root**: `{{REPO_ROOT}}`
@@ -96,19 +96,21 @@ The only exception is when the first review pass returns "fundamental shape
 is wrong" — in which case a full re-draft is justified, but the new draft
 must still ground itself in the discovery inventory.
 
-### 6. Stop when reviewers agree, or when the budget is spent
+### 6. Stop when reviewers agree, or when further review won't help
 
-Iteration is bounded. The stop conditions are:
+You decide when to stop. The stop conditions are:
 
 - Both reviewers report no findings → output the file and stop.
-- Iteration cap is reached → output the file with the unresolved findings
-  appended as a "Known issues" section so the consumer can see what is
-  uncertain.
 - Reviewers keep finding the SAME unresolved finding two iterations in a row
   → output the file and append the finding as known-issue with your
   explicit decision recorded ("contested but verified correct" or "deferred
   to a follow-up"). Do not let a reviewer hold the loop hostage on a
   single contested item.
+- You judge that further iteration would not improve the artifact → output
+  the file with any remaining concerns appended as a "Known issues"
+  section so the consumer can see what is uncertain. Use this judgment
+  sparingly; prefer to converge through additional review when the issues
+  are concrete.
 
 ## Phases
 
@@ -162,7 +164,7 @@ Discipline checks while drafting:
 - The dependency graph between milestones is acyclic and every
   `:depends_on:` reference points to an earlier milestone in the file.
 
-If `{{ITERATION_MODE}}` is `1`, stop here. Write the file and exit.
+If `{{ITERATIONS}}` is `1`, stop here. Write the file and exit.
 
 ### Phase C — Review (runs once per iteration in modes `auto` and `<N>`)
 

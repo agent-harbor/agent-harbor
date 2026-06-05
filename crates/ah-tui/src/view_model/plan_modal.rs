@@ -42,7 +42,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ah_workflows::plan_resolver::{
-    DEFAULT_MAX_ITERATIONS, DEFAULT_OUTPUT_DIRECTORY, PlanBlock, ResolvedPlan, resolve_plan,
+    DEFAULT_OUTPUT_DIRECTORY, PlanBlock, ResolvedPlan, resolve_plan,
 };
 
 /// Editor template prefixed into the goal textarea when the Plan modal
@@ -62,7 +62,7 @@ pub const PLAN_EDITOR_TEMPLATE: &str = "# Please describe what you want to plan 
      # Comment lines like this are stripped before submission.\n\
      #\n\
      # Output goes to:   {{INFERRED_OUTPUT_PATH}}\n\
-     # Iteration mode:   {{ITERATION_MODE}}";
+     # Iterations:       {{ITERATIONS}}";
 
 /// Fill `PLAN_EDITOR_TEMPLATE` placeholders with current modal state.
 ///
@@ -71,7 +71,7 @@ pub const PLAN_EDITOR_TEMPLATE: &str = "# Please describe what you want to plan 
 pub fn format_plan_editor_template(output_preview: &str, iteration: &str) -> String {
     PLAN_EDITOR_TEMPLATE
         .replace("{{INFERRED_OUTPUT_PATH}}", output_preview)
-        .replace("{{ITERATION_MODE}}", iteration)
+        .replace("{{ITERATIONS}}", iteration)
 }
 
 /// Strip `#`-prefixed comment lines from a goal textarea before
@@ -105,9 +105,9 @@ pub enum PlanIterationPicker {
 }
 
 impl PlanIterationPicker {
-    /// Render this picker value as the string the REST contract expects
-    /// in `iterativePlanning.iteration` (see `IterationMode` in
-    /// `ah-rest-api-contract/src/types.rs`).
+    /// Render this picker value as the string used in the `/plan
+    /// iterations=<v>` workflow directive (consumed server-side by
+    /// `ah_workflows::plan_resolver::resolve_plan`).
     pub fn as_request_value(&self) -> String {
         match self {
             Self::Single => "1".to_string(),
@@ -210,11 +210,6 @@ pub struct PlanModalViewModel {
     /// Iteration-mode picker value.
     pub iteration: PlanIterationPicker,
 
-    /// Safety cap for `auto` mode. Surfaced for the REST contract and
-    /// not editable in the modal in this milestone (the default mirrors
-    /// the CLI default).
-    pub max_iterations: usize,
-
     /// Workspace-relative directory under which inferred output paths
     /// live (default: `specs/Public`).
     pub directory: PathBuf,
@@ -251,7 +246,6 @@ impl PlanModalViewModel {
             goal: template,
             cursor_position: 0,
             iteration,
-            max_iterations: DEFAULT_MAX_ITERATIONS,
             directory: PathBuf::from(DEFAULT_OUTPUT_DIRECTORY),
             output_override: None,
             related_specs: Vec::new(),
@@ -334,11 +328,7 @@ impl PlanModalViewModel {
         }
 
         let mut options = BTreeMap::new();
-        options.insert("iteration".to_string(), self.iteration.as_request_value());
-        options.insert(
-            "max-iterations".to_string(),
-            self.max_iterations.to_string(),
-        );
+        options.insert("iterations".to_string(), self.iteration.as_request_value());
         options.insert("output".to_string(), self.output_preview_for_request(&goal));
         options.insert(
             "directory".to_string(),
@@ -509,7 +499,7 @@ mod tests {
         let vm = PlanModalViewModel::new();
         assert_eq!(vm.iteration, PlanIterationPicker::Auto);
         assert!(vm.goal.contains("Please describe what you want to plan"));
-        assert!(vm.goal.contains("Iteration mode:   auto"));
+        assert!(vm.goal.contains("Iterations:       auto"));
         assert!(vm.goal.contains("Output goes to:   <inferred from goal>"));
         assert_eq!(vm.focus, PlanModalFocus::Goal);
         assert!(

@@ -1,11 +1,11 @@
 # Milestone Planning
 
 > **Template role:** this is the **single-pass generation** template,
-> invoked by `ah plan --iteration=1`. It is the legacy mode retained
+> invoked by `ah plan --iterations=1`. It is the legacy mode retained
 > for callers that explicitly opt out of the iterative discovery →
 > draft → review → fix loop.
 >
-> The default `ah plan` invocation (`--iteration=auto`) uses the
+> The default `ah plan` invocation (`--iterations=auto`) uses the
 > iterative-mode templates under
 > [`ah-lib/workflows/iterative-planning/`](iterative-planning/)
 > instead — see

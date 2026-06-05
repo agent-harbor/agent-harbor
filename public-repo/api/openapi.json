@@ -2956,69 +2956,6 @@
         "type": "string",
         "description": "Idempotency key for POST requests (ULID format)"
       },
-      "IterationMode": {
-        "oneOf": [
-          {
-            "type": "integer",
-            "format": "int32",
-            "description": "A positive integer iteration count (`>= 1`). The value `0` is\nrejected at validation time.",
-            "minimum": 0
-          },
-          {
-            "type": "string",
-            "description": "A string-encoded mode: either `\"auto\"` or a positive integer.\nStrings of the form `\"0\"` are rejected at validation time."
-          }
-        ],
-        "description": "Iteration mode for the iterative-planning execution flavour.\n\nMirrors the `--iteration` flag documented in\n`specs/Public/Iterative-Planning.md`:\n\n- `\"auto\"` — loop until both reviewers report clean (with a safety cap)\n- A positive integer `N >= 1` — exactly `N` review-and-fix cycles\nfollowed by one final review-only pass; `N = 1` means draft only\n\nThe literal integer `0` and the string `\"0\"` are rejected by the\ncontract validator (see `IterativePlanningOptions::validate`)."
-      },
-      "IterativePlanningOptions": {
-        "type": "object",
-        "description": "Property bundle describing an iterative-planning run.\n\nThis is the contract surfaced to the backend when\n`taskExecutor.mode = \"iterative-planning\"`. The full user-facing\nschema is documented in `specs/Public/Iterative-Planning.md` under\n\"Properties surfaced to the backend\".\n\n## Example JSON\n```json\n{\n\"outputPath\": \"specs/Public/Per-Tenant-Sharding.milestones.org\",\n\"iteration\": \"auto\",\n\"maxIterations\": 5,\n\"noFinalReview\": false,\n\"outerAgentPrompt\": \"ah-lib/workflows/iterative-planning/outer-agent.md\",\n\"subAgentPrompts\": {\n\"discovery\": \"ah-lib/workflows/iterative-planning/discovery.md\",\n\"structuralReview\": \"ah-lib/workflows/iterative-planning/structural-review.md\",\n\"technicalReview\": \"ah-lib/workflows/iterative-planning/technical-review.md\"\n},\n\"relatedSpecs\": [\n\"specs/Public/Long-Horizon-Task-Execution.md\"\n]\n}\n```",
-        "required": [
-          "outputPath",
-          "iteration",
-          "outerAgentPrompt"
-        ],
-        "properties": {
-          "iteration": {
-            "$ref": "#/components/schemas/IterationMode"
-          },
-          "maxIterations": {
-            "type": "integer",
-            "format": "int32",
-            "description": "Safety cap for `auto` mode. Ignored in fixed-count modes.",
-            "nullable": true,
-            "minimum": 0
-          },
-          "noFinalReview": {
-            "type": "boolean",
-            "description": "When true, suppress the final review-only pass.",
-            "nullable": true
-          },
-          "outerAgentPrompt": {
-            "type": "string",
-            "description": "Path to the outer-agent prompt template\n(`ah-lib/workflows/iterative-planning/outer-agent.md`)."
-          },
-          "outputPath": {
-            "type": "string",
-            "description": "Resolved milestone-file output path (workspace-relative)."
-          },
-          "relatedSpecs": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Workspace-relative paths to specs that should be surfaced to the\nouter agent as related reading."
-          },
-          "subAgentPrompts": {
-            "type": "object",
-            "description": "Map of sub-agent role (`discovery`, `structuralReview`,\n`technicalReview`, ...) to prompt-template path.",
-            "additionalProperties": {
-              "type": "string"
-            }
-          }
-        }
-      },
       "LeaderPreference": {
         "type": "object",
         "description": "Preference for leader selection within a fleet.\n\nAllows specifying a preferred OS or specific host to act as the leader.\nIf both are set, the specific host takes precedence.",
@@ -7103,23 +7040,10 @@
       },
       "TaskExecutorRequest": {
         "type": "object",
-        "description": "Task executor configuration for API requests.\n\nCombines the executor engine selection with Node.js interpreter settings.\nThe `nodejs_interpreter` setting is only relevant when `engine` is set to\n`agent-harbor`.\n\n## Default Values\n- For REST API requests: `engine` defaults to `native`\n- For GUI requests: `engine` defaults to `agent-harbor`\n\n## Example JSON\n```json\n{\n\"taskExecutor\": {\n\"engine\": \"agent-harbor\",\n\"nodejsInterpreter\": \"electron\"\n}\n}\n```\n\n## Iterative-planning mode\nWhen `engine = \"agent-harbor\"`, the optional `mode` field selects\nbetween loop-driver execution flavours. The value\n`\"iterative-planning\"` activates the iterative discovery → draft →\nreview → fix workflow and requires an accompanying\n`iterativePlanning` property bundle. The schema for the bundle is\ndocumented in `specs/Public/Iterative-Planning.md` under\n\"Properties surfaced to the backend\".",
+        "description": "Task executor configuration for API requests.\n\nCombines the executor engine selection with Node.js interpreter settings.\nThe `nodejs_interpreter` setting is only relevant when `engine` is set to\n`agent-harbor`.\n\n## Default Values\n- For REST API requests: `engine` defaults to `native`\n- For GUI requests: `engine` defaults to `agent-harbor`\n\n## Example JSON\n```json\n{\n\"taskExecutor\": {\n\"engine\": \"agent-harbor\",\n\"nodejsInterpreter\": \"electron\"\n}\n}\n```\n",
         "properties": {
           "engine": {
             "$ref": "#/components/schemas/TaskExecutorEngineConfig"
-          },
-          "iterativePlanning": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/IterativePlanningOptions"
-              }
-            ],
-            "nullable": true
-          },
-          "mode": {
-            "type": "string",
-            "description": "Loop-driver execution flavour. Valid only when\n`engine = \"agent-harbor\"`. Currently the only recognised value\nis `\"iterative-planning\"`, which requires a matching\n`iterativePlanning` property bundle on this request.",
-            "nullable": true
           },
           "nodejsInterpreter": {
             "allOf": [

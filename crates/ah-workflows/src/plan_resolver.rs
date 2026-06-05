@@ -13,30 +13,13 @@
 //!
 //! The resolver substitutes placeholders into the outer-agent prompt
 //! template (`ah-lib/workflows/iterative-planning/outer-agent.md`) and
-//! produces the property bundle the REST backend consumes via
-//! `taskExecutor.iterativePlanning`.
+//! produces a standard `CreateTaskRequest` body whose `prompt` field is
+//! the substituted outer-agent prompt. The agent itself decides when to
+//! stop iterating; no special REST mode is required.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-
-/// Default safety cap for the auto-iteration loop. Mirrors the default in
-/// the CLI surface (`ah plan --max-iterations`).
-pub const DEFAULT_MAX_ITERATIONS: usize = 5;
-
-/// Paths to the sub-agent prompt templates (relative to the repository
-/// root). The shape matches `iterativePlanning.subAgentPrompts` in
-/// `specs/Public/Iterative-Planning.md`.
-pub const SUB_AGENT_PROMPT_DISCOVERY: &str = "ah-lib/workflows/iterative-planning/discovery.md";
-pub const SUB_AGENT_PROMPT_STRUCTURAL_REVIEW: &str =
-    "ah-lib/workflows/iterative-planning/structural-review.md";
-pub const SUB_AGENT_PROMPT_TECHNICAL_REVIEW: &str =
-    "ah-lib/workflows/iterative-planning/technical-review.md";
-
-/// Path to the outer-agent prompt template (relative to the repository
-/// root). Used both as a placeholder value in the REST property bundle
-/// and as the template loaded by the resolver during substitution.
-pub const OUTER_AGENT_PROMPT_PATH: &str = "ah-lib/workflows/iterative-planning/outer-agent.md";
 
 /// Path to the milestone-files format specification, surfaced into the
 /// outer-agent prompt as `{{MILESTONES_SPEC_PATH}}`.
@@ -66,7 +49,7 @@ pub enum PlanResolverError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanBlock {
     /// `key=value` options parsed from the directive line (e.g.
-    /// `iteration=auto`, `output=specs/Public/X.milestones.org`).
+    /// `iterations=auto`, `output=specs/Public/X.milestones.org`).
     pub options: BTreeMap<String, String>,
     /// Goal text captured from the lines following the directive line,
     /// up to (but not including) the next workflow command line or end
@@ -119,7 +102,7 @@ pub fn capture_plan_block(text: &str) -> Result<PlanBlock, PlanResolverError> {
 }
 
 /// Resolve a captured [`PlanBlock`] against the outer-agent template and
-/// build the REST request body.
+/// build a standard `CreateTaskRequest` body.
 ///
 /// Inputs:
 /// - `block`: the captured directive options + goal text.
@@ -131,31 +114,18 @@ pub fn capture_plan_block(text: &str) -> Result<PlanBlock, PlanResolverError> {
 ///   the user's working tree.
 ///
 /// Output: a [`ResolvedPlan`] containing the substituted prompt, the
-/// resolved option values, and a JSON `CreateTaskRequest` body with
-/// `taskExecutor.mode = "iterative-planning"` and the `iterativePlanning`
-/// property bundle populated.
+/// resolved option values, and a JSON `CreateTaskRequest` body whose
+/// `prompt` field carries the substituted outer-agent prompt. The agent
+/// invoked with this prompt orchestrates the planning workflow itself
+/// using its built-in tools.
 pub fn resolve_plan(
     block: &PlanBlock,
     outer_agent_template: &str,
     repo_root: &str,
 ) -> ResolvedPlan {
-    let iteration = block.options.get("iteration").cloned().unwrap_or_else(|| "auto".to_string());
-    let max_iterations: usize = block
-        .options
-        .get("max-iterations")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_MAX_ITERATIONS);
+    let iterations =
+        block.options.get("iterations").cloned().unwrap_or_else(|| "auto".to_string());
     let output_path = block.options.get("output").cloned().unwrap_or_default();
-    let directory = block
-        .options
-        .get("directory")
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_OUTPUT_DIRECTORY.to_string());
-    let no_final_review = block
-        .options
-        .get("no-final-review")
-        .map(|v| matches!(v.as_str(), "true" | "1" | "yes"))
-        .unwrap_or(false);
     let related_specs: Vec<String> = block
         .options
         .get("related-specs")
@@ -166,54 +136,21 @@ pub fn resolve_plan(
         outer_agent_template,
         &block.goal,
         &output_path,
-        &iteration,
-        max_iterations,
+        &iterations,
         repo_root,
         &related_specs,
     );
-
-    let mut sub_agent_prompts = Map::new();
-    sub_agent_prompts.insert(
-        "discovery".to_string(),
-        Value::String(SUB_AGENT_PROMPT_DISCOVERY.to_string()),
-    );
-    sub_agent_prompts.insert(
-        "structuralReview".to_string(),
-        Value::String(SUB_AGENT_PROMPT_STRUCTURAL_REVIEW.to_string()),
-    );
-    sub_agent_prompts.insert(
-        "technicalReview".to_string(),
-        Value::String(SUB_AGENT_PROMPT_TECHNICAL_REVIEW.to_string()),
-    );
-
-    let related_specs_json: Vec<Value> =
-        related_specs.iter().map(|s| Value::String(s.clone())).collect();
-
-    let iterative_planning_bundle = json!({
-        "goal": block.goal,
-        "outputPath": output_path,
-        "iteration": iteration,
-        "maxIterations": max_iterations,
-        "noFinalReview": no_final_review,
-        "outerAgentPrompt": OUTER_AGENT_PROMPT_PATH,
-        "subAgentPrompts": Value::Object(sub_agent_prompts),
-        "relatedSpecs": Value::Array(related_specs_json),
-        "directory": directory,
-    });
 
     let request_body = json!({
         "prompt": outer_agent_prompt,
         "taskExecutor": {
             "engine": "agent-harbor",
-            "mode": "iterative-planning",
-            "iterativePlanning": iterative_planning_bundle,
         },
     });
 
     ResolvedPlan {
         prompt: outer_agent_prompt,
-        iteration,
-        max_iterations,
+        iterations,
         output_path: PathBuf::from(output_path),
         request_body,
     }
@@ -224,17 +161,14 @@ pub fn resolve_plan(
 pub struct ResolvedPlan {
     /// The outer-agent prompt with placeholders substituted.
     pub prompt: String,
-    /// Resolved `iteration` value (`"1"`, `"auto"`, or `"<N>"`).
-    pub iteration: String,
-    /// Resolved `max-iterations` cap (used only when `iteration` is
-    /// `auto`; surfaced unconditionally for the REST contract).
-    pub max_iterations: usize,
+    /// Resolved `iterations` value (`"1"`, `"auto"`, or `"<N>"`).
+    pub iterations: String,
     /// Resolved milestone output path (may be empty when not given on
     /// the directive line — inference happens at the CLI layer).
     pub output_path: PathBuf,
-    /// `CreateTaskRequest` body shaped per
-    /// `specs/Public/Iterative-Planning.md` "Properties surfaced to the
-    /// backend".
+    /// `CreateTaskRequest` body for the standard task-creation flow.
+    /// The `prompt` field carries the substituted outer-agent prompt;
+    /// no special `taskExecutor.mode` is set.
     pub request_body: Value,
 }
 
@@ -250,8 +184,7 @@ fn substitute_placeholders(
     template: &str,
     goal: &str,
     output_path: &str,
-    iteration_mode: &str,
-    max_iterations: usize,
+    iterations: &str,
     repo_root: &str,
     related_specs: &[String],
 ) -> String {
@@ -263,8 +196,7 @@ fn substitute_placeholders(
     template
         .replace("{{GOAL}}", goal)
         .replace("{{OUTPUT_PATH}}", output_path)
-        .replace("{{ITERATION_MODE}}", iteration_mode)
-        .replace("{{MAX_ITERATIONS}}", &max_iterations.to_string())
+        .replace("{{ITERATIONS}}", iterations)
         .replace("{{REPO_ROOT}}", repo_root)
         .replace("{{MILESTONES_SPEC_PATH}}", MILESTONES_SPEC_PATH)
         .replace("{{RELATED_SPECS}}", &related_specs_rendered)
@@ -325,8 +257,7 @@ mod tests {
 
     const MINIMAL_TEMPLATE: &str = "GOAL={{GOAL}}\n\
                                     OUTPUT_PATH={{OUTPUT_PATH}}\n\
-                                    ITERATION_MODE={{ITERATION_MODE}}\n\
-                                    MAX_ITERATIONS={{MAX_ITERATIONS}}\n\
+                                    ITERATIONS={{ITERATIONS}}\n\
                                     REPO_ROOT={{REPO_ROOT}}\n\
                                     MILESTONES_SPEC_PATH={{MILESTONES_SPEC_PATH}}\n\
                                     RELATED_SPECS={{RELATED_SPECS}}";
@@ -350,14 +281,14 @@ mod tests {
         assert!(block.options.is_empty());
     }
 
-    /// `/plan iteration=3 output=specs/Public/X.milestones.org`
+    /// `/plan iterations=3 output=specs/Public/X.milestones.org`
     /// produces an options map with both keys.
     #[test]
     fn test_workflow_resolver_parses_options() {
-        let input = "/plan iteration=3 output=specs/Public/X.milestones.org\n\
+        let input = "/plan iterations=3 output=specs/Public/X.milestones.org\n\
                      Some goal text.";
         let block = capture_plan_block(input).expect("captures block");
-        assert_eq!(block.options.get("iteration"), Some(&"3".to_string()));
+        assert_eq!(block.options.get("iterations"), Some(&"3".to_string()));
         assert_eq!(
             block.options.get("output"),
             Some(&"specs/Public/X.milestones.org".to_string())
@@ -371,8 +302,7 @@ mod tests {
     /// placeholders.
     #[test]
     fn test_workflow_resolver_substitutes_placeholders() {
-        let input = "/plan iteration=auto output=specs/Public/X.milestones.org \
-                     max-iterations=7\n\
+        let input = "/plan iterations=auto output=specs/Public/X.milestones.org\n\
                      Add per-tenant Postgres sharding.";
         let block = capture_plan_block(input).expect("captures block");
         let resolved = resolve_plan(&block, MINIMAL_TEMPLATE, "/repo");
@@ -387,13 +317,8 @@ mod tests {
             resolved.prompt
         );
         assert!(
-            resolved.prompt.contains("ITERATION_MODE=auto"),
-            "prompt missing iteration mode: {}",
-            resolved.prompt
-        );
-        assert!(
-            resolved.prompt.contains("MAX_ITERATIONS=7"),
-            "prompt missing max iterations: {}",
+            resolved.prompt.contains("ITERATIONS=auto"),
+            "prompt missing iterations value: {}",
             resolved.prompt
         );
         assert!(
@@ -408,79 +333,44 @@ mod tests {
             "prompt missing milestones spec path: {}",
             resolved.prompt
         );
-        assert_eq!(resolved.iteration, "auto");
-        assert_eq!(resolved.max_iterations, 7);
+        assert_eq!(resolved.iterations, "auto");
         assert_eq!(
             resolved.output_path,
             PathBuf::from("specs/Public/X.milestones.org")
         );
     }
 
-    /// The resulting REST request body has
-    /// `taskExecutor.mode = "iterative-planning"` plus the documented
-    /// `iterativePlanning` property bundle.
+    /// The resulting REST request body has the substituted prompt and
+    /// does NOT carry a `taskExecutor.mode` or `iterativePlanning`
+    /// bundle. The agent itself orchestrates the planning workflow.
     #[test]
-    fn test_workflow_resolver_sets_executor_mode() {
-        let input = "/plan iteration=auto output=specs/Public/X.milestones.org\n\
+    fn test_workflow_resolver_emits_no_bundle() {
+        let input = "/plan iterations=auto output=specs/Public/X.milestones.org\n\
                      A goal.";
         let block = capture_plan_block(input).expect("captures block");
         let resolved = resolve_plan(&block, MINIMAL_TEMPLATE, "/repo");
-        let mode = resolved
-            .request_body
-            .get("taskExecutor")
-            .and_then(|v| v.get("mode"))
-            .and_then(|v| v.as_str());
-        assert_eq!(mode, Some("iterative-planning"));
 
-        let engine = resolved
+        let executor = resolved
             .request_body
             .get("taskExecutor")
-            .and_then(|v| v.get("engine"))
-            .and_then(|v| v.as_str());
+            .expect("taskExecutor present");
+
+        assert!(
+            executor.get("mode").is_none(),
+            "taskExecutor.mode must not be set (the planning prompt is self-contained)"
+        );
+        assert!(
+            executor.get("iterativePlanning").is_none(),
+            "taskExecutor.iterativePlanning bundle must not be present"
+        );
+
+        let engine = executor.get("engine").and_then(|v| v.as_str());
         assert_eq!(engine, Some("agent-harbor"));
 
-        let bundle = resolved
-            .request_body
-            .get("taskExecutor")
-            .and_then(|v| v.get("iterativePlanning"))
-            .expect("iterativePlanning bundle present");
-        assert_eq!(
-            bundle.get("outputPath").and_then(|v| v.as_str()),
-            Some("specs/Public/X.milestones.org")
-        );
-        assert_eq!(
-            bundle.get("iteration").and_then(|v| v.as_str()),
-            Some("auto")
-        );
-        assert_eq!(
-            bundle.get("maxIterations").and_then(|v| v.as_u64()),
-            Some(DEFAULT_MAX_ITERATIONS as u64)
-        );
-        assert_eq!(
-            bundle.get("outerAgentPrompt").and_then(|v| v.as_str()),
-            Some(OUTER_AGENT_PROMPT_PATH)
-        );
-        let sub = bundle.get("subAgentPrompts").expect("subAgentPrompts present");
-        assert_eq!(
-            sub.get("discovery").and_then(|v| v.as_str()),
-            Some(SUB_AGENT_PROMPT_DISCOVERY)
-        );
-        assert_eq!(
-            sub.get("structuralReview").and_then(|v| v.as_str()),
-            Some(SUB_AGENT_PROMPT_STRUCTURAL_REVIEW)
-        );
-        assert_eq!(
-            sub.get("technicalReview").and_then(|v| v.as_str()),
-            Some(SUB_AGENT_PROMPT_TECHNICAL_REVIEW)
-        );
-
-        // The `prompt` field carries the substituted outer-agent
-        // prompt; the bundle exposes the raw goal text separately so
-        // the backend can re-substitute if it loads the template
-        // itself.
-        assert_eq!(bundle.get("goal").and_then(|v| v.as_str()), Some("A goal."));
+        // The `prompt` field carries the substituted outer-agent prompt.
         let prompt_field = resolved.request_body.get("prompt").and_then(|v| v.as_str()).unwrap();
         assert!(prompt_field.contains("GOAL=A goal."));
+        assert!(prompt_field.contains("ITERATIONS=auto"));
     }
 
     /// No `/plan` directive in the input is reported as
@@ -496,12 +386,12 @@ mod tests {
     /// command follows.
     #[test]
     fn test_workflow_resolver_captures_until_eof() {
-        let input = "/plan iteration=1\n\
+        let input = "/plan iterations=1\n\
                      Multi-line goal.\n\
                      With a second line.";
         let block = capture_plan_block(input).expect("captures block");
         assert_eq!(block.goal, "Multi-line goal.\nWith a second line.");
-        assert_eq!(block.options.get("iteration"), Some(&"1".to_string()));
+        assert_eq!(block.options.get("iterations"), Some(&"1".to_string()));
     }
 
     /// `/plan-other` is not confused with `/plan` (the directive line
@@ -517,10 +407,10 @@ mod tests {
     /// reported with the offending token.
     #[test]
     fn test_workflow_resolver_malformed_option() {
-        let input = "/plan iteration\nGoal text.";
+        let input = "/plan iterations\nGoal text.";
         let err = capture_plan_block(input).expect_err("malformed option should error");
         match err {
-            PlanResolverError::MalformedOption(tok) => assert_eq!(tok, "iteration"),
+            PlanResolverError::MalformedOption(tok) => assert_eq!(tok, "iterations"),
             other => panic!("expected MalformedOption, got {:?}", other),
         }
     }

@@ -1,26 +1,32 @@
 # Iterative Planning Workflow Templates
 
 This directory contains the four prompt templates that back the `ah plan`
-command. They are loaded by the iterative-planning execution driver and
-filled with placeholders at session start.
+command. Architecturally `ah plan` is a *prompt generator*: the
+`outer-agent.md` template is substituted with placeholders and shipped
+as the prompt for a single agent invocation. That agent reads the
+embedded Phase A–F instructions and runs the workflow itself using its
+built-in tools (Read, Edit, Write, Bash, Task), dispatching review
+sub-tasks via the `Task` tool against the sub-agent templates below.
 
 ## Files
 
-| File | Role | Dispatched by |
-| --- | --- | --- |
-| `outer-agent.md` | The orchestrator that runs the planning session: discovery, draft, review loop, fix loop, final review, report | The REST iterative-planning driver |
-| `discovery.md` | Sub-agent that produces a structured inventory of artifacts relevant to the planning goal | The outer agent, once per session (occasionally twice) |
-| `structural-review.md` | Sub-agent that reviews the milestone file for conformance to the format specification | The outer agent, once per review iteration |
-| `technical-review.md` | Sub-agent that reviews the milestone file for factual accuracy against the codebase | The outer agent, once per review iteration |
+| File | Role |
+| --- | --- |
+| `outer-agent.md` | The orchestrator that runs the planning session: discovery, draft, review loop, fix loop, final review, report. Substituted into the task's prompt. |
+| `discovery.md` | Sub-agent that produces a structured inventory of artifacts relevant to the planning goal. Referenced by path from the outer-agent prompt. |
+| `structural-review.md` | Sub-agent that reviews the milestone file for conformance to the format specification. Referenced by path from the outer-agent prompt. |
+| `technical-review.md` | Sub-agent that reviews the milestone file for factual accuracy against the codebase. Referenced by path from the outer-agent prompt. |
 
-Structural and technical reviewers run in parallel within an iteration.
+The outer agent runs the structural and technical reviewers in
+parallel within an iteration via its `Task` tool.
 
 ## Placeholders
 
 Each template uses Jinja2-style `{{PLACEHOLDER}}` substitution. The
-iterative-planning driver fills them at session start from the request's
-`taskExecutor.iterativePlanning` object (see
-`specs/Public/Iterative-Planning.md`).
+shared `crates/ah-workflows/src/plan_resolver.rs` helper fills the
+outer-agent placeholders from the CLI / TUI / WebUI inputs at session
+start; the agent itself fills the sub-agent placeholders when it
+dispatches reviewers via `Task`.
 
 Common placeholders shared across templates:
 
@@ -32,8 +38,7 @@ Common placeholders shared across templates:
 
 Outer-agent-only placeholders:
 
-- `{{ITERATION_MODE}}` — `1` | `auto` | `<N>`
-- `{{MAX_ITERATIONS}}` — safety cap for `auto`
+- `{{ITERATIONS}}` — `1` | `auto` | `<N>`
 
 Reviewer-only placeholders:
 

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All IP-M0 through IP-M14 complete. Feature ready for live IP-M13 validation when LLM credentials are available.
+  :next_steps: Architecture revision landed; feature ready for live IP-M13 validation when credentials are available.
   :last_updated: 2026-06-05
-  :current_milestone: IP-M14 (done)
-  :executive_summary: Extend =ah plan= with an iterative discovery → draft → parallel-review → fix loop across CLI, /plan, TUI, WebUI, REST, Loop Driver.
+  :current_milestone: IP-M14 (done) — Architecture revision applied
+  :executive_summary: Extend =ah plan= with an iterative discovery → draft → review → fix loop across CLI, /plan, TUI, WebUI. Implemented as a prompt generator driving a single agent invocation (no special REST mode, no Loop Driver dispatch).
   :END:
 
 * Introduction
@@ -112,6 +112,89 @@
     =engine= / =nodejsInterpreter= surface unchanged.
 
 * Milestones
+
+** Architecture revision (2026-06-05)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   The iterative-planning feature was reshaped from a custom
+   TypeScript-orchestrated multi-stage execution mode into a *prompt
+   generator* driving a single agent invocation. The original design
+   layered a REST property bundle, a Loop Driver execution mode, an
+   orchestrator loop, a findings aggregator, a verify_claim primitive,
+   and an iteration-log writer on top of a `mode = "iterative-planning"`
+   discriminator. The revision discards those layers and relies on the
+   substituted outer-agent prompt to drive the whole workflow: the
+   agent runs once, reads the embedded Phase A–F instructions, and
+   uses its built-in Read / Edit / Write / Bash / Task tools to
+   orchestrate Discovery, Draft, Review, Fix, Final Review, and Report
+   itself. It decides when to stop iterating (`auto` mode) per the
+   policy stated in the prompt; no external safety cap, no rigid
+   TypeScript loop.
+
+   *What changed.*
+   - CLI flag renamed =--iteration= → =--iterations=; =--max-iterations=
+     removed (no cap).
+   - REST contract: =IterativePlanningOptions=, =IterationMode=,
+     =taskExecutor.mode=, and =taskExecutor.iterativePlanning= removed.
+     The standard =CreateTaskRequest= contract applies; the `prompt`
+     field carries the substituted outer-agent prompt.
+   - TypeScript Loop Driver: =packages/loop-driver/src/iterative-planning/=
+     deleted entirely (dispatcher, orchestrator, findings, verify,
+     iteration-log, templates, types). The Loop Driver no longer has
+     a special path for planning tasks.
+   - WebUI: the Plan form now POSTs a standard task with a `/plan
+     iterations=<v>` workflow directive in the prompt; the daemon's
+     shared `plan_resolver` substitutes the directive server-side.
+   - Outer-agent prompt template: rephrased to teach the agent to use
+     its judgment about when further iteration won't help (no
+     hard-coded safety cap).
+   - Live IP-M13 procedure simplified: a single `ah plan
+     --iterations=auto "<goal>"` run, with the milestone file
+     appearing at the inferred path.
+
+   *Which milestones are superseded.* The bodies of these milestones
+   describe code that no longer exists or shape that no longer
+   applies; their text is preserved for historical context and each
+   carries an inline note.
+   - IP-M5 (REST API `iterativePlanning` property bundle) — bundle
+     simplified out.
+   - IP-M6 (Loop Driver iterative-planning mode dispatcher) — removed.
+   - IP-M7 (Sub-agent dispatch primitives + finding aggregation) —
+     removed.
+   - IP-M8 (Stop conditions + final review pass) — collapsed into the
+     prompt instructions.
+   - IP-M9 (Fix application with trust-but-verify discipline) — the
+     `verify_claim` primitive is replaced by the agent using its
+     existing Read tool.
+   - IP-M10 (Iteration log + Known issues persistence) — the writer
+     is removed; the agent writes whatever log it chooses.
+   - IP-M13 (End-to-end validation) — the offline-smoke TypeScript
+     integration test is removed; the Rust dry-run test and the live
+     procedure remain.
+
+   *Which milestones are unaffected.* These describe surfaces or
+   intent that survives the revision:
+   - IP-M0 (Scope freeze + decision record) — the decisions doc was
+     updated; D1, D6, D7 are marked SUPERSEDED with explanations.
+   - IP-M1 (CLI flag surface) — the flag is renamed (`--iteration`
+     → `--iterations`) but the parsing rules, default, and dry-run
+     short-circuit are preserved.
+   - IP-M2 (Editor flow for the no-argument invocation) — unchanged
+     apart from the placeholder name (`{{ITERATION_MODE}}` →
+     `{{ITERATIONS}}`).
+   - IP-M3 (Output-path inference) — unchanged.
+   - IP-M4 (`/plan` workflow command resolution) — simplified: the
+     resolver still substitutes placeholders and now emits a standard
+     task-creation request body (no bundle).
+   - IP-M11 (TUI dashboard Plan action) — the viewmodel still builds
+     the same standard request body the CLI builds.
+   - IP-M12 (WebUI Plan affordance) — the page now submits the
+     `/plan iterations=<v>` directive; the form fields and phase
+     timeline component are unchanged.
+   - IP-M14 (Documentation sync) — re-run with the simplified
+     architecture.
 
 ** IP-M0: Scope freeze + decision record
    :PROPERTIES:
@@ -374,6 +457,8 @@
    :depends_on: IP-M0
    :END:
 
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
+
    Extend the =CreateTaskRequest= contract documented in
    =specs/Public/REST-Service/API.md= (the =taskExecutor= section
    starting at line 350) with the =iterativePlanning= property
@@ -431,6 +516,8 @@
    :status: completed
    :depends_on: IP-M5
    :END:
+
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
 
    Add the iterative-planning execution mode to the TypeScript
    Loop Driver. When the REST server hands the Loop Driver a task
@@ -499,6 +586,8 @@
    :depends_on: IP-M6
    :END:
 
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
+
    Wire the orchestrator's parallel review dispatch through the
    existing =POST /api/v1/tasks/{id}/sub-sessions= endpoint so
    the structural and technical reviewers run in parallel within
@@ -546,6 +635,8 @@
    :status: completed
    :depends_on: IP-M7
    :END:
+
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
 
    Implement the three stop conditions documented in
    =Iterative-Planning-Pattern.md= "Iteration budgets" and
@@ -623,6 +714,8 @@
    :depends_on: IP-M7
    :END:
 
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
+
    The orchestrator applies reviewer findings as targeted edits to
    the milestone file. Per
    =Iterative-Planning-Pattern.md= "Why trust-but-verify the
@@ -675,6 +768,8 @@
    :status: completed
    :depends_on: IP-M8 IP-M9
    :END:
+
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
 
    Per the spec, the iteration log is persisted alongside the
    milestone file at =<output>.iteration-log.md=. The "Known
@@ -868,6 +963,13 @@
    :status: completed
    :depends_on: IP-M10 IP-M11 IP-M12
    :END:
+
+   *(SUPERSEDED 2026-06-05 — see Architecture revision; the TypeScript
+   offline-smoke harness at =packages/loop-driver/tests/ip-m13-
+   integration.test.ts= was removed. The Rust dry-run harness at
+   =crates/ah-cli/tests/ip_m13_plan_dry_run.rs= and the live procedure
+   at [[file:IP-M13-Live-Validation.md][IP-M13-Live-Validation.md]]
+   remain.)*
 
    Run =ah plan= end-to-end against a non-trivial goal in a
    real branch of the agent-harbor repository. Confirm that the

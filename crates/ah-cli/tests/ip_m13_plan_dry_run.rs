@@ -4,22 +4,17 @@
 //! IP-M13 end-to-end CLI validation (offline-smoke).
 //!
 //! Live IP-M13 verification requires LLM provider credentials so the
-//! outer agent + reviewers can run against a real goal in the
-//! agent-harbor repository. This test substitutes the `--dry-run`
-//! short-circuit on `ah plan` for the live provider lookup, asserting
-//! that the CLI:
+//! planning agent can run against a real goal in the agent-harbor
+//! repository. This test substitutes the `--dry-run` short-circuit on
+//! `ah plan` for the live provider lookup, asserting that the CLI:
 //!
-//!   1. parses `--iteration=auto --dry-run` together with a goal
+//!   1. parses `--iterations=auto --dry-run` together with a goal
 //!      argument,
 //!   2. infers the output milestone-file path under the configured
 //!      `--directory` using the IP-M3 kebab-case rule, and
 //!   3. exits with code 0 without contacting any provider.
 //!
-//! The TypeScript-side counterpart at
-//! `packages/loop-driver/tests/ip-m13-integration.test.ts` exercises
-//! the dispatcher + orchestrator + iteration-log composition. Together
-//! they cover the IP-M13 verification surface offline; live
-//! verification is documented in
+//! Live verification is documented in
 //! `specs/Public/IP-M13-Live-Validation.md`.
 //!
 //! Invocation:
@@ -48,7 +43,7 @@ fn ip_m13_plan_dry_run_parses_and_infers_path() {
     std::fs::create_dir_all(&directory).expect("mkdir -p specs/Public");
 
     let mut cmd = ah_bin();
-    cmd.args(["plan", "--iteration=auto", "--dry-run", "--directory"]);
+    cmd.args(["plan", "--iterations=auto", "--dry-run", "--directory"]);
     cmd.arg(&directory);
     cmd.arg(FIXTURE_GOAL);
 
@@ -75,9 +70,9 @@ fn ip_m13_plan_dry_run_parses_and_infers_path() {
 
 #[test]
 fn ip_m13_plan_dry_run_default_iteration_mode_is_auto() {
-    // Omitting `--iteration` defaults to `auto` per IP-M1 decision D5.
+    // Omitting `--iterations` defaults to `auto` per IP-M1 decision D5.
     // The dry-run path surfaces this so the live IP-M13 procedure can
-    // omit `--iteration` and still get the loop.
+    // omit `--iterations` and still get the loop.
     let tmp = TempDir::new().expect("tempdir");
     let directory = tmp.path().join("specs").join("Public");
     std::fs::create_dir_all(&directory).expect("mkdir -p specs/Public");
@@ -108,14 +103,14 @@ fn ip_m13_plan_dry_run_default_iteration_mode_is_auto() {
 }
 
 #[test]
-fn ip_m13_plan_dry_run_iteration_one_parses_as_single() {
-    // `--iteration=1` is the draft-only / single-pass mode.
+fn ip_m13_plan_dry_run_iterations_one_parses_as_single() {
+    // `--iterations=1` is the draft-only / single-pass mode.
     let tmp = TempDir::new().expect("tempdir");
     let directory = tmp.path().join("specs").join("Public");
     std::fs::create_dir_all(&directory).expect("mkdir -p specs/Public");
 
     let mut cmd = ah_bin();
-    cmd.args(["plan", "--iteration=1", "--dry-run", "--directory"]);
+    cmd.args(["plan", "--iterations=1", "--dry-run", "--directory"]);
     cmd.arg(&directory);
     cmd.arg("Add foo");
 
@@ -123,7 +118,7 @@ fn ip_m13_plan_dry_run_iteration_one_parses_as_single() {
     let stdout = String::from_utf8_lossy(&output);
     assert!(
         stdout.contains("Single"),
-        "dry-run stdout should report Single iteration mode for --iteration=1, got:\n{}",
+        "dry-run stdout should report Single iteration mode for --iterations=1, got:\n{}",
         stdout,
     );
 }

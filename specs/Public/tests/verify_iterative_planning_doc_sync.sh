@@ -93,7 +93,7 @@ grep -q 'Command index' "${AGENTS_MD}" ||
   fail "AGENTS.md missing 'Command index' section"
 grep -q '`ah plan`' "${AGENTS_MD}" ||
   fail "AGENTS.md command index missing 'ah plan' entry"
-grep -q 'iteration=auto\|--iteration=1\|iterative discovery' "${AGENTS_MD}" ||
+grep -q 'iterations=auto\|--iterations=1\|iterative discovery' "${AGENTS_MD}" ||
   fail "AGENTS.md ah plan entry missing iterative-mode description"
 pass "AGENTS.md command index lists ah plan"
 
@@ -111,8 +111,8 @@ pass "CHANGELOG.md has ah plan iterative-mode entry under Unreleased"
 
 grep -q 'single-pass' "${MS_PLANNING}" ||
   fail "milestone-planning.md missing single-pass banner"
-grep -q -- '--iteration=1' "${MS_PLANNING}" ||
-  fail "milestone-planning.md banner does not mention --iteration=1"
+grep -q -- '--iterations=1' "${MS_PLANNING}" ||
+  fail "milestone-planning.md banner does not mention --iterations=1"
 grep -q 'iterative-planning/' "${MS_PLANNING}" ||
   fail "milestone-planning.md banner missing link to iterative-planning templates"
 pass "milestone-planning.md carries single-pass GENERATION banner"

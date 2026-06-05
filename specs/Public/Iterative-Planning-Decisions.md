@@ -18,27 +18,22 @@ closed), **Decision** (the verdict, in one sentence), and **Rationale**
 
 ## D1. Execution-mode placement
 
-**Question.** Does the iterative-planning execution mode live inside the
-existing `taskExecutor.engine = "agent-harbor"` (the TypeScript Loop
-Driver) or does it warrant a new `engine` value?
+*(SUPERSEDED 2026-06-05 — see Architecture revision in
+[`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org).)*
 
-**Decision.** Extend the existing `agent-harbor` engine with a new
-`mode` discriminator (`mode: "iterative-planning"`). No new engine value
-is introduced.
+The original decision extended `taskExecutor` with a `mode =
+"iterative-planning"` discriminator and a matching
+`iterativePlanning` property bundle. The architecture revision
+removed both: the iterative-planning feature is now a *prompt
+generator* driving a single agent invocation. The standard
+task-launch path applies; no special `mode` is required.
 
-**Rationale.** The dispatch shape of an iterative-planning session is
-identical to any other agent-harbor task: a single orchestrator session
-spawns sub-sessions through `POST /api/v1/tasks/{id}/sub-sessions`. The
-only thing that differs is which prompt templates the orchestrator runs
-and how the convergence logic decides when to stop. Adding a new engine
-value would duplicate the engine selection plumbing in
-`crates/ah-rest-api-contract`, the manager-harness alias logic, and the
-Loop Driver bootstrap — three layers of code, none of which need
-duplicating to serve a mode that just selects different prompts. A
-discriminator field is the minimal-surface change that preserves
-backward compatibility for every existing `agent-harbor` caller. See
-[`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org)
-Introduction (first bullet under "Open decisions to close in IP-M0").
+The substituted outer-agent prompt carries the entire planning
+workflow (Phase A–F, stop conditions, related-spec context). The
+agent orchestrates the loop itself using its built-in Read / Edit /
+Write / Bash / Task tools. Treating the feature as a prompt generator
+eliminates three layers of code (REST contract bundle, TypeScript
+dispatcher, TypeScript orchestrator) without losing functionality.
 
 ## D2. Discovery refinement
 
@@ -107,15 +102,15 @@ Introduction (fourth bullet).
 ## D5. Single-pass surface
 
 **Question.** Is the existing single-pass behaviour preserved as
-`--iteration=1`, or under a separate flag (`--single-pass`)?
+`--iterations=1`, or under a separate flag (`--single-pass`)?
 
-**Decision.** `--iteration=1` is the single-pass mode. No separate
+**Decision.** `--iterations=1` is the single-pass mode. No separate
 `--single-pass` flag is introduced. The default — invoking `ah plan`
-without any `--iteration` flag — is `auto`.
+without any `--iterations` flag — is `auto`.
 
 **Rationale.** The flag table in
 [`Iterative-Planning.md`](Iterative-Planning.md) already documents
-`--iteration {1|auto|N}` as the unified iteration-mode surface. A
+`--iterations {1|auto|N}` as the unified iteration-mode surface. A
 parallel `--single-pass` flag would create a second source of truth
 for the same setting, and would also force every downstream consumer
 (workflow command, REST contract, Loop Driver) to handle both
@@ -128,51 +123,23 @@ Introduction (fifth bullet).
 
 ## D6. Loop Driver implementation target
 
-**Question.** Which Loop Driver implementation gets the
-iterative-planning mode — the TypeScript `packages/loop-driver/` or the
-Rust `crates/loop-driver-poc/`?
+*(SUPERSEDED 2026-06-05 — see Architecture revision in
+[`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org).)*
 
-**Decision.** `packages/loop-driver/` (the TypeScript Loop Driver) is
-the implementation target. `crates/loop-driver-poc/` is **out of
-scope** for the iterative-planning campaign.
-
-**Rationale.** The Rust `loop-driver-poc` is a Phase-1 proof-of-concept
-that proved the ACP-based dispatch loop works against opencode-local;
-Phase 2 (M7–M16 of
-[`Long-Horizon-Loop-Driver.plan.org`](Long-Horizon-Loop-Driver.plan.org))
-moved the production driver to TypeScript on top of the REST API. New
-execution modes land on the production driver, not the historical PoC.
-Recording this here so IP-M6 has a single, unambiguous target and so
-no contributor accidentally ports the iterative-planning logic into a
-binary that is not on the production path. See
-[`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org)
-Introduction (sixth bullet) and IP-M6 deliverables.
+The iterative-planning feature is a *prompt generator*, not a Loop
+Driver execution mode. No special target is needed; the standard
+task-launch path applies, and the agent (whatever the user picks) runs
+the planning workflow itself from the substituted outer-agent prompt.
 
 ## D7. `taskExecutor.mode` field shape
 
-**Question.** Where in the `taskExecutor` object does the `mode` field
-live, and which `engine` values may carry it?
+*(SUPERSEDED 2026-06-05 — see Architecture revision in
+[`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org).)*
 
-**Decision.** Add `mode: string` as a **new top-level field on the
-`taskExecutor` object**, valid **only when `engine = "agent-harbor"`**.
-The REST validator rejects requests where `mode` is set with any
-other engine value (`native`, `manager-harness`) with HTTP 400.
-
-**Rationale.** `mode` is a discriminator that selects between
-loop-driver execution flavours, so it belongs next to `engine` and not
-nested under `iterativePlanning` (where its presence would imply a
-circular definition: the bundle that is keyed off `mode` cannot itself
-host `mode`). The `native` engine spawns agents directly and has no
-loop-driver-side modes to select between; the `manager-harness` engine
-routes through its own coordinator, which has its own (future)
-analogue of `mode` but does not consume the iterative-planning value.
-Restricting `mode` to `agent-harbor` keeps the existing
-`engine` / `nodejsInterpreter` surface unchanged for the other two
-engines, so backward compatibility is preserved at the field-shape
-level (existing requests without `mode` continue to work) and at the
-semantics level (existing engine values do not gain new behaviour).
-See [`Iterative-Planning.milestones.org`](Iterative-Planning.milestones.org)
-Introduction (seventh bullet) and IP-M5 deliverables.
+No `mode` field is introduced. The architecture revision dropped the
+REST-level discriminator entirely; the iterative-planning feature is
+a prompt generator and the standard task-creation contract applies
+unchanged.
 
 ## Cross-references
 

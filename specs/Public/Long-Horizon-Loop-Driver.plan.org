@@ -39,20 +39,12 @@
   The loop driver manages session lifecycle, sends follow-up messages when
   verification fails, and handles workspace snapshots for parallel review execution.
 
-  *Iterative-planning execution mode.* A separate campaign tracked in
+  *Iterative-planning (separate campaign).* See
   [[file:Iterative-Planning.milestones.org][Iterative-Planning.milestones.org]]
-  extends this TypeScript Loop Driver (=packages/loop-driver/=) with a new
-  execution mode keyed off =taskExecutor.mode = "iterative-planning"=. The
-  iterative-planning campaign's IP-M6 milestone lands the dispatcher: when
-  the REST server hands the driver a task carrying that mode plus an
-  =iterativePlanning= property bundle (output path, iteration mode,
-  outer-agent and sub-agent prompt templates), the driver loads the
-  outer-agent prompt and spawns sub-sessions (discovery, structural review,
-  technical review) through the existing sub-session endpoint. The Rust
-  =crates/loop-driver-poc/= binary is out of scope for that campaign (see
-  [[file:Iterative-Planning-Decisions.md][Iterative-Planning-Decisions.md]] D6).
-  See [[file:Iterative-Planning.md][Iterative-Planning.md]] for the
-  user-facing surface and the REST request shape.
+  for the =ah plan= workflow. The architecture revision (2026-06-05) made
+  iterative-planning a *prompt generator* driving a single agent
+  invocation; no special Loop Driver execution mode is required. The
+  standard task-launch path applies.
 
 ** Testing Methodology for TypeScript Loop Driver (Phase 2)
 

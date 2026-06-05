@@ -5,38 +5,31 @@
  * PlanModalVM tests (IP-M12).
  *
  * These tests verify that the WebUI Plan affordance:
- *   1. produces a `CreateTaskRequest` body whose `taskExecutor.mode` is
- *      `iterative-planning` and whose `iterativePlanning` bundle
- *      matches the shape emitted by the Rust resolver
- *      (`crates/ah-workflows/src/plan_resolver.rs::resolve_plan`),
+ *   1. produces a `CreateTaskRequest` body whose `prompt` field carries
+ *      the `/plan iterations=<v>` workflow directive followed by the
+ *      goal text — the standard task-creation shape with no special
+ *      `taskExecutor.mode` or `iterativePlanning` bundle (the planning
+ *      flow is implemented as a prompt generator that drives one agent
+ *      invocation; the daemon's plan resolver substitutes the directive
+ *      server-side);
  *   2. infers output paths from the goal using the same kebab-case
  *      rule the CLI surface uses,
  *   3. renders the phase event stream (Discovery / Draft / Review N /
  *      Fix N / FinalReview / Report) as the same human-friendly
  *      labels the TUI surface uses, with the most recent event marked
  *      `active`.
- *
- * Together, those guarantees underpin the IP-M12 verification tests:
- *   - `e2e_webui_plan_form_creates_task` — bundle matches CLI/TUI,
- *   - `e2e_webui_phase_events_render_live` — phase events render with
- *     `active`/`done`/`pending` statuses driven by the event stream.
  */
 
 import { describe, expect, it } from 'vitest';
 import {
-  DEFAULT_MAX_ITERATIONS,
   DEFAULT_OUTPUT_DIRECTORY,
-  OUTER_AGENT_PROMPT_PATH,
   PLAN_ITERATION_AUTO,
   PLAN_ITERATION_SINGLE,
   PLAN_PHASE_ORDER,
   PlanModalVM,
-  SUB_AGENT_PROMPT_DISCOVERY,
-  SUB_AGENT_PROMPT_STRUCTURAL_REVIEW,
-  SUB_AGENT_PROMPT_TECHNICAL_REVIEW,
-  buildIterativePlanningBundle,
   buildPhaseTimeline,
   buildPlanCreateTaskRequest,
+  buildPlanDirective,
   formatPlanEditorTemplate,
   inferOutputPath,
   phaseToStatusText,
@@ -90,7 +83,7 @@ describe('PlanModalVM — editor template + comment stripping', () => {
   it('substitutes placeholders in the editor template', () => {
     const text = formatPlanEditorTemplate('specs/Public/foo.milestones.org', 'auto');
     expect(text).toContain('Output goes to:   specs/Public/foo.milestones.org');
-    expect(text).toContain('Iteration mode:   auto');
+    expect(text).toContain('Iterations:       auto');
   });
 
   it('strips `#`-prefixed comment lines and trims surrounding whitespace', () => {
@@ -101,8 +94,6 @@ describe('PlanModalVM — editor template + comment stripping', () => {
 
 describe('PlanModalVM — output path inference', () => {
   it('infers a kebab-case stem under the default directory', () => {
-    // 7-word inference cap: verb prefix `Add` and stopwords `to`/`the` are
-    // dropped; the surviving tokens are kebab-joined up to the cap.
     const inferred = inferOutputPath(
       'Add per-tenant Postgres sharding to the billing service',
       DEFAULT_OUTPUT_DIRECTORY,
@@ -164,115 +155,87 @@ describe('PlanModalVM — submittability + validation', () => {
     expect(vm.submitButtonText).toBe('Creating...');
   });
 
-  it('exposes default safety cap and directory when omitted', () => {
+  it('exposes default directory when omitted', () => {
     const vm = new PlanModalVM({ goal: 'g', iteration: PLAN_ITERATION_AUTO });
-    expect(vm.maxIterations).toBe(DEFAULT_MAX_ITERATIONS);
     expect(vm.directory).toBe(DEFAULT_OUTPUT_DIRECTORY);
   });
 });
 
-describe('PlanModalVM — request body matches CLI / TUI shape', () => {
+describe('PlanModalVM — request body shape', () => {
   /**
-   * The shape of the body must match what
-   * `crates/ah-workflows/src/plan_resolver.rs::resolve_plan` emits,
-   * so the WebUI's POST to /api/v1/tasks is byte-equivalent to the
-   * CLI's and TUI's request bodies for the same inputs.
-   *
-   * This is the load-bearing test referenced by
-   * IP-M12 :: e2e_webui_plan_form_creates_task.
+   * The WebUI submits a standard `CreateTaskRequest`. The request body's
+   * `prompt` field carries the `/plan iterations=<v>` workflow
+   * directive; the daemon's `plan_resolver` substitutes that directive
+   * into the outer-agent prompt server-side, keeping the WebUI, TUI,
+   * and CLI surfaces consistent without each one having to load the
+   * template.
    */
-  it('iterative_planning_bundle_matches_cli_shape', () => {
+  it('iterative_planning_directive_matches_expected_shape', () => {
     const vm = new PlanModalVM({
       goal: 'Add per-tenant Postgres sharding to billing',
       iteration: planIterationFixed(3),
-      maxIterations: 7,
     });
 
-    const body = vm.buildRequestBody('outer-agent-prompt-stub');
+    const body = vm.buildRequestBody();
 
-    // Top-level shape mirrors resolve_plan's JSON body:
-    //   { prompt, taskExecutor: { engine, mode, iterativePlanning } }
-    expect(body['prompt']).toBe('outer-agent-prompt-stub');
+    expect(typeof body['prompt']).toBe('string');
+    const prompt = body['prompt'] as string;
+    expect(prompt.startsWith('/plan ')).toBe(true);
+    expect(prompt).toContain('iterations=3');
+    expect(prompt).toContain('output=specs/Public/per-tenant-postgres-sharding-billing.milestones.org');
+    expect(prompt).toContain('directory=specs/Public');
+    expect(prompt).toContain('Add per-tenant Postgres sharding to billing');
+
     const executor = body['taskExecutor'] as Record<string, unknown>;
     expect(executor['engine']).toBe('agent-harbor');
-    expect(executor['mode']).toBe('iterative-planning');
-
-    const bundle = executor['iterativePlanning'] as Record<string, unknown>;
-    expect(bundle['goal']).toBe('Add per-tenant Postgres sharding to billing');
-    expect(bundle['outputPath']).toBe(
-      'specs/Public/per-tenant-postgres-sharding-billing.milestones.org',
-    );
-    expect(bundle['iteration']).toBe('3');
-    expect(bundle['maxIterations']).toBe(7);
-    expect(bundle['noFinalReview']).toBe(false);
-    expect(bundle['outerAgentPrompt']).toBe(OUTER_AGENT_PROMPT_PATH);
-    expect(bundle['directory']).toBe('specs/Public');
-    expect(bundle['relatedSpecs']).toEqual([]);
-
-    const subPrompts = bundle['subAgentPrompts'] as Record<string, unknown>;
-    expect(subPrompts['discovery']).toBe(SUB_AGENT_PROMPT_DISCOVERY);
-    expect(subPrompts['structuralReview']).toBe(SUB_AGENT_PROMPT_STRUCTURAL_REVIEW);
-    expect(subPrompts['technicalReview']).toBe(SUB_AGENT_PROMPT_TECHNICAL_REVIEW);
+    // The simpler architecture emits no special mode/bundle.
+    expect(executor['mode']).toBeUndefined();
+    expect(executor['iterativePlanning']).toBeUndefined();
   });
 
-  it('threads related specs through into the bundle', () => {
+  it('threads related specs through into the directive', () => {
     const vm = new PlanModalVM({
       goal: 'Add OAuth device flow',
       iteration: PLAN_ITERATION_AUTO,
       relatedSpecs: ['specs/Public/Auth.md', 'specs/Public/OAuth2.md'],
     });
-    const body = vm.buildRequestBody('prompt');
-    const bundle = (body['taskExecutor'] as Record<string, unknown>)['iterativePlanning'] as Record<
-      string,
-      unknown
-    >;
-    expect(bundle['relatedSpecs']).toEqual(['specs/Public/Auth.md', 'specs/Public/OAuth2.md']);
+    const body = vm.buildRequestBody();
+    const prompt = body['prompt'] as string;
+    expect(prompt).toContain('related-specs=specs/Public/Auth.md,specs/Public/OAuth2.md');
   });
 
-  it('throws when the goal is empty even if the picker is set', () => {
+  it('throws when the goal is empty', () => {
     const vm = new PlanModalVM({ goal: '', iteration: PLAN_ITERATION_AUTO });
-    expect(() => vm.buildRequestBody('prompt')).toThrow(/empty/i);
+    expect(() => vm.buildRequestBody()).toThrow(/empty/i);
   });
 
-  it('builds the same bundle via the pure helper as via the VM', () => {
-    const vm = new PlanModalVM({
-      goal: 'Add per-tenant sharding',
-      iteration: PLAN_ITERATION_AUTO,
-    });
-    const bundleFromVM = (
-      (vm.buildRequestBody('p') as Record<string, unknown>)['taskExecutor'] as Record<
-        string,
-        unknown
-      >
-    )['iterativePlanning'];
-
-    const bundleFromHelper = buildIterativePlanningBundle({
-      goal: 'Add per-tenant sharding',
-      outputPath: 'specs/Public/per-tenant-sharding.milestones.org',
-      iteration: 'auto',
-      maxIterations: DEFAULT_MAX_ITERATIONS,
-      noFinalReview: false,
-      directory: DEFAULT_OUTPUT_DIRECTORY,
-      relatedSpecs: [],
-    });
-
-    expect(bundleFromVM).toEqual(bundleFromHelper);
-  });
-
-  it('buildPlanCreateTaskRequest produces the same top-level shape as the VM', () => {
+  it('buildPlanCreateTaskRequest produces the standard task-creation shape', () => {
     const inputs = {
       goal: 'Add OAuth',
       outputPath: 'specs/Public/oauth.milestones.org',
       iteration: 'auto',
-      maxIterations: DEFAULT_MAX_ITERATIONS,
-      noFinalReview: false,
       directory: DEFAULT_OUTPUT_DIRECTORY,
       relatedSpecs: [],
     };
-    const body = buildPlanCreateTaskRequest(inputs, 'prompt');
+    const body = buildPlanCreateTaskRequest(inputs);
     expect(Object.keys(body).sort()).toEqual(['prompt', 'taskExecutor']);
     const executor = body['taskExecutor'] as Record<string, unknown>;
-    expect(Object.keys(executor).sort()).toEqual(['engine', 'iterativePlanning', 'mode']);
+    expect(Object.keys(executor)).toEqual(['engine']);
+    expect(executor['engine']).toBe('agent-harbor');
+  });
+
+  it('buildPlanDirective composes the /plan workflow directive', () => {
+    const directive = buildPlanDirective({
+      goal: 'Goal text',
+      outputPath: 'specs/Public/goal-text.milestones.org',
+      iteration: 'auto',
+      directory: DEFAULT_OUTPUT_DIRECTORY,
+      relatedSpecs: [],
+    });
+    expect(directive.startsWith('/plan ')).toBe(true);
+    expect(directive).toContain('iterations=auto');
+    expect(directive).toContain('output=specs/Public/goal-text.milestones.org');
+    expect(directive.endsWith('Goal text')).toBe(true);
   });
 });
 
@@ -312,13 +275,11 @@ describe('PlanModalVM — phase event rendering', () => {
   });
 
   /**
-   * Load-bearing test for the IP-M12 verification deliverable
-   * `e2e_webui_phase_events_render_live`. The fixture walks the
-   * orchestrator phase stream end-to-end and verifies the timeline
-   * marks completed phases as `done`, the latest as `active`, and
-   * future phases as `pending`.
+   * As the agent advances through Discovery → Draft → Review 1 → Fix 1
+   * → Review 2, the timeline must mark earlier rows `done`, the latest
+   * `active`, and future rows `pending`.
    */
-  it('e2e_webui_phase_events_render_live: classifies past / present / future phases', () => {
+  it('classifies past / present / future phases from a phase event stream', () => {
     const events = [
       { phase: 'Discovery', ts: 1 },
       { phase: 'Draft', ts: 2 },
@@ -336,7 +297,6 @@ describe('PlanModalVM — phase event rendering', () => {
     expect(byKey('Review', 1).status).toBe('done');
     expect(byKey('Fix', 1).status).toBe('done');
     expect(byKey('Review', 2).status).toBe('active');
-    // Future phases are pending until the orchestrator advances.
     expect(byKey('FinalReview').status).toBe('pending');
     expect(byKey('Report').status).toBe('pending');
   });

@@ -707,27 +707,30 @@ For complex tasks requiring structured development with milestones and iterative
 - "Add a real-time notification system"
 - "Refactor the database layer to support multiple backends"
 
-#### Iterative-Planning Mode (`mode = "iterative-planning"`)
+#### Iterative-Planning composition
 
 When the Manager Agent selects the PLANNING strategy and the task
-requests milestone-file generation, the Loop Driver runs in the
-`mode = "iterative-planning"` execution mode. The orchestrator
-dispatches the outer agent through the discovery → draft →
-parallel structural/technical review → fix phases defined in
-[Iterative-Planning.md](Iterative-Planning.md), composing with the
-Manager Agent as follows: the Manager Agent classifies the task and
-opens an iterative-planning session via the REST task contract
-(`taskExecutor.iterativePlanning`), the Loop Driver then drives the
-sub-agent dispatch loop until both reviewers report clean (or the
-safety cap is hit), and the produced milestone file becomes the
-input to a subsequent PLANNING-strategy execution session that
-implements the milestones. The iteration log written alongside the
-milestone file is consumed by the Manager Agent on resume to skip
-already-converged phases. See
+requests milestone-file generation, the planning step is implemented
+by the `ah plan` workflow described in
+[Iterative-Planning.md](Iterative-Planning.md). Architecturally
+`ah plan` is a *prompt generator*: it substitutes a goal and an
+iterations setting (`auto`, `1`, or `N`) into the outer-agent prompt
+template and launches a single agent invocation against the standard
+task contract. The agent runs the discovery → draft → review → fix
+flow itself using its built-in Read / Edit / Write / Bash / Task
+tools and decides when to stop iterating; no special REST mode is
+involved. The produced milestone file then feeds a subsequent
+PLANNING-strategy execution session that implements the milestones.
+See
 [Iterative-Planning.milestones.org](Iterative-Planning.milestones.org)
 for the implementation campaign and the
 [Iterative Planning Pattern Guide](../../ah-lib/guides/Iterative-Planning-Pattern.md)
 for design rationale.
+
+The literal string `mode = "iterative-planning"` is mentioned here
+only for cross-reference with the historical milestone file (IP-M5
+shipped a REST `mode` discriminator that was subsequently retired in
+the architecture revision; see Iterative-Planning-Decisions.md D1).
 
 ### RESEARCH Strategy
 

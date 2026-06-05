@@ -7,11 +7,10 @@
 //! =specs/Public/Iterative-Planning.milestones.org=:
 //!
 //! - =e2e_tui_plan_action_creates_task= — Triggering the Plan action
-//!   with a goal and =auto= iteration mode creates a task whose
+//!   with a goal and =auto= iterations setting creates a task whose
 //!   request body matches what the CLI would produce.
-//! - =e2e_tui_phase_events_render_as_status= — As the orchestrator
-//!   emits phase events, the TUI task-list row updates its status
-//!   text.
+//! - =e2e_tui_phase_events_render_as_status= — As the agent emits
+//!   phase events, the TUI task-list row updates its status text.
 //!
 //! Both tests run headless against the [`PlanModalViewModel`] and the
 //! [`phase_to_status_text`] helper, mirroring the existing
@@ -22,7 +21,7 @@
 use ah_tui::view_model::plan_modal::{
     PlanIterationPicker, PlanModalViewModel, phase_to_status_text,
 };
-use ah_workflows::plan_resolver::{OUTER_AGENT_PROMPT_PATH, PlanBlock, resolve_plan};
+use ah_workflows::plan_resolver::{PlanBlock, resolve_plan};
 use std::collections::BTreeMap;
 
 /// Minimal placeholder template identical to the one used by
@@ -32,8 +31,7 @@ use std::collections::BTreeMap;
 /// test here).
 const MINIMAL_OUTER_AGENT_TEMPLATE: &str = "GOAL={{GOAL}}\n\
                                             OUTPUT_PATH={{OUTPUT_PATH}}\n\
-                                            ITERATION_MODE={{ITERATION_MODE}}\n\
-                                            MAX_ITERATIONS={{MAX_ITERATIONS}}\n\
+                                            ITERATIONS={{ITERATIONS}}\n\
                                             REPO_ROOT={{REPO_ROOT}}\n\
                                             MILESTONES_SPEC_PATH={{MILESTONES_SPEC_PATH}}\n\
                                             RELATED_SPECS={{RELATED_SPECS}}";
@@ -49,9 +47,10 @@ const MINIMAL_OUTER_AGENT_TEMPLATE: &str = "GOAL={{GOAL}}\n\
 /// The test rebuilds the CLI-side request by constructing a
 /// [`PlanBlock`] with the same options and goal and feeding it through
 /// [`resolve_plan`]; the two `request_body` JSON values must compare
-/// equal. This is the same property bundle shape the CLI POSTs to
-/// =/api/v1/tasks=, so equality here implies the TUI and CLI surfaces
-/// would create equivalent tasks.
+/// equal. The request body is now a standard task-creation request
+/// whose `prompt` field carries the substituted outer-agent prompt;
+/// no special `taskExecutor.mode` or `iterativePlanning` bundle is
+/// emitted (the agent orchestrates the planning workflow itself).
 #[test]
 fn e2e_tui_plan_action_creates_task() {
     let goal = "Add per-tenant Postgres sharding to the billing service.";
@@ -72,8 +71,7 @@ fn e2e_tui_plan_action_creates_task() {
 
     // ----- CLI side: build the same request via plan_resolver.
     let mut options: BTreeMap<String, String> = BTreeMap::new();
-    options.insert("iteration".to_string(), "auto".to_string());
-    options.insert("max-iterations".to_string(), "5".to_string());
+    options.insert("iterations".to_string(), "auto".to_string());
     options.insert(
         "output".to_string(),
         "specs/Public/per-tenant-postgres-sharding-billing-service.milestones.org".to_string(),
@@ -93,50 +91,46 @@ fn e2e_tui_plan_action_creates_task() {
         resolved_tui.request_body, resolved_cli.request_body,
     );
 
-    // Spot-check the documented invariants from IP-M5 / the property
-    // bundle schema, so a regression here gives a clearer signal than
-    // a JSON-equality failure alone.
-    let bundle = resolved_tui
+    // The substituted prompt contains the goal and iterations settings.
+    let prompt = resolved_tui
         .request_body
-        .get("taskExecutor")
-        .and_then(|t| t.get("iterativePlanning"))
-        .expect("iterativePlanning bundle must be present");
-    assert_eq!(
-        bundle.get("iteration").and_then(|v| v.as_str()),
-        Some("auto")
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .expect("prompt field present");
+    assert!(
+        prompt.contains(&format!("GOAL={}", goal)),
+        "prompt must contain GOAL=<goal>, got: {prompt}"
     );
-    assert_eq!(
-        bundle.get("maxIterations").and_then(|v| v.as_u64()),
-        Some(5)
-    );
-    assert_eq!(
-        bundle.get("outerAgentPrompt").and_then(|v| v.as_str()),
-        Some(OUTER_AGENT_PROMPT_PATH)
-    );
-    assert_eq!(bundle.get("goal").and_then(|v| v.as_str()), Some(goal));
-    assert_eq!(
-        bundle.get("outputPath").and_then(|v| v.as_str()),
-        Some("specs/Public/per-tenant-postgres-sharding-billing-service.milestones.org")
+    assert!(
+        prompt.contains("ITERATIONS=auto"),
+        "prompt must contain ITERATIONS=auto, got: {prompt}"
     );
 
-    // The taskExecutor.mode = "iterative-planning" sentinel
-    // (validated by the REST contract in IP-M5).
+    // The standard task-creation shape: no special mode or bundle.
+    let executor = resolved_tui
+        .request_body
+        .get("taskExecutor")
+        .expect("taskExecutor present");
+    assert!(
+        executor.get("mode").is_none(),
+        "taskExecutor.mode must not be set (the planning prompt is self-contained)"
+    );
+    assert!(
+        executor.get("iterativePlanning").is_none(),
+        "taskExecutor.iterativePlanning bundle must not be present"
+    );
     assert_eq!(
-        resolved_tui
-            .request_body
-            .get("taskExecutor")
-            .and_then(|t| t.get("mode"))
-            .and_then(|v| v.as_str()),
-        Some("iterative-planning"),
+        executor.get("engine").and_then(|v| v.as_str()),
+        Some("agent-harbor")
     );
 }
 
 /// IP-M11 verification: =e2e_tui_phase_events_render_as_status=.
 ///
-/// Simulates the orchestrator emitting the IP-M6 phase-transition
-/// sequence (Discovery → Draft → Review → Fix → FinalReview → Report)
-/// and asserts that each phase string is rendered as the user-visible
-/// status text the TUI task-list row would display.
+/// Simulates the agent emitting the phase-transition sequence (Discovery
+/// → Draft → Review → Fix → FinalReview → Report) as part of its
+/// streamed output and asserts that each phase string is rendered as
+/// the user-visible status text the TUI task-list row would display.
 ///
 /// We feed phase names through [`phase_to_status_text`] — the helper
 /// the TUI uses when populating the row's status — and check the
@@ -144,11 +138,9 @@ fn e2e_tui_plan_action_creates_task() {
 /// dashboard render the row" without requiring a PTY.
 #[test]
 fn e2e_tui_phase_events_render_as_status() {
-    // The phase sequence the orchestrator produces for a single
-    // 3-iteration auto-mode run, per IP-M6's documented event stream
-    // and the Phase A-F sequence in
-    // =Iterative-Planning-Pattern.md=. The second tuple element is
-    // the iteration index for Review/Fix events (None for terminal
+    // The phase sequence the agent produces for a typical
+    // 3-iteration auto-mode run. The second tuple element is the
+    // iteration index for Review/Fix events (None for terminal
     // phases).
     let phase_stream: Vec<(&str, Option<u32>)> = vec![
         ("Discovery", None),

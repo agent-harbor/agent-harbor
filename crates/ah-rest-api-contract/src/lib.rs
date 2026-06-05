@@ -127,8 +127,6 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             TaskExecutorEngineConfig,
             NodejsInterpreterConfig,
             TaskExecutorRequest,
-            IterationMode,
-            IterativePlanningOptions,
             LoopType,
             TaskStatus,
             CreateLongHorizonTaskRequest,

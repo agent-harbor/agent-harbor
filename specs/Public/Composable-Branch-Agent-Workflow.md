@@ -103,9 +103,9 @@ This:
 branches. Run inside (or alongside) a branch to generate a
 `*.milestones.org` file that the Manager Agent and Loop Driver can
 execute against. The command defaults to the iterative discovery →
-draft → parallel-review → fix loop documented in
+draft → review → fix loop documented in
 [Iterative-Planning.md](Iterative-Planning.md); pass
-`--iteration=1` to fall back to the legacy single-pass generation
+`--iterations=1` to fall back to the legacy single-pass generation
 template. The produced milestone file lives in the branch and is the
 durable contract every subsequent `ah claude` / `ah codex` invocation
 reads.
@@ -115,7 +115,7 @@ reads.
 ah branch create --name new-feature --no-enter
 ah branch exec new-feature -- ah plan \
   "Add OAuth login with provider X" \
-  --iteration=auto
+  --iterations=auto
 
 # The produced .milestones.org becomes the branch's plan-of-record.
 # Subsequent agent invocations consume it:

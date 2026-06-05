@@ -9,8 +9,9 @@
  * CLI's `ah plan` and the TUI's Plan modal: the form captures a goal,
  * iteration mode (1 / auto / N), an optional output-path override, and
  * a list of related specs, then POSTs a request body to
- * `/api/v1/tasks` whose `taskExecutor.iterativePlanning` bundle
- * matches what the CLI and TUI surfaces produce.
+ * `/api/v1/tasks` whose `prompt` field carries the `/plan
+ * iterations=<v>` workflow directive (resolved server-side by the
+ * shared `plan_resolver` helper, matching the CLI/TUI surfaces).
  *
  * The live output-path preview is computed client-side by
  * `PlanModalVM` using the same kebab-case inference rule as the CLI
@@ -39,16 +40,6 @@ import {
   type PlanIteration,
 } from '@agent-harbor/webui-shared/viewmodel/plan-modal-vm';
 import { apiClient } from '../../lib/api.js';
-
-/**
- * Stub outer-agent prompt used as the `prompt` field in the request
- * body. The backend's loop driver resolves the real outer-agent
- * template from `ah-lib/workflows/iterative-planning/outer-agent.md`
- * by file path (surfaced in the bundle as `outerAgentPrompt`); the
- * `prompt` string is informational and the daemon may re-derive it.
- */
-const OUTER_AGENT_PROMPT_STUB =
-  '[iterative-planning] See taskExecutor.iterativePlanning.outerAgentPrompt for the template.';
 
 interface PlanFormState {
   goal: string;
@@ -144,13 +135,14 @@ export default function PlanPage(): JSX.Element {
     setIsSubmitting(true);
     setSubmitError(null);
     try {
-      const body = vm().buildRequestBody(OUTER_AGENT_PROMPT_STUB);
-      // The current `CreateTaskRequest` TS type doesn't describe the
-      // `iterativePlanning` bundle (the contract for IP-M12 lives in
-      // `ah-rest-api-contract`). We bypass the typed wrapper and POST
-      // the body directly so the WebUI doesn't drag the type update
-      // across packages; the bundle is verified by the viewmodel's
-      // tests instead.
+      const body = vm().buildRequestBody();
+      // The viewmodel builds a standard `CreateTaskRequest` whose
+      // `prompt` field carries the `/plan iterations=<v>` workflow
+      // directive. The daemon's plan resolver substitutes the directive
+      // into the outer-agent prompt server-side. The body shape matches
+      // the standard task-creation contract; we cast to `never` here
+      // because the typed CreateTaskRequest interface is not exhaustive
+      // for our small extension surface.
       const response = await apiClient.createTask(body as never);
       const sessionId = response.session_ids[0] ?? response.task_id;
       navigate(`/tasks/${sessionId}`);
