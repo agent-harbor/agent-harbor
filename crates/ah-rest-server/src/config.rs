@@ -312,6 +312,23 @@ pub struct ServerConfig {
     /// increase with GitHub.  The cap applies per `chat_org_installs`
     /// row, not per AH server process.
     pub github_per_install_concurrency: usize,
+
+    /// GitLab-Channel M2: redirect URI GitLab invokes after a
+    /// successful OAuth install or Sign-in-with-GitLab user-bind flow.
+    /// The same URI is reused for both legs (the `state` parameter
+    /// disambiguates).  Both legs come back at
+    /// `/api/v1/chat/gitlab/oauth-callback` and
+    /// `/api/v1/chat/gitlab/user-oauth-callback` respectively; this
+    /// field stores the install-leg URI.  Tests can leave the default
+    /// unchanged because the wiremock-driven exchange never actually
+    /// fetches the URL.
+    pub gitlab_oauth_redirect_uri: String,
+
+    /// GitLab-Channel M2: redirect URI for the Sign-in-with-GitLab
+    /// OIDC user-bind flow.  Distinct from
+    /// [`Self::gitlab_oauth_redirect_uri`] so the two legs round-trip
+    /// to distinct handlers.
+    pub gitlab_user_oauth_redirect_uri: String,
 }
 
 impl ServerConfig {
@@ -444,6 +461,10 @@ impl Default for ServerConfig {
             github_webhook_secret: None,
             github_per_install_concurrency:
                 ah_bot_manager::adapters::github::DEFAULT_PER_INSTALL_CONCURRENCY,
+            gitlab_oauth_redirect_uri: "https://example.test/api/v1/chat/gitlab/oauth-callback"
+                .to_string(),
+            gitlab_user_oauth_redirect_uri:
+                "https://example.test/api/v1/chat/gitlab/user-oauth-callback".to_string(),
         }
     }
 }

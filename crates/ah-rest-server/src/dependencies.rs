@@ -360,6 +360,7 @@ impl DefaultServerDependencies {
             gitlab_dispatcher: None,
             gitlab_api_per_row: None,
             gitlab_api_client: None,
+            gitlab_install_states: crate::handlers::gitlab_oauth::GitLabInstallStateStore::new(),
         };
 
         Ok(Self {

@@ -881,6 +881,29 @@ impl Server {
                 "/chat/github/user-oauth-callback",
                 get(handlers::github_oauth::user_oauth_callback),
             )
+            // GitLab-Channel M2: OAuth install + GAT registration +
+            // Sign-in-with-GitLab user-binding endpoints.  Install
+            // captures per-tenant (client_id, client_secret, base_url)
+            // up-front via query parameters; the callback exchanges
+            // the code, fetches the admin's user record, and inserts
+            // a `chat_org_installs` row.  The GAT POST validates the
+            // token against `/api/v4/user` and stores it.
+            .route(
+                "/chat/gitlab/install",
+                get(handlers::gitlab_oauth::install_redirect),
+            )
+            .route(
+                "/chat/gitlab/oauth-callback",
+                get(handlers::gitlab_oauth::install_callback),
+            )
+            .route(
+                "/chat/gitlab/install/gat",
+                post(handlers::gitlab_oauth::install_gat),
+            )
+            .route(
+                "/chat/gitlab/user-oauth-callback",
+                get(handlers::gitlab_oauth::user_oauth_callback),
+            )
             // Slack-Chat M3: slash-command webhook endpoint.  Slack
             // POSTs form-encoded payloads here when a user runs one
             // of the app manifest's registered commands

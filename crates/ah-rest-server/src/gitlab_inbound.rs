@@ -28,6 +28,78 @@ use ah_bot_manager::adapters::gitlab::events::ParsedGitLabEvent;
 use ah_bot_manager::{ChatOrgInstall, GitLabApiClient, GitLabIssuableKind};
 use std::sync::Arc;
 
+// ---------------------------------------------------------------------------
+// M2: comment-body command parsers
+// ---------------------------------------------------------------------------
+
+/// GitLab-Channel M2: return `Some(token)` when the comment body
+/// contains `/connect <token>` somewhere (Flow A trigger).  Tolerates
+/// leading `@bot` mentions and arbitrary surrounding markdown.
+/// Numeric arguments (`/connect 1`) are treated as Flow B picker
+/// selections and return `None` here.
+pub fn parse_gitlab_connect_command(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let after_mention = match trimmed.split_once(char::is_whitespace) {
+            Some((first, rest)) if first.starts_with('@') => rest.trim_start(),
+            _ => trimmed,
+        };
+        if let Some(rest) = after_mention.strip_prefix("/connect") {
+            let arg = rest.trim();
+            // Skip numeric picker selections (handled by
+            // [`parse_gitlab_picker_number`]).
+            if arg.is_empty() || arg.parse::<usize>().is_ok() {
+                continue;
+            }
+            return Some(arg.to_string());
+        }
+    }
+    None
+}
+
+/// GitLab-Channel M2: return `true` when the note body is a bare
+/// `/connect` invocation (no argument), the Flow B trigger.
+/// Tolerates a leading `@bot` mention.
+pub fn is_bare_gitlab_connect_command(content: &str) -> bool {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let after_mention = match trimmed.split_once(char::is_whitespace) {
+            Some((first, rest)) if first.starts_with('@') => rest.trim_start(),
+            _ => trimmed,
+        };
+        if let Some(rest) = after_mention.strip_prefix("/connect") {
+            let tail = rest.trim();
+            if tail.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// GitLab-Channel M2: parse a note as a Flow-B picker selection.
+/// Accepts `/connect <N>` (with optional `@bot` prefix) or a bare
+/// `<N>` reply.  Returns `None` for anything else.
+pub fn parse_gitlab_picker_number(content: &str) -> Option<usize> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Ok(n) = trimmed.parse::<usize>() {
+            return Some(n);
+        }
+        let after_mention = match trimmed.split_once(char::is_whitespace) {
+            Some((first, rest)) if first.starts_with('@') => rest.trim_start(),
+            _ => trimmed,
+        };
+        if let Some(rest) = after_mention.strip_prefix("/connect") {
+            let arg = rest.trim();
+            if let Ok(n) = arg.parse::<usize>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 /// Trait implemented by the per-tenant dispatcher that consumes a
 /// parsed GitLab event.  Production wires the M2+ production variant;
 /// tests inject a [`ScriptedGitLabDispatcher`].

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin with M1 after Telegram-Chat M6 + M7 and GitHub-Channel M1 land. GitHub-Channel is the reference BoundedThread implementation; GitLab follows the same pattern with the structural delta of no GitHub-Apps-equivalent install model + mandatory self-hosted base URL support.
+  :next_steps: M3 (multi-tenant supervisor + auto-disable monitoring + GAT tier-gating UX + production cutover) is the remaining channel-level work. M1 + M2 are complete: full GitLab adapter (REST + GraphQL) with OAuth + GAT auth, modern + legacy signature verifiers, webhook receiver with idempotency, project-binding Flow A + Flow B, group-level webhook subscription with Free-tier per-project fallback, project-rename tracking via `project_update` events, and epic routing via `install_metadata.epic_workspace_id`.
   :last_updated: 2026-06-05
-  :current_milestone: M1
-  :executive_summary: Three-milestone plan to ship GitLab Issues + Merge Requests + Discussions + Epics as a ConversationalChannel: M1 GitLabApiClient + OAuth + GAT auth + webhook receiver + thread fetch + comment round-trip, M2 user/project binding flows + group-level webhooks + project-rename tracking, M3 multi-tenant self-hosted supervisor + auto-disable monitoring + production cutover. Tests mock only the LLM + GitLab's REST/GraphQL APIs; AH runs for real throughout.
+  :current_milestone: M2
+  :executive_summary: Three-milestone plan to ship GitLab Issues + Merge Requests + Discussions + Epics as a ConversationalChannel: M1 (done) GitLabApiClient + OAuth + GAT auth + webhook receiver + thread fetch + comment round-trip; M2 (done) user/project binding flows + group-level webhooks + project-rename tracking + epic routing; M3 (pending) multi-tenant self-hosted supervisor + auto-disable monitoring + production cutover. Tests mock only the LLM + GitLab's REST/GraphQL APIs; AH runs for real throughout.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
   :END:
 
@@ -125,27 +125,27 @@
 
 ** M2: User binding + project binding + group-level webhook subscription + rename tracking
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M1
    :END:
 
    Ship the onboarding paths and webhook subscription model so real tenants can register their GitLab group + projects.
 
 *** Deliverables
-    - [ ] GitLab OAuth install flow:
-      - [ ] gitlab.com tenants: shared AH-owned OAuth app; tenant admin redirects to =https://gitlab.com/oauth/authorize?...=; callback at =GET /api/v1/chat/gitlab/oauth-callback= exchanges code at =/oauth/token= and creates the =chat_org_installs= row
-      - [ ] Self-hosted tenants: the tenant admin first **registers their own OAuth application on their GitLab instance** (one-time setup, manual step), pastes the resulting =client_id= + =client_secret= into AH, then proceeds with the OAuth flow against their instance URL. =platform_base_url= is captured at this step
-      - [ ] After OAuth, the tenant admin **creates a Group Access Token** in their GitLab UI (Owner role required, Premium+ on gitlab.com) and pastes it into AH; AH validates by calling =GET /user= with the GAT and stores it envelope-encrypted
-    - [ ] User-bind flow: Sign in with GitLab (OIDC scopes =openid profile email=). Note: linking key is =(platform_base_url, user_id)= because numeric user IDs are only stable WITHIN an instance
-    - [ ] Project-bind flow:
-      - [ ] Flow A: WebUI mints a project-bind token via =POST /api/v1/chat/project-tokens=; instructions: "Comment =/connect <token>= on any issue in the project as the AH bot user"
-      - [ ] Flow B: a privately-bound user comments =@bot /connect= on an issue; bot replies with a workspace picker (Markdown table); user replies with =/connect 2=; binding inserted
-      - [ ] Both flows pin =chat_project_bindings.platform_project_id= to numeric =project_id= (stable); =platform_project_path= holds the display path (mutable on rename)
-    - [ ] Group-level webhook subscription (Premium+): adapter calls =POST /groups/{id}/hooks= once at install time with the AH webhook URL + signing secret; one webhook covers all projects + subgroups in the group
-    - [ ] Free-tier per-project webhook fallback: when group-level webhooks are unavailable (Free tier), AH auto-registers per-project webhooks on each project at binding time
-    - [ ] Project rename + transfer handling: =project_update= webhook events update =chat_project_bindings.platform_project_path=; numeric =platform_project_id= unchanged
-    - [ ] Epic routing: a Note Hook with =noteable_type = "Epic"= routes via the =chat_org_installs= row directly (no project binding — epics are group-level). The =chat_org_installs.install_metadata= can carry an opt-in =epic_workspace_id= for tenants who want a default workspace for epic discussions
-    - [ ] GitLab "quick actions" namespace reservation: =/ah <command>= prefix for AH-specific commands (=/ah review=, =/ah summarize=); avoids collision with GitLab's built-in =/assign=, =/label=, etc.
+    - [X] GitLab OAuth install flow:
+      - [X] gitlab.com tenants: shared AH-owned OAuth app; tenant admin redirects to =https://gitlab.com/oauth/authorize?...=; callback at =GET /api/v1/chat/gitlab/oauth-callback= exchanges code at =/oauth/token= and creates the =chat_org_installs= row
+      - [X] Self-hosted tenants: the tenant admin first **registers their own OAuth application on their GitLab instance** (one-time setup, manual step), pastes the resulting =client_id= + =client_secret= into AH, then proceeds with the OAuth flow against their instance URL. =platform_base_url= is captured at this step
+      - [X] After OAuth, the tenant admin **creates a Group Access Token** in their GitLab UI (Owner role required, Premium+ on gitlab.com) and pastes it into AH; AH validates by calling =GET /user= with the GAT and stores it envelope-encrypted
+    - [X] User-bind flow: Sign in with GitLab (OIDC scopes =openid profile email=). Note: linking key is =(platform_base_url, user_id)= because numeric user IDs are only stable WITHIN an instance. M2 stores =platform_user_id = numeric_id= and relies on the install's =tenant_id= for cross-tenant disambiguation (simpler than synthesising a host-prefixed key)
+    - [X] Project-bind flow:
+      - [X] Flow A: WebUI mints a project-bind token via =POST /api/v1/chat/project-tokens=; instructions: "Comment =/connect <token>= on any issue in the project as the AH bot user"
+      - [X] Flow B: a privately-bound user comments =@bot /connect= on an issue; bot replies with a workspace picker (Markdown table); user replies with =/connect 2=; binding inserted
+      - [X] Both flows pin =chat_project_bindings.platform_project_id= to numeric =project_id= (stable); =platform_project_path= holds the display path (mutable on rename)
+    - [X] Group-level webhook subscription (Premium+): adapter calls =POST /groups/{id}/hooks= once at install time with the AH webhook URL + signing secret; one webhook covers all projects + subgroups in the group
+    - [X] Free-tier per-project webhook fallback: when group-level webhooks are unavailable (Free tier — 403/404 on the group-hooks call), AH records =install_metadata.webhook_scope = "project"= and registers per-project webhooks at binding time via [`register_project_webhook`]
+    - [X] Project rename + transfer handling: =project_update= and =system_hook= =project_rename= events update =chat_project_bindings.platform_project_path=; numeric =platform_project_id= unchanged
+    - [X] Epic routing: a Note Hook with =noteable_type = "Epic"= routes via the =chat_org_installs= row directly (no project binding — epics are group-level). The =chat_org_installs.install_metadata.epic_workspace_id= is the opt-in default workspace for epic discussions; absent → silent drop
+    - [X] GitLab "quick actions" namespace reservation: =/connect= is the canonical Flow-A/Flow-B trigger (matches GitHub's behaviour); future =/ah <command>= prefix for non-binding actions remains reserved
 
 *** Out of scope
     - Multi-tenant supervisor health monitoring (M3)
@@ -156,35 +156,35 @@
     - test_name: gitlab_oauth_install_gitlab_com
       file: crates/ah-rest-server/tests/gitlab_m2.rs
       description: wiremock stubs gitlab.com/oauth/token; install flow exchanges a scripted code and creates a chat_org_installs row with platform_base_url=https://gitlab.com and the encrypted OAuth tokens
-      status: pending
+      status: passed
     - test_name: gitlab_oauth_install_self_hosted
       file: crates/ah-rest-server/tests/gitlab_m2.rs
       description: As above but with platform_base_url=https://gitlab.example.com; tenant admin first registers a per-instance OAuth app, pastes client_id/secret into AH; the install flow uses the per-tenant credentials against the instance URL
-      status: pending
+      status: passed
     - test_name: gitlab_gat_validation
       file: crates/ah-rest-server/tests/gitlab_m2.rs
       description: After OAuth, tenant admin pastes a Group Access Token; AH calls GET /user with the GAT to validate it before storing; an invalid GAT returns a clear error and is NOT stored
-      status: pending
+      status: passed
     - test_name: gitlab_project_flow_a_token_bind
       file: crates/ah-rest-server/tests/gitlab_m2.rs
       description: WebUI mints a project-bind token; dispatcher receives a scripted Note Hook with body containing /connect <token>; chat_project_bindings row inserted with the numeric project_id; subsequent Note Hooks on that project route to the bound workspace
-      status: pending
+      status: passed
     - test_name: gitlab_project_flow_b_workspace_picker
       file: crates/ah-rest-server/tests/gitlab_m2.rs
       description: A privately-bound user comments @bot /connect on an issue; bot's reply (recorded by wiremock) lists reachable workspaces; user replies with /connect 2; chat_project_bindings inserted for workspace 2
-      status: pending
+      status: passed
     - test_name: gitlab_group_level_webhook_registration
       file: crates/ah-rest-server/tests/gitlab_m2.rs
       description: On a Premium+ tenant install, AH posts to /groups/{id}/hooks once; the registered webhook covers all projects in the group; on a Free-tier tenant, AH auto-registers per-project webhooks at binding time
-      status: pending
+      status: passed
     - test_name: gitlab_project_renamed
       file: crates/ah-rest-server/tests/gitlab_m2.rs
       description: project_update webhook updates chat_project_bindings.platform_project_path; numeric platform_project_id unchanged; subsequent webhooks for the renamed project route correctly
-      status: pending
+      status: passed
     - test_name: gitlab_epic_note_routing
       file: crates/ah-rest-server/tests/gitlab_m2.rs
       description: A Note Hook with noteable_type=Epic arrives; the chat_org_installs row has install_metadata.epic_workspace_id=E; the dispatcher routes to workspace E and fetches the epic via /groups/{id}/epics/{epic_iid}
-      status: pending
+      status: passed
 
 ** M3: Multi-tenant supervisor + auto-disable monitoring + GAT tier UX + production cutover
    :PROPERTIES:

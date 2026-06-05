@@ -1,0 +1,882 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! GitLab-Channel M2: OAuth install + Sign-in-with-GitLab user-binding
+//! REST handlers.
+//!
+//! Endpoints:
+//!
+//! - `GET /api/v1/chat/gitlab/install?tenant_id=<uuid>&platform_base_url=<url>&client_id=<...>&client_secret=<...>`
+//!   — record a short-lived install context keyed by a freshly-minted
+//!   JTI and redirect to `<platform_base_url>/oauth/authorize?...&state=<jti>`.
+//!   For gitlab.com tenants, the WebUI passes the AH-owned shared OAuth
+//!   app credentials.  For self-hosted, the admin enters their per-
+//!   instance OAuth credentials.
+//! - `GET /api/v1/chat/gitlab/oauth-callback?code=...&state=<jti>` —
+//!   validate the `state` JTI (anti-replay via `start_token_uses`),
+//!   look up the per-jti install context, exchange `code` at
+//!   `<platform_base_url>/oauth/token`, fetch the admin's user record
+//!   via `GET /api/v4/user`, then insert a `chat_org_installs` row
+//!   carrying `platform_base_url` + per-install webhook + signing
+//!   secrets + OAuth credentials.  After the install row lands, we
+//!   attempt a group-level webhook subscription (Premium+); on a
+//!   Free-tier 403/404 we fall back to per-project webhooks at binding
+//!   time.
+//! - `POST /api/v1/chat/gitlab/install/gat` with body
+//!   `{install_id, group_access_token}` — validate the GAT by calling
+//!   `<platform_base_url>/api/v4/user` with `Authorization: Bearer <gat>`.
+//!   On 200, store it on `install_metadata.group_access_token`; on 401,
+//!   return 400 with a clear error and do NOT persist the GAT.
+//! - `GET /api/v1/chat/gitlab/user-oauth-callback?code=...&state=<jwt>`
+//!   — Sign-in-with-GitLab.  Consume the start-token JWT (scope
+//!   `user-bind`), resolve the per-tenant install to get
+//!   `platform_base_url`, exchange `code`, call `GET /api/v4/user`,
+//!   and insert a `chat_user_bindings` row.
+//!
+//! All callbacks use `state` as the JTI anti-replay handle.  Install
+//! flow encodes JTI plain (the install state holds the rest); user-bind
+//! flow uses the start-token JWT itself (round-tripped via
+//! `POST /chat/start-tokens` for `network=gitlab`).
+
+use crate::error::ServerError;
+use crate::state::AppState;
+use ah_bot_manager::{
+    CHAT_USER_BIND_SCOPE, ChannelStore, CreateChannelParams, CreateOrgInstallParams, JtiSeenSet,
+    StartTokenError, fresh_jti,
+};
+use ah_local_db::{TenantContext, TenantId};
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Redirect, Response},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const GITLAB_CHANNEL_TYPE: &str = "gitlab";
+
+/// Per-JTI install context recorded by [`install_redirect`] and
+/// consumed by [`install_callback`].  Holds the OAuth credentials the
+/// callback needs to complete the `code` exchange (the install URL
+/// captures them up-front because GitLab's OAuth flow has no
+/// equivalent of GitHub's "installation_id" round-trip — every call
+/// authenticates with the per-tenant client_id/secret).
+#[derive(Debug, Clone)]
+struct GitLabInstallState {
+    tenant_id: String,
+    platform_base_url: String,
+    client_id: String,
+    client_secret: String,
+    inserted_at: Instant,
+}
+
+/// In-memory store of pending install states.  Keyed by the JTI minted
+/// for the `state` parameter.  Entries TTL after 1 hour (the callback
+/// is expected to land within seconds, but slow OAuth redirects on
+/// shaky networks may take longer).
+#[derive(Debug, Default, Clone)]
+pub struct GitLabInstallStateStore {
+    inner: Arc<Mutex<HashMap<String, GitLabInstallState>>>,
+}
+
+impl GitLabInstallStateStore {
+    /// TTL for in-flight install states.
+    pub const TTL: Duration = Duration::from_secs(60 * 60);
+
+    /// Construct a fresh, empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert(&self, jti: String, state: GitLabInstallState) {
+        let mut map = self.inner.lock().expect("gitlab install state lock");
+        // Opportunistic GC of expired entries.
+        let now = Instant::now();
+        map.retain(|_, v| now.duration_since(v.inserted_at) < Self::TTL);
+        map.insert(jti, state);
+    }
+
+    fn take(&self, jti: &str) -> Option<GitLabInstallState> {
+        let mut map = self.inner.lock().expect("gitlab install state lock");
+        map.remove(jti)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /chat/gitlab/install
+// ---------------------------------------------------------------------------
+
+/// Query parameters for `GET /api/v1/chat/gitlab/install`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InstallQuery {
+    /// Tenant the install is being created under.
+    pub tenant_id: String,
+    /// Per-tenant GitLab base URL.  `https://gitlab.com` for the
+    /// AH-owned tenant; `https://gitlab.<company>.com` (or any
+    /// self-hosted URL) for tenant-owned installs.
+    pub platform_base_url: String,
+    /// OAuth application client id.  For gitlab.com tenants this is
+    /// the AH-owned shared client id (passed by the WebUI).  For
+    /// self-hosted tenants it's the per-instance OAuth app client id
+    /// the tenant admin registered on their GitLab instance.
+    pub client_id: String,
+    /// OAuth application client secret paired with `client_id`.
+    pub client_secret: String,
+}
+
+/// `GET /api/v1/chat/gitlab/install?...`.
+pub async fn install_redirect(
+    State(state): State<AppState>,
+    Query(query): Query<InstallQuery>,
+) -> Result<Redirect, ServerError> {
+    if query.tenant_id.trim().is_empty() {
+        return Err(ServerError::BadRequest("tenant_id is required".to_string()));
+    }
+    if query.platform_base_url.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "platform_base_url is required".to_string(),
+        ));
+    }
+    if query.client_id.trim().is_empty() {
+        return Err(ServerError::BadRequest("client_id is required".to_string()));
+    }
+    if query.client_secret.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "client_secret is required".to_string(),
+        ));
+    }
+
+    // Mint a fresh JTI used as the `state` parameter.  We mark it as
+    // used BEFORE the redirect so a replay of the same state from the
+    // callback path can be detected via `start_token_seen.mark_used`
+    // (an attacker who replays our redirect can't make the callback
+    // succeed twice — the second `mark_used` returns false).
+    //
+    // Note: we use a separate "consume" marker on the callback side
+    // (`gitlab-install-consume:<jti>`) so the install-redirect itself
+    // doesn't poison its own callback.  This mirrors the Slack +
+    // GitHub install handlers' pattern.
+    let jti = fresh_jti();
+
+    let base = query.platform_base_url.trim_end_matches('/').to_string();
+    state.gitlab_install_states.insert(
+        jti.clone(),
+        GitLabInstallState {
+            tenant_id: query.tenant_id.clone(),
+            platform_base_url: base.clone(),
+            client_id: query.client_id.clone(),
+            client_secret: query.client_secret.clone(),
+            inserted_at: Instant::now(),
+        },
+    );
+
+    let redirect_uri = state.config.gitlab_oauth_redirect_uri.clone();
+    let url = format!(
+        "{base}/oauth/authorize?client_id={cid}&state={st}&redirect_uri={rdr}&response_type=code&scope={scope}",
+        base = base,
+        cid = urlencoding::encode(&query.client_id),
+        st = urlencoding::encode(&jti),
+        rdr = urlencoding::encode(&redirect_uri),
+        scope = urlencoding::encode("api read_api read_repository"),
+    );
+    Ok(Redirect::to(&url))
+}
+
+// ---------------------------------------------------------------------------
+// /chat/gitlab/oauth-callback
+// ---------------------------------------------------------------------------
+
+/// Query parameters for `GET /api/v1/chat/gitlab/oauth-callback`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InstallCallbackQuery {
+    /// Authorization code returned by GitLab.
+    pub code: String,
+    /// JTI minted by [`install_redirect`] and round-tripped via the
+    /// `state` parameter.
+    pub state: String,
+}
+
+/// GitLab `POST /oauth/token` response.
+#[derive(Debug, Clone, Deserialize)]
+struct OauthTokenResponse {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    scope: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+/// GitLab `GET /api/v4/user` response (subset).
+#[derive(Debug, Clone, Deserialize)]
+struct GitLabUserResponse {
+    id: u64,
+    username: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+}
+
+/// `GET /api/v1/chat/gitlab/oauth-callback?code=...&state=...`.
+pub async fn install_callback(
+    State(state): State<AppState>,
+    Query(query): Query<InstallCallbackQuery>,
+) -> Result<Response, ServerError> {
+    // Validate the `state` parameter.  We mark a sentinel JTI keyed
+    // by the bare JTI half so the same `start_token_uses` table
+    // catches replays uniformly with the Slack/GitHub install
+    // handlers.
+    let consume_marker = format!("gitlab-install-consume:{}", query.state);
+    let fresh = state
+        .start_token_seen
+        .mark_used(&consume_marker)
+        .map_err(|e| ServerError::Internal(format!("start_token_uses.mark_used: {e}")))?;
+    if !fresh {
+        return Err(ServerError::BadRequest(
+            "OAuth install state already consumed (replay)".to_string(),
+        ));
+    }
+
+    let install_state = state.gitlab_install_states.take(&query.state).ok_or_else(|| {
+        ServerError::BadRequest("OAuth install state not found (expired or unknown)".to_string())
+    })?;
+
+    // Exchange `code` at the per-tenant `/oauth/token` endpoint.  The
+    // body is `application/x-www-form-urlencoded` per RFC 6749.
+    let redirect_uri = state.config.gitlab_oauth_redirect_uri.clone();
+    let token_url = format!("{}/oauth/token", install_state.platform_base_url);
+    let http = reqwest::Client::new();
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", query.code.as_str()),
+        ("client_id", install_state.client_id.as_str()),
+        ("client_secret", install_state.client_secret.as_str()),
+        ("redirect_uri", redirect_uri.as_str()),
+    ];
+    let resp = http
+        .post(&token_url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| ServerError::Internal(format!("POST {token_url}: {e}")))?;
+    let parsed: OauthTokenResponse = resp
+        .json()
+        .await
+        .map_err(|e| ServerError::Internal(format!("token response decode: {e}")))?;
+    if let Some(err) = parsed.error.as_deref() {
+        return Err(ServerError::BadRequest(format!(
+            "GitLab OAuth returned error '{err}': {}",
+            parsed.error_description.as_deref().unwrap_or("(no description)")
+        )));
+    }
+    let access_token = parsed.access_token.clone().ok_or_else(|| {
+        ServerError::Internal("GitLab OAuth response missing access_token".to_string())
+    })?;
+    let refresh_token = parsed.refresh_token.clone().unwrap_or_default();
+    let expires_in = parsed.expires_in.unwrap_or(7200);
+    let now = chrono::Utc::now().timestamp();
+    let expires_at = now + expires_in;
+
+    // Fetch the admin's user identity to populate `platform_org_id`.
+    let user_url = format!("{}/api/v4/user", install_state.platform_base_url);
+    let resp = http
+        .get(&user_url)
+        .bearer_auth(&access_token)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| ServerError::Internal(format!("GET {user_url}: {e}")))?;
+    let user: GitLabUserResponse = resp
+        .json()
+        .await
+        .map_err(|e| ServerError::Internal(format!("GET /api/v4/user response decode: {e}")))?;
+
+    // Mint a per-install webhook routing secret + signing secret.
+    let webhook_secret = fresh_jti();
+    let signing_secret = fresh_jti();
+
+    let install_metadata = build_install_metadata(
+        &install_state,
+        &webhook_secret,
+        &signing_secret,
+        &access_token,
+        &refresh_token,
+        expires_at,
+        &user,
+    );
+
+    // Create a tombstone `channels` row + the `chat_org_installs` row.
+    let tenant_ctx = TenantContext::new(
+        TenantId::new(&install_state.tenant_id)
+            .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id in state: {e}")))?,
+    );
+    let channel = state
+        .channel_store
+        .create(
+            &tenant_ctx,
+            &CreateChannelParams {
+                channel_type: GITLAB_CHANNEL_TYPE.to_string(),
+                chat_id: None,
+                token: Some(String::from("gitlab-oauth-access-token")),
+                agent: None,
+                workspace_path: None,
+                model: None,
+                config: HashMap::new(),
+                purpose: None,
+                transport: None,
+                production: false,
+                id: None,
+            },
+        )
+        .await
+        .map_err(|e| ServerError::Internal(format!("channel_store.create: {e}")))?;
+
+    let install = state
+        .chat_org_installs
+        .create(CreateOrgInstallParams {
+            channel_id: channel.record.id.clone(),
+            channel_type: GITLAB_CHANNEL_TYPE.to_string(),
+            platform_org_id: user.username.clone(),
+            platform_base_url: Some(install_state.platform_base_url.clone()),
+            access_token_enc: access_token.clone().into_bytes(),
+            tenant_id: install_state.tenant_id.clone(),
+            installed_by_ah_user_id: user.username.clone(),
+            install_metadata: Some(install_metadata),
+            enterprise_id: None,
+        })
+        .await
+        .map_err(|e| ServerError::Internal(format!("chat_org_installs.create: {e}")))?;
+
+    // Render an HTML success page that prompts the admin for a Group
+    // Access Token.  The WebUI typically intercepts the redirect and
+    // displays its own form; this fallback is for direct HTTP testing.
+    let body = format!(
+        "<html><body><h1>GitLab install completed</h1>\
+         <p>Installed by GitLab user <code>{username}</code> against \
+         <code>{base}</code> (install_id <code>{install_id}</code>).</p>\
+         <p>Next: paste a Group Access Token via \
+         <code>POST /api/v1/chat/gitlab/install/gat</code>.</p></body></html>",
+        username = html_escape(&user.username),
+        base = html_escape(&install_state.platform_base_url),
+        install_id = install.id,
+    );
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        body,
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// POST /chat/gitlab/install/gat
+// ---------------------------------------------------------------------------
+
+/// Request body for `POST /api/v1/chat/gitlab/install/gat`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GatRequest {
+    /// Primary key of the `chat_org_installs` row this GAT belongs to.
+    pub install_id: i64,
+    /// Group Access Token (or Personal Access Token in the M3 fallback
+    /// path).  Validated against `GET /api/v4/user` before storage.
+    pub group_access_token: String,
+}
+
+/// Response body for `POST /api/v1/chat/gitlab/install/gat`.
+#[derive(Debug, Clone, Serialize)]
+pub struct GatResponse {
+    /// Echoed install id.
+    pub install_id: i64,
+    /// `true` once the GAT has been persisted.
+    pub stored: bool,
+    /// Whether the group-level webhook subscription succeeded.  When
+    /// `false`, the install falls back to per-project webhook
+    /// registration at binding time (Free-tier fallback).
+    pub group_webhook_registered: bool,
+    /// Optional informational message; non-empty when the group webhook
+    /// path was not available (Free tier) or returned an unexpected
+    /// status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// `POST /api/v1/chat/gitlab/install/gat`.
+pub async fn install_gat(
+    State(state): State<AppState>,
+    Json(req): Json<GatRequest>,
+) -> Result<Json<GatResponse>, ServerError> {
+    if req.group_access_token.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "group_access_token is required".to_string(),
+        ));
+    }
+
+    let install = state
+        .chat_org_installs
+        .get_by_id(req.install_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("chat_org_installs.get_by_id: {e}")))?
+        .ok_or_else(|| ServerError::NotFound(format!("install {} not found", req.install_id)))?;
+    if install.channel_type != GITLAB_CHANNEL_TYPE {
+        return Err(ServerError::BadRequest(format!(
+            "install {} is type '{}', not 'gitlab'",
+            install.id, install.channel_type
+        )));
+    }
+    let base_url = install
+        .platform_base_url
+        .clone()
+        .unwrap_or_else(|| ah_bot_manager::adapters::gitlab::DEFAULT_GITLAB_BASE_URL.to_string());
+
+    // Validate the GAT by calling GET /api/v4/user with it.  On 200 OK
+    // the GAT is valid for the configured scopes.
+    let user_url = format!("{}/api/v4/user", base_url.trim_end_matches('/'));
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(&user_url)
+        .bearer_auth(&req.group_access_token)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| ServerError::Internal(format!("GET {user_url}: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(ServerError::BadRequest(format!(
+            "GitLab rejected the Group Access Token (HTTP {}). \
+             Confirm the token is active and has at least `api` + `read_api` scope.",
+            status.as_u16()
+        )));
+    }
+    // Drain the body so the connection can be returned to the pool.
+    let _ = resp.bytes().await;
+
+    // Persist the GAT into `install_metadata.group_access_token`.
+    let mut metadata = install.metadata_json();
+    let map = metadata.as_object_mut().ok_or_else(|| {
+        ServerError::Internal("install_metadata is not a JSON object".to_string())
+    })?;
+    map.insert(
+        "group_access_token".to_string(),
+        serde_json::Value::String(req.group_access_token.clone()),
+    );
+
+    // Attempt group-level webhook registration.  On a Premium+ tier
+    // success, record the webhook id + scope = "group".  On Free-tier
+    // 403/404, record scope = "project" — per-project webhooks will
+    // be registered at binding time instead.
+    let webhook_url = format!(
+        "{}/api/v1/chat/gitlab/webhook/{}",
+        state
+            .config
+            .public_base_url
+            .as_deref()
+            .unwrap_or("https://example.test")
+            .trim_end_matches('/'),
+        map.get("webhook_secret").and_then(|v| v.as_str()).unwrap_or(""),
+    );
+    let signing_secret =
+        map.get("signing_secret").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+    let (group_webhook_registered, message) = try_register_group_webhook(
+        &http,
+        &base_url,
+        &req.group_access_token,
+        &install.platform_org_id,
+        &webhook_url,
+        &signing_secret,
+    )
+    .await;
+
+    if group_webhook_registered {
+        map.insert(
+            "webhook_scope".to_string(),
+            serde_json::Value::String("group".to_string()),
+        );
+    } else {
+        map.insert(
+            "webhook_scope".to_string(),
+            serde_json::Value::String("project".to_string()),
+        );
+    }
+
+    state
+        .chat_org_installs
+        .update_install_metadata(install.id, &metadata)
+        .await
+        .map_err(|e| ServerError::Internal(format!("update_install_metadata: {e}")))?;
+
+    Ok(Json(GatResponse {
+        install_id: install.id,
+        stored: true,
+        group_webhook_registered,
+        message,
+    }))
+}
+
+/// Try to register a group-level webhook.  Returns
+/// `(registered, message)` where `registered=true` indicates the
+/// Premium+ path succeeded; `registered=false` indicates the Free-tier
+/// path needs to take over (per-project webhooks at binding time).
+///
+/// On any 403/404 GitLab response (the documented "group hooks not
+/// available on Free tier") we return `false` without surfacing an
+/// error — the install proceeds via the project-webhook fallback.
+async fn try_register_group_webhook(
+    http: &reqwest::Client,
+    base_url: &str,
+    gat: &str,
+    group_id_or_path: &str,
+    webhook_url: &str,
+    signing_secret: &str,
+) -> (bool, Option<String>) {
+    let url = format!(
+        "{}/api/v4/groups/{}/hooks",
+        base_url.trim_end_matches('/'),
+        urlencoding::encode(group_id_or_path),
+    );
+    let payload = serde_json::json!({
+        "url": webhook_url,
+        "token": signing_secret,
+        "push_events": false,
+        "issues_events": true,
+        "merge_requests_events": true,
+        "note_events": true,
+        "confidential_note_events": true,
+        "tag_push_events": false,
+        "enable_ssl_verification": true,
+    });
+    match http
+        .post(&url)
+        .bearer_auth(gat)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                (true, None)
+            } else if status.as_u16() == 403 || status.as_u16() == 404 {
+                (
+                    false,
+                    Some(
+                        "Group-level webhooks unavailable (likely Free tier). \
+                         Falling back to per-project webhooks at binding time."
+                            .to_string(),
+                    ),
+                )
+            } else {
+                (
+                    false,
+                    Some(format!(
+                        "Group hook registration returned HTTP {}; falling back to per-project webhooks.",
+                        status.as_u16()
+                    )),
+                )
+            }
+        }
+        Err(err) => (
+            false,
+            Some(format!(
+                "Group hook registration request failed ({err}); falling back to per-project webhooks."
+            )),
+        ),
+    }
+}
+
+/// Try to register a per-project webhook.  Called at project binding
+/// time when the install's `webhook_scope == "project"`.  Returns
+/// `Ok(hook_id)` on success; `Err` on any non-2xx response.  Caller
+/// logs but does not fail the binding when registration fails (the
+/// admin can re-run the rescue endpoint in M3).
+pub async fn register_project_webhook(
+    http: &reqwest::Client,
+    base_url: &str,
+    gat: &str,
+    project_id: u64,
+    webhook_url: &str,
+    signing_secret: &str,
+) -> Result<u64, String> {
+    let url = format!(
+        "{}/api/v4/projects/{}/hooks",
+        base_url.trim_end_matches('/'),
+        project_id,
+    );
+    let payload = serde_json::json!({
+        "url": webhook_url,
+        "token": signing_secret,
+        "push_events": false,
+        "issues_events": true,
+        "merge_requests_events": true,
+        "note_events": true,
+        "confidential_note_events": true,
+        "tag_push_events": false,
+        "enable_ssl_verification": true,
+    });
+    let resp = http
+        .post(&url)
+        .bearer_auth(gat)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("POST {url}: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("POST {url} returned HTTP {}", status.as_u16()));
+    }
+    let value: serde_json::Value =
+        resp.json().await.map_err(|e| format!("decode hook response: {e}"))?;
+    Ok(value.get("id").and_then(|v| v.as_u64()).unwrap_or(0))
+}
+
+// ---------------------------------------------------------------------------
+// /chat/gitlab/user-oauth-callback (Sign-in-with-GitLab)
+// ---------------------------------------------------------------------------
+
+/// Query parameters for `GET /api/v1/chat/gitlab/user-oauth-callback`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UserOauthCallbackQuery {
+    /// Authorization code returned by GitLab.
+    pub code: String,
+    /// Start-token JWT minted by `POST /api/v1/chat/start-tokens` for
+    /// `network=gitlab`.  Round-tripped via the OAuth `state`
+    /// parameter.
+    pub state: String,
+}
+
+/// `GET /api/v1/chat/gitlab/user-oauth-callback?code=...&state=...`.
+pub async fn user_oauth_callback(
+    State(state): State<AppState>,
+    Query(query): Query<UserOauthCallbackQuery>,
+) -> Result<Response, ServerError> {
+    // Verify + consume the state JWT atomically.
+    let claims = state
+        .start_token_signer
+        .consume(
+            &query.state,
+            CHAT_USER_BIND_SCOPE,
+            state.start_token_seen.as_ref(),
+        )
+        .map_err(|e| match e {
+            StartTokenError::Replayed => {
+                ServerError::BadRequest("start token already consumed (replay)".to_string())
+            }
+            StartTokenError::ScopeMismatch { expected, actual } => ServerError::BadRequest(
+                format!("start token scope mismatch: expected '{expected}', got '{actual}'"),
+            ),
+            other => ServerError::BadRequest(format!("invalid start token: {other}")),
+        })?;
+    if claims.network != GITLAB_CHANNEL_TYPE {
+        return Err(ServerError::BadRequest(format!(
+            "start token network='{}', expected 'gitlab'",
+            claims.network
+        )));
+    }
+
+    // Resolve the per-tenant install row to discover `platform_base_url`
+    // + the OAuth credentials needed for the `code` exchange.
+    let installs = state
+        .chat_org_installs
+        .list_active_for_tenant(GITLAB_CHANNEL_TYPE, &claims.tenant_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("list_active_for_tenant: {e}")))?;
+    let install = installs.into_iter().next().ok_or_else(|| {
+        ServerError::BadRequest(format!(
+            "no active GitLab install for tenant '{}'",
+            claims.tenant_id
+        ))
+    })?;
+    let base_url = install
+        .platform_base_url
+        .clone()
+        .unwrap_or_else(|| ah_bot_manager::adapters::gitlab::DEFAULT_GITLAB_BASE_URL.to_string());
+    let metadata = install.metadata_json();
+    let client_id = metadata
+        .get("oauth_client_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            ServerError::Internal("install metadata missing oauth_client_id".to_string())
+        })?
+        .to_string();
+    let client_secret = metadata
+        .get("oauth_client_secret")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            ServerError::Internal("install metadata missing oauth_client_secret".to_string())
+        })?
+        .to_string();
+
+    let redirect_uri = state.config.gitlab_user_oauth_redirect_uri.clone();
+    let token_url = format!("{}/oauth/token", base_url.trim_end_matches('/'));
+    let http = reqwest::Client::new();
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", query.code.as_str()),
+        ("client_id", client_id.as_str()),
+        ("client_secret", client_secret.as_str()),
+        ("redirect_uri", redirect_uri.as_str()),
+    ];
+    let resp = http
+        .post(&token_url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| ServerError::Internal(format!("POST {token_url}: {e}")))?;
+    let parsed: OauthTokenResponse = resp
+        .json()
+        .await
+        .map_err(|e| ServerError::Internal(format!("token response decode: {e}")))?;
+    if let Some(err) = parsed.error.as_deref() {
+        return Err(ServerError::BadRequest(format!(
+            "GitLab OAuth returned error '{err}': {}",
+            parsed.error_description.as_deref().unwrap_or("(no description)")
+        )));
+    }
+    let access_token = parsed.access_token.ok_or_else(|| {
+        ServerError::Internal("GitLab OAuth response missing access_token".to_string())
+    })?;
+
+    // Fetch the user identity.
+    let user_url = format!("{}/api/v4/user", base_url.trim_end_matches('/'));
+    let resp = http
+        .get(&user_url)
+        .bearer_auth(&access_token)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| ServerError::Internal(format!("GET {user_url}: {e}")))?;
+    let user: GitLabUserResponse = resp
+        .json()
+        .await
+        .map_err(|e| ServerError::Internal(format!("GET /api/v4/user response decode: {e}")))?;
+
+    // The brief leaves `platform_user_id` shape up to us: the simpler
+    // path is to use the numeric id directly and rely on tenant-scoped
+    // lookups (the dispatcher always knows the tenant from the install
+    // row).  We store the username in `platform_chat_id` so the
+    // dispatcher's Flow-B picker can resolve the commenter without an
+    // extra `get_user` round-trip.
+    state
+        .chat_bindings
+        .upsert(
+            GITLAB_CHANNEL_TYPE,
+            &user.id.to_string(),
+            &user.username,
+            &claims.tenant_id,
+            &claims.ah_user_id,
+        )
+        .await
+        .map_err(|e| ServerError::Internal(format!("chat_bindings.upsert: {e}")))?;
+
+    let body = format!(
+        "<html><body><h1>GitLab identity linked</h1>\
+         <p>GitLab user <code>{name}</code> (id <code>{id}</code>) is now bound to AH user \
+         <code>{user_id}</code>{email}. You can close this window.</p></body></html>",
+        name = html_escape(&user.username),
+        id = user.id,
+        user_id = html_escape(&claims.ah_user_id),
+        email = match user.email.as_deref() {
+            Some(e) => format!(" ({})", html_escape(e)),
+            None => String::new(),
+        },
+    );
+    let _ = user.name; // currently unused; kept on the struct for future use
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        body,
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn build_install_metadata(
+    install_state: &GitLabInstallState,
+    webhook_secret: &str,
+    signing_secret: &str,
+    oauth_access_token: &str,
+    oauth_refresh_token: &str,
+    oauth_expires_at: i64,
+    user: &GitLabUserResponse,
+) -> serde_json::Value {
+    let mut json = serde_json::Map::new();
+    json.insert(
+        "webhook_secret".to_string(),
+        serde_json::Value::String(webhook_secret.to_string()),
+    );
+    json.insert(
+        "signing_secret".to_string(),
+        serde_json::Value::String(signing_secret.to_string()),
+    );
+    json.insert(
+        "oauth_access_token".to_string(),
+        serde_json::Value::String(oauth_access_token.to_string()),
+    );
+    json.insert(
+        "oauth_refresh_token".to_string(),
+        serde_json::Value::String(oauth_refresh_token.to_string()),
+    );
+    json.insert(
+        "oauth_expires_at".to_string(),
+        serde_json::Value::Number(oauth_expires_at.into()),
+    );
+    json.insert(
+        "oauth_client_id".to_string(),
+        serde_json::Value::String(install_state.client_id.clone()),
+    );
+    json.insert(
+        "oauth_client_secret".to_string(),
+        serde_json::Value::String(install_state.client_secret.clone()),
+    );
+    json.insert(
+        "platform_base_url".to_string(),
+        serde_json::Value::String(install_state.platform_base_url.clone()),
+    );
+    json.insert(
+        "installer_user_id".to_string(),
+        serde_json::Value::Number(user.id.into()),
+    );
+    json.insert(
+        "installer_username".to_string(),
+        serde_json::Value::String(user.username.clone()),
+    );
+    json.insert(
+        "bot_handle".to_string(),
+        serde_json::Value::String("ah-bot".to_string()),
+    );
+    // signature_scheme defaults to "modern" — the M1 webhook handler's
+    // modern path verifies first, then falls back to legacy.
+    json.insert(
+        "signature_scheme".to_string(),
+        serde_json::Value::String("modern".to_string()),
+    );
+    serde_json::Value::Object(json)
+}
+
+#[allow(dead_code)]
+fn _force_used_imports(_: &dyn ChannelStore) {}

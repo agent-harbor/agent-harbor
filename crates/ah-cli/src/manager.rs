@@ -263,6 +263,7 @@ pub enum ChannelType {
     Telegram,
     Email,
     Github,
+    Gitlab,
 }
 
 impl std::fmt::Display for ChannelType {
@@ -272,6 +273,7 @@ impl std::fmt::Display for ChannelType {
             Self::Telegram => write!(f, "telegram"),
             Self::Email => write!(f, "email"),
             Self::Github => write!(f, "github"),
+            Self::Gitlab => write!(f, "gitlab"),
         }
     }
 }
@@ -653,17 +655,17 @@ pub async fn run(
             model,
             rest,
         } => {
-            // GitHub-Channel M2: `ah manager join github` mints a
-            // Sign-in-with-GitHub start token and prints the OAuth
-            // authorize URL rather than registering a row in the
-            // channel registry.  Matches the network-agnostic
-            // onboarding model (Slack uses the same shape).
-            if matches!(channel_type, ChannelType::Github) {
+            // GitHub-Channel M2 / GitLab-Channel M2:
+            // `ah manager join {github,gitlab}` mints a start token
+            // and prints the OAuth authorize URL rather than
+            // registering a row in the channel registry.
+            if matches!(channel_type, ChannelType::Github | ChannelType::Gitlab) {
+                let network = channel_type.to_string();
                 let target = rest.client_or_local_daemon(config)?;
                 let response: serde_json::Value = target
                     .post_json(
                         "/api/v1/chat/start-tokens",
-                        &serde_json::json!({"network": "github"}),
+                        &serde_json::json!({"network": network}),
                     )
                     .await?;
                 if json {
@@ -673,7 +675,12 @@ pub async fn run(
                         .get("authorize_url")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("(no authorize_url returned)");
-                    println!("Open this URL in your browser to link your GitHub identity:");
+                    let label = match channel_type {
+                        ChannelType::Github => "GitHub",
+                        ChannelType::Gitlab => "GitLab",
+                        _ => "chat",
+                    };
+                    println!("Open this URL in your browser to link your {label} identity:");
                     println!("  {url}");
                 }
                 return Ok(());

@@ -178,6 +178,8 @@ impl PassthroughRecorderTestHarness {
             gitlab_dispatcher: None,
             gitlab_api_per_row: None,
             gitlab_api_client: None,
+            gitlab_install_states:
+                ah_rest_server::handlers::gitlab_oauth::GitLabInstallStateStore::new(),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

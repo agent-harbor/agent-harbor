@@ -1541,6 +1541,16 @@ async fn handle_gitlab(
         }
     };
 
+    // GitLab-Channel M2: management events
+    // (`object_kind == "project_update"` or `event_name == "project_rename"`)
+    // update the binding's display path inline and ack without
+    // invoking the agent.  Unknown kinds fall through to the
+    // note-parser below.
+    if let Some(mgmt) = parse_gitlab_management_event(&envelope) {
+        handle_gitlab_management_event(&state, &install, mgmt).await;
+        return ok_empty_json();
+    }
+
     let parsed = match gitlab_events::parse_inbound(&delivery_id, &envelope) {
         Some(p) => p,
         None => {
@@ -1551,8 +1561,63 @@ async fn handle_gitlab(
 
     let client = resolve_gitlab_client(&state, &install);
 
+    // GitLab-Channel M2: `/connect <token>` (Flow A) and bare
+    // `/connect` (Flow B) are channel-level commands consumed here
+    // before the regular binding lookup.  Numeric replies after a
+    // Flow B picker are also intercepted here.
+    if let Some(token) = crate::gitlab_inbound::parse_gitlab_connect_command(&parsed.body) {
+        return handle_gitlab_flow_a_token(state.clone(), install.clone(), parsed, &token, client)
+            .await;
+    }
+    if crate::gitlab_inbound::is_bare_gitlab_connect_command(&parsed.body) {
+        return handle_gitlab_flow_b_open_picker(state.clone(), install.clone(), parsed, client)
+            .await;
+    }
+    if let Some(n) = crate::gitlab_inbound::parse_gitlab_picker_number(&parsed.body) {
+        return handle_gitlab_picker_select(state.clone(), install.clone(), parsed, n, client)
+            .await;
+    }
+
+    // GitLab-Channel M2: epic routing.  Epics are group-level (no
+    // project binding); the dispatcher resolves the workspace via
+    // `install_metadata.epic_workspace_id` when the admin opted in,
+    // and silently drops otherwise.
+    if parsed.thread_kind == gitlab_events::GitLabThreadKind::Epic {
+        let metadata = install.metadata_json();
+        let epic_workspace_id = metadata
+            .get("epic_workspace_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if epic_workspace_id.is_none() {
+            tracing::info!(
+                install_id = install.id,
+                "chat_webhook/gitlab: epic note with no epic_workspace_id; dropping"
+            );
+            return ok_empty_json();
+        }
+        let Some(dispatcher) = state.gitlab_dispatcher.clone() else {
+            return (
+                StatusCode::ACCEPTED,
+                [(header::CONTENT_TYPE, "application/json")],
+                "{}",
+            )
+                .into_response();
+        };
+        if let Err(err) = dispatch_gitlab(dispatcher, install.clone(), parsed, client).await {
+            tracing::warn!(
+                install_id = install.id,
+                error = %err,
+                "chat_webhook/gitlab: epic dispatcher returned error; surfacing 500"
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+        }
+        return ok_empty_json();
+    }
+
     // Step 6: look up the project binding.  Unbound projects are
-    // silently dropped at M1 (M2 adds a polite hint + the connect flow).
+    // silently dropped (the connect flow surfaces a hint only when
+    // the comment explicitly says `/connect`).
     let binding = match state
         .chat_project_bindings
         .get_active("gitlab", &parsed.project_id.to_string())
@@ -1604,6 +1669,417 @@ async fn handle_gitlab(
         return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
     }
     ok_empty_json()
+}
+
+/// GitLab-Channel M2: management event kinds recognised by the
+/// webhook handler.  Mirrors GitHub's `ParsedGitHubManagementEvent`.
+#[derive(Debug, Clone)]
+enum ParsedGitLabManagementEvent {
+    /// `project_update` or `system_hook` + `event_name == "project_rename"`:
+    /// the project's `path_with_namespace` changed.  Updates the
+    /// matching `chat_project_bindings` row's display path; the
+    /// numeric `platform_project_id` is unchanged.
+    ProjectRenamed {
+        project_id: u64,
+        new_path_with_namespace: String,
+    },
+}
+
+/// GitLab-Channel M2: detect a management event in the inbound
+/// envelope.  Recognises both:
+/// - `object_kind == "project_update"` (newer system event)
+/// - `object_kind == "system_hook"` + `event_name == "project_rename"`
+///   (legacy system hook)
+fn parse_gitlab_management_event(
+    envelope: &serde_json::Value,
+) -> Option<ParsedGitLabManagementEvent> {
+    let object_kind = envelope.get("object_kind").and_then(|v| v.as_str()).unwrap_or("");
+    let event_name = envelope.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
+
+    let is_project_rename = matches!(
+        (object_kind, event_name),
+        ("project_update", _)
+            | ("system_hook", "project_rename")
+            | ("system_hook", "project_transfer")
+    );
+    if !is_project_rename {
+        return None;
+    }
+
+    // `project_update` carries the renamed project under `project`;
+    // `system_hook` carries the same fields at the top level.
+    let project_id = envelope
+        .pointer("/project/id")
+        .or_else(|| envelope.get("project_id"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let new_path = envelope
+        .pointer("/project/path_with_namespace")
+        .and_then(|v| v.as_str())
+        .or_else(|| envelope.get("path_with_namespace").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    if project_id == 0 || new_path.is_empty() {
+        return None;
+    }
+    Some(ParsedGitLabManagementEvent::ProjectRenamed {
+        project_id,
+        new_path_with_namespace: new_path,
+    })
+}
+
+/// GitLab-Channel M2: apply a management event.  Failures are logged
+/// but do NOT surface as 5xx (we 200 the webhook so GitLab does not
+/// retry — the operator-visible alert lives in the install row).
+async fn handle_gitlab_management_event(
+    state: &AppState,
+    install: &ChatOrgInstall,
+    event: ParsedGitLabManagementEvent,
+) {
+    use ParsedGitLabManagementEvent::*;
+    match event {
+        ProjectRenamed {
+            project_id,
+            new_path_with_namespace,
+        } => {
+            if let Err(err) = state
+                .chat_project_bindings
+                .update_path("gitlab", &project_id.to_string(), &new_path_with_namespace)
+                .await
+            {
+                tracing::warn!(
+                    install_id = install.id,
+                    project_id = project_id,
+                    error = %err,
+                    "chat_webhook/gitlab: project_update update_path failed"
+                );
+            } else {
+                tracing::info!(
+                    install_id = install.id,
+                    project_id = project_id,
+                    new_path = %new_path_with_namespace,
+                    "chat_webhook/gitlab: project binding path updated"
+                );
+            }
+        }
+    }
+}
+
+/// GitLab-Channel M2: Flow A — consume a `/connect <token>` note on
+/// an issue/MR/epic and write a `chat_project_bindings` row.  Replies
+/// with a confirmation note.
+async fn handle_gitlab_flow_a_token(
+    state: AppState,
+    install: ChatOrgInstall,
+    event: gitlab_events::ParsedGitLabEvent,
+    token: &str,
+    client: Arc<dyn GitLabApiClient>,
+) -> Response {
+    let claims = match state.start_token_signer.consume(
+        token,
+        ah_bot_manager::CHAT_PROJECT_BIND_SCOPE,
+        state.start_token_seen.as_ref(),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            let body = match err {
+                ah_bot_manager::StartTokenError::Replayed => {
+                    "This connect link has already been used. Mint a fresh one from the workspace settings.".to_string()
+                }
+                ah_bot_manager::StartTokenError::Invalid(ref m) if m.to_lowercase().contains("exp") => {
+                    "This connect link has expired. Mint a fresh one from the workspace settings.".to_string()
+                }
+                ah_bot_manager::StartTokenError::ScopeMismatch { .. } => {
+                    "This link isn't a project-bind token. Mint a fresh one from the workspace settings.".to_string()
+                }
+                other => format!("Couldn't activate this link: {other}"),
+            };
+            let _ = post_gitlab_note_reply(&client, &install, &event, &body).await;
+            return ok_empty_json();
+        }
+    };
+    if claims.network != "gitlab" {
+        let _ = post_gitlab_note_reply(
+            &client,
+            &install,
+            &event,
+            "Token network mismatch (expected gitlab).",
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    let workspace_id = match claims.workspace_id.as_deref() {
+        Some(ws) if !ws.is_empty() => ws.to_string(),
+        _ => {
+            let _ = post_gitlab_note_reply(
+                &client,
+                &install,
+                &event,
+                "Token missing workspace_id claim.",
+            )
+            .await;
+            return ok_empty_json();
+        }
+    };
+
+    // Workspace access re-check at consume time.
+    let access_checker: Arc<dyn crate::channel_inbound::WorkspaceAccessCheck> = state
+        .chat_workspace_access
+        .clone()
+        .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
+    let allowed = match access_checker
+        .has_access(&claims.tenant_id, &workspace_id, &claims.ah_user_id)
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/gitlab: workspace access check failed");
+            let _ =
+                post_gitlab_note_reply(&client, &install, &event, "Workspace access check failed.")
+                    .await;
+            return ok_empty_json();
+        }
+    };
+    if !allowed {
+        let _ = post_gitlab_note_reply(
+            &client,
+            &install,
+            &event,
+            &format!(
+                "You no longer have access to workspace `{workspace_id}`. \
+                 Ask a workspace admin to restore your access and try again."
+            ),
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    // Supersede any prior binding for this project, then insert.
+    let _ = state
+        .chat_project_bindings
+        .revoke("gitlab", &event.project_id.to_string())
+        .await;
+    let project_id_str = event.project_id.to_string();
+    if let Err(err) = state
+        .chat_project_bindings
+        .create(ah_bot_manager::CreateProjectBindingParams {
+            channel_type: "gitlab".to_string(),
+            platform_project_id: project_id_str,
+            platform_project_path: Some(event.project_path.clone()),
+            tenant_id: claims.tenant_id.clone(),
+            workspace_id: workspace_id.clone(),
+            bound_by_ah_user_id: claims.ah_user_id.clone(),
+        })
+        .await
+    {
+        tracing::warn!(error = %err, "chat_webhook/gitlab: chat_project_bindings.create failed");
+        let _ =
+            post_gitlab_note_reply(&client, &install, &event, &format!("Failed to bind: {err}"))
+                .await;
+        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+    }
+
+    let reply = format!("Repo bound to workspace `{}`.", workspace_id);
+    let _ = post_gitlab_note_reply(&client, &install, &event, &reply).await;
+    ok_empty_json()
+}
+
+/// GitLab-Channel M2: Flow B — open a workspace picker for the
+/// commenter.  The commenter is identified by a `chat_user_bindings`
+/// row (numeric user id matching `event.commenter_id`).  The picker
+/// state stash is keyed by `(project_id, commenter_id)`.
+async fn handle_gitlab_flow_b_open_picker(
+    state: AppState,
+    install: ChatOrgInstall,
+    event: gitlab_events::ParsedGitLabEvent,
+    client: Arc<dyn GitLabApiClient>,
+) -> Response {
+    if event.commenter_id == 0 {
+        return ok_empty_json();
+    }
+
+    let commenter_id_str = event.commenter_id.to_string();
+    let user_binding = match state.chat_bindings.get_active("gitlab", &commenter_id_str).await {
+        Ok(Some(b)) if b.is_active() => Some(b),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/gitlab: chat_bindings lookup failed");
+            None
+        }
+    };
+    let Some(binding) = user_binding else {
+        let _ = post_gitlab_note_reply(
+            &client,
+            &install,
+            &event,
+            "You need to connect your Agent Harbor account first. \
+             Open your AH app and go to Settings → Sign in with GitLab.",
+        )
+        .await;
+        return ok_empty_json();
+    };
+
+    let lookup: Arc<dyn crate::channel_inbound::WorkspaceListLookup> =
+        state.chat_workspace_list.clone().unwrap_or_else(|| {
+            Arc::new(crate::channel_inbound::EmptyWorkspaceList)
+                as Arc<dyn crate::channel_inbound::WorkspaceListLookup>
+        });
+    let choices =
+        match lookup.list_workspaces(&binding.ah_user_id, "gitlab", &commenter_id_str).await {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(error = %err, "chat_webhook/gitlab: workspace list lookup failed");
+                let _ = post_gitlab_note_reply(
+                    &client,
+                    &install,
+                    &event,
+                    "Workspace lookup failed; try again later.",
+                )
+                .await;
+                return ok_empty_json();
+            }
+        };
+
+    if choices.is_empty() {
+        let _ = post_gitlab_note_reply(
+            &client,
+            &install,
+            &event,
+            "No workspaces available to bind this project to. \
+             Ask a workspace admin to mint a project-token from the AH app \
+             and run `/connect <token>` here.",
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    let project_id_str = event.project_id.to_string();
+    state.chat_picker_state.insert(
+        "gitlab",
+        &project_id_str,
+        &commenter_id_str,
+        &binding.ah_user_id,
+        &binding.tenant_id,
+        choices.clone(),
+    );
+
+    let mut body = String::from("Pick a workspace to bind this project to:\n\n");
+    for (i, choice) in choices.iter().enumerate() {
+        body.push_str(&format!("{}. {}\n", i + 1, choice.display_name));
+    }
+    body.push_str("\nReply with: /connect <number>");
+    let _ = post_gitlab_note_reply(&client, &install, &event, &body).await;
+    ok_empty_json()
+}
+
+/// GitLab-Channel M2: Flow B — consume a numeric reply.
+async fn handle_gitlab_picker_select(
+    state: AppState,
+    install: ChatOrgInstall,
+    event: gitlab_events::ParsedGitLabEvent,
+    n: usize,
+    client: Arc<dyn GitLabApiClient>,
+) -> Response {
+    let commenter_id_str = event.commenter_id.to_string();
+    let project_id_str = event.project_id.to_string();
+    let Some(pick) =
+        state.chat_picker_state.consume("gitlab", &project_id_str, &commenter_id_str, n)
+    else {
+        let _ = post_gitlab_note_reply(
+            &client,
+            &install,
+            &event,
+            "No pending picker for this project (or invalid number). Run `/connect` first.",
+        )
+        .await;
+        return ok_empty_json();
+    };
+
+    // Re-check workspace access.
+    let access_checker: Arc<dyn crate::channel_inbound::WorkspaceAccessCheck> = state
+        .chat_workspace_access
+        .clone()
+        .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
+    let allowed = match access_checker
+        .has_access(&pick.tenant_id, &pick.choice.workspace_id, &pick.ah_user_id)
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/gitlab: workspace access check failed");
+            return ok_empty_json();
+        }
+    };
+    if !allowed {
+        let _ = post_gitlab_note_reply(
+            &client,
+            &install,
+            &event,
+            &format!(
+                "You no longer have access to workspace `{}`. \
+                 Ask a workspace admin to restore your access and try again.",
+                pick.choice.workspace_id
+            ),
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    let _ = state.chat_project_bindings.revoke("gitlab", &project_id_str).await;
+    if let Err(err) = state
+        .chat_project_bindings
+        .create(ah_bot_manager::CreateProjectBindingParams {
+            channel_type: "gitlab".to_string(),
+            platform_project_id: project_id_str,
+            platform_project_path: Some(event.project_path.clone()),
+            tenant_id: pick.tenant_id.clone(),
+            workspace_id: pick.choice.workspace_id.clone(),
+            bound_by_ah_user_id: pick.ah_user_id.clone(),
+        })
+        .await
+    {
+        tracing::warn!(error = %err, "chat_webhook/gitlab: chat_project_bindings.create failed");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+    }
+
+    let _ = post_gitlab_note_reply(
+        &client,
+        &install,
+        &event,
+        &format!("Repo bound to workspace `{}`.", pick.choice.workspace_id),
+    )
+    .await;
+    ok_empty_json()
+}
+
+/// Post a top-level note (or discussion-threaded reply when the
+/// inbound event carries a `discussion_id`) back on the same issue/
+/// MR/epic the inbound came from.
+async fn post_gitlab_note_reply(
+    client: &Arc<dyn GitLabApiClient>,
+    install: &ChatOrgInstall,
+    event: &gitlab_events::ParsedGitLabEvent,
+    body: &str,
+) -> anyhow::Result<()> {
+    let org = crate::gitlab_inbound::install_to_org(install);
+    let kind: ah_bot_manager::GitLabIssuableKind = event.thread_kind.into();
+    let owner_id = match kind {
+        ah_bot_manager::GitLabIssuableKind::Epic => event.group_id,
+        _ => event.project_id,
+    };
+    if let Some(discussion_id) = event.discussion_id.as_deref() {
+        client
+            .post_discussion_note(&org, owner_id, event.thread_iid, discussion_id, body, kind)
+            .await
+            .map_err(|e| anyhow::anyhow!("post_discussion_note: {e}"))?;
+    } else {
+        client
+            .post_note(&org, owner_id, event.thread_iid, body, kind)
+            .await
+            .map_err(|e| anyhow::anyhow!("post_note: {e}"))?;
+    }
+    Ok(())
 }
 
 async fn dispatch_gitlab(

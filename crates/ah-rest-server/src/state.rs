@@ -1866,6 +1866,15 @@ pub struct AppState {
     /// `None` means "construct a fresh `RealGitLabApiClient` on the
     /// fly" — matches the GitHub handler's pattern.
     pub gitlab_api_client: Option<std::sync::Arc<dyn ah_bot_manager::GitLabApiClient>>,
+
+    /// GitLab-Channel M2: in-memory store of pending OAuth install
+    /// states keyed by the `state` JTI minted in
+    /// `GET /chat/gitlab/install`.  Each entry carries the
+    /// `(tenant_id, platform_base_url, client_id, client_secret)` the
+    /// callback handler needs to complete the `code` exchange.
+    /// Entries expire after 1 hour.  Always populated by
+    /// `DefaultServerDependencies`.
+    pub gitlab_install_states: crate::handlers::gitlab_oauth::GitLabInstallStateStore,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the
