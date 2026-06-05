@@ -1,0 +1,7 @@
+{
+  "_doc": "Per-image semver tracking for the AH base images published to ghcr.io/agent-harbor/<image>. Bump via `just bump-image-{patch,minor,major} <image>`; tag + push via `just create-image-tag <image>`. The CI workflow .github/workflows/build-and-push-ah-base-images.yml triggers on tag-push matching `images/<image>/v<semver>` and publishes both :v<semver> and :latest. Keep the entries below in sync with the templates that exist in agent-harbor/ah-vm-image-templates.",
+  "images": {
+    "macos-tahoe": "0.1.0",
+    "ubuntu-arm": "0.1.0"
+  }
+}

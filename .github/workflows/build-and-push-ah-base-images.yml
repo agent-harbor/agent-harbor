@@ -1,0 +1,285 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Tart-based AH base-image build + GHCR push pipeline.
+#
+# Produces the M18/M19 AH base images (Apple-Silicon-native VM images
+# with the AH agent user, tart-guest-agent, and AH-specific provisioning
+# pre-installed) and publishes them to ghcr.io/agent-harbor/<image>:<tag>.
+#
+# These are pre-provisioned VM base images, NOT "golden" test fixtures —
+# the codebase's `golden.rs` / `golden_tests.rs` use "golden" in the
+# snapshot-comparison sense; this layer is unrelated. See
+# images/versions.json + scripts/bump-image-version.sh for the
+# version-management surface.
+#
+# Source templates: agent-harbor/ah-vm-image-templates (private, fetched
+# via the agent-harbor-ci-token-provider App's contents:read perm).
+# Tart documentation: https://tart.run/
+#
+# ── Triggers ──────────────────────────────────────────────────────────────
+#
+# Tag push: `images/<image>/v<semver>` (e.g. `images/macos-tahoe/v0.1.0`)
+#   Builds the matching image, pushes both :v<semver> and :latest. Used
+#   for production releases.  Operators bump + tag via
+#   `just bump-image-{patch,minor,major} <image>` then
+#   `just create-image-tag <image>` (mirrors the AH-version
+#   `bump-patch`/`create-version-tag` workflow).
+#
+# Manual: workflow_dispatch
+#   Choose which image(s) to build via the `image` input. Optional `tag`
+#   input overrides the default tag (otherwise: `manual-<short-sha>`).
+#   `push_to_ghcr=false` builds without publishing (dry-run / smoke test).
+#
+# ── Auth ──────────────────────────────────────────────────────────────────
+#
+# `actions/create-github-app-token@v2` exchanges the App PEM (stored as
+# the AH_CI_TOKEN_PROVIDER_PRIVATE_KEY org secret) for a 1-hour
+# installation access token with the App's installed permissions:
+#   packages:write             → tart push to ghcr.io/agent-harbor/*
+#   contents:read              → checkout of the private ah-vm-image-
+#                                templates repo
+#   organization_self_hosted_runners:write (unused here, available)
+#
+# The PEM itself never enters job context; only the short-lived token
+# does, and it's piped via stdin to `tart login --password-stdin` so it
+# never appears in argv, env, or process listings.
+#
+# ── Required org secrets / vars ───────────────────────────────────────────
+#
+# secret AH_CI_TOKEN_PROVIDER_PRIVATE_KEY  — the App's PEM contents
+#                                            (multiline; paste the entire
+#                                            -----BEGIN/END RSA----- block)
+# var    AH_AGENT_SSH_PUBKEY               — pubkey baked into the agent
+#                                            user via packer provisioner
+#                                            (typically the agent-harbor
+#                                            bot account's ssh key)
+#
+# The App ID (3938438) and installation ID are public; they live inline
+# in this file (and in services/github-runners/common.nix in
+# metacraft/infra, kept in lockstep).
+
+name: Build and Push AH Base Images
+
+on:
+  push:
+    tags:
+      - 'images/macos-tahoe/v*'
+      - 'images/ubuntu-arm/v*'
+  workflow_dispatch:
+    inputs:
+      image:
+        description: 'Which base image to build'
+        type: choice
+        options:
+          - macos-tahoe
+          - ubuntu-arm
+          - both
+        default: 'both'
+      tag:
+        description: 'Tag to push (default: manual-<short-sha>; ignored on tag-push events)'
+        type: string
+        default: ''
+      push_to_ghcr:
+        description: 'Push to ghcr.io after build (uncheck for build-only smoke test)'
+        type: boolean
+        default: true
+
+concurrency:
+  # Tag-push events should never cancel each other (each tag is a
+  # distinct release). workflow_dispatch runs ARE allowed to cancel
+  # previous in-flight manual runs, since the operator probably just
+  # wants the latest attempt.
+  group: ah-base-images-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+env:
+  PACKER_LOG: 1
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Compute the image-set to build from the trigger event:
+  #   - tag-push events: build only the image whose namespace the tag
+  #     matches (`images/<image>/v<semver>` → `<image>`)
+  #   - workflow_dispatch: honour the user's `image` input
+  #
+  # Emits a JSON array consumed as the `matrix.image` of the build job.
+  # GitHub Actions can't reference `matrix.*` in job-level `if`, so we
+  # generate the matrix dynamically instead and let the build job run
+  # only for the images we actually want.
+  # --------------------------------------------------------------------------
+  setup:
+    name: Compute build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.images.outputs.json }}
+    steps:
+      - id: images
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          INPUT_IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            push)
+              # Strip the trailing `/v<semver>` to get the image name,
+              # then strip the leading `refs/tags/images/` namespace.
+              image="${REF#refs/tags/images/}"
+              image="${image%/v*}"
+              json="[\"$image\"]"
+              ;;
+            workflow_dispatch)
+              if [[ "$INPUT_IMAGE" == "both" ]]; then
+                json='["macos-tahoe","ubuntu-arm"]'
+              else
+                json="[\"$INPUT_IMAGE\"]"
+              fi
+              ;;
+            *)
+              echo "::error::Unsupported trigger event: $EVENT_NAME"
+              exit 1
+              ;;
+          esac
+          echo "Matrix images: $json"
+          echo "json=$json" >> "$GITHUB_OUTPUT"
+
+  # --------------------------------------------------------------------------
+  # Per-image build job, parametrised by the matrix produced above. Each
+  # job:
+  #   1. Mints a fresh App installation token (1-hour validity).
+  #   2. Checks out agent-harbor/ah-vm-image-templates using the token.
+  #   3. Runs `packer init` + `packer build` for the matched template.
+  #   4. (Optional) Logs Tart into ghcr.io and pushes both the
+  #      version-tagged and :latest images.
+  #   5. Always logs out and drops the locally-built Tart image so the
+  #      runner's Tart store doesn't fill up.
+  # --------------------------------------------------------------------------
+  build-and-push:
+    name: ${{ matrix.image }}
+    needs: setup
+    runs-on: [self-hosted, macOS, aarch64-darwin]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.setup.outputs.images) }}
+    permissions:
+      # `actions/create-github-app-token@v2` needs no special perms (it
+      # just signs a JWT and calls /app/installations/<id>/access_tokens
+      # via the App's own auth). GITHUB_TOKEN permissions left at default;
+      # we don't use GITHUB_TOKEN for the push — the App token does that.
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Sanity check — tart on PATH
+        run: |
+          if ! command -v tart >/dev/null 2>&1; then
+            echo "::error::tart is not on PATH. This workflow must run on a macOS Apple Silicon runner with Tart installed (typically via Homebrew)."
+            exit 1
+          fi
+          tart --version
+
+      # ── Auth: mint a 1-hour installation token ────────────────────────
+      - name: Mint App installation token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: '3938438'
+          private-key: ${{ secrets.AH_CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+          # Limit the token's repository scope to just the template repo
+          # we need to clone. (We don't need a token-scoped to the
+          # `agent-harbor` repo itself for the GHCR push — `tart push`
+          # is gated by the App's installed packages:write permission,
+          # not by per-repo content perms.)
+          repositories: |
+            ah-vm-image-templates
+
+      # ── Checkout the (private) templates repo using the App token ─────
+      - name: Checkout ah-vm-image-templates
+        uses: actions/checkout@v5
+        with:
+          repository: agent-harbor/ah-vm-image-templates
+          token: ${{ steps.app-token.outputs.token }}
+          path: ah-vm-image-templates
+
+      # ── Determine the tag to push ─────────────────────────────────────
+      - name: Compute target tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            # Tag form: images/<image>/v<semver>  →  v<semver>
+            target_tag="${GITHUB_REF_NAME##*/}"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            target_tag="$INPUT_TAG"
+          else
+            target_tag="manual-${GITHUB_SHA:0:7}"
+          fi
+          echo "target=$target_tag" >> "$GITHUB_OUTPUT"
+          echo "Pushing as ghcr.io/agent-harbor/${{ matrix.image }}:$target_tag (and :latest on tag-push only)"
+
+      # ── Packer build ──────────────────────────────────────────────────
+      - name: packer init
+        working-directory: ah-vm-image-templates
+        run: packer init templates/ah-${{ matrix.image }}.pkr.hcl
+
+      - name: packer build
+        working-directory: ah-vm-image-templates
+        env:
+          AH_AGENT_SSH_PUBKEY: ${{ vars.AH_AGENT_SSH_PUBKEY }}
+        run: |
+          # The macos-tahoe template wraps Cirrus Labs' macos-tahoe-base
+          # Tart image; the ubuntu-arm template wraps cirruslabs/ubuntu.
+          # Both build artifacts land in the host's local Tart store
+          # (`tart list` shows them as local images named ah-<image>).
+          packer build templates/ah-${{ matrix.image }}.pkr.hcl
+
+      - name: Confirm Tart image exists
+        run: |
+          set -euo pipefail
+          if ! tart list 2>/dev/null | grep -qE "^local\s+ah-${{ matrix.image }}\s"; then
+            echo "::error::packer build claimed success but ah-${{ matrix.image }} is not in 'tart list'."
+            exit 1
+          fi
+
+      # ── Push to GHCR (optional; default: yes) ─────────────────────────
+      - name: Login to ghcr.io
+        if: ${{ github.event_name == 'push' || inputs.push_to_ghcr }}
+        env:
+          INSTALLATION_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          # Token is passed via stdin so it never appears in argv or env
+          # in the process listing. `x-access-token` is the canonical
+          # username for GitHub App installation tokens.
+          printf '%s' "$INSTALLATION_TOKEN" | tart login ghcr.io \
+            --username x-access-token \
+            --password-stdin
+
+      - name: tart push
+        if: ${{ github.event_name == 'push' || inputs.push_to_ghcr }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.target }}"
+          tart push ah-${{ matrix.image }} ghcr.io/agent-harbor/${{ matrix.image }}:$TAG
+          # Also publish :latest so downstream consumers can pull without
+          # tracking the specific version. Only on tag-push events to
+          # avoid manual dispatches accidentally clobbering :latest.
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            tart push ah-${{ matrix.image }} ghcr.io/agent-harbor/${{ matrix.image }}:latest
+          fi
+
+      - name: tart logout
+        if: ${{ always() && (github.event_name == 'push' || inputs.push_to_ghcr) }}
+        run: tart logout ghcr.io 2>/dev/null || true
+
+      # ── Cleanup: drop the locally-built image so the runner's Tart
+      # store doesn't fill up over many runs. The push has already
+      # uploaded everything to ghcr.io. ──────────────────────────────────
+      - name: Drop local Tart image
+        if: ${{ always() }}
+        run: tart delete ah-${{ matrix.image }} 2>/dev/null || true
