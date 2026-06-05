@@ -150,13 +150,52 @@ fn test_cli_parsing_slurp_multiple_hosts() {
     }
 }
 
-/// Tests that slurp command requires path argument.
+/// Tests that slurp without either `<FILESET>` or `--path` parses cleanly
+/// at the clap layer (post-M28) and that the documented runtime guard in
+/// `FollowersSlurpArgs::run` is the one that rejects the request.
+///
+/// Both `<FILESET>` (positional) and `--path` are intentionally
+/// `Option<…>` in `FollowersSlurpArgs` — M28 moved the "either one is
+/// required" rule from parse time to runtime so a single command can hold
+/// the choice without clap's pre-validation conflicting with user
+/// experience. The internal unit test
+/// `test_slurp_path_or_fileset_required_at_runtime` in
+/// `followers.rs::tests` records the parse-time contract; this end-to-end
+/// test exercises the runtime guard.
 #[test]
 fn test_cli_parsing_slurp_requires_path() {
     let args = vec!["ah", "agent", "followers", "slurp", "--all"];
 
-    let result = Cli::try_parse_from(args);
-    assert!(result.is_err());
+    // Parse-time MUST succeed under the M28 contract.
+    let cli = Cli::try_parse_from(args).expect(
+        "post-M28 slurp must parse without --path or <FILESET>; the runtime guard rejects later",
+    );
+
+    // Walk to the FollowersSlurpArgs and confirm the runtime guard is the
+    // one that errors with the documented message.
+    let slurp_args = match cli.command {
+        Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+            AgentCommands::Followers { ref subcommand } => match subcommand {
+                FollowersCommands::Slurp(args) => args.clone(),
+                _ => panic!("expected Slurp subcommand"),
+            },
+            _ => panic!("expected Followers subcommand"),
+        },
+        _ => panic!("expected Agent command"),
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread runtime");
+    let run_err = runtime
+        .block_on(slurp_args.run())
+        .expect_err("slurp.run() must reject when both fileset and --path are absent");
+    let message = format!("{run_err}");
+    assert!(
+        message.contains("slurp requires either a <FILESET> argument or --path"),
+        "expected the documented runtime guard message, got: {message}"
+    );
 }
 
 // =============================================================================

@@ -434,6 +434,69 @@ endpoints:
     scenarios: [complete-rest-telegram-chat-m5-branded-bots]
   - endpoint: POST /api/v1/__test/chat/push
     scenarios: [complete-rest-telegram-chat-mock-push]
+  # Telegram-Chat M7 — group rooms, RBAC, CLI rooms, and agent tools land
+  # together. Scenarios mirror the slice that introduced each route.
+  - endpoint: POST /api/v1/chat/room-tokens
+    scenarios: [complete-rest-telegram-chat-m7-slice1-rooms]
+  - endpoint: POST /api/v1/chat/rbac/mappings
+    scenarios: [complete-rest-telegram-chat-m7-slice3-rbac]
+  - endpoint: POST /api/v1/chat/project-tokens
+    scenarios: [complete-rest-telegram-chat-m7-slice3-cli-rooms]
+  - endpoint: POST /api/v1/chat/tools/get-user
+    scenarios: [complete-rest-telegram-chat-m7-slice2-agent-tools]
+  - endpoint: POST /api/v1/chat/tools/list-room-members
+    scenarios: [complete-rest-telegram-chat-m7-slice2-agent-tools]
+  - endpoint: POST /api/v1/chat/tools/recent-history
+    scenarios: [complete-rest-telegram-chat-m7-slice2-agent-tools]
+  - endpoint: POST /api/v1/chat/tools/search-messages
+    scenarios: [complete-rest-telegram-chat-m7-slice2-agent-tools]
+  # Slack-Chat dispatcher routes.
+  - endpoint: POST /api/v1/chat/slack/invite-dm
+    scenarios: [complete-rest-slack-chat-m2-invite-dm]
+  - endpoint: POST /api/v1/chat/slack/slash-commands
+    scenarios: [complete-rest-slack-chat-m3-slash-commands]
+  - endpoint: GET /api/v1/chat/slack/install
+    scenarios: [complete-rest-slack-chat-m2-oauth-install]
+  - endpoint: GET /api/v1/chat/slack/oauth-callback
+    scenarios: [complete-rest-slack-chat-m2-oauth-install]
+  - endpoint: GET /api/v1/chat/slack/user-oauth-callback
+    scenarios: [complete-rest-slack-chat-m2-oauth-install]
+  # GitLab-channel routes.
+  - endpoint: POST /api/v1/chat/gitlab/webhook-rescue/{param}
+    scenarios: [complete-rest-gitlab-channel-webhook-rescue]
+  - endpoint: GET /api/v1/chat/gitlab/install
+    scenarios: [complete-rest-gitlab-channel-oauth-install]
+  - endpoint: GET /api/v1/chat/gitlab/oauth-callback
+    scenarios: [complete-rest-gitlab-channel-oauth-install]
+  - endpoint: GET /api/v1/chat/gitlab/user-oauth-callback
+    scenarios: [complete-rest-gitlab-channel-oauth-install]
+  - endpoint: POST /api/v1/chat/gitlab/install/gat
+    scenarios: [complete-rest-gitlab-channel-gat-install]
+  # GitHub-channel routes.
+  - endpoint: GET /api/v1/chat/github/install
+    scenarios: [complete-rest-github-channel-m1-oauth-install]
+  - endpoint: GET /api/v1/chat/github/install-callback
+    scenarios: [complete-rest-github-channel-m1-oauth-install]
+  - endpoint: GET /api/v1/chat/github/user-oauth-callback
+    scenarios: [complete-rest-github-channel-m1-oauth-install]
+  # Linear-channel routes.
+  - endpoint: GET /api/v1/chat/linear/install
+    scenarios: [complete-rest-linear-channel-m2-oauth-install]
+  - endpoint: GET /api/v1/chat/linear/oauth-callback
+    scenarios: [complete-rest-linear-channel-m2-oauth-install]
+  - endpoint: GET /api/v1/chat/linear/user-oauth-callback
+    scenarios: [complete-rest-linear-channel-m2-oauth-install]
+  # Telegram-Chat M7 read/list endpoints accompanying the POST routes above.
+  - endpoint: GET /api/v1/chat/rooms
+    scenarios: [complete-rest-telegram-chat-m7-slice1-rooms]
+  - endpoint: GET /api/v1/chat/rooms/{param}
+    scenarios: [complete-rest-telegram-chat-m7-slice1-rooms]
+  - endpoint: DELETE /api/v1/chat/rooms/{param}
+    scenarios: [complete-rest-telegram-chat-m7-slice1-rooms]
+  - endpoint: GET /api/v1/chat/rbac/mappings
+    scenarios: [complete-rest-telegram-chat-m7-slice3-rbac]
+  - endpoint: DELETE /api/v1/chat/rbac/mappings/{param}
+    scenarios: [complete-rest-telegram-chat-m7-slice3-rbac]
   - endpoint: POST /api/v1/manager/thinking-assistants
     scenarios: [vmc6_manager_thinking_reports_and_interventions_are_linked_to_call]
   - endpoint: GET /api/v1/manager/thinking-assistants/{assistant_id}
