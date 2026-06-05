@@ -4118,6 +4118,35 @@ impl FsCore {
                 Ok((0, false))
             }
             MaterializationMode::Eager => {
+                // Self-nesting guard: `FsConfig::for_workspace` (the production default)
+                // places the backstore at `<workspace>/.ah/backstore` — i.e. INSIDE the
+                // lower_root.  Naively walking the lower layer in eager mode then sees
+                // `.ah/backstore/` as a regular directory and `materialize_directory_recursive`
+                // copies it into the backstore itself.  The next `branch_create_from_snapshot`
+                // re-walks and finds the now-populated `.ah/backstore/.ah/backstore/`,
+                // each round burying the path 14 chars deeper.  On Windows this crosses
+                // MAX_PATH (260) within a handful of branches and every subsequent
+                // `prepare_writable_workspace` fails with `ERROR_FILENAME_EXCED_RANGE`
+                // (errno 206) — symptom observed on the WinFsp host before this guard.
+                //
+                // Detection: if the backstore root path is inside the configured
+                // `overlay.lower_root`, eager materialization would consume itself.
+                // Fall back to lazy semantics for this branch — on-write copy-up still
+                // gives correct isolation; we just skip the upfront snapshot-style copy.
+                if let (Some(backstore), Some(lower_root)) =
+                    (&self.backstore, self.config.overlay.lower_root.as_ref())
+                {
+                    if backstore.root_path().starts_with(lower_root) {
+                        tracing::warn!(
+                            backstore_root = %backstore.root_path().display(),
+                            lower_root = %lower_root.display(),
+                            "Eager materialization skipped: backstore is inside lower_root \
+                             (would infinitely nest the backstore into itself). \
+                             Falling back to lazy semantics for this branch."
+                        );
+                        return Ok((0, false));
+                    }
+                }
                 // Eager mode: copy every lower-layer file into the upper
                 // layer at branch creation, giving ZFS-like point-in-time
                 // isolation.  Uses reflink/clonefile/block-clone when the
@@ -4175,8 +4204,18 @@ impl FsCore {
 
     /// Populate the VFS tree with files from the lower layer.
     ///
-    /// This is used by Eager mode to copy all lower layer files into
-    /// the VFS, providing point-in-time snapshot isolation.
+    /// Used by Eager mode to copy every lower-layer file into the VFS at
+    /// branch-create time, giving ZFS-like point-in-time snapshot isolation.
+    ///
+    /// Iterative on purpose: this is called on WinFsp dispatcher threads
+    /// (1 MB default stack) and per `branch_create_from_snapshot`.  A naive
+    /// recursive walk over a real workspace (this repo's `nim-bench` tree,
+    /// `cpython`, `llvm-subset`, …) crashed the host with
+    /// `thread '<unknown>' has overflowed its stack`, leaving the WinFsp
+    /// mount in a zombie state and cascading every concurrent test into a
+    /// 240 s nextest timeout.  The explicit work stack lives on the heap;
+    /// only the loop frame stays on the dispatcher stack regardless of
+    /// tree depth.
     fn populate_vfs_from_lower(
         &self,
         lower_fs: &dyn LowerFs,
@@ -4184,63 +4223,56 @@ impl FsCore {
         lower_path: &Path,
         count: &mut usize,
     ) -> FsResult<()> {
-        // List entries in the lower layer directory
-        let entries = match lower_fs.readdir(lower_path) {
-            Ok(e) => e,
-            Err(FsError::NotFound) => return Ok(()), // Directory doesn't exist in lower
-            Err(e) => return Err(e),
-        };
+        let mut to_visit: Vec<(NodeId, std::path::PathBuf)> =
+            vec![(parent_node_id, lower_path.to_path_buf())];
 
-        for entry in entries {
-            let entry_lower_path = lower_path.join(&entry.name);
+        while let Some((current_parent, current_lower)) = to_visit.pop() {
+            let entries = match lower_fs.readdir(&current_lower) {
+                Ok(e) => e,
+                Err(FsError::NotFound) => continue, // Directory doesn't exist in lower
+                Err(e) => return Err(e),
+            };
 
-            if entry.is_dir {
-                // Create directory node and recurse
-                let dir_node_id = self.create_directory_node()?;
+            for entry in entries {
+                let entry_lower_path = current_lower.join(&entry.name);
 
-                // Set attributes from lower layer
-                if let Ok(attrs) = lower_fs.stat(&entry_lower_path) {
-                    let mut nodes = self.nodes.lock().unwrap();
-                    if let Some(node) = nodes.get_mut(&dir_node_id) {
-                        node.mode = attrs.mode_bits;
-                        node.uid = attrs.uid;
-                        node.gid = attrs.gid;
-                        node.times = attrs.times;
-                    }
-                }
+                if entry.is_dir {
+                    let dir_node_id = self.create_directory_node()?;
 
-                // Link to parent
-                self.link_child_into_parent(parent_node_id, &entry.name, dir_node_id)?;
-
-                // Recurse into subdirectory
-                self.populate_vfs_from_lower(lower_fs, dir_node_id, &entry_lower_path, count)?;
-            } else if entry.is_symlink {
-                // Create symlink node
-                if let Ok(target) = lower_fs.readlink(&entry_lower_path) {
-                    let symlink_node_id =
-                        self.create_symlink_node(target.to_string_lossy().to_string())?;
-
-                    // Set attributes from lower layer
                     if let Ok(attrs) = lower_fs.stat(&entry_lower_path) {
                         let mut nodes = self.nodes.lock().unwrap();
-                        if let Some(node) = nodes.get_mut(&symlink_node_id) {
+                        if let Some(node) = nodes.get_mut(&dir_node_id) {
+                            node.mode = attrs.mode_bits;
                             node.uid = attrs.uid;
                             node.gid = attrs.gid;
                             node.times = attrs.times;
                         }
                     }
 
-                    // Link to parent
-                    self.link_child_into_parent(parent_node_id, &entry.name, symlink_node_id)?;
+                    self.link_child_into_parent(current_parent, &entry.name, dir_node_id)?;
+                    to_visit.push((dir_node_id, entry_lower_path));
+                } else if entry.is_symlink {
+                    if let Ok(target) = lower_fs.readlink(&entry_lower_path) {
+                        let symlink_node_id =
+                            self.create_symlink_node(target.to_string_lossy().to_string())?;
+
+                        if let Ok(attrs) = lower_fs.stat(&entry_lower_path) {
+                            let mut nodes = self.nodes.lock().unwrap();
+                            if let Some(node) = nodes.get_mut(&symlink_node_id) {
+                                node.uid = attrs.uid;
+                                node.gid = attrs.gid;
+                                node.times = attrs.times;
+                            }
+                        }
+
+                        self.link_child_into_parent(current_parent, &entry.name, symlink_node_id)?;
+                        *count += 1;
+                    }
+                } else {
+                    let file_node_id = self.create_file_from_lower(lower_fs, &entry_lower_path)?;
+                    self.link_child_into_parent(current_parent, &entry.name, file_node_id)?;
                     *count += 1;
                 }
-            } else {
-                // Regular file - read content and create VFS file node
-                let file_node_id = self.create_file_from_lower(lower_fs, &entry_lower_path)?;
-
-                // Link to parent
-                self.link_child_into_parent(parent_node_id, &entry.name, file_node_id)?;
-                *count += 1;
             }
         }
 
@@ -4312,10 +4344,15 @@ impl FsCore {
         Ok(node_id)
     }
 
-    /// Recursively materialize a directory and all its contents to the backstore.
+    /// Materialize a directory and all its contents to the backstore.
     ///
-    /// This writes files from the lower layer to the backstore for persistence,
+    /// Writes files from the lower layer to the backstore for persistence,
     /// complementing the VFS population done by `populate_vfs_from_lower`.
+    ///
+    /// Iterative for the same reason as `populate_vfs_from_lower` — see
+    /// the comment there.  Eager-mode `branch_create_from_snapshot` runs
+    /// both functions back-to-back on a single dispatcher thread, so both
+    /// must stay off the stack regardless of input tree depth.
     fn materialize_directory_recursive(
         &self,
         lower_fs: &dyn LowerFs,
@@ -4325,44 +4362,38 @@ impl FsCore {
         count: &mut usize,
         use_reflink: bool,
     ) -> FsResult<()> {
-        // List entries in the lower layer directory
-        let entries = match lower_fs.readdir(lower_path) {
-            Ok(e) => e,
-            Err(FsError::NotFound) => return Ok(()), // Directory doesn't exist in lower
-            Err(e) => return Err(e),
-        };
+        let mut to_visit: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+            vec![(lower_path.to_path_buf(), upper_relative_path.to_path_buf())];
 
-        for entry in entries {
-            let entry_lower_path = lower_path.join(&entry.name);
-            let entry_upper_path = upper_relative_path.join(&entry.name);
+        while let Some((current_lower, current_upper)) = to_visit.pop() {
+            let entries = match lower_fs.readdir(&current_lower) {
+                Ok(e) => e,
+                Err(FsError::NotFound) => continue, // Directory doesn't exist in lower
+                Err(e) => return Err(e),
+            };
 
-            if entry.is_dir {
-                // Create directory in backstore and recurse
-                backstore.create_dir(&entry_upper_path)?;
-                self.materialize_directory_recursive(
-                    lower_fs,
-                    backstore,
-                    &entry_lower_path,
-                    &entry_upper_path,
-                    count,
-                    use_reflink,
-                )?;
-            } else if entry.is_symlink {
-                // Copy symlink
-                if let Ok(target) = lower_fs.readlink(&entry_lower_path) {
-                    backstore.create_symlink(&entry_upper_path, &target)?;
+            for entry in entries {
+                let entry_lower_path = current_lower.join(&entry.name);
+                let entry_upper_path = current_upper.join(&entry.name);
+
+                if entry.is_dir {
+                    backstore.create_dir(&entry_upper_path)?;
+                    to_visit.push((entry_lower_path, entry_upper_path));
+                } else if entry.is_symlink {
+                    if let Ok(target) = lower_fs.readlink(&entry_lower_path) {
+                        backstore.create_symlink(&entry_upper_path, &target)?;
+                        *count += 1;
+                    }
+                } else {
+                    self.materialize_file(
+                        lower_fs,
+                        backstore,
+                        &entry_lower_path,
+                        &entry_upper_path,
+                        use_reflink,
+                    )?;
                     *count += 1;
                 }
-            } else {
-                // Regular file - copy or reflink
-                self.materialize_file(
-                    lower_fs,
-                    backstore,
-                    &entry_lower_path,
-                    &entry_upper_path,
-                    use_reflink,
-                )?;
-                *count += 1;
             }
         }
 
@@ -7544,22 +7575,34 @@ impl FsCore {
         // Clear any whiteout at this path since we're creating a new directory here
         self.clear_whiteout(pid, path);
 
-        // Interpose mode: the host filesystem is the source of truth for
-        // subsequent operations (kernel-level chdir/open/stat from sandboxed
-        // processes that don't hit our shim, or shim-routed ops that bottom
-        // out at the backstore). Async backstore reconciliation has a window
-        // where the VFS knows about the new dir but the disk does not, and
-        // GNU `mkdir -p`'s walk-and-open-each-component pattern hits
-        // `open(O_DIRECTORY)` for a path that mkdir just created — landing
-        // in that window means ENOENT.
+        // Interpose mode (UNIX ONLY): the host filesystem is the source of
+        // truth for subsequent operations (kernel-level chdir/open/stat from
+        // sandboxed processes that don't hit our shim, or shim-routed ops
+        // that bottom out at the backstore).  Async backstore reconciliation
+        // has a window where the VFS knows about the new dir but the disk
+        // does not, and GNU `mkdir -p`'s walk-and-open-each-component
+        // pattern hits `open(O_DIRECTORY)` for a path that mkdir just
+        // created — landing in that window means ENOENT.
         //
         // Synchronously persist the directory to the host filesystem so the
-        // next syscall sees it. Also chown to the caller's uid so processes
-        // running as the sandboxed user can write into it (the daemon runs
-        // as root, so std::fs::create_dir produces a root-owned dir
-        // otherwise). Errors are non-fatal because the VFS node already
-        // exists — if the host write fails the VFS state is still correct
-        // and most operations will still work through the shim hooks.
+        // next syscall sees it, then chown to the caller's uid so processes
+        // running as the sandboxed user can write into it.  Linux sandboxes
+        // bind-mount the workspace path onto the AgentFS overlay BEFORE the
+        // sandboxed process starts, so a `create_dir(<workspace>/foo)` call
+        // here lands on the overlay, not on the host underneath the mount.
+        //
+        // WINDOWS DOES NOT HAVE THAT BIND MOUNT.  The interpose-mode path
+        // delivered to the daemon IS the literal host-side workspace path
+        // (e.g. `C:\Users\<user>\AppData\Local\Temp\.tmpXXX\clone_dst`), so
+        // calling `std::fs::create_dir(path)` would create a real directory
+        // on the host workspace tempdir — the exact ISOLATION VIOLATION
+        // the `windows_sandbox_agentfs_interpose_*` tests guard against.
+        // On Windows the shim's exhaustive hook coverage (CreateDirectoryW,
+        // NtCreateFile with FILE_DIRECTORY_FILE, msvcrt!_wmkdir, etc.) is
+        // the contract: any subsequent syscall the sandboxed process makes
+        // is routed back through the shim and finds the entry in the VFS
+        // tree without ever touching the host.  Skip the host-side write.
+        #[cfg(unix)]
         if self.config.interpose.enabled {
             if let Err(e) = std::fs::create_dir(path) {
                 if e.kind() != std::io::ErrorKind::AlreadyExists {
@@ -7573,43 +7616,31 @@ impl FsCore {
                     });
                 }
             } else {
-                // POSIX-only: chmod-to-mode + chown.  On Windows the
-                // mkdir already produced a directory with the calling
-                // process's ACL/ownership, which is the closest
-                // analogue to the daemon-acting-on-behalf-of-uid model
-                // and is what interpose mode wants there too.  The
-                // mode-bits and `libc::chown` calls have no Win32
-                // equivalent worth emulating here, so we skip them
-                // entirely under `#[cfg(unix)]`.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        path,
-                        std::fs::Permissions::from_mode(mode & 0o7777),
-                    );
-                    let (target_uid, target_gid) =
-                        self.user_for_process(pid).map(|u| (u.uid, u.gid)).unwrap_or((
-                            self.config.security.default_uid,
-                            self.config.security.default_gid,
-                        ));
-                    if let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-                    {
-                        unsafe {
-                            libc::chown(
-                                c_path.as_ptr(),
-                                target_uid as libc::uid_t,
-                                target_gid as libc::gid_t,
-                            );
-                        }
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    path,
+                    std::fs::Permissions::from_mode(mode & 0o7777),
+                );
+                let (target_uid, target_gid) =
+                    self.user_for_process(pid).map(|u| (u.uid, u.gid)).unwrap_or((
+                        self.config.security.default_uid,
+                        self.config.security.default_gid,
+                    ));
+                if let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+                    unsafe {
+                        libc::chown(
+                            c_path.as_ptr(),
+                            target_uid as libc::uid_t,
+                            target_gid as libc::gid_t,
+                        );
                     }
                 }
-                #[cfg(not(unix))]
-                {
-                    let _ = mode;
-                    let _ = pid;
-                }
             }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = mode;
+            let _ = pid;
         }
 
         // Emit event (lazy — skips the path-to-string allocation when
@@ -10956,8 +10987,19 @@ impl FsCore {
         }
 
         // Create a hard link on the host fs so fd_open can find the file at
-        // the new path. In interpose+HostFs mode the source file may live on
-        // the workspace lower_dir (via fd_open's create-through, mkdir-to-
+        // the new path.  Linux-only — see the rationale on the matching
+        // `#[cfg(unix)]` block in `FsCore::mkdir`.  On Windows the
+        // workspace path is the literal host path (no bind-mount), so
+        // doing `std::fs::hard_link` here would leak the linked entry
+        // to the host workspace tempdir, breaking interpose isolation.
+        // The shim's `CreateHardLinkW` hook covers the in-workspace
+        // link case via `Request::link`; the cross-fs case returns
+        // `ERROR_NOT_SAME_DEVICE` so the caller falls back to copy,
+        // which routes through the in-workspace `CreateFileW` /
+        // `WriteFile` hooks and the daemon's backstore.
+        //
+        // In interpose+HostFs mode the source file may live on the
+        // workspace lower_dir (via fd_open's create-through, mkdir-to-
         // disk, etc.) rather than the backstore root, so try BOTH:
         //
         //   1. workspace path (the original `old_path`/`new_path` are
@@ -10970,6 +11012,7 @@ impl FsCore {
         // `unlink(tmp_pack_XXX)`. Without the workspace-side link the
         // unlink takes the only on-disk copy and the next fd_open of
         // pack-HASH.pack falls into the backstore-miss-lower-miss path.
+        #[cfg(unix)]
         if self.config.interpose.enabled {
             if let Some(new_parent) = new_path.parent() {
                 let _ = std::fs::create_dir_all(new_parent);

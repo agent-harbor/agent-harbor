@@ -45,22 +45,71 @@ pub struct WinFspHost {
     mount_point: PathBuf,
 }
 
-/// We hold the child by PID instead of `std::process::Child` because
-/// the isolated spawn path uses raw `CreateProcessW` and we deliberately
-/// close the process+thread handles in the parent right away (we
-/// don't need to wait on it from the calling thread — Drop terminates
-/// via `OpenProcess(PROCESS_TERMINATE) + TerminateProcess`).  Carrying
-/// the PID is enough for the Drop guard's responsibilities.
+/// Carries everything we need to clean up a spawned host:
+///
+/// * `pid` — for diagnostic logs and the legacy
+///   `OpenProcess(PROCESS_TERMINATE)+TerminateProcess` fallback used when
+///   `wait_for_control_file` fails (before the host is fully assigned).
+/// * `job` — a Windows Job Object handle the host has been assigned to.
+///   With [`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`] set, closing this handle
+///   (whether via `Drop` on the orderly path or via the kernel reaping
+///   the parent's handles on abnormal exit) terminates every process in
+///   the job — that's the whole point of the job-object plumbing.  Stored
+///   as `usize` so the field is `Send + Sync`; on Drop we cast back to
+///   `HANDLE` and call `CloseHandle`.
+///
+/// Why a Job Object at all (the orphan-host story):
+///
+/// Before this, `spawn_host_isolated` closed the process handle returned
+/// by `CreateProcessW` immediately after spawning.  Only the PID was
+/// retained, and `Drop` killed via `OpenProcess(PROCESS_TERMINATE) +
+/// TerminateProcess`.  That works for *orderly* exits — the singleton
+/// `OnceLock<WinFspHost>` is dropped when `ah.exe` returns from `main`,
+/// invoking `kill_child_silent`.  It does NOT work when the parent dies
+/// without unwinding: `Ctrl+C` without an installed handler, an unhandled
+/// SEH exception, a `cargo nextest` timeout that calls `TerminateProcess`
+/// on the test harness, or a panic in a non-Drop scope all bypass `Drop`.
+/// Each of those left an `agentfs-winfsp-host.exe` running indefinitely
+/// against the same per-user mount point, which then collided with the
+/// next test run's spawn and held the binary file locked for rebuilds
+/// (the failure that kicked off the user's bug report).
+///
+/// Job Objects with [`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`] are the
+/// Windows kernel primitive for "kill these processes when nobody holds
+/// a handle to the group anymore".  The handle ref count goes to zero in
+/// every parent-death scenario (Drop, Ctrl+C, TerminateProcess, crash,
+/// power loss after the user-mode process is gone), at which point the
+/// kernel terminates every process assigned to the job.  The legacy
+/// `kill_child_silent` path on `Drop` remains as a belt-and-suspenders
+/// for the (extremely unlikely) case where the job assignment itself
+/// failed.
 pub(crate) struct ChildHandle {
     pid: u32,
+    /// Job Object handle (HANDLE) stored as usize for thread-safety.
+    /// `None` when assignment failed (legacy path; Drop must still kill via PID).
+    job: Option<usize>,
 }
 
 impl ChildHandle {
-    fn from_pid(pid: u32) -> Self {
-        Self { pid }
+    fn new(pid: u32, job: Option<usize>) -> Self {
+        Self { pid, job }
     }
     pub(crate) fn id(&self) -> u32 {
         self.pid
+    }
+}
+
+impl Drop for ChildHandle {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            // Closing the last handle to a kill-on-close job terminates
+            // every process assigned to it — see CreateJobObjectW docs.
+            // Best-effort: if this fails the legacy TerminateProcess
+            // path below still has a shot.
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(job as _);
+            }
+        }
     }
 }
 
@@ -133,15 +182,18 @@ impl WinFspHost {
 
         let child_path = compose_child_path(&winfsp_bin);
         let log_path = host_log_path(&host_exe);
-        let child_pid = spawn_host_isolated(
+        let (child_pid, job_handle) = spawn_host_isolated(
             &host_exe,
             mount_point.as_os_str(),
             &log_path,
             child_path.as_deref(),
             extra_args,
+            // use_job_object=true: ah.exe's auto-spawn owns the host's lifetime;
+            // when ah.exe dies (orderly OR abnormally) the kernel reaps the host.
+            true,
         )
         .with_context(|| format!("spawning {}", host_exe.display()))?;
-        let child = ChildHandle::from_pid(child_pid);
+        let child = ChildHandle::new(child_pid, job_handle);
 
         wait_for_control_file(mount_point, ready_timeout, child.id()).map_err(|e| {
             // Best-effort cleanup if the mount never came up.
@@ -180,6 +232,125 @@ impl WinFspHost {
     pub fn control_path(&self) -> PathBuf {
         self.mount_point.join(".agentfs").join("control")
     }
+
+    /// Spawn a detached host at the canonical default mount point and wait
+    /// until the control file appears, but do NOT hold any handle on the
+    /// child — the host outlives every process in the test run.
+    ///
+    /// Modeled after Linux's `ensure_test_agentfs_daemon`
+    /// (`tests/e2e-tests/acp-client-runs-scenario/src/test_filesystem_detection.rs`)
+    /// which forks the daemon under `libc::setsid()` so the test runner's
+    /// process group teardown does not collect it.  The Windows
+    /// equivalents are `DETACHED_PROCESS` (already used by every
+    /// `spawn_host_isolated` call) PLUS skipping the
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job — that job is the right
+    /// choice for `ah agent sandbox`'s lazy auto-spawn (the host should
+    /// die with `ah.exe`) but the wrong choice for a *shared* test
+    /// daemon that must survive nextest's per-test process churn.
+    ///
+    /// On success the host is reachable at
+    /// `<default_mount>\.agentfs\control`; the caller can either set
+    /// `AGENTFS_CONTROL_PATH` for child processes or just let them probe
+    /// the default location.  When the control file is already present
+    /// the function is a no-op — the file existing means a host (this
+    /// run's or a previous one's) is already serving the mount, and
+    /// spawning a second would race over `FspFileSystemSetMountPoint`.
+    ///
+    /// Cleanup is the caller's problem.  The spawned host runs until the
+    /// machine reboots or the user `Stop-Process`-es it; that matches
+    /// `just start-ah-fs-snapshots-daemon`'s Linux contract.
+    pub fn spawn_detached_for_tests_at_default() -> Result<()> {
+        let mount_point = ah_domain_types::get_default_mount_point();
+        let control_path = mount_point.join(".agentfs").join("control");
+        if control_path.exists() {
+            return Ok(());
+        }
+
+        // Cross-process serialization: nextest runs each test in its own
+        // process, and several `resolve_agentfs_control_path()` calls
+        // race into this function simultaneously.  Exactly the same
+        // pattern as `ensure_process_winfsp_host()` and Linux's
+        // `ensure_test_agentfs_daemon()` — fslock + re-check, so only
+        // the first acquirer spawns; everyone else sees the control
+        // file already present after the lock releases.
+        let lock_path = mount_point
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("agentfs-spawn.lock");
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut spawn_lock = fslock::LockFile::open(&lock_path).with_context(|| {
+            format!("opening WinFsp spawn lock {}", lock_path.display())
+        })?;
+        spawn_lock.lock().context("acquiring WinFsp spawn lock")?;
+        if control_path.exists() {
+            return Ok(());
+        }
+
+        let host_exe = locate_host_binary().context("locating agentfs-winfsp-host.exe")?;
+        prepare_mount_point(&mount_point)
+            .with_context(|| format!("preparing mount point {}", mount_point.display()))?;
+
+        let winfsp_bin = locate_winfsp_bin_dir()?;
+        let child_path = compose_child_path(&winfsp_bin);
+        let log_path = host_log_path(&host_exe);
+
+        // Match `start_at_default`'s extra-args composition so the
+        // detached test daemon picks up the same `--workspace-root` and
+        // bench-overrides the per-process host would have.  Detection
+        // walks up from CWD; combined with the self-nesting guard in
+        // `agentfs-core/src/vfs.rs::apply_materialization`, an in-tree
+        // CWD safely falls back to lazy semantics (no upfront copy of
+        // the workspace into its own `.ah/backstore`).
+        let mut extra: Vec<OsString> = Vec::new();
+        if let Some(ws) = agentfs_core::workspace::detect_workspace_root(
+            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        ) {
+            extra.push(OsString::from("--workspace-root"));
+            extra.push(ws.into_os_string());
+        }
+
+        let (child_pid, job_handle) = spawn_host_isolated(
+            &host_exe,
+            mount_point.as_os_str(),
+            &log_path,
+            child_path.as_deref(),
+            &extra,
+            // use_job_object=false: this is the whole point of the
+            // detached path.  The host MUST survive when the calling
+            // test process exits, the way the Linux setsid pattern
+            // already lets `ah-fs-snapshots-daemon` survive its
+            // spawner.
+            false,
+        )
+        .with_context(|| format!("spawning {}", host_exe.display()))?;
+        debug_assert!(
+            job_handle.is_none(),
+            "use_job_object=false must return None"
+        );
+
+        wait_for_control_file(&mount_point, DEFAULT_READY_TIMEOUT, child_pid).map_err(|e| {
+            let _ = kill_child_silent(child_pid);
+            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let tail_lines: Vec<&str> = tail.lines().rev().take(20).collect();
+            let mut tail_lines = tail_lines;
+            tail_lines.reverse();
+            anyhow::anyhow!(
+                "{e}\nagentfs-winfsp-host stderr (tail) — full log: {}\n{}",
+                log_path.display(),
+                tail_lines.join("\n")
+            )
+        })?;
+
+        tracing::info!(
+            mount = %mount_point.display(),
+            host_exe = %host_exe.display(),
+            child_pid,
+            "AgentFS WinFsp host ready (detached for tests)"
+        );
+        Ok(())
+    }
 }
 
 impl Drop for WinFspHost {
@@ -200,15 +371,32 @@ fn host_log_path(host_exe: &Path) -> PathBuf {
 }
 
 fn locate_host_binary() -> Result<PathBuf> {
-    // Resolve relative to the workspace's `target/` directory.  We
-    // accept either the release or debug variant; release is preferred
-    // because that's what `just bench-nim` and CI build.
+    // Resolve relative to the workspace's `target/` directory.  Prefer the
+    // build profile matching THIS caller — when both `target/release` and
+    // `target/debug` exist (a common dev mix where CI/bench produced a
+    // release binary on one day and `just build-rust-test-binaries` produced
+    // a debug binary another day), unconditionally preferring `release` picks
+    // up a stale build relative to the source tree the running ah-fs-snapshots
+    // came from.  Concretely this hid an agentfs-core fix during
+    // `just test-rust`: the test binary was rebuilt with the patched
+    // `HostFsBackstore::supports_native_snapshots`, but the lazy WinFsp host
+    // it auto-spawned came from the pre-patch `target/release/agentfs-winfsp-host.exe`,
+    // and every `e2e_windows_sandbox_interpose_*` test still failed with
+    // `AgentFS control error: Unsupported (errno=5)`.
+    //
+    // `cfg(debug_assertions)` matches Cargo's profile: enabled for
+    // `target/debug`, disabled for `target/release` (also disabled for
+    // `--release` test profiles).  Fall back to the other profile when the
+    // preferred one is absent.
     let workspace_root = detect_workspace_root()?;
-    let candidates = [
-        workspace_root.join("target").join("release").join("agentfs-winfsp-host.exe"),
-        workspace_root.join("target").join("debug").join("agentfs-winfsp-host.exe"),
-    ];
-    for candidate in &candidates {
+    let release = workspace_root.join("target").join("release").join("agentfs-winfsp-host.exe");
+    let debug = workspace_root.join("target").join("debug").join("agentfs-winfsp-host.exe");
+    let candidates: [&PathBuf; 2] = if cfg!(debug_assertions) {
+        [&debug, &release]
+    } else {
+        [&release, &debug]
+    };
+    for candidate in candidates {
         if candidate.exists() {
             return Ok(candidate.clone());
         }
@@ -401,7 +589,13 @@ fn spawn_host_isolated(
     stderr_log: &Path,
     child_path_override: Option<&OsStr>,
     extra_args: &[OsString],
-) -> Result<u32> {
+    // When true: create a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job and
+    // assign the child to it under `CREATE_SUSPENDED` — the host dies
+    // with its spawner (orderly or abnormal).  Used by `ah agent sandbox`.
+    // When false: skip the job entirely; the host lives until reboot or
+    // manual kill.  Used by `spawn_detached_for_tests_at_default`.
+    use_job_object: bool,
+) -> Result<(u32, Option<usize>)> {
     use std::iter::once;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
@@ -412,11 +606,16 @@ fn spawn_host_isolated(
         CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
-        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+        ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
     };
 
     // PROC_THREAD_ATTRIBUTE_HANDLE_LIST is defined in winbase.h; not
@@ -580,6 +779,45 @@ fn spawn_host_isolated(
         sinfo.StartupInfo.hStdError = h_err;
         sinfo.lpAttributeList = attr_list;
 
+        // Create a Job Object with kill-on-close BEFORE spawning so we can
+        // assign the child while it is still suspended — see the comment on
+        // [`ChildHandle::job`] for the orphan-host rationale.  If any of
+        // the job steps fail we fall back to the legacy "PID + Drop kills
+        // via TerminateProcess" path; the host still runs, it just won't
+        // be auto-reaped on abnormal parent exit.
+        //
+        // The `use_job_object` flag opts out entirely: the test-detached
+        // spawn path needs the host to survive the calling test process,
+        // exactly the lifecycle the kill-on-close job would prevent.
+        let mut job_handle: Option<usize> = None;
+        if use_job_object {
+            let job: HANDLE = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if !job.is_null() {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as _,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) == 0
+                {
+                    let err = std::io::Error::last_os_error();
+                    tracing::warn!(
+                        "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed; child may orphan on abnormal exit: {err}"
+                    );
+                    CloseHandle(job);
+                } else {
+                    job_handle = Some(job as usize);
+                }
+            } else {
+                let err = std::io::Error::last_os_error();
+                tracing::warn!(
+                    "CreateJobObjectW failed; child may orphan on abnormal exit: {err}"
+                );
+            }
+        }
+
         let mut pinfo: PROCESS_INFORMATION = std::mem::zeroed();
         let ok = CreateProcessW(
             std::ptr::null(),
@@ -594,7 +832,14 @@ fn spawn_host_isolated(
             CREATE_NEW_PROCESS_GROUP
                 | DETACHED_PROCESS
                 | EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_UNICODE_ENVIRONMENT,
+                | CREATE_UNICODE_ENVIRONMENT
+                // Spawn suspended so we can assign to the Job Object
+                // BEFORE the child runs a single instruction.  Without
+                // this, the child could spawn its own grandchildren in
+                // the window between CreateProcessW and
+                // AssignProcessToJobObject, and those grandchildren
+                // would escape the job — see "Nested Jobs" in MSDN.
+                | if job_handle.is_some() { CREATE_SUSPENDED } else { 0 },
             env_block_w.as_ptr() as _,
             std::ptr::null(),
             &mut sinfo as *mut _ as _,
@@ -604,12 +849,45 @@ fn spawn_host_isolated(
         cleanup(h_in, h_out, h_err);
         if ok == 0 {
             let err = std::io::Error::last_os_error();
+            if let Some(j) = job_handle {
+                CloseHandle(j as _);
+            }
             bail!("CreateProcessW failed: {err}");
         }
+
+        // Assign-then-resume.  If assignment fails (e.g. the child was
+        // somehow already in an incompatible job), keep going without the
+        // job — the host still runs; only the orphan-on-crash protection
+        // is lost for this instance.
+        if let Some(j) = job_handle {
+            if AssignProcessToJobObject(j as _, pinfo.hProcess) == 0 {
+                let err = std::io::Error::last_os_error();
+                tracing::warn!(
+                    "AssignProcessToJobObject failed; child may orphan on abnormal exit: {err}"
+                );
+                CloseHandle(j as _);
+                job_handle = None;
+            }
+            // ResumeThread returns the previous suspend count; <=0 is
+            // expected here (we created with one suspend).  -1 means
+            // failure; the child is stuck suspended.
+            if ResumeThread(pinfo.hThread) == u32::MAX {
+                let err = std::io::Error::last_os_error();
+                if let Some(j) = job_handle {
+                    CloseHandle(j as _);
+                }
+                CloseHandle(pinfo.hProcess);
+                CloseHandle(pinfo.hThread);
+                bail!("ResumeThread failed: {err}");
+            }
+        }
+
         // We don't need the process or thread handles in the parent.
-        // The PID is enough; Drop kills via OpenProcess.
+        // The job-object kill-on-close handles lifecycle for normal and
+        // abnormal parent exits; the legacy TerminateProcess(PID) path
+        // in `kill_child_silent` remains for the no-job fallback.
         CloseHandle(pinfo.hProcess);
         CloseHandle(pinfo.hThread);
-        Ok(pinfo.dwProcessId)
+        Ok((pinfo.dwProcessId, job_handle))
     }
 }

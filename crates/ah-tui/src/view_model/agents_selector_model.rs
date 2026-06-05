@@ -12774,26 +12774,49 @@ fn suggested_directories_for_input(input: &str) -> Vec<String> {
         suggestions.push(normalize_directory_path(&expanded));
     }
 
-    let mut children = Vec::new();
+    // Collect (lower-cased-name, path) for matching child dirs WITHOUT
+    // canonicalising — canonicalise (`GetFinalPathNameByHandle` on Windows,
+    // `realpath` on Unix) opens the file for each call and is the dominant
+    // cost in this hot path.  The repository-path-entry TUI tests spent ~7 s
+    // per typed backslash and tripped every 60 s nextest timeout when the
+    // user typed a real Windows path through populous dirs like
+    // `C:\Users\<user>\AppData\Local\` (hundreds of subdirs, each one
+    // canonicalised even though only the alphabetically-first 200 ever made
+    // it past `take(200)` below).
+    //
+    // The 200 cap on `suggestions.extend(... .take(200))` was always meant
+    // as both a *display* cap (the modal is not infinite-scroll) and a
+    // *work* cap, but applying it AFTER the canonicalise loop made it a
+    // display cap only.  Now we sort and cap by name first, then
+    // canonicalise the survivors — bounded work per keystroke regardless of
+    // how many siblings live alongside the prefix match.
+    let mut raw: Vec<(String, std::path::PathBuf)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&scan_root) {
         for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if !file_type.is_dir() {
                 continue;
             }
 
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !prefix.is_empty() && !name.to_ascii_lowercase().starts_with(&prefix) {
+            let name_os = entry.file_name();
+            let name_str = name_os.to_string_lossy();
+            if !prefix.is_empty() && !name_str.to_ascii_lowercase().starts_with(&prefix) {
                 continue;
             }
 
-            children.push(normalize_directory_path(&path));
+            raw.push((name_str.to_ascii_lowercase(), entry.path()));
         }
     }
 
-    children.sort_unstable_by_key(|path| path.to_ascii_lowercase());
-    suggestions.extend(children.into_iter().take(200));
+    raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    suggestions.extend(
+        raw.into_iter()
+            .take(200)
+            .map(|(_, path)| normalize_directory_path(&path)),
+    );
     suggestions
 }
 
@@ -12972,10 +12995,16 @@ fn has_matching_child_directory(scan_root: &std::path::Path, prefix: &str) -> bo
         return false;
     }
 
+    // Order matters: the prefix string compare is free, while
+    // `entry.file_type()` reads the cached dir-entry metadata (cheap) and
+    // `entry.path().is_dir()` would re-stat the file (expensive on Windows,
+    // dominates the budget per keystroke when typing through populous dirs).
+    // Gating the syscall on the prefix match short-circuits the common case
+    // where no name begins with the typed letter.
     std::fs::read_dir(scan_root).ok().is_some_and(|entries| {
         entries.flatten().any(|entry| {
-            entry.path().is_dir()
-                && entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with(prefix)
+            entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with(prefix)
+                && entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
         })
     })
 }

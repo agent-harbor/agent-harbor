@@ -1544,10 +1544,36 @@ stackable_hooks::hook! {
         let old_abs = match workspace_path(&old_path) {
             Some(p) => p,
             None => {
-                log_hook_str("CreateHardLinkW", Some(&old_path), None, "passthrough", Outcome::Ok);
-                return stackable_hooks::call_next!(
-                    lpFileName, lpExistingFileName, lpSecurityAttributes
+                // Cross-fs hardlink: source lives on the host filesystem,
+                // destination lives inside the AgentFS overlay.  These are
+                // logically different volumes (the overlay's `FILE_ID_INFO`
+                // namespace does not overlap with the host's NTFS namespace),
+                // so the operation has no valid "real" link semantics —
+                // a `BOOL TRUE` here would mislead the caller because no
+                // subsequent inode-identity probe could match.
+                //
+                // Surface `ERROR_NOT_SAME_DEVICE` (Win32 17, POSIX EXDEV).
+                // Every callsite that cares (git, cp, GNU coreutils, …)
+                // already has a tested fallback for this: they reopen the
+                // source for read, the dest for write, and stream-copy.
+                // That fallback path naturally routes through the shim's
+                // ordinary `CreateFileW`/`WriteFile` hooks, which DO
+                // correctly land the destination in the AgentFS upper
+                // layer.  Pretending the link succeeded — even by content-
+                // copying the bytes through the daemon — fails git's
+                // post-link verification: it reads source and dest,
+                // computes a checksum/inode match, and aborts with
+                // "hardlink different from source".
+                const ERROR_NOT_SAME_DEVICE: u32 = 17;
+                log_hook_str(
+                    "CreateHardLinkW",
+                    Some(&old_path),
+                    Some(&new_abs),
+                    "ExDev",
+                    Outcome::Error(ERROR_NOT_SAME_DEVICE),
                 );
+                set_last_error(ERROR_NOT_SAME_DEVICE);
+                return 0;
             }
         };
 

@@ -266,11 +266,30 @@ async fn launch_pty(control_path: PathBuf) -> Result<PtyProc> {
     }
 
     // read master
+    //
+    // Why `std::thread::spawn` instead of `tokio::task::spawn_blocking`:
+    // portable_pty's reader is a synchronous `Read` impl that blocks in
+    // `ReadFile` on Windows ConPTY.  After the child exits and the master
+    // is dropped, the read SHOULD return 0, but in practice the kernel
+    // sometimes leaves the read pending until the entire pseudo-console
+    // is torn down.  Tokio's blocking pool tracks every `spawn_blocking`
+    // task and the runtime drop at the end of `#[tokio::test]` waits for
+    // them to finish — a stuck reader pins the runtime drop and the test
+    // process beyond nextest's 240 s ceiling, even after every assertion
+    // has already passed.
+    //
+    // A plain `std::thread::spawn` is not tracked by the tokio runtime;
+    // when the test future completes and the runtime drops, the thread
+    // is detached and process exit (when `main` returns from the runtime)
+    // tears it down via the OS.  We still need the tokio `Handle` to
+    // bridge sync reads into the async fanout's mutex+broadcast surface,
+    // which is what `push_blocking` / `finish_blocking` do via
+    // `handle.block_on`.
     let mut reader = pair.master.try_clone_reader()?;
     let fanout = StreamFanout::new();
     let fanout_clone = fanout.clone();
     let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
+    std::thread::spawn(move || {
         let mut buf = [0u8; 1024];
         loop {
             match reader.read(&mut buf) {
@@ -449,15 +468,46 @@ async fn passthrough_pty_backlog_and_resize() -> Result<()> {
     tokio::time::sleep(Duration::from_millis(50)).await;
     drop(proc.master); // closes PTY write side
     {
-        // wait with timeout; kill if needed to unblock reader
-        let wait_res = tokio::time::timeout(Duration::from_secs(1), async {
-            let mut guard = proc.child.lock().await;
-            guard.wait()
-        })
-        .await;
-        if wait_res.is_err() {
+        // Poll the child's exit status with `try_wait` so we never hold the
+        // child mutex across a blocking `wait`.  The original implementation
+        // wrapped a synchronous `child.wait()` in `tokio::time::timeout` —
+        // when the timeout fired the inner `wait` kept running (Rust does
+        // not cancel sync code) AND kept the `proc.child` lock held, which
+        // deadlocked the immediately-following `proc.child.lock().await`
+        // kill path forever.  On Windows ConPTY the child sometimes never
+        // observes the closed pseudo-console handle until it tries to write,
+        // so the test reliably hit the 240 s nextest timeout instead of
+        // surfacing the failure in 1 s.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            {
+                let mut guard = proc.child.lock().await;
+                if let Ok(Some(_status)) = guard.try_wait() {
+                    exited = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if !exited {
             let mut guard = proc.child.lock().await;
             let _ = guard.kill();
+            // Poll for the kill to take effect — `child.wait()` here would
+            // be synchronous and on Windows blocks the tokio executor
+            // (no internal cancellation point), which causes the outer
+            // `tokio::time::timeout` and even nextest's 240 s ceiling to
+            // miss firing.  `try_wait` is non-blocking; drop the guard
+            // between polls so the runtime can drive other tasks.
+            let kill_deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < kill_deadline {
+                if let Ok(Some(_)) = guard.try_wait() {
+                    break;
+                }
+                drop(guard);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                guard = proc.child.lock().await;
+            }
         }
     }
     proc.fanout.finish().await; // ensure followers complete even if PTY reader lingers

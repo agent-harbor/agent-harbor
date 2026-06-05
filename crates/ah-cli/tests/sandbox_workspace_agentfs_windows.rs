@@ -62,8 +62,23 @@ fn ah_binary_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah"))
 }
 
-/// Resolve an AgentFS WinFsp control endpoint, or `None` when no mount
-/// is available — the tests skip in that case.
+/// Resolve an AgentFS WinFsp control endpoint, spawning a detached host
+/// at the canonical default mount point if none is already available.
+///
+/// Mirrors the Linux/macOS pattern in
+/// `tests/e2e-tests/acp-client-runs-scenario/src/test_filesystem_detection.rs::
+///  ensure_test_agentfs_daemon` — fslock-coordinated cross-process
+/// spawn that leaves a long-lived daemon serving the well-known
+/// socket / mount.  WinFsp's user-mode host doesn't need elevation
+/// (unlike `ah-fs-snapshots-daemon` which `just start-ah-fs-snapshots-daemon`
+/// runs under `sudo`), so a fresh dev box that has never run the suite
+/// before still gets a working mount without manual setup.
+///
+/// Returns `None` only when host-binary location or the WinFsp mount
+/// itself fail — in that case the test prints a clear diagnostic and
+/// skips with `tracing::warn`.  Tests that pass an explicit
+/// `AGENTFS_CONTROL_PATH` (e.g. CI's `start-agentfs-winfsp-host-ci.ps1`
+/// step) still honor the override.
 fn resolve_agentfs_control_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("AGENTFS_CONTROL_PATH") {
         let candidate = PathBuf::from(p);
@@ -75,7 +90,26 @@ fn resolve_agentfs_control_path() -> Option<PathBuf> {
     if default.exists() {
         return Some(default);
     }
-    None
+
+    // Lazy auto-spawn — matches the Linux `ensure_test_agentfs_daemon` pattern.
+    // The detached spawn function takes care of fslock and re-checking,
+    // so concurrent test processes all land on a single shared host.
+    match ah_fs_snapshots::winfsp_host::WinFspHost::spawn_detached_for_tests_at_default() {
+        Ok(()) => {
+            if default.exists() {
+                return Some(default);
+            }
+            tracing::warn!(
+                "[skip] WinFsp host spawn reported success but {} is not present",
+                default.display()
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!("[skip] WinFsp host auto-spawn failed: {e:#}");
+            None
+        }
+    }
 }
 
 /// Create a fresh git repo in a temp dir and return its absolute path.

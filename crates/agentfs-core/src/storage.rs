@@ -935,11 +935,24 @@ impl HostFsBackstore {
         })
     }
 
-    /// Detect if the filesystem supports native snapshots
+    /// Detect if the underlying filesystem supports atomic, per-directory
+    /// native snapshots that `snapshot_native` could materialize.
+    ///
+    /// HostFs has no real `snapshot_native` implementation (see below), so
+    /// regardless of how the host process configures `prefer_native_snapshots`
+    /// this MUST report false.  Returning true here would route
+    /// `FsCore::snapshot_create_for_branch` to the stub `snapshot_native`
+    /// call below, which returns `FsError::Unsupported` and aborts the
+    /// snapshot.  That regression is what broke every WinFsp/FUSE host
+    /// `prepare_writable_workspace` round-trip — the host defaults set
+    /// `prefer_native_snapshots: true` to OPT IN to native delegation when
+    /// it lands, not to lie about whether the filesystem can do it today.
+    ///
+    /// When a future change adds real per-platform detection (APFS, ZFS,
+    /// Btrfs, ReFS block-clone-of-tree) plus a working `snapshot_native`,
+    /// both gates can flip together.
     fn detect_native_snapshots(&self) -> bool {
-        // For testing purposes, if prefer_native_snapshots is true, pretend we support them
-        // In a real implementation, this would check for APFS, ZFS, Btrfs, etc.
-        self.prefer_native_snapshots
+        false
     }
 }
 
@@ -949,9 +962,11 @@ impl Backstore for HostFsBackstore {
     }
 
     fn snapshot_native(&self, _snapshot_name: &str) -> FsResult<()> {
-        // This is a mock implementation - always return Unsupported
-        // In a real implementation, this would check if the underlying filesystem
-        // actually supports native snapshots and call the appropriate commands
+        // No native-snapshot path is wired up yet — see `detect_native_snapshots`
+        // above.  `FsCore::snapshot_create_for_branch` is gated by
+        // `supports_native_snapshots()` (false here), so this branch is
+        // unreachable in production; it stays as a deliberate fail-fast in
+        // case the gate is ever bypassed.
         Err(FsError::Unsupported)
     }
 

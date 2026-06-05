@@ -2304,13 +2304,24 @@ fn test_u15_hostfs_backstore_io() {
     core.unlink(&pid, "/test.txt".as_ref()).unwrap();
 }
 
-/// U16. Native Snapshot Delegation
-/// Setup: Use a mock Backstore provider that reports supports_native_snapshots = true
-/// Action: Call core.snapshot_create()
-/// Assert: The mock Backstore::snapshot_native() method is called. No file-copying logic within FsCore is triggered.
+/// U16. Native Snapshot Delegation — HostFs side of the contract.
+///
+/// The spec's full U16 ("FsCore delegates `snapshot_create` to a backstore that
+/// supports native snapshots") requires a mock backstore with a counter and an
+/// injection seam into `FsCore` — `new_with_backstore_for_test` does not exist
+/// yet, so the delegation half is tracked separately.  This test pins the
+/// HostFs side: with no working `snapshot_native` implementation, HostFs MUST
+/// report `supports_native_snapshots = false` even when the host opts in via
+/// `prefer_native_snapshots: true`.
+///
+/// Regressing this gate is exactly what broke every WinFsp/FUSE host's
+/// `prepare_writable_workspace` round-trip — `FsCore::snapshot_create_for_branch`
+/// took the native branch, the stub returned `FsError::Unsupported`, and
+/// `ah agent sandbox --fs-snapshots agentfs-interpose` failed setup before any
+/// sandboxed command ran.  The reflink branch (handled by `snapshot_clonefile_materialize`)
+/// is the production path on ReFS/APFS/Btrfs+reflink filesystems today.
 #[test]
 fn test_u16_native_snapshot_delegation() {
-    // Test that backstore creation works with HostFs mode
     let temp_dir = tempfile::TempDir::new().unwrap();
     let backstore_dir = temp_dir.path().join("backstore");
     std::fs::create_dir_all(&backstore_dir).unwrap();
@@ -2322,10 +2333,17 @@ fn test_u16_native_snapshot_delegation() {
 
     let backstore = crate::storage::create_backstore(&config).unwrap();
 
-    // Test that the backstore reports native snapshot support as configured
-    assert!(backstore.supports_native_snapshots());
+    // HostFs has no real `snapshot_native` implementation, so it must NOT
+    // claim native-snapshot support — even when the caller (e.g. agentfs-winfsp-host)
+    // sets `prefer_native_snapshots: true`.  See `HostFsBackstore::detect_native_snapshots`.
+    assert!(
+        !backstore.supports_native_snapshots(),
+        "HostFs must report false until a real platform-specific implementation exists, \
+         to keep FsCore on the reflink/byte-copy fallback path"
+    );
 
-    // Test that snapshot_native returns Unsupported for this mock implementation
+    // The stub is still present as a deliberate fail-fast in case the gate above
+    // is ever bypassed.
     assert!(backstore.snapshot_native("test").is_err());
 }
 

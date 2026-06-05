@@ -142,9 +142,14 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = '''
 package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)
-| package(ah-cli) & binary(sandbox_workspace_agentfs)
+| package(ah-cli) & binary(/sandbox_workspace_agentfs/)
 '''
-slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
+# 180s x 4 = 720s.  Bumped from 120s x 3 = 360s because
+# `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
+# does a full csources_v3 git fetch + mingw gcc compile inside the sandbox;
+# under full-suite parallelism it competes for cores with everything else
+# and crosses the 360s ceiling even though it runs in ~200s in isolation.
+slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
 
 [[profile.default.overrides]]
 # Match sandboxed matrix tests that run across multiple working copy modes and sandbox profiles.
@@ -285,7 +290,7 @@ test-group = 'agentfs-shared-mount'
 [[profile.single.overrides]]
 filter = '''
 package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)
-| package(ah-cli) & binary(sandbox_workspace_agentfs)
+| package(ah-cli) & binary(/sandbox_workspace_agentfs/)
 '''
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 
