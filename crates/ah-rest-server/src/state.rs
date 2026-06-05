@@ -1887,6 +1887,26 @@ pub struct AppState {
     /// webhook handler enqueues here instead of dispatching; the
     /// admin re-runs the install flow and the drain re-dispatches.
     pub gitlab_reauth_queue: std::sync::Arc<crate::gitlab_inbound::GitLabReauthQueue>,
+
+    /// Linear-Channel M1: optional dispatcher for inbound Linear
+    /// events.  When `None` the webhook handler 200-accepts the event
+    /// after dedup + signature verification but does not route it
+    /// (mirrors the GitHub / GitLab M1 unset-dispatcher path).
+    pub linear_dispatcher:
+        Option<std::sync::Arc<dyn crate::linear_inbound::LinearInboundDispatcher>>,
+
+    /// Linear-Channel M1: per-row Linear API client resolver.  When
+    /// `None` the dispatcher receives a shared
+    /// [`ah_bot_manager::RealLinearApiClient`]; tests override with a
+    /// resolver that returns a per-row `MockLinearApiClient`.
+    pub linear_api_per_row:
+        Option<std::sync::Arc<dyn crate::linear_inbound::LinearApiClientResolver>>,
+
+    /// Linear-Channel M1: production fallback Linear API client used
+    /// by the webhook handler when no per-row resolver is configured.
+    /// `None` means "construct a fresh `RealLinearApiClient` on the
+    /// fly" — matches the GitHub / GitLab handler pattern.
+    pub linear_api_client: Option<std::sync::Arc<dyn ah_bot_manager::LinearApiClient>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

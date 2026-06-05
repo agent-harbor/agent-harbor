@@ -90,6 +90,11 @@ pub enum MentionResolution {
         /// the adapter performs the comparison dynamically.
         match_value: String,
     },
+    /// The network only delivers events that already address the bot
+    /// (Linear `AppUserNotification`, MS Teams channel-default privacy
+    /// mode).  No string-scan or structured-field comparison required —
+    /// the classifier short-circuits to "invoke" on every inbound.
+    EventDriven,
 }
 
 /// Installation auth model — how the bot/app obtains credentials.
@@ -453,5 +458,25 @@ pub trait ConversationalChannel: Send + Sync {
     /// Default: `None`.
     fn extract_delivery_id(&self, _headers: &HeaderMap) -> Option<String> {
         None
+    }
+
+    /// Acknowledge an invocation.
+    ///
+    /// Adapters whose network exposes an "ack within N seconds" SLA
+    /// (Linear's 10-second `thought` deadline; future MS Teams typing
+    /// indicator) override this method to post the ack and return the
+    /// platform-side session id for subsequent calls to reference.
+    ///
+    /// The default no-op returns `Ok(None)` so adapters without such an
+    /// SLA (Slack, GitHub, GitLab, Telegram) don't need to opt out
+    /// explicitly.
+    fn acknowledge_invocation<'a>(
+        &'a self,
+        _install: &'a OrgInstall,
+        _inbound: &'a InboundMessage,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<String>, ChatError>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(None) })
     }
 }

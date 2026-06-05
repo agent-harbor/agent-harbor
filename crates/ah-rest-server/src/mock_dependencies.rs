@@ -352,6 +352,9 @@ impl MockServerDependencies {
             gitlab_reauth_queue: std::sync::Arc::new(
                 crate::gitlab_inbound::GitLabReauthQueue::new(),
             ),
+            linear_dispatcher: None,
+            linear_api_per_row: None,
+            linear_api_client: None,
         };
 
         Ok(Self {
@@ -1635,6 +1638,9 @@ impl RealAgentDependencies {
             gitlab_reauth_queue: std::sync::Arc::new(
                 crate::gitlab_inbound::GitLabReauthQueue::new(),
             ),
+            linear_dispatcher: None,
+            linear_api_per_row: None,
+            linear_api_client: None,
         };
 
         Ok(Self {

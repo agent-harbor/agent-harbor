@@ -29,4 +29,5 @@
 
 pub mod github;
 pub mod gitlab;
+pub mod linear;
 pub mod slack;

@@ -34,15 +34,20 @@
 
 use crate::github_inbound::GitHubInboundDispatcher;
 use crate::gitlab_inbound::GitLabInboundDispatcher;
+use crate::linear_inbound::LinearInboundDispatcher;
 use crate::slack_inbound::SlackInboundDispatcher;
 use crate::state::AppState;
 use ah_bot_manager::adapters::github::events as github_events;
 use ah_bot_manager::adapters::github::signature as github_sig;
 use ah_bot_manager::adapters::gitlab::events as gitlab_events;
 use ah_bot_manager::adapters::gitlab::signature as gitlab_sig;
+use ah_bot_manager::adapters::linear::events as linear_events;
+use ah_bot_manager::adapters::linear::signature as linear_sig;
 use ah_bot_manager::adapters::slack::events::{ParsedChatKind, ParsedSlackEvent};
 use ah_bot_manager::adapters::slack::{events as slack_events, signature as slack_sig};
-use ah_bot_manager::{ChatOrgInstall, GitHubApiClient, GitLabApiClient, SlackApiClient, Update};
+use ah_bot_manager::{
+    ChatOrgInstall, GitHubApiClient, GitLabApiClient, LinearApiClient, SlackApiClient, Update,
+};
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -52,7 +57,7 @@ use axum::{
 use std::sync::Arc;
 
 /// Networks the unified webhook handler accepts.
-const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack", "github", "gitlab"];
+const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack", "github", "gitlab", "linear"];
 
 /// `POST /api/v1/chat/{network}/webhook/{secret}`.
 ///
@@ -75,6 +80,7 @@ pub async fn handle_webhook(
         "slack" => handle_slack(state, secret, headers, body).await,
         "github" => handle_github(state, secret, headers, body).await,
         "gitlab" => handle_gitlab(state, secret, headers, body).await,
+        "linear" => handle_linear(state, secret, headers, body).await,
         _ => generic_404(),
     }
 }
@@ -2165,6 +2171,176 @@ fn resolve_gitlab_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn 
         return client;
     }
     Arc::new(ah_bot_manager::RealGitLabApiClient::new())
+}
+
+// ---------------------------------------------------------------------------
+// Linear branch (Linear-Channel M1)
+// ---------------------------------------------------------------------------
+
+async fn handle_linear(
+    state: AppState,
+    secret: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Step 1: parse the body up front — Linear publishes its
+    // idempotency key (`webhookId`) and timestamp inside the JSON
+    // body, not as headers.  Malformed body → 400.
+    let envelope: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/linear: malformed envelope JSON; returning 400"
+            );
+            return (StatusCode::BAD_REQUEST, "").into_response();
+        }
+    };
+    let delivery_id = envelope
+        .get("webhookId")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            // Fall back to a synthetic UUID derived from the
+            // timestamp so retries don't accidentally pile up; the
+            // upstream signature check still gates whether we accept
+            // the event.
+            format!(
+                "linear-no-webhook-id-{}",
+                envelope.get("webhookTimestamp").and_then(|v| v.as_i64()).unwrap_or(0)
+            )
+        });
+
+    // Step 2: resolve the install by webhook-routing secret.
+    let install = match state.chat_org_installs.find_by_webhook_secret("linear", &secret).await {
+        Ok(Some(i)) => i,
+        Ok(None) => return generic_404(),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/linear: find_by_webhook_secret failed; returning 404"
+            );
+            return generic_404();
+        }
+    };
+
+    // Step 3: INSERT OR IGNORE into chat_webhook_deliveries.  When the
+    // row already exists this is a retry — return 200 immediately so
+    // Linear suppresses further retries.
+    match state
+        .chat_webhook_deliveries
+        .record_if_new(&delivery_id, "linear", Some(install.id), None)
+        .await
+    {
+        Ok(true) => { /* fresh delivery — proceed */ }
+        Ok(false) => {
+            tracing::info!(
+                install_id = install.id,
+                delivery_id = %delivery_id,
+                "chat_webhook/linear: duplicate delivery; returning 200 immediately"
+            );
+            return ok_empty_json();
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/linear: record_if_new failed; surfacing 500 so Linear retries"
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+        }
+    }
+
+    // Step 4: verify signature.  Linear signs the raw body with
+    // HMAC-SHA256 and publishes the hex digest in `Linear-Signature`.
+    // The webhookTimestamp (ms) in the body gates replay protection.
+    let metadata = install.metadata_json();
+    let signing_secret = match metadata.get("signing_secret").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => {
+            tracing::warn!(
+                install_id = install.id,
+                "chat_webhook/linear: install_metadata missing signing_secret"
+            );
+            return generic_404();
+        }
+    };
+    let sig_header = headers
+        .get(linear_sig::LINEAR_SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let webhook_ts_ms = envelope.get("webhookTimestamp").and_then(|v| v.as_i64()).unwrap_or(0);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if let Err(err) = linear_sig::verify_signature(
+        signing_secret.as_bytes(),
+        &body,
+        sig_header,
+        webhook_ts_ms,
+        now_ms,
+    ) {
+        tracing::warn!(
+            install_id = install.id,
+            error = ?err,
+            "chat_webhook/linear: signature verification failed; returning 401"
+        );
+        return (StatusCode::UNAUTHORIZED, "").into_response();
+    }
+
+    // Step 5: parse the typed envelope.  Unknown action / type pairs
+    // 200-ack so Linear doesn't retry.
+    let parsed = match linear_events::parse_inbound(&envelope) {
+        Some(p) => p,
+        None => {
+            tracing::info!(
+                install_id = install.id,
+                "chat_webhook/linear: envelope did not parse to a known event; accepting"
+            );
+            return ok_empty_json();
+        }
+    };
+
+    let Some(dispatcher) = state.linear_dispatcher.clone() else {
+        tracing::info!(
+            install_id = install.id,
+            "chat_webhook/linear: parsed event with no dispatcher; accepting"
+        );
+        return (
+            StatusCode::ACCEPTED,
+            [(header::CONTENT_TYPE, "application/json")],
+            "{}",
+        )
+            .into_response();
+    };
+
+    let client = resolve_linear_client(&state, &install);
+    if let Err(err) = dispatch_linear(dispatcher, install.clone(), parsed, client).await {
+        tracing::warn!(
+            install_id = install.id,
+            error = %err,
+            "chat_webhook/linear: dispatcher returned error; surfacing 500"
+        );
+        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+    }
+    ok_empty_json()
+}
+
+async fn dispatch_linear(
+    dispatcher: Arc<dyn LinearInboundDispatcher>,
+    install: ChatOrgInstall,
+    event: linear_events::ParsedLinearEvent,
+    client: Arc<dyn LinearApiClient>,
+) -> anyhow::Result<()> {
+    dispatcher.dispatch(install, event, client).await
+}
+
+fn resolve_linear_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn LinearApiClient> {
+    if let Some(resolver) = state.linear_api_per_row.as_ref() {
+        return resolver.resolve(install);
+    }
+    if let Some(client) = state.linear_api_client.clone() {
+        return client;
+    }
+    Arc::new(ah_bot_manager::RealLinearApiClient::new())
 }
 
 // ---------------------------------------------------------------------------

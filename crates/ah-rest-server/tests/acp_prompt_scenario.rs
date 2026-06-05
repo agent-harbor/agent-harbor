@@ -251,6 +251,9 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         gitlab_reauth_queue: std::sync::Arc::new(
             ah_rest_server::gitlab_inbound::GitLabReauthQueue::new(),
         ),
+        linear_dispatcher: None,
+        linear_api_per_row: None,
+        linear_api_client: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

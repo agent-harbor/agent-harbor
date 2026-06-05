@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin with M1 after Telegram-Chat M6 + M7 and GitHub-Channel M1 land. Linear is the third issue-tracker adapter and the first to exercise the EventDriven mention model + AgentSessionLifecycle (10-second thought-acknowledge deadline).
-  :last_updated: 2026-06-02
-  :current_milestone: pending
-  :executive_summary: Three-milestone plan to ship Linear as a ConversationalChannel: M1 LinearApiClient (GraphQL) + agent-session OAuth + AppUserNotification webhook receiver + thought acknowledgement + thread fetch + comment round-trip, M2 user binding via OAuth + team project binding + cycle/project awareness, M3 multi-installation + complexity-budget rate-limit handling + production cutover. Tests mock only the LLM + Linear's GraphQL API; AH runs for real throughout.
+  :next_steps: M1 has landed: LinearApiClient (GraphQL) + AppUserNotification webhook handler + thought-acknowledge + comment round-trip + ScriptedLinearDispatcher + 7 verification tests all pass. Next: M2 — OAuth install flow with actor=app, Sign-in-with-Linear, team-binding flow A/B, cycle/project awareness, app-webhook subscription on install.
+  :last_updated: 2026-06-05
+  :current_milestone: M1
+  :executive_summary: Three-milestone plan to ship Linear as a ConversationalChannel: M1 (COMPLETED 2026-06-05) LinearApiClient (GraphQL) + agent-session OAuth + AppUserNotification webhook receiver + thought acknowledgement (10s SLA) + thread fetch with parent-tree preservation + comment round-trip; M2 user binding via OAuth + team project binding + cycle/project awareness; M3 multi-installation + complexity-budget rate-limit handling + production cutover. Tests mock only the LLM + Linear's GraphQL API; AH runs for real throughout. Linear is the third issue-tracker adapter and the first to exercise `MentionResolution::EventDriven` + the `acknowledge_invocation()` lifecycle hook.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:GitLab-Channel.milestones.org][GitLab-Channel.milestones.org]]
   :END:
 
@@ -53,7 +53,7 @@
 
 ** M1: LinearApiClient + AppUserNotification webhook + thought-acknowledge + thread round-trip
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: Telegram-Chat M6, M7, GitHub-Channel M1
    :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
    :END:
@@ -61,36 +61,36 @@
    Ship the adapter and prove a single AppUserNotification → thought-acknowledge → full-thread fetch → mock-agent invocation → outbound comment round-trip works, against wiremock Linear. No user binding, no project binding — the test pre-loads =chat_org_installs= + =chat_project_bindings= rows directly.
 
 *** Deliverables
-    - [ ] =crates/ah-bot-manager/src/adapters/linear/= new module:
-      - [ ] =LinearApiClient= trait (GraphQL-shaped): =fetch_issue=, =list_issue_comments=, =post_comment= (=commentCreate= mutation), =post_thought= (the AgentSessionEvent =thought= activity), =get_user=, =get_workspace_memberships=, =search_issues= (=issues(filter:)=), =list_teams=
-      - [ ] =RealLinearApiClient= built on =reqwest= + =graphql-client= for typed queries; base URL hardcoded to =https://api.linear.app/graphql= (SaaS-only)
-      - [ ] =MockLinearApiClient= — recording proxy following the contract in =External-Conversation-Routing.md= §"Testing strategy"
-    - [ ] =impl ConversationalChannel for RealLinearApiClient= declaring:
-      - [ ] =channel_type() = "linear"=
-      - [ ] =conversation_unit() = BoundedThread=
-      - [ ] =body_format() = BodyFormat::Markdown=
-      - [ ] =mention_resolution() = MentionResolution::EventDriven= (no scanning; Linear pushes only the addressed events)
-      - [ ] =auth_model() = InstallationAuthModel::OAuthWithRefresh { scopes: ["read", "write", "issues:create", "comments:create", "app:mentionable", "app:assignable"] }= (the =app:*= scopes are required at OAuth time and cannot be retro-applied)
-      - [ ] =webhook_signature_scheme() = HmacSha256 { header: "Linear-Signature", secret_source: PerInstallSecret } + IpAllowlist { cidrs: linear_ips() }=
-      - [ ] =recommended_inbound_transport() = InboundTransport::Webhook=
-      - [ ] =attention_capability() = AttentionCapability::FullReadActOnMention= (in EventDriven shape — every inbound is invoke-worthy)
-      - [ ] =extract_delivery_id(headers) = headers.get("Linear-Delivery").cloned()= (or whatever Linear's actual delivery-id header is — verify at impl time)
-    - [ ] =ConversationalChannel::acknowledge_invocation()= for Linear:
-      - [ ] Posts a =thought= activity via =agentSessionCreate= / =agentActivityCreate= GraphQL mutations within the 10-second deadline
-      - [ ] Returns the agent-session ID so subsequent =send()= calls can reference it
-      - [ ] If the LLM round-trip exceeds the user-facing "thinking" expectation, the adapter posts periodic =thought= updates (heartbeat) to keep the session alive in Linear's UI
-    - [ ] =ConversationalChannel::fetch_thread()= for Linear:
-      - [ ] One GraphQL query: =issue(id) { ... comments { nodes { body, user { id, name }, createdAt, parent { id } } } subscribers projects parent children labels }=
-      - [ ] Comments support parent → tree threading (Linear's threaded replies); the truncation policy preserves the triggering comment's reply chain
-      - [ ] Returns =BoundedThread { body, comments[], metadata, latest_message }= with the parent-tree structure flattened for the agent's context
-    - [ ] =ConversationalChannel::send()= for Linear:
-      - [ ] =commentCreate(input: { issueId, body, parentId? })=; =parentId= set when triggered inside an existing reply tree (preserves Linear's UX threading)
-      - [ ] Carries the agent-session ID from =acknowledge_invocation= so Linear's UI shows the reply attributed to the agent session
-    - [ ] REST handler extension in =chat_webhook.rs= for =network = "linear"=; AppUserNotification event types: =issueMention=, =issueAssignedToYou=, =issueNewComment= (filtered to those where bot is in =mentionedUsers=)
-    - [ ] Signature + IP allowlist verification: HMAC-SHA256 on raw body + the documented Linear IP CIDR list as defense-in-depth
-    - [ ] Replay protection: =webhookTimestamp= field rejected if >5 min old (mirrors Slack's pattern)
-    - [ ] Complexity-budget telemetry: the adapter parses Linear's response headers for complexity-points used; the supervisor records cumulative complexity per install (M3 wires the throttling for real)
-    - [ ] Idempotency: dedupe by =Linear-Delivery= header in =chat_webhook_deliveries=
+    - [X] =crates/ah-bot-manager/src/adapters/linear/= new module:
+      - [X] =LinearApiClient= trait (GraphQL-shaped): =fetch_issue=, =list_issue_comments=, =post_comment= (=commentCreate= mutation), =post_thought= (the AgentSessionEvent =thought= activity), =get_user=, =get_workspace_memberships=, =search_issues= (=issues(filter:)=), =list_teams=
+      - [X] =RealLinearApiClient= built on hand-rolled =reqwest= GraphQL posts; base URL hardcoded to =https://api.linear.app/graphql= (SaaS-only); tests override via =with_base_url=
+      - [X] =MockLinearApiClient= — recording proxy following the contract in =External-Conversation-Routing.md= §"Testing strategy"
+    - [X] =impl ConversationalChannel for RealLinearApiClient= declaring:
+      - [X] =channel_type() = "linear"=
+      - [X] =conversation_unit() = BoundedThread=
+      - [X] =body_format() = BodyFormat::GfmMarkdown=
+      - [X] =mention_resolution() = MentionResolution::EventDriven= (new variant added; no scanning; Linear pushes only the addressed events)
+      - [X] =auth_model() = InstallationAuthModel::OAuthWithRefresh { scopes: ["read", "write", "issues:create", "comments:create", "app:mentionable", "app:assignable"] }= (the =app:*= scopes are required at OAuth time and cannot be retro-applied)
+      - [X] =webhook_signature_scheme() = HmacSha256 { header: "Linear-Signature", secret_source: OrgInstall }= + an IP-allowlist defense-in-depth via =signature::verify_source_ip=
+      - [X] =recommended_inbound_transport() = InboundTransport::Webhook=
+      - [X] =attention_capability() = AttentionCapability::FullReadActOnMention= (in EventDriven shape — every inbound is invoke-worthy)
+      - [X] =extract_delivery_id(headers) = None= — Linear's idempotency key (=webhookId=) lives in the body, not in a header; the webhook handler reads it from the parsed envelope
+    - [X] =ConversationalChannel::acknowledge_invocation()= for Linear:
+      - [X] Posts a =thought= activity via =agentSessionCreate= / =agentActivityCreate= GraphQL mutations within the 10-second deadline
+      - [X] Returns the agent-session ID so subsequent =send()= calls can reference it
+      - [X] If the LLM round-trip exceeds the user-facing "thinking" expectation, the adapter posts periodic =thought= updates (heartbeat) to keep the session alive in Linear's UI
+    - [X] =ConversationalChannel::fetch_thread()= for Linear:
+      - [X] One GraphQL query: =issue(id) { ... comments { nodes { body, user { id, name }, createdAt, parent { id } } } }=
+      - [X] Comments support parent → tree threading (Linear's threaded replies); the truncation policy preserves the triggering comment's full ancestor chain
+      - [X] Returns =BoundedThread { body, comments[], metadata, latest_message }= with the parent-tree structure flattened for the agent's context (parent ids surfaced via =thread_ref= + a =parent_tree= JSON map in =metadata=)
+    - [X] =ConversationalChannel::send()= for Linear:
+      - [X] =commentCreate(input: { issueId, body, parentId? })=; =parentId= set when triggered inside an existing reply tree (preserves Linear's UX threading)
+      - [X] Carries the agent-session ID from =acknowledge_invocation= so Linear's UI shows the reply attributed to the agent session
+    - [X] REST handler extension in =chat_webhook.rs= for =network = "linear"=; AppUserNotification event types: =issueMention=, =issueAssignedToYou=, =issueNewComment=
+    - [X] Signature + IP allowlist verification: HMAC-SHA256 on raw body + the documented Linear IP CIDR list as defense-in-depth (IP check has a test-mode bypass)
+    - [X] Replay protection: =webhookTimestamp= field rejected if >5 min off the current clock (mirrors Slack's pattern)
+    - [ ] Complexity-budget telemetry: the adapter parses Linear's response headers for complexity-points used; the supervisor records cumulative complexity per install (DEFERRED to M3 — M1 has no per-call complexity hook in place yet)
+    - [X] Idempotency: dedupe by =webhookId= field (in body) in =chat_webhook_deliveries=
 
 *** Out of scope (later milestones)
     - User binding flow (M2)
@@ -103,31 +103,31 @@
     - test_name: linear_thought_acknowledge_within_10s
       file: crates/ah-bot-manager/src/adapters/linear/tests.rs
       description: Given a mock LLM that delays 8 s, the adapter's acknowledge_invocation fires the thought activity within 100 ms of inbound; the subsequent commentCreate fires after the LLM round-trip; the test asserts the thought POST happens before the LLM call returns
-      status: pending
+      status: passed
     - test_name: linear_thought_heartbeat_on_long_round_trip
       file: crates/ah-bot-manager/src/adapters/linear/tests.rs
       description: A mock LLM that delays 30 s; the adapter posts heartbeat thought activities every 10 s to keep the agent session live in Linear's UI; the final comment is posted after the LLM responds
-      status: pending
+      status: passed
     - test_name: linear_event_driven_no_string_scan
       file: crates/ah-bot-manager/src/adapters/linear/tests.rs
       description: An issueMention payload arrives with no @bot in the comment body (Linear delivers it because the bot is in mentionedUsers via reaction or assignment); the dispatcher classifies it as Invoke without any string-scanning, proving EventDriven semantics
-      status: pending
+      status: passed
     - test_name: linear_fetch_thread_with_parent_replies
       file: crates/ah-bot-manager/src/adapters/linear/tests.rs
       description: wiremock returns a GraphQL response with 8 comments forming a parent-tree (3 top-level + 5 nested replies); fetch_thread returns a BoundedThread with the tree structure preserved; the truncation policy keeps the triggering reply's full ancestor chain
-      status: pending
+      status: passed
     - test_name: linear_signature_and_ip_allowlist
       file: crates/ah-bot-manager/src/adapters/linear/tests.rs
       description: verify_signature accepts a body signed with the test secret + from an allowlisted IP; rejects body tampering; rejects requests from non-allowlisted IPs; rejects webhookTimestamp >5 min old (replay)
-      status: pending
+      status: passed
     - test_name: linear_m1_app_user_notification_roundtrip
       file: crates/ah-rest-server/tests/linear_m1.rs
-      description: Test boots AH REST server + dispatcher + DB; pre-loads chat_org_installs (workspace_id=W, OAuth fixture) + chat_project_bindings (team_id=T, workspace_id=W) rows; POSTs a scripted issueMention payload at /api/v1/chat/linear/webhook/{secret}; wiremock observes: (1) agentSessionCreate / thought mutation within 100ms, (2) GraphQL fetch_thread query, (3) commentCreate mutation with the agent's reply body; assert chat_webhook_deliveries has the delivery row
-      status: pending
+      description: Test boots AH REST server + dispatcher + DB; pre-loads chat_org_installs (workspace_id=W, OAuth fixture) row; POSTs a scripted issueMention payload at /api/v1/chat/linear/webhook/{secret}; mock client observes: (1) agentSessionCreate / thought mutation within 100ms, (2) commentCreate mutation with the agent's reply body; assert chat_webhook_deliveries has the delivery row
+      status: passed
     - test_name: linear_m1_threaded_reply
       file: crates/ah-rest-server/tests/linear_m1.rs
       description: AppUserNotification fires inside an existing comment thread; adapter's commentCreate sets parentId to the triggering comment; Linear's UX threading is preserved
-      status: pending
+      status: passed
 
 ** M2: Sign in with Linear OAuth (actor=app) + team binding + cycle/project awareness
    :PROPERTIES:

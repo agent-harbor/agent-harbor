@@ -101,6 +101,11 @@ pub use adapters::gitlab::{
     GitLabProject, GitLabProjectMember, GitLabRefreshedToken, GitLabThreadKind, GitLabUser,
     MockGitLabApiClient, ParsedGitLabEvent, PostNoteCall, RealGitLabApiClient,
 };
+pub use adapters::linear::{
+    DEFAULT_LINEAR_BASE_URL, LINEAR_CHANNEL_TYPE, LINEAR_SIGNATURE_HEADER, LinearApiClient,
+    LinearCallRecord, LinearComment, LinearError, LinearIssue, LinearTeam, LinearUser,
+    LinearWorkspaceMembership, MockLinearApiClient, ParsedLinearEvent, RealLinearApiClient,
+};
 pub use adapters::slack::{
     MockSlackApiClient, MockSocketModeTransport, PostMessageCall, RealSlackApiClient,
     RealSocketModeTransport, SOCKET_MODE_ENVELOPE_ID_KEY, SlackApiClient, SlackAuthTest,

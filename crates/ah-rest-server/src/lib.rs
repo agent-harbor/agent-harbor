@@ -28,6 +28,7 @@ pub mod github_inbound;
 pub mod gitlab_inbound;
 pub mod group_attention;
 pub mod handlers;
+pub mod linear_inbound;
 pub mod middleware;
 pub mod milestone_parser;
 pub mod mock_control;

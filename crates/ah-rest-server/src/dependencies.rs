@@ -370,6 +370,15 @@ impl DefaultServerDependencies {
             gitlab_reauth_queue: std::sync::Arc::new(
                 crate::gitlab_inbound::GitLabReauthQueue::new(),
             ),
+            // Linear-Channel M1: dispatcher + per-row resolver +
+            // shared client all `None` by default so the webhook
+            // handler 200-accepts inbound deliveries (after dedup +
+            // signature) until tests inject a
+            // `ScriptedLinearDispatcher` (M1) or production wires the
+            // M2+ variant.
+            linear_dispatcher: None,
+            linear_api_per_row: None,
+            linear_api_client: None,
         };
 
         Ok(Self {
