@@ -248,6 +248,7 @@ struct PtyProc {
 }
 
 async fn launch_pty(control_path: PathBuf) -> Result<PtyProc> {
+    eprintln!("[PTY-TRACE launch_pty] openpty");
     let pty_system = native_pty_system();
     let pair = pty_system.openpty(PtySize {
         rows: 24,
@@ -255,15 +256,25 @@ async fn launch_pty(control_path: PathBuf) -> Result<PtyProc> {
         pixel_width: 0,
         pixel_height: 0,
     })?;
+    eprintln!("[PTY-TRACE launch_pty] openpty done");
     let mut cmd = CommandBuilder::new(assert_helper_bin("passthrough_controlled"));
     cmd.env("CONTROL_SOCKET", &control_path);
+    eprintln!("[PTY-TRACE launch_pty] spawn_command");
     let child = Arc::new(tokio::sync::Mutex::new(pair.slave.spawn_command(cmd)?));
+    eprintln!("[PTY-TRACE launch_pty] spawn_command done");
+    let mut waited_ms = 0u64;
     for _ in 0..100 {
         if control_path.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
+        waited_ms += 10;
     }
+    eprintln!(
+        "[PTY-TRACE launch_pty] control file ready after {} ms (exists={})",
+        waited_ms,
+        control_path.exists()
+    );
 
     // read master
     //
@@ -285,22 +296,43 @@ async fn launch_pty(control_path: PathBuf) -> Result<PtyProc> {
     // bridge sync reads into the async fanout's mutex+broadcast surface,
     // which is what `push_blocking` / `finish_blocking` do via
     // `handle.block_on`.
+    eprintln!("[PTY-TRACE launch_pty] try_clone_reader");
     let mut reader = pair.master.try_clone_reader()?;
+    eprintln!("[PTY-TRACE launch_pty] try_clone_reader done");
     let fanout = StreamFanout::new();
     let fanout_clone = fanout.clone();
     let handle = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
+        eprintln!("[PTY-TRACE reader-thread] starting read loop");
+        let mut total_bytes = 0u64;
         let mut buf = [0u8; 1024];
         loop {
             match reader.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    eprintln!("[PTY-TRACE reader-thread] read EOF after {} bytes", total_bytes);
+                    break;
+                }
                 Ok(n) => {
+                    total_bytes += n as u64;
+                    // Print first 200 bytes of any output so we can see what
+                    // the helper said before getting stuck (panic message,
+                    // missing env var, etc.).
+                    let preview = String::from_utf8_lossy(&buf[..n.min(200)]);
+                    eprintln!(
+                        "[PTY-TRACE reader-thread] read {} bytes (total={}): {:?}",
+                        n, total_bytes, preview
+                    );
                     fanout_clone.push_blocking(&handle, &buf[..n]);
                 }
-                Err(_) => break,
+                Err(e) => {
+                    eprintln!("[PTY-TRACE reader-thread] read err: {} after {} bytes", e, total_bytes);
+                    break;
+                }
             }
         }
+        eprintln!("[PTY-TRACE reader-thread] calling finish_blocking");
         fanout_clone.finish_blocking(&handle);
+        eprintln!("[PTY-TRACE reader-thread] thread exiting");
     });
 
     Ok(PtyProc {
@@ -311,17 +343,47 @@ async fn launch_pty(control_path: PathBuf) -> Result<PtyProc> {
 }
 
 async fn send_control(path: &Path, lines: &[&str]) -> Result<()> {
+    let send_start = std::time::Instant::now();
     // helper may still be binding; retry briefly
     let mut attempts = 0;
     let mut stream = loop {
-        match ipc_connect(path).await {
-            Ok(s) => break s,
+        let attempt_start = std::time::Instant::now();
+        let conn_result = ipc_connect(path).await;
+        let attempt_elapsed = attempt_start.elapsed();
+        match conn_result {
+            Ok(s) => {
+                eprintln!(
+                    "[PTY-TRACE send_control] connected on attempt {} after {:.2}s (total {:.2}s) lines={:?}",
+                    attempts,
+                    attempt_elapsed.as_secs_f64(),
+                    send_start.elapsed().as_secs_f64(),
+                    lines,
+                );
+                break s;
+            }
             Err(_e) if attempts < 100 => {
+                if attempts == 0 || attempts == 9 || attempts == 49 {
+                    eprintln!(
+                        "[PTY-TRACE send_control] attempt {} failed ({:.2}s/iter, {:.2}s total): {}",
+                        attempts,
+                        attempt_elapsed.as_secs_f64(),
+                        send_start.elapsed().as_secs_f64(),
+                        _e
+                    );
+                }
                 attempts += 1;
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                eprintln!(
+                    "[PTY-TRACE send_control] giving up after {} attempts ({:.2}s): {}",
+                    attempts,
+                    send_start.elapsed().as_secs_f64(),
+                    e
+                );
+                return Err(e.into());
+            }
         }
     };
     for line in lines {
@@ -453,20 +515,99 @@ async fn passthrough_sigkill_piped_preserves_backlog() -> Result<()> {
 }
 
 /// Verifies that PTY mode handles backlog and resize events.
+/// Diagnostic: does portable_pty's ConPTY spawn work at all on this system
+/// for a system binary (cmd.exe)?  If this also stays silent it's the
+/// portable_pty + Windows ConPTY interaction, not a helper-binary issue.
+#[cfg(windows)]
+#[tokio::test]
+async fn diagnostic_portable_pty_can_spawn_cmd_exe() -> Result<()> {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+
+    let pty_system = native_pty_system();
+    let pair = pty_system.openpty(PtySize {
+        rows: 24,
+        cols: 80,
+        pixel_width: 0,
+        pixel_height: 0,
+    })?;
+    let mut cmd = CommandBuilder::new("cmd.exe");
+    cmd.arg("/c");
+    cmd.arg("echo hello-from-cmd");
+    let _child = pair.slave.spawn_command(cmd)?;
+    eprintln!("[DIAG] cmd.exe spawned");
+
+    let mut reader = pair.master.try_clone_reader()?;
+    let start = std::time::Instant::now();
+    let mut total = Vec::new();
+    let mut buf = [0u8; 1024];
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    while start.elapsed() < Duration::from_secs(8) {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(chunk) => {
+                total.extend_from_slice(&chunk);
+                eprintln!(
+                    "[DIAG] read {} bytes at {:?}: {:?}",
+                    chunk.len(),
+                    start.elapsed(),
+                    String::from_utf8_lossy(&chunk)
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    eprintln!("[DIAG] total {} bytes: {:?}", total.len(), String::from_utf8_lossy(&total));
+    assert!(
+        String::from_utf8_lossy(&total).contains("hello-from-cmd"),
+        "cmd.exe via portable_pty did not produce 'hello-from-cmd'; total={:?}",
+        String::from_utf8_lossy(&total)
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn passthrough_pty_backlog_and_resize() -> Result<()> {
+    let t0 = std::time::Instant::now();
+    macro_rules! mark {
+        ($label:expr) => {
+            eprintln!(
+                "[PTY-TRACE +{:>6.2}s] {}",
+                t0.elapsed().as_secs_f64(),
+                $label
+            );
+        };
+    }
+    mark!("test start");
     let dir = tempfile::tempdir()?;
     let control = dir.path().join("ctl.sock");
+    mark!("before launch_pty");
     let proc = launch_pty(control.clone()).await?;
+    mark!("launch_pty done");
 
+    mark!("before send_control OUT");
     send_control(&control, &["OUT hello-pty"]).await?;
+    mark!("send_control OUT done");
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let follower = proc.fanout.attach().await;
+    mark!("follower attached");
     // trigger size print
+    mark!("before send_control PRINT_SIZE+EXIT");
     send_control(&control, &["PRINT_SIZE", "EXIT"]).await?;
+    mark!("send_control PRINT_SIZE+EXIT done");
     tokio::time::sleep(Duration::from_millis(50)).await;
+    mark!("before drop(proc.master)");
     drop(proc.master); // closes PTY write side
+    mark!("after drop(proc.master)");
     {
         // Poll the child's exit status with `try_wait` so we never hold the
         // child mutex across a blocking `wait`.  The original implementation
@@ -490,9 +631,13 @@ async fn passthrough_pty_backlog_and_resize() -> Result<()> {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        if !exited {
+        if exited {
+            mark!("child exited via try_wait poll");
+        } else {
+            mark!("child did NOT exit in 1s; kill path");
             let mut guard = proc.child.lock().await;
             let _ = guard.kill();
+            mark!("kill() returned");
             // Poll for the kill to take effect — `child.wait()` here would
             // be synchronous and on Windows blocks the tokio executor
             // (no internal cancellation point), which causes the outer
@@ -510,11 +655,21 @@ async fn passthrough_pty_backlog_and_resize() -> Result<()> {
             }
         }
     }
+    mark!("before fanout.finish()");
     proc.fanout.finish().await; // ensure followers complete even if PTY reader lingers
+    mark!("fanout.finish() done");
 
+    mark!("before follower.run_until_done()");
     let data = timeout(Duration::from_secs(2), follower.run_until_done()).await?;
+    mark!("follower.run_until_done() returned");
     let text = String::from_utf8_lossy(&data);
+    eprintln!(
+        "[PTY-TRACE +{:>6.2}s] follower data bytes={}",
+        t0.elapsed().as_secs_f64(),
+        text.len()
+    );
     assert!(!text.is_empty(), "pty follower received no data");
+    mark!("assertion passed; returning Ok");
     Ok(())
 }
 

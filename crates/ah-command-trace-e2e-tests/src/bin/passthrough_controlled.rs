@@ -18,16 +18,63 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
+fn trace(msg: &str) {
+    // Write to a fixed diagnostic file so the test can read it back even
+    // when stdio is wrapped in a ConPTY and the panic-on-stderr path is
+    // swallowed by Windows.
+    let path = std::env::temp_dir().join("passthrough_controlled.trace");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(
+            f,
+            "pid={} {} {}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            msg
+        );
+        let _ = f.flush();
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
-    let control_path =
-        std::env::var("CONTROL_SOCKET").expect("CONTROL_SOCKET must be set by the test harness");
+    trace("main: entered");
+    let control_path = match std::env::var("CONTROL_SOCKET") {
+        Ok(p) => {
+            trace(&format!("main: CONTROL_SOCKET={}", p));
+            p
+        }
+        Err(e) => {
+            trace(&format!("main: CONTROL_SOCKET missing: {}", e));
+            panic!("CONTROL_SOCKET must be set by the test harness: {}", e);
+        }
+    };
 
-    let mut listener = IpcListener::bind(std::path::Path::new(&control_path))?;
+    trace("main: about to bind IpcListener");
+    let mut listener = match IpcListener::bind(std::path::Path::new(&control_path)) {
+        Ok(l) => {
+            trace("main: IpcListener::bind OK");
+            l
+        }
+        Err(e) => {
+            trace(&format!("main: IpcListener::bind FAILED: {}", e));
+            return Err(e);
+        }
+    };
     loop {
+        trace("main: awaiting accept()");
         let mut ctrl = listener.accept().await?;
+        trace("main: accepted");
         let mut line = String::new();
         ctrl.read_to_string(&mut line).await?;
+        trace(&format!("main: got command batch: {:?}", line));
         for raw in line.split('\n') {
             if raw.is_empty() {
                 continue;
