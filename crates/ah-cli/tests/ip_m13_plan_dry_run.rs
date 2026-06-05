@@ -103,6 +103,77 @@ fn ip_m13_plan_dry_run_default_iteration_mode_is_auto() {
 }
 
 #[test]
+fn ip_m13_plan_dry_run_prints_substituted_prompt() {
+    // The dry-run path must print the substituted outer-agent prompt
+    // between BEGIN/END markers so the user can inspect exactly what
+    // the agent would receive on a live run.
+    let tmp = TempDir::new().expect("tempdir");
+    let directory = tmp.path().join("specs").join("Public");
+    std::fs::create_dir_all(&directory).expect("mkdir -p specs/Public");
+
+    let mut cmd = ah_bin();
+    cmd.args(["plan", "--iterations=3", "--dry-run", "--directory"]);
+    cmd.arg(&directory);
+    cmd.arg("--related-spec");
+    cmd.arg("specs/Public/Example-Spec.md");
+    cmd.arg(FIXTURE_GOAL);
+
+    let output = cmd.assert().success().get_output().stdout.clone();
+    let stdout = String::from_utf8_lossy(&output);
+
+    // The BEGIN/END markers wrap the substituted prompt.
+    assert!(
+        stdout.contains("--- BEGIN PROMPT ---") && stdout.contains("--- END PROMPT ---"),
+        "dry-run stdout should bracket the prompt with BEGIN/END markers, got:\n{}",
+        stdout,
+    );
+
+    // The prompt must contain the placeholders substituted by the
+    // resolver — the goal, the iteration value, the output path, and
+    // the related-spec list. The outer-agent template references each
+    // by name (GOAL, ITERATIONS, OUTPUT_PATH, RELATED_SPECS).
+    assert!(
+        stdout.contains(FIXTURE_GOAL),
+        "dry-run prompt should contain the goal text, got:\n{}",
+        stdout,
+    );
+    assert!(
+        stdout.contains("3"),
+        "dry-run prompt should contain the iterations value 3, got:\n{}",
+        stdout,
+    );
+    assert!(
+        stdout.contains(FIXTURE_EXPECTED_BASENAME),
+        "dry-run prompt should contain the inferred output path basename, got:\n{}",
+        stdout,
+    );
+    assert!(
+        stdout.contains("Example-Spec.md"),
+        "dry-run prompt should mention the --related-spec value, got:\n{}",
+        stdout,
+    );
+
+    // The unsubstituted placeholder pattern {{GOAL}} must NOT appear in
+    // the printed prompt — that would indicate the resolver missed a
+    // substitution.
+    assert!(
+        !stdout.contains("{{GOAL}}"),
+        "dry-run prompt must not contain unsubstituted {{{{GOAL}}}}, got:\n{}",
+        stdout,
+    );
+    assert!(
+        !stdout.contains("{{ITERATIONS}}"),
+        "dry-run prompt must not contain unsubstituted {{{{ITERATIONS}}}}, got:\n{}",
+        stdout,
+    );
+    assert!(
+        !stdout.contains("{{OUTPUT_PATH}}"),
+        "dry-run prompt must not contain unsubstituted {{{{OUTPUT_PATH}}}}, got:\n{}",
+        stdout,
+    );
+}
+
+#[test]
 fn ip_m13_plan_dry_run_iterations_one_parses_as_single() {
     // `--iterations=1` is the draft-only / single-pass mode.
     let tmp = TempDir::new().expect("tempdir");

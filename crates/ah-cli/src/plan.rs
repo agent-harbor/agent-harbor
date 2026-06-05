@@ -594,6 +594,53 @@ impl PlanArgs {
             let goal = description.clone().unwrap_or_default();
             let inferred = self.resolved_output_path(&goal)?;
             let mode = self.iteration_mode()?;
+
+            // Build the same PlanBlock the workflow resolver builds from a
+            // /plan directive so the printed prompt matches what the agent
+            // would actually receive on a live run. The CLI options map
+            // onto the resolver's `iterations`, `output`, `directory`, and
+            // `related-specs` keys; the goal becomes the block body.
+            use std::collections::BTreeMap;
+            let mut options: BTreeMap<String, String> = BTreeMap::new();
+            options.insert(
+                "iterations".to_string(),
+                self.iterations.clone().unwrap_or_else(|| "auto".to_string()),
+            );
+            options.insert("output".to_string(), inferred.display().to_string());
+            options.insert(
+                "directory".to_string(),
+                self.directory.display().to_string(),
+            );
+            if !self.related_spec.is_empty() {
+                let joined = self
+                    .related_spec
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                options.insert("related-specs".to_string(), joined);
+            }
+            let block = ah_workflows::plan_resolver::PlanBlock {
+                options,
+                goal: goal.clone(),
+            };
+
+            // Load the outer-agent template from ah-lib (the same source
+            // the workflow resolver would use on a live /plan invocation).
+            let template = ah_lib
+                .workflow("iterative-planning/outer-agent.md")
+                .context("Failed to load iterative-planning/outer-agent.md from ah-lib")?;
+
+            // Repo root for {{REPO_ROOT}} substitution. Best-effort: the
+            // current working directory matches what the live invocation
+            // would compute. If a future caller wants to override, this
+            // is the natural seam.
+            let repo_root = std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| ".".to_string());
+
+            let resolved = ah_workflows::plan_resolver::resolve_plan(&block, &template, &repo_root);
+
             let mut out = std::io::stdout().lock();
             use std::io::Write as _;
             writeln!(
@@ -611,6 +658,13 @@ impl PlanArgs {
             )?;
             writeln!(out, "  inferred output path: {}", inferred.display())?;
             writeln!(out, "  iteration mode: {:?}", mode)?;
+            writeln!(out)?;
+            writeln!(out, "--- BEGIN PROMPT ---")?;
+            out.write_all(resolved.prompt.as_bytes())?;
+            if !resolved.prompt.ends_with('\n') {
+                writeln!(out)?;
+            }
+            writeln!(out, "--- END PROMPT ---")?;
             info!("[dry-run] inferred output path: {}", inferred.display());
             info!("[dry-run] iteration mode: {:?}", mode);
             return Ok(());

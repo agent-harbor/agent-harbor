@@ -107,10 +107,7 @@ fn e2e_tui_plan_action_creates_task() {
     );
 
     // The standard task-creation shape: no special mode or bundle.
-    let executor = resolved_tui
-        .request_body
-        .get("taskExecutor")
-        .expect("taskExecutor present");
+    let executor = resolved_tui.request_body.get("taskExecutor").expect("taskExecutor present");
     assert!(
         executor.get("mode").is_none(),
         "taskExecutor.mode must not be set (the planning prompt is self-contained)"

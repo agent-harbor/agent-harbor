@@ -123,8 +123,7 @@ pub fn resolve_plan(
     outer_agent_template: &str,
     repo_root: &str,
 ) -> ResolvedPlan {
-    let iterations =
-        block.options.get("iterations").cloned().unwrap_or_else(|| "auto".to_string());
+    let iterations = block.options.get("iterations").cloned().unwrap_or_else(|| "auto".to_string());
     let output_path = block.options.get("output").cloned().unwrap_or_default();
     let related_specs: Vec<String> = block
         .options
@@ -350,10 +349,7 @@ mod tests {
         let block = capture_plan_block(input).expect("captures block");
         let resolved = resolve_plan(&block, MINIMAL_TEMPLATE, "/repo");
 
-        let executor = resolved
-            .request_body
-            .get("taskExecutor")
-            .expect("taskExecutor present");
+        let executor = resolved.request_body.get("taskExecutor").expect("taskExecutor present");
 
         assert!(
             executor.get("mode").is_none(),
