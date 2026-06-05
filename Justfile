@@ -5495,6 +5495,46 @@ set-image-version image version:
 create-image-tag image:
     ./scripts/create-image-tag.sh {{image}}
 
+# ── Operator-side escape hatch for base-image publish ─────────────────────
+#
+# The normal release path is the tag-push flow above (bump-image-* →
+# create-image-tag → push --tags), which fires the
+# .github/workflows/build-and-push-ah-base-images.yml workflow on
+# macos-ci-runner-002 via the agent-harbor-ci-token-provider App.
+#
+# The targets below are for the cases where the workflow can't or
+# shouldn't run — emergency overwrite of a clobbered tag, post-incident
+# republish, validation on a developer Mac, etc. Both share code with
+# the workflow via scripts/publish-base-image.sh +
+# scripts/mint-app-installation-token.sh (same scripts, same logic;
+# only the token-mint path differs — CI uses
+# actions/create-github-app-token@v2, the escape hatch reads the PEM
+# directly).
+#
+# Both targets take a PEM file as the last argument. The encrypted PEM
+# lives in agent-harbor/infra; decrypt it with
+# `(cd ../infra && just decrypt-secret machines/server/agent-harbor-prod-001/secrets/github-runners/agent-harbor-app-key.age) > /tmp/ah-pem && chmod 0600 /tmp/ah-pem`
+# (assuming a sibling checkout layout), then pass /tmp/ah-pem here.
+
+# Mint a 1-hour installation token from the App PEM and print to stdout.
+# Usage: just mint-app-installation-token /tmp/ah-pem
+mint-app-installation-token pem-file:
+    @./scripts/mint-app-installation-token.sh {{pem-file}}
+
+# Emergency: publish a locally-built Tart image to ghcr.io/agent-harbor/<image>.
+# Mints a fresh App token from the PEM, logs Tart in, pushes, logs out
+# (cleanup is in the script's EXIT trap).
+#
+# Usage:
+#   just publish-base-image ah-macos-tahoe ghcr.io/agent-harbor/macos-tahoe:emergency /tmp/ah-pem
+publish-base-image local-image remote-ref pem-file:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    token="$(./scripts/mint-app-installation-token.sh {{pem-file}})"
+    printf '%s' "$token" | \
+      ./scripts/publish-base-image.sh \
+        {{local-image}} {{remote-ref}} --token-stdin
+
 # Build all local documentation docsets
 build-local-docs *args:
     scripts/local-docs/build-all-docsets {{args}}

@@ -247,35 +247,38 @@ jobs:
             exit 1
           fi
 
+      # ── Checkout agent-harbor for the shared publish script ──────────
+      - name: Checkout agent-harbor (for scripts/publish-base-image.sh)
+        uses: actions/checkout@v5
+        with:
+          path: agent-harbor
+          sparse-checkout: |
+            scripts/publish-base-image.sh
+          sparse-checkout-cone-mode: false
+
       # ── Push to GHCR (optional; default: yes) ─────────────────────────
-      - name: Login to ghcr.io
+      # The publish step uses the shared scripts/publish-base-image.sh
+      # which is also called by `just publish-base-image` from the
+      # operator-side escape hatch. Logout is internal to the script's
+      # EXIT trap; no separate cleanup step needed.
+      - name: Publish to ghcr.io
         if: ${{ github.event_name == 'push' || inputs.push_to_ghcr }}
         env:
           INSTALLATION_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          # Token is passed via stdin so it never appears in argv or env
-          # in the process listing. `x-access-token` is the canonical
-          # username for GitHub App installation tokens.
-          printf '%s' "$INSTALLATION_TOKEN" | tart login ghcr.io \
-            --username x-access-token \
-            --password-stdin
-
-      - name: tart push
-        if: ${{ github.event_name == 'push' || inputs.push_to_ghcr }}
-        run: |
           set -euo pipefail
           TAG="${{ steps.tag.outputs.target }}"
-          tart push ah-${{ matrix.image }} ghcr.io/agent-harbor/${{ matrix.image }}:$TAG
-          # Also publish :latest so downstream consumers can pull without
-          # tracking the specific version. Only on tag-push events to
-          # avoid manual dispatches accidentally clobbering :latest.
+          PRIMARY="ghcr.io/agent-harbor/${{ matrix.image }}:$TAG"
+          # Publish :latest as well, but only on tag-push events — manual
+          # dispatches should never clobber the production :latest tag.
+          ALSO_TAG_ARGS=()
           if [[ "${{ github.event_name }}" == "push" ]]; then
-            tart push ah-${{ matrix.image }} ghcr.io/agent-harbor/${{ matrix.image }}:latest
+            ALSO_TAG_ARGS=(--also-tag "ghcr.io/agent-harbor/${{ matrix.image }}:latest")
           fi
-
-      - name: tart logout
-        if: ${{ always() && (github.event_name == 'push' || inputs.push_to_ghcr) }}
-        run: tart logout ghcr.io 2>/dev/null || true
+          printf '%s' "$INSTALLATION_TOKEN" | \
+            bash agent-harbor/scripts/publish-base-image.sh \
+              "ah-${{ matrix.image }}" "$PRIMARY" --token-stdin \
+              "${ALSO_TAG_ARGS[@]}"
 
       # ── Cleanup: drop the locally-built image so the runner's Tart
       # store doesn't fill up over many runs. The push has already
