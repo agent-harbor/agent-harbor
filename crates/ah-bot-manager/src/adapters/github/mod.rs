@@ -38,9 +38,26 @@
 //! `user_onboarding()` returns an `OnboardingStrategy::OAuthRedirect`
 //! with a stub URL.  The actual OAuth handler (and `Sign in with
 //! GitHub` flow) ships in M2.
+//!
+//! # M3: per-install concurrency + secondary rate-limit + GHES + pagination
+//!
+//! The [`concurrency`] module adds the per-installation concurrency
+//! limiter ([`GitHubInstallationLimiter`] / [`GitHubLimiterRegistry`])
+//! and the shared pause-state ([`GitHubPauseState`]) used by the
+//! secondary rate-limit handling path.  [`client::RealGitHubApiClient`]
+//! carries both via `Arc`-cloned fields; each adapter call acquires
+//! one permit + lets [`client::RealGitHubApiClient::handle_response_for`]
+//! inspect rate-limit headers on the response.  GHES support lives in
+//! [`client::RealGitHubApiClient::endpoint_for`], which prefers the
+//! install's `extra["platform_base_url"]` over the client's default
+//! when present.  Long-thread pagination lives in
+//! [`client::RealGitHubApiClient::fetch_thread_paginated_with_budget`],
+//! which walks the GraphQL `endCursor` until either `hasNextPage` is
+//! `false` or a safety cap of `5 * budget` is reached.
 
 pub mod auth;
 pub mod client;
+pub mod concurrency;
 pub mod events;
 pub mod graphql;
 pub mod signature;
@@ -57,6 +74,10 @@ pub use client::{
     GitHubComment, GitHubError, GitHubInstallationMetadata, GitHubInstallationRepo, GitHubIssue,
     GitHubUser, MockGitHubApiClient, PostDiscussionCommentCall, PostIssueCommentCall,
     PostPrReviewCommentCall, RealGitHubApiClient,
+};
+pub use concurrency::{
+    DEFAULT_PER_INSTALL_CONCURRENCY, GitHubInstallationLimiter, GitHubLimiterRegistry,
+    GitHubPauseState, LONG_QUEUE_WARN_THRESHOLD, QueuedDelivery, parse_pause_from_headers,
 };
 pub use events::{
     GitHubInstallRepoRef, GitHubThreadKind, ParsedGitHubEvent, ParsedGitHubManagementEvent,

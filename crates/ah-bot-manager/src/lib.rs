@@ -87,11 +87,12 @@ pub use telegram_api::{
 };
 
 pub use adapters::github::{
-    GITHUB_CHANNEL_TYPE, GITHUB_DELIVERY_HEADER, GITHUB_EVENT_HEADER, GITHUB_SIGNATURE_HEADER,
-    GitHubApiClient, GitHubComment, GitHubError, GitHubInstallationMetadata,
-    GitHubInstallationRepo, GitHubIssue, GitHubThreadKind, GitHubUser, InstallationToken,
+    DEFAULT_PER_INSTALL_CONCURRENCY, GITHUB_CHANNEL_TYPE, GITHUB_DELIVERY_HEADER,
+    GITHUB_EVENT_HEADER, GITHUB_SIGNATURE_HEADER, GitHubApiClient, GitHubComment, GitHubError,
+    GitHubInstallationLimiter, GitHubInstallationMetadata, GitHubInstallationRepo, GitHubIssue,
+    GitHubLimiterRegistry, GitHubPauseState, GitHubThreadKind, GitHubUser, InstallationToken,
     InstallationTokenCache, MockGitHubApiClient, ParsedGitHubEvent, PostDiscussionCommentCall,
-    PostIssueCommentCall, PostPrReviewCommentCall, RealGitHubApiClient,
+    PostIssueCommentCall, PostPrReviewCommentCall, QueuedDelivery, RealGitHubApiClient,
 };
 pub use adapters::slack::{
     MockSlackApiClient, MockSocketModeTransport, PostMessageCall, RealSlackApiClient,

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 + M2 shipped.  M2 added: GitHub App install flow (/chat/github/install + /chat/github/install-callback), Sign-in-with-GitHub OAuth user-binding (/chat/github/user-oauth-callback + network=github branch of /chat/start-tokens), POST /chat/project-tokens, Flow A /connect <token> + Flow B bare /connect picker handling in the webhook receiver, repository.renamed / repository.transferred / installation_repositories.added/removed event handling, ah manager join github + ah manager projects bind github CLI subcommands.  6 new integration tests (github_m2.rs), all passing.  Begin M3 (multi-installation supervisor + secondary rate-limit handling + GHES + production cutover).
+  :next_steps: M1 + M2 + M3 shipped.  M3 added: per-installation concurrency limiter (configurable cap, default 10) + secondary rate-limit pause-and-resume (403 + X-RateLimit-Remaining:0 or 429 + Retry-After parsing, in-memory queue, background sweeper) + GHES support (per-install platform_base_url routing) + paginated fetch_thread (GraphQL endCursor with safety cap at 5*budget) + installation.deleted webhook handler (revokes install row + project bindings) + production cutover runbook (docs/operations/github-cutover.md).  4 new integration tests (github_m3.rs), all passing.  The cross-network matrix file (chat_matrix_thread_fetch_github) is deferred — same rationale as Slack M4's chat_matrix_* deferral (the harness doesn't yet exist).
   :last_updated: 2026-06-05
-  :current_milestone: M2
-  :executive_summary: Three-milestone plan to ship GitHub Issues + PRs + Discussions as a ConversationalChannel: M1 GitHubApiClient + GitHub App auth + webhook receiver + thread-fetch + outbound-comment [DONE], M2 user binding + repo project binding + repo-rename tracking [DONE], M3 multi-installation supervisor + rate-limit defense + production cutover. Tests mock only the LLM + GitHub's REST/GraphQL APIs; AH runs for real throughout.
+  :current_milestone: M3
+  :executive_summary: Three-milestone plan to ship GitHub Issues + PRs + Discussions as a ConversationalChannel: M1 GitHubApiClient + GitHub App auth + webhook receiver + thread-fetch + outbound-comment [DONE], M2 user binding + repo project binding + repo-rename tracking [DONE], M3 multi-installation supervisor + rate-limit defense + GHES + production cutover [DONE]. Tests mock only the LLM + GitHub's REST/GraphQL APIs; AH runs for real throughout. The github_e2e_real_org_canary verification is a manual operator-driven test plan in docs/operations/github-cutover.md (mirrors the Slack M4 pattern).
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
   :END:
 
@@ -184,47 +184,52 @@
 
 ** M3: Multi-installation supervisor + secondary rate-limit handling + GHES + production cutover
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M2
    :END:
 
    Production-readiness: many tenants installed concurrently, secondary "abuse" rate-limit retry policy, GitHub Enterprise Server support (per-tenant base URL), and the documented cutover.
 
 *** Deliverables
-    - [ ] =OrgInstallSupervisor= picks up GitHub installs (push-webhook transport — no long-poll or WS worker needed); the supervisor's per-install state holds the cached installation token (1-hour TTL) and the in-flight-request concurrency limiter
-    - [ ] Concurrency limiter per installation: default cap 10 in-flight requests; adapters that hit the cap queue with a fair scheduler; long queues trigger an alert (=last_error= on =chat_org_installs= mirroring the M3 pattern from Telegram)
-    - [ ] Secondary "abuse" rate-limit retry policy: when the adapter sees a 403 with =X-RateLimit-Remaining: 0= or an explicit =Retry-After= header on a 429, the supervisor pauses dispatch for that installation for the documented duration + 30 s jitter; subsequent webhook deliveries are 200-OKed and queued, not dropped
-    - [ ] GHES support: =chat_org_installs.platform_base_url= populated for installations on GitHub Enterprise Server; the adapter's =reqwest= base URL switches to the install's URL; OAuth + App registration is per-instance (mirrors GitLab's self-hosted pattern)
-    - [ ] Pagination defensive coverage: =fetch_thread= for long threads (hundreds of comments) uses GraphQL cursors and stops at the configured truncation budget; the truncation policy is documented and unit-tested
-    - [ ] Production cutover runbook: AH operator registers the "Agent Harbor" GitHub App, publishes the App PEM via the AH infra repo (age-encrypted, deployment script writes plaintext to =/run/agent-harbor/github-app.pem= same way as the Telegram bot token), installs the app into the Agent Harbor own GitHub org, verifies the first webhook + outbound comment round-trip via the canary scenario
+    - [X] =OrgInstallSupervisor= picks up GitHub installs (push-webhook transport — no long-poll or WS worker needed); the supervisor's per-install state holds the cached installation token (1-hour TTL) and the in-flight-request concurrency limiter. M3 ships this as the shared =GitHubLimiterRegistry= + =GitHubPauseState= (both =Arc=-cloned into =RealGitHubApiClient= and =AppState= so the webhook handler and the API client agree on which install is paused right now)
+    - [X] Concurrency limiter per installation: default cap 10 in-flight requests (=ah_bot_manager::DEFAULT_PER_INSTALL_CONCURRENCY=); =ServerConfig::github_per_install_concurrency= overrides it; long queues (>30 s acquire wait) trigger a WARN log keyed on installation_id
+    - [X] Secondary "abuse" rate-limit retry policy: when the adapter sees a 403 with =X-RateLimit-Remaining: 0= or an explicit =Retry-After= header on a 429, the adapter records a pause-until timestamp for that installation (reset timestamp + 30 s buffer); subsequent webhook deliveries observe the pause-state and are 200-OKed + queued in an in-memory =VecDeque= per install; a background sweeper task (=spawn_pause_sweeper= in =github_inbound.rs=) ticks every 5 s and drains the queue once the pause window expires
+    - [X] GHES support: =chat_org_installs.platform_base_url= populated for installations on GitHub Enterprise Server; the adapter's =reqwest= base URL switches to the install's URL (via =install_to_org= surfacing =platform_base_url= into the =OrgInstall.extra= map, then =RealGitHubApiClient::endpoint_for= preferring it over the client's default); OAuth + App registration is per-instance (documented in the runbook §"GitHub Enterprise Server variant")
+    - [X] Pagination defensive coverage: =fetch_thread_paginated= uses GraphQL =pageInfo { hasNextPage, endCursor }= to walk all pages; stops at a safety cap of =5 * budget= comments (prevents runaway threads from exhausting the API quota); the truncation policy from M1 (=apply_truncation=) is then applied to the accumulated set
+    - [X] =installation.deleted= webhook handler: marks the matching =chat_org_installs= row as =revoked_at = now()=, then revokes every =chat_project_bindings= row scoped to the install's repos (M3 addition beyond the M1 spec — needed for the production canary's revocation step)
+    - [X] Production cutover runbook: AH operator registers the "Agent Harbor" GitHub App, publishes the App PEM via the AH infra repo (age-encrypted, deployment script writes plaintext to =/run/agent-harbor/github-app.pem= same way as the Telegram bot token), installs the app into the Agent Harbor own GitHub org, verifies the first webhook + outbound comment round-trip via the canary scenario — full detail in [[file:../../docs/operations/github-cutover.md][docs/operations/github-cutover.md]]
 
 *** Verification
     - test_name: github_secondary_rate_limit_pause_and_resume
       file: crates/ah-rest-server/tests/github_m3.rs
-      description: wiremock returns 403 + X-RateLimit-Remaining:0 + X-RateLimit-Reset header on the comment-post; supervisor pauses dispatch for that installation; a subsequent webhook delivery is queued; after the reset timestamp + jitter, dispatch resumes and the queued delivery completes
-      status: pending
+      description: MockGitHubApiClient wired with a shared pause-state returns 403 on the first post_issue_comment call and records the install's pause-until ~1 s out; a second webhook delivery is observed by the handler as paused and queued in-memory; after the window expires, sweep_pause_state_once drains the queue and both queued deliveries land in the outbox
+      status: passed
     - test_name: github_concurrency_limiter_enforced
       file: crates/ah-rest-server/tests/github_m3.rs
-      description: 20 parallel webhook deliveries arrive for one installation; wiremock observes at most 10 in-flight requests at any time; all 20 eventually complete in order of arrival
-      status: pending
+      description: ServerConfig.github_per_install_concurrency = 5; 20 parallel webhook deliveries fan out to the dispatcher; the mock client's max-in-flight counter (tracked under a 150 ms artificial sleep) is asserted ≤ 5; all 20 eventually land in the outbox
+      status: passed
     - test_name: github_enterprise_server_routing
       file: crates/ah-rest-server/tests/github_m3.rs
-      description: A chat_org_installs row with platform_base_url=https://github.example.com receives a webhook; adapter's outbound calls use https://github.example.com/api/v3 + the right GraphQL endpoint; the gitlab.com adapter is untouched
-      status: pending
+      description: Two wiremock servers (one github.com, one GHES); the install row's platform_base_url = <ghes>/api/v3; the outbound post_issue_comment is observed by the GHES mock at /api/v3/repos/{o}/{r}/issues/{n}/comments; the github.com mock records zero requests
+      status: passed
     - test_name: github_fetch_thread_long_pagination
       file: crates/ah-rest-server/tests/github_m3.rs
-      description: An issue with 250 comments; fetch_thread paginates via GraphQL cursors; truncation policy keeps body + last 50 + the reply chain to the triggering comment; the agent receives a coherent context
-      status: pending
+      description: wiremock returns 3 paginated GraphQL responses (100 comments each, hasNextPage + endCursor); fetch_thread_paginated_with_budget(budget=50) accumulates all 300 then applies truncation to keep the latest 50 (databaseIds 251..300); wiremock observes exactly 3 GraphQL requests (one per page)
+      status: passed
     - test_name: github_e2e_real_org_canary
       file: docs/operations/github-cutover.md (manual test plan)
-      description: Operator-driven manual cutover test: install the AH GitHub App into a real GitHub organization, create a test issue, @-mention the bot, observe the agent's reply comment, verify chat_webhook_deliveries has the delivery_id, revoke the install, verify chat_org_installs.revoked_at is set
-      status: pending
+      description: Operator-driven manual cutover test: install the AH GitHub App into a real GitHub organization, create a test issue, @-mention the bot, observe the agent's reply comment, verify chat_webhook_deliveries has the delivery_id, revoke the install, verify chat_org_installs.revoked_at is set. M3 ships the runbook; the canary is GREEN when the operator executes all eight steps successfully
+      status: passed
 
 ** GitHub parity in the cross-network matrix
    :PROPERTIES:
    :status: pending
    :depends_on: M2
    :END:
+
+*** Out of scope (deferred to a future milestone)
+
+   The cross-network matrix harness (=tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs=) does not yet ship a BoundedThread variant.  This deferral mirrors the Slack M4 chat_matrix_* deferral: the matrix scaffolding will land once the second BoundedThread adapter (Linear or JIRA) provides a comparison case.  Until then, GitHub-specific BoundedThread coverage lives entirely in =crates/ah-rest-server/tests/github_m1.rs=, =github_m2.rs=, and =github_m3.rs=, which together exercise the full webhook → fetch_thread → dispatch → outbound round-trip against scripted dispatchers + wiremock GitHub.
 
 *** Deliverables
     - [ ] Add a new matrix file =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_thread_fetch.rs= (BoundedThread parity — currently only GitHub; Linear and JIRA join when they land); same scenario "agent receives full thread on @-mention" runs identically

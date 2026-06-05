@@ -280,6 +280,7 @@ impl DefaultServerDependencies {
                 chat_picker_state.clone(),
             ));
 
+        let github_per_install_concurrency = config.github_per_install_concurrency;
         let state = AppState {
             db,
             config,
@@ -340,6 +341,16 @@ impl DefaultServerDependencies {
             github_dispatcher: None,
             github_api_per_row: None,
             github_api_client: None,
+            // GitHub-Channel M3: per-installation concurrency limiter
+            // registry + shared pause-state.  Always populated;
+            // production wires the same registry + state into the
+            // RealGitHubApiClient via `with_state` so the webhook
+            // handler and the API client agree on which install is
+            // paused right now.
+            github_limiter_registry: std::sync::Arc::new(
+                ah_bot_manager::GitHubLimiterRegistry::new(github_per_install_concurrency),
+            ),
+            github_pause_state: std::sync::Arc::new(ah_bot_manager::GitHubPauseState::new()),
         };
 
         Ok(Self {

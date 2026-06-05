@@ -285,6 +285,19 @@ pub enum ParsedGitHubManagementEvent {
         /// Repos removed in this event.
         repositories_removed: Vec<GitHubInstallRepoRef>,
     },
+    /// GitHub-Channel M3: `installation.deleted` — the installer
+    /// revoked the App.  The supervisor marks the matching
+    /// `chat_org_installs` row as `revoked_at = now()` and revokes
+    /// every `chat_project_bindings` row scoped to that install's
+    /// repos.
+    InstallationDeleted {
+        /// Installation id.
+        installation_id: u64,
+        /// Repos last known to be accessible to this install (carried
+        /// on the delete envelope so the dispatcher can revoke
+        /// bindings without re-querying).
+        repositories: Vec<GitHubInstallRepoRef>,
+    },
 }
 
 /// GitHub-Channel M2: lightweight reference to a repo carried inside
@@ -312,8 +325,22 @@ pub fn parse_management_event(
         ("repository", "renamed") | ("repository", "transferred") => parse_repo_renamed(raw),
         ("installation_repositories", "added") => parse_install_repos_added(raw),
         ("installation_repositories", "removed") => parse_install_repos_removed(raw),
+        ("installation", "deleted") => parse_installation_deleted(raw),
         _ => None,
     }
+}
+
+fn parse_installation_deleted(raw: &serde_json::Value) -> Option<ParsedGitHubManagementEvent> {
+    let installation_id = raw.pointer("/installation/id").and_then(serde_json::Value::as_u64)?;
+    let repos = raw
+        .get("repositories")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Some(ParsedGitHubManagementEvent::InstallationDeleted {
+        installation_id,
+        repositories: repos.iter().map(parse_repo_ref).collect(),
+    })
 }
 
 fn parse_repo_renamed(raw: &serde_json::Value) -> Option<ParsedGitHubManagementEvent> {

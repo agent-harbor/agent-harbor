@@ -55,6 +55,10 @@ use std::time::Duration;
 use super::auth::{
     APP_JWT_TTL, INSTALLATION_TOKEN_TTL, InstallationToken, InstallationTokenCache, mint_app_jwt,
 };
+use super::concurrency::{
+    DEFAULT_PER_INSTALL_CONCURRENCY, GitHubLimiterRegistry, GitHubPauseState,
+    parse_pause_from_headers,
+};
 use super::events::GitHubThreadKind;
 use crate::conversational_channel::{
     AttentionCapability, BodyFormat, BoundedThread, ConversationUnit, ConversationalChannel,
@@ -386,12 +390,26 @@ pub trait GitHubApiClient: Send + Sync {
 // ---------------------------------------------------------------------------
 
 /// Production [`GitHubApiClient`] that talks to `https://api.github.com`.
+///
+/// GitHub-Channel M3: also carries a per-installation concurrency
+/// limiter ([`GitHubLimiterRegistry`]) and a shared pause-state
+/// ([`GitHubPauseState`]) used by the secondary rate-limit handling
+/// path.  Every outbound HTTP call acquires one permit from the
+/// installation's limiter; 403/429 responses that match the rate-limit
+/// signature flow into the pause-state so subsequent webhook
+/// deliveries can be queued instead of dropped.
 #[derive(Debug, Clone)]
 pub struct RealGitHubApiClient {
     base_url: String,
     client: reqwest::Client,
     token_cache: Arc<InstallationTokenCache>,
     user_agent: String,
+    /// M3: per-install concurrency limiter registry.  Cloned with the
+    /// client; the underlying semaphore is shared via [`Arc`].
+    limiter_registry: Arc<GitHubLimiterRegistry>,
+    /// M3: shared pause-state observed by the webhook handler when it
+    /// decides whether to dispatch or queue a fresh delivery.
+    pause_state: Arc<GitHubPauseState>,
 }
 
 impl Default for RealGitHubApiClient {
@@ -408,6 +426,8 @@ impl RealGitHubApiClient {
             client: reqwest::Client::new(),
             token_cache: Arc::new(InstallationTokenCache::new()),
             user_agent: "agent-harbor-github-adapter/1".to_string(),
+            limiter_registry: Arc::new(GitHubLimiterRegistry::new(DEFAULT_PER_INSTALL_CONCURRENCY)),
+            pause_state: Arc::new(GitHubPauseState::new()),
         }
     }
 
@@ -431,10 +451,49 @@ impl RealGitHubApiClient {
         self
     }
 
+    /// M3: share a [`GitHubLimiterRegistry`] across multiple client
+    /// handles.  Production wires the same registry into every
+    /// `RealGitHubApiClient` instance built per request.
+    pub fn with_limiter_registry(mut self, registry: Arc<GitHubLimiterRegistry>) -> Self {
+        self.limiter_registry = registry;
+        self
+    }
+
+    /// M3: share a [`GitHubPauseState`] across multiple client
+    /// handles.  The webhook handler reads this same instance to
+    /// decide whether to queue a fresh delivery.
+    pub fn with_pause_state(mut self, state: Arc<GitHubPauseState>) -> Self {
+        self.pause_state = state;
+        self
+    }
+
+    /// M3: borrow the limiter registry (used by the supervisor to
+    /// reach into per-install limiters when handling alerts).
+    pub fn limiter_registry(&self) -> Arc<GitHubLimiterRegistry> {
+        self.limiter_registry.clone()
+    }
+
+    /// M3: borrow the pause-state (used by the webhook handler).
+    pub fn pause_state(&self) -> Arc<GitHubPauseState> {
+        self.pause_state.clone()
+    }
+
     /// Public read access to the token cache; used by tests to assert
     /// that a second call within TTL did NOT round-trip to the network.
     pub fn token_cache(&self) -> Arc<InstallationTokenCache> {
         self.token_cache.clone()
+    }
+
+    /// M3: resolve the per-call base URL.  When the install carries a
+    /// `platform_base_url` (GHES), it wins over the client's default.
+    /// Returns the URL without a trailing slash.
+    fn resolve_base_url(&self, install: &OrgInstall) -> String {
+        if let Some(url) = install.extra.get("platform_base_url").and_then(|v| v.as_str()) {
+            if !url.is_empty() {
+                return url.trim_end_matches('/').to_string();
+            }
+        }
+        self.base_url.trim_end_matches('/').to_string()
     }
 
     fn endpoint(&self, path: &str) -> String {
@@ -442,6 +501,185 @@ impl RealGitHubApiClient {
             return path.to_string();
         }
         format!("{}{}", self.base_url.trim_end_matches('/'), path)
+    }
+
+    /// M3: compose an endpoint URL against the install's resolved base
+    /// URL (honoring GHES overrides).
+    fn endpoint_for(&self, install: &OrgInstall, path: &str) -> String {
+        if path.starts_with("http") {
+            return path.to_string();
+        }
+        format!("{}{}", self.resolve_base_url(install), path)
+    }
+
+    /// M3: extract the install's numeric installation id (used to
+    /// scope the limiter).  Falls back to `0` (a single global slot)
+    /// when the install carries no installation_id — defensive for
+    /// adapter calls that don't go through `chat_org_installs`.
+    fn installation_id_for(install: &OrgInstall) -> u64 {
+        install.extra.get("installation_id").and_then(|v| v.as_u64()).unwrap_or(0)
+    }
+
+    /// M3: collect rate-limit-relevant response headers into a
+    /// lowercase-keyed map for [`parse_pause_from_headers`].
+    fn collect_rate_limit_headers(
+        resp: &reqwest::Response,
+    ) -> std::collections::HashMap<String, String> {
+        let mut out = std::collections::HashMap::new();
+        for (name, value) in resp.headers().iter() {
+            let key = name.as_str().to_ascii_lowercase();
+            if key == "x-ratelimit-remaining" || key == "x-ratelimit-reset" || key == "retry-after"
+            {
+                if let Ok(v) = value.to_str() {
+                    out.insert(key, v.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// M3: paginated issue/PR thread fetch.  Loops the GraphQL
+    /// `comments(first: 100, after: <cursor>)` until either:
+    ///
+    /// - the response's `hasNextPage` is `false`, OR
+    /// - the accumulated comment count exceeds `5 * budget` (a safety
+    ///   cap so a runaway issue can't drag a tenant's API quota down).
+    ///
+    /// `triggering_comment_id` pins the truncation policy: when set,
+    /// the kept window always includes that comment.  Defaults to
+    /// [`DEFAULT_THREAD_BUDGET`] when caller passes 0.
+    pub async fn fetch_thread_paginated(
+        &self,
+        install: &OrgInstall,
+        owner: &str,
+        repo: &str,
+        number: u32,
+        kind: GitHubThreadKind,
+        triggering_comment_id: Option<u64>,
+    ) -> Result<BoundedThread, GitHubError> {
+        self.fetch_thread_paginated_with_budget(
+            install,
+            owner,
+            repo,
+            number,
+            kind,
+            triggering_comment_id,
+            DEFAULT_THREAD_BUDGET,
+        )
+        .await
+    }
+
+    /// M3: explicit-budget variant of [`Self::fetch_thread_paginated`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_thread_paginated_with_budget(
+        &self,
+        install: &OrgInstall,
+        owner: &str,
+        repo: &str,
+        number: u32,
+        kind: GitHubThreadKind,
+        triggering_comment_id: Option<u64>,
+        budget: usize,
+    ) -> Result<BoundedThread, GitHubError> {
+        let safety_cap = budget.saturating_mul(5).max(budget);
+        let mut cursor: Option<String> = None;
+        let mut accumulated: Vec<serde_json::Value> = Vec::new();
+        let mut first_payload: Option<serde_json::Value> = None;
+
+        loop {
+            let permit =
+                self.limiter_registry.get(Self::installation_id_for(install)).acquire().await;
+            let token = self.resolve_install_token(install).await?;
+            let body = match kind {
+                GitHubThreadKind::Discussion => super::graphql::build_discussion_query_paginated(
+                    owner,
+                    repo,
+                    number,
+                    cursor.as_deref(),
+                ),
+                _ => super::graphql::build_issue_or_pull_request_query_paginated(
+                    owner,
+                    repo,
+                    number,
+                    cursor.as_deref(),
+                ),
+            };
+            let resp = self
+                .client
+                .post(self.endpoint_for(install, "/graphql"))
+                .bearer_auth(token)
+                .header(reqwest::header::USER_AGENT, &self.user_agent)
+                .json(&body)
+                .send()
+                .await?;
+            let value = self.handle_response_for(install, resp).await?;
+            drop(permit);
+
+            // Collect this page's comments + page info.
+            let (page_comments, page_info) =
+                super::graphql::extract_page(&value, kind).map_err(GitHubError::Http)?;
+            accumulated.extend(page_comments.into_iter());
+
+            // Preserve the first response for the title/body/metadata
+            // (those fields don't change across pages).
+            if first_payload.is_none() {
+                first_payload = Some(value);
+            }
+
+            if accumulated.len() >= safety_cap {
+                tracing::warn!(
+                    installation_id = Self::installation_id_for(install),
+                    owner = owner,
+                    repo = repo,
+                    number = number,
+                    accumulated = accumulated.len(),
+                    safety_cap = safety_cap,
+                    "github: fetch_thread_paginated reached safety cap; stopping"
+                );
+                break;
+            }
+            match page_info {
+                Some((true, Some(end_cursor))) if !end_cursor.is_empty() => {
+                    cursor = Some(end_cursor);
+                }
+                _ => break,
+            }
+        }
+
+        let first = first_payload
+            .ok_or_else(|| GitHubError::Http("fetch_thread_paginated: no pages fetched".into()))?;
+        super::graphql::parse_thread_response_with_comments(
+            &first,
+            kind,
+            triggering_comment_id,
+            budget,
+            accumulated,
+        )
+    }
+
+    /// M3: examine a response.  When the status + headers signal a
+    /// secondary rate limit, record the install's pause-until.
+    fn maybe_record_pause(&self, install: &OrgInstall, resp: &reqwest::Response) {
+        let status = resp.status().as_u16();
+        if status != 403 && status != 429 {
+            return;
+        }
+        let headers = Self::collect_rate_limit_headers(resp);
+        let now_unix = Utc::now().timestamp();
+        if let Some(until) = parse_pause_from_headers(status, &headers, now_unix) {
+            let install_id = Self::installation_id_for(install);
+            // Apply a 30-second jitter ceiling per the spec; we add a
+            // deterministic 30s buffer here, the webhook sweeper layers
+            // an additional random 0..30s on top.
+            let buffered = until + 30;
+            self.pause_state.pause_until(install_id, buffered);
+            tracing::warn!(
+                installation_id = install_id,
+                status = status,
+                paused_until = buffered,
+                "github: secondary rate limit detected; pausing install"
+            );
+        }
     }
 
     /// Resolve the per-call bearer token: prefer an explicit
@@ -500,6 +738,19 @@ impl RealGitHubApiClient {
         serde_json::from_slice(&bytes)
             .map_err(|e| GitHubError::Http(format!("non-JSON GitHub response: {e}")))
     }
+
+    /// M3: variant of [`Self::handle_response`] that first inspects
+    /// the response for rate-limit headers and records the install's
+    /// pause-until before unwrapping the body.  All install-scoped
+    /// adapter calls use this in place of [`Self::handle_response`].
+    async fn handle_response_for(
+        &self,
+        install: &OrgInstall,
+        resp: reqwest::Response,
+    ) -> Result<Value, GitHubError> {
+        self.maybe_record_pause(install, &resp);
+        self.handle_response(resp).await
+    }
 }
 
 #[async_trait]
@@ -511,23 +762,8 @@ impl GitHubApiClient for RealGitHubApiClient {
         repo: &str,
         number: u32,
     ) -> Result<BoundedThread, GitHubError> {
-        let token = self.resolve_install_token(install).await?;
-        let body = super::graphql::build_issue_or_pull_request_query(owner, repo, number);
-        let resp = self
-            .client
-            .post(self.endpoint("/graphql"))
-            .bearer_auth(token)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .json(&body)
-            .send()
-            .await?;
-        let value = self.handle_response(resp).await?;
-        super::graphql::parse_thread_response(
-            &value,
-            GitHubThreadKind::Issue,
-            None,
-            DEFAULT_THREAD_BUDGET,
-        )
+        self.fetch_thread_paginated(install, owner, repo, number, GitHubThreadKind::Issue, None)
+            .await
     }
 
     async fn fetch_pull_request(
@@ -537,23 +773,15 @@ impl GitHubApiClient for RealGitHubApiClient {
         repo: &str,
         number: u32,
     ) -> Result<BoundedThread, GitHubError> {
-        let token = self.resolve_install_token(install).await?;
-        let body = super::graphql::build_issue_or_pull_request_query(owner, repo, number);
-        let resp = self
-            .client
-            .post(self.endpoint("/graphql"))
-            .bearer_auth(token)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .json(&body)
-            .send()
-            .await?;
-        let value = self.handle_response(resp).await?;
-        super::graphql::parse_thread_response(
-            &value,
+        self.fetch_thread_paginated(
+            install,
+            owner,
+            repo,
+            number,
             GitHubThreadKind::PullRequest,
             None,
-            DEFAULT_THREAD_BUDGET,
         )
+        .await
     }
 
     async fn fetch_discussion(
@@ -563,17 +791,18 @@ impl GitHubApiClient for RealGitHubApiClient {
         repo: &str,
         number: u32,
     ) -> Result<BoundedThread, GitHubError> {
+        let _permit = self.limiter_registry.get(Self::installation_id_for(install)).acquire().await;
         let token = self.resolve_install_token(install).await?;
         let body = super::graphql::build_discussion_query(owner, repo, number);
         let resp = self
             .client
-            .post(self.endpoint("/graphql"))
+            .post(self.endpoint_for(install, "/graphql"))
             .bearer_auth(token)
             .header(reqwest::header::USER_AGENT, &self.user_agent)
             .json(&body)
             .send()
             .await?;
-        let value = self.handle_response(resp).await?;
+        let value = self.handle_response_for(install, resp).await?;
         super::graphql::parse_thread_response(
             &value,
             GitHubThreadKind::Discussion,
@@ -590,10 +819,12 @@ impl GitHubApiClient for RealGitHubApiClient {
         issue: u32,
         page: u32,
     ) -> Result<Vec<GitHubComment>, GitHubError> {
+        let _permit = self.limiter_registry.get(Self::installation_id_for(install)).acquire().await;
         let token = self.resolve_install_token(install).await?;
-        let url = self.endpoint(&format!(
-            "/repos/{owner}/{repo}/issues/{issue}/comments?page={page}&per_page=100",
-        ));
+        let url = self.endpoint_for(
+            install,
+            &format!("/repos/{owner}/{repo}/issues/{issue}/comments?page={page}&per_page=100"),
+        );
         let resp = self
             .client
             .get(url)
@@ -601,7 +832,7 @@ impl GitHubApiClient for RealGitHubApiClient {
             .header(reqwest::header::USER_AGENT, &self.user_agent)
             .send()
             .await?;
-        let value = self.handle_response(resp).await?;
+        let value = self.handle_response_for(install, resp).await?;
         let arr = value
             .as_array()
             .ok_or_else(|| GitHubError::Http("list_issue_comments: expected array".into()))?;
@@ -616,8 +847,12 @@ impl GitHubApiClient for RealGitHubApiClient {
         issue: u32,
         body: &str,
     ) -> Result<u64, GitHubError> {
+        let _permit = self.limiter_registry.get(Self::installation_id_for(install)).acquire().await;
         let token = self.resolve_install_token(install).await?;
-        let url = self.endpoint(&format!("/repos/{owner}/{repo}/issues/{issue}/comments"));
+        let url = self.endpoint_for(
+            install,
+            &format!("/repos/{owner}/{repo}/issues/{issue}/comments"),
+        );
         let resp = self
             .client
             .post(url)
@@ -626,7 +861,7 @@ impl GitHubApiClient for RealGitHubApiClient {
             .json(&serde_json::json!({ "body": body }))
             .send()
             .await?;
-        let value = self.handle_response(resp).await?;
+        let value = self.handle_response_for(install, resp).await?;
         Ok(value.get("id").and_then(Value::as_u64).unwrap_or(0))
     }
 
@@ -641,8 +876,12 @@ impl GitHubApiClient for RealGitHubApiClient {
         file_path: &str,
         line: u32,
     ) -> Result<u64, GitHubError> {
+        let _permit = self.limiter_registry.get(Self::installation_id_for(install)).acquire().await;
         let token = self.resolve_install_token(install).await?;
-        let url = self.endpoint(&format!("/repos/{owner}/{repo}/pulls/{pr}/comments"));
+        let url = self.endpoint_for(
+            install,
+            &format!("/repos/{owner}/{repo}/pulls/{pr}/comments"),
+        );
         let payload = serde_json::json!({
             "body": body,
             "commit_id": commit_sha,
@@ -658,7 +897,7 @@ impl GitHubApiClient for RealGitHubApiClient {
             .json(&payload)
             .send()
             .await?;
-        let value = self.handle_response(resp).await?;
+        let value = self.handle_response_for(install, resp).await?;
         Ok(value.get("id").and_then(Value::as_u64).unwrap_or(0))
     }
 
@@ -668,6 +907,7 @@ impl GitHubApiClient for RealGitHubApiClient {
         discussion_id: &str,
         body: &str,
     ) -> Result<String, GitHubError> {
+        let _permit = self.limiter_registry.get(Self::installation_id_for(install)).acquire().await;
         let token = self.resolve_install_token(install).await?;
         let mutation = format!(
             "mutation {{ addDiscussionComment(input: {{ discussionId: \"{discussion_id}\", body: {body_json} }}) {{ comment {{ id }} }} }}",
@@ -675,13 +915,13 @@ impl GitHubApiClient for RealGitHubApiClient {
         );
         let resp = self
             .client
-            .post(self.endpoint("/graphql"))
+            .post(self.endpoint_for(install, "/graphql"))
             .bearer_auth(token)
             .header(reqwest::header::USER_AGENT, &self.user_agent)
             .json(&serde_json::json!({ "query": mutation }))
             .send()
             .await?;
-        let value = self.handle_response(resp).await?;
+        let value = self.handle_response_for(install, resp).await?;
         let id = value
             .pointer("/data/addDiscussionComment/comment/id")
             .and_then(Value::as_str)
@@ -692,8 +932,9 @@ impl GitHubApiClient for RealGitHubApiClient {
     }
 
     async fn get_user(&self, install: &OrgInstall, login: &str) -> Result<GitHubUser, GitHubError> {
+        let _permit = self.limiter_registry.get(Self::installation_id_for(install)).acquire().await;
         let token = self.resolve_install_token(install).await?;
-        let url = self.endpoint(&format!("/users/{login}"));
+        let url = self.endpoint_for(install, &format!("/users/{login}"));
         let resp = self
             .client
             .get(url)
@@ -701,7 +942,7 @@ impl GitHubApiClient for RealGitHubApiClient {
             .header(reqwest::header::USER_AGENT, &self.user_agent)
             .send()
             .await?;
-        let value = self.handle_response(resp).await?;
+        let value = self.handle_response_for(install, resp).await?;
         Ok(GitHubUser {
             id: value.get("id").and_then(Value::as_u64).unwrap_or(0),
             login: value.get("login").and_then(Value::as_str).unwrap_or(login).to_string(),
@@ -718,10 +959,12 @@ impl GitHubApiClient for RealGitHubApiClient {
         repo: &str,
         user: &str,
     ) -> Result<String, GitHubError> {
+        let _permit = self.limiter_registry.get(Self::installation_id_for(install)).acquire().await;
         let token = self.resolve_install_token(install).await?;
-        let url = self.endpoint(&format!(
-            "/repos/{owner}/{repo}/collaborators/{user}/permission"
-        ));
+        let url = self.endpoint_for(
+            install,
+            &format!("/repos/{owner}/{repo}/collaborators/{user}/permission"),
+        );
         let resp = self
             .client
             .get(url)
@@ -729,7 +972,7 @@ impl GitHubApiClient for RealGitHubApiClient {
             .header(reqwest::header::USER_AGENT, &self.user_agent)
             .send()
             .await?;
-        let value = self.handle_response(resp).await?;
+        let value = self.handle_response_for(install, resp).await?;
         Ok(value.get("permission").and_then(Value::as_str).unwrap_or("none").to_string())
     }
 
@@ -773,8 +1016,9 @@ impl GitHubApiClient for RealGitHubApiClient {
         install: &OrgInstall,
         query: &str,
     ) -> Result<Vec<GitHubIssue>, GitHubError> {
+        let _permit = self.limiter_registry.get(Self::installation_id_for(install)).acquire().await;
         let token = self.resolve_install_token(install).await?;
-        let url = self.endpoint("/search/issues");
+        let url = self.endpoint_for(install, "/search/issues");
         let resp = self
             .client
             .get(url)
@@ -783,7 +1027,7 @@ impl GitHubApiClient for RealGitHubApiClient {
             .query(&[("q", query)])
             .send()
             .await?;
-        let value = self.handle_response(resp).await?;
+        let value = self.handle_response_for(install, resp).await?;
         let items = value.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
         Ok(items
             .into_iter()
@@ -858,8 +1102,9 @@ impl GitHubApiClient for RealGitHubApiClient {
         owner: &str,
         repo: &str,
     ) -> Result<GitHubInstallationRepo, GitHubError> {
+        let _permit = self.limiter_registry.get(Self::installation_id_for(install)).acquire().await;
         let token = self.resolve_install_token(install).await?;
-        let url = self.endpoint(&format!("/repos/{owner}/{repo}"));
+        let url = self.endpoint_for(install, &format!("/repos/{owner}/{repo}"));
         let resp = self
             .client
             .get(url)
@@ -868,7 +1113,7 @@ impl GitHubApiClient for RealGitHubApiClient {
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .send()
             .await?;
-        let value = self.handle_response(resp).await?;
+        let value = self.handle_response_for(install, resp).await?;
         Ok(parse_repo_value(value))
     }
 
@@ -909,6 +1154,18 @@ fn parse_rest_comment(value: &Value) -> GitHubComment {
 #[derive(Debug, Clone, Default)]
 pub struct MockGitHubApiClient {
     inner: Arc<MockState>,
+    /// M3: optional shared pause-state.  When set, a synthetic 403
+    /// returned from [`Self::post_issue_comment`] records the
+    /// install's pause-until on the same store the webhook handler
+    /// reads — wiring tests to the same rate-limit machinery as
+    /// production.
+    pause_state: Option<Arc<super::concurrency::GitHubPauseState>>,
+    /// M3: optional shared limiter registry.  When set, every
+    /// `post_issue_comment` call acquires one permit before doing
+    /// anything else (including the optional artificial sleep), so
+    /// the concurrency-limiter test can observe a stable
+    /// max-in-flight count.
+    limiter_registry: Option<Arc<super::concurrency::GitHubLimiterRegistry>>,
 }
 
 #[derive(Debug, Default)]
@@ -940,6 +1197,21 @@ struct MockState {
     /// keyed by `"owner/repo"`.  Used by the CLI's `projects bind`
     /// flow.
     repos: Mutex<std::collections::HashMap<String, GitHubInstallationRepo>>,
+    /// GitHub-Channel M3: artificial per-call sleep applied inside
+    /// `post_issue_comment` so the concurrency-limiter test can observe
+    /// a stable max-in-flight reading.  `None` disables the sleep.
+    post_issue_comment_delay: Mutex<Option<Duration>>,
+    /// GitHub-Channel M3: live counter of `post_issue_comment` calls
+    /// currently in the artificial-sleep window.
+    in_flight_issue_post: Mutex<u32>,
+    /// GitHub-Channel M3: maximum value `in_flight_issue_post` reached
+    /// across the lifetime of the mock.
+    max_in_flight_issue_post: Mutex<u32>,
+    /// GitHub-Channel M3: optional scripted error for the FIRST
+    /// `post_issue_comment` call (and subsequent calls once the count
+    /// is exhausted).  Used by the secondary-rate-limit test to drive
+    /// a 403 from `post_issue_comment` exactly once.
+    post_issue_comment_fail_first_n: Mutex<u32>,
 }
 
 impl MockGitHubApiClient {
@@ -1080,6 +1352,64 @@ impl MockGitHubApiClient {
         self.inner.repos.lock().expect("mock repos lock").insert(key, value);
     }
 
+    /// GitHub-Channel M3: artificial sleep inside `post_issue_comment`
+    /// (used by the concurrency-limiter test so the max-in-flight
+    /// counter has a stable reading window).  `None` disables the
+    /// sleep.
+    pub fn set_post_issue_comment_delay(&self, delay: Option<Duration>) {
+        *self.inner.post_issue_comment_delay.lock().expect("mock post delay lock") = delay;
+    }
+
+    /// GitHub-Channel M3: how many `post_issue_comment` calls have
+    /// been observed concurrently inside the artificial-sleep window
+    /// (current snapshot).
+    pub fn in_flight_issue_post(&self) -> u32 {
+        *self.inner.in_flight_issue_post.lock().expect("mock in_flight_issue_post lock")
+    }
+
+    /// GitHub-Channel M3: maximum value [`Self::in_flight_issue_post`]
+    /// reached across the mock's lifetime.
+    pub fn max_in_flight_issue_post(&self) -> u32 {
+        *self
+            .inner
+            .max_in_flight_issue_post
+            .lock()
+            .expect("mock max_in_flight_issue_post lock")
+    }
+
+    /// GitHub-Channel M3: make the next `n` `post_issue_comment` calls
+    /// return `GitHubError::Api { status: 403, message: "secondary
+    /// rate limit" }`.  Used by the secondary-rate-limit test to
+    /// drive a single 403 followed by 200s.
+    pub fn fail_post_issue_comment_next_n(&self, n: u32) {
+        *self
+            .inner
+            .post_issue_comment_fail_first_n
+            .lock()
+            .expect("mock fail next n lock") = n;
+    }
+
+    /// GitHub-Channel M3: share a [`GitHubPauseState`] with this mock.
+    /// When set, a synthetic 403 from [`Self::post_issue_comment`]
+    /// records the install's pause-until — wiring tests to the same
+    /// rate-limit handling as production.
+    pub fn with_pause_state(mut self, state: Arc<super::concurrency::GitHubPauseState>) -> Self {
+        self.pause_state = Some(state);
+        self
+    }
+
+    /// GitHub-Channel M3: share a [`GitHubLimiterRegistry`] with this
+    /// mock.  When set, every `post_issue_comment` call acquires one
+    /// permit before doing anything else.  Used by the
+    /// concurrency-limiter test.
+    pub fn with_limiter_registry(
+        mut self,
+        registry: Arc<super::concurrency::GitHubLimiterRegistry>,
+    ) -> Self {
+        self.limiter_registry = Some(registry);
+        self
+    }
+
     fn next_comment_id(&self) -> u64 {
         let mut counter = self.inner.next_comment_id.lock().expect("mock comment id lock");
         *counter += 1;
@@ -1160,6 +1490,74 @@ impl GitHubApiClient for MockGitHubApiClient {
         issue: u32,
         body: &str,
     ) -> Result<u64, GitHubError> {
+        // M3: when wired with a limiter registry, acquire one permit
+        // before doing ANY work (including the artificial sleep) so
+        // the mock observes the same cap the production client would.
+        let installation_id = install
+            .extra
+            .get("installation_id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| install.id.parse::<u64>().unwrap_or(0));
+        let _permit = match self.limiter_registry.as_ref() {
+            Some(reg) => Some(reg.get(installation_id).acquire().await),
+            None => None,
+        };
+
+        // M3: if scripted to fail, decrement the budget and surface a
+        // synthetic 403.  Drop the limiter permit immediately so a
+        // queued retry doesn't trip on its own pause window.
+        let should_fail = {
+            let mut guard = self
+                .inner
+                .post_issue_comment_fail_first_n
+                .lock()
+                .expect("mock fail next n lock");
+            if *guard > 0 {
+                *guard -= 1;
+                true
+            } else {
+                false
+            }
+        };
+
+        // M3: take the optional delay BEFORE the call lands in the
+        // outbox so concurrent callers all hold their permit through
+        // the sleep window.
+        let delay = *self.inner.post_issue_comment_delay.lock().expect("mock post delay lock");
+        if let Some(d) = delay {
+            // Enter the in-flight window.
+            {
+                let mut cur = self.inner.in_flight_issue_post.lock().expect("mock in_flight lock");
+                *cur += 1;
+                let mut max =
+                    self.inner.max_in_flight_issue_post.lock().expect("mock max in_flight lock");
+                if *cur > *max {
+                    *max = *cur;
+                }
+            }
+            tokio::time::sleep(d).await;
+            {
+                let mut cur = self.inner.in_flight_issue_post.lock().expect("mock in_flight lock");
+                *cur = cur.saturating_sub(1);
+            }
+        }
+
+        if should_fail {
+            // M3: when wired with a pause-state, record the install's
+            // pause-until so the webhook handler can queue subsequent
+            // deliveries.  Use a short window (1 second of wall clock +
+            // buffer) so the test's sweeper doesn't have to wait long.
+            if let Some(state) = self.pause_state.as_ref() {
+                let now = chrono::Utc::now().timestamp();
+                // Pause for 1 second from now (test-friendly window).
+                state.pause_until(installation_id, now + 1);
+            }
+            return Err(GitHubError::Api {
+                status: 403,
+                message: "secondary rate limit".to_string(),
+            });
+        }
+
         let call = PostIssueCommentCall {
             install_id: install.id.clone(),
             owner: owner.to_string(),

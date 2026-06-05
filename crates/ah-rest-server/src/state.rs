@@ -1830,6 +1830,22 @@ pub struct AppState {
     /// `None` means "construct a fresh `RealGitHubApiClient` on the
     /// fly" — matches the Slack handler's pattern.
     pub github_api_client: Option<std::sync::Arc<dyn ah_bot_manager::GitHubApiClient>>,
+
+    /// GitHub-Channel M3: shared per-install concurrency limiter
+    /// registry.  Lazily creates one
+    /// [`ah_bot_manager::GitHubInstallationLimiter`] per installation
+    /// id; every adapter call acquires one permit before the HTTP
+    /// request.  Always populated by `DefaultServerDependencies`; tests
+    /// can override to assert specific caps.
+    pub github_limiter_registry: std::sync::Arc<ah_bot_manager::GitHubLimiterRegistry>,
+
+    /// GitHub-Channel M3: shared pause-state for secondary rate-limit
+    /// handling.  When the adapter observes a 403 / 429 carrying
+    /// rate-limit headers, it records a per-install pause deadline
+    /// here; the webhook handler consults this BEFORE dispatching and
+    /// queues fresh deliveries when the install is paused.  Always
+    /// populated; defaults to an empty store.
+    pub github_pause_state: std::sync::Arc<ah_bot_manager::GitHubPauseState>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

@@ -174,6 +174,10 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         github_dispatcher: None,
         github_api_per_row: None,
         github_api_client: None,
+        github_limiter_registry: std::sync::Arc::new(ah_bot_manager::GitHubLimiterRegistry::new(
+            ah_bot_manager::DEFAULT_PER_INSTALL_CONCURRENCY,
+        )),
+        github_pause_state: std::sync::Arc::new(ah_bot_manager::GitHubPauseState::new()),
     };
 
     let server = Server::with_state(config, state).await?;

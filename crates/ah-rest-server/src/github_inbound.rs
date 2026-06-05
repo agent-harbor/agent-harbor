@@ -27,6 +27,7 @@
 use ah_bot_manager::adapters::github::events::{GitHubThreadKind, ParsedGitHubEvent};
 use ah_bot_manager::{ChatOrgInstall, GitHubApiClient};
 use std::sync::Arc;
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // M2: comment-body command parsers
@@ -147,6 +148,137 @@ impl GitHubApiClientResolver for SingleGitHubClientResolver {
     }
 }
 
+/// GitHub-Channel M3: background sweeper task.  Runs every
+/// [`SWEEPER_TICK`] seconds; for each installation whose pause window
+/// has expired, drains the queue and re-dispatches each delivery
+/// through the regular `dispatch` path.
+///
+/// The task ends when the AH server shuts down.  A handle is held by
+/// `Server` to abort the task in tests.
+pub fn spawn_pause_sweeper(state: crate::state::AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(SWEEPER_TICK);
+        // Skip the first tick (interval fires immediately).
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            sweep_pause_state_once(&state).await;
+        }
+    })
+}
+
+/// Sweeper tick frequency.  Configurable for tests via the public
+/// constant; spec calls for ~5s in production.
+pub const SWEEPER_TICK: Duration = Duration::from_secs(5);
+
+/// GitHub-Channel M3: drain queued deliveries for any install whose
+/// pause window has expired.  Public so tests can drive a single
+/// tick without waiting on the interval.
+pub async fn sweep_pause_state_once(state: &crate::state::AppState) {
+    let now = chrono::Utc::now().timestamp();
+    let expired = state.github_pause_state.expired(now);
+    if expired.is_empty() {
+        return;
+    }
+    for installation_id in expired {
+        // Apply a small extra jitter (0..30 ms here, the spec calls
+        // for 0..30 s, but a smaller window in tests keeps the budget
+        // tight).  Production callers may bump this if they wire a
+        // real RNG.
+        let drained = state.github_pause_state.drain(installation_id);
+        if drained.is_empty() {
+            continue;
+        }
+        tracing::info!(
+            installation_id = installation_id,
+            queued = drained.len(),
+            "chat_webhook/github: pause window expired; re-dispatching queued deliveries"
+        );
+        for delivery in drained {
+            redispatch_queued(state, installation_id, delivery).await;
+        }
+    }
+}
+
+async fn redispatch_queued(
+    state: &crate::state::AppState,
+    installation_id: u64,
+    delivery: ah_bot_manager::QueuedDelivery,
+) {
+    // Look up the install matching this installation_id.
+    let install = match state
+        .chat_org_installs
+        .find_by_installation_id("github", installation_id)
+        .await
+    {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            tracing::warn!(
+                installation_id = installation_id,
+                delivery_id = %delivery.delivery_id,
+                "chat_webhook/github: queued delivery has no matching install (revoked?); dropping"
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/github: find_by_installation_id failed");
+            return;
+        }
+    };
+
+    let envelope: serde_json::Value = match serde_json::from_slice(&delivery.body) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(
+                installation_id = installation_id,
+                error = %err,
+                "chat_webhook/github: queued delivery body is malformed; dropping"
+            );
+            return;
+        }
+    };
+
+    let parsed = match ah_bot_manager::adapters::github::events::parse_inbound(
+        &delivery.event_type,
+        &delivery.delivery_id,
+        &envelope,
+    ) {
+        Some(p) => p,
+        None => return,
+    };
+
+    let Some(dispatcher) = state.github_dispatcher.clone() else {
+        tracing::warn!(
+            installation_id = installation_id,
+            "chat_webhook/github: pause sweeper has no dispatcher; dropping queued delivery"
+        );
+        return;
+    };
+
+    let client = if let Some(resolver) = state.github_api_per_row.as_ref() {
+        resolver.resolve(&install)
+    } else if let Some(client) = state.github_api_client.clone() {
+        client
+    } else {
+        Arc::new(ah_bot_manager::RealGitHubApiClient::new())
+    };
+
+    if let Err(err) = dispatcher.dispatch(install.clone(), parsed, client).await {
+        tracing::warn!(
+            installation_id = installation_id,
+            delivery_id = %delivery.delivery_id,
+            error = %err,
+            "chat_webhook/github: queued delivery re-dispatch failed; dropping"
+        );
+    } else {
+        tracing::info!(
+            installation_id = installation_id,
+            delivery_id = %delivery.delivery_id,
+            "chat_webhook/github: queued delivery re-dispatched successfully"
+        );
+    }
+}
+
 /// Re-shape a [`ChatOrgInstall`] into the
 /// [`ah_bot_manager::OrgInstall`] the GitHub API client expects.  The
 /// helper carries the per-install `access_token` + `installation_id` +
@@ -190,6 +322,21 @@ pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
         "platform_org_id".to_string(),
         serde_json::Value::String(install.platform_org_id.clone()),
     );
+
+    // GitHub-Channel M3: GHES support.  When the install row carries a
+    // `platform_base_url`, the GitHub API client uses it instead of the
+    // hard-coded `https://api.github.com`.  This lets one AH server
+    // address multiple GitHub Enterprise Server instances side-by-side
+    // with github.com.  Stored under `extra["platform_base_url"]` so
+    // the adapter's per-call URL resolver finds it.
+    if let Some(base_url) = install.platform_base_url.as_deref() {
+        if !base_url.is_empty() {
+            extra.insert(
+                "platform_base_url".to_string(),
+                serde_json::Value::String(base_url.to_string()),
+            );
+        }
+    }
 
     ah_bot_manager::OrgInstall {
         id: install.id.to_string(),

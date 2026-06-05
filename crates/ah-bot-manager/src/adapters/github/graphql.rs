@@ -58,6 +58,47 @@ pub fn build_discussion_query(owner: &str, repo: &str, number: u32) -> Value {
     })
 }
 
+/// M3: build the JSON body for a paginated issue-or-pull-request
+/// query.  When `after` is `Some`, the GraphQL `comments(first: 100,
+/// after: <cursor>)` form is used; otherwise the first page is
+/// requested.
+pub fn build_issue_or_pull_request_query_paginated(
+    owner: &str,
+    repo: &str,
+    number: u32,
+    after: Option<&str>,
+) -> Value {
+    let after_val = after.map(|s| s.to_string()).map(Value::String).unwrap_or(Value::Null);
+    serde_json::json!({
+        "query": ISSUE_OR_PULL_REQUEST_PAGINATED_QUERY,
+        "variables": {
+            "owner": owner,
+            "name": repo,
+            "number": number,
+            "after": after_val,
+        },
+    })
+}
+
+/// M3: build the JSON body for a paginated discussion query.
+pub fn build_discussion_query_paginated(
+    owner: &str,
+    repo: &str,
+    number: u32,
+    after: Option<&str>,
+) -> Value {
+    let after_val = after.map(|s| s.to_string()).map(Value::String).unwrap_or(Value::Null);
+    serde_json::json!({
+        "query": DISCUSSION_PAGINATED_QUERY,
+        "variables": {
+            "owner": owner,
+            "name": repo,
+            "number": number,
+            "after": after_val,
+        },
+    })
+}
+
 /// The unified issue-or-pull-request query.  GitHub returns the
 /// matching union member under
 /// `data.repository.issueOrPullRequest`.
@@ -111,6 +152,115 @@ query Discussion($owner: String!, $name: String!, $number: Int!) {
 }
 "#;
 
+/// M3: paginated variant of [`ISSUE_OR_PULL_REQUEST_QUERY`].  Adds
+/// `pageInfo { hasNextPage, endCursor }` + an `$after` variable so the
+/// caller can walk all pages.
+pub const ISSUE_OR_PULL_REQUEST_PAGINATED_QUERY: &str = r#"
+query IssueOrPullRequestPaginated($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    issueOrPullRequest(number: $number) {
+      ... on Issue {
+        title
+        body
+        state
+        url
+        createdAt
+        author { login }
+        comments(first: 100, after: $after) {
+          nodes { body author { login } createdAt databaseId }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+      ... on PullRequest {
+        title
+        body
+        state
+        url
+        createdAt
+        author { login }
+        comments(first: 100, after: $after) {
+          nodes { body author { login } createdAt databaseId }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+    }
+  }
+}
+"#;
+
+/// M3: paginated discussion query.  Same extension as
+/// [`ISSUE_OR_PULL_REQUEST_PAGINATED_QUERY`].
+pub const DISCUSSION_PAGINATED_QUERY: &str = r#"
+query DiscussionPaginated($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    discussion(number: $number) {
+      title
+      body
+      url
+      createdAt
+      author { login }
+      id
+      comments(first: 100, after: $after) {
+        nodes { body author { login } createdAt databaseId id }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"#;
+
+/// Type alias for the [`extract_page`] return value: `(comment_nodes, Some((has_next, end_cursor)))`.
+pub type ExtractedPage = (Vec<Value>, Option<(bool, Option<String>)>);
+
+/// M3: extract one page's comments + page info from a paginated
+/// GraphQL response.  Returns `(comment_nodes, Some((has_next, end_cursor)))`
+/// on success, or an error string when the response shape is
+/// unexpected.
+pub fn extract_page(value: &Value, kind: GitHubThreadKind) -> Result<ExtractedPage, String> {
+    // Surface GraphQL errors.
+    if let Some(errors) = value.get("errors").and_then(Value::as_array) {
+        if !errors.is_empty() {
+            let msg = errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("GraphQL errors: {msg}"));
+        }
+    }
+
+    let node = match kind {
+        GitHubThreadKind::Discussion => value.pointer("/data/repository/discussion"),
+        _ => value.pointer("/data/repository/issueOrPullRequest"),
+    };
+    let node = node.ok_or_else(|| "extract_page: missing thread node".to_string())?;
+    let nodes = node
+        .pointer("/comments/nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let page_info = node.pointer("/comments/pageInfo").map(|pi| {
+        let has_next = pi.get("hasNextPage").and_then(Value::as_bool).unwrap_or(false);
+        let end_cursor = pi.get("endCursor").and_then(Value::as_str).map(String::from);
+        (has_next, end_cursor)
+    });
+    Ok((nodes, page_info))
+}
+
+/// M3: parse a thread response using the supplied comments vector
+/// (typically the concatenation of all paginated pages).  The first
+/// argument's `comments.nodes` field is ignored — the caller has
+/// already concatenated pages outside the response.
+pub fn parse_thread_response_with_comments(
+    value: &Value,
+    kind: GitHubThreadKind,
+    triggering_comment_id: Option<u64>,
+    budget: usize,
+    comments: Vec<Value>,
+) -> Result<BoundedThread, GitHubError> {
+    parse_thread_response_impl(value, kind, triggering_comment_id, budget, Some(comments))
+}
+
 /// Parse a GraphQL response into a [`BoundedThread`].
 ///
 /// `kind` carries the thread variant so the metadata's `"kind"`
@@ -124,6 +274,16 @@ pub fn parse_thread_response(
     kind: GitHubThreadKind,
     triggering_comment_id: Option<u64>,
     budget: usize,
+) -> Result<BoundedThread, GitHubError> {
+    parse_thread_response_impl(value, kind, triggering_comment_id, budget, None)
+}
+
+fn parse_thread_response_impl(
+    value: &Value,
+    kind: GitHubThreadKind,
+    triggering_comment_id: Option<u64>,
+    budget: usize,
+    comments_override: Option<Vec<Value>>,
 ) -> Result<BoundedThread, GitHubError> {
     // Surface any top-level GraphQL `errors` array as a GitHubError.
     if let Some(errors) = value.get("errors").and_then(Value::as_array) {
@@ -154,11 +314,12 @@ pub fn parse_thread_response(
     let author = node.pointer("/author/login").and_then(Value::as_str).unwrap_or("").to_string();
     let created_at = node.get("createdAt").and_then(Value::as_str).unwrap_or("").to_string();
 
-    let comments_nodes = node
-        .pointer("/comments/nodes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let comments_nodes = comments_override.unwrap_or_else(|| {
+        node.pointer("/comments/nodes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    });
 
     let mut all_comments: Vec<(u64, InboundMessage)> = comments_nodes
         .iter()

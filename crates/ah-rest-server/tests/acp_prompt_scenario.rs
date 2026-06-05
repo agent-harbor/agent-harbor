@@ -236,6 +236,10 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         github_dispatcher: None,
         github_api_per_row: None,
         github_api_client: None,
+        github_limiter_registry: std::sync::Arc::new(ah_bot_manager::GitHubLimiterRegistry::new(
+            ah_bot_manager::DEFAULT_PER_INSTALL_CONCURRENCY,
+        )),
+        github_pause_state: std::sync::Arc::new(ah_bot_manager::GitHubPauseState::new()),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

@@ -137,6 +137,17 @@ impl Server {
                 }
             }
         }
+        // GitHub-Channel M3: spawn the pause-state sweeper task.  This
+        // ticks every ~5 s; for any installation whose pause window has
+        // expired, it drains the queue of deliveries that were 200-OKed
+        // during the pause and re-dispatches them through the regular
+        // dispatcher path.  The task lives for the duration of the
+        // process — Drop on the spawned future is a no-op since
+        // `tokio::spawn` detaches the task.  Production keeps it alive
+        // for the lifetime of the server; tests that need deterministic
+        // sweeping can call `sweep_pause_state_once` directly.
+        let _sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
+
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
         let app = Self::build_app(state.clone(), &config);
         Ok(Self {

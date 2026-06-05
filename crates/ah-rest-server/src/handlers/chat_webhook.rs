@@ -713,11 +713,38 @@ async fn handle_github(
     let event_type = event_type_header.as_deref().unwrap_or("");
 
     // GitHub-Channel M2: maintenance events (repo.renamed,
-    // installation_repositories.*).  Handled inline (no dispatcher
-    // invocation; no binding lookup).
+    // installation_repositories.*) + M3 (installation.deleted).
+    // Handled inline (no dispatcher invocation; no binding lookup).
     if let Some(mgmt) = github_events::parse_management_event(event_type, &envelope) {
         handle_github_management_event(&state, &install, mgmt).await;
         return ok_empty_json();
+    }
+
+    // GitHub-Channel M3: pause-state check.  If the install is
+    // currently paused for secondary-rate-limit handling, queue this
+    // delivery in-memory so the sweeper can re-dispatch it once the
+    // pause window expires.  We still return 200 so GitHub does not
+    // retry.
+    let installation_id = github_installation_id_from_envelope(&envelope);
+    if let Some(install_id) = installation_id {
+        let now = chrono::Utc::now().timestamp();
+        if state.github_pause_state.is_paused(install_id, now) {
+            tracing::info!(
+                install_id = install.id,
+                installation_id = install_id,
+                delivery_id = %delivery_id,
+                "chat_webhook/github: install paused; queuing delivery"
+            );
+            state.github_pause_state.enqueue(
+                install_id,
+                ah_bot_manager::QueuedDelivery {
+                    delivery_id: delivery_id.clone(),
+                    event_type: event_type.to_string(),
+                    body: body.to_vec(),
+                },
+            );
+            return ok_empty_json();
+        }
     }
 
     let parsed = match github_events::parse_inbound(event_type, &delivery_id, &envelope) {
@@ -791,6 +818,31 @@ async fn handle_github(
     };
 
     if let Err(err) = dispatch_github(dispatcher, install.clone(), parsed, client).await {
+        // M3: when the dispatcher's underlying API call tripped a
+        // secondary rate limit, the API client will have recorded a
+        // pause-until in `github_pause_state`.  In that case we
+        // queue the delivery for retry and 200 the caller (GitHub
+        // must not retry — we own the retry policy).
+        if let Some(install_id) = installation_id {
+            let now = chrono::Utc::now().timestamp();
+            if state.github_pause_state.is_paused(install_id, now) {
+                tracing::info!(
+                    install_id = install.id,
+                    installation_id = install_id,
+                    delivery_id = %delivery_id,
+                    "chat_webhook/github: dispatch hit secondary rate limit; queuing delivery for retry"
+                );
+                state.github_pause_state.enqueue(
+                    install_id,
+                    ah_bot_manager::QueuedDelivery {
+                        delivery_id: delivery_id.clone(),
+                        event_type: event_type.to_string(),
+                        body: body.to_vec(),
+                    },
+                );
+                return ok_empty_json();
+            }
+        }
         tracing::warn!(
             install_id = install.id,
             error = %err,
@@ -800,6 +852,13 @@ async fn handle_github(
     }
 
     ok_empty_json()
+}
+
+/// GitHub-Channel M3: extract `installation.id` from any inbound
+/// webhook envelope.  Used by the pause-state check before the event
+/// is parsed.
+fn github_installation_id_from_envelope(envelope: &serde_json::Value) -> Option<u64> {
+    envelope.pointer("/installation/id").and_then(|v| v.as_u64())
 }
 
 /// GitHub-Channel M2: handle a maintenance event inline.  These events
@@ -894,6 +953,57 @@ async fn handle_github_management_event(
                     error = %err,
                     "chat_webhook/github: installation_repositories.removed cache update failed"
                 );
+            }
+        }
+        InstallationDeleted {
+            installation_id,
+            repositories,
+        } => {
+            // Find every install row matching this installation_id and
+            // mark it revoked.  The dispatcher's
+            // `chat_org_installs.revoked_at` filter then makes future
+            // webhook deliveries on the same secret 404 silently.
+            let target = match state
+                .chat_org_installs
+                .find_by_installation_id("github", installation_id)
+                .await
+            {
+                Ok(Some(t)) => Some(t),
+                Ok(None) => Some(install.clone()),
+                Err(err) => {
+                    tracing::warn!(error = %err, "find_by_installation_id failed; falling back to URL-secret install");
+                    Some(install.clone())
+                }
+            };
+            if let Some(t) = target {
+                if let Err(err) = state.chat_org_installs.revoke(t.id).await {
+                    tracing::warn!(
+                        install_id = t.id,
+                        error = %err,
+                        "chat_webhook/github: installation.deleted revoke failed"
+                    );
+                } else {
+                    tracing::info!(
+                        install_id = t.id,
+                        installation_id = installation_id,
+                        "chat_webhook/github: installation.deleted; install row revoked"
+                    );
+                }
+            }
+            // And revoke every project binding for the repos last known
+            // to be accessible to this install.
+            for repo in &repositories {
+                let repo_id = repo.id.to_string();
+                if let Err(err) =
+                    state.chat_project_bindings.revoke_by_project_id("github", &repo_id).await
+                {
+                    tracing::warn!(
+                        install_id = install.id,
+                        repo_id = %repo_id,
+                        error = %err,
+                        "chat_webhook/github: installation.deleted revoke project_binding failed"
+                    );
+                }
             }
         }
     }

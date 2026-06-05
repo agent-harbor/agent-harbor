@@ -334,6 +334,26 @@ impl ChatOrgInstallStore {
         Ok(())
     }
 
+    /// GitHub-Channel M3: mark an install as revoked.  Idempotent —
+    /// no-op when the row is already revoked or missing.  Used by the
+    /// `installation.deleted` webhook handler.
+    pub async fn revoke(&self, id: i64) -> Result<(), ChatOrgInstallError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE chat_org_installs
+            SET revoked_at = ?
+            WHERE id = ?
+              AND revoked_at IS NULL
+            "#,
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
+    }
+
     /// GitHub-Channel M2: look up an install by primary key.  Used by
     /// the `installation_repositories` webhook handler to refresh the
     /// cached repo allowlist on an existing row.

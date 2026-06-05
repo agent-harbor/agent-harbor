@@ -304,6 +304,14 @@ pub struct ServerConfig {
     /// `None` falls back to a per-install secret that callers must
     /// supply out of band.
     pub github_webhook_secret: Option<String>,
+
+    /// GitHub-Channel M3: per-installation in-flight cap.  Defaults to
+    /// [`ah_bot_manager::adapters::github::DEFAULT_PER_INSTALL_CONCURRENCY`]
+    /// (10).  Reduced to e.g. 5 to tighten the abuse-rate-limit defence
+    /// budget; raised when the operator has confirmed a quota
+    /// increase with GitHub.  The cap applies per `chat_org_installs`
+    /// row, not per AH server process.
+    pub github_per_install_concurrency: usize,
 }
 
 impl ServerConfig {
@@ -434,6 +442,8 @@ impl Default for ServerConfig {
             github_oauth_client_secret: None,
             github_oauth_base_url: "https://github.com".to_string(),
             github_webhook_secret: None,
+            github_per_install_concurrency:
+                ah_bot_manager::adapters::github::DEFAULT_PER_INSTALL_CONCURRENCY,
         }
     }
 }
