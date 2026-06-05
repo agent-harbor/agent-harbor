@@ -5442,6 +5442,59 @@ set-version version:
 create-version-tag:
     ./scripts/create-version-tag.sh
 
+# ── AH base-image versions ────────────────────────────────────────────────
+#
+# Mirrors the AH-version bump-* / create-version-tag targets above, but
+# per-image, since each ghcr.io/agent-harbor/<image> tracks its own
+# semver. State lives in images/versions.json; bump + tag trigger the
+# `.github/workflows/build-and-push-ah-base-images.yml` pipeline on a
+# tag-push matching `images/<image>/v<semver>`.
+#
+# Typical release flow for an image:
+#   just show-image-version macos-tahoe        # peek current version
+#   just bump-image-patch macos-tahoe          # bump in images/versions.json
+#   git diff                                   # review
+#   git add images/versions.json && git commit -m "chore(images): bump macos-tahoe to 0.1.1"
+#   just create-image-tag macos-tahoe          # creates images/macos-tahoe/v0.1.1
+#   git push && git push --tags                # workflow fires, builds + pushes to GHCR
+
+# List every tracked image and its current version
+list-image-versions:
+    @./scripts/bump-image-version.sh --list
+
+# Show the current version of one image (e.g. `just show-image-version macos-tahoe`)
+show-image-version image:
+    @./scripts/bump-image-version.sh --show {{image}}
+
+# Bump patch version for one image (0.1.0 -> 0.1.1)
+# Use for: re-publish a base image with non-semantic changes (cachix
+# re-spin, package upgrade pass, drift catch-up)
+bump-image-patch image:
+    ./scripts/bump-image-version.sh patch {{image}}
+
+# Bump minor version for one image (0.1.0 -> 0.2.0)
+# Use for: new pre-installed tools, opt-in features, backward-compatible
+# changes to the base-image surface
+bump-image-minor image:
+    ./scripts/bump-image-version.sh minor {{image}}
+
+# Bump major version for one image (0.1.0 -> 1.0.0)
+# Use for: changes that downstream consumers must reconcile — kernel
+# version jump, distro upgrade, base OS swap, breaking layout changes
+bump-image-major image:
+    ./scripts/bump-image-version.sh major {{image}}
+
+# Set image version to a specific value
+# Usage: just set-image-version macos-tahoe 0.5.0
+set-image-version image version:
+    ./scripts/bump-image-version.sh --set {{image}} {{version}}
+
+# Create a git tag for one image's current version (triggers the
+# build-and-push-ah-base-images workflow on push).
+# Usage: just create-image-tag macos-tahoe
+create-image-tag image:
+    ./scripts/create-image-tag.sh {{image}}
+
 # Build all local documentation docsets
 build-local-docs *args:
     scripts/local-docs/build-all-docsets {{args}}
