@@ -45,6 +45,7 @@
 //! tests drive wiremock without macro-layer surgery.
 
 pub mod client;
+pub mod complexity;
 pub mod events;
 pub mod graphql;
 pub mod signature;
@@ -53,9 +54,15 @@ pub mod signature;
 mod tests;
 
 pub use client::{
-    DEFAULT_LINEAR_BASE_URL, LINEAR_CHANNEL_TYPE, LinearApiClient, LinearCallRecord, LinearComment,
-    LinearError, LinearIssue, LinearTeam, LinearUser, LinearWorkspaceMembership,
-    MockLinearApiClient, RealLinearApiClient,
+    DEFAULT_LINEAR_BASE_URL, LINEAR_CHANNEL_TYPE, LINEAR_OAUTH_TOKEN_URL, LinearApiClient,
+    LinearCallRecord, LinearComment, LinearError, LinearIssue, LinearRefreshedToken, LinearTeam,
+    LinearUser, LinearWorkspaceMembership, MockLinearApiClient, RealLinearApiClient,
+};
+pub use complexity::{
+    ALERT_CLEAR_THRESHOLD_PCT, ALERT_THRESHOLD_PCT, COMPLEXITY_REMAINING_HEADER,
+    COMPLEXITY_USED_HEADER, ComplexityWindow, DEFAULT_HOURLY_COMPLEXITY_BUDGET,
+    DEFAULT_WINDOW_HOURS, LinearComplexityTracker, LinearThrottleQueue, QueuedLinearDelivery,
+    THROTTLE_THRESHOLD_PCT, parse_complexity_header,
 };
 pub use events::{ParsedLinearEvent, parse_inbound};
 pub use graphql::{build_issue_query, parse_thread_response};

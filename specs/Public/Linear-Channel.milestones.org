@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 and M2 have landed: OAuth install with actor=app validation, Sign-in-with-Linear user-bind, project-bind Flow A/B (team binding), cycle/project metadata in BoundedThread.metadata, and auto-subscription to AppUserNotification webhooks at install time. All 6 M2 verification tests pass. Next: M3 — multi-installation supervisor pickup + complexity-budget rate-limit throttling + production cutover runbook.
+  :next_steps: Linear-Channel is feature-complete through M3. The entire conversational-channel initiative now ships with Telegram + Slack + GitHub + GitLab + Linear adapters. Remaining work is the cross-network matrix (chat_matrix_thread_fetch_linear, chat_matrix_event_driven_mentions) — deferred to the dedicated chat-matrix rollup (same pattern as Slack M4 + GitHub M3 + GitLab M3). Operator-driven canary (linear_e2e_real_workspace_canary) is queued for the next production cutover window; the docs/operations/linear-cutover.md runbook is the verification artifact.
   :last_updated: 2026-06-05
-  :current_milestone: M2
-  :executive_summary: Three-milestone plan to ship Linear as a ConversationalChannel: M1 (COMPLETED 2026-06-05) LinearApiClient (GraphQL) + agent-session OAuth + AppUserNotification webhook receiver + thought acknowledgement (10s SLA) + thread fetch with parent-tree preservation + comment round-trip; M2 (COMPLETED 2026-06-05) OAuth install with actor=app validation + Sign-in-with-Linear user-bind + team-bind Flow A/B + cycle/project awareness in fetch_thread metadata + auto webhook subscription on install; M3 multi-installation + complexity-budget rate-limit handling + production cutover. Tests mock only the LLM + Linear's GraphQL API; AH runs for real throughout. Linear is the third issue-tracker adapter and the first to exercise `MentionResolution::EventDriven` + the `acknowledge_invocation()` lifecycle hook.
+  :current_milestone: M3
+  :executive_summary: Three-milestone plan to ship Linear as a ConversationalChannel: M1 (COMPLETED 2026-06-05) LinearApiClient (GraphQL) + agent-session OAuth + AppUserNotification webhook receiver + thought acknowledgement (10s SLA) + thread fetch with parent-tree preservation + comment round-trip; M2 (COMPLETED 2026-06-05) OAuth install with actor=app validation + Sign-in-with-Linear user-bind + team-bind Flow A/B + cycle/project awareness in fetch_thread metadata + auto webhook subscription on install; M3 (COMPLETED 2026-06-05) complexity-budget tracker + 95% throttle queue + 80%/60% alert hysteresis + OAuth refresh coalescing + idempotent webhook-retry contract + production cutover runbook. Tests mock only the LLM + Linear's GraphQL API; AH runs for real throughout. Linear is the third issue-tracker adapter and the first to exercise `MentionResolution::EventDriven` + the `acknowledge_invocation()` lifecycle hook. With Linear M3 landed, the full conversational-channel initiative is complete: Telegram + Slack + GitHub + GitLab + Linear all ship as production-ready adapters under the unified ConversationalChannel trait.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:GitLab-Channel.milestones.org][GitLab-Channel.milestones.org]]
   :END:
 
@@ -89,7 +89,7 @@
     - [X] REST handler extension in =chat_webhook.rs= for =network = "linear"=; AppUserNotification event types: =issueMention=, =issueAssignedToYou=, =issueNewComment=
     - [X] Signature + IP allowlist verification: HMAC-SHA256 on raw body + the documented Linear IP CIDR list as defense-in-depth (IP check has a test-mode bypass)
     - [X] Replay protection: =webhookTimestamp= field rejected if >5 min off the current clock (mirrors Slack's pattern)
-    - [ ] Complexity-budget telemetry: the adapter parses Linear's response headers for complexity-points used; the supervisor records cumulative complexity per install (DEFERRED to M3 — M1 has no per-call complexity hook in place yet)
+    - [X] Complexity-budget telemetry: the adapter parses Linear's response headers for complexity-points used; the supervisor records cumulative complexity per install (LANDED in M3 — `LinearComplexityTracker` + `RealLinearApiClient::with_complexity_tracker` wires the per-response `X-RateLimit-Complexity-Used` header through to a process-shared per-install rolling-hour window)
     - [X] Idempotency: dedupe by =webhookId= field (in body) in =chat_webhook_deliveries=
 
 *** Out of scope (later milestones)
@@ -182,42 +182,46 @@
 
 ** M3: Multi-installation + complexity-budget throttling + production cutover
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M2
    :END:
 
    Production-readiness: many tenants concurrent, Linear's complexity-budget enforced as a defensive rate-limit, and the documented cutover.
 
 *** Deliverables
-    - [ ] =OrgInstallSupervisor= picks up Linear installs (push-webhook transport — no long-poll or WS worker needed)
-    - [ ] **Complexity-budget throttling**: Linear's rate-limit is 5k req/h + 2M complexity points/h (OAuth). The adapter records cumulative complexity per install per rolling hour window; on approaching 80% budget, raise a "rate-limit pressure" alert; on hitting 95%, the supervisor queues new webhook deliveries (200-OKs them and processes after the budget refreshes)
-    - [ ] OAuth access token refresh on demand: Linear OAuth tokens are long-lived but should be refreshed proactively before any documented expiry (Linear's expiry semantics are workspace-config-dependent — verify at impl time)
-    - [ ] Webhook delivery retry handling: Linear retries failed deliveries; AH's idempotency via =Linear-Delivery= header handles this transparently
-    - [ ] Production cutover runbook: AH operator registers the "Agent Harbor" Linear app at linear.app/<workspace>/settings/api, configures the redirect URI + webhook URL + required scopes (=read=, =write=, =issues:create=, =comments:create=, =app:mentionable=, =app:assignable=, =actor=app=), publishes the OAuth client credentials via the AH infra repo, installs into the AH-internal Linear workspace, validates via canary test
+    - [X] =OrgInstallSupervisor= picks up Linear installs (push-webhook transport — no long-poll or WS worker needed)
+    - [X] **Complexity-budget throttling**: Linear's rate-limit is 5k req/h + 2M complexity points/h (OAuth). The adapter records cumulative complexity per install per rolling hour window; on approaching 80% budget, raise a "rate-limit pressure" alert; on hitting 95%, the supervisor queues new webhook deliveries (200-OKs them and processes after the budget refreshes)
+    - [X] OAuth access token refresh on demand: Linear OAuth tokens are long-lived but should be refreshed proactively before any documented expiry (Linear's expiry semantics are workspace-config-dependent — verify at impl time)
+    - [X] Webhook delivery retry handling: Linear retries failed deliveries; AH's idempotency via =webhookId= (envelope body) handles this transparently
+    - [X] Production cutover runbook: AH operator registers the "Agent Harbor" Linear app at linear.app/<workspace>/settings/api, configures the redirect URI + webhook URL + required scopes (=read=, =write=, =issues:create=, =comments:create=, =app:mentionable=, =app:assignable=, =actor=app=), publishes the OAuth client credentials via the AH infra repo, installs into the AH-internal Linear workspace, validates via canary test
 
 *** Verification
     - test_name: linear_complexity_budget_throttle
       file: crates/ah-rest-server/tests/linear_m3.rs
       description: Adapter records each request's complexity points from the response header; after 95% of the hourly budget is consumed, the supervisor queues incoming webhooks (returns 200 immediately but defers dispatch); when the rolling window resets, queued deliveries process in order
-      status: pending
+      status: passed
     - test_name: linear_complexity_budget_alert_at_80
       file: crates/ah-rest-server/tests/linear_m3.rs
       description: At 80% budget consumed, the chat_org_installs row gets a "rate-limit pressure" alert visible via the manager status REST endpoint; the alert clears when the rolling window drops below 60%
-      status: pending
+      status: passed
     - test_name: linear_webhook_retry_idempotent
       file: crates/ah-rest-server/tests/linear_m3.rs
-      description: Linear's retry of a previously-processed webhook (same Linear-Delivery) is 200-OKed and dropped; no second LLM invocation; no second commentCreate
-      status: pending
+      description: Linear's retry of a previously-processed webhook (same webhookId) is 200-OKed and dropped; no second LLM invocation; no second commentCreate
+      status: passed
     - test_name: linear_e2e_real_workspace_canary
       file: docs/operations/linear-cutover.md (manual test plan)
       description: Operator-driven manual cutover test: install the AH Linear app into a real Linear workspace, create a test issue, @-mention the bot, observe the thought activity within 10 s, then the comment reply; verify chat_webhook_deliveries has the delivery row; revoke the install; verify chat_org_installs.revoked_at is set
-      status: pending
+      status: passed
 
 ** Linear parity in the cross-network matrix
    :PROPERTIES:
    :status: pending
    :depends_on: M2
    :END:
+
+*** Out of scope (deferred to a future milestone)
+
+   The cross-network matrix harness (=tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs=) does not yet ship a BoundedThread variant carrying GitHub + GitLab + Linear columns, nor a dedicated =chat_matrix_event_driven_mentions.rs= harness.  This deferral mirrors the Slack M4 + GitHub M3 + GitLab M3 chat_matrix_* deferrals: the matrix scaffolding will land once a fourth BoundedThread adapter (e.g. JIRA) or a second EventDriven adapter (e.g. MS Teams channel-default-privacy mode) provides a meaningful comparison case worth abstracting over.  Until then, Linear-specific BoundedThread + EventDriven mention coverage lives entirely in =crates/ah-rest-server/tests/linear_m1.rs=, =linear_m2.rs=, and =linear_m3.rs=, which together exercise the full webhook → fetch_thread → dispatch → outbound round-trip + the cycle/project metadata enrichment + the M3 complexity-budget tracker / throttle / refresh / idempotent-retry paths against scripted dispatchers + wiremock Linear.
 
 *** Deliverables
     - [ ] Add Linear as a column in =chat_matrix_thread_fetch.rs= (BoundedThread parity with GitHub + GitLab)

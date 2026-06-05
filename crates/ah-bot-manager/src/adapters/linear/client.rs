@@ -21,10 +21,13 @@
 //!   by [`ConversationalChannel::bot_handle`]).
 
 use async_trait::async_trait;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use super::complexity::{LinearComplexityTracker, parse_complexity_header};
 
 use crate::conversational_channel::{
     AttentionCapability, BodyFormat, BoundedThread, ChatError, ConversationUnit,
@@ -71,6 +74,23 @@ impl From<reqwest::Error> for LinearError {
     fn from(err: reqwest::Error) -> Self {
         Self::Http(err.to_string())
     }
+}
+
+/// Linear-Channel M3: response from `POST /oauth/token` (refresh-token
+/// grant).  Mirrors the GitLab/GitHub shape so the call-site looks
+/// uniform across adapters.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinearRefreshedToken {
+    /// New bearer access token.
+    pub access_token: String,
+    /// New refresh token (some Linear OAuth configurations rotate, some
+    /// don't — the field is always populated from the response when
+    /// present and falls back to the input when Linear omits it).
+    pub refresh_token: String,
+    /// Absolute Unix-seconds expiry.  Computed as `now() + expires_in`.
+    pub expires_at: i64,
+    /// Seconds-from-now form the OAuth response carried (informational).
+    pub expires_in: i64,
 }
 
 /// Linear user record.
@@ -259,6 +279,21 @@ pub trait LinearApiClient: Send + Sync {
     /// List teams in the OAuthed workspace.
     async fn list_teams(&self, install: &OrgInstall) -> Result<Vec<LinearTeam>, LinearError>;
 
+    /// Linear-Channel M3: refresh the install's OAuth tokens against
+    /// Linear's `/oauth/token` endpoint.  Trait-default returns
+    /// `Invalid("refresh not supported")` so test mocks that don't
+    /// exercise refresh can leave the default.  Real impl uses the
+    /// install's stored `oauth_client_id`, `oauth_client_secret`, and
+    /// `oauth_refresh_token`.
+    async fn refresh_oauth_token(
+        &self,
+        _install: &OrgInstall,
+    ) -> Result<LinearRefreshedToken, LinearError> {
+        Err(LinearError::Invalid(
+            "refresh_oauth_token not supported".into(),
+        ))
+    }
+
     /// Downcast support.
     fn as_any(&self) -> &dyn std::any::Any {
         &()
@@ -274,8 +309,14 @@ pub trait LinearApiClient: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct RealLinearApiClient {
     base_url: String,
+    oauth_token_url: String,
     client: reqwest::Client,
     user_agent: String,
+    /// Linear-Channel M3: optional shared complexity tracker.  When set,
+    /// every GraphQL response's `X-RateLimit-Complexity-Used` header is
+    /// recorded against the install id; the supervisor consults the
+    /// tracker before dispatching new webhook deliveries.
+    complexity_tracker: Option<Arc<LinearComplexityTracker>>,
 }
 
 impl Default for RealLinearApiClient {
@@ -289,8 +330,10 @@ impl RealLinearApiClient {
     pub fn new() -> Self {
         Self {
             base_url: DEFAULT_LINEAR_BASE_URL.to_string(),
+            oauth_token_url: LINEAR_OAUTH_TOKEN_URL.to_string(),
             client: reqwest::Client::new(),
             user_agent: "agent-harbor-linear-adapter/1".to_string(),
+            complexity_tracker: None,
         }
     }
 
@@ -300,9 +343,25 @@ impl RealLinearApiClient {
         self
     }
 
+    /// Override the OAuth `/oauth/token` endpoint (tests inject
+    /// wiremock here).
+    pub fn with_oauth_token_url(mut self, url: impl Into<String>) -> Self {
+        self.oauth_token_url = url.into();
+        self
+    }
+
     /// Override the `User-Agent` header.
     pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = user_agent.into();
+        self
+    }
+
+    /// Linear-Channel M3: attach a shared complexity tracker.  Every
+    /// subsequent GraphQL response's complexity-used header records
+    /// against the per-install rolling-hour window.  Clones share the
+    /// same tracker via [`Arc`].
+    pub fn with_complexity_tracker(mut self, tracker: Arc<LinearComplexityTracker>) -> Self {
+        self.complexity_tracker = Some(tracker);
         self
     }
 
@@ -330,7 +389,25 @@ impl RealLinearApiClient {
             .send()
             .await?;
         let status = resp.status();
+        // Linear-Channel M3: snapshot rate-limit headers BEFORE
+        // consuming the response body so we can record complexity
+        // points regardless of whether the response is a success or an
+        // error.  This is the only seam where the adapter sees Linear's
+        // per-request complexity-points usage.
+        let complexity_used: Option<u64> = {
+            let mut hmap: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for (k, v) in resp.headers().iter() {
+                if let Ok(vs) = v.to_str() {
+                    hmap.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+                }
+            }
+            parse_complexity_header(&hmap)
+        };
         let bytes = resp.bytes().await?;
+        if let (Some(tracker), Some(points)) = (self.complexity_tracker.as_ref(), complexity_used) {
+            tracker.record_request(&install.id, points);
+        }
         if !status.is_success() {
             let message: String = serde_json::from_slice::<Value>(&bytes)
                 .ok()
@@ -353,6 +430,92 @@ impl RealLinearApiClient {
             }
         }
         Ok(value)
+    }
+
+    /// Linear-Channel M3: low-level refresh-token grant against the
+    /// configured OAuth `/oauth/token` endpoint.  Reads
+    /// `install.extra["oauth_client_id"]`,
+    /// `install.extra["oauth_client_secret"]`, and
+    /// `install.extra["oauth_refresh_token"]`; on success returns the
+    /// rotated `(access_token, refresh_token, expires_at)` triple.
+    async fn refresh_oauth_token_inner(
+        &self,
+        install: &OrgInstall,
+    ) -> Result<LinearRefreshedToken, LinearError> {
+        let client_id = install
+            .extra
+            .get("oauth_client_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| LinearError::Invalid("install missing oauth_client_id in extra".into()))?
+            .to_string();
+        let client_secret = install
+            .extra
+            .get("oauth_client_secret")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                LinearError::Invalid("install missing oauth_client_secret in extra".into())
+            })?
+            .to_string();
+        let refresh_token = install
+            .extra
+            .get("oauth_refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                LinearError::Invalid("install missing oauth_refresh_token in extra".into())
+            })?
+            .to_string();
+
+        let form = [
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("refresh_token", refresh_token.as_str()),
+        ];
+        let resp = self
+            .client
+            .post(&self.oauth_token_url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| LinearError::Http(e.to_string()))?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| LinearError::Http(e.to_string()))?;
+        if !status.is_success() {
+            let message: String = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("error_description")
+                        .or_else(|| v.get("error"))
+                        .and_then(|m| m.as_str().map(String::from))
+                })
+                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+            return Err(LinearError::Api { message });
+        }
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| LinearError::Http(format!("non-JSON refresh response: {e}")))?;
+        let access_token = value
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| LinearError::Http("refresh response missing access_token".into()))?
+            .to_string();
+        let new_refresh = value
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or(refresh_token);
+        let expires_in =
+            value.get("expires_in").and_then(Value::as_i64).unwrap_or(60 * 60 * 24 * 7);
+        let expires_at = Utc::now().timestamp() + expires_in;
+        Ok(LinearRefreshedToken {
+            access_token,
+            refresh_token: new_refresh,
+            expires_at,
+            expires_in,
+        })
     }
 }
 
@@ -545,6 +708,13 @@ impl LinearApiClient for RealLinearApiClient {
             .collect())
     }
 
+    async fn refresh_oauth_token(
+        &self,
+        install: &OrgInstall,
+    ) -> Result<LinearRefreshedToken, LinearError> {
+        self.refresh_oauth_token_inner(install).await
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -597,6 +767,7 @@ struct MockState {
     agent_session_id: Mutex<Option<String>>,
     post_comment_delay: Mutex<Duration>,
     post_thought_delay: Mutex<Duration>,
+    refresh_response: Mutex<Option<Result<LinearRefreshedToken, LinearError>>>,
 }
 
 impl MockLinearApiClient {
@@ -677,6 +848,13 @@ impl MockLinearApiClient {
     /// Seed the workspace memberships list.
     pub fn set_workspace_memberships(&self, list: Vec<LinearWorkspaceMembership>) {
         *self.inner.memberships.lock().expect("mock memberships lock") = list;
+    }
+
+    /// Seed the response [`Self::refresh_oauth_token`] returns.
+    /// Tests inject either a success ([`LinearRefreshedToken`]) or a
+    /// failure ([`LinearError`]) to exercise the M3 refresh path.
+    pub fn set_refresh_response(&self, response: Result<LinearRefreshedToken, LinearError>) {
+        *self.inner.refresh_response.lock().expect("mock refresh response lock") = Some(response);
     }
 
     /// Seed the comments list (for [`Self::list_issue_comments`]).
@@ -833,6 +1011,20 @@ impl LinearApiClient for MockLinearApiClient {
 
     async fn list_teams(&self, _install: &OrgInstall) -> Result<Vec<LinearTeam>, LinearError> {
         Ok(self.inner.teams.lock().expect("mock teams lock").clone())
+    }
+
+    async fn refresh_oauth_token(
+        &self,
+        _install: &OrgInstall,
+    ) -> Result<LinearRefreshedToken, LinearError> {
+        let scripted =
+            self.inner.refresh_response.lock().expect("mock refresh response lock").clone();
+        match scripted {
+            Some(r) => r,
+            None => Err(LinearError::Invalid(
+                "MockLinearApiClient::refresh_oauth_token: no scripted response".into(),
+            )),
+        }
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

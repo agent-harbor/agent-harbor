@@ -2333,6 +2333,29 @@ async fn handle_linear(
         }
     }
 
+    // Linear-Channel M3: complexity-budget throttle.  When the rolling
+    // window has consumed >= 95 % of the budget for this install, queue
+    // the delivery in-memory and 200-ack so Linear suppresses further
+    // retries.  The background sweeper drains the queue once the window
+    // resets.
+    let install_key = install.id.to_string();
+    if state.linear_complexity_tracker.is_throttled(&install_key) {
+        tracing::info!(
+            install_id = install.id,
+            delivery_id = %delivery_id,
+            pct = state.linear_complexity_tracker.current_pct(&install_key),
+            "chat_webhook/linear: install throttled (>= 95 % complexity); queuing delivery"
+        );
+        state.linear_throttle_queue.enqueue(
+            &install_key,
+            ah_bot_manager::QueuedLinearDelivery {
+                delivery_id: delivery_id.clone(),
+                body: body.to_vec(),
+            },
+        );
+        return ok_empty_json();
+    }
+
     let Some(dispatcher) = state.linear_dispatcher.clone() else {
         tracing::info!(
             install_id = install.id,

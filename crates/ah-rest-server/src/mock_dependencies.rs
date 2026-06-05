@@ -356,6 +356,13 @@ impl MockServerDependencies {
             linear_api_per_row: None,
             linear_api_client: None,
             linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore::new(),
+            linear_complexity_tracker: std::sync::Arc::new(
+                ah_bot_manager::LinearComplexityTracker::new(),
+            ),
+            linear_throttle_queue: std::sync::Arc::new(ah_bot_manager::LinearThrottleQueue::new()),
+            linear_refresh_locks: std::sync::Arc::new(
+                crate::linear_inbound::LinearRefreshLocks::new(),
+            ),
         };
 
         Ok(Self {
@@ -1644,6 +1651,13 @@ impl RealAgentDependencies {
             linear_api_per_row: None,
             linear_api_client: None,
             linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore::new(),
+            linear_complexity_tracker: std::sync::Arc::new(
+                ah_bot_manager::LinearComplexityTracker::new(),
+            ),
+            linear_throttle_queue: std::sync::Arc::new(ah_bot_manager::LinearThrottleQueue::new()),
+            linear_refresh_locks: std::sync::Arc::new(
+                crate::linear_inbound::LinearRefreshLocks::new(),
+            ),
         };
 
         Ok(Self {

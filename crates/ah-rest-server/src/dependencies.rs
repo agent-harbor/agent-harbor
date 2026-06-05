@@ -381,6 +381,17 @@ impl DefaultServerDependencies {
             linear_api_client: None,
             // Linear-Channel M2: install state store always populated.
             linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore::new(),
+            // Linear-Channel M3: complexity tracker + throttle queue +
+            // refresh-coalescing locks always populated.  Tests
+            // override the tracker via state mutation (small budget,
+            // pre-seeded windows) or by reassigning the Arc post-boot.
+            linear_complexity_tracker: std::sync::Arc::new(
+                ah_bot_manager::LinearComplexityTracker::new(),
+            ),
+            linear_throttle_queue: std::sync::Arc::new(ah_bot_manager::LinearThrottleQueue::new()),
+            linear_refresh_locks: std::sync::Arc::new(
+                crate::linear_inbound::LinearRefreshLocks::new(),
+            ),
         };
 
         Ok(Self {

@@ -1915,6 +1915,28 @@ pub struct AppState {
     /// `chat_org_installs` row.  Entries expire after 1 hour.  Always
     /// populated by `DefaultServerDependencies`.
     pub linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore,
+
+    /// Linear-Channel M3: shared per-install complexity-budget tracker.
+    /// Every GraphQL response's `X-RateLimit-Complexity-Used` header is
+    /// recorded against the install's rolling-hour window.  The webhook
+    /// handler consults [`LinearComplexityTracker::is_throttled`]
+    /// before dispatching new deliveries; the supervisor honors the
+    /// alert thresholds when updating `install_metadata.last_error`.
+    /// Always populated; defaults to the production budget.
+    pub linear_complexity_tracker: std::sync::Arc<ah_bot_manager::LinearComplexityTracker>,
+
+    /// Linear-Channel M3: in-memory FIFO of webhook deliveries deferred
+    /// while an install is throttled (95 %+ of the rolling-hour
+    /// budget).  The webhook handler enqueues here on throttle; the
+    /// background sweeper drains once the window resets.  Always
+    /// populated.
+    pub linear_throttle_queue: std::sync::Arc<ah_bot_manager::LinearThrottleQueue>,
+
+    /// Linear-Channel M3: per-install OAuth refresh-token coalescing
+    /// locks.  When two webhook dispatches both notice the access token
+    /// is about to expire, only one hits `/oauth/token`; the other
+    /// waits on the per-install mutex.  Always populated.
+    pub linear_refresh_locks: std::sync::Arc<crate::linear_inbound::LinearRefreshLocks>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the
