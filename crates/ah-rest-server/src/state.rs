@@ -1875,6 +1875,18 @@ pub struct AppState {
     /// Entries expire after 1 hour.  Always populated by
     /// `DefaultServerDependencies`.
     pub gitlab_install_states: crate::handlers::gitlab_oauth::GitLabInstallStateStore,
+
+    /// GitLab-Channel M3: per-install OAuth refresh-token coalescing
+    /// locks.  When two webhook dispatches both notice the access
+    /// token is about to expire, only one actually hits `/oauth/token`;
+    /// the other waits on the per-install mutex.  Always populated.
+    pub gitlab_refresh_locks: std::sync::Arc<crate::gitlab_inbound::GitLabRefreshLocks>,
+
+    /// GitLab-Channel M3: shared queue of webhook deliveries pending
+    /// re-OAuth.  When `install_metadata.needs_reauth == true` the
+    /// webhook handler enqueues here instead of dispatching; the
+    /// admin re-runs the install flow and the drain re-dispatches.
+    pub gitlab_reauth_queue: std::sync::Arc<crate::gitlab_inbound::GitLabReauthQueue>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

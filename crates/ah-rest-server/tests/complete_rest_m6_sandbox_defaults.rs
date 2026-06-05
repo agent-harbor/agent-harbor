@@ -183,6 +183,12 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         gitlab_api_client: None,
         gitlab_install_states: ah_rest_server::handlers::gitlab_oauth::GitLabInstallStateStore::new(
         ),
+        gitlab_refresh_locks: std::sync::Arc::new(
+            ah_rest_server::gitlab_inbound::GitLabRefreshLocks::new(),
+        ),
+        gitlab_reauth_queue: std::sync::Arc::new(
+            ah_rest_server::gitlab_inbound::GitLabReauthQueue::new(),
+        ),
     };
 
     let server = Server::with_state(config, state).await?;

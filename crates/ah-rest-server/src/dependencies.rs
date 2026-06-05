@@ -361,6 +361,15 @@ impl DefaultServerDependencies {
             gitlab_api_per_row: None,
             gitlab_api_client: None,
             gitlab_install_states: crate::handlers::gitlab_oauth::GitLabInstallStateStore::new(),
+            // GitLab-Channel M3: refresh-coalescing locks + reauth
+            // queue.  Always populated; tests can introspect the queue
+            // depth via [`GitLabReauthQueue::queue_len`].
+            gitlab_refresh_locks: std::sync::Arc::new(
+                crate::gitlab_inbound::GitLabRefreshLocks::new(),
+            ),
+            gitlab_reauth_queue: std::sync::Arc::new(
+                crate::gitlab_inbound::GitLabReauthQueue::new(),
+            ),
         };
 
         Ok(Self {

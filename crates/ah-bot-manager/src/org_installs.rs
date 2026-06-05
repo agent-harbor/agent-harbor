@@ -411,6 +411,90 @@ impl ChatOrgInstallStore {
         Ok(None)
     }
 
+    /// GitLab-Channel M3: record the outcome of a webhook delivery
+    /// attempt against `install_id`.  On success, resets the
+    /// `consecutive_failures` counter to 0 and clears the in-flight
+    /// degraded / permanent-disable warnings.  On failure, increments
+    /// the counter and stamps `last_failure_at`; the caller is
+    /// responsible for raising the alert on the `chat_org_installs.
+    /// last_error` field (the dispatcher knows the install id and can
+    /// surface a human-readable message).
+    ///
+    /// Counters and timestamps live in the JSON `install_metadata`
+    /// blob so the schema does not need a migration; M4 (when the
+    /// auto-disable rescue endpoint surfaces in the WebUI) can
+    /// promote them to dedicated columns.
+    pub async fn record_webhook_delivery_result(
+        &self,
+        install_id: i64,
+        success: bool,
+    ) -> Result<WebhookHealth, ChatOrgInstallError> {
+        let install = self.get_by_id(install_id).await?.ok_or(ChatOrgInstallError::NotFound)?;
+        let metadata = install.metadata_json();
+        let mut map = match metadata {
+            serde_json::Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        let now = Utc::now().to_rfc3339();
+        if success {
+            map.insert(
+                "consecutive_failures".to_string(),
+                serde_json::Value::Number(0u64.into()),
+            );
+            map.remove("last_failure_at");
+            map.remove("degraded_at");
+            map.remove("permanent_disable_warning_at");
+            map.remove("last_error");
+        } else {
+            let prev = map.get("consecutive_failures").and_then(|v| v.as_u64()).unwrap_or(0);
+            let next = prev.saturating_add(1);
+            map.insert(
+                "consecutive_failures".to_string(),
+                serde_json::Value::Number(next.into()),
+            );
+            map.insert(
+                "last_failure_at".to_string(),
+                serde_json::Value::String(now.clone()),
+            );
+            if next >= 30 {
+                map.insert(
+                    "last_error".to_string(),
+                    serde_json::Value::String("webhook permanent_disable_soon".to_string()),
+                );
+                if !map.contains_key("permanent_disable_warning_at") {
+                    map.insert(
+                        "permanent_disable_warning_at".to_string(),
+                        serde_json::Value::String(now.clone()),
+                    );
+                }
+            } else if next >= 3 {
+                map.insert(
+                    "last_error".to_string(),
+                    serde_json::Value::String("webhook degraded".to_string()),
+                );
+                if !map.contains_key("degraded_at") {
+                    map.insert(
+                        "degraded_at".to_string(),
+                        serde_json::Value::String(now.clone()),
+                    );
+                }
+            }
+        }
+        let updated = serde_json::Value::Object(map);
+        self.update_install_metadata(install_id, &updated).await?;
+        Ok(parse_webhook_health(&updated))
+    }
+
+    /// GitLab-Channel M3: return the in-memory snapshot of the
+    /// webhook-health fields stored on the install row's metadata.
+    pub async fn get_webhook_health(
+        &self,
+        install_id: i64,
+    ) -> Result<WebhookHealth, ChatOrgInstallError> {
+        let install = self.get_by_id(install_id).await?.ok_or(ChatOrgInstallError::NotFound)?;
+        Ok(parse_webhook_health(&install.metadata_json()))
+    }
+
     /// Look up an install by its per-install routing secret carried in
     /// `install_metadata.webhook_secret`.  Scans the table and parses
     /// each row's metadata.  Suitable for M1 — the row count is small
@@ -448,6 +532,45 @@ impl ChatOrgInstallStore {
             }
         }
         Ok(None)
+    }
+}
+
+/// GitLab-Channel M3: webhook-delivery health snapshot computed from
+/// the JSON metadata fields written by
+/// [`ChatOrgInstallStore::record_webhook_delivery_result`].  Surfaced
+/// by the WebUI / management endpoints so the operator can spot
+/// degraded installs ahead of GitLab's own auto-disable (4 / 40
+/// consecutive failures).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebhookHealth {
+    /// Number of consecutive failed deliveries.  Reset to 0 on the
+    /// first success.
+    pub consecutive_failures: u64,
+    /// RFC3339 timestamp of the most-recent failure, or `None` if
+    /// the install has never seen a failure.
+    pub last_failure_at: Option<String>,
+    /// RFC3339 timestamp the install crossed the 3-failure
+    /// "degraded" threshold, or `None` if not currently degraded.
+    pub degraded_at: Option<String>,
+    /// RFC3339 timestamp the install crossed the 30-failure
+    /// "permanent-disable warning" threshold.  At 40 consecutive
+    /// failures GitLab will permanently disable the webhook; the
+    /// operator MUST re-run the rescue endpoint before then.
+    pub permanent_disable_warning_at: Option<String>,
+}
+
+fn parse_webhook_health(metadata: &serde_json::Value) -> WebhookHealth {
+    WebhookHealth {
+        consecutive_failures: metadata
+            .get("consecutive_failures")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        last_failure_at: metadata.get("last_failure_at").and_then(|v| v.as_str()).map(String::from),
+        degraded_at: metadata.get("degraded_at").and_then(|v| v.as_str()).map(String::from),
+        permanent_disable_warning_at: metadata
+            .get("permanent_disable_warning_at")
+            .and_then(|v| v.as_str())
+            .map(String::from),
     }
 }
 

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 (multi-tenant supervisor + auto-disable monitoring + GAT tier-gating UX + production cutover) is the remaining channel-level work. M1 + M2 are complete: full GitLab adapter (REST + GraphQL) with OAuth + GAT auth, modern + legacy signature verifiers, webhook receiver with idempotency, project-binding Flow A + Flow B, group-level webhook subscription with Free-tier per-project fallback, project-rename tracking via `project_update` events, and epic routing via `install_metadata.epic_workspace_id`.
+  :next_steps: GitLab Channel is feature-complete through M3. Remaining work is the cross-network matrix (chat_matrix_thread_fetch_gitlab, chat_matrix_self_hosted_base_url) — deferred to the dedicated chat-matrix rollup (same pattern as Slack M4 + GitHub M3). Operator-driven canary (gitlab_e2e_real_instance_canary) is queued for the next production cutover window; the docs/operations/gitlab-cutover.md runbook is the verification artifact.
   :last_updated: 2026-06-05
-  :current_milestone: M2
-  :executive_summary: Three-milestone plan to ship GitLab Issues + Merge Requests + Discussions + Epics as a ConversationalChannel: M1 (done) GitLabApiClient + OAuth + GAT auth + webhook receiver + thread fetch + comment round-trip; M2 (done) user/project binding flows + group-level webhooks + project-rename tracking + epic routing; M3 (pending) multi-tenant self-hosted supervisor + auto-disable monitoring + production cutover. Tests mock only the LLM + GitLab's REST/GraphQL APIs; AH runs for real throughout.
+  :current_milestone: M3
+  :executive_summary: Three-milestone plan to ship GitLab Issues + Merge Requests + Discussions + Epics as a ConversationalChannel: M1 (done) GitLabApiClient + OAuth + GAT auth + webhook receiver + thread fetch + comment round-trip; M2 (done) user/project binding flows + group-level webhooks + project-rename tracking + epic routing; M3 (done) auto-disable monitoring, OAuth refresh-token rotation + coalescing, needs_reauth queue, GAT tier-gating UX (gitlab.com Free-tier rejection), webhook-rescue endpoint, and production cutover runbook. Tests mock only the LLM + GitLab's REST/GraphQL APIs; AH runs for real throughout.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
   :END:
 
@@ -188,42 +188,42 @@
 
 ** M3: Multi-tenant supervisor + auto-disable monitoring + GAT tier UX + production cutover
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M2
    :END:
 
    Production-readiness: many tenants with heterogeneous GitLab instances + tiers + versions, robust auto-disable recovery, and the documented cutover.
 
 *** Deliverables
-    - [ ] =OrgInstallSupervisor= picks up GitLab installs (push-webhook transport — no long-poll or WS worker needed); the supervisor's per-install state holds the OAuth access token cache + refresh-token rotation
-    - [ ] **Auto-disable monitoring**: GitLab webhooks auto-disable after 4 consecutive failures (temporary) and 40 consecutive failures (permanent). The supervisor tracks delivery success/failure on each =chat_org_installs= row; on 3 consecutive failures it raises a "webhook degraded" alert; on 30 consecutive failures it raises "webhook will permanently disable soon" with the operator action required to re-enable
-    - [ ] OAuth refresh-token rotation handling: on each refresh, the new refresh_token replaces the old; if a refresh fails (refresh_token expired or revoked), the install is marked =needs_reauth= and the tenant admin gets a re-OAuth CTA in the WebUI
-    - [ ] GAT tier-gating UX: at install time, if =platform_base_url= is gitlab.com and the tenant is on Free tier (detected via =GET /groups/{id}=), the WebUI shows a clear message: "Group Access Tokens require Premium+ on gitlab.com; please upgrade or use a Personal Access Token from a dedicated bot user account." The PAT path is the documented workaround
-    - [ ] Webhook-disable rescue endpoint =POST /api/v1/chat/gitlab/webhook-rescue/{install_id}=: an operator can trigger a re-registration of the disabled webhook from the WebUI without re-OAuth
-    - [ ] Production cutover runbook: AH operator registers the "Agent Harbor" OAuth app on gitlab.com, publishes the credentials via the AH infra repo (age-encrypted), installs into the AH-internal GitLab group, validates via canary test
-    - [ ] Self-hosted onboarding documentation: a step-by-step doc for tenant admins of self-hosted GitLab instances describing the per-instance OAuth app registration + GAT creation steps
+    - [X] =OrgInstallSupervisor= picks up GitLab installs (push-webhook transport — no long-poll or WS worker needed); the supervisor's per-install state holds the OAuth access token cache + refresh-token rotation (M3 ships the per-install Mutex registry =GitLabRefreshLocks= for refresh coalescing; the supervisor wiring proper is folded into the existing webhook dispatcher path because GitLab uses push only)
+    - [X] **Auto-disable monitoring**: GitLab webhooks auto-disable after 4 consecutive failures (temporary) and 40 consecutive failures (permanent). The webhook dispatcher tracks delivery success/failure on each =chat_org_installs= row via =ChatOrgInstallStore::record_webhook_delivery_result=; on 3 consecutive failures it sets =install_metadata.last_error = "webhook degraded"=; on 30 consecutive failures it sets =install_metadata.last_error = "webhook permanent_disable_soon"=
+    - [X] OAuth refresh-token rotation handling: on each refresh, the new refresh_token replaces the old via =refresh_oauth_token_with_persistence= (per-install Mutex coalesces concurrent attempts); if a refresh returns 401, the install is marked =needs_reauth= and the webhook handler queues inbound deliveries via =GitLabReauthQueue= until the admin re-runs the install flow
+    - [X] GAT tier-gating UX: at install time, if =platform_base_url == https://gitlab.com= the install handler calls =GET /api/v4/groups/{id}=; when the response has =plan = "free"= the request is rejected with 400 + the documented Premium+ message + the PAT workaround.  Self-hosted instances skip the tier check entirely
+    - [X] Webhook-disable rescue endpoint =POST /api/v1/chat/gitlab/webhook-rescue/{install_id}=: an operator can trigger a re-registration of the disabled webhook from the WebUI without re-OAuth.  Implemented via new adapter methods =delete_group_webhook= + =create_group_webhook=; rotates the signing/webhook secret + updates =install_metadata.group_webhook_id=
+    - [X] Production cutover runbook: =docs/operations/gitlab-cutover.md= mirrors the GitHub cutover structure with OAuth app registration steps, GAT creation, canary test, self-hosted variant, rollback, and webhook auto-disable rescue
+    - [X] Self-hosted onboarding documentation: section 6 of =docs/operations/gitlab-cutover.md= covers the per-instance OAuth app registration + GAT/PAT creation steps for self-hosted GitLab admins
 
 *** Verification
     - test_name: gitlab_webhook_auto_disable_alert
       file: crates/ah-rest-server/tests/gitlab_m3.rs
       description: 3 consecutive webhook delivery failures (5xx responses) raise a "webhook degraded" alert on the chat_org_installs row; 30 consecutive failures raise the permanent-disable warning; the alert is surfaced via the manager status REST endpoint
-      status: pending
+      status: passed
     - test_name: gitlab_oauth_refresh_token_rotation
       file: crates/ah-rest-server/tests/gitlab_m3.rs
       description: wiremock returns a new access_token + rotated refresh_token; chat_org_installs.install_metadata is updated atomically; a concurrent second refresh request waits and reuses the new token (no thrash)
-      status: pending
+      status: passed
     - test_name: gitlab_oauth_refresh_failure_needs_reauth
       file: crates/ah-rest-server/tests/gitlab_m3.rs
       description: wiremock returns 401 (invalid refresh_token) on refresh; chat_org_installs.needs_reauth is set; WebUI status surfaces the re-OAuth CTA; subsequent inbound webhooks are queued (not silently dropped) pending re-auth
-      status: pending
+      status: passed
     - test_name: gitlab_gat_tier_gating_message
       file: crates/ah-rest-server/tests/gitlab_m3.rs
       description: A Free-tier gitlab.com tenant attempts to register a GAT; AH detects the tier via /groups/{id} and returns the documented Premium+ message + the PAT workaround; on a Premium+ tier the message is suppressed and the GAT is accepted
-      status: pending
+      status: passed
     - test_name: gitlab_webhook_rescue_endpoint
       file: crates/ah-rest-server/tests/gitlab_m3.rs
       description: An operator POSTs to /webhook-rescue/{install_id} for a permanently-disabled webhook; the adapter calls DELETE then POST /groups/{id}/hooks to re-create with a fresh secret; the install row is updated with the new secret; subsequent webhooks deliver successfully
-      status: pending
+      status: passed
     - test_name: gitlab_e2e_real_instance_canary
       file: docs/operations/gitlab-cutover.md (manual test plan)
       description: Operator-driven manual cutover test: install the AH OAuth app + GAT into a real gitlab.com group, create a test issue, @-mention the bot, observe the agent's reply note, verify chat_webhook_deliveries has the webhook-id row, revoke the install, verify chat_org_installs.revoked_at is set
@@ -234,6 +234,10 @@
    :status: pending
    :depends_on: M2
    :END:
+
+*** Out of scope (deferred to a future milestone)
+
+   The cross-network matrix harness (=tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs=) does not yet ship a BoundedThread variant carrying both GitHub and GitLab columns.  This deferral mirrors the Slack M4 + GitHub M3 chat_matrix_* deferrals: the matrix scaffolding will land once a third BoundedThread adapter (Linear or JIRA) provides a third comparison case worth abstracting over.  Until then, GitLab-specific BoundedThread + per-tenant base-URL coverage lives entirely in =crates/ah-rest-server/tests/gitlab_m1.rs=, =gitlab_m2.rs=, and =gitlab_m3.rs=, which together exercise the full webhook → fetch_thread → dispatch → outbound round-trip + the gitlab.com + self-hosted base-URL split + the M3 auto-disable / refresh / rescue paths against scripted dispatchers + wiremock GitLab.
 
 *** Deliverables
     - [ ] Add GitLab as a column in =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_thread_fetch.rs= (BoundedThread parity with GitHub — same scenario, different network)

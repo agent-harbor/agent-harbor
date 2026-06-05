@@ -25,8 +25,97 @@
 //! a passthrough resolver; M2 will ship the production-shaped variant.
 
 use ah_bot_manager::adapters::gitlab::events::ParsedGitLabEvent;
-use ah_bot_manager::{ChatOrgInstall, GitLabApiClient, GitLabIssuableKind};
-use std::sync::Arc;
+use ah_bot_manager::{
+    ChatOrgInstall, ChatOrgInstallStore, GitLabApiClient, GitLabError, GitLabIssuableKind,
+    GitLabRefreshedToken,
+};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+// ---------------------------------------------------------------------------
+// M3: needs_reauth queue + per-install OAuth refresh locks
+// ---------------------------------------------------------------------------
+
+/// GitLab-Channel M3: one delivery queued behind an install whose
+/// OAuth refresh has failed (`install_metadata.needs_reauth == true`).
+/// Stored verbatim so the drain after re-auth can re-dispatch via the
+/// regular webhook path.
+#[derive(Debug, Clone)]
+pub struct QueuedGitLabDelivery {
+    /// `webhook-id` header value.  Used for the dedup-table lookup the
+    /// drain repeats on re-dispatch.
+    pub delivery_id: String,
+    /// Raw webhook body bytes.  Re-parsed at drain time.
+    pub body: Vec<u8>,
+}
+
+/// GitLab-Channel M3: shared per-install reauth queue.  When the
+/// adapter detects an expired/revoked OAuth refresh token (401 from
+/// `/oauth/token`), the install row's `install_metadata.needs_reauth`
+/// flag flips to `true` and inbound webhooks are queued here instead
+/// of being dispatched.  The admin re-runs the install flow; on
+/// success, the queue is drained.
+#[derive(Debug, Default)]
+pub struct GitLabReauthQueue {
+    queues: Mutex<HashMap<i64, VecDeque<QueuedGitLabDelivery>>>,
+}
+
+impl GitLabReauthQueue {
+    /// Construct an empty queue.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue a delivery for `install_id`.
+    pub fn enqueue(&self, install_id: i64, delivery: QueuedGitLabDelivery) {
+        let mut queues = self.queues.lock().expect("gitlab reauth queue lock");
+        queues.entry(install_id).or_default().push_back(delivery);
+    }
+
+    /// Drain (and clear) the queue for `install_id`.
+    pub fn drain(&self, install_id: i64) -> Vec<QueuedGitLabDelivery> {
+        let mut queues = self.queues.lock().expect("gitlab reauth queue lock");
+        queues
+            .remove(&install_id)
+            .map(|q| q.into_iter().collect::<Vec<_>>())
+            .unwrap_or_default()
+    }
+
+    /// Current queue depth for `install_id` (test-only).
+    pub fn queue_len(&self, install_id: i64) -> usize {
+        let queues = self.queues.lock().expect("gitlab reauth queue lock");
+        queues.get(&install_id).map(|q| q.len()).unwrap_or(0)
+    }
+}
+
+/// GitLab-Channel M3: per-install Mutex registry used to coalesce
+/// concurrent OAuth `refresh_oauth_token` attempts.  When two webhook
+/// dispatches both notice the access token is about to expire and try
+/// to refresh, only one actually hits `/oauth/token`; the other waits
+/// on the per-install mutex and then reads the already-rotated tokens
+/// from the install row.
+#[derive(Debug, Default)]
+pub struct GitLabRefreshLocks {
+    inner: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl GitLabRefreshLocks {
+    /// Construct an empty lock registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Get-or-lazily-insert the mutex for `install_id`.  Held by the
+    /// caller across the refresh round-trip + the metadata persist
+    /// call.
+    pub fn lock_for(&self, install_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut inner = self.inner.lock().expect("gitlab refresh locks");
+        inner
+            .entry(install_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // M2: comment-body command parsers
@@ -238,6 +327,11 @@ pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
 pub struct ScriptedGitLabDispatcher {
     seen: std::sync::Mutex<Vec<(ChatOrgInstall, ParsedGitLabEvent)>>,
     reply_body: String,
+    /// GitLab-Channel M3: when set, every `dispatch` call returns
+    /// `Err` so the webhook handler exercises the
+    /// auto-disable-monitoring path.  Set via
+    /// [`Self::set_always_fail`].
+    always_fail: std::sync::Mutex<bool>,
 }
 
 impl ScriptedGitLabDispatcher {
@@ -247,12 +341,22 @@ impl ScriptedGitLabDispatcher {
         Arc::new(Self {
             seen: std::sync::Mutex::new(Vec::new()),
             reply_body: reply_body.into(),
+            always_fail: std::sync::Mutex::new(false),
         })
     }
 
     /// Snapshot of events recorded so far.
     pub fn seen(&self) -> Vec<(ChatOrgInstall, ParsedGitLabEvent)> {
         self.seen.lock().expect("scripted gitlab dispatcher seen lock").clone()
+    }
+
+    /// GitLab-Channel M3: flip the dispatcher's "always fail" mode so
+    /// every subsequent `dispatch` returns `Err`.  Used by
+    /// `gitlab_webhook_auto_disable_alert` to drive the
+    /// consecutive-failure counter past the degraded and
+    /// permanent-disable thresholds.
+    pub fn set_always_fail(&self, fail: bool) {
+        *self.always_fail.lock().expect("always_fail lock") = fail;
     }
 }
 
@@ -272,6 +376,12 @@ impl GitLabInboundDispatcher for ScriptedGitLabDispatcher {
             .lock()
             .expect("scripted gitlab dispatcher seen lock")
             .push((install.clone(), event.clone()));
+
+        // GitLab-Channel M3: synthetic-failure mode for the
+        // auto-disable-monitoring test.
+        if *self.always_fail.lock().expect("always_fail lock") {
+            return Err(anyhow::anyhow!("scripted dispatcher: always_fail mode"));
+        }
 
         let kind: GitLabIssuableKind = event.thread_kind.into();
         // Epics route under group_id; issue/MR under project_id.
@@ -299,5 +409,117 @@ impl GitLabInboundDispatcher for ScriptedGitLabDispatcher {
                 .map_err(|e| anyhow::anyhow!("post_note: {e}"))?;
         }
         Ok(())
+    }
+}
+
+/// GitLab-Channel M3: refresh an install's OAuth tokens with
+/// concurrency-coalescing + persistence.
+///
+/// The function acquires the per-install Mutex from `locks` so
+/// concurrent callers for the same install coalesce into a single
+/// network round-trip.  The winning caller hits `/oauth/token` via
+/// `client.refresh_oauth_token`, persists the rotated
+/// `(access_token, refresh_token, expires_at)` triple atomically to
+/// `install_metadata` via `installs.update_install_metadata`, then
+/// releases the lock.  The losing caller re-reads the install row
+/// after the lock releases and returns the already-rotated tokens
+/// from metadata.
+///
+/// On a `GitLabError::NeedsReauth` from the refresh round-trip the
+/// install row's metadata is updated with `needs_reauth = true` so
+/// the webhook handler queues subsequent deliveries.
+pub async fn refresh_oauth_token_with_persistence(
+    client: &Arc<dyn GitLabApiClient>,
+    installs: &ChatOrgInstallStore,
+    locks: &GitLabRefreshLocks,
+    install_id: i64,
+) -> Result<GitLabRefreshedToken, GitLabError> {
+    let lock = locks.lock_for(install_id);
+    let _guard = lock.lock().await;
+
+    // Re-read the install AFTER acquiring the lock so the losing
+    // caller sees the rotated tokens written by the winner.
+    let install = installs
+        .get_by_id(install_id)
+        .await
+        .map_err(|e| GitLabError::Http(format!("get_by_id: {e}")))?
+        .ok_or_else(|| GitLabError::Invalid(format!("install {install_id} not found")))?;
+    let metadata = install.metadata_json();
+
+    // Coalesce: if a recent refresh already rotated the tokens
+    // (within ~5 s, well inside the OAuth refresh buffer), reuse them.
+    let cached_expires_at = metadata.get("oauth_expires_at").and_then(|v| v.as_i64()).unwrap_or(0);
+    let cached_access = metadata
+        .get("oauth_access_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let cached_refresh = metadata
+        .get("oauth_refresh_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let now = chrono::Utc::now().timestamp();
+    if !cached_access.is_empty()
+        && cached_expires_at
+            > now + ah_bot_manager::adapters::gitlab::auth::OAUTH_REFRESH_BUFFER_SECS
+    {
+        return Ok(GitLabRefreshedToken {
+            access_token: cached_access,
+            refresh_token: cached_refresh,
+            expires_at: cached_expires_at,
+            expires_in: cached_expires_at - now,
+        });
+    }
+
+    let org = install_to_org(&install);
+    let result = client.refresh_oauth_token(&org).await;
+    match result {
+        Ok(refreshed) => {
+            // Persist the rotated tokens atomically.
+            let mut map = match metadata {
+                serde_json::Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            };
+            map.insert(
+                "oauth_access_token".to_string(),
+                serde_json::Value::String(refreshed.access_token.clone()),
+            );
+            map.insert(
+                "oauth_refresh_token".to_string(),
+                serde_json::Value::String(refreshed.refresh_token.clone()),
+            );
+            map.insert(
+                "oauth_expires_at".to_string(),
+                serde_json::Value::Number(refreshed.expires_at.into()),
+            );
+            // Clear any prior reauth flag — we just successfully
+            // refreshed.
+            map.remove("needs_reauth");
+            installs
+                .update_install_metadata(install_id, &serde_json::Value::Object(map))
+                .await
+                .map_err(|e| GitLabError::Http(format!("update_install_metadata: {e}")))?;
+            Ok(refreshed)
+        }
+        Err(GitLabError::NeedsReauth) => {
+            // Flip the install's needs_reauth flag so the webhook
+            // handler queues subsequent deliveries.
+            let mut map = match metadata {
+                serde_json::Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            };
+            map.insert("needs_reauth".to_string(), serde_json::Value::Bool(true));
+            map.insert(
+                "last_error".to_string(),
+                serde_json::Value::String("oauth_refresh_token rejected".to_string()),
+            );
+            installs
+                .update_install_metadata(install_id, &serde_json::Value::Object(map))
+                .await
+                .map_err(|e| GitLabError::Http(format!("update_install_metadata: {e}")))?;
+            Err(GitLabError::NeedsReauth)
+        }
+        Err(e) => Err(e),
     }
 }

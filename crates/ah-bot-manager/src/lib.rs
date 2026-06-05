@@ -97,9 +97,9 @@ pub use adapters::github::{
 pub use adapters::gitlab::{
     DEFAULT_GITLAB_BASE_URL, GITLAB_CHANNEL_TYPE, GITLAB_DELIVERY_HEADER,
     GITLAB_LEGACY_TOKEN_HEADER, GITLAB_SIGNATURE_HEADER, GitLabApiClient, GitLabDiscussion,
-    GitLabError, GitLabIssuableKind, GitLabIssue, GitLabMergeRequest, GitLabNote, GitLabProject,
-    GitLabProjectMember, GitLabRefreshedToken, GitLabThreadKind, GitLabUser, MockGitLabApiClient,
-    ParsedGitLabEvent, PostNoteCall, RealGitLabApiClient,
+    GitLabError, GitLabGroup, GitLabIssuableKind, GitLabIssue, GitLabMergeRequest, GitLabNote,
+    GitLabProject, GitLabProjectMember, GitLabRefreshedToken, GitLabThreadKind, GitLabUser,
+    MockGitLabApiClient, ParsedGitLabEvent, PostNoteCall, RealGitLabApiClient,
 };
 pub use adapters::slack::{
     MockSlackApiClient, MockSocketModeTransport, PostMessageCall, RealSlackApiClient,
@@ -107,7 +107,7 @@ pub use adapters::slack::{
     SlackError, SlackMessage, SlackUser, SocketModeAck, SocketModeTransport,
 };
 pub use org_installs::{
-    ChatOrgInstall, ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams,
+    ChatOrgInstall, ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams, WebhookHealth,
 };
 pub use project_bindings::{
     ChatProjectBinding, ChatProjectBindingError, ChatProjectBindingStore,

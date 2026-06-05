@@ -97,6 +97,13 @@ pub enum GitLabError {
     /// Local protocol violation (missing token, malformed install).
     #[error("invalid request: {0}")]
     Invalid(String),
+    /// GitLab-Channel M3: OAuth refresh failed with a 401 (expired or
+    /// revoked refresh token).  The webhook handler interprets this
+    /// as a signal to flip `install_metadata.needs_reauth = true` and
+    /// queue subsequent deliveries until the admin re-runs the
+    /// install flow.
+    #[error("OAuth refresh token rejected; install needs re-authentication")]
+    NeedsReauth,
 }
 
 impl From<reqwest::Error> for GitLabError {
@@ -183,6 +190,27 @@ pub struct GitLabProject {
     pub path_with_namespace: String,
     /// Default branch name.
     pub default_branch: String,
+}
+
+/// GitLab-Channel M3: group record returned by `GET /groups/{id}`.
+/// Used by the GAT tier-gating UX: gitlab.com tenants on the Free
+/// plan see `plan == "free"` here and the install handler returns a
+/// documented Premium+ message + PAT workaround.  Self-hosted
+/// instances generally don't expose the `plan` field at all, so the
+/// tier check is gitlab.com-only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitLabGroup {
+    /// Numeric group id.
+    pub id: u64,
+    /// Display-friendly path (e.g. `acme/eng`).
+    pub full_path: String,
+    /// Display name.
+    pub name: String,
+    /// Subscription plan name on gitlab.com (`"free"`, `"premium"`,
+    /// `"ultimate"`, ...).  `None` on self-hosted instances which
+    /// don't surface the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
 }
 
 /// Single note inside a discussion.
@@ -391,6 +419,39 @@ pub trait GitLabApiClient: Send + Sync {
         &self,
         install: &OrgInstall,
     ) -> Result<GitLabRefreshedToken, GitLabError>;
+
+    /// GitLab-Channel M3: fetch a group's metadata.  Used by the GAT
+    /// tier-gating UX to detect the tenant's subscription plan on
+    /// gitlab.com.  `group_id_or_path` accepts either the numeric id
+    /// or the URL-encoded full path.
+    async fn get_group(
+        &self,
+        install: &OrgInstall,
+        group_id_or_path: &str,
+    ) -> Result<GitLabGroup, GitLabError>;
+
+    /// GitLab-Channel M3: delete the group-level webhook identified by
+    /// `hook_id`.  Used by the webhook-rescue endpoint as the first
+    /// step of the rotate-secret + re-register sequence.
+    async fn delete_group_webhook(
+        &self,
+        install: &OrgInstall,
+        group_id_or_path: &str,
+        hook_id: u64,
+    ) -> Result<(), GitLabError>;
+
+    /// GitLab-Channel M3: create a fresh group-level webhook against
+    /// `webhook_url` signed by `signing_secret`.  Used by the
+    /// webhook-rescue endpoint after the matching
+    /// [`Self::delete_group_webhook`] call.  Returns the new hook's
+    /// numeric id.
+    async fn create_group_webhook(
+        &self,
+        install: &OrgInstall,
+        group_id_or_path: &str,
+        webhook_url: &str,
+        signing_secret: &str,
+    ) -> Result<u64, GitLabError>;
 
     /// Downcast support, mirroring the GitHub + Slack adapter
     /// pattern.
@@ -847,14 +908,124 @@ impl GitLabApiClient for RealGitLabApiClient {
             .ok_or_else(|| {
                 GitLabError::Invalid("install missing oauth_refresh_token".to_string())
             })?;
-        refresh_oauth_token_against(
+        let result = refresh_oauth_token_against(
             &self.client,
             &self.oauth_token_endpoint(install),
             client_id,
             client_secret,
             refresh_token,
         )
-        .await
+        .await;
+        // GitLab-Channel M3: 401 means the refresh token was rejected
+        // (expired or revoked).  Translate to `NeedsReauth` so the
+        // webhook handler can flip `install_metadata.needs_reauth`
+        // and queue subsequent deliveries.
+        if let Err(GitLabError::Api { status: 401, .. }) = &result {
+            return Err(GitLabError::NeedsReauth);
+        }
+        result
+    }
+
+    async fn get_group(
+        &self,
+        install: &OrgInstall,
+        group_id_or_path: &str,
+    ) -> Result<GitLabGroup, GitLabError> {
+        let token = Self::group_access_token(install)?;
+        let url = self.rest_endpoint(
+            install,
+            &format!("/groups/{}", urlencoding::encode(group_id_or_path)),
+        );
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, &self.user_agent)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await?;
+        let value = self.handle_response(resp).await?;
+        Ok(GitLabGroup {
+            id: value.get("id").and_then(Value::as_u64).unwrap_or(0),
+            full_path: value
+                .get("full_path")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("path").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string(),
+            name: value.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+            plan: value.get("plan").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    async fn delete_group_webhook(
+        &self,
+        install: &OrgInstall,
+        group_id_or_path: &str,
+        hook_id: u64,
+    ) -> Result<(), GitLabError> {
+        let token = Self::group_access_token(install)?;
+        let url = self.rest_endpoint(
+            install,
+            &format!(
+                "/groups/{}/hooks/{hook_id}",
+                urlencoding::encode(group_id_or_path)
+            ),
+        );
+        let resp = self
+            .client
+            .delete(url)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, &self.user_agent)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await?;
+        let status = resp.status();
+        // 404 is acceptable — the hook may already have been deleted
+        // on the GitLab side (auto-disable removes it).  Other non-
+        // success statuses are propagated as Api errors.
+        if status.is_success() || status.as_u16() == 404 {
+            let _ = resp.bytes().await;
+            return Ok(());
+        }
+        let _ = self.handle_response(resp).await?;
+        Ok(())
+    }
+
+    async fn create_group_webhook(
+        &self,
+        install: &OrgInstall,
+        group_id_or_path: &str,
+        webhook_url: &str,
+        signing_secret: &str,
+    ) -> Result<u64, GitLabError> {
+        let token = Self::group_access_token(install)?;
+        let url = self.rest_endpoint(
+            install,
+            &format!("/groups/{}/hooks", urlencoding::encode(group_id_or_path)),
+        );
+        let payload = serde_json::json!({
+            "url": webhook_url,
+            "token": signing_secret,
+            "push_events": false,
+            "issues_events": true,
+            "merge_requests_events": true,
+            "note_events": true,
+            "confidential_note_events": true,
+            "tag_push_events": false,
+            "enable_ssl_verification": true,
+        });
+        let resp = self
+            .client
+            .post(url)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, &self.user_agent)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(&payload)
+            .send()
+            .await?;
+        let value = self.handle_response(resp).await?;
+        Ok(value.get("id").and_then(Value::as_u64).unwrap_or(0))
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -947,6 +1118,10 @@ struct MockState {
     outbox: Mutex<Vec<PostNoteCall>>,
     next_note_id: Mutex<u64>,
     refresh_result: Mutex<Option<GitLabRefreshedToken>>,
+    // GitLab-Channel M3 seeding surface.
+    groups: Mutex<std::collections::HashMap<String, GitLabGroup>>,
+    deleted_group_hooks: Mutex<Vec<(String, u64)>>,
+    created_group_hooks: Mutex<Vec<(String, u64, String, String)>>,
 }
 
 fn thread_key(project_id: u64, iid: u32, kind: GitLabIssuableKind) -> String {
@@ -1029,6 +1204,36 @@ impl MockGitLabApiClient {
     /// Seed the response [`Self::refresh_oauth_token`] returns.
     pub fn set_refresh_result(&self, result: GitLabRefreshedToken) {
         *self.inner.refresh_result.lock().expect("mock refresh lock") = Some(result);
+    }
+
+    /// GitLab-Channel M3: seed a group record keyed by id-or-path
+    /// string.  Looked up by [`Self::get_group`].
+    pub fn set_group(&self, group_id_or_path: &str, group: GitLabGroup) {
+        self.inner
+            .groups
+            .lock()
+            .expect("mock groups lock")
+            .insert(group_id_or_path.to_string(), group);
+    }
+
+    /// GitLab-Channel M3: snapshot of every
+    /// `delete_group_webhook` call (group, hook_id).
+    pub fn deleted_group_hooks(&self) -> Vec<(String, u64)> {
+        self.inner
+            .deleted_group_hooks
+            .lock()
+            .expect("mock deleted_group_hooks lock")
+            .clone()
+    }
+
+    /// GitLab-Channel M3: snapshot of every `create_group_webhook` call
+    /// (group, hook_id, webhook_url, signing_secret).
+    pub fn created_group_hooks(&self) -> Vec<(String, u64, String, String)> {
+        self.inner
+            .created_group_hooks
+            .lock()
+            .expect("mock created_group_hooks lock")
+            .clone()
     }
 
     fn next_id(&self) -> u64 {
@@ -1282,6 +1487,60 @@ impl GitLabApiClient for MockGitLabApiClient {
                 status: 500,
                 message: "no scripted refresh_result".to_string(),
             })
+    }
+
+    async fn get_group(
+        &self,
+        _install: &OrgInstall,
+        group_id_or_path: &str,
+    ) -> Result<GitLabGroup, GitLabError> {
+        self.inner
+            .groups
+            .lock()
+            .expect("mock groups lock")
+            .get(group_id_or_path)
+            .cloned()
+            .ok_or_else(|| GitLabError::Api {
+                status: 404,
+                message: format!("no scripted group for id={group_id_or_path}"),
+            })
+    }
+
+    async fn delete_group_webhook(
+        &self,
+        _install: &OrgInstall,
+        group_id_or_path: &str,
+        hook_id: u64,
+    ) -> Result<(), GitLabError> {
+        self.inner
+            .deleted_group_hooks
+            .lock()
+            .expect("mock deleted_group_hooks lock")
+            .push((group_id_or_path.to_string(), hook_id));
+        Ok(())
+    }
+
+    async fn create_group_webhook(
+        &self,
+        _install: &OrgInstall,
+        group_id_or_path: &str,
+        webhook_url: &str,
+        signing_secret: &str,
+    ) -> Result<u64, GitLabError> {
+        let mut counter = self.inner.next_note_id.lock().expect("mock note id lock");
+        *counter += 1;
+        let hook_id = 700_000 + *counter;
+        self.inner
+            .created_group_hooks
+            .lock()
+            .expect("mock created_group_hooks lock")
+            .push((
+                group_id_or_path.to_string(),
+                hook_id,
+                webhook_url.to_string(),
+                signing_secret.to_string(),
+            ));
+        Ok(hook_id)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

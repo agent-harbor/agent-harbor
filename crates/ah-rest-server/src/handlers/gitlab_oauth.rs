@@ -39,6 +39,7 @@
 //! `POST /chat/start-tokens` for `network=gitlab`).
 
 use crate::error::ServerError;
+use crate::gitlab_inbound::install_to_org;
 use crate::state::AppState;
 use ah_bot_manager::{
     CHAT_USER_BIND_SCOPE, ChannelStore, CreateChannelParams, CreateOrgInstallParams, JtiSeenSet,
@@ -47,7 +48,7 @@ use ah_bot_manager::{
 use ah_local_db::{TenantContext, TenantId};
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
@@ -462,6 +463,53 @@ pub async fn install_gat(
     // Drain the body so the connection can be returned to the pool.
     let _ = resp.bytes().await;
 
+    // GitLab-Channel M3: GAT tier-gating UX.  When this install is on
+    // gitlab.com, look up the group's plan via `/api/v4/groups/{id}`
+    // BEFORE storing the GAT.  Free-tier groups can't mint Group
+    // Access Tokens (it's a Premium+ feature) so we surface a clear
+    // error pointing the admin at the PAT workaround instead of
+    // letting the install proceed with an unusable token.
+    //
+    // Self-hosted instances don't surface the `plan` field at all,
+    // so we skip the tier check for any base URL other than
+    // gitlab.com.
+    let normalized_base = base_url.trim_end_matches('/');
+    if normalized_base == "https://gitlab.com" || normalized_base == "http://gitlab.com" {
+        let group_url = format!(
+            "{}/api/v4/groups/{}",
+            normalized_base,
+            urlencoding::encode(&install.platform_org_id),
+        );
+        let resp = http
+            .get(&group_url)
+            .bearer_auth(&req.group_access_token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|e| ServerError::Internal(format!("GET {group_url}: {e}")))?;
+        let status = resp.status();
+        if status.is_success() {
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| ServerError::Internal(format!("group json: {e}")))?;
+            let plan = body.get("plan").and_then(|v| v.as_str()).unwrap_or("");
+            if plan.eq_ignore_ascii_case("free") {
+                return Err(ServerError::BadRequest(
+                    "Group Access Tokens require Premium+ on gitlab.com. \
+                     Either upgrade the group's subscription or paste a \
+                     Personal Access Token (PAT) from a dedicated bot user \
+                     account as the workaround."
+                        .to_string(),
+                ));
+            }
+        }
+        // Non-success on the tier probe (e.g. 401/403/404) is
+        // tolerated — the GAT itself already validated against /user
+        // above; missing group-read scope just means we can't gate by
+        // tier and we let the install proceed.
+    }
+
     // Persist the GAT into `install_metadata.group_access_token`.
     let mut metadata = install.metadata_json();
     let map = metadata.as_object_mut().ok_or_else(|| {
@@ -489,7 +537,7 @@ pub async fn install_gat(
     let signing_secret =
         map.get("signing_secret").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
-    let (group_webhook_registered, message) = try_register_group_webhook(
+    let (group_webhook_registered, group_webhook_id, message) = try_register_group_webhook(
         &http,
         &base_url,
         &req.group_access_token,
@@ -504,6 +552,12 @@ pub async fn install_gat(
             "webhook_scope".to_string(),
             serde_json::Value::String("group".to_string()),
         );
+        if let Some(hook_id) = group_webhook_id {
+            map.insert(
+                "group_webhook_id".to_string(),
+                serde_json::Value::Number(hook_id.into()),
+            );
+        }
     } else {
         map.insert(
             "webhook_scope".to_string(),
@@ -540,7 +594,7 @@ async fn try_register_group_webhook(
     group_id_or_path: &str,
     webhook_url: &str,
     signing_secret: &str,
-) -> (bool, Option<String>) {
+) -> (bool, Option<u64>, Option<String>) {
     let url = format!(
         "{}/api/v4/groups/{}/hooks",
         base_url.trim_end_matches('/'),
@@ -568,10 +622,15 @@ async fn try_register_group_webhook(
         Ok(resp) => {
             let status = resp.status();
             if status.is_success() {
-                (true, None)
+                let hook_id = match resp.json::<serde_json::Value>().await {
+                    Ok(v) => v.get("id").and_then(|v| v.as_u64()),
+                    Err(_) => None,
+                };
+                (true, hook_id, None)
             } else if status.as_u16() == 403 || status.as_u16() == 404 {
                 (
                     false,
+                    None,
                     Some(
                         "Group-level webhooks unavailable (likely Free tier). \
                          Falling back to per-project webhooks at binding time."
@@ -581,6 +640,7 @@ async fn try_register_group_webhook(
             } else {
                 (
                     false,
+                    None,
                     Some(format!(
                         "Group hook registration returned HTTP {}; falling back to per-project webhooks.",
                         status.as_u16()
@@ -590,6 +650,7 @@ async fn try_register_group_webhook(
         }
         Err(err) => (
             false,
+            None,
             Some(format!(
                 "Group hook registration request failed ({err}); falling back to per-project webhooks."
             )),
@@ -876,6 +937,169 @@ fn build_install_metadata(
         serde_json::Value::String("modern".to_string()),
     );
     serde_json::Value::Object(json)
+}
+
+// ---------------------------------------------------------------------------
+// GitLab-Channel M3: webhook-rescue endpoint
+// ---------------------------------------------------------------------------
+
+/// Response body for `POST /api/v1/chat/gitlab/webhook-rescue/{install_id}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct WebhookRescueResponse {
+    /// Echoed install id.
+    pub install_id: i64,
+    /// New group webhook id (the freshly-registered hook on
+    /// `/groups/{id}/hooks`).  `None` when the install's scope is
+    /// `project` (per-project webhooks are out of scope of this
+    /// endpoint; the operator re-runs each project binding instead).
+    pub group_webhook_id: Option<u64>,
+    /// True when a new signing secret was rotated as part of the
+    /// rescue.  The next inbound webhook MUST carry a signature
+    /// computed with this secret.
+    pub secret_rotated: bool,
+}
+
+/// `POST /api/v1/chat/gitlab/webhook-rescue/{install_id}`.
+///
+/// Operator-only rescue: when GitLab permanently disabled the group
+/// webhook after 40 consecutive delivery failures, the operator hits
+/// this endpoint.  It:
+///
+/// 1. Loads the install.
+/// 2. Resolves `install_metadata.group_webhook_id` (when
+///    `webhook_scope == "group"`).
+/// 3. Calls `DELETE /groups/{id}/hooks/{hook_id}` (404 is tolerated
+///    — the hook may already have been deleted on the GitLab side).
+/// 4. Mints a fresh signing secret + posts a new
+///    `POST /groups/{id}/hooks` carrying it.
+/// 5. Updates `install_metadata.webhook_secret`,
+///    `install_metadata.signing_secret`, and
+///    `install_metadata.group_webhook_id` with the new values.
+/// 6. Returns 200 with the rescue summary.
+pub async fn webhook_rescue(
+    State(state): State<AppState>,
+    Path(install_id): Path<i64>,
+) -> Result<Json<WebhookRescueResponse>, ServerError> {
+    let install = state
+        .chat_org_installs
+        .get_by_id(install_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("chat_org_installs.get_by_id: {e}")))?
+        .ok_or_else(|| ServerError::NotFound(format!("install {install_id} not found")))?;
+    if install.channel_type != GITLAB_CHANNEL_TYPE {
+        return Err(ServerError::BadRequest(format!(
+            "install {install_id} is type '{}', not 'gitlab'",
+            install.channel_type
+        )));
+    }
+
+    let metadata = install.metadata_json();
+    let scope = metadata.get("webhook_scope").and_then(|v| v.as_str()).unwrap_or("group");
+    if scope != "group" {
+        return Err(ServerError::BadRequest(format!(
+            "install {install_id} has webhook_scope='{scope}'; \
+             per-project webhook rescue is out of scope of this endpoint. \
+             Re-run the project binding to refresh the per-project webhook."
+        )));
+    }
+
+    let old_hook_id = metadata.get("group_webhook_id").and_then(|v| v.as_u64());
+
+    let new_signing_secret = fresh_jti();
+    let new_webhook_secret = fresh_jti();
+
+    // Resolve the API client.  Production constructs a fresh real
+    // client; tests inject a per-row mock via `gitlab_api_per_row`.
+    let client: Arc<dyn ah_bot_manager::GitLabApiClient> =
+        if let Some(resolver) = state.gitlab_api_per_row.as_ref() {
+            resolver.resolve(&install)
+        } else if let Some(c) = state.gitlab_api_client.clone() {
+            c
+        } else {
+            Arc::new(ah_bot_manager::RealGitLabApiClient::new())
+        };
+
+    // We need the GAT in the OrgInstall extras for the rescue calls.
+    // The rescue rotates the signing_secret on the AH side BEFORE
+    // calling create_group_webhook so the new GitLab hook gets the
+    // fresh secret in the same call.
+    let mut org = install_to_org(&install);
+    // Override signing/webhook secret in extras so create_group_webhook
+    // carries the rotated values.
+    let _ = org.extra.insert(
+        "signing_secret".to_string(),
+        serde_json::Value::String(new_signing_secret.clone()),
+    );
+
+    if let Some(hook_id) = old_hook_id {
+        if let Err(err) = client.delete_group_webhook(&org, &install.platform_org_id, hook_id).await
+        {
+            tracing::warn!(
+                install_id,
+                hook_id,
+                error = %err,
+                "chat/gitlab/webhook-rescue: delete_group_webhook failed; proceeding to re-register"
+            );
+        }
+    }
+
+    let webhook_url = format!(
+        "{}/api/v1/chat/gitlab/webhook/{}",
+        state
+            .config
+            .public_base_url
+            .as_deref()
+            .unwrap_or("https://example.test")
+            .trim_end_matches('/'),
+        new_webhook_secret,
+    );
+    let new_hook_id = client
+        .create_group_webhook(
+            &org,
+            &install.platform_org_id,
+            &webhook_url,
+            &new_signing_secret,
+        )
+        .await
+        .map_err(|e| ServerError::Internal(format!("create_group_webhook: {e}")))?;
+
+    let mut metadata_obj = match metadata {
+        serde_json::Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    metadata_obj.insert(
+        "webhook_secret".to_string(),
+        serde_json::Value::String(new_webhook_secret.clone()),
+    );
+    metadata_obj.insert(
+        "signing_secret".to_string(),
+        serde_json::Value::String(new_signing_secret.clone()),
+    );
+    metadata_obj.insert(
+        "group_webhook_id".to_string(),
+        serde_json::Value::Number(new_hook_id.into()),
+    );
+    // Clear the auto-disable warnings — the operator just rescued the
+    // install; subsequent failures restart the counter from zero.
+    metadata_obj.insert(
+        "consecutive_failures".to_string(),
+        serde_json::Value::Number(0u64.into()),
+    );
+    metadata_obj.remove("degraded_at");
+    metadata_obj.remove("permanent_disable_warning_at");
+    metadata_obj.remove("last_error");
+
+    state
+        .chat_org_installs
+        .update_install_metadata(install.id, &serde_json::Value::Object(metadata_obj))
+        .await
+        .map_err(|e| ServerError::Internal(format!("update_install_metadata: {e}")))?;
+
+    Ok(Json(WebhookRescueResponse {
+        install_id,
+        group_webhook_id: Some(new_hook_id),
+        secret_rotated: true,
+    }))
 }
 
 #[allow(dead_code)]

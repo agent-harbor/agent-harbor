@@ -1,0 +1,450 @@
+# GitLab production cutover runbook
+
+This runbook is the operational guide for installing the **Agent Harbor**
+GitLab integration into a real GitLab group (gitlab.com or a self-
+hosted GitLab instance) and verifying the end-to-end webhook →
+`fetch_thread` → agent → reply path on production infrastructure. It
+also doubles as the verification artifact for the GitLab-Channel M3
+milestone's `gitlab_e2e_real_instance_canary` entry (a manual,
+operator-driven test — there is no corresponding automated test, by
+design: M1-M3 ship hermetic mock + wiremock coverage, and the
+production cutover is the one path that exercises GitLab's real REST
+
+- GraphQL surface).
+
+Audience: Agent Harbor operators / SREs. Assumes familiarity with
+the AH server configuration model, the GitLab Applications console
+(`https://gitlab.com/-/user_settings/applications`), and the `infra/`
+repo's secrets layout.
+
+## 1. Prerequisites
+
+An AH server reachable from GitLab at a stable HTTPS URL. Verify:
+
+- The AH server is configured with the four GitLab settings:
+  - `gitlab_oauth_redirect_uri` — absolute URL pointing at
+    `${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/oauth-callback`.
+  - `gitlab_user_oauth_redirect_uri` — absolute URL pointing at
+    `${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/user-oauth-callback`.
+  - For gitlab.com tenants who reuse the AH-owned shared OAuth
+    application: `gitlab_oauth_client_id` + `gitlab_oauth_client_secret`
+    (loaded from the age-encrypted `infra/secrets/gitlab/...`
+    payloads at server start). Self-hosted tenants supply per-instance
+    `client_id` + `client_secret` via the install URL.
+  - `public_base_url` (general server config) so the GAT-install
+    handler can compose the webhook URL when registering group hooks.
+- The AH server is reachable from GitLab's outbound IPs. Test via:
+  ```sh
+  curl -i https://<ah-instance>/api/v1/chat/gitlab/webhook/test
+  # → 404 (no install with secret "test") is OK; non-2xx-non-4xx means egress issue
+  ```
+- `chat_org_installs`, `chat_user_bindings`, `chat_project_bindings`,
+  `chat_webhook_deliveries`, and `start_token_uses` migrations have
+  run (sanity-check via `sqlite3` or `psql`).
+
+## 2. GitLab OAuth application registration (gitlab.com)
+
+The production OAuth application lives at the gitlab.com Applications
+console (`https://gitlab.com/-/user_settings/applications`, or
+`https://<self-hosted-host>/-/user_settings/applications` for a
+self-hosted instance).
+
+1. Open `https://gitlab.com/-/user_settings/applications`.
+2. Click **Add new application**.
+3. **Name.** `Agent Harbor`.
+4. **Redirect URI.** Enter TWO redirect URIs, one per line:
+   - `${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/oauth-callback`
+     (install flow callback).
+   - `${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/user-oauth-callback`
+     (Sign-in-with-GitLab user-binding callback).
+5. **Confidential.** Check (yes — AH stores the `client_secret`
+   server-side).
+6. **Scopes.**
+   - `api` — read/write API access (issue notes, MR notes, group
+     webhook registration).
+   - `read_user` — Sign-in-with-GitLab user record fetch.
+   - `read_repository` — `fetch_thread` discussion crawling.
+   - `openid`, `profile`, `email` — Sign-in-with-GitLab identity
+     proofs.
+7. Click **Save application**.
+8. On the resulting application page, copy:
+   - **Application ID** → `gitlab_oauth_client_id`.
+   - **Secret** → `gitlab_oauth_client_secret`.
+
+## 3. Group Access Token creation (gitlab.com Premium+)
+
+The bot's service calls (issue / MR fetches, note posts) use a
+**Group Access Token** rather than the OAuth access token. GATs are
+long-lived bearer tokens scoped to one group, and they require
+Premium+ on gitlab.com (this is what
+`gitlab_gat_tier_gating_message` catches automatically — the install
+handler rejects Free-tier GATs with a documented Premium+ message and
+the PAT workaround). Self-hosted instances do not have this
+restriction.
+
+1. Browse to the target group's settings: `https://gitlab.com/<group>/-/settings/access_tokens`.
+2. **Token name.** `agent-harbor-bot`.
+3. **Expiry.** Up to one year (GitLab caps GAT lifetimes). Calendar
+   a renewal task ahead of expiry.
+4. **Role.** `Owner` (needed for the group-level webhook registration
+   in step 5; lower roles can issue notes but not register group
+   hooks).
+5. **Scopes.**
+   - `api` — full API access (notes + group hooks).
+   - `read_api` — read-only fallback if AH ever scales back the
+     write surface.
+   - `read_repository` — `fetch_thread` discussion crawling.
+6. Click **Create group access token**. Copy the resulting token —
+   GitLab only shows it once.
+7. POST the token to AH via
+   `POST /api/v1/chat/gitlab/install/gat`:
+
+   ```sh
+   curl -X POST https://<ah-instance>/api/v1/chat/gitlab/install/gat \
+     -H "Content-Type: application/json" \
+     -d '{"install_id": <id>, "group_access_token": "<gat>"}'
+   ```
+
+   On a Free-tier group the request returns 400 with the documented
+   "Premium+ required" message — see the PAT workaround in Appendix A.
+   On Premium+ the response is 200 + `{"stored": true,
+"group_webhook_registered": true}`.
+
+## 4. Secret persistence (`infra/` repo)
+
+Persist the OAuth credentials + the GAT via the AH infra repo's
+age-encryption pattern (mirrors the GitHub PEM + Slack signing-secret
+patterns).
+
+```sh
+# from the infra repo root
+cd secrets/gitlab
+echo "<oauth_client_id>"       | age -r $(<../recipients.txt) > gitlab_oauth_client_id.age
+echo "<oauth_client_secret>"   | age -r $(<../recipients.txt) > gitlab_oauth_client_secret.age
+# GAT is per-tenant; the AH-internal tenant's GAT belongs in the
+# same bundle as the OAuth credentials.
+echo "<ah_internal_group_gat>" | age -r $(<../recipients.txt) > gitlab_internal_group_gat.age
+```
+
+The AH server's `secrets-loader` decrypts these at boot and points the
+matching `ServerConfig` fields at the resulting values. Verify by
+inspecting the server's `/api/v1/health` response once it's
+redeployed with the new secret bundle (the health endpoint includes
+a `gitlab_enabled: bool` field — `true` iff the OAuth pair is loaded).
+
+## 5. First install — canary (manual verification)
+
+This is the `gitlab_e2e_real_instance_canary` verification entry.
+Execute against a TEST gitlab.com group before any tenant-facing
+rollout. All eight steps must succeed; any failure surfaces a bug
+that blocks the cutover.
+
+1. **Start the install flow.** Open
+   `https://<ah-instance>/api/v1/chat/gitlab/install?tenant_id=<your-tenant>&platform_base_url=https://gitlab.com&client_id=<oauth_client_id>&client_secret=<oauth_client_secret>`
+   in a browser session that already has an AH user logged in for
+   `<your-tenant>`. The AH server returns a 303 redirect to
+   `https://gitlab.com/oauth/authorize?...&state=<jti>`.
+
+2. **Click "Authorize".** Approve the requested scopes. GitLab
+   redirects to
+   `${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/oauth-callback?code=<code>&state=<jti>`;
+   the AH server exchanges the code at `/oauth/token`, fetches the
+   admin's user record via `GET /api/v4/user`, mints per-install
+   webhook + signing secrets, and writes a row in
+   `chat_org_installs`.
+
+3. **POST the GAT.** Use the curl from step 7 of section 3 above.
+   On gitlab.com Premium+ the response is 200 +
+   `group_webhook_registered: true`; the install row's
+   `install_metadata.webhook_scope` reads `"group"` and
+   `install_metadata.group_webhook_id` is populated.
+
+4. **Verify the install row.** Inspect:
+
+   ```sql
+   SELECT id, channel_type, platform_org_id, platform_base_url,
+          tenant_id, installed_at, revoked_at,
+          json_extract(install_metadata, '$.webhook_scope') AS webhook_scope,
+          json_extract(install_metadata, '$.group_webhook_id') AS group_webhook_id
+   FROM   chat_org_installs
+   WHERE  channel_type = 'gitlab'
+   ORDER  BY installed_at DESC
+   LIMIT  5;
+   ```
+
+   You should see one new row whose `platform_org_id` matches the
+   test group's username, `platform_base_url = 'https://gitlab.com'`,
+   `revoked_at IS NULL`, `webhook_scope = 'group'`, and
+   `group_webhook_id` is a positive integer.
+
+5. **Sign in via OAuth.** POST to
+   `https://<ah-instance>/api/v1/chat/start-tokens` with body:
+
+   ```json
+   { "network": "gitlab", "tenant_id": "<your-tenant>" }
+   ```
+
+   Capture the returned `authorize_url`, open it in a tab logged
+   into the same AH user, complete the OAuth consent, and verify
+   the AH callback succeeds. Verify the row:
+
+   ```sql
+   SELECT id, channel_type, platform_user_id, platform_chat_id,
+          ah_user_id, tenant_id, revoked_at, last_seen_at
+   FROM   chat_user_bindings
+   WHERE  channel_type = 'gitlab'
+   ORDER  BY id DESC
+   LIMIT  5;
+   ```
+
+6. **Bind a project + invoke.** In the test group, create an issue
+   on any project. Mint a project-bind token via the AH webUI
+   (`Settings → Projects → Generate token for project X`) and post
+   the following as a comment on the issue:
+
+   ```
+   /connect <token>
+   ```
+
+   The bot replies "Project bound to workspace `<workspace_id>`."
+   within ~3 s. Then post:
+
+   ```
+   @<bot-handle> what's the test status?
+   ```
+
+   The agent (running on the bound workspace) should reply within a
+   few seconds. The reply is a new note on the same issue (or a
+   threaded reply if the inbound was inside an existing discussion).
+
+7. **Verify the webhook-delivery + project-binding rows.**
+
+   ```sql
+   SELECT delivery_id, channel_type, install_id, received_at, event_type
+   FROM   chat_webhook_deliveries
+   WHERE  channel_type = 'gitlab'
+   ORDER  BY received_at DESC
+   LIMIT  10;
+
+   SELECT id, channel_type, platform_project_id, platform_project_path,
+          tenant_id, workspace_id, bound_at, revoked_at
+   FROM   chat_project_bindings
+   WHERE  channel_type = 'gitlab'
+   ORDER  BY id DESC
+   LIMIT  5;
+   ```
+
+   Multiple delivery rows for the inbound webhooks (note + connect
+   - follow-up), and one active project binding for the test project.
+
+8. **Revoke and verify cleanup.** Revoke the OAuth grant on the
+   GitLab side (`https://gitlab.com/-/user_settings/applications` →
+   the AH application → "Revoke"). Manually mark the install as
+   revoked in AH (until M4 ships the auto-revoke listener):
+
+   ```sql
+   UPDATE chat_org_installs
+   SET    revoked_at = datetime('now')
+   WHERE  channel_type = 'gitlab'
+     AND  platform_org_id = '<test-group-username>';
+   ```
+
+   After the update the next inbound webhook for that install
+   returns a 404 (the dispatcher resolves only active installs via
+   `find_by_webhook_secret`). Reverse by setting `revoked_at = NULL`.
+
+If all eight steps succeed, the canary is GREEN and the runbook's
+`gitlab_e2e_real_instance_canary` verification is satisfied.
+
+## 6. Self-hosted variant
+
+The same flow runs on a self-hosted GitLab instance with three
+differences:
+
+1. **Per-instance OAuth application.** Each self-hosted instance has
+   its own application registry. The tenant admin opens
+   `https://<host>/-/user_settings/applications`, registers an
+   application following section 2 above, and supplies the resulting
+   `client_id` + `client_secret` via the install URL (step 1 of
+   section 5) — these are NOT the AH-owned shared values.
+
+2. **No tier check.** The
+   `gitlab_gat_tier_gating_message`-driven Free-tier rejection only
+   fires when `install.platform_base_url == "https://gitlab.com"`.
+   Self-hosted installs proceed through GAT validation regardless of
+   the `plan` field (which most self-hosted instances do not expose
+   anyway).
+
+3. **Group webhook scope.** Self-hosted Premium installs work
+   identically; self-hosted Free installs fall back to per-project
+   webhooks at binding time (the install row records
+   `webhook_scope = "project"` and the project-bind handler
+   registers a hook on `/projects/{id}/hooks` instead).
+
+To install on a self-hosted instance, the tenant admin:
+
+1. Registers a per-instance OAuth application (section 2 with the
+   instance-relative URLs).
+2. Browses to
+   `https://<ah-instance>/api/v1/chat/gitlab/install?tenant_id=<their-tenant>&platform_base_url=https://<host>&client_id=<their_client_id>&client_secret=<their_client_secret>`.
+3. Completes the OAuth flow.
+4. POSTs a GAT (or PAT — see Appendix A) via `POST /chat/gitlab/install/gat`.
+5. Re-runs the canary (section 5 steps 4-8) against the self-hosted
+   install.
+
+The AH server requires no per-instance config — `platform_base_url`
+is captured per install row and the adapter routes every outbound
+call through the right base.
+
+## 7. Rollback
+
+If the canary detects a critical issue post-rollout, mitigate
+immediately by revoking the install at the DB level:
+
+```sql
+UPDATE chat_org_installs
+SET    revoked_at = datetime('now')
+WHERE  channel_type = 'gitlab'
+  AND  platform_org_id = '<test-group-username>'
+  AND  revoked_at IS NULL;
+```
+
+After updating the row, the next inbound webhook for that install
+will return a 404 (the dispatcher resolves only active installs via
+`find_by_webhook_secret`). Reverse the rollback by setting
+`revoked_at = NULL`.
+
+## 8. Webhook auto-disable rescue
+
+GitLab permanently disables a webhook after 40 consecutive delivery
+failures (temporary disable kicks in at 4). The AH server tracks the
+counter via `record_webhook_delivery_result` and surfaces:
+
+- `install_metadata.last_error = "webhook degraded"` at 3 consecutive
+  failures (heads-up — operator should investigate before GitLab's
+  own auto-disable triggers).
+- `install_metadata.last_error = "webhook permanent_disable_soon"` at
+  30 consecutive failures (~10 more failures until GitLab disables
+  the hook).
+
+When the operator confirms GitLab disabled the webhook (visible in
+the GitLab group's `Settings → Webhooks` console as a yellow/red
+state), the rescue procedure is:
+
+1. Diagnose + fix the underlying issue (network outage, AH downtime,
+   misconfigured TLS cert, etc.).
+2. POST to the rescue endpoint:
+
+   ```sh
+   curl -X POST https://<ah-instance>/api/v1/chat/gitlab/webhook-rescue/<install_id>
+   ```
+
+   The handler:
+   - DELETEs the existing group hook (404 from GitLab is tolerated —
+     the hook may already have been removed on the GitLab side).
+   - Mints a fresh signing secret + webhook secret.
+   - POSTs a new group hook against
+     `/api/v4/groups/{id}/hooks` carrying the new signing secret.
+   - Updates `install_metadata.webhook_secret`,
+     `install_metadata.signing_secret`, and
+     `install_metadata.group_webhook_id` atomically.
+   - Clears the auto-disable counters (`consecutive_failures = 0`,
+     `degraded_at` / `permanent_disable_warning_at` removed).
+
+3. Verify the next inbound delivery succeeds:
+
+   ```sql
+   SELECT received_at, event_type FROM chat_webhook_deliveries
+   WHERE  channel_type = 'gitlab' AND install_id = <install_id>
+   ORDER  BY received_at DESC LIMIT 5;
+   ```
+
+For installs whose `webhook_scope = "project"` (Free tier + per-
+project hook fallback), the rescue endpoint returns 400 — re-running
+the binding flow for each affected project is the operator
+remediation. M4 will lift this restriction.
+
+## 9. OAuth refresh-token rotation + needs_reauth
+
+GitLab OAuth access tokens live ~2 h; refresh tokens are rotated on
+every refresh (a single-use chain). The AH server's
+`refresh_oauth_token_with_persistence` helper coalesces concurrent
+refresh attempts (per-install Mutex) so two parallel webhook
+dispatches don't both consume the single-use refresh token. On a 401
+from `/oauth/token` the helper:
+
+1. Translates the response to `GitLabError::NeedsReauth`.
+2. Sets `install_metadata.needs_reauth = true` and `last_error =
+"oauth_refresh_token rejected"`.
+3. The webhook handler queues subsequent inbound deliveries in
+   `GitLabReauthQueue` (in-memory per install) instead of dispatching
+   them; the webhook returns 200 so GitLab does not retry.
+4. The WebUI surfaces a "re-authenticate" CTA on the install row
+   (M4 wires this into the dashboard).
+5. The admin re-runs the install flow at
+   `https://<ah-instance>/api/v1/chat/gitlab/install?...`. On
+   successful re-auth the install row's `needs_reauth` flag clears
+   (the new `oauth_refresh_token` overwrites the stale one); the
+   queued deliveries are drained on the next supervisor tick (M4).
+
+For now (M3 ships the queue but not the auto-drain), operators
+manually drain the queue post-reauth by replaying the queued
+deliveries from the AH server's logs (the queue is in-memory and
+clears on server restart).
+
+## Appendix A: PAT workaround for Free-tier gitlab.com tenants
+
+When `gitlab_gat_tier_gating_message` rejects a GAT install with the
+documented Premium+ error, the workaround is to use a **Personal
+Access Token** from a dedicated bot user account:
+
+1. Create a separate gitlab.com user (e.g. `agent-harbor-bot`) and
+   add them as an `Owner` or `Maintainer` of the target group.
+2. As that user, browse to
+   `https://gitlab.com/-/user_settings/personal_access_tokens`.
+3. Create a token with scopes: `api`, `read_api`, `read_repository`.
+   Set an expiry of up to one year.
+4. POST it to AH via the same `/chat/gitlab/install/gat` endpoint —
+   the handler validates the token via `GET /api/v4/user` exactly
+   like a GAT, and proceeds without the `/groups/{id}` tier check
+   (the install record's `webhook_scope` falls back to `project`
+   because PATs cannot register group-level webhooks).
+5. The dispatcher's per-project webhook registration at project
+   binding time handles per-project hooks; everything else flows
+   identically to the GAT path.
+
+The PAT is bound to the bot user account, not to the group; rotating
+or revoking the bot user disables the integration cleanly.
+
+## Appendix B: Webhook URL conventions
+
+The webhook URL embeds a per-install secret:
+
+```
+${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/webhook/${WEBHOOK_SECRET}
+```
+
+The `${WEBHOOK_SECRET}` portion is minted on install and persisted
+in `chat_org_installs.install_metadata.webhook_secret`. This is OUR
+routing token — GitLab does not validate it. The canonical signature
+gate is the `webhook-signature` header (HMAC-SHA256 over the raw body
+with the install's `signing_secret`), enforced by the AH server
+BEFORE the dispatcher runs. Legacy `X-Gitlab-Token` shared-secret
+auth is also supported per-install via `install_metadata.
+signature_scheme = "legacy"`.
+
+## Appendix C: Acceptance criteria summary
+
+The canary (Section 5) is the verification artifact. It is GREEN
+when all eight steps succeed against a real test group on gitlab.com.
+Re-run the canary whenever any of the following change:
+
+- The GitLab OAuth application's redirect URIs / scopes (re-register).
+- The webhook signature verification logic.
+- The `find_by_webhook_secret` install-resolution chain.
+- Any DB migration touching `chat_org_installs`,
+  `chat_user_bindings`, `chat_project_bindings`, or
+  `chat_webhook_deliveries`.
+- The OAuth refresh-token rotation logic
+  (`refresh_oauth_token_with_persistence`).
+- The auto-disable monitoring / rescue endpoint.

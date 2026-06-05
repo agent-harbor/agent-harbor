@@ -32,6 +32,10 @@ chrono = { workspace = true }
 # HTTP client for the RealTelegramApiClient (Bot API send / long-poll).
 reqwest = { workspace = true }
 
+# URL-encoding for GitLab group id/path encoding in the adapter's group
+# webhook + group lookup endpoints (GitLab-Channel M3).
+urlencoding = "2"
+
 # HMAC-SHA256 for Slack signing-secret webhook verification (M1 of the
 # Slack-Chat initiative).  Hand-rolled in `adapters::slack::signature`
 # per Slack's `v0=HMAC-SHA256(secret, "v0:" + ts + ":" + body)` spec.

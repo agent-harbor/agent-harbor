@@ -77,9 +77,9 @@ mod tests;
 pub use auth::{GitLabRefreshedToken, refresh_oauth_token_against};
 pub use client::{
     DEFAULT_GITLAB_BASE_URL, DEFAULT_THREAD_BUDGET, GITLAB_CHANNEL_TYPE, GitLabApiClient,
-    GitLabDiscussion, GitLabError, GitLabIssuableKind, GitLabIssue, GitLabMergeRequest, GitLabNote,
-    GitLabProject, GitLabProjectMember, GitLabUser, MockGitLabApiClient, PostNoteCall,
-    RealGitLabApiClient,
+    GitLabDiscussion, GitLabError, GitLabGroup, GitLabIssuableKind, GitLabIssue,
+    GitLabMergeRequest, GitLabNote, GitLabProject, GitLabProjectMember, GitLabUser,
+    MockGitLabApiClient, PostNoteCall, RealGitLabApiClient,
 };
 pub use events::{GitLabThreadKind, ParsedGitLabEvent, parse_inbound};
 pub use graphql::{build_issue_query, parse_thread_response};

@@ -904,6 +904,15 @@ impl Server {
                 "/chat/gitlab/user-oauth-callback",
                 get(handlers::gitlab_oauth::user_oauth_callback),
             )
+            // GitLab-Channel M3: operator-only webhook-rescue
+            // endpoint.  When GitLab permanently disabled the group
+            // webhook after 40 consecutive failures, the operator hits
+            // this to delete-then-recreate the hook with a rotated
+            // signing secret.
+            .route(
+                "/chat/gitlab/webhook-rescue/:install_id",
+                post(handlers::gitlab_oauth::webhook_rescue),
+            )
             // Slack-Chat M3: slash-command webhook endpoint.  Slack
             // POSTs form-encoded payloads here when a user runs one
             // of the app manifest's registered commands

@@ -1578,6 +1578,32 @@ async fn handle_gitlab(
             .await;
     }
 
+    // GitLab-Channel M3: needs_reauth check.  When the install's
+    // OAuth refresh has failed (refresh token expired/revoked), queue
+    // the delivery in-memory instead of dispatching; the admin's
+    // re-OAuth completion drains the queue.  We still return 200 so
+    // GitLab does not retry — we own the retry policy.
+    if install
+        .metadata_json()
+        .get("needs_reauth")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        tracing::info!(
+            install_id = install.id,
+            delivery_id = %delivery_id,
+            "chat_webhook/gitlab: install needs_reauth; queuing delivery"
+        );
+        state.gitlab_reauth_queue.enqueue(
+            install.id,
+            crate::gitlab_inbound::QueuedGitLabDelivery {
+                delivery_id: delivery_id.clone(),
+                body: body.to_vec(),
+            },
+        );
+        return ok_empty_json();
+    }
+
     // GitLab-Channel M2: epic routing.  Epics are group-level (no
     // project binding); the dispatcher resolves the workspace via
     // `install_metadata.epic_workspace_id` when the admin opted in,
@@ -1604,7 +1630,9 @@ async fn handle_gitlab(
             )
                 .into_response();
         };
-        if let Err(err) = dispatch_gitlab(dispatcher, install.clone(), parsed, client).await {
+        let dispatch_result = dispatch_gitlab(dispatcher, install.clone(), parsed, client).await;
+        record_gitlab_dispatch_outcome(&state, install.id, dispatch_result.is_ok()).await;
+        if let Err(err) = dispatch_result {
             tracing::warn!(
                 install_id = install.id,
                 error = %err,
@@ -1660,7 +1688,9 @@ async fn handle_gitlab(
             .into_response();
     };
 
-    if let Err(err) = dispatch_gitlab(dispatcher, install.clone(), parsed, client).await {
+    let dispatch_result = dispatch_gitlab(dispatcher, install.clone(), parsed, client).await;
+    record_gitlab_dispatch_outcome(&state, install.id, dispatch_result.is_ok()).await;
+    if let Err(err) = dispatch_result {
         tracing::warn!(
             install_id = install.id,
             error = %err,
@@ -1669,6 +1699,42 @@ async fn handle_gitlab(
         return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
     }
     ok_empty_json()
+}
+
+/// GitLab-Channel M3: record the outcome of a webhook dispatch in
+/// `install_metadata` so the auto-disable monitoring path can alert
+/// the operator before GitLab's own auto-disable (4 / 40 failures)
+/// fires.  Failures bump `consecutive_failures`; >= 3 stamps
+/// `degraded_at`; >= 30 stamps `permanent_disable_warning_at`.
+async fn record_gitlab_dispatch_outcome(state: &AppState, install_id: i64, success: bool) {
+    match state
+        .chat_org_installs
+        .record_webhook_delivery_result(install_id, success)
+        .await
+    {
+        Ok(health) => {
+            if !success && health.consecutive_failures >= 30 {
+                tracing::warn!(
+                    install_id,
+                    consecutive_failures = health.consecutive_failures,
+                    "chat_webhook/gitlab: webhook approaching GitLab's permanent-disable threshold"
+                );
+            } else if !success && health.consecutive_failures >= 3 {
+                tracing::warn!(
+                    install_id,
+                    consecutive_failures = health.consecutive_failures,
+                    "chat_webhook/gitlab: webhook degraded (>= 3 consecutive failures)"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                install_id,
+                error = %err,
+                "chat_webhook/gitlab: record_webhook_delivery_result failed"
+            );
+        }
+    }
 }
 
 /// GitLab-Channel M2: management event kinds recognised by the
