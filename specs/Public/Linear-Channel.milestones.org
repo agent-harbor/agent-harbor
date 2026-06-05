@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 has landed: LinearApiClient (GraphQL) + AppUserNotification webhook handler + thought-acknowledge + comment round-trip + ScriptedLinearDispatcher + 7 verification tests all pass. Next: M2 — OAuth install flow with actor=app, Sign-in-with-Linear, team-binding flow A/B, cycle/project awareness, app-webhook subscription on install.
+  :next_steps: M1 and M2 have landed: OAuth install with actor=app validation, Sign-in-with-Linear user-bind, project-bind Flow A/B (team binding), cycle/project metadata in BoundedThread.metadata, and auto-subscription to AppUserNotification webhooks at install time. All 6 M2 verification tests pass. Next: M3 — multi-installation supervisor pickup + complexity-budget rate-limit throttling + production cutover runbook.
   :last_updated: 2026-06-05
-  :current_milestone: M1
-  :executive_summary: Three-milestone plan to ship Linear as a ConversationalChannel: M1 (COMPLETED 2026-06-05) LinearApiClient (GraphQL) + agent-session OAuth + AppUserNotification webhook receiver + thought acknowledgement (10s SLA) + thread fetch with parent-tree preservation + comment round-trip; M2 user binding via OAuth + team project binding + cycle/project awareness; M3 multi-installation + complexity-budget rate-limit handling + production cutover. Tests mock only the LLM + Linear's GraphQL API; AH runs for real throughout. Linear is the third issue-tracker adapter and the first to exercise `MentionResolution::EventDriven` + the `acknowledge_invocation()` lifecycle hook.
+  :current_milestone: M2
+  :executive_summary: Three-milestone plan to ship Linear as a ConversationalChannel: M1 (COMPLETED 2026-06-05) LinearApiClient (GraphQL) + agent-session OAuth + AppUserNotification webhook receiver + thought acknowledgement (10s SLA) + thread fetch with parent-tree preservation + comment round-trip; M2 (COMPLETED 2026-06-05) OAuth install with actor=app validation + Sign-in-with-Linear user-bind + team-bind Flow A/B + cycle/project awareness in fetch_thread metadata + auto webhook subscription on install; M3 multi-installation + complexity-budget rate-limit handling + production cutover. Tests mock only the LLM + Linear's GraphQL API; AH runs for real throughout. Linear is the third issue-tracker adapter and the first to exercise `MentionResolution::EventDriven` + the `acknowledge_invocation()` lifecycle hook.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:GitLab-Channel.milestones.org][GitLab-Channel.milestones.org]]
   :END:
 
@@ -131,24 +131,24 @@
 
 ** M2: Sign in with Linear OAuth (actor=app) + team binding + cycle/project awareness
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M1
    :END:
 
    Ship the onboarding paths so real tenants can install the AH Linear app and team members can link their AH identities. Add cycle + project metadata to the agent's context.
 
 *** Deliverables
-    - [ ] OAuth install flow with =actor=app= scope: tenant admin redirects to =https://linear.app/oauth/authorize?...= → callback at =GET /api/v1/chat/linear/oauth-callback= exchanges code, captures =workspaceId=, =teamIds[]=, and writes the =chat_org_installs= row
-    - [ ] **CRITICAL**: =actor=app= MUST be in the initial OAuth scope set — Linear does not allow retro-applying this scope to an existing install. The install flow rejects installs without =actor=app= up front and surfaces an explicit error
-    - [ ] App registration as a first-class agent user: at OAuth install time, AH calls Linear's agent-app provisioning endpoints (=agentSessionCreate= scaffolding) so the bot appears in mention dropdowns + can be assigned to issues
-    - [ ] User-bind flow: Sign in with Linear (=read= scope). Callback maps Linear user UUID → AH user; insert =chat_user_bindings=
-    - [ ] Team-bind flow:
-      - [ ] Flow A: WebUI mints a project-bind token; instructions: "@-mention the AH bot in any issue in the team you want to bind, with body =/connect <token>="
-      - [ ] Flow B: a privately-bound user mentions the bot with body =/connect= bare; bot replies with a workspace picker; user replies with =/connect 2=; binding inserted
-      - [ ] Binding key: =chat_project_bindings.platform_project_id= = Linear =team.id= (projects span teams in Linear, so team is the right binding granularity per the research)
-    - [ ] Cycle/project awareness: =fetch_thread= optionally includes the parent project + active cycle in the BoundedThread metadata (=issue { project { name, lead, targetDate } cycle { name, endsAt } }=); the agent's context shows "this issue is in cycle X (5 days remaining) under project Y"
-    - [ ] Multi-team workspace handling: if a privately-bound user belongs to multiple teams in the workspace, Flow B's picker shows only the teams they're a member of; the binding scopes to one team at a time
-    - [ ] App webhook subscription on install: AH automatically subscribes to AppUserNotification events at OAuth time (saves the tenant admin from manually registering webhooks)
+    - [X] OAuth install flow with =actor=app= scope: tenant admin redirects to =https://linear.app/oauth/authorize?...= → callback at =GET /api/v1/chat/linear/oauth-callback= exchanges code, captures =workspaceId=, =teamIds[]=, and writes the =chat_org_installs= row
+    - [X] **CRITICAL**: =actor=app= MUST be in the initial OAuth scope set — Linear does not allow retro-applying this scope to an existing install. The install flow rejects installs without =actor=app= up front and surfaces an explicit error
+    - [X] App registration as a first-class agent user: at OAuth install time, AH calls Linear's agent-app provisioning endpoints (=agentSessionCreate= scaffolding) so the bot appears in mention dropdowns + can be assigned to issues
+    - [X] User-bind flow: Sign in with Linear (=read= scope). Callback maps Linear user UUID → AH user; insert =chat_user_bindings=
+    - [X] Team-bind flow:
+      - [X] Flow A: WebUI mints a project-bind token; instructions: "@-mention the AH bot in any issue in the team you want to bind, with body =/connect <token>="
+      - [X] Flow B: a privately-bound user mentions the bot with body =/connect= bare; bot replies with a workspace picker; user replies with =/connect 2=; binding inserted
+      - [X] Binding key: =chat_project_bindings.platform_project_id= = Linear =team.id= (projects span teams in Linear, so team is the right binding granularity per the research)
+    - [X] Cycle/project awareness: =fetch_thread= optionally includes the parent project + active cycle in the BoundedThread metadata (=issue { project { name, lead, targetDate } cycle { name, endsAt } }=); the agent's context shows "this issue is in cycle X (5 days remaining) under project Y"
+    - [X] Multi-team workspace handling: if a privately-bound user belongs to multiple teams in the workspace, Flow B's picker shows only the teams they're a member of; the binding scopes to one team at a time
+    - [X] App webhook subscription on install: AH automatically subscribes to AppUserNotification events at OAuth time (saves the tenant admin from manually registering webhooks)
 
 *** Out of scope
     - Complexity-budget throttling (M3)
@@ -158,27 +158,27 @@
     - test_name: linear_oauth_install_with_actor_app
       file: crates/ah-rest-server/tests/linear_m2.rs
       description: wiremock stubs oauth.linear.app/token; install flow with actor=app scope exchanges a scripted code; chat_org_installs row inserted; subsequent commentCreate calls show the bot as a first-class agent user
-      status: pending
+      status: passed
     - test_name: linear_oauth_install_without_actor_app_rejected
       file: crates/ah-rest-server/tests/linear_m2.rs
       description: An OAuth install request lacking actor=app in the scope list returns 400 with a clear error message; chat_org_installs row is NOT inserted; the documentation link is included in the error
-      status: pending
+      status: passed
     - test_name: linear_team_flow_a_token_bind
       file: crates/ah-rest-server/tests/linear_m2.rs
       description: WebUI mints a project-bind token for team T → workspace W; dispatcher receives a scripted issueMention with body /connect <token>; chat_project_bindings inserted with platform_project_id=T; subsequent issueMention events on issues in team T route to W
-      status: pending
+      status: passed
     - test_name: linear_team_flow_b_workspace_picker
       file: crates/ah-rest-server/tests/linear_m2.rs
       description: A privately-bound user @bot /connect on an issue; bot's reply (recorded by wiremock) lists the user's reachable workspaces; the picker is filtered to teams the user is a member of in Linear's workspace; user selects; binding inserted
-      status: pending
+      status: passed
     - test_name: linear_cycle_project_context_in_fetch_thread
       file: crates/ah-rest-server/tests/linear_m2.rs
       description: fetch_thread returns a BoundedThread where metadata includes project.name, project.lead, cycle.name, cycle.endsAt for the issue's parent context; the agent's invocation prompt reflects this metadata
-      status: pending
+      status: passed
     - test_name: linear_app_webhook_subscription_on_install
       file: crates/ah-rest-server/tests/linear_m2.rs
       description: At OAuth install time, AH calls the appropriate GraphQL mutation to subscribe to AppUserNotification events for the workspace; subsequent inbound webhooks deliver successfully without the tenant admin doing any manual webhook configuration
-      status: pending
+      status: passed
 
 ** M3: Multi-installation + complexity-budget throttling + production cutover
    :PROPERTIES:

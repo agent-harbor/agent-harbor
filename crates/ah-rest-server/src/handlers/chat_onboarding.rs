@@ -40,7 +40,7 @@ use std::collections::HashMap;
 /// minting a token that can never be used.  Slack-Chat M2 added
 /// `"slack"`: the response shape is the same envelope but with an
 /// `authorize_url` (OIDC) instead of a `deep_link` (Telegram-style).
-const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack", "github", "gitlab"];
+const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack", "github", "gitlab", "linear"];
 
 /// Request body for `POST /api/v1/chat/start-tokens`.
 #[derive(Debug, Clone, Deserialize)]
@@ -144,6 +144,13 @@ pub async fn create_start_token(
     // install time.
     if req.network == "gitlab" {
         return create_gitlab_start_token(&state, &tenant, &req).await;
+    }
+
+    // Linear-Channel M2: Linear user-bind flow uses an OAuth
+    // `authorize_url`.  Linear is SaaS-only so the client credentials
+    // come from server config (the AH-owned Linear app).
+    if req.network == "linear" {
+        return create_linear_start_token(&state, &tenant, &req).await;
     }
 
     // M5: when `channel_id` is set, mint a branded-bot-scoped start
@@ -409,6 +416,66 @@ async fn create_gitlab_start_token(
     let authorize_url = format!(
         "{base}/oauth/authorize?response_type=code&scope={scope}&client_id={cid}&state={st}&redirect_uri={rdr}",
         base = base_url.trim_end_matches('/'),
+        scope = urlencoding::encode(scope),
+        cid = urlencoding::encode(&client_id),
+        st = urlencoding::encode(&token),
+        rdr = urlencoding::encode(&redirect_uri),
+    );
+
+    Ok(Json(CreateStartTokenResponse {
+        token: token.clone(),
+        deep_link: None,
+        open_chat_url: None,
+        authorize_url: Some(authorize_url),
+        callback_state: Some(token),
+        expires_at: claims.exp,
+    }))
+}
+
+/// Linear-Channel M2: mint a Sign-in-with-Linear start token and
+/// return the OAuth authorize URL.  The `state` parameter is the JWT
+/// itself, so the OAuth callback handler can consume it via
+/// [`StartTokenSigner::consume`].  Linear is SaaS-only — the OAuth
+/// client id is sourced from server config.
+async fn create_linear_start_token(
+    state: &AppState,
+    tenant: &TenantContext,
+    req: &CreateStartTokenRequest,
+) -> Result<Json<CreateStartTokenResponse>, ServerError> {
+    let client_id = state.config.linear_oauth_client_id.clone().ok_or_else(|| {
+        ServerError::NotImplemented("linear_oauth_client_id not configured".to_string())
+    })?;
+
+    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let target_tenant_id =
+        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+
+    let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
+    let now = chrono::Utc::now().timestamp();
+    let claims = StartTokenClaims {
+        network: "linear".to_string(),
+        tenant_id: target_tenant_id,
+        ah_user_id,
+        scope: CHAT_USER_BIND_SCOPE.to_string(),
+        exp: now + ttl,
+        iat: now,
+        jti: ah_bot_manager::fresh_jti(),
+        bot_channel_id: None,
+        workspace_id: None,
+    };
+    let token = state
+        .start_token_signer
+        .sign(&claims)
+        .map_err(|e| ServerError::Internal(format!("start-token sign failed: {e}")))?;
+
+    // Sign-in-with-Linear uses the bare `read` scope (no `actor=app`
+    // — that's reserved for the workspace install path).
+    let scope = "read";
+    let redirect_uri = state.config.linear_user_oauth_redirect_uri.clone();
+    let base = state.config.linear_oauth_authorize_base_url.trim_end_matches('/').to_string();
+    let authorize_url = format!(
+        "{base}/oauth/authorize?response_type=code&scope={scope}&client_id={cid}&state={st}&redirect_uri={rdr}",
+        base = base,
         scope = urlencoding::encode(scope),
         cid = urlencoding::encode(&client_id),
         st = urlencoding::encode(&token),

@@ -355,6 +355,7 @@ impl MockServerDependencies {
             linear_dispatcher: None,
             linear_api_per_row: None,
             linear_api_client: None,
+            linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore::new(),
         };
 
         Ok(Self {
@@ -1642,6 +1643,7 @@ impl RealAgentDependencies {
             linear_dispatcher: None,
             linear_api_per_row: None,
             linear_api_client: None,
+            linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore::new(),
         };
 
         Ok(Self {

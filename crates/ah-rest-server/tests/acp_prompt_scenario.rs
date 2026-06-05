@@ -254,6 +254,8 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         linear_dispatcher: None,
         linear_api_per_row: None,
         linear_api_client: None,
+        linear_install_states: ah_rest_server::handlers::linear_oauth::LinearInstallStateStore::new(
+        ),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

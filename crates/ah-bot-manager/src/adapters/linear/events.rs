@@ -28,6 +28,13 @@ pub struct ParsedLinearEvent {
     pub issue_id: String,
     /// Display-friendly identifier (e.g. `"ENG-123"`).
     pub issue_identifier: String,
+    /// Team UUID — Linear's team is the binding granularity per
+    /// `chat_project_bindings.platform_project_id`.  M2 added this
+    /// so the Flow A `/connect <token>` handler can bind the team
+    /// inferred from the triggering issue.  Pulled from
+    /// `notification.issue.team.id` when present; falls back to
+    /// `notification.issue.teamId`.
+    pub team_id: String,
     /// Triggering comment UUID, when the event carries one.
     pub comment_id: Option<String>,
     /// Triggering comment body, when the event carries one.
@@ -82,6 +89,12 @@ pub fn parse_inbound(raw: &Value) -> Option<ParsedLinearEvent> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let team_id = notification
+        .pointer("/issue/team/id")
+        .and_then(Value::as_str)
+        .or_else(|| notification.pointer("/issue/teamId").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
 
     let comment_id = notification
         .get("commentId")
@@ -117,6 +130,7 @@ pub fn parse_inbound(raw: &Value) -> Option<ParsedLinearEvent> {
         organization_id,
         issue_id,
         issue_identifier,
+        team_id,
         comment_id,
         comment_body,
         comment_parent_id,

@@ -913,6 +913,26 @@ impl Server {
                 "/chat/gitlab/webhook-rescue/:install_id",
                 post(handlers::gitlab_oauth::webhook_rescue),
             )
+            // Linear-Channel M2: OAuth install + Sign-in-with-Linear
+            // user-binding endpoints.  Install-callback inserts a
+            // `chat_org_installs` row carrying the OAuth tokens + per-
+            // install webhook secret + signing secret, then subscribes
+            // to AppUserNotification webhooks.  user-oauth-callback
+            // inserts a `chat_user_bindings` row.  Both endpoints
+            // CRITICALLY validate that `actor=app` is in the OAuth
+            // scope — Linear does not allow retro-applying this scope.
+            .route(
+                "/chat/linear/install",
+                get(handlers::linear_oauth::install_redirect),
+            )
+            .route(
+                "/chat/linear/oauth-callback",
+                get(handlers::linear_oauth::install_callback),
+            )
+            .route(
+                "/chat/linear/user-oauth-callback",
+                get(handlers::linear_oauth::user_oauth_callback),
+            )
             // Slack-Chat M3: slash-command webhook endpoint.  Slack
             // POSTs form-encoded payloads here when a user runs one
             // of the app manifest's registered commands

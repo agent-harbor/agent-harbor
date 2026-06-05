@@ -379,6 +379,8 @@ impl DefaultServerDependencies {
             linear_dispatcher: None,
             linear_api_per_row: None,
             linear_api_client: None,
+            // Linear-Channel M2: install state store always populated.
+            linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore::new(),
         };
 
         Ok(Self {

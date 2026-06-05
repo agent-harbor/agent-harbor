@@ -307,6 +307,8 @@ async fn spawn_m2_server() -> anyhow::Result<M2Server> {
         linear_dispatcher: None,
         linear_api_per_row: None,
         linear_api_client: None,
+        linear_install_states: ah_rest_server::handlers::linear_oauth::LinearInstallStateStore::new(
+        ),
     };
 
     let server = Server::with_state(config, state).await?;

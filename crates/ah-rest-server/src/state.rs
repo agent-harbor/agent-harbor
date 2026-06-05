@@ -1907,6 +1907,14 @@ pub struct AppState {
     /// `None` means "construct a fresh `RealLinearApiClient` on the
     /// fly" — matches the GitHub / GitLab handler pattern.
     pub linear_api_client: Option<std::sync::Arc<dyn ah_bot_manager::LinearApiClient>>,
+
+    /// Linear-Channel M2: in-memory store of pending OAuth install
+    /// states keyed by the `state` JTI minted in
+    /// `GET /chat/linear/install`.  Each entry carries the
+    /// `tenant_id` the callback handler attaches to the resulting
+    /// `chat_org_installs` row.  Entries expire after 1 hour.  Always
+    /// populated by `DefaultServerDependencies`.
+    pub linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

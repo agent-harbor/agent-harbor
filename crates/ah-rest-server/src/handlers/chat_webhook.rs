@@ -2299,6 +2299,40 @@ async fn handle_linear(
         }
     };
 
+    let client = resolve_linear_client(&state, &install);
+
+    // Linear-Channel M2: `/connect <token>` and bare `/connect` are
+    // carved out from the binding-lookup path so an unbound team can
+    // still be onboarded.  Mirrors the GitHub + GitLab flow.
+    let comment_body_owned = parsed.comment_body.clone().unwrap_or_default();
+    if !comment_body_owned.is_empty() {
+        if let Some(token) =
+            crate::linear_inbound::parse_linear_connect_command(&comment_body_owned)
+        {
+            return handle_linear_flow_a_token(
+                state.clone(),
+                install.clone(),
+                parsed,
+                &token,
+                client,
+            )
+            .await;
+        }
+        if crate::linear_inbound::is_bare_linear_connect_command(&comment_body_owned) {
+            return handle_linear_flow_b_open_picker(
+                state.clone(),
+                install.clone(),
+                parsed,
+                client,
+            )
+            .await;
+        }
+        if let Some(n) = crate::linear_inbound::parse_linear_picker_number(&comment_body_owned) {
+            return handle_linear_picker_select(state.clone(), install.clone(), parsed, n, client)
+                .await;
+        }
+    }
+
     let Some(dispatcher) = state.linear_dispatcher.clone() else {
         tracing::info!(
             install_id = install.id,
@@ -2312,7 +2346,6 @@ async fn handle_linear(
             .into_response();
     };
 
-    let client = resolve_linear_client(&state, &install);
     if let Err(err) = dispatch_linear(dispatcher, install.clone(), parsed, client).await {
         tracing::warn!(
             install_id = install.id,
@@ -2322,6 +2355,349 @@ async fn handle_linear(
         return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
     }
     ok_empty_json()
+}
+
+/// Linear-Channel M2: handle `/connect <token>` (Flow A).  Validates
+/// the project-bind JWT, re-checks workspace access, inserts a
+/// `chat_project_bindings` row with `platform_project_id = team.id`,
+/// posts a confirmation comment.
+async fn handle_linear_flow_a_token(
+    state: AppState,
+    install: ChatOrgInstall,
+    event: linear_events::ParsedLinearEvent,
+    token: &str,
+    client: Arc<dyn LinearApiClient>,
+) -> Response {
+    let claims = match state.start_token_signer.consume(
+        token,
+        ah_bot_manager::CHAT_PROJECT_BIND_SCOPE,
+        state.start_token_seen.as_ref(),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            let body = match err {
+                ah_bot_manager::StartTokenError::Replayed => {
+                    "This connect link has already been used. Mint a fresh one from the workspace settings.".to_string()
+                }
+                ah_bot_manager::StartTokenError::Invalid(ref m) if m.to_lowercase().contains("exp") => {
+                    "This connect link has expired. Mint a fresh one from the workspace settings.".to_string()
+                }
+                ah_bot_manager::StartTokenError::ScopeMismatch { .. } => {
+                    "This link isn't a project-bind token. Mint a fresh one from the workspace settings.".to_string()
+                }
+                other => format!("Couldn't activate this link: {other}"),
+            };
+            let _ = post_linear_comment_reply(&client, &install, &event, &body).await;
+            return ok_empty_json();
+        }
+    };
+    if claims.network != "linear" {
+        let _ = post_linear_comment_reply(
+            &client,
+            &install,
+            &event,
+            "Token network mismatch (expected linear).",
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    let workspace_id = match claims.workspace_id.as_deref() {
+        Some(ws) if !ws.is_empty() => ws.to_string(),
+        _ => {
+            let _ = post_linear_comment_reply(
+                &client,
+                &install,
+                &event,
+                "Token missing workspace_id claim.",
+            )
+            .await;
+            return ok_empty_json();
+        }
+    };
+
+    // Determine the team_id to bind.  Pull from the parsed event's
+    // `team_id` field (sourced from `notification.issue.team.id`); if
+    // missing, fall back to `organization_id` (a degraded but
+    // non-fatal default).
+    let team_id = if !event.team_id.is_empty() {
+        event.team_id.clone()
+    } else {
+        event.organization_id.clone()
+    };
+    if team_id.is_empty() {
+        let _ = post_linear_comment_reply(
+            &client,
+            &install,
+            &event,
+            "Couldn't determine the team id from this issue; cannot bind.",
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    // Re-check workspace access.
+    let access_checker: Arc<dyn crate::channel_inbound::WorkspaceAccessCheck> = state
+        .chat_workspace_access
+        .clone()
+        .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
+    let allowed = match access_checker
+        .has_access(&claims.tenant_id, &workspace_id, &claims.ah_user_id)
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/linear: workspace access check failed");
+            let _ = post_linear_comment_reply(
+                &client,
+                &install,
+                &event,
+                "Workspace access check failed.",
+            )
+            .await;
+            return ok_empty_json();
+        }
+    };
+    if !allowed {
+        let _ = post_linear_comment_reply(
+            &client,
+            &install,
+            &event,
+            &format!(
+                "You no longer have access to workspace `{workspace_id}`. \
+                 Ask a workspace admin to restore your access and try again."
+            ),
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    // Persist the binding.  If a binding already exists for this team,
+    // revoke it first so the new binding supersedes it cleanly.
+    let _ = state.chat_project_bindings.revoke("linear", &team_id).await;
+    if let Err(err) = state
+        .chat_project_bindings
+        .create(ah_bot_manager::CreateProjectBindingParams {
+            channel_type: "linear".to_string(),
+            platform_project_id: team_id.clone(),
+            platform_project_path: None,
+            tenant_id: claims.tenant_id.clone(),
+            workspace_id: workspace_id.clone(),
+            bound_by_ah_user_id: claims.ah_user_id.clone(),
+        })
+        .await
+    {
+        tracing::warn!(error = %err, "chat_webhook/linear: chat_project_bindings.create failed");
+        let _ =
+            post_linear_comment_reply(&client, &install, &event, &format!("Failed to bind: {err}"))
+                .await;
+        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+    }
+
+    let reply = format!("Team bound to workspace `{}`.", workspace_id);
+    let _ = post_linear_comment_reply(&client, &install, &event, &reply).await;
+    ok_empty_json()
+}
+
+/// Linear-Channel M2: Flow B — open a workspace picker for the
+/// commenter.  Looks up the commenter's user binding, lists reachable
+/// workspaces filtered by the user's Linear team memberships
+/// (effectively: any workspace the user can mint a binding for),
+/// stashes the picker in [`AppState::chat_picker_state`], posts a
+/// numbered-list picker reply.
+async fn handle_linear_flow_b_open_picker(
+    state: AppState,
+    install: ChatOrgInstall,
+    event: linear_events::ParsedLinearEvent,
+    client: Arc<dyn LinearApiClient>,
+) -> Response {
+    if event.actor_id.is_empty() {
+        return ok_empty_json();
+    }
+
+    let user_binding = match state.chat_bindings.get_active("linear", &event.actor_id).await {
+        Ok(Some(b)) if b.is_active() => Some(b),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/linear: chat_bindings lookup failed");
+            None
+        }
+    };
+    let Some(binding) = user_binding else {
+        let _ = post_linear_comment_reply(
+            &client,
+            &install,
+            &event,
+            "You need to connect your Agent Harbor account first. \
+             Open your AH app and go to Settings → Sign in with Linear.",
+        )
+        .await;
+        return ok_empty_json();
+    };
+
+    let lookup: Arc<dyn crate::channel_inbound::WorkspaceListLookup> =
+        state.chat_workspace_list.clone().unwrap_or_else(|| {
+            Arc::new(crate::channel_inbound::EmptyWorkspaceList)
+                as Arc<dyn crate::channel_inbound::WorkspaceListLookup>
+        });
+    let choices = match lookup.list_workspaces(&binding.ah_user_id, "linear", &event.actor_id).await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/linear: workspace list lookup failed");
+            let _ = post_linear_comment_reply(
+                &client,
+                &install,
+                &event,
+                "Workspace lookup failed; try again later.",
+            )
+            .await;
+            return ok_empty_json();
+        }
+    };
+
+    if choices.is_empty() {
+        let _ = post_linear_comment_reply(
+            &client,
+            &install,
+            &event,
+            "No workspaces available to bind this team to. \
+             Ask a workspace admin to mint a project-token from the AH app \
+             and run `/connect <token>` here.",
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    // Use the team_id (or issue_id when team_id is missing) as the
+    // picker key alongside the actor_id.
+    let picker_key = if !event.team_id.is_empty() {
+        event.team_id.clone()
+    } else {
+        event.issue_id.clone()
+    };
+    state.chat_picker_state.insert(
+        "linear",
+        &picker_key,
+        &event.actor_id,
+        &binding.ah_user_id,
+        &binding.tenant_id,
+        choices.clone(),
+    );
+
+    let mut body = String::from("Pick a workspace to bind this team to:\n");
+    for (i, choice) in choices.iter().enumerate() {
+        body.push_str(&format!("{}. {}\n", i + 1, choice.display_name));
+    }
+    body.push_str("\nReply with: /connect <number>");
+    let _ = post_linear_comment_reply(&client, &install, &event, &body).await;
+    ok_empty_json()
+}
+
+/// Linear-Channel M2: Flow B — consume a numeric reply (`/connect 1`
+/// or bare `1`) and create the binding.
+async fn handle_linear_picker_select(
+    state: AppState,
+    install: ChatOrgInstall,
+    event: linear_events::ParsedLinearEvent,
+    n: usize,
+    client: Arc<dyn LinearApiClient>,
+) -> Response {
+    let picker_key = if !event.team_id.is_empty() {
+        event.team_id.clone()
+    } else {
+        event.issue_id.clone()
+    };
+    let Some(pick) = state.chat_picker_state.consume("linear", &picker_key, &event.actor_id, n)
+    else {
+        let _ = post_linear_comment_reply(
+            &client,
+            &install,
+            &event,
+            "No pending picker for this team (or invalid number). Run `/connect` first.",
+        )
+        .await;
+        return ok_empty_json();
+    };
+
+    // Re-check workspace access.
+    let access_checker: Arc<dyn crate::channel_inbound::WorkspaceAccessCheck> = state
+        .chat_workspace_access
+        .clone()
+        .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
+    let allowed = match access_checker
+        .has_access(&pick.tenant_id, &pick.choice.workspace_id, &pick.ah_user_id)
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(error = %err, "chat_webhook/linear: workspace access check failed");
+            return ok_empty_json();
+        }
+    };
+    if !allowed {
+        let _ = post_linear_comment_reply(
+            &client,
+            &install,
+            &event,
+            &format!(
+                "You no longer have access to workspace `{}`. \
+                 Ask a workspace admin to restore your access and try again.",
+                pick.choice.workspace_id
+            ),
+        )
+        .await;
+        return ok_empty_json();
+    }
+
+    let team_id = if !event.team_id.is_empty() {
+        event.team_id.clone()
+    } else {
+        event.organization_id.clone()
+    };
+    let _ = state.chat_project_bindings.revoke("linear", &team_id).await;
+    if let Err(err) = state
+        .chat_project_bindings
+        .create(ah_bot_manager::CreateProjectBindingParams {
+            channel_type: "linear".to_string(),
+            platform_project_id: team_id.clone(),
+            platform_project_path: None,
+            tenant_id: pick.tenant_id.clone(),
+            workspace_id: pick.choice.workspace_id.clone(),
+            bound_by_ah_user_id: pick.ah_user_id.clone(),
+        })
+        .await
+    {
+        tracing::warn!(error = %err, "chat_webhook/linear: chat_project_bindings.create failed");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+    }
+
+    let _ = post_linear_comment_reply(
+        &client,
+        &install,
+        &event,
+        &format!("Team bound to workspace `{}`.", pick.choice.workspace_id),
+    )
+    .await;
+    ok_empty_json()
+}
+
+/// Post a reply comment on the triggering Linear issue.  Used by the
+/// Flow A / Flow B handlers when the binding completes (success or
+/// failure).
+async fn post_linear_comment_reply(
+    client: &Arc<dyn LinearApiClient>,
+    install: &ChatOrgInstall,
+    event: &linear_events::ParsedLinearEvent,
+    body: &str,
+) -> anyhow::Result<()> {
+    let org = crate::linear_inbound::install_to_org(install);
+    let parent_id = event.comment_parent_id.as_deref().or(event.comment_id.as_deref());
+    let _ = client
+        .post_comment(&org, &event.issue_id, body, parent_id, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("post_comment: {e}"))?;
+    Ok(())
 }
 
 async fn dispatch_linear(

@@ -25,6 +25,7 @@ pub mod github_oauth;
 pub mod gitlab_oauth;
 pub mod health;
 pub mod hosted_platform;
+pub mod linear_oauth;
 pub mod manager_agent;
 pub mod manager_channels;
 pub mod manager_thinking;

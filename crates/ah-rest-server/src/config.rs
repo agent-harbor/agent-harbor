@@ -329,6 +329,48 @@ pub struct ServerConfig {
     /// [`Self::gitlab_oauth_redirect_uri`] so the two legs round-trip
     /// to distinct handlers.
     pub gitlab_user_oauth_redirect_uri: String,
+
+    /// Linear-Channel M2: OAuth client id of the registered AH Linear
+    /// app.  `None` disables the install + user-binding OAuth flows
+    /// (the install handler returns 501).
+    pub linear_oauth_client_id: Option<String>,
+
+    /// Linear-Channel M2: OAuth client secret matching
+    /// [`Self::linear_oauth_client_id`].  `None` disables the OAuth
+    /// callback's token exchange step.
+    pub linear_oauth_client_secret: Option<String>,
+
+    /// Linear-Channel M2: base URL for Linear's OAuth authorize
+    /// endpoint.  Defaults to `https://linear.app`; tests point this at
+    /// a wiremock server so the `code` exchange lands on a fixture
+    /// rather than the real Linear.
+    pub linear_oauth_authorize_base_url: String,
+
+    /// Linear-Channel M2: base URL for Linear's GraphQL + OAuth token
+    /// endpoint.  Defaults to `https://api.linear.app`; tests point
+    /// this at a wiremock server.  The handler appends `/oauth/token`
+    /// for code exchange and `/graphql` for GraphQL queries.
+    pub linear_api_base_url: String,
+
+    /// Linear-Channel M2: redirect URI Linear invokes after a
+    /// successful workspace install OAuth flow.  Both the install +
+    /// user-bind callback URIs live under
+    /// `/api/v1/chat/linear/oauth-callback` and
+    /// `/api/v1/chat/linear/user-oauth-callback` respectively.
+    pub linear_oauth_redirect_uri: String,
+
+    /// Linear-Channel M2: redirect URI for the Sign-in-with-Linear
+    /// user-bind flow.  Distinct from
+    /// [`Self::linear_oauth_redirect_uri`].
+    pub linear_user_oauth_redirect_uri: String,
+
+    /// Linear-Channel M2: OAuth scope list used by the install flow.
+    /// Defaults to the production scope set including the critical
+    /// `actor=app` declaration (Linear forbids retro-applying this
+    /// scope to an existing install).  The install handler validates
+    /// that `actor=app` is in this list before redirecting; absent it,
+    /// the install is rejected with 400.
+    pub linear_install_scopes: Vec<String>,
 }
 
 impl ServerConfig {
@@ -465,6 +507,23 @@ impl Default for ServerConfig {
                 .to_string(),
             gitlab_user_oauth_redirect_uri:
                 "https://example.test/api/v1/chat/gitlab/user-oauth-callback".to_string(),
+            // Linear-Channel M2.
+            linear_oauth_client_id: Some("test-linear-client-id".to_string()),
+            linear_oauth_client_secret: Some("test-linear-client-secret".to_string()),
+            linear_oauth_authorize_base_url: "https://linear.app".to_string(),
+            linear_api_base_url: "https://api.linear.app".to_string(),
+            linear_oauth_redirect_uri: "https://example.test/api/v1/chat/linear/oauth-callback"
+                .to_string(),
+            linear_user_oauth_redirect_uri:
+                "https://example.test/api/v1/chat/linear/user-oauth-callback".to_string(),
+            // Production scope set: includes the critical `actor=app`.
+            linear_install_scopes: vec![
+                "read".to_string(),
+                "write".to_string(),
+                "app:assignable".to_string(),
+                "app:mentionable".to_string(),
+                "actor=app".to_string(),
+            ],
         }
     }
 }

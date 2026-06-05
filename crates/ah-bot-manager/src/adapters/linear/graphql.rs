@@ -17,7 +17,10 @@ use crate::conversational_channel::{BoundedThread, InboundMessage};
 /// Default truncation budget for [`parse_thread_response`].
 pub const DEFAULT_THREAD_BUDGET: usize = 50;
 
-/// GraphQL query: an issue + every comment.
+/// GraphQL query: an issue + every comment + cycle/project context
+/// (Linear-Channel M2).  Project + cycle fields are optional in
+/// Linear's schema; when an issue has neither, the response simply
+/// elides those nodes.
 pub const ISSUE_QUERY: &str = r#"
 query IssueWithComments($id: String!) {
   issue(id: $id) {
@@ -27,6 +30,8 @@ query IssueWithComments($id: String!) {
     description
     state { name }
     assignee { id name }
+    project { id name targetDate lead { id name } }
+    cycle { id name endsAt }
     comments(first: 100) {
       nodes {
         id
@@ -188,6 +193,55 @@ pub fn parse_thread_response(
     }
     if !assignee_id.is_empty() {
         metadata.insert("assignee_id".to_string(), assignee_id);
+    }
+
+    // Linear-Channel M2: cycle + project awareness.  Folded into
+    // metadata when present so the agent's invocation prompt can
+    // surface "this issue is in cycle X (5 days remaining) under
+    // project Y".
+    if let Some(project) = issue.get("project").filter(|v| !v.is_null()) {
+        if let Some(name) = project.get("name").and_then(Value::as_str) {
+            if !name.is_empty() {
+                metadata.insert("project_name".to_string(), name.to_string());
+            }
+        }
+        if let Some(id) = project.get("id").and_then(Value::as_str) {
+            if !id.is_empty() {
+                metadata.insert("project_id".to_string(), id.to_string());
+            }
+        }
+        if let Some(target) = project.get("targetDate").and_then(Value::as_str) {
+            if !target.is_empty() {
+                metadata.insert("project_target_date".to_string(), target.to_string());
+            }
+        }
+        if let Some(lead_name) = project.pointer("/lead/name").and_then(Value::as_str) {
+            if !lead_name.is_empty() {
+                metadata.insert("project_lead".to_string(), lead_name.to_string());
+            }
+        }
+        if let Some(lead_id) = project.pointer("/lead/id").and_then(Value::as_str) {
+            if !lead_id.is_empty() {
+                metadata.insert("project_lead_id".to_string(), lead_id.to_string());
+            }
+        }
+    }
+    if let Some(cycle) = issue.get("cycle").filter(|v| !v.is_null()) {
+        if let Some(name) = cycle.get("name").and_then(Value::as_str) {
+            if !name.is_empty() {
+                metadata.insert("cycle_name".to_string(), name.to_string());
+            }
+        }
+        if let Some(id) = cycle.get("id").and_then(Value::as_str) {
+            if !id.is_empty() {
+                metadata.insert("cycle_id".to_string(), id.to_string());
+            }
+        }
+        if let Some(ends_at) = cycle.get("endsAt").and_then(Value::as_str) {
+            if !ends_at.is_empty() {
+                metadata.insert("cycle_ends_at".to_string(), ends_at.to_string());
+            }
+        }
     }
 
     // Surface the parent-id map as JSON so downstream consumers can
