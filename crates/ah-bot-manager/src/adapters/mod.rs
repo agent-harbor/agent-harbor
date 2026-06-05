@@ -28,4 +28,5 @@
 //! network-agnostic contract every adapter implements.
 
 pub mod github;
+pub mod gitlab;
 pub mod slack;

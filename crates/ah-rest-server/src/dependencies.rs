@@ -351,6 +351,15 @@ impl DefaultServerDependencies {
                 ah_bot_manager::GitHubLimiterRegistry::new(github_per_install_concurrency),
             ),
             github_pause_state: std::sync::Arc::new(ah_bot_manager::GitHubPauseState::new()),
+            // GitLab-Channel M1: dispatcher + per-row resolver +
+            // shared client are all `None` by default at boot so the
+            // webhook handler 200-accepts inbound deliveries (after
+            // dedup + signature) until tests inject a
+            // `ScriptedGitLabDispatcher` (M1) or production wires the
+            // M2+ variant.
+            gitlab_dispatcher: None,
+            gitlab_api_per_row: None,
+            gitlab_api_client: None,
         };
 
         Ok(Self {

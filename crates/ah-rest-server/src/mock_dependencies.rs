@@ -342,6 +342,9 @@ impl MockServerDependencies {
                 ),
             ),
             github_pause_state: std::sync::Arc::new(ah_bot_manager::GitHubPauseState::new()),
+            gitlab_dispatcher: None,
+            gitlab_api_per_row: None,
+            gitlab_api_client: None,
         };
 
         Ok(Self {
@@ -1615,6 +1618,9 @@ impl RealAgentDependencies {
                 ),
             ),
             github_pause_state: std::sync::Arc::new(ah_bot_manager::GitHubPauseState::new()),
+            gitlab_dispatcher: None,
+            gitlab_api_per_row: None,
+            gitlab_api_client: None,
         };
 
         Ok(Self {

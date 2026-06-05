@@ -33,13 +33,16 @@
 //! [`ah_bot_manager::adapters::slack::signature::verify_signature`].
 
 use crate::github_inbound::GitHubInboundDispatcher;
+use crate::gitlab_inbound::GitLabInboundDispatcher;
 use crate::slack_inbound::SlackInboundDispatcher;
 use crate::state::AppState;
 use ah_bot_manager::adapters::github::events as github_events;
 use ah_bot_manager::adapters::github::signature as github_sig;
+use ah_bot_manager::adapters::gitlab::events as gitlab_events;
+use ah_bot_manager::adapters::gitlab::signature as gitlab_sig;
 use ah_bot_manager::adapters::slack::events::{ParsedChatKind, ParsedSlackEvent};
 use ah_bot_manager::adapters::slack::{events as slack_events, signature as slack_sig};
-use ah_bot_manager::{ChatOrgInstall, GitHubApiClient, SlackApiClient, Update};
+use ah_bot_manager::{ChatOrgInstall, GitHubApiClient, GitLabApiClient, SlackApiClient, Update};
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -49,7 +52,7 @@ use axum::{
 use std::sync::Arc;
 
 /// Networks the unified webhook handler accepts.
-const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack", "github"];
+const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack", "github", "gitlab"];
 
 /// `POST /api/v1/chat/{network}/webhook/{secret}`.
 ///
@@ -71,6 +74,7 @@ pub async fn handle_webhook(
         "telegram" => handle_telegram(state, secret, body).await,
         "slack" => handle_slack(state, secret, headers, body).await,
         "github" => handle_github(state, secret, headers, body).await,
+        "gitlab" => handle_gitlab(state, secret, headers, body).await,
         _ => generic_404(),
     }
 }
@@ -1425,6 +1429,200 @@ fn resolve_github_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn 
         return client;
     }
     Arc::new(ah_bot_manager::RealGitHubApiClient::new())
+}
+
+// ---------------------------------------------------------------------------
+// GitLab branch (GitLab-Channel M1)
+// ---------------------------------------------------------------------------
+
+async fn handle_gitlab(
+    state: AppState,
+    secret: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Step 1: dedup BEFORE anything else.  The `webhook-id` header is
+    // the canonical idempotency key.  Missing header → 400 (we can't
+    // dedup without it, and accepting would risk double-dispatch on a
+    // retry).
+    let delivery_id =
+        match headers.get(gitlab_sig::GITLAB_DELIVERY_HEADER).and_then(|v| v.to_str().ok()) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => {
+                tracing::warn!("chat_webhook/gitlab: missing webhook-id header; returning 400");
+                return (StatusCode::BAD_REQUEST, "").into_response();
+            }
+        };
+
+    // Step 2: resolve the install by webhook-routing secret.
+    let install = match state.chat_org_installs.find_by_webhook_secret("gitlab", &secret).await {
+        Ok(Some(i)) => i,
+        Ok(None) => return generic_404(),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/gitlab: find_by_webhook_secret failed; returning 404"
+            );
+            return generic_404();
+        }
+    };
+
+    // Step 3: INSERT OR IGNORE into chat_webhook_deliveries.  When the
+    // row already exists this is a retry — return 200 immediately.
+    match state
+        .chat_webhook_deliveries
+        .record_if_new(&delivery_id, "gitlab", Some(install.id), None)
+        .await
+    {
+        Ok(true) => { /* fresh delivery — proceed */ }
+        Ok(false) => {
+            tracing::info!(
+                install_id = install.id,
+                delivery_id = %delivery_id,
+                "chat_webhook/gitlab: duplicate delivery; returning 200 immediately"
+            );
+            return ok_empty_json();
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/gitlab: record_if_new failed; surfacing 500 so GitLab retries"
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+        }
+    }
+
+    // Step 4: verify the signature.  The tenant configures
+    // `signature_scheme = "modern" | "legacy"` per install; "modern"
+    // uses the `webhook-signature` header, "legacy" uses
+    // `X-Gitlab-Token` (direct shared-secret compare).
+    let metadata = install.metadata_json();
+    let signing_secret = match metadata.get("signing_secret").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => {
+            tracing::warn!(
+                install_id = install.id,
+                "chat_webhook/gitlab: install_metadata missing signing_secret"
+            );
+            return generic_404();
+        }
+    };
+
+    let modern_header =
+        headers.get(gitlab_sig::GITLAB_SIGNATURE_HEADER).and_then(|v| v.to_str().ok());
+    let legacy_header = headers
+        .get(gitlab_sig::GITLAB_LEGACY_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok());
+    let now = chrono::Utc::now().timestamp();
+    if let Err(err) = gitlab_sig::verify_signature(
+        signing_secret.as_bytes(),
+        &body,
+        modern_header,
+        legacy_header,
+        now,
+    ) {
+        tracing::warn!(
+            install_id = install.id,
+            error = ?err,
+            "chat_webhook/gitlab: signature verification failed; returning 401"
+        );
+        return (StatusCode::UNAUTHORIZED, "").into_response();
+    }
+
+    // Step 5: parse the envelope.  Malformed JSON → 400.
+    let envelope: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/gitlab: malformed envelope JSON; returning 400"
+            );
+            return (StatusCode::BAD_REQUEST, "").into_response();
+        }
+    };
+
+    let parsed = match gitlab_events::parse_inbound(&delivery_id, &envelope) {
+        Some(p) => p,
+        None => {
+            // Issue Hook / Merge Request Hook / unknown — acknowledge.
+            return ok_empty_json();
+        }
+    };
+
+    let client = resolve_gitlab_client(&state, &install);
+
+    // Step 6: look up the project binding.  Unbound projects are
+    // silently dropped at M1 (M2 adds a polite hint + the connect flow).
+    let binding = match state
+        .chat_project_bindings
+        .get_active("gitlab", &parsed.project_id.to_string())
+        .await
+    {
+        Ok(Some(b)) => Some(b),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(
+                install_id = install.id,
+                error = %err,
+                "chat_webhook/gitlab: chat_project_bindings lookup failed"
+            );
+            None
+        }
+    };
+    let binding = match binding {
+        Some(b) if b.is_active() => Some(b),
+        _ => None,
+    };
+    if binding.is_none() {
+        tracing::info!(
+            install_id = install.id,
+            project_id = parsed.project_id,
+            "chat_webhook/gitlab: no active project binding; dropping"
+        );
+        return ok_empty_json();
+    }
+
+    let Some(dispatcher) = state.gitlab_dispatcher.clone() else {
+        tracing::info!(
+            install_id = install.id,
+            "chat_webhook/gitlab: parsed event with no dispatcher; accepting"
+        );
+        return (
+            StatusCode::ACCEPTED,
+            [(header::CONTENT_TYPE, "application/json")],
+            "{}",
+        )
+            .into_response();
+    };
+
+    if let Err(err) = dispatch_gitlab(dispatcher, install.clone(), parsed, client).await {
+        tracing::warn!(
+            install_id = install.id,
+            error = %err,
+            "chat_webhook/gitlab: dispatcher returned error; surfacing 500"
+        );
+        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+    }
+    ok_empty_json()
+}
+
+async fn dispatch_gitlab(
+    dispatcher: Arc<dyn GitLabInboundDispatcher>,
+    install: ChatOrgInstall,
+    event: gitlab_events::ParsedGitLabEvent,
+    client: Arc<dyn GitLabApiClient>,
+) -> anyhow::Result<()> {
+    dispatcher.dispatch(install, event, client).await
+}
+
+fn resolve_gitlab_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn GitLabApiClient> {
+    if let Some(resolver) = state.gitlab_api_per_row.as_ref() {
+        return resolver.resolve(install);
+    }
+    if let Some(client) = state.gitlab_api_client.clone() {
+        return client;
+    }
+    Arc::new(ah_bot_manager::RealGitLabApiClient::new())
 }
 
 // ---------------------------------------------------------------------------

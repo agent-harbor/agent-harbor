@@ -175,6 +175,9 @@ impl PassthroughRecorderTestHarness {
                 ),
             ),
             github_pause_state: std::sync::Arc::new(ah_bot_manager::GitHubPauseState::new()),
+            gitlab_dispatcher: None,
+            gitlab_api_per_row: None,
+            gitlab_api_client: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

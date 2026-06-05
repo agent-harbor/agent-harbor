@@ -1846,6 +1846,26 @@ pub struct AppState {
     /// queues fresh deliveries when the install is paused.  Always
     /// populated; defaults to an empty store.
     pub github_pause_state: std::sync::Arc<ah_bot_manager::GitHubPauseState>,
+
+    /// GitLab-Channel M1: optional dispatcher for inbound GitLab
+    /// events.  When `None` the webhook handler 200-accepts the event
+    /// after dedup + signature verification but does not route it
+    /// (mirrors the GitHub M1 unset-dispatcher path).
+    pub gitlab_dispatcher:
+        Option<std::sync::Arc<dyn crate::gitlab_inbound::GitLabInboundDispatcher>>,
+
+    /// GitLab-Channel M1: per-row GitLab API client resolver.  When
+    /// `None` the dispatcher receives a freshly-constructed
+    /// [`ah_bot_manager::RealGitLabApiClient`]; tests override with a
+    /// resolver that returns a per-row `MockGitLabApiClient`.
+    pub gitlab_api_per_row:
+        Option<std::sync::Arc<dyn crate::gitlab_inbound::GitLabApiClientResolver>>,
+
+    /// GitLab-Channel M1: production fallback GitLab API client used
+    /// by the webhook handler when no per-row resolver is configured.
+    /// `None` means "construct a fresh `RealGitLabApiClient` on the
+    /// fly" — matches the GitHub handler's pattern.
+    pub gitlab_api_client: Option<std::sync::Arc<dyn ah_bot_manager::GitLabApiClient>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

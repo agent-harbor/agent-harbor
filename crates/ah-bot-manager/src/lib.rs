@@ -94,6 +94,13 @@ pub use adapters::github::{
     InstallationTokenCache, MockGitHubApiClient, ParsedGitHubEvent, PostDiscussionCommentCall,
     PostIssueCommentCall, PostPrReviewCommentCall, QueuedDelivery, RealGitHubApiClient,
 };
+pub use adapters::gitlab::{
+    DEFAULT_GITLAB_BASE_URL, GITLAB_CHANNEL_TYPE, GITLAB_DELIVERY_HEADER,
+    GITLAB_LEGACY_TOKEN_HEADER, GITLAB_SIGNATURE_HEADER, GitLabApiClient, GitLabDiscussion,
+    GitLabError, GitLabIssuableKind, GitLabIssue, GitLabMergeRequest, GitLabNote, GitLabProject,
+    GitLabProjectMember, GitLabRefreshedToken, GitLabThreadKind, GitLabUser, MockGitLabApiClient,
+    ParsedGitLabEvent, PostNoteCall, RealGitLabApiClient,
+};
 pub use adapters::slack::{
     MockSlackApiClient, MockSocketModeTransport, PostMessageCall, RealSlackApiClient,
     RealSocketModeTransport, SOCKET_MODE_ENVELOPE_ID_KEY, SlackApiClient, SlackAuthTest,

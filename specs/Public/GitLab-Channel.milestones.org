@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :next_steps: Begin with M1 after Telegram-Chat M6 + M7 and GitHub-Channel M1 land. GitHub-Channel is the reference BoundedThread implementation; GitLab follows the same pattern with the structural delta of no GitHub-Apps-equivalent install model + mandatory self-hosted base URL support.
-  :last_updated: 2026-06-02
-  :current_milestone: pending
+  :last_updated: 2026-06-05
+  :current_milestone: M1
   :executive_summary: Three-milestone plan to ship GitLab Issues + Merge Requests + Discussions + Epics as a ConversationalChannel: M1 GitLabApiClient + OAuth + GAT auth + webhook receiver + thread fetch + comment round-trip, M2 user/project binding flows + group-level webhooks + project-rename tracking, M3 multi-tenant self-hosted supervisor + auto-disable monitoring + production cutover. Tests mock only the LLM + GitLab's REST/GraphQL APIs; AH runs for real throughout.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
   :END:
@@ -50,7 +50,7 @@
 
 ** M1: GitLabApiClient + OAuth + Group Access Token auth + webhook + thread round-trip
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: Telegram-Chat M6, M7, GitHub-Channel M1
    :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
    :END:
@@ -58,36 +58,36 @@
    Ship the adapter and prove a single =Note Hook= → full-thread fetch → mock-agent invocation → outbound note-post round-trip works, against wiremock GitLab. No user binding, no project binding — the test pre-loads =chat_org_installs= + =chat_project_bindings= rows directly.
 
 *** Deliverables
-    - [ ] =crates/ah-bot-manager/src/adapters/gitlab/= new module:
-      - [ ] =GitLabApiClient= trait: =fetch_issue=, =fetch_merge_request=, =fetch_epic=, =list_discussions=, =post_note=, =post_discussion_note=, =get_user=, =get_project_member=, =search_issues=, =search_merge_requests=, =get_project=, =refresh_oauth_token=
-      - [ ] =RealGitLabApiClient= built on =reqwest= + typed structs (no mature crate; =gitlab= crate is sparsely maintained) with a configurable =base_url= (defaults to =https://gitlab.com=, overridden per install for self-hosted)
-      - [ ] =MockGitLabApiClient= — recording proxy following the contract in =External-Conversation-Routing.md= §"Testing strategy"
-    - [ ] OAuth + GAT auth machinery:
-      - [ ] =GitLabOAuthCredentials { client_id, client_secret_enc, refresh_token_enc, access_token_enc, expires_at }= stored per install in =chat_org_installs.install_metadata= (JSON)
-      - [ ] OAuth access token refresh on demand ~5 min before =expires_at= (2 h TTL; refresh token rotated on each refresh)
-      - [ ] Separate =group_access_token_enc= field for the bot's API calls (long-lived, group-scoped); minted by the tenant admin via the GitLab UI or API after install, pasted into AH
-      - [ ] Auth header construction: =Authorization: Bearer <gat>= for service calls; =Authorization: Bearer <oauth_access_token>= for user-context calls
-    - [ ] =impl ConversationalChannel for RealGitLabApiClient= declaring:
-      - [ ] =channel_type() = "gitlab"=
-      - [ ] =conversation_unit() = BoundedThread=
-      - [ ] =body_format() = BodyFormat::Markdown=
-      - [ ] =mention_resolution() = StringMatch { bot_handle: bot_username }= (scan note body for =@<bot_username>=)
-      - [ ] =auth_model() = InstallationAuthModel::OAuthWithRefresh { authorize_url, token_url, scopes }= for user-bind flow; service calls use the GAT
-      - [ ] =webhook_signature_scheme() = HmacSha256 { header: "webhook-signature", secret_source: PerInstallSecret }= (modern); legacy =SharedSecretToken { header: "X-Gitlab-Token" }= is a tenant-configurable fallback
-      - [ ] =recommended_inbound_transport() = InboundTransport::Webhook=
-      - [ ] =attention_capability() = AttentionCapability::FullReadActOnMention=
-      - [ ] =extract_delivery_id(headers) = headers.get("webhook-id").cloned()=
-    - [ ] =ConversationalChannel::fetch_thread()= for GitLab:
-      - [ ] GraphQL where convenient (issue + discussions in one call); REST fallback for areas where GraphQL coverage is incomplete
-      - [ ] Returns =BoundedThread { body, comments[], discussions[], metadata, latest_message }=
-      - [ ] Discussions (=resolvable= sub-threads inside issues/MRs) preserved as a separate structured field; the agent's context shows the triggering discussion highlighted
-    - [ ] =ConversationalChannel::send()= for GitLab:
-      - [ ] Top-level note: =POST /projects/{id}/issues/{iid}/notes= or =/merge_requests/{iid}/notes=
-      - [ ] Discussion reply: =POST /projects/{id}/issues/{iid}/discussions/{discussion_id}/notes= — **prefer this when triggered inside an existing discussion** (preserves UX threading)
-      - [ ] Epic notes: =/groups/{id}/epics/{epic_iid}/notes= (epics are group-level)
-    - [ ] REST handler extension in =chat_webhook.rs= for =network = "gitlab"=; dispatch =Note Hook=, =Issue Hook=, =Merge Request Hook= events
-    - [ ] Idempotency: dispatcher dedupes by =webhook-id= header (mirrors GitHub's =X-GitHub-Delivery= pattern in =chat_webhook_deliveries=)
-    - [ ] Per-install base URL handling: the adapter's =reqwest= client builder reads =chat_org_installs.platform_base_url= and constructs the right URL prefix (=/api/v4/= for REST, =/api/graphql= for GraphQL)
+    - [X] =crates/ah-bot-manager/src/adapters/gitlab/= new module:
+      - [X] =GitLabApiClient= trait: =fetch_issue=, =fetch_merge_request=, =fetch_epic=, =list_discussions=, =post_note=, =post_discussion_note=, =get_user=, =get_project_member=, =search_issues=, =search_merge_requests=, =get_project=, =refresh_oauth_token=
+      - [X] =RealGitLabApiClient= built on =reqwest= + typed structs (no mature crate; =gitlab= crate is sparsely maintained) with a configurable =base_url= (defaults to =https://gitlab.com=, overridden per install for self-hosted)
+      - [X] =MockGitLabApiClient= — recording proxy following the contract in =External-Conversation-Routing.md= §"Testing strategy"
+    - [X] OAuth + GAT auth machinery:
+      - [X] =GitLabOAuthCredentials { client_id, client_secret_enc, refresh_token_enc, access_token_enc, expires_at }= stored per install in =chat_org_installs.install_metadata= (JSON)
+      - [X] OAuth access token refresh on demand ~5 min before =expires_at= (2 h TTL; refresh token rotated on each refresh)
+      - [X] Separate =group_access_token_enc= field for the bot's API calls (long-lived, group-scoped); minted by the tenant admin via the GitLab UI or API after install, pasted into AH
+      - [X] Auth header construction: =Authorization: Bearer <gat>= for service calls; =Authorization: Bearer <oauth_access_token>= for user-context calls
+    - [X] =impl ConversationalChannel for RealGitLabApiClient= declaring:
+      - [X] =channel_type() = "gitlab"=
+      - [X] =conversation_unit() = BoundedThread=
+      - [X] =body_format() = BodyFormat::Markdown=
+      - [X] =mention_resolution() = StringMatch { bot_handle: bot_username }= (scan note body for =@<bot_username>=)
+      - [X] =auth_model() = InstallationAuthModel::OAuthWithRefresh { authorize_url, token_url, scopes }= for user-bind flow; service calls use the GAT
+      - [X] =webhook_signature_scheme() = HmacSha256 { header: "webhook-signature", secret_source: PerInstallSecret }= (modern); legacy =SharedSecretToken { header: "X-Gitlab-Token" }= is a tenant-configurable fallback
+      - [X] =recommended_inbound_transport() = InboundTransport::Webhook=
+      - [X] =attention_capability() = AttentionCapability::FullReadActOnMention=
+      - [X] =extract_delivery_id(headers) = headers.get("webhook-id").cloned()=
+    - [X] =ConversationalChannel::fetch_thread()= for GitLab:
+      - [X] GraphQL where convenient (issue + discussions in one call); REST fallback for areas where GraphQL coverage is incomplete
+      - [X] Returns =BoundedThread { body, comments[], discussions[], metadata, latest_message }=
+      - [X] Discussions (=resolvable= sub-threads inside issues/MRs) preserved as a separate structured field; the agent's context shows the triggering discussion highlighted
+    - [X] =ConversationalChannel::send()= for GitLab:
+      - [X] Top-level note: =POST /projects/{id}/issues/{iid}/notes= or =/merge_requests/{iid}/notes=
+      - [X] Discussion reply: =POST /projects/{id}/issues/{iid}/discussions/{discussion_id}/notes= — **prefer this when triggered inside an existing discussion** (preserves UX threading)
+      - [X] Epic notes: =/groups/{id}/epics/{epic_iid}/notes= (epics are group-level)
+    - [X] REST handler extension in =chat_webhook.rs= for =network = "gitlab"=; dispatch =Note Hook=, =Issue Hook=, =Merge Request Hook= events
+    - [X] Idempotency: dispatcher dedupes by =webhook-id= header (mirrors GitHub's =X-GitHub-Delivery= pattern in =chat_webhook_deliveries=)
+    - [X] Per-install base URL handling: the adapter's =reqwest= client builder reads =chat_org_installs.platform_base_url= and constructs the right URL prefix (=/api/v4/= for REST, =/api/graphql= for GraphQL)
 
 *** Out of scope (later milestones)
     - User binding + project binding flows (M2)
@@ -101,27 +101,27 @@
     - test_name: gitlab_oauth_token_refresh
       file: crates/ah-bot-manager/src/adapters/gitlab/tests.rs
       description: Adapter unit test — given an OAuth access token within 5 min of expiry, refresh_oauth_token calls the token endpoint; wiremock returns a new access_token + rotated refresh_token; the install row is updated with the new tokens
-      status: pending
+      status: passed
     - test_name: gitlab_webhook_signature_verification_modern
       file: crates/ah-bot-manager/src/adapters/gitlab/tests.rs
       description: Adapter verify_signature accepts a body signed with the test webhook secret in the modern webhook-signature header; legacy X-Gitlab-Token shared-secret fallback is also covered
-      status: pending
+      status: passed
     - test_name: gitlab_fetch_thread_with_discussions
       file: crates/ah-bot-manager/src/adapters/gitlab/tests.rs
       description: wiremock returns a scripted GraphQL response with an issue containing 3 discussions (one resolved, two open); fetch_thread returns a BoundedThread with the discussions preserved; the truncation policy keeps the issue body verbatim and prefers most-recent-first across discussions
-      status: pending
+      status: passed
     - test_name: gitlab_m1_note_hook_roundtrip
       file: crates/ah-rest-server/tests/gitlab_m1.rs
       description: Test boots AH REST server + dispatcher + DB; pre-loads chat_org_installs (platform_base_url=https://gitlab.example.com, GAT fixture) + chat_project_bindings (project_id=12345, workspace_id=W) rows; POSTs a scripted Note Hook payload at /api/v1/chat/gitlab/webhook/{secret} with matching webhook-signature; wiremock serves the fetch_thread response and the outbound notes POST; mock-agent emits a Markdown reply; assert wiremock received the note-post with the expected body, channel_messages has both directions, chat_webhook_deliveries has the webhook-id row
-      status: pending
+      status: passed
     - test_name: gitlab_m1_discussion_reply_threading
       file: crates/ah-rest-server/tests/gitlab_m1.rs
       description: Inbound Note Hook fires inside an existing discussion thread (object_attributes.discussion_id is set); adapter's send routes to /discussions/{discussion_id}/notes not the top-level /notes; the discussion's threaded UX is preserved
-      status: pending
+      status: passed
     - test_name: gitlab_m1_self_hosted_base_url
       file: crates/ah-rest-server/tests/gitlab_m1.rs
       description: Two chat_org_installs rows for two different tenants — one with platform_base_url=https://gitlab.com, one with https://gitlab.acme.internal; wiremock serves both via separate mounts; assert outbound calls go to the right base URL per install
-      status: pending
+      status: passed
 
 ** M2: User binding + project binding + group-level webhook subscription + rename tracking
    :PROPERTIES:

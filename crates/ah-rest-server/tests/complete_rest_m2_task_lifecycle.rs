@@ -293,6 +293,9 @@ async fn spawn_m2_server() -> anyhow::Result<M2Server> {
             ah_bot_manager::DEFAULT_PER_INSTALL_CONCURRENCY,
         )),
         github_pause_state: std::sync::Arc::new(ah_bot_manager::GitHubPauseState::new()),
+        gitlab_dispatcher: None,
+        gitlab_api_per_row: None,
+        gitlab_api_client: None,
     };
 
     let server = Server::with_state(config, state).await?;
