@@ -30,6 +30,108 @@ use tracing::{debug, info, warn};
 const TRANSIENT_PROVIDER_RETRY_LIMIT: u32 = 2;
 const TRANSIENT_PROVIDER_RETRY_BASE_DELAY_MS: u64 = 100;
 
+/// Maximum cumulative wait the proxy will hold a single request across
+/// upstream capacity-overload retries. Caps the duration of the "hide a 429
+/// storm from the agent" behavior. Chosen to fit comfortably under the
+/// Anthropic SDK's default request timeout (~600s) while still covering the
+/// vast majority of capacity-throttle episodes.
+const OVERLOAD_RETRY_BUDGET: Duration = Duration::from_secs(300);
+
+/// Hard cap on the number of overload retry attempts within the budget. A
+/// defense-in-depth check against pathological cases where each upstream
+/// response asks for a sub-second wait; pairs with the wall-clock budget
+/// above per the Anti-Halting spec's "bounded loops with wall-clock
+/// deadlines" invariant.
+const OVERLOAD_RETRY_MAX_ATTEMPTS: u32 = 10;
+
+/// Wait used between retries when the upstream returned an overload-shape
+/// 429 without a `Retry-After` header. Six attempts at this interval cover
+/// the 180s window we promise for header-less overloads.
+const OVERLOAD_FIXED_WAIT_NO_HEADER: Duration = Duration::from_secs(30);
+
+/// Copy headers from a reqwest response into a lowercase-keyed string map
+/// suitable for [`ProviderResponse`]. Non-UTF-8 header values are silently
+/// dropped — the proxy uses headers only for retry-after / rate-limit
+/// signaling and observability, never for security decisions.
+fn capture_response_headers(
+    headers: &reqwest::header::HeaderMap,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for (k, v) in headers {
+        if let Ok(s) = v.to_str() {
+            out.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+        }
+    }
+    out
+}
+
+/// Parse `Retry-After` from a response header map. Honors the integer-seconds
+/// form (RFC 7231 §7.1.3); the HTTP-date form is rare in API responses and
+/// left unsupported. Returns `None` when the header is absent or malformed.
+fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get("retry-after")?.to_str().ok()?;
+    let secs: u64 = value.trim().parse().ok()?;
+    Some(Duration::from_secs(secs))
+}
+
+/// Decide whether an upstream error response represents a transient capacity
+/// overload that the proxy should wait out and retry, rather than surface to
+/// the agent. Returns the duration to sleep before the next attempt, or
+/// `None` if the error is not overload-shaped and should be handled by the
+/// existing credential-switching / propagation paths.
+///
+/// Recognized signals:
+/// - HTTP 529 (Anthropic-style overload) — always retry, honoring
+///   `Retry-After` if present, else the fixed wait.
+/// - HTTP 503 with `Retry-After` — retry, honoring the header.
+/// - HTTP 429 with `Retry-After` — fleet capacity throttle (per-account
+///   quotas typically respond with a JSON body indicating quota, parsed
+///   here via the body signature; capacity throttles include the header).
+/// - HTTP 429 whose body matches the well-known Anthropic capacity-overload
+///   signature `"Server is temporarily limiting requests"` — retry with the
+///   fixed wait (this is the exact failure mode observed in production
+///   Claude Code sessions; the upstream does not include `Retry-After`).
+pub fn overload_retry_wait(
+    status: u16,
+    body: &str,
+    retry_after: Option<Duration>,
+) -> Option<Duration> {
+    let fixed = OVERLOAD_FIXED_WAIT_NO_HEADER;
+    match status {
+        529 => Some(retry_after.unwrap_or(fixed)),
+        503 => retry_after,
+        429 => {
+            let lower = body.to_lowercase();
+            // Per-account quota errors: leave to credential switching.
+            // Match on phrases that are specific to per-account limits.
+            // (Earlier the broader "limit exceeded" substring caught
+            // legitimate capacity-overload bodies whose error type was
+            // `rate_limit_exceeded`, defeating the overload path.)
+            if lower.contains("quota")
+                || lower.contains("requests per day")
+                || lower.contains("requests per minute")
+                || lower.contains("monthly limit")
+                || lower.contains("token usage limit")
+                || lower.contains("tokens per day")
+                || lower.contains("tokens per minute")
+            {
+                return None;
+            }
+            if retry_after.is_some() {
+                return retry_after;
+            }
+            // Anthropic capacity overload signature (no Retry-After in
+            // practice). The exact upstream phrasing observed in
+            // production session logs.
+            if lower.contains("server is temporarily limiting requests") {
+                return Some(fixed);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn header_value_case_insensitive<'a>(
     headers: &'a HashMap<String, String>,
     wanted: &str,
@@ -1862,6 +1964,7 @@ impl LlmApiProxy {
                     provider: backend.name.clone(),
                     status: 0,
                     message: format!("Failed to read backend response: {}", e),
+                    retry_after: None,
                 })?;
 
                 if success
@@ -1884,6 +1987,7 @@ impl LlmApiProxy {
                             "Failed to parse backend response as JSON: {}; body: {}",
                             e, body_text
                         ),
+                        retry_after: None,
                     })?;
 
                 let (payload, sse_data) =
@@ -1908,6 +2012,7 @@ impl LlmApiProxy {
                     provider: backend.name.clone(),
                     status: 0,
                     message: format!("Backend {} request failed: {}", backend.name, e),
+                    retry_after: None,
                 })
             }
         }
@@ -2100,16 +2205,25 @@ impl LlmApiProxy {
             return self.send_subscription_request(provider, request).await;
         }
 
-        // Construct URL: if base_url already contains a path (e.g., /v1), use it directly
-        // Otherwise, append the standard /chat/completions path for OpenAI-compatible APIs
+        // Construct URL based on the provider's API format. Anthropic
+        // providers must be hit at /v1/messages, OpenAI-compatible ones at
+        // /v1/chat/completions. Without this branch, an Anthropic provider
+        // configured via prepare-session against a non-Anthropic upstream
+        // (e.g., a test mock) would be POSTed at the wrong path and the
+        // mock would auto-detect format from the URL as OpenAI — the
+        // response shape comes back unparseable to the agent.
+        let path_suffix = match provider.api_format {
+            ApiFormat::Anthropic => "messages",
+            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => "chat/completions",
+        };
         let url = if provider.base_url.contains("/v1") || provider.base_url.ends_with('/') {
             format!(
-                "{}chat/completions",
-                provider.base_url.trim_end_matches('/').to_string() + "/"
+                "{}{}",
+                provider.base_url.trim_end_matches('/').to_string() + "/",
+                path_suffix,
             )
         } else {
-            // For base URLs without /v1, try adding /v1/chat/completions for OpenAI compatibility
-            format!("{}/v1/chat/completions", provider.base_url)
+            format!("{}/v1/{}", provider.base_url, path_suffix)
         };
 
         let mut request_builder =
@@ -2135,6 +2249,12 @@ impl LlmApiProxy {
         let response = request_builder.json(&request).send().await?;
 
         let status = response.status();
+        let captured_headers = capture_response_headers(response.headers());
+        let retry_after = retry_after_from_headers(response.headers());
+        let is_sse = captured_headers
+            .get("content-type")
+            .map(|ct| ct.contains("text/event-stream"))
+            .unwrap_or(false);
         let body = response.text().await?;
 
         if !status.is_success() {
@@ -2142,13 +2262,27 @@ impl LlmApiProxy {
                 provider: provider.name.clone(),
                 status: status.as_u16(),
                 message: body,
+                retry_after,
+            });
+        }
+
+        // SSE responses (Anthropic streaming, etc.) must be carried in
+        // `sse_data` and relayed to the client as a stream — parsing them
+        // as JSON would fail (and previously did, with `Serialization:
+        // expected value at line 1 column 1`).
+        if is_sse {
+            return Ok(ProviderResponse {
+                status: status.as_u16(),
+                body: serde_json::Value::Null,
+                headers: captured_headers,
+                sse_data: Some(body),
             });
         }
 
         Ok(ProviderResponse {
             status: status.as_u16(),
             body: serde_json::from_str(&body)?,
-            headers: Default::default(), // TODO: capture headers
+            headers: captured_headers,
             sse_data: None,
         })
     }
@@ -2170,6 +2304,8 @@ impl LlmApiProxy {
             .await
             .unwrap_or_else(|| "primary".to_string());
         let mut transient_retries = 0;
+        let mut overload_attempts: u32 = 0;
+        let mut total_overload_wait = Duration::ZERO;
 
         loop {
             let error = match self.send_provider_request(&active_provider, request.clone()).await {
@@ -2178,11 +2314,57 @@ impl LlmApiProxy {
             };
 
             let Error::Provider {
-                status, message, ..
+                status,
+                message,
+                retry_after,
+                ..
             } = error
             else {
                 return Err(error);
             };
+
+            // Capacity-overload handling takes precedence over the existing
+            // credential-switching path. This is the failure shape we see in
+            // production Claude Code sessions: Anthropic returns a 429 (or
+            // 529) signaling fleet-wide throttling, often with a
+            // `Retry-After` header. Honoring the wait here hides the
+            // throttle from the agent, which would otherwise observe a
+            // synthetic stop event and halt the turn until the user types
+            // "please resume work".
+            if let Some(suggested) = overload_retry_wait(status, &message, retry_after) {
+                overload_attempts += 1;
+                let wait = suggested.min(OVERLOAD_RETRY_BUDGET);
+                let prospective_total = total_overload_wait.saturating_add(wait);
+                if overload_attempts > OVERLOAD_RETRY_MAX_ATTEMPTS
+                    || prospective_total > OVERLOAD_RETRY_BUDGET
+                {
+                    warn!(
+                        provider = %active_provider.name,
+                        status,
+                        attempts = overload_attempts,
+                        total_wait_ms = total_overload_wait.as_millis(),
+                        prospective_wait_ms = wait.as_millis(),
+                        "Overload retry budget exhausted; surfacing upstream error"
+                    );
+                    return Err(Error::Provider {
+                        provider: active_provider.name,
+                        status,
+                        message,
+                        retry_after,
+                    });
+                }
+                total_overload_wait = prospective_total;
+                warn!(
+                    provider = %active_provider.name,
+                    status,
+                    attempt = overload_attempts,
+                    wait_ms = wait.as_millis(),
+                    cumulative_wait_ms = total_overload_wait.as_millis(),
+                    "Honoring upstream capacity throttle; holding request open"
+                );
+                tokio::time::sleep(wait).await;
+                continue;
+            }
 
             match classify_error(status, &message) {
                 ErrorClassification::CredentialError => {}
@@ -2209,6 +2391,7 @@ impl LlmApiProxy {
                         provider: active_provider.name,
                         status,
                         message,
+                        retry_after,
                     });
                 }
             }
@@ -2302,6 +2485,8 @@ impl LlmApiProxy {
 
                 let response = request_builder.json(&request).send().await?;
                 let status = response.status();
+                let captured_headers = capture_response_headers(response.headers());
+                let retry_after = retry_after_from_headers(response.headers());
                 let body = response.text().await?;
 
                 if !status.is_success() {
@@ -2309,13 +2494,14 @@ impl LlmApiProxy {
                         provider: provider.name.clone(),
                         status: status.as_u16(),
                         message: body,
+                        retry_after,
                     });
                 }
 
                 Ok(ProviderResponse {
                     status: status.as_u16(),
                     body: serde_json::from_str(&body)?,
-                    headers: Default::default(),
+                    headers: captured_headers,
                     sse_data: None,
                 })
             }
@@ -2357,6 +2543,8 @@ impl LlmApiProxy {
 
                 let response = request_builder.json(&request).send().await?;
                 let status = response.status();
+                let captured_headers = capture_response_headers(response.headers());
+                let retry_after = retry_after_from_headers(response.headers());
                 let body = response.text().await?;
 
                 if !status.is_success() {
@@ -2364,13 +2552,14 @@ impl LlmApiProxy {
                         provider: provider.name.clone(),
                         status: status.as_u16(),
                         message: body,
+                        retry_after,
                     });
                 }
 
                 Ok(ProviderResponse {
                     status: status.as_u16(),
                     body: serde_json::from_str(&body)?,
-                    headers: Default::default(),
+                    headers: captured_headers,
                     sse_data: None,
                 })
             }
@@ -2402,6 +2591,8 @@ impl LlmApiProxy {
         let response = request_builder.json(&request).send().await?;
 
         let status = response.status();
+        let captured_headers = capture_response_headers(response.headers());
+        let retry_after = retry_after_from_headers(response.headers());
         let body = response.text().await?;
 
         if !status.is_success() {
@@ -2409,13 +2600,14 @@ impl LlmApiProxy {
                 provider: provider.name.clone(),
                 status: status.as_u16(),
                 message: body,
+                retry_after,
             });
         }
 
         Ok(ProviderResponse {
             status: status.as_u16(),
             body: serde_json::from_str(&body)?,
-            headers: Default::default(),
+            headers: captured_headers,
             sse_data: None,
         })
     }
@@ -2681,6 +2873,8 @@ impl LlmApiProxy {
 
         let response = request_builder.send().await?;
         let status = response.status();
+        let captured_headers = capture_response_headers(response.headers());
+        let retry_after = retry_after_from_headers(response.headers());
         let body = response.text().await?;
 
         if !status.is_success() {
@@ -2688,13 +2882,14 @@ impl LlmApiProxy {
                 provider: provider.name.clone(),
                 status: status.as_u16(),
                 message: body,
+                retry_after,
             });
         }
 
         Ok(ProxyResponse {
             status: status.as_u16(),
             payload: serde_json::from_str(&body)?,
-            headers: HashMap::new(),
+            headers: captured_headers,
             sse_data: None,
         })
     }
@@ -3030,6 +3225,130 @@ mod tests {
     fn test_classify_400_as_permanent() {
         let classification = classify_error(400, "Bad request: invalid model");
         assert_eq!(classification, ErrorClassification::PermanentError);
+    }
+
+    // =========================================================================
+    // Overload retry classification tests
+    // =========================================================================
+
+    /// 529 with `Retry-After` should be honored verbatim. Anthropic-style
+    /// overload — pure fleet capacity throttle.
+    #[test]
+    fn test_overload_retry_529_with_header() {
+        let wait = overload_retry_wait(529, "", Some(Duration::from_secs(45)));
+        assert_eq!(wait, Some(Duration::from_secs(45)));
+    }
+
+    /// 529 without `Retry-After` falls back to the fixed wait.
+    #[test]
+    fn test_overload_retry_529_without_header() {
+        let wait = overload_retry_wait(529, "", None);
+        assert_eq!(wait, Some(OVERLOAD_FIXED_WAIT_NO_HEADER));
+    }
+
+    /// 503 only triggers overload retry when `Retry-After` is present —
+    /// otherwise we fall through to existing TransientError handling.
+    #[test]
+    fn test_overload_retry_503_with_header() {
+        assert_eq!(
+            overload_retry_wait(503, "Service unavailable", Some(Duration::from_secs(10))),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            overload_retry_wait(503, "Service unavailable", None),
+            None,
+            "503 without Retry-After should fall through to existing transient handling"
+        );
+    }
+
+    /// 429 with `Retry-After` is a fleet capacity throttle (per-account
+    /// quotas typically respond with a JSON body that we detect separately).
+    #[test]
+    fn test_overload_retry_429_with_header() {
+        let wait = overload_retry_wait(429, "Too many requests", Some(Duration::from_secs(60)));
+        assert_eq!(wait, Some(Duration::from_secs(60)));
+    }
+
+    /// 429 with the Anthropic capacity-overload body signature triggers the
+    /// fixed wait even when `Retry-After` is absent. This is the exact
+    /// failure mode that caused "Please resume work" prompts in production.
+    #[test]
+    fn test_overload_retry_429_anthropic_overload_signature() {
+        let body = "API Error: Server is temporarily limiting requests \
+                    (not your usage limit) · Rate limited";
+        let wait = overload_retry_wait(429, body, None);
+        assert_eq!(wait, Some(OVERLOAD_FIXED_WAIT_NO_HEADER));
+    }
+
+    /// 429 indicating a per-account quota exhaustion is NOT an overload —
+    /// must fall through to credential switching.
+    #[test]
+    fn test_overload_retry_429_quota_falls_through() {
+        assert_eq!(
+            overload_retry_wait(429, "You have exceeded your quota for today", None),
+            None
+        );
+        assert_eq!(
+            overload_retry_wait(429, "Rate limit exceeded: requests per day", None),
+            None
+        );
+        assert_eq!(
+            overload_retry_wait(429, "Token usage limit exceeded", None),
+            None
+        );
+    }
+
+    /// Generic 429 with neither header nor matching signature does not
+    /// trigger an overload retry — falls through to existing behavior.
+    #[test]
+    fn test_overload_retry_429_generic_no_retry() {
+        assert_eq!(overload_retry_wait(429, "Too many requests", None), None);
+    }
+
+    /// Non-overload status codes never trigger the overload retry path.
+    #[test]
+    fn test_overload_retry_other_statuses_ignored() {
+        for status in [200, 400, 401, 403, 404, 500, 502, 504] {
+            assert_eq!(
+                overload_retry_wait(status, "Server is temporarily limiting requests", None),
+                None,
+                "status {} should not trigger overload retry",
+                status
+            );
+        }
+    }
+
+    /// `Retry-After` parsing handles integer-seconds format.
+    #[test]
+    fn test_retry_after_from_headers_integer_seconds() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "retry-after",
+            reqwest::header::HeaderValue::from_static("42"),
+        );
+        assert_eq!(
+            retry_after_from_headers(&headers),
+            Some(Duration::from_secs(42))
+        );
+    }
+
+    /// `Retry-After` parsing returns None for non-numeric values (we don't
+    /// support the HTTP-date form).
+    #[test]
+    fn test_retry_after_from_headers_non_numeric() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "retry-after",
+            reqwest::header::HeaderValue::from_static("Tue, 03 Jun 2026 12:00:00 GMT"),
+        );
+        assert_eq!(retry_after_from_headers(&headers), None);
+    }
+
+    /// `Retry-After` parsing returns None when the header is absent.
+    #[test]
+    fn test_retry_after_from_headers_absent() {
+        let headers = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_after_from_headers(&headers), None);
     }
 
     // =========================================================================
@@ -3557,6 +3876,124 @@ mod tests {
                 "Bearer primary-token".to_string(),
                 "Bearer primary-token".to_string()
             ]
+        );
+    }
+
+    /// Spawn a fake upstream that returns `429 Too Many Requests` with a
+    /// `Retry-After: <secs>` header on the first call, then succeeds. Used
+    /// to exercise the production overload-retry path end-to-end at the
+    /// HTTP layer.
+    async fn spawn_overload_provider(
+        retry_after_secs: u64,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+
+        let seen_authorizations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler_seen = seen_authorizations.clone();
+        let call_count = std::sync::Arc::new(AtomicU32::new(0));
+        let handler_call_count = call_count.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let handler_seen = handler_seen.clone();
+                let handler_call_count = handler_call_count.clone();
+                async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    handler_seen.lock().unwrap().push(authorization);
+
+                    if handler_call_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let mut response_headers = HeaderMap::new();
+                        response_headers.insert(
+                            "Retry-After",
+                            HeaderValue::from_str(&retry_after_secs.to_string()).unwrap(),
+                        );
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            response_headers,
+                            Json(serde_json::json!({
+                                "error": {
+                                    "message": "Server is temporarily limiting requests"
+                                }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (StatusCode::OK, Json(openai_success_payload())).into_response()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        (format!("http://{}/v1", address), seen_authorizations)
+    }
+
+    /// Integration test for the new overload-retry path. The mock upstream
+    /// returns `429 + Retry-After: 2` on the first call and a normal 200
+    /// payload on the second. The proxy must:
+    ///
+    /// 1. Honor the `Retry-After` header (sleep ~2 s, not retry immediately
+    ///    like the existing TransientError path's 100 ms × 2).
+    /// 2. Re-issue on the SAME credentials (no credential switch — this is
+    ///    a capacity throttle, not a per-key quota error).
+    /// 3. Deliver the second-attempt response to the caller without
+    ///    surfacing the 429 error.
+    ///
+    /// This is the lowest-layer test that exercises the full
+    /// `send_provider_request_with_credential_switching` retry loop against
+    /// a real HTTP server, so it pins the contract that production Claude
+    /// Code requests will follow when Anthropic returns a capacity throttle.
+    #[tokio::test]
+    async fn test_live_request_honors_upstream_retry_after_on_429() {
+        let (base_url, seen_authorizations) = spawn_overload_provider(2).await;
+        let (proxy, session_api_key) = proxy_with_switching_session(base_url).await;
+
+        let start = Instant::now();
+        let response = proxy
+            .proxy_request(switch_test_request(&session_api_key))
+            .await
+            .expect("proxy should deliver the second-attempt response");
+        let elapsed = start.elapsed();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.payload["choices"][0]["message"]["content"], "ok");
+        // Wall-clock must show the proxy actually slept for the
+        // Retry-After window. Lower bound catches the case where the
+        // overload path never fired and the 429 fell straight through to
+        // credential switching (which would retry immediately).
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "Proxy did not honor Retry-After=2s; elapsed={elapsed:?}"
+        );
+        // Upper bound: 2 s wait + small overhead. A much longer elapsed
+        // would mean the retry path fired multiple times or fell through
+        // to the slow exponential-backoff branches.
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "Proxy waited far longer than the single Retry-After=2s window; elapsed={elapsed:?}"
+        );
+
+        // Credentials must remain on the primary account for both
+        // attempts — a capacity throttle is not a credential error.
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Bearer primary-token".to_string(),
+                "Bearer primary-token".to_string()
+            ],
+            "Overload retry must reuse the same credentials; saw {seen:?}"
         );
     }
 

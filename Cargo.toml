@@ -160,6 +160,7 @@ members = [
   "tests/agent-matrix/sandbox-modes",
   # Agent matrix tests for anti-halting stuck-command scenarios (M34)
   "tests/agent-matrix/stuck-commands",
+  "tests/agent-ttfb-tolerance",
   "tests/agentfs-daemon-backstore-integration",
   # Anti-halting v1 acceptance validation (M37)
   "tests/anti-halting-v1-acceptance",

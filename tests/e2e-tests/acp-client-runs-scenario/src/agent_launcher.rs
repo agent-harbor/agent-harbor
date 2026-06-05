@@ -751,7 +751,7 @@ fn claude_version_at_least(path: &Path, min: (u32, u32, u32)) -> bool {
 /// suitable is found — the caller should let claude-agent-acp's own
 /// wrapper resolve the binary, even though that path is known to be
 /// unreliable on NixOS (see the broken `wrapProgram --prefix` upstream).
-fn find_compatible_claude_binary() -> Option<PathBuf> {
+pub(crate) fn find_compatible_claude_binary() -> Option<PathBuf> {
     if let Ok(path) = which::which("claude") {
         if claude_version_at_least(&path, MIN_CLAUDE_VERSION) {
             return Some(path);

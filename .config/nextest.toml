@@ -440,6 +440,14 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 filter = 'package(acp-client-runs-scenario) & (test(/^matrix_/) | test(/^session_format_/) | test(/^test_real_agents_/) | test(/harness_parity/) | test(/rest_api_.*matrix/) | binary(/native_tui/))'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "30s" }
 
+# Override for the anti-halting Retry-After probe. It deliberately holds an
+# HTTP request open for up to ~30s (or longer in the laddered cases that
+# are #[ignore]'d in CI) to validate that stock Claude Code tolerates the
+# proxy's overload-retry wait. Default 60s would kill the probe mid-hold.
+[[profile.default.overrides]]
+filter = 'package(acp-client-runs-scenario) & binary(retry_after_long_wait)'
+slow-timeout = { period = "180s", terminate-after = 3, grace-period = "30s" }
+
 # Override for ah-core repository catalog proptests. These tests can exceed
 # the default 60s timeout under shard contention in CI.
 [[profile.default.overrides]]

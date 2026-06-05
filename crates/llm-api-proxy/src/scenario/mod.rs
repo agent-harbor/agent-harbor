@@ -1558,6 +1558,11 @@ impl ScenarioSession {
                     for element in llm_response {
                         match element {
                             ResponseElement::Error { error } => {
+                                // Advance the cursor past this error-bearing
+                                // event so a subsequent request (e.g., the
+                                // production proxy's retry after honoring
+                                // Retry-After) sees the next timeline entry.
+                                self.current_event_index = next_idx + 1;
                                 return self.generate_error_response(error.clone(), client_format);
                             }
                             _ => {
@@ -2303,6 +2308,12 @@ impl ScenarioSession {
                     for element in llm_response {
                         match element {
                             ResponseElement::Error { error } => {
+                                // Advance past this llmResponse so a subsequent
+                                // request (e.g., the production proxy's retry
+                                // after honoring Retry-After) gets the next
+                                // timeline entry instead of replaying this
+                                // error indefinitely.
+                                self.current_event_index += 1;
                                 return self.generate_error_response(error.clone(), client_format);
                             }
                             _ => {

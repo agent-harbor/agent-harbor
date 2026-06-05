@@ -83,6 +83,11 @@ path = "tests/agent_detection.rs"
 harness = true
 
 [[test]]
+name = "retry_after_long_wait"
+path = "tests/retry_after_long_wait.rs"
+harness = true
+
+[[test]]
 name = "matrix_simple"
 path = "tests/matrix_simple.rs"
 harness = true

@@ -1,0 +1,74 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Probe scenario for the proxy's Retry-After-bounded long-wait retry logic.
+#
+# Topology: stock `claude` -> middle proxy (production-style) -> upstream
+# (this scenario, served by an llm-api-proxy in test-server mode).
+#
+# Sequence:
+#   1. Upstream returns HTTP 429 with `Retry-After: 30` on the first
+#      `POST /v1/messages`.
+#   2. The middle proxy's overload-retry path honors the header, sleeps
+#      ~30s, and re-issues the request.
+#   3. Upstream returns a normal Anthropic SSE assistant turn on the second
+#      request, which the middle proxy relays to claude.
+#
+# What we're measuring: stock Claude Code's HTTP-client tolerance of ~30s
+# of TTFB silence (the request stays open while the middle proxy waits).
+# If claude halts, retries internally, or shows the user any sign of error,
+# the chosen 300s budget cap is too generous and we need a different
+# strategy (SSE keep-alive pings during the hold).
+name: retry_after_long_wait
+description: |
+  Upstream returns 429+Retry-After=30, then a normal assistant turn on
+  retry. Validates that the production proxy hides the throttle from
+  Claude Code and that Claude Code tolerates the resulting TTFB.
+tags: [proxy, retry-after, anti-halting, m-anti-halt]
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # No events before `sessionStart` — we want NO session seeding. With
+  # historical events present, the harness invokes `seed_claude_code_session`
+  # which writes the session file under the TEST PROCESS's HOME
+  # (~/.claude/projects/…) while the spawned claude has HOME=working_dir
+  # and looks for `--continue <id>` under working_dir/.claude/projects/….
+  # The path mismatch makes claude hang in the PTY waiting on its missing
+  # session. Keeping `sessionStart` as the first event makes the seeder
+  # return `None`, so claude is launched without `--continue`.
+  - sessionStart:
+      sessionId: 'retry-after-long-wait'
+
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  - userInputs:
+      - relativeTime: 0
+        input: 'Reply with the single word: pong'
+        expectedResponse:
+          stopReason: end_turn
+
+  # First request from the middle proxy: upstream throttles.
+  - llmResponse:
+      - error:
+          errorType: rate_limit_exceeded
+          statusCode: 429
+          retryAfterSeconds: 30
+          message: 'Server is temporarily limiting requests (not your usage limit) · Rate limited'
+
+  # Second request from the middle proxy (after the proxy's wait):
+  # upstream returns a normal short assistant turn.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'pong'
+
+expect:
+  stopReason: end_turn

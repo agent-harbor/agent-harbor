@@ -159,6 +159,108 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default idle timeout after the last event
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Pre-populate `~/.claude.json` in `home_dir` with the flags claude
+/// checks before showing its first-time onboarding / trust-dialog /
+/// API-key-approval screens. Without this, launching `claude` against a
+/// fresh HOME under a PTY results in claude blocking on the welcome
+/// screen indefinitely — no HTTP request to the proxy is ever sent.
+///
+/// Mirrors the production `ah-agents::claude::setup_onboarding_skip`
+/// helper. The set of flags is what the production launcher writes; we
+/// keep it in sync here rather than depending on the agent type's
+/// internal API. The same `.claude.json` shape is also used by the
+/// project's `scripts/manual-test-agent-start.py`.
+fn write_claude_onboarding_skip(
+    home_dir: &Path,
+    repo_dir: &Path,
+    api_key: &str,
+) -> std::io::Result<()> {
+    let claude_dir = home_dir.join(".claude");
+    fs::create_dir_all(&claude_dir)?;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let timestamp_ms = now.as_millis();
+    let timestamp_iso = chrono::DateTime::from_timestamp(
+        now.as_secs() as i64,
+        (now.as_nanos() % 1_000_000_000) as u32,
+    )
+    .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
+    .unwrap_or_else(|| "2026-01-01T00:00:00.000000Z".to_string());
+
+    let canonical_repo_dir = repo_dir.canonicalize().unwrap_or_else(|_| repo_dir.to_path_buf());
+    let project_key = canonical_repo_dir.to_string_lossy().to_string();
+
+    let api_key_approved = if api_key.is_empty() {
+        vec![]
+    } else {
+        vec![api_key.to_string()]
+    };
+
+    let config = serde_json::json!({
+        "numStartups": 2,
+        "installMethod": "unknown",
+        "autoUpdates": false,
+        "customApiKeyResponses": {
+            "approved": api_key_approved,
+            "rejected": []
+        },
+        "promptQueueUseCount": 3,
+        "cachedStatsigGates": {
+            "tengu_disable_bypass_permissions_mode": false,
+            "tengu_use_file_checkpoints": false
+        },
+        "firstStartTime": timestamp_iso,
+        "userID": "",
+        "projects": {
+            project_key: {
+                "allowedTools": [],
+                "history": [{
+                    "display": "test prompt",
+                    "pastedContents": {}
+                }],
+                "mcpContextUris": [],
+                "mcpServers": {},
+                "enabledMcpjsonServers": [],
+                "disabledMcpjsonServers": [],
+                "hasTrustDialogAccepted": true,
+                "projectOnboardingSeenCount": 1,
+                "hasClaudeMdExternalIncludesApproved": true,
+                "hasClaudeMdExternalIncludesWarningShown": true,
+                "hasCompletedProjectOnboarding": true,
+                "lastTotalWebSearchRequests": 0,
+                "lastCost": 0,
+                "lastAPIDuration": 15,
+                "lastToolDuration": 0,
+                "lastDuration": 13312,
+                "lastLinesAdded": 0,
+                "lastLinesRemoved": 0,
+                "lastTotalInputTokens": 0,
+                "lastTotalOutputTokens": 0,
+                "lastTotalCacheCreationInputTokens": 0,
+                "lastTotalCacheReadInputTokens": 0,
+                "lastSessionId": "9fdef27f-462a-4c46-ae37-7623a8b1d951"
+            }
+        },
+        "sonnet45MigrationComplete": true,
+        "changelogLastFetched": timestamp_ms,
+        "shiftEnterKeyBindingInstalled": true,
+        "hasCompletedOnboarding": true,
+        "lastOnboardingVersion": "2.1.138",
+        "hasOpusPlanDefault": false,
+        "lastReleaseNotesSeen": "2.1.138",
+        "hasIdeOnboardingBeenShown": { "cursor": true },
+        "isQualifiedForDataSharing": false,
+        "fallbackAvailableWarningThreshold": 0.5,
+        "bypassPermissionsModeAccepted": true
+    });
+
+    let config_path = home_dir.join(".claude.json");
+    fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
+    Ok(())
+}
+
 fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -286,6 +388,12 @@ pub struct NativeTuiHarness {
     /// The recorder manages the PTY and provides IPC for input injection and
     /// snapshot requests.
     recorder: Mutex<Option<RecorderHandle>>,
+
+    /// Skip the internal proxy spawn and assume a proxy is already running on
+    /// `proxy_port`. Used when the test wires its own proxy topology (e.g., a
+    /// chained MITM-style proxy in front of a scenario-driven backend) and
+    /// needs the harness to point the agent at an externally-managed port.
+    external_proxy: bool,
 }
 
 impl NativeTuiHarness {
@@ -304,6 +412,7 @@ impl NativeTuiHarness {
         use_recorder: bool,
         ahr_output_file: Option<PathBuf>,
         task_manager_socket: Option<PathBuf>,
+        external_proxy: bool,
     ) -> Self {
         // Get output matcher if capture is enabled
         let output_matcher = if capture_terminal_output {
@@ -340,6 +449,7 @@ impl NativeTuiHarness {
             ahr_output_file,
             task_manager_socket,
             recorder: Mutex::new(None),
+            external_proxy,
         }
     }
 
@@ -467,9 +577,18 @@ impl NativeTuiHarness {
             self.agent_type
         );
 
-        // Start the LLM API Proxy if needed
-        if self.agent_type.requires_proxy() {
+        // Start the LLM API Proxy if needed. Skip when the caller has
+        // declared they're managing the proxy lifecycle themselves (e.g.,
+        // a chained-proxy probe that spawns an upstream scenario proxy plus
+        // a middle production-style proxy and points the agent at the
+        // middle one).
+        if self.agent_type.requires_proxy() && !self.external_proxy {
             self.start_proxy().await?;
+        } else if self.external_proxy {
+            info!(
+                "Skipping internal proxy spawn; using external proxy on port {}",
+                self.proxy_port
+            );
         }
 
         // Spawn the agent in native TUI mode
@@ -738,9 +857,49 @@ impl NativeTuiHarness {
                 // Claude Code native mode - use native `claude` binary
                 // Note: claude-agent-acp is the ACP wrapper, native is just `claude`
                 let base_url = format!("http://localhost:{}", self.proxy_port);
+                // Pre-populate `.claude.json` in the per-test HOME so claude
+                // skips the interactive onboarding / trust-dialog /
+                // API-key-approval screens. Without this, claude under PTY
+                // sits on the welcome screen indefinitely and the harness
+                // hangs before any HTTP request flows. Mirrors
+                // `ah-agents::claude::setup_onboarding_skip`.
+                if let Err(e) = write_claude_onboarding_skip(
+                    &self.working_dir,
+                    &self.working_dir,
+                    "test-session",
+                ) {
+                    warn!(
+                        "Failed to pre-write claude onboarding-skip config; \
+                         claude may hang on the welcome screen: {}",
+                        e
+                    );
+                }
                 cmd = CommandBuilder::new("claude");
                 cmd.env("ANTHROPIC_BASE_URL", &base_url);
                 cmd.env("ANTHROPIC_API_KEY", "test-session");
+                // claude-code's startup makes a slow blocking call to its
+                // statsig/telemetry endpoint (api.anthropic.com is not
+                // reachable through the test proxy). Without this kill
+                // switch, claude sits ~120s on that request before
+                // responding to the first prompt — and the test watchdog
+                // kills the run long before any HTTP request reaches the
+                // proxy. See agent_launcher::spawn_claude_code_agent for
+                // the original commentary; the same workaround applies
+                // verbatim here.
+                cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+                // Give each Claude invocation its own HOME so per-session
+                // state files under ~/.claude/ don't contend across runs.
+                // Claude reads `~/.claude` from `HOME` on Unix and from
+                // `USERPROFILE` on Windows; set both for isolation.
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                // Defensive override for the Nix dev-shell's wrapper bug
+                // (see agent_launcher.rs for the long-form explanation).
+                if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
+                    if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
+                        cmd.env("CLAUDE_CODE_EXECUTABLE", path);
+                    }
+                }
 
                 // If we have a seeded session, use --continue to load it
                 // This enables session continuation testing where historical events
@@ -810,11 +969,29 @@ impl NativeTuiHarness {
                 Ok(format!("{} {}", env_prefix, self.agent_type.binary_name()))
             }
             AgentType::ClaudeCode => {
-                // Claude Code needs Anthropic API environment
+                // Claude Code needs Anthropic API environment, plus the
+                // anti-hang env vars described in the matching branch of
+                // `build_agent_command` above (telemetry kill-switch,
+                // per-test HOME, and the Nix-wrapper executable override).
                 let base_url = format!("http://localhost:{}", self.proxy_port);
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                let executable_env =
+                    if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
+                        format!(
+                            " CLAUDE_CODE_EXECUTABLE={}",
+                            shell_escape::escape(path.to_string_lossy().into_owned().into())
+                        )
+                    } else {
+                        String::new()
+                    };
                 let mut cmd = format!(
-                    "ANTHROPIC_BASE_URL={} ANTHROPIC_API_KEY=test-session claude",
-                    shell_escape::escape(base_url.into())
+                    "ANTHROPIC_BASE_URL={} ANTHROPIC_API_KEY=test-session \
+                     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+                     HOME={} USERPROFILE={}{} claude",
+                    shell_escape::escape(base_url.into()),
+                    shell_escape::escape(home_str.clone().into()),
+                    shell_escape::escape(home_str.into()),
+                    executable_env,
                 );
 
                 // Add session continuation flag if we have a seeded session
@@ -1643,6 +1820,11 @@ pub struct NativeTuiHarnessBuilder {
 
     /// Task manager socket path for event streaming when using recorder.
     task_manager_socket: Option<PathBuf>,
+
+    /// When set, the harness assumes a proxy is already listening on
+    /// `proxy_port` and skips its own `start_proxy()` step. Configured via
+    /// [`Self::with_external_proxy`].
+    external_proxy: bool,
 }
 
 impl NativeTuiHarnessBuilder {
@@ -1659,6 +1841,7 @@ impl NativeTuiHarnessBuilder {
             use_recorder: false,
             ahr_output_file: None,
             task_manager_socket: None,
+            external_proxy: false,
         }
     }
 
@@ -1689,6 +1872,21 @@ impl NativeTuiHarnessBuilder {
     /// Set the proxy port.
     pub fn proxy_port(mut self, port: u16) -> Self {
         self.proxy_port = Some(port);
+        self
+    }
+
+    /// Point the harness at an externally-managed LLM API Proxy already
+    /// listening on `port`. The harness will spawn the agent with its API
+    /// endpoint pointed at that port but will NOT spawn or stop its own
+    /// proxy process; lifecycle ownership stays with the caller.
+    ///
+    /// Use this when you need to wire a custom proxy topology, e.g., a
+    /// chained MITM-style proxy in front of a scenario-driven backend.
+    /// The scenario file you pass to the builder is still used for session
+    /// seeding and event matching, but is NOT served by an internal proxy.
+    pub fn with_external_proxy(mut self, port: u16) -> Self {
+        self.proxy_port = Some(port);
+        self.external_proxy = true;
         self
     }
 
@@ -1804,6 +2002,7 @@ impl NativeTuiHarnessBuilder {
             use_recorder,
             self.ahr_output_file,
             self.task_manager_socket,
+            self.external_proxy,
         ))
     }
 }

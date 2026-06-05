@@ -69,6 +69,11 @@ pub enum Error {
         provider: String,
         status: u16,
         message: String,
+        /// Server-supplied Retry-After hint (parsed from the `Retry-After`
+        /// header on 429/503/529 responses). `None` when the upstream did
+        /// not include the header. Used by the retry loop to honor capacity
+        /// throttles without surfacing the failure to the agent.
+        retry_after: Option<std::time::Duration>,
     },
 
     #[error("Timeout error: {message}")]

@@ -2287,8 +2287,27 @@ fn proxy_response_to_axum_response(response: ProxyResponse) -> Response {
             .unwrap();
     }
 
-    // Regular JSON response
-    axum::response::Json(response.payload).into_response()
+    // Regular JSON response. Honor the ProxyResponse's status and headers
+    // (the SSE branch above already does); without this the JSON branch
+    // silently dropped both — so an error response with status=429 and
+    // `retry-after: <seconds>` reached the wire as a plain 200 with
+    // application/json and no header, defeating the proxy's
+    // overload-retry path downstream.
+    use axum::http::header;
+    let mut builder = Response::builder()
+        .status(StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK))
+        .header(header::CONTENT_TYPE, "application/json");
+    for (key, value) in &response.headers {
+        if let Ok(name) = header::HeaderName::from_bytes(key.as_bytes()) {
+            if let Ok(val) = header::HeaderValue::from_str(value) {
+                builder = builder.header(name, val);
+            }
+        }
+    }
+    let body = serde_json::to_vec(&response.payload).unwrap_or_default();
+    builder
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| axum::response::Json(response.payload).into_response())
 }
 
 fn is_openai_chat_session_title_request(body: &serde_json::Value) -> bool {
