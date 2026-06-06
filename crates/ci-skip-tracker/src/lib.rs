@@ -416,6 +416,78 @@ macro_rules! skip_if_binary_unavailable {
     };
 }
 
+/// Skips the test if `env_var` is set to a non-empty value.
+///
+/// This is the companion to [`skip_if_binary_unavailable!`] for cases
+/// where the test runner script (e.g. `scripts/run-test-suite.sh`)
+/// detects an environmental incompatibility at suite startup and signals
+/// it via an env variable, so individual tests can stay declarative
+/// while still being properly tracked as skipped rather than silently
+/// passing or failing.
+///
+/// The env-var value (if non-empty) is appended to the skip reason so
+/// the tracker captures the precise diagnostic. The runner script
+/// typically sets it to a short reason string (e.g. the exit code or
+/// signal that proved the binary unusable).
+///
+/// # Example
+///
+/// ```ignore
+/// use ci_skip_tracker::skip_if_env_set;
+///
+/// #[tokio::test]
+/// async fn e2e_opencode_scenario() -> Result<()> {
+///     skip_if_env_set!(
+///         "AH_TEST_OPENCODE_INCOMPATIBLE",
+///         "OpenCode binary is incompatible with host CPU"
+///     );
+///     // …
+///     Ok(())
+/// }
+/// ```
+#[macro_export]
+macro_rules! skip_if_env_set {
+    ($env_var:expr, $reason:expr) => {
+        if let Some(detail) =
+            std::env::var($env_var).ok().filter(|s| !s.is_empty())
+        {
+            let test_name = $crate::current_test_name();
+            let full_reason =
+                format!("{} ({}={})", $reason, $env_var, detail);
+            tracing::warn!(
+                test = %test_name,
+                env = $env_var,
+                reason = %full_reason,
+                "Skipping test: gating env var set by test runner"
+            );
+            $crate::record_skipped_test(&test_name, &full_reason);
+            return Ok(());
+        }
+    };
+}
+
+/// `()`-returning variant of [`skip_if_env_set!`].
+#[macro_export]
+macro_rules! skip_void_if_env_set {
+    ($env_var:expr, $reason:expr) => {
+        if let Some(detail) =
+            std::env::var($env_var).ok().filter(|s| !s.is_empty())
+        {
+            let test_name = $crate::current_test_name();
+            let full_reason =
+                format!("{} ({}={})", $reason, $env_var, detail);
+            tracing::warn!(
+                test = %test_name,
+                env = $env_var,
+                reason = %full_reason,
+                "Skipping test: gating env var set by test runner"
+            );
+            $crate::record_skipped_test(&test_name, &full_reason);
+            return;
+        }
+    };
+}
+
 /// Skips the test if a required file or directory does not exist.
 ///
 /// # Example

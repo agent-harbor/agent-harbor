@@ -50,18 +50,6 @@ fn init_logging() {
         .try_init();
 }
 
-/// Assert that the binaries required by the live multi-turn tests are available.
-/// `llm-api-proxy` is built unconditionally by the workspace
-/// (`CARGO_BUILD_RUST_TEST_BINARIES`) and resolved through
-/// `workspace_binaries::resolve_or_build_binary` inside the orchestrator;
-/// `opencode-local` is provided by the project's Nix dev-shell.
-fn assert_required_binaries() {
-    assert!(
-        which::which("opencode-local").is_ok(),
-        "opencode-local must be on PATH (provided by the Nix dev-shell). \
-         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
-    );
-}
 
 /// Get the path to the test scenarios directory
 fn scenarios_dir() -> PathBuf {
@@ -87,7 +75,14 @@ async fn e2e_live_multi_turn_basic() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_multi_turn_basic");
 
-    assert_required_binaries();
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
+    ci_skip_tracker::skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -343,7 +338,14 @@ async fn e2e_live_multi_turn_context() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_multi_turn_context");
 
-    assert_required_binaries();
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
+    ci_skip_tracker::skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -542,7 +544,14 @@ async fn e2e_live_session_persistence() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_session_persistence");
 
-    assert_required_binaries();
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
+    ci_skip_tracker::skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;

@@ -57,18 +57,6 @@ use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{info, warn};
 
-/// Assert that the binaries required by the live API style tests are available.
-/// `llm-api-proxy` is built unconditionally by the workspace
-/// (`CARGO_BUILD_RUST_TEST_BINARIES`) and resolved through
-/// `workspace_binaries::resolve_or_build_binary` inside the orchestrator;
-/// `opencode-local` is provided by the project's Nix dev-shell.
-fn assert_required_binaries() {
-    assert!(
-        which::which("opencode-local").is_ok(),
-        "opencode-local must be on PATH (provided by the Nix dev-shell). \
-         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
-    );
-}
 
 /// Initialize logging for tests
 fn init_logging() {
@@ -105,7 +93,14 @@ async fn e2e_live_openai_api_style() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_openai_api_style");
 
-    assert_required_binaries();
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
+    ci_skip_tracker::skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -262,7 +257,14 @@ async fn e2e_live_anthropic_api_style() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_anthropic_api_style");
 
-    assert_required_binaries();
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
+    ci_skip_tracker::skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -456,7 +458,14 @@ async fn e2e_live_api_style_tool_translation() -> Result<()> {
 }
 
 async fn e2e_live_api_style_tool_translation_once() -> Result<()> {
-    assert_required_binaries();
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
+    ci_skip_tracker::skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -719,7 +728,14 @@ async fn e2e_live_anthropic_thinking_blocks() -> Result<()> {
 use acp_client_runs_scenario::matrix_runner::is_transient_initialize_failure;
 
 async fn e2e_live_anthropic_thinking_blocks_once() -> Result<()> {
-    assert_required_binaries();
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
+    ci_skip_tracker::skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;

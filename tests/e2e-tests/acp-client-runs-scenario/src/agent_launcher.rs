@@ -41,8 +41,23 @@ impl AgentLauncher {
     /// * `agent_type` - The agent type to check
     ///
     /// # Returns
-    /// `true` if the agent binary is available, `false` otherwise
+    /// `true` if the agent binary is available AND not flagged as
+    /// host-incompatible by the test runner's pre-flight probe, `false`
+    /// otherwise.
+    ///
+    /// The runner script (`scripts/run-test-suite.sh`) probes each
+    /// third-party agent CLI's `--version` at suite startup and exports a
+    /// well-known env variable when the probe fails (e.g.
+    /// `AH_TEST_OPENCODE_INCOMPATIBLE` for a SIGILL on a host without
+    /// AVX2). Treating such an agent as unavailable here lets matrix
+    /// tests record a tracked skip via the existing skip-tracker rather
+    /// than failing or hanging when they try to spawn the broken binary.
     pub fn is_agent_available(&self, agent_type: AgentType) -> bool {
+        if let Some(env_var) = host_incompatibility_env_var(agent_type) {
+            if std::env::var_os(env_var).is_some_and(|v| !v.is_empty()) {
+                return false;
+            }
+        }
         agent_type.resolve_binary().is_some()
             || agent_type
                 .binary_names()
@@ -724,6 +739,21 @@ impl AgentLauncher {
 /// `system/session_state_changed: idle` event required by
 /// claude-agent-acp 0.26.0+'s prompt loop to return.
 const MIN_CLAUDE_VERSION: (u32, u32, u32) = (2, 1, 119);
+
+/// Map an agent type to the runner-script env var that signals that the
+/// host can't actually run the agent's binary (e.g. CPU instruction-set
+/// mismatch detected at suite startup). Returns `None` for agents that
+/// have no such probe — those keep behaving as before.
+///
+/// Kept in one place so [`crate::matrix_runner::ensure_matrix_results_all_passed`]
+/// and per-agent test files share a single source of truth on which env
+/// variable maps to which agent.
+pub fn host_incompatibility_env_var(agent_type: AgentType) -> Option<&'static str> {
+    match agent_type {
+        AgentType::OpenCode => Some("AH_TEST_OPENCODE_INCOMPATIBLE"),
+        _ => None,
+    }
+}
 
 fn parse_claude_version(output: &str) -> Option<(u32, u32, u32)> {
     let first = output.split_whitespace().next()?;

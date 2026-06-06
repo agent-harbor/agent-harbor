@@ -154,6 +154,49 @@ export AH_TEST_RESOURCE_GUARD=1
 export AGENTFS_INTERPOSE_LOG=1
 export STACKABLE_HOOKS_LOG=1
 
+# ── Pre-flight: third-party agent CLI executability probes ────────────────
+# Some third-party agent CLIs we drive in E2E tests ship as machine-code
+# binaries that assume a specific CPU baseline (e.g. AVX2). When the host
+# CPU lacks those instructions the binary SIGILLs the moment it runs,
+# even for `--version` — and tests that spawn it surface as opaque
+# initialize failures or hangs.
+#
+# We probe each binary once here, before any test starts, and on failure
+# export a well-known env variable that the test code consults via
+# `ci_skip_tracker::skip_if_env_set!`. Tests that depend on the binary
+# then record a *tracked* skip (with reason) instead of failing or
+# hanging — keeping the skip visible to the collect-skipped-tests
+# reporter rather than silently green.
+#
+# The probe runs under `timeout` so a hang or coredump bounds quickly,
+# and we never let the probe's exit status abort the suite (the explicit
+# `|| rc=$?` capture absorbs `set -e`).
+probe_agent_binary() {
+  local bin=$1 env_var=$2 description=$3
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    # Not on PATH at all — leave the existing `skip_if_binary_unavailable!`
+    # checks to handle it. Don't set the incompat env var.
+    return 0
+  fi
+  local rc=0
+  timeout 5 "$bin" --version >/dev/null 2>&1 || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    local reason
+    case $rc in
+      124) reason="--version timed out after 5s" ;;
+      132) reason="--version crashed with SIGILL (probable CPU mismatch — e.g. needs AVX2)" ;;
+      134) reason="--version crashed with SIGABRT" ;;
+      139) reason="--version segfaulted" ;;
+      *)   reason="--version exited $rc" ;;
+    esac
+    export "$env_var=$reason"
+    echo "WARN: $description: $reason; tests depending on $bin will skip (tracked)" >&2
+  fi
+}
+
+probe_agent_binary opencode-local AH_TEST_OPENCODE_INCOMPATIBLE \
+  "OpenCode binary pre-flight"
+
 # ── Resource limits via cgroups ───────────────────────────────────────────
 # Wrap execution in a systemd transient scope to cap memory.  Gracefully
 # falls back to running without limits when systemd-run is not available

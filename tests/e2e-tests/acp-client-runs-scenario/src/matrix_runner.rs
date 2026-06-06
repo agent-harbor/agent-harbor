@@ -331,18 +331,59 @@ pub fn ensure_matrix_results_all_passed(
         );
     }
 
-    if results.has_skips() {
+    // Skips can come from two sources:
+    //   1. The runner-script pre-flight probe detected that the agent
+    //      binary cannot run on this host (e.g. CPU mismatch); the env
+    //      variable from `host_incompatibility_env_var` is set. We record
+    //      that as a *tracked* skip via `ci_skip_tracker` and tolerate it
+    //      — the binary's incompatibility is an environmental fact, not a
+    //      test regression.
+    //   2. Any other skip (e.g. binary literally missing from PATH) must
+    //      still fail the matrix; matrix tests configure agents explicitly
+    //      and expect each one to participate.
+    let mut env_explained_skips: Vec<AgentType> = Vec::new();
+    let mut unexplained_skips: Vec<(AgentType, SkipReason)> = Vec::new();
+    for (agent_type, reason) in &results.skipped {
+        if let Some(env_var) =
+            crate::agent_launcher::host_incompatibility_env_var(*agent_type)
+        {
+            if let Ok(detail) = std::env::var(env_var) {
+                if !detail.is_empty() {
+                    let test_name = ci_skip_tracker::current_test_name();
+                    let full_reason = format!(
+                        "matrix agent {agent_type:?} skipped: host-incompatible binary ({env_var}={detail}, runner skip reason: {reason:?})"
+                    );
+                    tracing::warn!(
+                        test = %test_name,
+                        agent = ?agent_type,
+                        env = env_var,
+                        reason = %full_reason,
+                        "Recording tracked matrix skip for host-incompatible agent"
+                    );
+                    ci_skip_tracker::record_skipped_test(&test_name, &full_reason);
+                    env_explained_skips.push(*agent_type);
+                    continue;
+                }
+            }
+        }
+        unexplained_skips.push((*agent_type, reason.clone()));
+    }
+
+    if !unexplained_skips.is_empty() {
         bail!(
-            "matrix test skipped {} configured agent(s): {:?}",
-            results.skipped.len(),
-            results.skipped
+            "matrix test skipped {} configured agent(s) without an env-variable explanation: {:?}",
+            unexplained_skips.len(),
+            unexplained_skips
         );
     }
 
+    let expected_passes = agents.len() - env_explained_skips.len();
     ensure!(
-        results.passed.len() == agents.len(),
-        "matrix should pass every configured agent; got {}",
-        results.summary()
+        results.passed.len() == expected_passes,
+        "matrix should pass every non-incompatible configured agent; got {} ({} tracked skips, expected {} passes)",
+        results.summary(),
+        env_explained_skips.len(),
+        expected_passes,
     );
 
     Ok(())
