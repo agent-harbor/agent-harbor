@@ -31,6 +31,26 @@ Harbor will now capture **direct** agent-launched tools by rewriting every proce
 
 This passthrough mode gives us byte-perfect recordings for the exact processes the agent launches, without depending on shell heuristics or post-processing.
 
+### Platform Backends (PTY vs piped)
+
+Steps 2–4 above describe the canonical PTY path used on **Linux and macOS**: the recorder allocates a PTY via `portable-pty` (FUSE/POSIX `openpty`), the child runs with the pseudo-terminal as its controlling tty, and stdout/stderr arrive merged through the master with full ANSI/CSI fidelity (cursor moves, alternate screen, mouse tracking, etc).
+
+On **Windows**, the recorder uses a piped-stdio fallback (`std::process::Command` with `Stdio::piped()` on stdin/stdout/stderr; two dedicated reader threads feed bytes into the same `PtyEvent` channel the PTY path uses; a waiter thread emits `PtyEvent::Exit` after both readers see EOF and the child reports its status). This is necessary because `portable-pty`'s `ConPtySystem` does not reliably execute headless children on Windows: `CreatePseudoConsole` + `CreateProcessW` via `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` succeeds, but the child never executes a single instruction (no panic, no entry-point log) — the implicit conhost mediator appears to wedge silently on at least Windows 11 26200. The full diagnostic is in commit `37fee4f6a` and in `crates/ah-command-trace-e2e-tests/tests/passthrough_recorder.rs`.
+
+The piped backend preserves functional parity with the Unix path for everything the recorder's downstream consumers (.ahr writer, session socket, follower broadcaster, exit reporting) depend on:
+
+- Byte-perfect capture of stdout and stderr is delivered into the same `PtyEvent::Data` stream the Unix path produces. Concatenated PtyData payloads in `.ahr` and on the session socket match the raw child output verbatim. This parity is asserted by `crates/ah-recorder/tests/passthrough_recorder_windows_piped.rs`.
+- The `--session-socket` follower wire format is identical (length-prefixed `TaskManagerMessage` frames); IDEs and `ah show-sandbox-execution` work without Windows-specific code.
+- The child's exit code is propagated through `RecordingResult::exit_status` and the `SessionEvent::status` emitted by the launcher, so `ah session list` and the daemon timeline report truthful terminal status.
+
+The piped backend has the following inherent gaps relative to a real PTY (these are not bugs but consequences of the OS):
+
+- **No terminal resize** — there is no PTY to resize. Follower-initiated `Resize` frames are accepted at the protocol level but have no effect on the child; the recorder logs them and does not forward to the child. Applications that draw based on terminal size will use whatever they detect at launch.
+- **stdout and stderr remain distinct streams** — unlike a PTY (where the child sees both merged on its tty), the piped backend captures them as separate file descriptors. The recorder forwards both into the same `PtyEvent::Data` channel in arrival order, so consumers see an ordering that mirrors what a tee'd terminal would show; strict per-stream interleaving identical to a PTY's atomic write ordering is not guaranteed.
+- **No raw-tty input mode** — the child reads stdin in line-buffered mode (Windows default for piped stdin). Bytes injected by followers via the session socket are written to stdin verbatim, but applications expecting raw-tty single-keystroke input (interactive curses TUIs) will buffer until newline.
+
+Replacing the piped backend with a working ConPTY path is tracked in `specs/Public/Windows-E2E-Test-Remaining-Work.md` (§3 "NativeTui Harness — ConPTY"). When ConPTY becomes usable on the affected Windows versions the piped backend can be removed without changing any downstream contract — both backends emit the same `PtyEvent` stream.
+
 ### ACP server mode (standard terminal/create)
 
 When Harbor is acting as the ACP **Agent** toward an IDE client, we use only the standard ACP terminal methods—no custom notifications. On each shim-detected command start we issue `terminal/create` with the command:
@@ -56,7 +76,7 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
 - Capture every process that participates in a traced session, including shell pipelines, interpreters, and short-lived binaries.
 - Attribute stdout/stderr bytes to the correct logical command in chronological order.
 - Fail open: when tracing infrastructure is unavailable, the developer workload must continue uninterrupted.
-- Stay portable between Linux and macOS while sharing as much POSIX code as possible.
+- Stay portable between Linux, macOS, and Windows while sharing as much POSIX code as possible. The recorder's downstream contract (`PtyEvent` stream, `.ahr` write path, session-socket wire format) is platform-independent; only the backend that produces the `PtyEvent` stream differs (PTY on Unix, piped-stdio on Windows — see "Platform Backends" above).
 - Keep the recorder simple: a single-threaded Tokio service that accepts multiple shim connections, validates handshakes, and stores streamed events for higher-level consumers.
 
 ## Key Challenges

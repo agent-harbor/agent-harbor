@@ -708,7 +708,8 @@ The recorder emits events matching the REST API SSE taxonomy (see REST-Service/A
 
 ## 16. Compatibility & Portability
 
-- Linux, macOS, Windows (PTY availability and UDS vs TCP vary by OS).
+- Linux, macOS, Windows. On Linux and macOS the recorder allocates a PTY and forwards every byte verbatim (full ANSI fidelity, terminal resize support, raw input forwarding). On Windows the recorder falls back to piped-stdio capture because `portable-pty`'s ConPTY backend does not reliably execute headless children — the piped backend captures stdout/stderr byte-for-byte and uses the same `.ahr` writer, session-socket wire format, and follower broadcaster as the PTY path, but does not support PTY resize or raw single-keystroke input. See `Command-Execution-Tracing.md` § "Platform Backends" for the detailed parity matrix and `Windows-E2E-Test-Remaining-Work.md` for the ConPTY follow-up.
+- IPC transport: UDS on Linux/macOS, named pipes on Windows (via `ah-ipc`); recorder/follower protocols are transport-agnostic.
 - Recording is platform-neutral; replay behaves identically across hosts.
 - **Terminal resizing**: When `--cols` and `--rows` are specified, the command attempts to resize the terminal window using xterm-compatible Window Ops escape sequences (`\e[8;<rows>;<cols>t`). This works in xterm, iTerm2, GNOME Terminal, and other VTE-based terminals, but may be disabled in some configurations or unsupported in terminals like tmux, screen, or macOS Terminal. The command will log a warning if the resize attempt doesn't succeed.
 

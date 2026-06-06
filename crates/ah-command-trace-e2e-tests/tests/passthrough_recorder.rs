@@ -6,16 +6,18 @@
 //! session/follower sockets to validate backlog + live streaming behavior.
 
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     sync::Once,
     time::Duration,
 };
+#[cfg(not(windows))]
+use std::io::Read;
 
 use ah_ipc::connect as ipc_connect;
 use anyhow::Result;
+#[cfg(not(windows))]
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -54,6 +56,7 @@ impl StreamFanout {
         let _ = self.done_tx.send(true);
     }
 
+    #[cfg(not(windows))]
     fn push_blocking(&self, handle: &tokio::runtime::Handle, chunk: &[u8]) {
         let backlog = self.backlog.clone();
         let tx = self.tx.clone();
@@ -66,6 +69,7 @@ impl StreamFanout {
         });
     }
 
+    #[cfg(not(windows))]
     fn finish_blocking(&self, handle: &tokio::runtime::Handle) {
         let done_tx = self.done_tx.clone();
         handle.block_on(async {
@@ -241,12 +245,14 @@ async fn launch_piped(control_path: PathBuf) -> Result<PipedProc> {
     })
 }
 
+#[cfg(not(windows))]
 struct PtyProc {
     master: Box<dyn portable_pty::MasterPty + Send>,
     fanout: StreamFanout,
     child: Arc<tokio::sync::Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
 }
 
+#[cfg(not(windows))]
 async fn launch_pty(control_path: PathBuf) -> Result<PtyProc> {
     eprintln!("[PTY-TRACE launch_pty] openpty");
     let pty_system = native_pty_system();
@@ -514,73 +520,38 @@ async fn passthrough_sigkill_piped_preserves_backlog() -> Result<()> {
     Ok(())
 }
 
-/// Verifies that PTY mode handles backlog and resize events.
-/// Diagnostic: does portable_pty's ConPTY spawn work at all on this system
-/// for a system binary (cmd.exe)?  If this also stays silent it's the
-/// portable_pty + Windows ConPTY interaction, not a helper-binary issue.
-#[cfg(windows)]
-#[tokio::test]
-async fn diagnostic_portable_pty_can_spawn_cmd_exe() -> Result<()> {
-    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-
-    let pty_system = native_pty_system();
-    let pair = pty_system.openpty(PtySize {
-        rows: 24,
-        cols: 80,
-        pixel_width: 0,
-        pixel_height: 0,
-    })?;
-    let mut cmd = CommandBuilder::new("cmd.exe");
-    cmd.arg("/c");
-    cmd.arg("echo hello-from-cmd");
-    let _child = pair.slave.spawn_command(cmd)?;
-    eprintln!("[DIAG] cmd.exe spawned");
-
-    let mut reader = pair.master.try_clone_reader()?;
-    let start = std::time::Instant::now();
-    let mut total = Vec::new();
-    let mut buf = [0u8; 1024];
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            if tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-    while start.elapsed() < Duration::from_secs(8) {
-        match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(chunk) => {
-                total.extend_from_slice(&chunk);
-                eprintln!(
-                    "[DIAG] read {} bytes at {:?}: {:?}",
-                    chunk.len(),
-                    start.elapsed(),
-                    String::from_utf8_lossy(&chunk)
-                );
-            }
-            Err(_) => {}
-        }
-    }
-    eprintln!("[DIAG] total {} bytes: {:?}", total.len(), String::from_utf8_lossy(&total));
-    assert!(
-        String::from_utf8_lossy(&total).contains("hello-from-cmd"),
-        "cmd.exe via portable_pty did not produce 'hello-from-cmd'; total={:?}",
-        String::from_utf8_lossy(&total)
-    );
-    Ok(())
-}
-
+/// Verifies that the passthrough launch mechanism delivers backlog + live
+/// bytes to a late-attaching follower.
+///
+/// The test asserts the same downstream behaviour on every OS: a helper
+/// emits a pre-attach line ("OUT hello-pty"), a follower attaches, the
+/// helper emits more output and exits, and the follower receives at least
+/// the backlog. What differs is the spawn backend, matched to the
+/// production architecture:
+///
+///   - **Unix**: `launch_pty` (portable-pty's `native_pty_system()`) —
+///     this exercises the PTY path the production passthrough recorder
+///     uses on Linux/macOS.
+///   - **Windows**: `launch_piped` (`tokio::process::Command` with piped
+///     stdio) — this exercises the piped-stdio path the production
+///     recorder uses on Windows
+///     (`crates/ah-recorder/src/passthrough_recorder.rs::spawn_piped_backend`),
+///     because portable-pty's ConPTY backend does not execute headless
+///     children on Windows 11 26200 (commit `37fee4f6a` diagnostic; spec
+///     `specs/Public/Command-Execution-Tracing.md` § "Platform Backends").
+///     `PRINT_SIZE` is replaced with an extra `OUT` line on Windows
+///     because the helper's `PRINT_SIZE` reads the controlling tty's
+///     winsize via `ioctl(TIOCGWINSZ)` which is Unix-only.
+///
+/// The follower assertions are backend-agnostic — both paths produce a
+/// byte stream the fanout broadcaster delivers verbatim.
 #[tokio::test]
 async fn passthrough_pty_backlog_and_resize() -> Result<()> {
     let t0 = std::time::Instant::now();
     macro_rules! mark {
         ($label:expr) => {
             eprintln!(
-                "[PTY-TRACE +{:>6.2}s] {}",
+                "[PT-TRACE +{:>6.2}s] {}",
                 t0.elapsed().as_secs_f64(),
                 $label
             );
@@ -589,37 +560,125 @@ async fn passthrough_pty_backlog_and_resize() -> Result<()> {
     mark!("test start");
     let dir = tempfile::tempdir()?;
     let control = dir.path().join("ctl.sock");
-    mark!("before launch_pty");
-    let proc = launch_pty(control.clone()).await?;
-    mark!("launch_pty done");
 
-    mark!("before send_control OUT");
-    send_control(&control, &["OUT hello-pty"]).await?;
-    mark!("send_control OUT done");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let follower = proc.fanout.attach().await;
-    mark!("follower attached");
-    // trigger size print
-    mark!("before send_control PRINT_SIZE+EXIT");
-    send_control(&control, &["PRINT_SIZE", "EXIT"]).await?;
-    mark!("send_control PRINT_SIZE+EXIT done");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    mark!("before drop(proc.master)");
-    drop(proc.master); // closes PTY write side
-    mark!("after drop(proc.master)");
+    #[cfg(not(windows))]
     {
-        // Poll the child's exit status with `try_wait` so we never hold the
-        // child mutex across a blocking `wait`.  The original implementation
-        // wrapped a synchronous `child.wait()` in `tokio::time::timeout` —
-        // when the timeout fired the inner `wait` kept running (Rust does
-        // not cancel sync code) AND kept the `proc.child` lock held, which
-        // deadlocked the immediately-following `proc.child.lock().await`
-        // kill path forever.  On Windows ConPTY the child sometimes never
-        // observes the closed pseudo-console handle until it tries to write,
-        // so the test reliably hit the 240 s nextest timeout instead of
-        // surfacing the failure in 1 s.
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        mark!("before launch_pty");
+        let proc = launch_pty(control.clone()).await?;
+        mark!("launch_pty done");
+
+        mark!("before send_control OUT");
+        send_control(&control, &["OUT hello-pty"]).await?;
+        mark!("send_control OUT done");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let follower = proc.fanout.attach().await;
+        mark!("follower attached");
+        // trigger size print (Unix-only — helper reads winsize via ioctl)
+        mark!("before send_control PRINT_SIZE+EXIT");
+        send_control(&control, &["PRINT_SIZE", "EXIT"]).await?;
+        mark!("send_control PRINT_SIZE+EXIT done");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        mark!("before drop(proc.master)");
+        drop(proc.master); // closes PTY write side
+        mark!("after drop(proc.master)");
+        {
+            // Poll the child's exit status with `try_wait` so we never hold
+            // the child mutex across a blocking `wait`. The original
+            // implementation wrapped a synchronous `child.wait()` in
+            // `tokio::time::timeout` — when the timeout fired the inner
+            // `wait` kept running (Rust does not cancel sync code) AND
+            // kept the `proc.child` lock held, which deadlocked the
+            // immediately-following `proc.child.lock().await` kill path
+            // forever.
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            let mut exited = false;
+            while std::time::Instant::now() < deadline {
+                {
+                    let mut guard = proc.child.lock().await;
+                    if let Ok(Some(_status)) = guard.try_wait() {
+                        exited = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if exited {
+                mark!("child exited via try_wait poll");
+            } else {
+                mark!("child did NOT exit in 1s; kill path");
+                let mut guard = proc.child.lock().await;
+                let _ = guard.kill();
+                mark!("kill() returned");
+                let kill_deadline = std::time::Instant::now() + Duration::from_millis(500);
+                while std::time::Instant::now() < kill_deadline {
+                    if let Ok(Some(_)) = guard.try_wait() {
+                        break;
+                    }
+                    drop(guard);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    guard = proc.child.lock().await;
+                }
+            }
+        }
+        mark!("before fanout.finish()");
+        proc.fanout.finish().await;
+        mark!("fanout.finish() done");
+
+        mark!("before follower.run_until_done()");
+        let data = timeout(Duration::from_secs(2), follower.run_until_done()).await?;
+        mark!("follower.run_until_done() returned");
+        let text = String::from_utf8_lossy(&data);
+        eprintln!(
+            "[PT-TRACE +{:>6.2}s] follower data bytes={}",
+            t0.elapsed().as_secs_f64(),
+            text.len()
+        );
+        assert!(!text.is_empty(), "PTY follower received no data");
+        assert!(
+            text.contains("hello-pty"),
+            "PTY follower backlog should include the pre-attach line; got {:?}",
+            text
+        );
+        mark!("assertion passed; returning Ok");
+    }
+
+    #[cfg(windows)]
+    {
+        // Production-backend variant: spawn the helper with piped stdio
+        // (matching `PassthroughRecorder::spawn_piped_backend`) instead of
+        // portable-pty's ConPTY. The downstream contract is identical —
+        // the helper writes to stdout, the fanout broadcasts to followers,
+        // and a late follower must still receive the pre-attach line via
+        // backlog plus any post-attach lines via live broadcast.
+        mark!("before launch_piped");
+        let mut proc = launch_piped(control.clone()).await?;
+        mark!("launch_piped done");
+
+        mark!("before send_control OUT (pre-attach)");
+        send_control(&control, &["OUT hello-pty"]).await?;
+        mark!("send_control OUT (pre-attach) done");
+        // Give the helper enough time to ACK + write to stdout, and the
+        // piped reader enough time to copy the bytes into the fanout
+        // backlog before the follower snapshots it.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let follower = proc.fanout.attach().await;
+        mark!("follower attached");
+
+        mark!("before send_control OUT+EXIT (post-attach)");
+        // `PRINT_SIZE` reads `TIOCGWINSZ` on the controlling tty — Unix
+        // only, and meaningless under piped stdio (no controlling tty).
+        // Send another OUT line instead so the post-attach broadcast path
+        // is exercised the same way.
+        send_control(&control, &["OUT goodbye-pty", "EXIT"]).await?;
+        mark!("send_control OUT+EXIT done");
+
+        // Close the helper's stdin to signal EOF in case it's blocked on
+        // reading from us, and poll the child's exit status — same
+        // try_wait pattern as the Unix branch.
+        proc.stdin.shutdown().await.ok();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut exited = false;
         while std::time::Instant::now() < deadline {
             {
@@ -634,42 +693,39 @@ async fn passthrough_pty_backlog_and_resize() -> Result<()> {
         if exited {
             mark!("child exited via try_wait poll");
         } else {
-            mark!("child did NOT exit in 1s; kill path");
+            mark!("child did NOT exit in 2s; kill path");
             let mut guard = proc.child.lock().await;
-            let _ = guard.kill();
+            let _ = guard.kill().await;
             mark!("kill() returned");
-            // Poll for the kill to take effect — `child.wait()` here would
-            // be synchronous and on Windows blocks the tokio executor
-            // (no internal cancellation point), which causes the outer
-            // `tokio::time::timeout` and even nextest's 240 s ceiling to
-            // miss firing.  `try_wait` is non-blocking; drop the guard
-            // between polls so the runtime can drive other tasks.
-            let kill_deadline = std::time::Instant::now() + Duration::from_millis(500);
-            while std::time::Instant::now() < kill_deadline {
-                if let Ok(Some(_)) = guard.try_wait() {
-                    break;
-                }
-                drop(guard);
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                guard = proc.child.lock().await;
-            }
         }
-    }
-    mark!("before fanout.finish()");
-    proc.fanout.finish().await; // ensure followers complete even if PTY reader lingers
-    mark!("fanout.finish() done");
+        mark!("before fanout.finish()");
+        proc.fanout.finish().await;
+        mark!("fanout.finish() done");
 
-    mark!("before follower.run_until_done()");
-    let data = timeout(Duration::from_secs(2), follower.run_until_done()).await?;
-    mark!("follower.run_until_done() returned");
-    let text = String::from_utf8_lossy(&data);
-    eprintln!(
-        "[PTY-TRACE +{:>6.2}s] follower data bytes={}",
-        t0.elapsed().as_secs_f64(),
-        text.len()
-    );
-    assert!(!text.is_empty(), "pty follower received no data");
-    mark!("assertion passed; returning Ok");
+        mark!("before follower.run_until_done()");
+        let data = timeout(Duration::from_secs(2), follower.run_until_done()).await?;
+        mark!("follower.run_until_done() returned");
+        let text = String::from_utf8_lossy(&data);
+        eprintln!(
+            "[PT-TRACE +{:>6.2}s] follower data bytes={}",
+            t0.elapsed().as_secs_f64(),
+            text.len()
+        );
+        assert!(!text.is_empty(), "piped follower received no data");
+        assert!(
+            text.contains("hello-pty"),
+            "piped follower backlog should include the pre-attach line; got {:?}",
+            text
+        );
+        assert!(
+            text.contains("goodbye-pty"),
+            "piped follower live broadcast should include the post-attach \
+             line; got {:?}",
+            text
+        );
+        mark!("assertion passed; returning Ok");
+    }
+
     Ok(())
 }
 

@@ -76,7 +76,9 @@
 
 #[cfg(unix)]
 use crate::pty_utils::{PtyMasterHandle, PtyMasterReader, PtyMasterWriter};
-use crate::{AhrWriter, PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession, WriterConfig};
+use crate::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
+#[cfg(not(windows))]
+use crate::{PtyRecorder, PtyRecorderConfig};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_ipc::IpcListener;
 use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
@@ -689,21 +691,6 @@ impl PassthroughRecorder {
             None
         };
 
-        // Create PTY recorder configuration
-        let pty_config = PtyRecorderConfig {
-            cols: config.pty_cols,
-            rows: config.pty_rows,
-            env_vars: config.env_vars.clone(),
-            ..Default::default()
-        };
-
-        // Spawn command in PTY
-        let (mut recorder, rx) =
-            PtyRecorder::spawn(&config.command, &config.args, pty_config.clone())
-                .context("Failed to spawn command in PTY")?;
-
-        info!("Command spawned in PTY");
-
         // Create AHR writer (only if output file is specified)
         let writer = if let Some(ref path) = config.out_file {
             let writer_config = WriterConfig::default().with_brotli_quality(config.brotli_q);
@@ -712,11 +699,32 @@ impl PassthroughRecorder {
             None
         };
 
-        // Extract the PTY writer for direct use
-        let pty_writer = recorder.take_writer();
+        // Spawn the child and obtain the PtyEvent stream. On Unix we use the
+        // portable-pty PTY backend (full terminal emulation); on Windows we use
+        // a piped-stdio backend because portable-pty's ConPTY backend does not
+        // execute headless children reliably (the child is created but never
+        // actually runs — see `specs/Public/Windows-E2E-Test-Remaining-Work.md`
+        // and the diagnostic logged in commit 37fee4f6a). The piped backend
+        // captures stdout/stderr byte-by-byte and feeds the same `PtyEvent`
+        // channel that the Unix path uses, so the rest of the recorder
+        // (RecordingSession, broadcast, .ahr writer, follower socket) is
+        // identical across platforms. Limitations vs PTY: no terminal resize
+        // events, no raw-tty input forwarding (we still inject bytes via the
+        // child's stdin), and no terminal-control sequences from the recorder
+        // (the child's own output is captured verbatim, including any ANSI
+        // sequences the child emits).
+        let (pty_writer, recorder_handle, child_killer, rx) = {
+            #[cfg(not(windows))]
+            {
+                Self::spawn_pty_backend(&config)?
+            }
+            #[cfg(windows)]
+            {
+                Self::spawn_piped_backend(&config)?
+            }
+        };
 
         // Create recording session
-        let (recorder_handle, child_killer, _pty_control) = recorder.start_capture_and_get_killer();
         let mut recording_session = RecordingSession::new(
             pty_writer,
             recorder_handle,
@@ -749,6 +757,169 @@ impl PassthroughRecorder {
             resize_rx,
             running,
         })
+    }
+
+    /// Spawn the child under a PTY using portable-pty (Unix and Linux path).
+    ///
+    /// Returns the PTY writer (the master's write side, for input injection),
+    /// the recorder thread handle, the cloned child killer, and the receiver
+    /// of `PtyEvent` produced by the capture loop in `PtyRecorder::start_capture`.
+    #[cfg(not(windows))]
+    fn spawn_pty_backend(
+        config: &PassthroughRecorderConfig,
+    ) -> Result<(
+        Option<Box<dyn std::io::Write + Send>>,
+        std::thread::JoinHandle<Result<()>>,
+        Box<dyn portable_pty::ChildKiller + Send + Sync>,
+        mpsc::UnboundedReceiver<PtyEvent>,
+    )> {
+        let pty_config = PtyRecorderConfig {
+            cols: config.pty_cols,
+            rows: config.pty_rows,
+            env_vars: config.env_vars.clone(),
+            ..Default::default()
+        };
+
+        let (mut recorder, rx) =
+            PtyRecorder::spawn(&config.command, &config.args, pty_config)
+                .context("Failed to spawn command in PTY")?;
+
+        info!("Command spawned in PTY");
+
+        let pty_writer = recorder.take_writer();
+        let (recorder_handle, child_killer, _pty_control) =
+            recorder.start_capture_and_get_killer();
+        Ok((pty_writer, recorder_handle, child_killer, rx))
+    }
+
+    /// Spawn the child with piped stdio and bridge its output to a
+    /// `PtyEvent` channel (Windows path).
+    ///
+    /// This bypasses portable-pty entirely on Windows. The child is spawned
+    /// with `std::process::Command`, its stdin is wrapped as the recorder's
+    /// input writer (so follower-injected bytes still reach the child), and
+    /// two dedicated OS threads pump stdout/stderr into `PtyEvent::Data`
+    /// frames. A third thread joins the reader threads, waits for the
+    /// child, and emits `PtyEvent::Exit` so the recorder event loop unblocks
+    /// — matching the Unix PTY semantics consumed by `run_spawned`. The
+    /// child killer is cloned from the live child using portable-pty's
+    /// existing `ChildKiller for std::process::Child` impl, which gives a
+    /// `Send + Sync` handle independent of the reader threads.
+    #[cfg(windows)]
+    fn spawn_piped_backend(
+        config: &PassthroughRecorderConfig,
+    ) -> Result<(
+        Option<Box<dyn std::io::Write + Send>>,
+        std::thread::JoinHandle<Result<()>>,
+        Box<dyn portable_pty::ChildKiller + Send + Sync>,
+        mpsc::UnboundedReceiver<PtyEvent>,
+    )> {
+        use portable_pty::ChildKiller;
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new(&config.command);
+        cmd.args(&config.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Ok(cwd) = std::env::current_dir() {
+            cmd.current_dir(cwd);
+        }
+        for (key, value) in &config.env_vars {
+            cmd.env(key, value);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn `{}` with piped stdio", config.command))?;
+
+        info!(pid = child.id(), "Command spawned with piped stdio (Windows)");
+
+        let stdin = child.stdin.take();
+        let stdout = child
+            .stdout
+            .take()
+            .expect("stdout was configured as piped");
+        let stderr = child
+            .stderr
+            .take()
+            .expect("stderr was configured as piped");
+        let child_killer = ChildKiller::clone_killer(&child);
+
+        let pty_writer: Option<Box<dyn std::io::Write + Send>> =
+            stdin.map(|s| Box::new(s) as Box<dyn std::io::Write + Send>);
+
+        let (tx, rx) = mpsc::unbounded_channel::<PtyEvent>();
+
+        let tx_stdout = tx.clone();
+        let stdout_handle = std::thread::spawn(move || {
+            let mut reader = stdout;
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx_stdout
+                            .send(PtyEvent::Data(buf[..n].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx_stdout
+                            .send(PtyEvent::Error(format!("stdout read error: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let tx_stderr = tx.clone();
+        let stderr_handle = std::thread::spawn(move || {
+            let mut reader = stderr;
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx_stderr
+                            .send(PtyEvent::Data(buf[..n].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx_stderr
+                            .send(PtyEvent::Error(format!("stderr read error: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let recorder_handle = std::thread::spawn(move || -> Result<()> {
+            // Reader threads exit on EOF when the child closes its stdio.
+            // Joining them before `child.wait()` ensures all buffered output
+            // has been forwarded to the event channel before the consumer
+            // sees `PtyEvent::Exit` — same ordering invariant the Unix path
+            // gives us when ConPTY/PTY EOFs precede child exit.
+            if let Err(e) = stdout_handle.join() {
+                error!("stdout reader thread panicked: {:?}", e);
+            }
+            if let Err(e) = stderr_handle.join() {
+                error!("stderr reader thread panicked: {:?}", e);
+            }
+            let status = child.wait().context("child.wait() failed")?;
+            let exit_code = status.code().map(|c| c as u32);
+            debug!(?exit_code, "piped child exited");
+            let _ = tx.send(PtyEvent::Exit { code: exit_code });
+            Ok(())
+        });
+
+        Ok((pty_writer, recorder_handle, child_killer, rx))
     }
 
     /// Create a passthrough recorder from an externally-provided PTY master.

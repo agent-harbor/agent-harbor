@@ -2958,178 +2958,143 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         }
     }
 
-    // On Windows, portable-pty's ConPTY does not work correctly for headless
-    // processes: the PTY reader immediately returns EOF, causing the recorder
-    // to disconnect. Instead, spawn the child directly with piped I/O.
-    #[cfg(windows)]
-    {
-        info!("Windows: bypassing PTY recorder, spawning child directly");
+    // Use the PassthroughRecorder API on every platform. On Unix the
+    // recorder opens a real PTY (full terminal emulation via portable-pty);
+    // on Windows the recorder bypasses portable-pty's ConPTY backend (which
+    // does not reliably execute headless children) and falls back to
+    // piped-stdio capture with dedicated reader threads, producing the same
+    // PtyEvent stream the Unix path produces. Both paths feed the same
+    // .ahr writer, session socket, and follower broadcaster — see
+    // `crates/ah-recorder/src/passthrough_recorder.rs::spawn_piped_backend`
+    // and the integration tests in
+    // `crates/ah-recorder/tests/passthrough_recorder_windows_piped.rs`.
 
-        let mut cmd = std::process::Command::new(&args.command);
-        cmd.args(&args.args);
-        for (key, value) in &env_vars {
-            cmd.env(key, value);
+    // Determine PTY size. `crossterm::terminal::size()` works on Windows
+    // (returns the parent console's size) and on Unix (queries the
+    // controlling terminal). The Windows piped backend ignores pty_cols/
+    // pty_rows since there is no terminal to resize, but populating them
+    // keeps the config identical across platforms for AHR metadata
+    // (the initial Resize record carries these dimensions).
+    let (pty_cols, pty_rows) = if let (Some(c), Some(r)) = (args.cols, args.rows) {
+        (c, r)
+    } else {
+        match crossterm::terminal::size() {
+            Ok((c, r)) => (c, r),
+            Err(_) => (120, 40), // Fallback
         }
-        cmd.stdout(std::process::Stdio::inherit());
-        cmd.stderr(std::process::Stdio::inherit());
-        cmd.stdin(std::process::Stdio::null());
+    };
 
-        let status = tokio::task::spawn_blocking(move || cmd.status())
-            .await
-            .context("Failed to join spawn_blocking task")?
-            .context("Failed to execute child process")?;
+    // When the inner agent exits non-zero we want to surface its actual
+    // output so failures are diagnosable. Capture into a memory buffer
+    // and dump to stderr on the unhappy path. The cap keeps the buffer
+    // bounded for healthy long-running sessions; we always log how much
+    // we captured so the operator can tell when output was truncated.
+    const FAILURE_CAPTURE_CAP_BYTES: usize = 64 * 1024;
+    let failure_capture: std::sync::Arc<std::sync::Mutex<Vec<u8>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(8 * 1024)));
 
-        // Send terminal status event
-        if let Some(ref mut client) = daemon_client {
-            let event = SessionEvent::status(
-                terminal_status_for_exit_success(status.success()),
-                chrono::Utc::now().timestamp_millis() as u64,
-            );
-            if let Err(e) = client.send(event).await {
-                warn!("Failed to send terminal status event: {}", e);
-            }
-        }
-        if let Some(client) = daemon_client.take() {
-            let _ = client.close().await;
-        }
+    // Configure the passthrough recorder
+    let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+        command: args.command,
+        args: args.args,
+        env_vars,
+        session_socket_path: args.session_socket.map(PathBuf::from),
+        pty_cols,
+        pty_rows,
+        out_file: args.out_file,
+        brotli_q: args.brotli_q,
+        output_buffer: Some(std::sync::Arc::clone(&failure_capture)),
+        ..Default::default()
+    };
 
-        info!(
-            exit_code = ?status.code(),
-            success = status.success(),
-            "Windows passthrough recording completed"
+    // Start the recorder
+    let mut recorder = ah_recorder::passthrough_recorder::PassthroughRecorder::start(config)
+        .await
+        .context("Failed to start passthrough recorder")?;
+
+    // Run until completion
+    let result = recorder.run().await?;
+
+    // Send a terminal status event reflecting the actual exit. Bug B in
+    // the 2026-05-30 platform security campaign findings: the launcher
+    // previously emitted `Completed` even when the inner agent exited
+    // non-zero, so the daemon's session timeline / `ah session list`
+    // reported failed reviewers as `Completed`. We can't (yet) stream
+    // the inner agent's tool calls back to the daemon — those happen
+    // inside the `--no-record` child — but at minimum the terminal
+    // status should be truthful.
+    if let Some(ref mut client) = daemon_client {
+        let event = SessionEvent::status(
+            terminal_status_for_exit_success(result.exit_status.success()),
+            chrono::Utc::now().timestamp_millis() as u64,
         );
-
-        if !status.success() {
-            anyhow::bail!("Process exited with non-zero status: {:?}", status.code());
+        if let Err(e) = client.send(event).await {
+            warn!("Failed to send terminal status event: {}", e);
         }
-
-        return Ok(());
+    }
+    if let Some(client) = daemon_client.take() {
+        let _ = client.close().await;
     }
 
-    // Unix: use PTY-based recorder for full terminal capture
-    #[cfg(not(windows))]
-    {
-        // Determine PTY size
-        let (pty_cols, pty_rows) = if let (Some(c), Some(r)) = (args.cols, args.rows) {
-            (c, r)
-        } else {
-            match crossterm::terminal::size() {
-                Ok((c, r)) => (c, r),
-                Err(_) => (120, 40), // Fallback
-            }
-        };
+    info!(
+        exit_code = ?result.exit_status.code,
+        success = result.exit_status.success(),
+        total_output_bytes = result.stats.total_output_bytes,
+        total_lines = result.stats.total_lines,
+        "Passthrough recording completed"
+    );
 
-        // When the inner agent exits non-zero we want to surface its actual
-        // PTY output so failures are diagnosable. Capture into a memory buffer
-        // and dump to stderr on the unhappy path. The cap keeps the buffer
-        // bounded for healthy long-running sessions; we always log how much
-        // we captured so the operator can tell when output was truncated.
-        const FAILURE_CAPTURE_CAP_BYTES: usize = 64 * 1024;
-        let failure_capture: std::sync::Arc<std::sync::Mutex<Vec<u8>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(8 * 1024)));
-
-        // Configure the passthrough recorder
-        let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
-            command: args.command,
-            args: args.args,
-            env_vars,
-            session_socket_path: args.session_socket.map(PathBuf::from),
-            pty_cols,
-            pty_rows,
-            out_file: args.out_file,
-            brotli_q: args.brotli_q,
-            output_buffer: Some(std::sync::Arc::clone(&failure_capture)),
-            ..Default::default()
-        };
-
-        // Start the recorder
-        let mut recorder = ah_recorder::passthrough_recorder::PassthroughRecorder::start(config)
-            .await
-            .context("Failed to start passthrough recorder")?;
-
-        // Run until completion
-        let result = recorder.run().await?;
-
-        // Send a terminal status event reflecting the actual exit. Bug B in
-        // the 2026-05-30 platform security campaign findings: the launcher
-        // previously emitted `Completed` even when the inner agent exited
-        // non-zero, so the daemon's session timeline / `ah session list`
-        // reported failed reviewers as `Completed`. We can't (yet) stream
-        // the inner agent's tool calls back to the daemon — those happen
-        // inside the `--no-record` child — but at minimum the terminal
-        // status should be truthful.
-        if let Some(ref mut client) = daemon_client {
-            let event = SessionEvent::status(
-                terminal_status_for_exit_success(result.exit_status.success()),
-                chrono::Utc::now().timestamp_millis() as u64,
-            );
-            if let Err(e) = client.send(event).await {
-                warn!("Failed to send terminal status event: {}", e);
-            }
-        }
-        if let Some(client) = daemon_client.take() {
-            let _ = client.close().await;
-        }
-
-        info!(
-            exit_code = ?result.exit_status.code,
-            success = result.exit_status.success(),
-            total_output_bytes = result.stats.total_output_bytes,
-            total_lines = result.stats.total_lines,
-            "Passthrough recording completed"
-        );
-
-        if !result.exit_status.success() {
-            // Dump the captured PTY output to stderr before bailing so that
-            // callers like `ah agent start` and the REST executor surface
-            // *why* the inner agent died, not just the exit code. This is
-            // user-visible failure diagnostic output (the agent's own
-            // stderr/stdout under PTY) — write directly to file descriptor
-            // 2 rather than going through `tracing::error!`, since the
-            // captured output is raw bytes that should not be reformatted
-            // or filtered by a subscriber.
-            use std::io::Write;
-            let captured =
-                failure_capture.lock().ok().map(|guard| guard.clone()).unwrap_or_default();
-            let stderr = std::io::stderr();
-            let mut handle = stderr.lock();
-            if !captured.is_empty() {
-                let total = captured.len();
-                let truncated_from_front = total > FAILURE_CAPTURE_CAP_BYTES;
-                let slice: &[u8] = if truncated_from_front {
-                    &captured[total - FAILURE_CAPTURE_CAP_BYTES..]
-                } else {
-                    &captured[..]
-                };
-                let suffix = if truncated_from_front {
-                    "; tail only"
-                } else {
-                    ""
-                };
-                let _ = writeln!(
-                    handle,
-                    "--- captured PTY output from failed agent ({total} bytes{suffix}) ---"
-                );
-                let _ = handle.write_all(slice);
-                if !slice.ends_with(b"\n") {
-                    let _ = handle.write_all(b"\n");
-                }
-                let _ = writeln!(handle, "--- end captured PTY output ---");
+    if !result.exit_status.success() {
+        // Dump the captured output to stderr before bailing so that
+        // callers like `ah agent start` and the REST executor surface
+        // *why* the inner agent died, not just the exit code. This is
+        // user-visible failure diagnostic output (the agent's own
+        // stderr/stdout under PTY on Unix or via piped capture on
+        // Windows) — write directly to file descriptor 2 rather than
+        // going through `tracing::error!`, since the captured output is
+        // raw bytes that should not be reformatted or filtered by a
+        // subscriber.
+        use std::io::Write;
+        let captured =
+            failure_capture.lock().ok().map(|guard| guard.clone()).unwrap_or_default();
+        let stderr = std::io::stderr();
+        let mut handle = stderr.lock();
+        if !captured.is_empty() {
+            let total = captured.len();
+            let truncated_from_front = total > FAILURE_CAPTURE_CAP_BYTES;
+            let slice: &[u8] = if truncated_from_front {
+                &captured[total - FAILURE_CAPTURE_CAP_BYTES..]
             } else {
-                let _ = writeln!(
-                    handle,
-                    "--- failed agent produced no captured PTY output ---"
-                );
+                &captured[..]
+            };
+            let suffix = if truncated_from_front {
+                "; tail only"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                handle,
+                "--- captured output from failed agent ({total} bytes{suffix}) ---"
+            );
+            let _ = handle.write_all(slice);
+            if !slice.ends_with(b"\n") {
+                let _ = handle.write_all(b"\n");
             }
-            drop(handle);
-            anyhow::bail!(
-                "Process exited with non-zero status: {:?}",
-                result.exit_status.code
+            let _ = writeln!(handle, "--- end captured output ---");
+        } else {
+            let _ = writeln!(
+                handle,
+                "--- failed agent produced no captured output ---"
             );
         }
-
-        Ok(())
+        drop(handle);
+        anyhow::bail!(
+            "Process exited with non-zero status: {:?}",
+            result.exit_status.code
+        );
     }
+
+    Ok(())
 }
 
 /// DEC private mode numbers stripped from headless stdout by [`HeadlessPaneFilter`].
