@@ -1,0 +1,316 @@
+#+TITLE: Email Channel Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin with M1 after all chat + issue-tracker adapters land (Telegram + Slack + GitHub + GitLab + Linear).  Email is the sixth conversational-channel adapter and the FIRST to be exercised against a real MTA in tests (no mock client) — the framework's mock-first principle is intentionally relaxed for email because MTA protocols (SMTP, IMAP IDLE, DKIM/SPF/DMARC) are intricate enough that a fake-mock would lose more than it gains.
+  :last_updated: 2026-06-06
+  :current_milestone: pending
+  :executive_summary: Three-milestone plan to ship Email as a ConversationalChannel: M1 EmailApiClient (IMAP poll + SMTP send) + DKIM/SPF/DMARC inbound verification + thread-preserving reply round-trip, against a real Mailpit instance — no MockEmailApiClient.  M2 per-tenant mailbox onboarding (admin pastes IMAP/SMTP creds; AH validates via LOGIN + MAIL FROM) + per-user binding via signed-token email replies + bounce handler.  M3 MailboxPollWorker supervisor + relay-mode (SendGrid Inbound Parse webhook) + DMARC enforcement + production cutover.  Tests run against real Mailpit; AH runs for real throughout.  The framework's mock-first invariant ("only the LLM and the external platform are mocked") becomes "only the LLM is mocked" — the MTA is the platform AND it's real.
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Linear-Channel.milestones.org][Linear-Channel.milestones.org]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Let any Agent Harbor tenant integrate an email mailbox with the Manager Agent.  The agent responds to direct email — "send a message to agent@mycompany.com and the agent replies threaded onto the original message" — using the same ConversationalChannel abstraction the chat + issue-tracker adapters use.  Per-user bindings establish identity (only known senders can invoke); per-organization mailbox bindings cover team distribution lists.
+  :END:
+
+  Email is the **sixth conversational-channel adapter** and
+  introduces three first-time abstractions:
+
+  1. **=InboundTransport::MailboxPoll=.** IMAP IDLE is neither
+     long-poll nor webhook nor gateway WS — it's a long-lived
+     server-push connection that waits for new messages. The
+     supervisor learns a fourth transport class (parallel to Slack
+     M4's =SocketModeTransport=). A relay-mode fallback (SendGrid /
+     Mailgun / Postmark Inbound Parse) lets tenants use the existing
+     =Webhook= transport when IMAP isn't workable.
+
+  2. **=InstallationAuthModel::EmailMailbox=.** Mailbox credentials
+     are neither OAuth tokens nor bot tokens nor GitHub-App PEMs —
+     they're paired (IMAP creds + SMTP creds), envelope-encrypted
+     under the existing =TenantDataKeyManager= per the Telegram-Chat
+     M1 design.
+
+  3. **=MentionResolution::Addressed=.** Email doesn't have @-mentions
+     in the chat sense. The "address signal" is structural: the bot's
+     mailbox address appears in the To: or Cc: header. This is the
+     same shape as Linear's =EventDriven= (the network only delivers
+     events that are addressed to the bot) but at the mailbox layer
+     rather than the application layer.
+
+  **Real-MTA development.** The framework's mock-first principle
+  ("only the LLM and the external platform are mocked, AH runs for
+  real") is **intentionally relaxed for email**.  MTA protocols
+  (SMTP RFC 5321, IMAP RFC 9051, DKIM RFC 6376, SPF RFC 7208, DMARC
+  RFC 7489) are intricate enough that a faithful mock would lose
+  more than it gains.  Instead, every M1-M3 test runs against a
+  **real Mailpit instance** (https://mailpit.axllent.org/) — a single
+  Go binary that ships a real SMTP listener, a real IMAP listener,
+  and an HTTP API for test introspection.  The =MailpitFixture=
+  test-helper spawns Mailpit as a subprocess at test setup, configures
+  AH to talk to it, and tears it down at the end.  No
+  =MockEmailApiClient=; the closest the test surface gets to mocking
+  is the LLM (via =mock-agent='s scenario YAML) and the WebUI's
+  OAuth-style admin form (out of scope here).
+
+  This is the first conversational-channel adapter that uses real
+  protocol traffic in tests; future adapters that benefit from the
+  same approach (XMPP, Matrix, IRC) will follow this pattern.
+
+  Research that motivated this plan: see
+  =project_email_research.md= in the AH memory store for the
+  per-feature breakdown.
+
+* Milestones
+
+** M1: EmailApiClient (IMAP + SMTP) + DKIM/SPF verification + thread-preserving round-trip
+   :PROPERTIES:
+   :status: pending
+   :depends_on: Linear-Channel M3, cross-network matrix harness
+   :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
+   :END:
+
+   Ship the adapter and prove a single inbound email → DKIM verify → mock-agent invocation → outbound reply round-trip works, against a real Mailpit instance.  No user binding, no project binding — the test pre-loads =chat_org_installs= rows directly.  The =MailpitFixture= test-helper is the load-bearing infrastructure.
+
+*** Deliverables
+    - [ ] =crates/ah-bot-manager/src/adapters/email/= new module:
+      - [ ] =EmailApiClient= trait: =poll_inbox=, =fetch_message_by_uid=, =send_message=, =mark_as_seen=, =move_to_folder=, =verify_dkim=
+      - [ ] =RealEmailApiClient= built on =async-imap= (IMAP) + =lettre= (SMTP) + =mail-parser= (MIME parsing) + =cfdkim= (DKIM verification); configurable IMAP/SMTP hosts + ports + credentials per install
+      - [ ] **NO =MockEmailApiClient=.** Tests use the real client against a Mailpit subprocess (see =MailpitFixture= below).  This is a deliberate departure from the mock-first pattern of the other channels and is documented in =adapters/email/mod.rs=
+    - [ ] =impl ConversationalChannel for RealEmailApiClient= declaring:
+      - [ ] =channel_type() = "email"=
+      - [ ] =conversation_unit() = BoundedThread=  (an email thread is identified by Message-ID + In-Reply-To + References; the adapter fetches and returns the full thread)
+      - [ ] =body_format() = BodyFormat::EmailMultipart= (new variant; HTML + plaintext alternative)
+      - [ ] =mention_resolution() = MentionResolution::Addressed= (new variant; the bot's mailbox appears in To: or Cc:)
+      - [ ] =auth_model() = InstallationAuthModel::EmailMailbox= (new variant; envelope-encrypted IMAP + SMTP credential pair)
+      - [ ] =webhook_signature_scheme() = NoWebhook= (M1 is IMAP-pull only; M3 adds relay-mode webhooks with HMAC-SHA256)
+      - [ ] =recommended_inbound_transport() = InboundTransport::MailboxPoll= (new variant)
+      - [ ] =attention_capability() = AttentionCapability::FullReadActOnMention= (every message in the mailbox is, by mailbox semantics, addressed to the bot)
+      - [ ] =extract_delivery_id(headers) = headers.get("Message-ID").cloned()=
+    - [ ] =MailpitFixture= test helper in =crates/ah-rest-server/tests/email_fixtures/=:
+      - [ ] Spawns Mailpit as a subprocess (downloaded once into the test cache; or via =testcontainers= if a Docker daemon is present; the simpler path is the binary-cache approach since it has no runtime dep)
+      - [ ] Configures Mailpit's SMTP listener + IMAP listener + HTTP API on dynamically-allocated ports (no port collisions across parallel tests)
+      - [ ] Exposes =MailpitFixture::smtp_addr()=, =MailpitFixture::imap_addr()=, =MailpitFixture::http_api_url()= for tests
+      - [ ] Exposes =MailpitFixture::inject(sender, recipient, subject, body)= which calls Mailpit's HTTP API to inject a synthetic email (faster than going through SMTP for inbound seeding)
+      - [ ] Exposes =MailpitFixture::list_messages()= which returns the messages currently in Mailpit's store (for outbound assertions)
+      - [ ] Tears down cleanly on Drop
+    - [ ] DKIM verification:
+      - [ ] =adapters/email/dkim.rs= wraps =cfdkim::verify_email=; returns =DkimResult::{Pass, Fail, Neutral, None}=
+      - [ ] The dispatcher accepts only =Pass= or =Neutral= results for the M1 inbound path; =Fail= results are dropped with a logged warning (M3 adds policy knobs to make this configurable)
+      - [ ] Test fixture: pre-built .eml files with valid + tampered DKIM signatures in =crates/ah-rest-server/tests/fixtures/email/=
+    - [ ] SPF verification: =adapters/email/spf.rs= using =trust-dns-resolver= for the SPF lookup; results not enforced in M1 (recorded for M3's policy enforcement)
+    - [ ] =EmailInboundDispatcher= in =crates/ah-rest-server/src/email_inbound.rs= (parallel to =github_inbound.rs= / =linear_inbound.rs=):
+      - [ ] =MailboxPollLoop= — long-running tokio task that opens IMAP IDLE on the install's mailbox; on each new message, fetches it, parses MIME, verifies DKIM, hands it to the dispatcher
+      - [ ] =ScriptedEmailDispatcher= for tests — records each parsed inbound + posts a scripted reply via SMTP
+      - [ ] =EmailApiClientResolver= trait for per-install client injection in tests
+    - [ ] Reply threading:
+      - [ ] =send_message= sets =In-Reply-To: <triggering-message-id>= and =References: <triggering-message-id>= headers
+      - [ ] Subject prefix preserved (=Re: <subject>= added if not already present)
+      - [ ] Test asserts that the reply, when re-injected into Mailpit's IMAP store, is recognized as a reply (threaded by Mailpit's UI; or by header inspection)
+    - [ ] Idempotency: dedupe by =Message-ID= header in =chat_webhook_deliveries=
+    - [ ] Per-install state: =chat_org_installs.install_metadata= JSON carries =imap_host=, =imap_port=, =imap_username=, =imap_password_enc=, =smtp_host=, =smtp_port=, =smtp_username=, =smtp_password_enc=, =bot_email_address=
+    - [ ] Schema additions (additive enum variants on the trait + new install_metadata field shapes):
+      - [ ] =BodyFormat::EmailMultipart=
+      - [ ] =MentionResolution::Addressed=
+      - [ ] =InstallationAuthModel::EmailMailbox= (or the simpler shape =InstallationAuthModel::Credentials { secret_count: 2 }= if a generic credentials variant fits better)
+      - [ ] =InboundTransport::MailboxPoll=
+      - [ ] =WebhookSignatureScheme::NoWebhook= (or use =Option<WebhookSignatureScheme>= — pick what fits)
+
+*** Out of scope (later milestones)
+    - User binding flow (M2)
+    - Per-tenant mailbox provisioning REST + WebUI (M2)
+    - Bounce + complaint feedback loop handling (M2)
+    - MailboxPollWorker multi-tenant supervisor (M3)
+    - Relay-mode fallback via SendGrid / Mailgun / Postmark Inbound Parse (M3)
+    - DMARC policy enforcement (M3)
+    - Production cutover (M3)
+
+*** Verification
+    - test_name: email_dkim_verify_passes_signed_message
+      file: crates/ah-bot-manager/src/adapters/email/tests.rs
+      description: Adapter unit test — load a pre-signed .eml fixture (signed via opendkim against a fixed test selector); verify_dkim returns DkimResult::Pass; the resolved public key matches the fixture's selector
+      status: pending
+    - test_name: email_dkim_verify_rejects_tampered_body
+      file: crates/ah-bot-manager/src/adapters/email/tests.rs
+      description: Same .eml fixture with one byte in the body flipped; verify_dkim returns DkimResult::Fail; the dispatcher path drops the message with the logged warning
+      status: pending
+    - test_name: email_mime_parse_extracts_threading_headers
+      file: crates/ah-bot-manager/src/adapters/email/tests.rs
+      description: Adapter unit test — parse an .eml fixture with In-Reply-To + References + Message-ID; the ParsedEmailEvent struct exposes all three; the triggering thread_id is the topmost References value
+      status: pending
+    - test_name: email_m1_mailpit_inbound_to_outbound
+      file: crates/ah-rest-server/tests/email_m1.rs
+      description: Test boots AH REST server + EmailInboundDispatcher + a MailpitFixture (real Mailpit subprocess); pre-loads chat_org_installs row pointing at Mailpit's IMAP/SMTP; injects a signed email into Mailpit via the HTTP API; the dispatcher's IMAP poll picks it up within 5 seconds; DKIM is verified against the fixture's selector (selectors are seeded into Mailpit's local DNS-resolution shim OR the test uses a pre-validated .eml); mock-agent emits a Markdown reply; SMTP sends the reply through Mailpit; the test reads Mailpit's outbox via HTTP API and asserts the reply body matches; In-Reply-To header points at the original Message-ID
+      status: pending
+    - test_name: email_m1_threading_preserves_message_id
+      file: crates/ah-rest-server/tests/email_m1.rs
+      description: After the round-trip above, the reply's References header contains the original Message-ID; Subject is prefixed with "Re:" exactly once (no double-prefix on repeated round-trips); Mailpit's HTTP API list reports the messages as a single thread
+      status: pending
+    - test_name: email_m1_idempotency_message_id_dedup
+      file: crates/ah-rest-server/tests/email_m1.rs
+      description: Re-inject the same Message-ID via Mailpit's HTTP API; chat_webhook_deliveries blocks the duplicate; no second agent invocation; no second SMTP send
+      status: pending
+
+** M2: Per-tenant mailbox onboarding + user-binding via reply-to-token + bounce handler
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M1
+   :END:
+
+   Ship the onboarding paths so real tenants can connect their mailboxes + bind their users.
+
+*** Deliverables
+    - [ ] Per-tenant mailbox provisioning:
+      - [ ] =POST /api/v1/chat/email/install= with body =\{tenant_id, bot_email_address, imap_host, imap_port, imap_username, imap_password, smtp_host, smtp_port, smtp_username, smtp_password\}=
+      - [ ] AH validates the credentials by attempting IMAP LOGIN + an SMTP MAIL FROM/RCPT TO/RSET ping
+      - [ ] On success: insert =chat_org_installs= row with envelope-encrypted credential pair
+      - [ ] On failure: clear error message identifying which side (IMAP vs. SMTP) failed
+      - [ ] =DELETE /api/v1/chat/email/install/\{id\}= revokes the install (closes the IMAP connection + marks row revoked)
+    - [ ] User-binding flow (reply-to-token):
+      - [ ] =POST /api/v1/chat/start-tokens= with =\{network: "email", tenant_id\}= returns =\{token, expires_at, deep_link: "mailto:<bot>@<host>?subject=Bind%20Token%20<jwt>&body=...."\}=
+      - [ ] User clicks the =mailto:= link in their email client OR sends the email manually
+      - [ ] AH's IMAP poller picks up the reply; if the body or subject contains =/bind <token>= (or the token JWT appears as a Subject prefix), consume the token (atomic JTI check), extract =ah_user_id= from claims, insert =chat_user_bindings= row keyed by =(channel_type="email", platform_user_id=sender_email_address)=
+      - [ ] Reply email back to the user confirming the bind
+    - [ ] Sender-allowlist enforcement: inbound emails from non-bound senders are silently dropped (no reply, no agent invocation, logged at INFO).  This is the spam defense; a tenant admin can opt to send a hint reply by configuring =install_metadata.send_unbound_hint = true=
+    - [ ] Distribution-list project binding (Flow A analogue):
+      - [ ] Tenant admin in WebUI clicks "Bind a distribution list" → mints a project-bind token via =POST /chat/project-tokens= (existing handler); instructions: "Email =/bind-project <token>= to <bot>@<host> from the address you want to bind."
+      - [ ] The dispatcher's =/bind-project <token>= handler inserts =chat_project_bindings= keyed by the sender's email address (which IS the distribution list address)
+      - [ ] Subsequent inbound emails to that distribution list address (e.g. =team-eng@acme.com= forwarded into AH's mailbox) route to the bound workspace
+    - [ ] Bounce + complaint handling:
+      - [ ] Inbound emails with Return-Path indicating a bounce (e.g. =MAILER-DAEMON@<host>= or DSN headers) are parsed by =adapters/email/bounce.rs= which extracts the failed recipient address
+      - [ ] Hard bounces (5xx SMTP codes in the DSN) mark the relevant =chat_user_bindings= row's =install_metadata= JSON with =delivery_failed=true=; subsequent outbound to that address is suppressed
+      - [ ] Soft bounces (4xx) are recorded but not enforced
+      - [ ] Complaint feedback loops (Feedback-Type: abuse): same as hard bounce
+    - [ ] Subject-line slash-commands: =/start <token>=, =/bind <token>=, =/bind-project <token>=, =/unbind=, =/help= work in either Subject or Body (mail clients often strip leading slashes from subjects, so the parser accepts both)
+
+*** Out of scope
+    - Multi-tenant supervisor (M3)
+    - Relay-mode (M3)
+    - DMARC enforcement (M3)
+    - Production cutover (M3)
+
+*** Verification
+    - test_name: email_install_validates_imap_smtp_creds
+      file: crates/ah-rest-server/tests/email_m2.rs
+      description: POST /chat/email/install with Mailpit's IMAP+SMTP addresses + the test-account creds; chat_org_installs row inserted; envelope-encrypted credentials round-trip via TokenCipher; subsequent install with bad IMAP password returns 400 with "IMAP LOGIN failed" message and NO row inserted
+      status: pending
+    - test_name: email_user_bind_via_reply_token
+      file: crates/ah-rest-server/tests/email_m2.rs
+      description: POST /chat/start-tokens with network=email returns a mailto: deep_link; test simulates the user's reply by injecting an email into Mailpit with Subject "/bind <token>" From "alice@acme.com"; AH's poller consumes it; chat_user_bindings row inserted for (email, alice@acme.com); confirmation reply lands in Mailpit
+      status: pending
+    - test_name: email_user_bind_rejects_replayed_token
+      file: crates/ah-rest-server/tests/email_m2.rs
+      description: Same setup; inject a second email with the same token; JTI rejection prevents a second bind insertion; no confirmation reply
+      status: pending
+    - test_name: email_unbound_sender_dropped_silently
+      file: crates/ah-rest-server/tests/email_m2.rs
+      description: Inject an email from charlie@somewhere.com (not bound); AH's dispatcher logs the inbound and drops it; no agent invocation; no reply; no chat_user_bindings row inserted
+      status: pending
+    - test_name: email_project_bind_via_distribution_list
+      file: crates/ah-rest-server/tests/email_m2.rs
+      description: WebUI session mints a project-bind token; inject an email From "team-eng@acme.com" Subject "/bind-project <token>" To <bot>@<host>; chat_project_bindings row inserted with platform_project_id=team-eng@acme.com; subsequent emails From that address route to the bound workspace
+      status: pending
+    - test_name: email_hard_bounce_suppresses_outbound
+      file: crates/ah-rest-server/tests/email_m2.rs
+      description: Inject a synthetic DSN bounce-back into Mailpit pointing at a previously-bound user; AH's bounce handler marks delivery_failed=true; agent invocation for that user generates no SMTP send (suppressed)
+      status: pending
+
+** M3: MailboxPollWorker supervisor + relay-mode + DMARC enforcement + cutover
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M2
+   :END:
+
+   Production-readiness: many tenants concurrent with heterogeneous IMAP servers, relay-mode fallback for tenants whose firewalls block outbound IMAP, DMARC policy enforcement, and the documented cutover.
+
+*** Deliverables
+    - [ ] =OrgInstallSupervisor= picks up Email installs with the new =MailboxPoll= transport class:
+      - [ ] Per-install =MailboxPollWorker= owns one tokio task running IMAP IDLE against the install's mailbox
+      - [ ] On IMAP connection drop: exponential backoff with jitter (Slack M4's Socket Mode reconnect policy is the precedent); =chat_org_installs.last_error= reports the most recent failure
+      - [ ] On 3 consecutive connect failures: raise a "mailbox degraded" alert; on 30 failures: "mailbox unreachable" permanent alert
+    - [ ] Concurrent polling across N tenants with a global semaphore limiting concurrent IMAP connections (default 50; configurable via =ServerConfig::email_max_concurrent_polls=)
+    - [ ] Relay-mode fallback:
+      - [ ] =POST /api/v1/chat/email/relay-webhook/\{secret\}= accepts SendGrid Inbound Parse / Mailgun Routes / Postmark Inbound webhook payloads (multipart/form-data with parsed MIME parts)
+      - [ ] Per-relay signature schemes (SendGrid uses event-webhook-signature, Mailgun uses HMAC-SHA256, Postmark uses Basic Auth) — implement all three as variants of =EmailRelayProvider=
+      - [ ] At install time, the tenant picks IMAP-pull OR a specific relay provider; =install_metadata.transport = "imap" | "sendgrid" | "mailgun" | "postmark"=
+      - [ ] The downstream dispatcher path is identical: parse MIME → DKIM verify → bindings lookup → agent invocation
+    - [ ] DMARC enforcement:
+      - [ ] =adapters/email/dmarc.rs= resolves the sender domain's =_dmarc.<domain>= TXT record
+      - [ ] On =p=reject=: the dispatcher drops the message before agent invocation; logged at WARN
+      - [ ] On =p=quarantine=: the message is delivered to the workspace's "spam" folder (a new dispatch path that buffers without invoking the agent)
+      - [ ] On =p=none= or no DMARC record: the message proceeds (matches M1's DKIM-only behavior)
+      - [ ] Per-tenant override: =install_metadata.dmarc_policy_override = "enforce" | "monitor" | "off"=
+    - [ ] Production cutover runbook =docs/operations/email-cutover.md=: AH operator provisions a dedicated mailbox at =agent@<ah-domain>=, configures DKIM signing for outbound, installs a Mailpit-equivalent self-hosted instance OR a managed mailbox (Fastmail / Migadu / a small self-hosted Postfix+Dovecot), validates via canary scenario
+    - [ ] Self-hosted documentation in =docs/operations/email-self-hosted.md= for tenants running their own Postfix+Dovecot
+    - [ ] Cross-network matrix parity:
+      - [ ] Add Email as a column in =crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs= (BoundedThread parity with GitHub + GitLab + Linear)
+      - [ ] Add a new dedicated =crates/ah-rest-server/tests/chat_matrix_addressed_only.rs= testing the =MentionResolution::Addressed= contract (Email is the first column; future XMPP / Matrix adapters join)
+
+*** Verification
+    - test_name: email_imap_idle_reconnect_on_drop
+      file: crates/ah-rest-server/tests/email_m3.rs
+      description: MailpitFixture; AH connects via IMAP IDLE; the test forcibly kills the Mailpit IMAP listener; AH's reconnect loop logs the error, applies backoff, reconnects when Mailpit is restarted; subsequent inbound delivers normally
+      status: pending
+    - test_name: email_concurrent_tenant_polling
+      file: crates/ah-rest-server/tests/email_m3.rs
+      description: Spin up 5 MailpitFixture instances, one per simulated tenant; each gets a chat_org_installs row; AH's supervisor spawns 5 MailboxPollWorkers; inject 10 emails per tenant in parallel; assert all 50 emails are dispatched within 30 seconds and the per-tenant outbox sees only its own replies
+      status: pending
+    - test_name: email_sendgrid_relay_webhook
+      file: crates/ah-rest-server/tests/email_m3.rs
+      description: POST a scripted SendGrid Inbound Parse multipart payload to /chat/email/relay-webhook/{secret} with a valid event-webhook signature; AH's dispatcher parses the MIME envelope identically to the IMAP path; the agent invocation fires; the outbound is sent via SMTP (NOT via SendGrid's send API — that's a deferred follow-up)
+      status: pending
+    - test_name: email_dmarc_reject_policy_drops_message
+      file: crates/ah-rest-server/tests/email_m3.rs
+      description: Inject an email whose sender domain has p=reject and whose DKIM signature is invalid; AH's dispatcher drops the message; no agent invocation; logged at WARN with the DMARC verdict; chat_webhook_deliveries records the drop with reason=dmarc_reject
+      status: pending
+    - test_name: email_dmarc_quarantine_buffers_to_spam
+      file: crates/ah-rest-server/tests/email_m3.rs
+      description: Inject an email whose sender has p=quarantine and DKIM fails; AH records the message in a new chat_quarantined_messages table (or as a flag on channel_messages) but does NOT invoke the agent; an admin REST endpoint can list quarantined messages for review
+      status: pending
+    - test_name: email_e2e_real_mailbox_canary
+      file: docs/operations/email-cutover.md (manual test plan)
+      description: Operator-driven manual cutover test: provision a real mailbox at agent@<ah-domain>; configure DKIM signing; install via /chat/email/install; send a test email from a personal account; observe the agent's reply threaded onto the original; verify chat_webhook_deliveries has the Message-ID row; revoke the install; verify chat_org_installs.revoked_at is set
+      status: pending
+
+** Email parity in the cross-network matrix
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] Add Email as a column in =crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs= (BoundedThread parity with GitHub + GitLab + Linear; email threads identified by Message-ID + In-Reply-To)
+    - [ ] Add a new =crates/ah-rest-server/tests/chat_matrix_addressed_only.rs= testing the =MentionResolution::Addressed= contract (Email is the first column; XMPP / Matrix join later)
+
+*** Verification
+    - test_name: chat_matrix_thread_fetch_email
+      file: crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs
+      description: The BoundedThread scenario runs against Email: inject a multi-message thread into Mailpit, ah-rest-server's fetch_thread reconstructs the thread by Message-ID/In-Reply-To, the agent receives the full thread + the triggering message
+      status: pending
+    - test_name: chat_matrix_addressed_only_email
+      file: crates/ah-rest-server/tests/chat_matrix_addressed_only.rs
+      description: The Addressed-only mention-resolution contract: every message in the bot's mailbox is by mailbox semantics addressed to the bot; the classifier returns Invoke on every inbound; this distinguishes from FullReadActOnMention adapters which scan body content
+      status: pending
+
+* Production Cutover Runbook (high level — full detail in =docs/operations/email-cutover.md= when M3 lands)
+
+  1. Provision a mailbox at =agent@<ah-domain>= on a managed provider (Fastmail / Migadu) OR self-hosted Postfix+Dovecot.
+  2. Configure DKIM signing for outbound at the MTA layer (the AH adapter does NOT sign outbound — the MTA does, per RFC 6376 §5.6).
+  3. Configure SPF + DMARC TXT records for =<ah-domain>=.
+  4. Install via =POST /api/v1/chat/email/install= with the mailbox credentials; AH validates the IMAP + SMTP login.
+  5. Validate via canary scenario per =docs/operations/email-cutover.md=.
+  6. Optional: switch the tenant to relay-mode (SendGrid / Mailgun / Postmark) via =PATCH /api/v1/manager/channels/\{id\}= once the relay account is provisioned.
+
+* References
+
+  - Mailpit (the test fixture's MTA): https://mailpit.axllent.org/
+  - RFC 5322 (Internet Message Format)
+  - RFC 5321 (SMTP)
+  - RFC 9051 (IMAP4rev2)
+  - RFC 6376 (DKIM)
+  - RFC 7208 (SPF)
+  - RFC 7489 (DMARC)
+  - =async-imap= crate: https://docs.rs/async-imap
+  - =lettre= crate: https://docs.rs/lettre
+  - =mail-parser= crate: https://docs.rs/mail-parser
+  - =cfdkim= crate: https://docs.rs/cfdkim
