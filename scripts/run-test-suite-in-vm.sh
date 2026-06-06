@@ -41,6 +41,9 @@
 #   AH_VM_USER   — guest username      (default: admin)
 #   AH_VM_KEY    — host-side SSH key   (default: ~/.ssh/ah-test-vm)
 #   AH_VM_DEST   — guest worktree path (default: /home/<user>/agent-harbor)
+#   AH_VM_SKIP_PREP=1  — bypass the prereq prep step (FUSE config,
+#                        helper builds, snapshots daemon restart) when
+#                        iterating against an already-prepared guest.
 #
 # USAGE
 # -----
@@ -51,6 +54,19 @@
 # All args are forwarded to `cargo nextest run` (after `--`) so callers
 # can scope the run. Output streams live to stdout AND is captured to
 # `target/vm-tests/<timestamp>.log`. Exit code mirrors nextest's.
+#
+# PREP STEP
+# ---------
+# Before each run the script (unless AH_VM_SKIP_PREP=1) ensures:
+#   1. /etc/fuse.conf has user_allow_other  (FUSE mounts with allow_other)
+#   2. All workspace test binaries are pre-built (so individual tests
+#      do not panic with "Test helper binary not found").
+#   3. Test filesystems (Btrfs loop + AgentFS FUSE) recreated.
+#   4. ah-fs-snapshots-daemon (re)started and FUSE auto-mounted.
+# This mirrors the Linux portion of `just clean-restart-ah-fs-snapshots-
+# daemon` + `just build-rust-test-binaries`. Without it ~half the
+# workspace fails with daemon-not-running / missing-helper errors that
+# are NOT real test failures.
 
 set -euo pipefail
 
@@ -123,6 +139,38 @@ rsync -a --delete \
   --exclude '/.direnv/' \
   -e "ssh -i $AH_VM_KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes" \
   "$HOST_WT/" "${AH_VM_USER}@${VM_IP}:${AH_VM_DEST}/"
+
+# ── Test-suite prerequisites (idempotent; matches `just
+# clean-restart-ah-fs-snapshots-daemon` semantics on Linux) ───────────
+# Without these, ~half of the workspace tests fail with daemon-not-running
+# or missing-helper-binary errors — not actual bugs. Set
+# AH_VM_SKIP_PREP=1 to bypass if you've already prepared the guest by
+# hand (e.g. during iterative debugging where re-building helpers each
+# run is wasted time).
+if [[ "${AH_VM_SKIP_PREP:-0}" != "1" ]]; then
+  echo ">>> Preparing test prerequisites in guest..."
+  "${SSH[@]}" "${AH_VM_USER}@${VM_IP}" "bash -lc 'set -euo pipefail
+    cd ${AH_VM_DEST}
+    # FUSE: many tests mount with allow_other, which requires
+    # user_allow_other in /etc/fuse.conf (off by default on Ubuntu).
+    if ! grep -qE \"^user_allow_other\" /etc/fuse.conf 2>/dev/null; then
+      echo \"user_allow_other\" | sudo tee -a /etc/fuse.conf >/dev/null
+    fi
+    # Build all test-helper binaries (agentfs-e2e-test-helper, sbx-helper,
+    # shim libraries, etc.) ahead of the cargo nextest run so individual
+    # tests do not panic with \"Test helper binary not found\".
+    RUSTFLAGS=\"-C link-arg=-fuse-ld=mold\" \
+      CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+      cargo build --tests --workspace --jobs 2 -q
+    # Stop any prior daemon + cleanup orphan FUSE mounts before recreating
+    # the test filesystems (mirrors clean-restart-ah-fs-snapshots-daemon).
+    bash scripts/stop-ah-fs-snapshots-daemon.sh 2>/dev/null || true
+    sudo killall agentfs-daemon ah-fs-snapshots-daemon 2>/dev/null || true
+    bash scripts/cleanup-test-filesystems.sh 2>/dev/null || true
+    bash scripts/create-test-filesystems.sh
+    bash scripts/start-ah-fs-snapshots-daemon.sh --no-build
+  '"
+fi
 
 # Forward args. Profile defaults to default (90m global) for full runs;
 # pass --profile single explicitly if you want serial execution.
