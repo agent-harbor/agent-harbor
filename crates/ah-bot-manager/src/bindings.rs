@@ -57,6 +57,16 @@ pub struct ChatUserBinding {
     /// Last time the dispatcher saw inbound traffic from this user, or
     /// `None` if never (just bound).
     pub last_seen_at: Option<String>,
+    /// Email-Channel M2: RFC 3339 timestamp set when the bounce handler
+    /// detects a hard bounce (or a complaint feedback loop) for this
+    /// user's address.  The dispatcher's outbound suppression path
+    /// consults this column before invoking
+    /// [`crate::EmailApiClient::send_message`] — set means "skip
+    /// outbound sends to this address".  Set via
+    /// [`ChatBindingStore::mark_delivery_failed`] and reset (cleared)
+    /// only by an admin un-suppress action (M3+).
+    #[serde(default)]
+    pub delivery_failed_at: Option<String>,
 }
 
 impl ChatUserBinding {
@@ -188,7 +198,7 @@ impl ChatBindingStore {
         let row = sqlx::query(
             r#"
             SELECT id, channel_type, platform_user_id, platform_chat_id, tenant_id, ah_user_id,
-                   bound_at, revoked_at, last_seen_at
+                   bound_at, revoked_at, last_seen_at, delivery_failed_at
             FROM chat_user_bindings
             WHERE id = ?
             "#,
@@ -212,7 +222,7 @@ impl ChatBindingStore {
         let row = sqlx::query(
             r#"
             SELECT id, channel_type, platform_user_id, platform_chat_id, tenant_id, ah_user_id,
-                   bound_at, revoked_at, last_seen_at
+                   bound_at, revoked_at, last_seen_at, delivery_failed_at
             FROM chat_user_bindings
             WHERE channel_type = ? AND platform_user_id = ?
             ORDER BY (revoked_at IS NULL) DESC, bound_at DESC
@@ -357,6 +367,36 @@ impl ChatBindingStore {
         self.get_by_id(id).await?.ok_or(ChatBindingError::NotFoundById(id))
     }
 
+    /// Email-Channel M2: set `delivery_failed_at` on the active binding
+    /// row for `(channel_type, platform_user_id)`.  Used by the bounce
+    /// parser to record hard bounces so the dispatcher's outbound path
+    /// can suppress subsequent sends to the failed address.
+    ///
+    /// Idempotent: re-marking an already-failed row updates the
+    /// timestamp to the most recent bounce.  Best-effort: a missing row
+    /// returns Ok (the bounce predates the bind, which is normal during
+    /// onboarding) with no row inserted.
+    pub async fn mark_delivery_failed(
+        &self,
+        channel_type: &str,
+        platform_user_id: &str,
+    ) -> Result<(), ChatBindingError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE chat_user_bindings
+            SET delivery_failed_at = ?
+            WHERE channel_type = ? AND platform_user_id = ? AND revoked_at IS NULL
+            "#,
+        )
+        .bind(&now)
+        .bind(channel_type)
+        .bind(platform_user_id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
+    }
+
     /// Bump `last_seen_at` to now on the active row for the given
     /// (channel_type, platform_user_id).  Best-effort: missing rows
     /// return Ok.
@@ -393,6 +433,7 @@ fn row_to_binding(row: sqlx::any::AnyRow) -> ChatUserBinding {
         bound_at: row.try_get("bound_at").unwrap_or_default(),
         revoked_at: row.try_get("revoked_at").ok(),
         last_seen_at: row.try_get("last_seen_at").ok(),
+        delivery_failed_at: row.try_get("delivery_failed_at").ok(),
     }
 }
 

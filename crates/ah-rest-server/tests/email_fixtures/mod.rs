@@ -37,7 +37,10 @@
 //! - `list_messages()` — `GET /api/v1/messages` to read the outbox.
 //! - Drop kills the subprocess.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
+
+pub mod fake_imap;
+pub use fake_imap::FakeImapServer;
 
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};

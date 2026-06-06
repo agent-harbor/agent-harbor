@@ -40,7 +40,8 @@ use std::collections::HashMap;
 /// minting a token that can never be used.  Slack-Chat M2 added
 /// `"slack"`: the response shape is the same envelope but with an
 /// `authorize_url` (OIDC) instead of a `deep_link` (Telegram-style).
-const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack", "github", "gitlab", "linear"];
+const SUPPORTED_NETWORKS: &[&str] =
+    &["telegram", "slack", "github", "gitlab", "linear", "email"];
 
 /// Request body for `POST /api/v1/chat/start-tokens`.
 #[derive(Debug, Clone, Deserialize)]
@@ -101,6 +102,13 @@ pub struct CreateStartTokenResponse {
     /// for deep-link networks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callback_state: Option<String>,
+    /// Email-Channel M2: human-readable instructions the WebUI shows
+    /// the user alongside the deep link.  `None` for non-email
+    /// networks.  The first entry is the canonical "click the link or
+    /// send the email manually" message; subsequent entries are
+    /// network-specific tips.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<Vec<String>>,
     /// Unix-seconds expiry.
     pub expires_at: i64,
 }
@@ -151,6 +159,14 @@ pub async fn create_start_token(
     // come from server config (the AH-owned Linear app).
     if req.network == "linear" {
         return create_linear_start_token(&state, &tenant, &req).await;
+    }
+
+    // Email-Channel M2: email user-bind flow returns a `mailto:` deep
+    // link.  The user clicks it (their mail client populates Subject
+    // with `/bind <jwt>`) or sends the email manually; the dispatcher's
+    // `/bind` handler consumes the token.
+    if req.network == "email" {
+        return create_email_start_token(&state, &tenant, &req).await;
     }
 
     // M5: when `channel_id` is set, mint a branded-bot-scoped start
@@ -236,6 +252,7 @@ pub async fn create_start_token(
         open_chat_url: Some(open_chat_url),
         authorize_url: None,
         callback_state: None,
+        instructions: None,
         expires_at: claims.exp,
     }))
 }
@@ -296,6 +313,7 @@ async fn create_slack_start_token(
         open_chat_url: None,
         authorize_url: Some(authorize_url),
         callback_state: Some(token),
+        instructions: None,
         expires_at: claims.exp,
     }))
 }
@@ -352,6 +370,7 @@ async fn create_github_start_token(
         open_chat_url: None,
         authorize_url: Some(authorize_url),
         callback_state: Some(token),
+        instructions: None,
         expires_at: claims.exp,
     }))
 }
@@ -428,6 +447,7 @@ async fn create_gitlab_start_token(
         open_chat_url: None,
         authorize_url: Some(authorize_url),
         callback_state: Some(token),
+        instructions: None,
         expires_at: claims.exp,
     }))
 }
@@ -488,6 +508,98 @@ async fn create_linear_start_token(
         open_chat_url: None,
         authorize_url: Some(authorize_url),
         callback_state: Some(token),
+        instructions: None,
+        expires_at: claims.exp,
+    }))
+}
+
+/// Email-Channel M2: mint a user-bind token and return a `mailto:`
+/// deep-link the WebUI shows the user.  The user clicks the link,
+/// their mail client populates a draft addressed to the bot with the
+/// Subject prefilled to `/bind <jwt>`; the dispatcher's `/bind`
+/// handler consumes the token.
+///
+/// Resolution: the bot's mailbox address is read from the per-tenant
+/// `chat_org_installs` row's `install_metadata.bot_email_address`.
+/// Tenants without an active install return 400.
+async fn create_email_start_token(
+    state: &AppState,
+    tenant: &TenantContext,
+    req: &CreateStartTokenRequest,
+) -> Result<Json<CreateStartTokenResponse>, ServerError> {
+    let target_tenant_id =
+        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+
+    // Resolve the bot's mailbox address from the tenant's install row.
+    let installs = state
+        .chat_org_installs
+        .list_active_for_tenant("email", &target_tenant_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("list_active_for_tenant: {e}")))?;
+    let install = installs.into_iter().next().ok_or_else(|| {
+        ServerError::BadRequest(format!(
+            "no active email install for tenant '{target_tenant_id}'; \
+             complete the install flow via POST /api/v1/chat/email/install first"
+        ))
+    })?;
+    let metadata = install.metadata_json();
+    let bot_email_address = metadata
+        .get("bot_email_address")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if bot_email_address.is_empty() {
+        return Err(ServerError::Internal(
+            "email install missing bot_email_address in install_metadata".to_string(),
+        ));
+    }
+
+    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
+    let now = chrono::Utc::now().timestamp();
+    let claims = StartTokenClaims {
+        network: "email".to_string(),
+        tenant_id: target_tenant_id,
+        ah_user_id,
+        scope: CHAT_USER_BIND_SCOPE.to_string(),
+        exp: now + ttl,
+        iat: now,
+        jti: ah_bot_manager::fresh_jti(),
+        bot_channel_id: None,
+        workspace_id: None,
+    };
+    let token = state
+        .start_token_signer
+        .sign(&claims)
+        .map_err(|e| ServerError::Internal(format!("start-token sign failed: {e}")))?;
+
+    // `mailto:<bot>?subject=Bind%20Token%20<jwt>&body=...`
+    let subject_raw = format!("/bind {token}");
+    let subject_param = urlencoding::encode(&subject_raw);
+    let body_param =
+        urlencoding::encode("Send this email to bind your AH account.\n");
+    let deep_link = format!(
+        "mailto:{bot}?subject={subject}&body={body}",
+        bot = bot_email_address,
+        subject = subject_param,
+        body = body_param,
+    );
+    let instructions = vec![
+        format!(
+            "Click the deep link OR send an email to {bot_email_address} with Subject: /bind {token}"
+        ),
+        format!(
+            "If your mail client strips the leading slash, the body line `/bind {token}` also works."
+        ),
+    ];
+
+    Ok(Json(CreateStartTokenResponse {
+        token,
+        deep_link: Some(deep_link),
+        open_chat_url: Some(format!("mailto:{bot_email_address}")),
+        authorize_url: None,
+        callback_state: None,
+        instructions: Some(instructions),
         expires_at: claims.exp,
     }))
 }

@@ -225,6 +225,36 @@ impl RealEmailApiClient {
         Ok(Self::new(cfdkim::dns::from_tokio_resolver(resolver)))
     }
 
+    /// M2: validate IMAP credentials by opening a connection, running
+    /// LOGIN, and logging out cleanly.  Returns `Ok(())` on success;
+    /// the error variant carries an admin-readable diagnostic the
+    /// install handler surfaces in its 400 response body.
+    pub async fn validate_imap_credentials(
+        host: &str,
+        port: u16,
+        username: &str,
+        password: &str,
+    ) -> Result<(), EmailError> {
+        super::imap::validate_imap_credentials(host, port, username, password).await
+    }
+
+    /// M2: validate SMTP credentials by opening a connection,
+    /// authenticating (or skipping auth in plaintext-Mailpit mode),
+    /// running NOOP, and disconnecting cleanly.  Returns `Ok(())` on
+    /// success; the error variant carries an admin-readable diagnostic.
+    ///
+    /// `plaintext = true` enables the no-auth path (Mailpit-style); the
+    /// production install handler always passes `false`.
+    pub async fn validate_smtp_credentials(
+        host: &str,
+        port: u16,
+        username: &str,
+        password: &str,
+        plaintext: bool,
+    ) -> Result<(), EmailError> {
+        super::smtp::validate_smtp_credentials(host, port, username, password, plaintext).await
+    }
+
     fn read_str(install: &OrgInstall, key: &str) -> Result<String, EmailError> {
         install
             .extra

@@ -971,6 +971,20 @@ impl Server {
                 "/chat/slack/slash-commands",
                 post(handlers::chat_webhook::handle_slack_slash_command),
             )
+            // Email-Channel M2: per-tenant mailbox install + revoke.
+            // The install handler validates IMAP LOGIN + SMTP NOOP
+            // before inserting the `chat_org_installs` row with
+            // envelope-encrypted credentials.  The revoke handler is
+            // a thin wrapper over `chat_org_installs.revoke`; the
+            // running `MailboxPollLoop` is M3-supervisor scope.
+            .route(
+                "/chat/email/install",
+                post(handlers::email_oauth::install),
+            )
+            .route(
+                "/chat/email/install/:id",
+                delete(handlers::email_oauth::revoke),
+            )
             // Network-agnostic chat deep-link onboarding (M6, renamed
             // from M2's `/telegram/*` routes).
             .route(

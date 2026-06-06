@@ -50,7 +50,9 @@
 //! production-shaped [`client::RealEmailApiClient`] uses `async-imap`
 //! and is shipped so M3 can swap clients without API churn.
 
+pub mod bounce;
 pub mod client;
+pub mod commands;
 pub mod dkim;
 pub mod events;
 pub mod imap;
@@ -61,10 +63,12 @@ pub mod spf;
 #[cfg(test)]
 mod tests;
 
+pub use bounce::{BounceInfo, BounceKind, parse_bounce, parse_dsn_text};
 pub use client::{
     DkimResult, EMAIL_CHANNEL_TYPE, EmailApiClient, EmailError, EmailInboxStream,
     InboundMessageUid, MailpitHttpEmailApiClient, OutboundEmail, RawEmail, RealEmailApiClient,
 };
+pub use commands::{ParsedCommand, parse_command};
 pub use dkim::{StaticDkimResolver, verify_dkim_with_resolver};
 pub use events::{ParsedEmailEvent, parse_email_event};
 pub use mime::ParsedEmail;

@@ -28,7 +28,7 @@ use std::sync::Arc;
 /// Networks the project-token endpoint accepts.  GitHub is the first
 /// BoundedThread adapter; future entries (GitLab, Linear, JIRA) will
 /// land alongside their adapters.
-const SUPPORTED_NETWORKS: &[&str] = &["github", "gitlab", "linear"];
+const SUPPORTED_NETWORKS: &[&str] = &["github", "gitlab", "linear", "email"];
 
 const MAX_TTL_SECS: i64 = 60 * 60;
 const DEFAULT_TTL_SECS: i64 = 15 * 60;
@@ -154,6 +154,12 @@ pub async fn create_project_token(
         "linear" => vec![
             String::from("@-mention the AH bot in any issue in the team you want to bind."),
             format!("Comment body: /connect {token}"),
+        ],
+        "email" => vec![
+            String::from(
+                "Email the bot from the distribution list you want to bind (e.g. team-eng@acme.com).",
+            ),
+            format!("Subject (or body): /bind-project {token}"),
         ],
         _ => unreachable!("network already validated"),
     };

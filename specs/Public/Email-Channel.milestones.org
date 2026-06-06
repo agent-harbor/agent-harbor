@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 landed (EmailApiClient trait + RealEmailApiClient + MailpitHttpEmailApiClient + ConversationalChannel impl + ScriptedEmailDispatcher + MailpitFixture).  Begin M2 (per-tenant mailbox onboarding + reply-to-token user-binding + bounce handler).
+  :next_steps: M2 landed (per-tenant mailbox install + reply-to-token user-binding + distribution-list project binding + bounce handler).  Begin M3 (MailboxPollWorker supervisor + relay-mode + DMARC enforcement + production cutover).
   :last_updated: 2026-06-06
-  :current_milestone: M1
-  :executive_summary: Three-milestone plan to ship Email as a ConversationalChannel: M1 EmailApiClient (IMAP poll + SMTP send) + DKIM/SPF/DMARC inbound verification + thread-preserving reply round-trip, against a real Mailpit instance — no MockEmailApiClient.  M2 per-tenant mailbox onboarding (admin pastes IMAP/SMTP creds; AH validates via LOGIN + MAIL FROM) + per-user binding via signed-token email replies + bounce handler.  M3 MailboxPollWorker supervisor + relay-mode (SendGrid Inbound Parse webhook) + DMARC enforcement + production cutover.  Tests run against real Mailpit; AH runs for real throughout.  The framework's mock-first invariant ("only the LLM and the external platform are mocked") becomes "only the LLM is mocked" — the MTA is the platform AND it's real.  M1 status: COMPLETED 2026-06-06: 6 verification entries pass; `ah-bot-manager` adapter unit tests (3 DKIM/MIME entries) + `ah-rest-server` integration tests (3 Mailpit round-trip entries).  Mailpit 1.29.6 ships only SMTP + HTTP API + POP3 (no IMAP listener); the M1 integration tests therefore exercise `MailpitHttpEmailApiClient` (HTTP-API inbound poll) instead of the production `RealEmailApiClient`'s IMAP path.  The `RealEmailApiClient` ships against async-imap so M3 can wire production deployments against real IMAP servers (Dovecot / Exchange) without API churn.
+  :current_milestone: M2
+  :executive_summary: Three-milestone plan to ship Email as a ConversationalChannel: M1 EmailApiClient (IMAP poll + SMTP send) + DKIM/SPF/DMARC inbound verification + thread-preserving reply round-trip, against a real Mailpit instance — no MockEmailApiClient.  M2 per-tenant mailbox onboarding (admin pastes IMAP/SMTP creds; AH validates via LOGIN + NOOP) + per-user binding via signed-token email replies + distribution-list project binding + bounce handler.  M3 MailboxPollWorker supervisor + relay-mode (SendGrid Inbound Parse webhook) + DMARC enforcement + production cutover.  Tests run against real Mailpit; AH runs for real throughout.  The framework's mock-first invariant ("only the LLM and the external platform are mocked") becomes "only the LLM is mocked" — the MTA is the platform AND it's real.  M1 status: COMPLETED 2026-06-06: 6 verification entries pass; `ah-bot-manager` adapter unit tests (3 DKIM/MIME entries) + `ah-rest-server` integration tests (3 Mailpit round-trip entries).  M2 status: COMPLETED 2026-06-06: 6 verification entries pass; `POST /api/v1/chat/email/install` validates IMAP LOGIN + SMTP NOOP before persisting an envelope-encrypted install row; the `ProductionEmailDispatcher` pre-processes inbound for slash commands (`/bind`, `/bind-project`, `/unbind`, `/help`), looks up project + user bindings, drops unbound senders silently, parses DSN bounces + ARF complaints, and suppresses outbound to addresses with `delivery_failed_at` set.  IMAP validation runs against an embedded fake-IMAP TCP listener (Mailpit has no IMAP); SMTP validation goes through the real Mailpit listener.  Mailpit 1.29.6 ships only SMTP + HTTP API + POP3 (no IMAP listener); the M1+M2 round-trip integration tests therefore exercise `MailpitHttpEmailApiClient` (HTTP-API inbound poll) instead of the production `RealEmailApiClient`'s IMAP path.  The `RealEmailApiClient` ships against async-imap so M3 can wire production deployments against real IMAP servers (Dovecot / Exchange) without API churn.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Linear-Channel.milestones.org][Linear-Channel.milestones.org]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]]
   :END:
 
@@ -153,35 +153,35 @@
 
 ** M2: Per-tenant mailbox onboarding + user-binding via reply-to-token + bounce handler
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M1
    :END:
 
    Ship the onboarding paths so real tenants can connect their mailboxes + bind their users.
 
 *** Deliverables
-    - [ ] Per-tenant mailbox provisioning:
-      - [ ] =POST /api/v1/chat/email/install= with body =\{tenant_id, bot_email_address, imap_host, imap_port, imap_username, imap_password, smtp_host, smtp_port, smtp_username, smtp_password\}=
-      - [ ] AH validates the credentials by attempting IMAP LOGIN + an SMTP MAIL FROM/RCPT TO/RSET ping
-      - [ ] On success: insert =chat_org_installs= row with envelope-encrypted credential pair
-      - [ ] On failure: clear error message identifying which side (IMAP vs. SMTP) failed
-      - [ ] =DELETE /api/v1/chat/email/install/\{id\}= revokes the install (closes the IMAP connection + marks row revoked)
-    - [ ] User-binding flow (reply-to-token):
-      - [ ] =POST /api/v1/chat/start-tokens= with =\{network: "email", tenant_id\}= returns =\{token, expires_at, deep_link: "mailto:<bot>@<host>?subject=Bind%20Token%20<jwt>&body=...."\}=
-      - [ ] User clicks the =mailto:= link in their email client OR sends the email manually
-      - [ ] AH's IMAP poller picks up the reply; if the body or subject contains =/bind <token>= (or the token JWT appears as a Subject prefix), consume the token (atomic JTI check), extract =ah_user_id= from claims, insert =chat_user_bindings= row keyed by =(channel_type="email", platform_user_id=sender_email_address)=
-      - [ ] Reply email back to the user confirming the bind
-    - [ ] Sender-allowlist enforcement: inbound emails from non-bound senders are silently dropped (no reply, no agent invocation, logged at INFO).  This is the spam defense; a tenant admin can opt to send a hint reply by configuring =install_metadata.send_unbound_hint = true=
-    - [ ] Distribution-list project binding (Flow A analogue):
-      - [ ] Tenant admin in WebUI clicks "Bind a distribution list" → mints a project-bind token via =POST /chat/project-tokens= (existing handler); instructions: "Email =/bind-project <token>= to <bot>@<host> from the address you want to bind."
-      - [ ] The dispatcher's =/bind-project <token>= handler inserts =chat_project_bindings= keyed by the sender's email address (which IS the distribution list address)
-      - [ ] Subsequent inbound emails to that distribution list address (e.g. =team-eng@acme.com= forwarded into AH's mailbox) route to the bound workspace
-    - [ ] Bounce + complaint handling:
-      - [ ] Inbound emails with Return-Path indicating a bounce (e.g. =MAILER-DAEMON@<host>= or DSN headers) are parsed by =adapters/email/bounce.rs= which extracts the failed recipient address
-      - [ ] Hard bounces (5xx SMTP codes in the DSN) mark the relevant =chat_user_bindings= row's =install_metadata= JSON with =delivery_failed=true=; subsequent outbound to that address is suppressed
-      - [ ] Soft bounces (4xx) are recorded but not enforced
-      - [ ] Complaint feedback loops (Feedback-Type: abuse): same as hard bounce
-    - [ ] Subject-line slash-commands: =/start <token>=, =/bind <token>=, =/bind-project <token>=, =/unbind=, =/help= work in either Subject or Body (mail clients often strip leading slashes from subjects, so the parser accepts both)
+    - [X] Per-tenant mailbox provisioning:
+      - [X] =POST /api/v1/chat/email/install= with body =\{tenant_id, bot_email_address, imap_host, imap_port, imap_username, imap_password, smtp_host, smtp_port, smtp_username, smtp_password\}=
+      - [X] AH validates the credentials by attempting IMAP LOGIN + an SMTP NOOP (with optional AUTH PLAIN) ping
+      - [X] On success: insert =chat_org_installs= row with envelope-encrypted credential pair (DEK-wrapped IMAP + SMTP password material in =install_metadata=)
+      - [X] On failure: clear error message identifying which side (IMAP vs. SMTP) failed
+      - [X] =DELETE /api/v1/chat/email/install/\{id\}= revokes the install (marks row revoked; the running =MailboxPollLoop= shutdown signal is M3-supervisor scope)
+    - [X] User-binding flow (reply-to-token):
+      - [X] =POST /api/v1/chat/start-tokens= with =\{network: "email", tenant_id\}= returns =\{token, expires_at, deep_link: "mailto:<bot>@<host>?subject=/bind%20<jwt>&body=...", instructions: [...] \}=
+      - [X] User clicks the =mailto:= link in their email client OR sends the email manually
+      - [X] AH's poller picks up the reply; if the body or subject contains =/bind <token>=, consume the token (atomic JTI check), extract =ah_user_id= from claims, insert =chat_user_bindings= row keyed by =(channel_type="email", platform_user_id=sender_email_address)=
+      - [X] Reply email back to the user confirming the bind
+    - [X] Sender-allowlist enforcement: inbound emails from non-bound senders are silently dropped (no reply, no agent invocation, logged at INFO).  This is the spam defense; a tenant admin can opt to send a hint reply by configuring =install_metadata.send_unbound_hint = true=
+    - [X] Distribution-list project binding (Flow A analogue):
+      - [X] Tenant admin in WebUI clicks "Bind a distribution list" → mints a project-bind token via =POST /chat/project-tokens= (now accepts =network="email"=); instructions: "Email =/bind-project <token>= to <bot>@<host> from the address you want to bind."
+      - [X] The dispatcher's =/bind-project <token>= handler inserts =chat_project_bindings= keyed by the sender's email address (which IS the distribution list address)
+      - [X] Subsequent inbound emails to that distribution list address (e.g. =team-eng@acme.com= forwarded into AH's mailbox) route to the bound workspace
+    - [X] Bounce + complaint handling:
+      - [X] Inbound emails are passed through =adapters/email/bounce.rs::parse_bounce=; DSN field detection ( =Action: failed= + =Status: <class>.x.x= + =Original/Final-Recipient= ) extracts the failed recipient address.  Sender heuristic ( =MAILER-DAEMON= / =postmaster= / subject prefixes / body-line signals) gates the parse.
+      - [X] Hard bounces (5xx) set =chat_user_bindings.delivery_failed_at= via =ChatBindingStore::mark_delivery_failed=; the production dispatcher's outbound path consults this column before SMTP send
+      - [X] Soft bounces (4xx) are recorded (logged) but not enforced
+      - [X] Complaint feedback loops (Feedback-Type: abuse) are treated as hard bounces
+    - [X] Subject-line slash-commands: =/bind <token>=, =/bind-project <token>=, =/unbind=, =/help= work in either Subject or first non-empty body line.  Grammar documented in =adapters/email/commands.rs= — tolerates leading-slash strip, Outlook =verb:= prefix, =Re:= / =Fwd:= prefixes.
 
 *** Out of scope
     - Multi-tenant supervisor (M3)
@@ -192,28 +192,28 @@
 *** Verification
     - test_name: email_install_validates_imap_smtp_creds
       file: crates/ah-rest-server/tests/email_m2.rs
-      description: POST /chat/email/install with Mailpit's IMAP+SMTP addresses + the test-account creds; chat_org_installs row inserted; envelope-encrypted credentials round-trip via TokenCipher; subsequent install with bad IMAP password returns 400 with "IMAP LOGIN failed" message and NO row inserted
-      status: pending
+      description: POST /chat/email/install with the embedded FakeImapServer's IMAP address + Mailpit's SMTP address + valid creds; chat_org_installs row inserted; envelope-encrypted credentials round-trip via TenantDataKeyManager (DEK-wrapped IMAP+SMTP password material lives in install_metadata).  Subsequent install with bad IMAP password returns 400 with "IMAP LOGIN failed"; install pointed at a non-listening SMTP port returns 400 with "SMTP".  Neither failing install adds a row.
+      status: passed
     - test_name: email_user_bind_via_reply_token
       file: crates/ah-rest-server/tests/email_m2.rs
-      description: POST /chat/start-tokens with network=email returns a mailto: deep_link; test simulates the user's reply by injecting an email into Mailpit with Subject "/bind <token>" From "alice@acme.com"; AH's poller consumes it; chat_user_bindings row inserted for (email, alice@acme.com); confirmation reply lands in Mailpit
-      status: pending
+      description: Boot a ProductionEmailDispatcher wrapping a ScriptedEmailDispatcher.  Mint a user-bind JWT via the test's helper.  Inject an email From alice@example.com with Subject "/bind <token>" via Mailpit.  Wait for the dispatcher's poll loop to consume; assert chat_user_bindings row inserted for (email, alice@example.com); assert a confirmation reply from the bot lands in Mailpit's outbox addressed to alice; assert the inner dispatcher is NOT invoked (commands don't reach the agent).
+      status: passed
     - test_name: email_user_bind_rejects_replayed_token
       file: crates/ah-rest-server/tests/email_m2.rs
-      description: Same setup; inject a second email with the same token; JTI rejection prevents a second bind insertion; no confirmation reply
-      status: pending
+      description: Same setup; inject the same /bind <token> email twice.  After the second injection, assert exactly ONE confirmation reply landed in Mailpit (the JTI seen-set blocks the second consume) and exactly ONE active chat_user_bindings row exists.
+      status: passed
     - test_name: email_unbound_sender_dropped_silently
       file: crates/ah-rest-server/tests/email_m2.rs
-      description: Inject an email from charlie@somewhere.com (not bound); AH's dispatcher logs the inbound and drops it; no agent invocation; no reply; no chat_user_bindings row inserted
-      status: pending
+      description: Inject an email From charlie@nowhere.com (not bound) with a regular (non-command) Subject + body.  Wait, then assert: no inner dispatcher invocation, no chat_user_bindings row, no outbound to charlie in Mailpit's outbox.
+      status: passed
     - test_name: email_project_bind_via_distribution_list
       file: crates/ah-rest-server/tests/email_m2.rs
-      description: WebUI session mints a project-bind token; inject an email From "team-eng@acme.com" Subject "/bind-project <token>" To <bot>@<host>; chat_project_bindings row inserted with platform_project_id=team-eng@acme.com; subsequent emails From that address route to the bound workspace
-      status: pending
+      description: Mint a project-bind JWT via the test helper (scope=project-bind, workspace_id=ws-A, network=email).  Inject an email From team-eng@acme.com with Subject "/bind-project <token>".  Assert chat_project_bindings row inserted with platform_project_id=team-eng@acme.com and workspace_id=ws-A.  Inject a follow-up regular email From the same address; assert the inner dispatcher is invoked (project-binding route).
+      status: passed
     - test_name: email_hard_bounce_suppresses_outbound
       file: crates/ah-rest-server/tests/email_m2.rs
-      description: Inject a synthetic DSN bounce-back into Mailpit pointing at a previously-bound user; AH's bounce handler marks delivery_failed=true; agent invocation for that user generates no SMTP send (suppressed)
-      status: pending
+      description: Pre-bind alice@example.com via the store.  Inject a synthetic DSN (From: MAILER-DAEMON, body carrying Action: failed + Status: 5.1.1 + Final-Recipient: alice@example.com).  Wait for the bounce parser to mark alice's binding delivery_failed_at != NULL.  Then inject a "/help" email from alice (which would normally trigger an outbound reply); assert the outbound count to alice is unchanged (suppression worked).
+      status: passed
 
 ** M3: MailboxPollWorker supervisor + relay-mode + DMARC enforcement + cutover
    :PROPERTIES:

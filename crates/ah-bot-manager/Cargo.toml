@@ -106,13 +106,21 @@ lettre = { workspace = true }
 # fetch returns.
 mail-parser = { workspace = true }
 
-# Email-Channel M1: async IMAP client.  Reserved for M3's
-# MailboxPollWorker supervisor (which will bridge tokio TCP streams
-# via `tokio-util::compat` + add TLS); M1 integration tests exercise
-# the Mailpit HTTP-API client instead (Mailpit 1.29.6 has no IMAP
-# listener).  Keeping the dep in M1 guarantees Cargo.lock convergence
-# between M1 and M3.
+# Email-Channel M1+M2: async IMAP client.  M2 wires the credentials-
+# validation path against `async-imap` over a tokio TcpStream bridged
+# via `tokio-util::compat`; M3's `MailboxPollWorker` supervisor adds
+# the IDLE wait-loop + TLS wrapper for production deployments.  M1
+# integration tests + the M2 round-trip tests still exercise the
+# Mailpit HTTP-API client (Mailpit 1.29.6 has no IMAP listener); the
+# M2 credentials-validation test uses an embedded fake-IMAP TCP
+# listener so we can verify LOGIN handshakes without needing a real
+# IMAP server in the test fixture.
 async-imap = { workspace = true }
+
+# Email-Channel M2: tokio<->futures compat shim so `tokio::net::TcpStream`
+# can be passed to `async-imap::Client`, which requires
+# `futures::AsyncRead + futures::AsyncWrite + Unpin`.
+tokio-util = { version = "0.7", features = ["compat"] }
 
 # Email-Channel M1: DKIM signature verification.  Accepts a custom
 # resolver via the `cfdkim::DnsLookup` trait — tests provide a stub

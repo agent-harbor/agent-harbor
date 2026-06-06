@@ -87,10 +87,12 @@ pub use telegram_api::{
 };
 
 pub use adapters::email::{
+    BounceInfo as EmailBounceInfo, BounceKind as EmailBounceKind,
     DkimResult as EmailDkimResult, EMAIL_CHANNEL_TYPE, EmailApiClient, EmailError,
     EmailInboxStream, InboundMessageUid, MailpitHttpEmailApiClient, OutboundEmail,
-    ParsedEmail as ParsedEmailMessage, ParsedEmailEvent, RawEmail, RealEmailApiClient,
-    SpfRecord, SpfResult, StaticDkimResolver,
+    ParsedCommand as EmailParsedCommand, ParsedEmail as ParsedEmailMessage, ParsedEmailEvent,
+    RawEmail, RealEmailApiClient, SpfRecord, SpfResult, StaticDkimResolver,
+    parse_bounce as parse_email_bounce, parse_command as parse_email_command,
 };
 pub use adapters::github::{
     DEFAULT_PER_INSTALL_CONCURRENCY, GITHUB_CHANNEL_TYPE, GITHUB_DELIVERY_HEADER,
