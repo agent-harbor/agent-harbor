@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 + M2 + M3 shipped.  M3 added: per-installation concurrency limiter (configurable cap, default 10) + secondary rate-limit pause-and-resume (403 + X-RateLimit-Remaining:0 or 429 + Retry-After parsing, in-memory queue, background sweeper) + GHES support (per-install platform_base_url routing) + paginated fetch_thread (GraphQL endCursor with safety cap at 5*budget) + installation.deleted webhook handler (revokes install row + project bindings) + production cutover runbook (docs/operations/github-cutover.md).  4 new integration tests (github_m3.rs), all passing.  The cross-network matrix file (chat_matrix_thread_fetch_github) is deferred — same rationale as Slack M4's chat_matrix_* deferral (the harness doesn't yet exist).
-  :last_updated: 2026-06-05
+  :next_steps: M1 + M2 + M3 shipped, plus the cross-network chat matrix parity (chat_matrix_thread_fetch_github) now lands at crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs.  M3 added: per-installation concurrency limiter (configurable cap, default 10) + secondary rate-limit pause-and-resume (403 + X-RateLimit-Remaining:0 or 429 + Retry-After parsing, in-memory queue, background sweeper) + GHES support (per-install platform_base_url routing) + paginated fetch_thread (GraphQL endCursor with safety cap at 5*budget) + installation.deleted webhook handler (revokes install row + project bindings) + production cutover runbook (docs/operations/github-cutover.md).  4 new integration tests (github_m3.rs), all passing.
+  :last_updated: 2026-06-06
   :current_milestone: M3
-  :executive_summary: Three-milestone plan to ship GitHub Issues + PRs + Discussions as a ConversationalChannel: M1 GitHubApiClient + GitHub App auth + webhook receiver + thread-fetch + outbound-comment [DONE], M2 user binding + repo project binding + repo-rename tracking [DONE], M3 multi-installation supervisor + rate-limit defense + GHES + production cutover [DONE]. Tests mock only the LLM + GitHub's REST/GraphQL APIs; AH runs for real throughout. The github_e2e_real_org_canary verification is a manual operator-driven test plan in docs/operations/github-cutover.md (mirrors the Slack M4 pattern).
+  :executive_summary: Three-milestone plan to ship GitHub Issues + PRs + Discussions as a ConversationalChannel: M1 GitHubApiClient + GitHub App auth + webhook receiver + thread-fetch + outbound-comment [DONE], M2 user binding + repo project binding + repo-rename tracking [DONE], M3 multi-installation supervisor + rate-limit defense + GHES + production cutover [DONE].  Cross-network chat matrix parity (chat_matrix_thread_fetch_github) lands at crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs alongside GitLab and Linear.  Tests mock only the LLM + GitHub's REST/GraphQL APIs; AH runs for real throughout. The github_e2e_real_org_canary verification is a manual operator-driven test plan in docs/operations/github-cutover.md (mirrors the Slack M4 pattern).
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
   :END:
 
@@ -223,23 +223,36 @@
 
 ** GitHub parity in the cross-network matrix
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M2
    :END:
 
-*** Out of scope (deferred to a future milestone)
-
-   The cross-network matrix harness (=tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs=) does not yet ship a BoundedThread variant.  This deferral mirrors the Slack M4 chat_matrix_* deferral: the matrix scaffolding will land once the second BoundedThread adapter (Linear or JIRA) provides a comparison case.  Until then, GitHub-specific BoundedThread coverage lives entirely in =crates/ah-rest-server/tests/github_m1.rs=, =github_m2.rs=, and =github_m3.rs=, which together exercise the full webhook → fetch_thread → dispatch → outbound round-trip against scripted dispatchers + wiremock GitHub.
+   The cross-network chat matrix harness ships at
+   =crates/ah-rest-server/tests/chat_matrix/mod.rs= alongside the
+   =GitHubMatrixAdapter= impl at
+   =crates/ah-rest-server/tests/chat_matrix/adapters/github.rs=.
+   GitHub is the first BoundedThread column in
+   =crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs= (GitLab
+   and Linear join in the same file).  The Flow B project-binding
+   picker matrix-test column is unchecked below — GitHub's Flow B uses
+   the per-network test (=github_project_flow_b_workspace_picker= in
+   =github_m2.rs=) which already proves the picker contract; the
+   cross-network matrix Flow B scenario covers the chat-platform
+   (Telegram + Slack) row-binding picker, which is the deferred
+   surface the matrix harness brief addressed.  The path override
+   (=crates/ah-rest-server/tests/chat_matrix_*.rs= vs the originally
+   anticipated =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs=)
+   is documented in the matrix harness rollup brief.
 
 *** Deliverables
-    - [ ] Add a new matrix file =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_thread_fetch.rs= (BoundedThread parity — currently only GitHub; Linear and JIRA join when they land); same scenario "agent receives full thread on @-mention" runs identically
-    - [ ] Add GitHub as a column in =chat_matrix_flow_b.rs= (Flow B project-binding picker parity with chat-platform Flow B room-binding picker — the abstraction is unified at the picker level)
+    - [X] Add a new matrix file =crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs= (BoundedThread parity — GitHub, GitLab, Linear); same scenario "fetch a 10-comment thread and assert the comment count" runs identically across all three adapters
+    - [ ] Add GitHub as a column in =chat_matrix_flow_b.rs= — covered by the per-network =github_project_flow_b_workspace_picker= test; the cross-network matrix Flow B file currently scopes to Telegram + Slack (chat-platform Flow B)
 
 *** Verification
     - test_name: chat_matrix_thread_fetch_github
-      file: tests/e2e-tests/acp-client-runs-scenario/chat_matrix_thread_fetch.rs
-      description: The BoundedThread scenario runs against GitHub: webhook → fetch_thread → agent sees full thread + latest_message → reply comment-post. When Linear/JIRA land, they join this same scenario file
-      status: pending
+      file: crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs
+      description: The BoundedThread scenario runs against GitHub: a 10-comment thread seeded on MockGitHubApiClient comes back from fetch_issue with comments.len() == 10.  Same assertion shape across GitLab and Linear in the same file.
+      status: passed
 
 * Production Cutover Runbook (high level — full detail in =docs/operations/github-cutover.md= when M3 lands)
 

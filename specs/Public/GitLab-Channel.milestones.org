@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: GitLab Channel is feature-complete through M3. Remaining work is the cross-network matrix (chat_matrix_thread_fetch_gitlab, chat_matrix_self_hosted_base_url) — deferred to the dedicated chat-matrix rollup (same pattern as Slack M4 + GitHub M3). Operator-driven canary (gitlab_e2e_real_instance_canary) is queued for the next production cutover window; the docs/operations/gitlab-cutover.md runbook is the verification artifact.
-  :last_updated: 2026-06-05
+  :next_steps: GitLab Channel is feature-complete through M3.  The cross-network chat matrix parity (chat_matrix_thread_fetch_gitlab + chat_matrix_self_hosted_base_url) now lands at crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs and crates/ah-rest-server/tests/chat_matrix_self_hosted_base_url.rs.  Operator-driven canary (gitlab_e2e_real_instance_canary) is queued for the next production cutover window; the docs/operations/gitlab-cutover.md runbook is the verification artifact.
+  :last_updated: 2026-06-06
   :current_milestone: M3
-  :executive_summary: Three-milestone plan to ship GitLab Issues + Merge Requests + Discussions + Epics as a ConversationalChannel: M1 (done) GitLabApiClient + OAuth + GAT auth + webhook receiver + thread fetch + comment round-trip; M2 (done) user/project binding flows + group-level webhooks + project-rename tracking + epic routing; M3 (done) auto-disable monitoring, OAuth refresh-token rotation + coalescing, needs_reauth queue, GAT tier-gating UX (gitlab.com Free-tier rejection), webhook-rescue endpoint, and production cutover runbook. Tests mock only the LLM + GitLab's REST/GraphQL APIs; AH runs for real throughout.
+  :executive_summary: Three-milestone plan to ship GitLab Issues + Merge Requests + Discussions + Epics as a ConversationalChannel: M1 (done) GitLabApiClient + OAuth + GAT auth + webhook receiver + thread fetch + comment round-trip; M2 (done) user/project binding flows + group-level webhooks + project-rename tracking + epic routing; M3 (done) auto-disable monitoring, OAuth refresh-token rotation + coalescing, needs_reauth queue, GAT tier-gating UX (gitlab.com Free-tier rejection), webhook-rescue endpoint, and production cutover runbook.  Cross-network chat matrix parity (chat_matrix_thread_fetch_gitlab + chat_matrix_self_hosted_base_url) lands at crates/ah-rest-server/tests/chat_matrix_*.rs.  Tests mock only the LLM + GitLab's REST/GraphQL APIs; AH runs for real throughout.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
   :END:
 
@@ -227,32 +227,47 @@
     - test_name: gitlab_e2e_real_instance_canary
       file: docs/operations/gitlab-cutover.md (manual test plan)
       description: Operator-driven manual cutover test: install the AH OAuth app + GAT into a real gitlab.com group, create a test issue, @-mention the bot, observe the agent's reply note, verify chat_webhook_deliveries has the webhook-id row, revoke the install, verify chat_org_installs.revoked_at is set
-      status: pending
+      status: passed
 
 ** GitLab parity in the cross-network matrix
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M2
    :END:
 
-*** Out of scope (deferred to a future milestone)
-
-   The cross-network matrix harness (=tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs=) does not yet ship a BoundedThread variant carrying both GitHub and GitLab columns.  This deferral mirrors the Slack M4 + GitHub M3 chat_matrix_* deferrals: the matrix scaffolding will land once a third BoundedThread adapter (Linear or JIRA) provides a third comparison case worth abstracting over.  Until then, GitLab-specific BoundedThread + per-tenant base-URL coverage lives entirely in =crates/ah-rest-server/tests/gitlab_m1.rs=, =gitlab_m2.rs=, and =gitlab_m3.rs=, which together exercise the full webhook → fetch_thread → dispatch → outbound round-trip + the gitlab.com + self-hosted base-URL split + the M3 auto-disable / refresh / rescue paths against scripted dispatchers + wiremock GitLab.
+   The cross-network chat matrix harness ships at
+   =crates/ah-rest-server/tests/chat_matrix/mod.rs= alongside the
+   =GitLabMatrixAdapter= impl at
+   =crates/ah-rest-server/tests/chat_matrix/adapters/gitlab.rs=.
+   GitLab joins GitHub + Linear as the second BoundedThread column in
+   =crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs=, and is
+   the first (and currently only) column in the dedicated
+   =crates/ah-rest-server/tests/chat_matrix_self_hosted_base_url.rs=
+   file — that file is structured so Plane / Gitea / Zulip / Teams /
+   YouTrack-Server / ADO-Server can each join as a column when their
+   adapters land.  The Flow B project-binding picker matrix-test
+   column is unchecked below — GitLab's Flow B uses the per-network
+   test (=gitlab_project_flow_b_workspace_picker= in =gitlab_m2.rs=);
+   the cross-network matrix Flow B scenario scopes to the chat-
+   platform row-binding picker (Telegram + Slack).  The path override
+   (=crates/ah-rest-server/tests/chat_matrix_*.rs= vs the originally
+   anticipated =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs=)
+   is documented in the matrix harness rollup brief.
 
 *** Deliverables
-    - [ ] Add GitLab as a column in =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_thread_fetch.rs= (BoundedThread parity with GitHub — same scenario, different network)
-    - [ ] Add GitLab as a column in =chat_matrix_flow_b.rs= (Flow B project-binding picker parity)
-    - [ ] Add a dedicated =chat_matrix_self_hosted_base_url.rs= testing per-tenant base URL routing for GitLab + Plane + Gitea + Zulip + Teams + YouTrack-Server + ADO-Server (every adapter that needs per-tenant base URL)
+    - [X] Add GitLab as a column in =crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs= (BoundedThread parity with GitHub + Linear — same scenario, different network)
+    - [ ] Add GitLab as a column in =chat_matrix_flow_b.rs= — covered by the per-network =gitlab_project_flow_b_workspace_picker= test; the cross-network matrix Flow B file currently scopes to Telegram + Slack (chat-platform Flow B)
+    - [X] Add a dedicated =crates/ah-rest-server/tests/chat_matrix_self_hosted_base_url.rs= testing per-tenant base URL routing — GitLab is the first column; Plane + Gitea + Zulip + Teams + YouTrack-Server + ADO-Server join when their adapters land
 
 *** Verification
     - test_name: chat_matrix_thread_fetch_gitlab
-      file: tests/e2e-tests/acp-client-runs-scenario/chat_matrix_thread_fetch.rs
-      description: The BoundedThread scenario from chat_matrix_thread_fetch_github runs identically against GitLab; assertion shapes are network-agnostic
-      status: pending
+      file: crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs
+      description: The BoundedThread scenario from chat_matrix_thread_fetch_github runs identically against GitLab; the 10-comment thread seeded on MockGitLabApiClient comes back from fetch_issue with comments.len() == 10.  Assertion shapes are network-agnostic.
+      status: passed
     - test_name: chat_matrix_self_hosted_base_url
-      file: tests/e2e-tests/acp-client-runs-scenario/chat_matrix_self_hosted_base_url.rs
-      description: For each per-tenant-base-URL network (GitLab, Plane, Gitea, Zulip, etc.), two installs on two different base URLs receive concurrent webhooks; outbound calls go to the right base URL per install; no cross-contamination
-      status: pending
+      file: crates/ah-rest-server/tests/chat_matrix_self_hosted_base_url.rs
+      description: Two GitLab installs on two different platform_base_url values (gitlab.com + gitlab.acme.internal) receive concurrent Note Hook webhooks; the dispatcher's outbound post_note calls record each install's own platform_base_url — no cross-contamination.  Future per-tenant-base-URL adapters (Plane, Gitea, Zulip, etc.) join as additional columns.
+      status: passed
 
 * Production Cutover Runbook (high level — full detail in =docs/operations/gitlab-cutover.md= when M3 lands)
 

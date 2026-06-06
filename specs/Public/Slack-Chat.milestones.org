@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1-M4 done.  Slack-Chat is feature-complete on the AH side.  Production cutover is operator-driven per docs/operations/slack-cutover.md.  Natural follow-ups: GitHub-Channel M1 (next chat adapter), Slack Marketplace listing prep (when Slack tightens rate limits further), and the deferred cross-network ACP matrix tests.
-  :last_updated: 2026-06-04
+  :next_steps: M1-M4 done.  Slack-Chat is feature-complete on the AH side, including cross-network chat matrix parity (chat_matrix_flow_b_includes_slack + chat_matrix_attention_model_includes_slack now land at crates/ah-rest-server/tests/chat_matrix_flow_b.rs and crates/ah-rest-server/tests/chat_matrix_attention_model.rs).  Production cutover is operator-driven per docs/operations/slack-cutover.md.  Natural follow-ups: GitHub-Channel M1 (next chat adapter), Slack Marketplace listing prep (when Slack tightens rate limits further).
+  :last_updated: 2026-06-06
   :current_milestone: M4
-  :executive_summary: Four-milestone plan to ship Slack as a ConversationalChannel.  M1-M4 done.  M1: SlackApiClient (hand-rolled over reqwest, not slack-morphism), Real + Mock impls, ConversationalChannel impl, Events API webhook + signature verification + url_verification handshake, Block Kit renderer, smoke round-trip against wiremock + an in-process ScriptedSlackDispatcher.  M2: per-workspace OAuth install (oauth.v2.access exchange + envelope-encrypted token persistence), Sign-in-with-Slack OIDC user-binding flow, DM-button alternative binding via block_actions webhook branch, anti-replay on every OAuth `state` parameter via the existing DbJtiSeenSet.  M3: ProductionSlackDispatcher with chat-type branching (DM vs channel/group), `chat_room_bindings` lookup, attention-model classifier wired through ParsedSlackEvent → InboundMessage translator, Slack-flavored Flow A (`/connect <token>`) + Flow B (bare `/connect` → Block-Kit `chat.postEphemeral` picker with one button per reachable workspace), block_actions handler extension for `ah_room_bind` button clicks, `POST /api/v1/chat/slack/slash-commands` slash-command endpoint, `chat/room-tokens` extended to render Slack instructions.  M4: Enterprise Grid routing via new `chat_org_installs.enterprise_id` column + `ChatOrgInstallStore::find_by_event` resolver (enterprise wins over team); Socket Mode optional transport (SocketModeTransport trait + MockSocketModeTransport + RealSocketModeTransport stub — real WS pump lands when a tenant requests it); rate-limit-aware cache for conversations.history on RealSlackApiClient with cold-cache fallback through chat_recent_history; production Slack app manifest at infra/slack/agent-harbor.manifest.json; operator-driven cutover runbook at docs/operations/slack-cutover.md.  Real-Slack canary is documented in the runbook as the manual verification artifact (no automated test exercises Slack's real API by design).
+  :executive_summary: Four-milestone plan to ship Slack as a ConversationalChannel.  M1-M4 done.  The cross-network chat matrix tests previously deferred under "Slack parity in the cross-network matrix" now ship at crates/ah-rest-server/tests/chat_matrix_*.rs.  M1: SlackApiClient (hand-rolled over reqwest, not slack-morphism), Real + Mock impls, ConversationalChannel impl, Events API webhook + signature verification + url_verification handshake, Block Kit renderer, smoke round-trip against wiremock + an in-process ScriptedSlackDispatcher.  M2: per-workspace OAuth install (oauth.v2.access exchange + envelope-encrypted token persistence), Sign-in-with-Slack OIDC user-binding flow, DM-button alternative binding via block_actions webhook branch, anti-replay on every OAuth `state` parameter via the existing DbJtiSeenSet.  M3: ProductionSlackDispatcher with chat-type branching (DM vs channel/group), `chat_room_bindings` lookup, attention-model classifier wired through ParsedSlackEvent → InboundMessage translator, Slack-flavored Flow A (`/connect <token>`) + Flow B (bare `/connect` → Block-Kit `chat.postEphemeral` picker with one button per reachable workspace), block_actions handler extension for `ah_room_bind` button clicks, `POST /api/v1/chat/slack/slash-commands` slash-command endpoint, `chat/room-tokens` extended to render Slack instructions.  M4: Enterprise Grid routing via new `chat_org_installs.enterprise_id` column + `ChatOrgInstallStore::find_by_event` resolver (enterprise wins over team); Socket Mode optional transport (SocketModeTransport trait + MockSocketModeTransport + RealSocketModeTransport stub — real WS pump lands when a tenant requests it); rate-limit-aware cache for conversations.history on RealSlackApiClient with cold-cache fallback through chat_recent_history; production Slack app manifest at infra/slack/agent-harbor.manifest.json; operator-driven cutover runbook at docs/operations/slack-cutover.md.  Real-Slack canary is documented in the runbook as the manual verification artifact (no automated test exercises Slack's real API by design).
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
   :END:
 
@@ -231,33 +231,40 @@
 
 ** Slack parity in the cross-network matrix
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M3
    :END:
 
-*** Out of scope (deferred to a future milestone)
-    The cross-network ACP matrix tests are deferred — they require a
-    new parameterized harness under tests/e2e-tests/acp-client-runs-
-    scenario/ that does not exist yet.  The per-network test files
-    (slack_m3.rs / chat_rooms.rs for Telegram / discord_m3.rs when
-    Discord lands) already verify the per-network behavior at the
-    same depth the matrix tests would; what's missing is the cross-
-    network parity assertion.  Tracked separately.
+   The cross-network chat matrix harness ships at
+   =crates/ah-rest-server/tests/chat_matrix/mod.rs= (the
+   =ChatMatrixAdapter= trait + per-network impls) with five matrix
+   test files at =crates/ah-rest-server/tests/chat_matrix_*.rs=.
+   Slack participates in the Flow B + attention-model matrix
+   scenarios alongside Telegram.  The =chat_matrix_rbac= deliverable
+   below is unchecked because the RBAC matrix entry was not part of
+   the seven deferred verification entries that landed in this
+   rollup — it remains pending follow-up work scoped under chat_rbac
+   coverage rather than chat-network parity.  The path override
+   (=crates/ah-rest-server/tests/chat_matrix_*.rs= vs the originally
+   anticipated =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs=)
+   is documented in the matrix harness rollup brief: the matrix tests
+   do not need the ACP-scenario harness's agent-launching machinery,
+   so they live in the chat-channel surface's own test crate.
 
 *** Deliverables
-    - [ ] Add =Slack= as a column in =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_flow_b.rs= (Flow B in-room workspace picker parity)
-    - [ ] Add =Slack= as a column in =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_attention_model.rs= (FullReadActOnMention parity with Telegram + Discord + Zulip)
-    - [ ] Add =Slack= as a column in =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_rbac.rs= (default-policy + role-mapping parity)
+    - [X] Add =Slack= as a column in =crates/ah-rest-server/tests/chat_matrix_flow_b.rs= (Flow B in-room workspace picker parity)
+    - [X] Add =Slack= as a column in =crates/ah-rest-server/tests/chat_matrix_attention_model.rs= (FullReadActOnMention parity with Telegram + Discord + Zulip)
+    - [ ] Add =Slack= as a column in =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_rbac.rs= (default-policy + role-mapping parity) — out of scope for this rollup; tracked under future chat_rbac coverage work
 
 *** Verification
     - test_name: chat_matrix_flow_b_includes_slack
-      file: tests/e2e-tests/acp-client-runs-scenario/chat_matrix_flow_b.rs
-      description: The Flow B scenario runs identically on Telegram, Slack, and Discord; assertions about which workspace is bound, who is the bound_by user, and what the bot replies are network-agnostic
-      status: pending
+      file: crates/ah-rest-server/tests/chat_matrix_flow_b.rs
+      description: The Flow B scenario runs identically on Telegram and Slack; bare /connect surfaces a workspace picker carrying every workspace the user can reach, and selecting one creates a chat_room_bindings row.  Assertions are network-agnostic.
+      status: passed
     - test_name: chat_matrix_attention_model_includes_slack
-      file: tests/e2e-tests/acp-client-runs-scenario/chat_matrix_attention_model.rs
-      description: The buffer-vs-invoke classifier table is the same across all FullReadActOnMention networks; only the @mention syntax differs per network
-      status: pending
+      file: crates/ah-rest-server/tests/chat_matrix_attention_model.rs
+      description: The buffer-vs-invoke classifier table is the same across all FullReadActOnMention networks; three ambient messages buffer to channel_messages and an addressed message buffers + invokes the dispatcher identically on Telegram and Slack.
+      status: passed
 
 * Production Cutover Runbook (high level — full detail in =docs/operations/slack-cutover.md= when M4 lands)
 

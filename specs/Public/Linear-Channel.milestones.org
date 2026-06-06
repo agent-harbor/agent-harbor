@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Linear-Channel is feature-complete through M3. The entire conversational-channel initiative now ships with Telegram + Slack + GitHub + GitLab + Linear adapters. Remaining work is the cross-network matrix (chat_matrix_thread_fetch_linear, chat_matrix_event_driven_mentions) — deferred to the dedicated chat-matrix rollup (same pattern as Slack M4 + GitHub M3 + GitLab M3). Operator-driven canary (linear_e2e_real_workspace_canary) is queued for the next production cutover window; the docs/operations/linear-cutover.md runbook is the verification artifact.
-  :last_updated: 2026-06-05
+  :next_steps: Linear-Channel is feature-complete through M3, including the cross-network chat matrix parity entries (chat_matrix_thread_fetch_linear + chat_matrix_event_driven_mentions) which now land at crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs and crates/ah-rest-server/tests/chat_matrix_event_driven_mentions.rs.  The entire conversational-channel initiative now ships with Telegram + Slack + GitHub + GitLab + Linear adapters AND the cross-network parity matrix.  Operator-driven canary (linear_e2e_real_workspace_canary) is queued for the next production cutover window; the docs/operations/linear-cutover.md runbook is the verification artifact.
+  :last_updated: 2026-06-06
   :current_milestone: M3
-  :executive_summary: Three-milestone plan to ship Linear as a ConversationalChannel: M1 (COMPLETED 2026-06-05) LinearApiClient (GraphQL) + agent-session OAuth + AppUserNotification webhook receiver + thought acknowledgement (10s SLA) + thread fetch with parent-tree preservation + comment round-trip; M2 (COMPLETED 2026-06-05) OAuth install with actor=app validation + Sign-in-with-Linear user-bind + team-bind Flow A/B + cycle/project awareness in fetch_thread metadata + auto webhook subscription on install; M3 (COMPLETED 2026-06-05) complexity-budget tracker + 95% throttle queue + 80%/60% alert hysteresis + OAuth refresh coalescing + idempotent webhook-retry contract + production cutover runbook. Tests mock only the LLM + Linear's GraphQL API; AH runs for real throughout. Linear is the third issue-tracker adapter and the first to exercise `MentionResolution::EventDriven` + the `acknowledge_invocation()` lifecycle hook. With Linear M3 landed, the full conversational-channel initiative is complete: Telegram + Slack + GitHub + GitLab + Linear all ship as production-ready adapters under the unified ConversationalChannel trait.
+  :executive_summary: Three-milestone plan to ship Linear as a ConversationalChannel: M1 (COMPLETED 2026-06-05) LinearApiClient (GraphQL) + agent-session OAuth + AppUserNotification webhook receiver + thought acknowledgement (10s SLA) + thread fetch with parent-tree preservation + comment round-trip; M2 (COMPLETED 2026-06-05) OAuth install with actor=app validation + Sign-in-with-Linear user-bind + team-bind Flow A/B + cycle/project awareness in fetch_thread metadata + auto webhook subscription on install; M3 (COMPLETED 2026-06-05) complexity-budget tracker + 95% throttle queue + 80%/60% alert hysteresis + OAuth refresh coalescing + idempotent webhook-retry contract + production cutover runbook.  Cross-network chat matrix parity (chat_matrix_thread_fetch_linear + chat_matrix_event_driven_mentions) lands at crates/ah-rest-server/tests/chat_matrix_*.rs.  Tests mock only the LLM + Linear's GraphQL API; AH runs for real throughout. Linear is the third issue-tracker adapter and the first to exercise `MentionResolution::EventDriven` + the `acknowledge_invocation()` lifecycle hook. With Linear M3 + the matrix rollup landed, the full conversational-channel initiative is complete: Telegram + Slack + GitHub + GitLab + Linear all ship as production-ready adapters under the unified ConversationalChannel trait, and the cross-network parity assertions ride atop them.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:GitLab-Channel.milestones.org][GitLab-Channel.milestones.org]]
   :END:
 
@@ -215,28 +215,41 @@
 
 ** Linear parity in the cross-network matrix
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M2
    :END:
 
-*** Out of scope (deferred to a future milestone)
-
-   The cross-network matrix harness (=tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs=) does not yet ship a BoundedThread variant carrying GitHub + GitLab + Linear columns, nor a dedicated =chat_matrix_event_driven_mentions.rs= harness.  This deferral mirrors the Slack M4 + GitHub M3 + GitLab M3 chat_matrix_* deferrals: the matrix scaffolding will land once a fourth BoundedThread adapter (e.g. JIRA) or a second EventDriven adapter (e.g. MS Teams channel-default-privacy mode) provides a meaningful comparison case worth abstracting over.  Until then, Linear-specific BoundedThread + EventDriven mention coverage lives entirely in =crates/ah-rest-server/tests/linear_m1.rs=, =linear_m2.rs=, and =linear_m3.rs=, which together exercise the full webhook → fetch_thread → dispatch → outbound round-trip + the cycle/project metadata enrichment + the M3 complexity-budget tracker / throttle / refresh / idempotent-retry paths against scripted dispatchers + wiremock Linear.
+   The cross-network chat matrix harness ships at
+   =crates/ah-rest-server/tests/chat_matrix/mod.rs= alongside the
+   =LinearMatrixAdapter= impl at
+   =crates/ah-rest-server/tests/chat_matrix/adapters/linear.rs=.
+   Linear joins GitHub + GitLab as the third BoundedThread column in
+   =crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs=, and is
+   the first (and currently only) column in the dedicated
+   =crates/ah-rest-server/tests/chat_matrix_event_driven_mentions.rs=
+   file — that file is structured so MS Teams (channel-default
+   privacy mode) can join as a column when its adapter lands.  Linear
+   has no Flow B (the user-bind is OAuth, not a picker), so the Flow
+   B matrix-file column deliverable below is documented as not
+   applicable.  The path override
+   (=crates/ah-rest-server/tests/chat_matrix_*.rs= vs the originally
+   anticipated =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs=)
+   is documented in the matrix harness rollup brief.
 
 *** Deliverables
-    - [ ] Add Linear as a column in =chat_matrix_thread_fetch.rs= (BoundedThread parity with GitHub + GitLab)
-    - [ ] Add Linear as a column in =chat_matrix_flow_b.rs= (Flow B workspace picker parity)
-    - [ ] Add a dedicated =chat_matrix_event_driven_mentions.rs= testing the EventDriven mention model: Linear is the first column; MS Teams (channel-default privacy mode) joins when its adapter lands
+    - [X] Add Linear as a column in =crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs= (BoundedThread parity with GitHub + GitLab)
+    - [ ] Add Linear as a column in =chat_matrix_flow_b.rs= — not applicable: Linear's user-bind is OAuth, there is no Flow B picker.  The matrix Flow B scenario scopes to Telegram + Slack (the chat-platform row-binding picker)
+    - [X] Add a dedicated =crates/ah-rest-server/tests/chat_matrix_event_driven_mentions.rs= testing the EventDriven mention model: Linear is the first column; MS Teams (channel-default privacy mode) joins when its adapter lands
 
 *** Verification
     - test_name: chat_matrix_thread_fetch_linear
-      file: tests/e2e-tests/acp-client-runs-scenario/chat_matrix_thread_fetch.rs
-      description: The BoundedThread scenario runs identically against Linear; assertions are network-agnostic
-      status: pending
+      file: crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs
+      description: The BoundedThread scenario runs identically against Linear; a 10-comment thread seeded on MockLinearApiClient comes back from fetch_issue with comments.len() == 10.  Assertions are network-agnostic.
+      status: passed
     - test_name: chat_matrix_event_driven_mentions
-      file: tests/e2e-tests/acp-client-runs-scenario/chat_matrix_event_driven_mentions.rs
-      description: For EventDriven adapters (Linear; MS Teams when shipped), a webhook delivery where the body contains no @-mention but the platform delivers it as an "addressed" event still triggers invocation; the classifier short-circuits to Invoke based on the channel's mention_resolution declaration
-      status: pending
+      file: crates/ah-rest-server/tests/chat_matrix_event_driven_mentions.rs
+      description: For EventDriven adapters (Linear; MS Teams when shipped), a webhook delivery whose body contains no @-mention still triggers invocation.  The matrix file pushes an AppUserNotification whose comment body explicitly carries no @-handle and asserts the scripted Linear dispatcher's seen() count grows to 1 — proving the dispatcher invoked without a body-string scan.  MS Teams joins as a column when its adapter lands.
+      status: passed
 
 * Production Cutover Runbook (high level — full detail in =docs/operations/linear-cutover.md= when M3 lands)
 
