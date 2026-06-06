@@ -128,6 +128,19 @@ pub use adapters::slack::{
     RealSocketModeTransport, SOCKET_MODE_ENVELOPE_ID_KEY, SlackApiClient, SlackAuthTest,
     SlackError, SlackMessage, SlackUser, SocketModeAck, SocketModeTransport,
 };
+pub use adapters::whatsapp::{
+    BusinessProfile as WhatsAppBusinessProfile, DEFAULT_SESSION_WINDOW_SECS,
+    DEFAULT_WHATSAPP_BASE_URL, InteractiveButton as WhatsAppInteractiveButton,
+    InteractiveListRow as WhatsAppInteractiveListRow, InteractivePayload as WhatsAppInteractivePayload,
+    MarkAsReadCall as WhatsAppMarkAsReadCall, MockWhatsAppApiClient,
+    ParsedWhatsAppEvent, RealWhatsAppApiClient,
+    SendInteractiveMessageCall as WhatsAppSendInteractiveMessageCall,
+    SendTemplateMessageCall as WhatsAppSendTemplateMessageCall,
+    SendTextMessageCall as WhatsAppSendTextMessageCall, SessionWindowTracker,
+    TemplateParameter as WhatsAppTemplateParameter, UploadMediaCall as WhatsAppUploadMediaCall,
+    WHATSAPP_CHANNEL_TYPE, WHATSAPP_SIGNATURE_HEADER, WhatsAppApiClient, WhatsAppError,
+    WhatsAppMessageKind, WhatsAppTemplate,
+};
 pub use org_installs::{
     ChatOrgInstall, ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams, WebhookHealth,
 };

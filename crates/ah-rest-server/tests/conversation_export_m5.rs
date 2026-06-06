@@ -174,6 +174,9 @@ async fn spawn_export_server(
         email_api_per_row: None,
         email_quarantine: std::sync::Arc::new(ah_rest_server::email_inbound::QuarantineStore::new()),
         email_supervisor: None,
+        whatsapp_dispatcher: None,
+        whatsapp_api_per_row: None,
+        whatsapp_session_tracker: std::sync::Arc::new(ah_bot_manager::SessionWindowTracker::new()),
     };
 
     let server = Server::with_state(config, state).await?;

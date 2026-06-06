@@ -57,6 +57,15 @@ pub enum BodyFormat {
     /// optional `text/html` alternative.  The dispatcher renders the
     /// agent's canonical Markdown into both legs.
     EmailMultipart,
+    /// WhatsApp-Channel M1: WhatsApp's basic Markdown dialect.  Per the
+    /// Cloud API's documentation
+    /// (<https://developers.facebook.com/docs/whatsapp/cloud-api/messages/text-messages>),
+    /// the message body accepts a small set of inline tokens:
+    /// `*bold*`, `_italic_`, `~strikethrough~`, and `` `code` `` /
+    /// triple-backtick block-quoted code.  Distinct from
+    /// [`Self::GfmMarkdown`] (link/list/image syntax is not honoured)
+    /// and from [`Self::MarkdownV2`] (no MTProto-specific entities).
+    Markdown,
 }
 
 /// How a network identifies "this message is addressed to the bot".

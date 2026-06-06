@@ -851,7 +851,13 @@ impl Server {
             // matching channel_type.
             .route(
                 "/chat/:network/webhook/:secret",
-                post(handlers::chat_webhook::handle_webhook),
+                post(handlers::chat_webhook::handle_webhook)
+                    // WhatsApp-Channel M1: Meta's webhook-verification
+                    // handshake delivers a GET with
+                    // `hub.mode=subscribe&hub.challenge=<token>&hub.verify_token=<configured>`
+                    // and expects the bare challenge string in the
+                    // response body.  All other networks 405 on GET.
+                    .get(handlers::chat_webhook::handle_webhook_verification),
             )
             // M5: branded-bot admin endpoints — profile / commands /
             // privacy.  Each wraps a Bot API admin call against the

@@ -46,6 +46,7 @@ pub mod state;
 pub mod task_socket;
 pub mod tray_metrics;
 pub mod webui_assets;
+pub mod whatsapp_inbound;
 
 pub use acp_bridge::{AcpAgentHandle, AcpAgentSpawnConfig, AcpBridge};
 pub use acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationHandler};

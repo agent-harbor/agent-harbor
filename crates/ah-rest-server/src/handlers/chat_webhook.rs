@@ -37,6 +37,7 @@ use crate::gitlab_inbound::GitLabInboundDispatcher;
 use crate::linear_inbound::LinearInboundDispatcher;
 use crate::slack_inbound::SlackInboundDispatcher;
 use crate::state::AppState;
+use crate::whatsapp_inbound::WhatsAppInboundDispatcher;
 use ah_bot_manager::adapters::github::events as github_events;
 use ah_bot_manager::adapters::github::signature as github_sig;
 use ah_bot_manager::adapters::gitlab::events as gitlab_events;
@@ -45,20 +46,24 @@ use ah_bot_manager::adapters::linear::events as linear_events;
 use ah_bot_manager::adapters::linear::signature as linear_sig;
 use ah_bot_manager::adapters::slack::events::{ParsedChatKind, ParsedSlackEvent};
 use ah_bot_manager::adapters::slack::{events as slack_events, signature as slack_sig};
+use ah_bot_manager::adapters::whatsapp::events as whatsapp_events;
+use ah_bot_manager::adapters::whatsapp::signature as whatsapp_sig;
 use ah_bot_manager::{
     ChatOrgInstall, GitHubApiClient, GitLabApiClient, LinearApiClient, SlackApiClient, Update,
+    WhatsAppApiClient,
 };
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Networks the unified webhook handler accepts.
 const SUPPORTED_NETWORKS: &[&str] =
-    &["telegram", "slack", "github", "gitlab", "linear", "email"];
+    &["telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp"];
 
 /// `POST /api/v1/chat/{network}/webhook/{secret}`.
 ///
@@ -83,8 +88,33 @@ pub async fn handle_webhook(
         "gitlab" => handle_gitlab(state, secret, headers, body).await,
         "linear" => handle_linear(state, secret, headers, body).await,
         "email" => handle_email(state, secret, headers, body).await,
+        "whatsapp" => handle_whatsapp(state, secret, headers, body).await,
         _ => generic_404(),
     }
+}
+
+/// `GET /api/v1/chat/{network}/webhook/{secret}`.
+///
+/// Currently used only by Meta's WhatsApp Cloud API webhook
+/// verification handshake.  Per Meta's
+/// [webhook getting-started guide](https://developers.facebook.com/docs/graph-api/webhooks/getting-started),
+/// the platform GETs the configured URL once at registration time with
+/// `hub.mode=subscribe`, `hub.challenge=<random>`, and
+/// `hub.verify_token=<operator-chosen>`; the handler must respond
+/// `200 <hub.challenge>` when the verify token matches the configured
+/// value, `403` otherwise.
+///
+/// All other networks 404 on GET (their webhook handlers only accept
+/// POST).
+pub async fn handle_webhook_verification(
+    State(state): State<AppState>,
+    Path((network, secret)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if network != "whatsapp" {
+        return generic_404();
+    }
+    handle_whatsapp_verification(state, secret, params).await
 }
 
 // ---------------------------------------------------------------------------
@@ -2921,4 +2951,227 @@ pub async fn handle_slack_slash_command(
         // outbound chat reply if the dispatcher posted one.
     }
     ok_empty_json()
+}
+
+// ---------------------------------------------------------------------------
+// WhatsApp-Channel M1
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/chat/whatsapp/webhook/{secret}`.
+///
+/// Meta's WhatsApp Cloud API webhook delivery:
+///
+/// 1. Resolve the install by URL-secret.
+/// 2. Verify `X-Hub-Signature-256` against
+///    `install_metadata.app_secret` (identical to GitHub's scheme;
+///    Meta inherited the header from the original Facebook Graph API
+///    design).
+/// 3. Walk `entry[].changes[].value.messages[]`.  For each message,
+///    INSERT-OR-IGNORE the `wamid` into `chat_webhook_deliveries` —
+///    duplicates are dropped without dispatch.
+/// 4. Bump the per-recipient session-window tracker.
+/// 5. Hand each freshly-deduped message to the dispatcher.
+/// 6. 200-acknowledge within 20s (Meta retries on timeout).
+async fn handle_whatsapp(
+    state: AppState,
+    secret: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Step 1: resolve the install by URL-secret.
+    let install = match state.chat_org_installs.find_by_webhook_secret("whatsapp", &secret).await {
+        Ok(Some(i)) => i,
+        Ok(None) => return generic_404(),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/whatsapp: find_by_webhook_secret failed; returning 404"
+            );
+            return generic_404();
+        }
+    };
+
+    // Step 2: verify HMAC-SHA256 signature against the install's
+    // App Secret.
+    let metadata = install.metadata_json();
+    let app_secret = match metadata.get("app_secret").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => {
+            tracing::warn!(
+                install_id = install.id,
+                "chat_webhook/whatsapp: install_metadata missing app_secret"
+            );
+            return generic_404();
+        }
+    };
+
+    let sig_header = headers
+        .get(whatsapp_sig::WHATSAPP_SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if let Err(err) = whatsapp_sig::verify_signature(app_secret.as_bytes(), &body, sig_header) {
+        tracing::warn!(
+            install_id = install.id,
+            error = ?err,
+            "chat_webhook/whatsapp: signature verification failed; returning 401"
+        );
+        return (StatusCode::UNAUTHORIZED, "").into_response();
+    }
+
+    // Step 3: parse the envelope.  Malformed JSON → 400.
+    let envelope: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/whatsapp: malformed envelope JSON; returning 400"
+            );
+            return (StatusCode::BAD_REQUEST, "").into_response();
+        }
+    };
+
+    // Step 4: walk `entry[].changes[].value.messages[]`.  Each message
+    // has its own `wamid` — they must be deduped independently because
+    // one envelope can carry multiple messages (e.g. when Meta
+    // coalesces a burst).
+    let parsed_events = whatsapp_events::parse_inbound(&envelope);
+
+    // Step 5: dispatch each freshly-deduped message.
+    for parsed in parsed_events {
+        // Idempotency: INSERT OR IGNORE keyed on the wamid.  A second
+        // delivery with the same wamid (a Meta retry, or a duplicate
+        // entry within a coalesced envelope) is dropped.
+        let inserted = match state
+            .chat_webhook_deliveries
+            .record_if_new(&parsed.wamid, "whatsapp", Some(install.id), Some("messages"))
+            .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!(
+                    install_id = install.id,
+                    wamid = %parsed.wamid,
+                    error = %err,
+                    "chat_webhook/whatsapp: record_if_new failed; skipping message"
+                );
+                continue;
+            }
+        };
+        if !inserted {
+            tracing::info!(
+                install_id = install.id,
+                wamid = %parsed.wamid,
+                "chat_webhook/whatsapp: duplicate wamid; skipping"
+            );
+            continue;
+        }
+
+        // Bump the session-window tracker BEFORE dispatch so the
+        // outbound path sees the most-recent inbound timestamp.
+        state.whatsapp_session_tracker.record_inbound(&parsed.sender_phone, parsed.timestamp);
+
+        let Some(dispatcher) = state.whatsapp_dispatcher.clone() else {
+            tracing::info!(
+                install_id = install.id,
+                sender = %parsed.sender_phone,
+                "chat_webhook/whatsapp: parsed message with no dispatcher; accepting"
+            );
+            continue;
+        };
+
+        let client = resolve_whatsapp_client(&state, &install);
+        if let Err(err) = dispatch_whatsapp(dispatcher, install.clone(), parsed, client).await {
+            tracing::warn!(
+                install_id = install.id,
+                error = %err,
+                "chat_webhook/whatsapp: dispatcher returned error; continuing with remaining messages"
+            );
+            // Do NOT surface 500 — Meta would retry the whole envelope
+            // including the messages we already dispatched.  Failed
+            // dispatches are recorded in the tracing log; M2 wires a
+            // dead-letter queue for retry.
+        }
+    }
+
+    ok_empty_json()
+}
+
+async fn dispatch_whatsapp(
+    dispatcher: Arc<dyn WhatsAppInboundDispatcher>,
+    install: ChatOrgInstall,
+    event: whatsapp_events::ParsedWhatsAppEvent,
+    client: Arc<dyn WhatsAppApiClient>,
+) -> anyhow::Result<()> {
+    dispatcher.dispatch(install, event, client).await
+}
+
+fn resolve_whatsapp_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn WhatsAppApiClient> {
+    if let Some(resolver) = state.whatsapp_api_per_row.as_ref() {
+        return resolver.resolve(install);
+    }
+    // Production fallback — a freshly-constructed RealWhatsAppApiClient
+    // for every dispatch.  Cheap (it's a `reqwest::Client` clone) and
+    // adapter methods are idempotent w.r.t. construction.
+    Arc::new(ah_bot_manager::RealWhatsAppApiClient::new())
+}
+
+/// `GET /api/v1/chat/whatsapp/webhook/{secret}` — Meta's webhook
+/// verification handshake.  Per Meta's docs, the platform calls this
+/// endpoint once at registration time and once whenever the operator
+/// re-presses "Verify and Save" on the App dashboard.  The expected
+/// behaviour is:
+///
+/// - Resolve the install by URL-secret.
+/// - Compare `hub.verify_token` against the install's configured
+///   `install_metadata.verify_token`.
+/// - When they match AND `hub.mode == "subscribe"`, respond 200 with
+///   the bare `hub.challenge` value as the body.
+/// - Otherwise respond 403.
+async fn handle_whatsapp_verification(
+    state: AppState,
+    secret: String,
+    params: HashMap<String, String>,
+) -> Response {
+    let install = match state.chat_org_installs.find_by_webhook_secret("whatsapp", &secret).await {
+        Ok(Some(i)) => i,
+        Ok(None) => return generic_404(),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/whatsapp/verify: find_by_webhook_secret failed; returning 404"
+            );
+            return generic_404();
+        }
+    };
+
+    let metadata = install.metadata_json();
+    let expected_token = metadata
+        .get("verify_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+
+    let mode = params.get("hub.mode").map(String::as_str).unwrap_or("");
+    let challenge = params.get("hub.challenge").map(String::as_str).unwrap_or("");
+    let supplied_token = params.get("hub.verify_token").map(String::as_str).unwrap_or("");
+
+    if mode != "subscribe" || expected_token.is_empty() || supplied_token != expected_token {
+        tracing::warn!(
+            install_id = install.id,
+            mode = %mode,
+            "chat_webhook/whatsapp/verify: mode/verify_token mismatch; returning 403"
+        );
+        return (StatusCode::FORBIDDEN, "").into_response();
+    }
+
+    tracing::info!(
+        install_id = install.id,
+        "chat_webhook/whatsapp/verify: handshake succeeded; echoing challenge"
+    );
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        challenge.to_string(),
+    )
+        .into_response()
 }

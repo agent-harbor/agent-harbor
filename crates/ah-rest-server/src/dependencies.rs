@@ -406,6 +406,17 @@ impl DefaultServerDependencies {
                 crate::email_inbound::QuarantineStore::new(),
             ),
             email_supervisor: None,
+            // WhatsApp-Channel M1: dispatcher + per-row resolver
+            // default to `None` so the webhook handler 200-accepts
+            // inbound deliveries (after dedup + signature) until
+            // tests inject a `ScriptedWhatsAppDispatcher`.  The
+            // session-window tracker is always populated so any
+            // inbound dispatch can bump its per-recipient timestamp.
+            whatsapp_dispatcher: None,
+            whatsapp_api_per_row: None,
+            whatsapp_session_tracker: std::sync::Arc::new(
+                ah_bot_manager::SessionWindowTracker::new(),
+            ),
         };
 
         Ok(Self {

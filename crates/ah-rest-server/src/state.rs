@@ -1965,6 +1965,30 @@ pub struct AppState {
     /// per-install poll worker per `chat_org_installs` row whose
     /// `install_metadata.transport` is `"imap"` (or unset).
     pub email_supervisor: Option<std::sync::Arc<crate::email_inbound::MailboxPollSupervisor>>,
+
+    /// WhatsApp-Channel M1: optional dispatcher for inbound WhatsApp
+    /// Cloud API events.  When `None`, the webhook handler 200-accepts
+    /// the inbound delivery (after dedup + signature verification) so
+    /// Meta does not retry; this mirrors the GitHub / GitLab / Linear
+    /// M1 unset-dispatcher path.  Tests inject a
+    /// [`crate::whatsapp_inbound::ScriptedWhatsAppDispatcher`].
+    pub whatsapp_dispatcher:
+        Option<std::sync::Arc<dyn crate::whatsapp_inbound::WhatsAppInboundDispatcher>>,
+
+    /// WhatsApp-Channel M1: per-row WhatsApp API client resolver.
+    /// When `None`, the webhook handler constructs a fresh
+    /// [`ah_bot_manager::RealWhatsAppApiClient`] for every dispatch.
+    /// Tests override with a per-row resolver that points at a wiremock
+    /// instance.
+    pub whatsapp_api_per_row:
+        Option<std::sync::Arc<dyn crate::whatsapp_inbound::WhatsAppApiClientResolver>>,
+
+    /// WhatsApp-Channel M1: per-recipient 24-hour session-window
+    /// tracker.  Always populated (a fresh in-memory tracker is created
+    /// at boot).  M1 records inbounds via the webhook handler; M2 wires
+    /// the outbound dispatcher's session-vs-template gating against
+    /// this store.
+    pub whatsapp_session_tracker: std::sync::Arc<ah_bot_manager::SessionWindowTracker>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the
