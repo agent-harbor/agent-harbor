@@ -994,6 +994,17 @@ impl Server {
                 "/chat/email/install/:id",
                 delete(handlers::email_oauth::revoke),
             )
+            // WhatsApp-Channel M2: per-tenant phone-number install.
+            // Admin POSTs the Cloud API credentials (phone_number_id,
+            // business_account_id, access_token, app_secret,
+            // verify_token); the handler validates the access token
+            // against the Cloud API's GET /<phone_number_id> edge,
+            // envelope-encrypts the secrets under the tenant's DEK,
+            // and persists the `chat_org_installs` row.
+            .route(
+                "/chat/whatsapp/install",
+                post(handlers::whatsapp_oauth::install),
+            )
             // Email-Channel M3: relay-mode inbound webhook (SendGrid /
             // Mailgun / Postmark).
             .route(

@@ -41,7 +41,7 @@ use std::collections::HashMap;
 /// `"slack"`: the response shape is the same envelope but with an
 /// `authorize_url` (OIDC) instead of a `deep_link` (Telegram-style).
 const SUPPORTED_NETWORKS: &[&str] =
-    &["telegram", "slack", "github", "gitlab", "linear", "email"];
+    &["telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp"];
 
 /// Request body for `POST /api/v1/chat/start-tokens`.
 #[derive(Debug, Clone, Deserialize)]
@@ -167,6 +167,15 @@ pub async fn create_start_token(
     // `/bind` handler consumes the token.
     if req.network == "email" {
         return create_email_start_token(&state, &tenant, &req).await;
+    }
+
+    // WhatsApp-Channel M2: WhatsApp user-bind flow returns a `wa.me`
+    // deep link the user taps to draft a `/bind <token>` message to
+    // the bot's phone number.  The dispatcher's `/bind` handler then
+    // consumes the token + inserts the `chat_user_bindings` row keyed
+    // by the sender's E.164 phone.
+    if req.network == "whatsapp" {
+        return create_whatsapp_start_token(&state, &tenant, &req).await;
     }
 
     // M5: when `channel_id` is set, mint a branded-bot-scoped start
@@ -597,6 +606,94 @@ async fn create_email_start_token(
         token,
         deep_link: Some(deep_link),
         open_chat_url: Some(format!("mailto:{bot_email_address}")),
+        authorize_url: None,
+        callback_state: None,
+        instructions: Some(instructions),
+        expires_at: claims.exp,
+    }))
+}
+
+/// WhatsApp-Channel M2: mint a user-bind start token + return a
+/// `wa.me` deep link the user taps to draft a `/bind <token>` chat
+/// to the bot.  The dispatcher's `/bind` handler consumes the token
+/// when the inbound webhook arrives.
+///
+/// Resolution: the bot's user-facing phone is read from the per-
+/// tenant `chat_org_installs` row's
+/// `install_metadata.display_phone_number` (Meta's user-visible
+/// number; differs from `phone_number_id` which is the API-side id).
+/// Tenants without an active install return 400.
+async fn create_whatsapp_start_token(
+    state: &AppState,
+    tenant: &TenantContext,
+    req: &CreateStartTokenRequest,
+) -> Result<Json<CreateStartTokenResponse>, ServerError> {
+    let target_tenant_id =
+        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+
+    let installs = state
+        .chat_org_installs
+        .list_active_for_tenant("whatsapp", &target_tenant_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("list_active_for_tenant: {e}")))?;
+    let install = installs.into_iter().next().ok_or_else(|| {
+        ServerError::BadRequest(format!(
+            "no active WhatsApp install for tenant '{target_tenant_id}'; \
+             complete the install flow via POST /api/v1/chat/whatsapp/install first"
+        ))
+    })?;
+    let metadata = install.metadata_json();
+    // The wa.me URL accepts the user-facing E.164 number (no leading
+    // `+`).  Meta exposes that number as `display_phone_number` on
+    // the business-profile snapshot; fall back to `phone_number_id`
+    // only when display is unset (the wa.me link will then refer to
+    // the API id, which is still routable via Meta's deep link but
+    // less friendly).
+    let display_phone = metadata
+        .get("display_phone_number")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| install.platform_org_id.clone());
+    let normalized_phone = display_phone.trim_start_matches('+').to_string();
+
+    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
+    let now = chrono::Utc::now().timestamp();
+    let claims = StartTokenClaims {
+        network: "whatsapp".to_string(),
+        tenant_id: target_tenant_id,
+        ah_user_id,
+        scope: CHAT_USER_BIND_SCOPE.to_string(),
+        exp: now + ttl,
+        iat: now,
+        jti: ah_bot_manager::fresh_jti(),
+        bot_channel_id: None,
+        workspace_id: None,
+    };
+    let token = state
+        .start_token_signer
+        .sign(&claims)
+        .map_err(|e| ServerError::Internal(format!("start-token sign failed: {e}")))?;
+
+    // `https://wa.me/<bot_phone>?text=/bind%20<token>`
+    let text_raw = format!("/bind {token}");
+    let text_param = urlencoding::encode(&text_raw);
+    let deep_link = format!("https://wa.me/{normalized_phone}?text={text_param}");
+    let open_chat_url = format!("https://wa.me/{normalized_phone}");
+    let instructions = vec![
+        format!(
+            "Click the deep_link OR send a WhatsApp message to +{normalized_phone} with: /bind {token}"
+        ),
+        format!(
+            "If your WhatsApp client strips the leading slash, the message body `bind {token}` also works."
+        ),
+    ];
+
+    Ok(Json(CreateStartTokenResponse {
+        token,
+        deep_link: Some(deep_link),
+        open_chat_url: Some(open_chat_url),
         authorize_url: None,
         callback_state: None,
         instructions: Some(instructions),
