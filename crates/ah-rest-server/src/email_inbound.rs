@@ -35,11 +35,12 @@ use ah_bot_manager::adapters::email::events::{ParsedEmailEvent, parse_email_even
 use ah_bot_manager::adapters::email::smtp::build_reply;
 use ah_bot_manager::{
     CHAT_PROJECT_BIND_SCOPE, CHAT_USER_BIND_SCOPE, ChatBindingStore, ChatOrgInstall,
-    ChatOrgInstallStore, ChatProjectBindingStore, CreateProjectBindingParams, EmailApiClient,
-    EmailBounceKind, JtiSeenSet, OrgInstall, OutboundEmail, ParsedEmailMessage, StartTokenError,
-    StartTokenSigner,
+    ChatOrgInstallStore, ChatProjectBindingStore, CreateProjectBindingParams, DmarcOverride,
+    DmarcPolicy, DmarcVerdict, EmailApiClient, EmailBounceKind, JtiSeenSet, OrgInstall,
+    OutboundEmail, ParsedEmailMessage, StartTokenError, StartTokenSigner, evaluate_dmarc_verdict,
 };
 use futures::StreamExt;
+use std::str::FromStr;
 
 /// Trait implemented by the per-tenant dispatcher that consumes a
 /// parsed Email event.  Tests inject a [`ScriptedEmailDispatcher`];
@@ -63,6 +64,125 @@ pub trait EmailInboundDispatcher: Send + Sync {
 pub trait EmailApiClientResolver: Send + Sync {
     /// Resolve the API client for `install`.
     fn resolve(&self, install: &ChatOrgInstall) -> Arc<dyn EmailApiClient>;
+}
+
+// ---------------------------------------------------------------------------
+// M3: DMARC policy resolver (test seam)
+// ---------------------------------------------------------------------------
+
+/// Per-domain DMARC policy resolver.  Production wires a resolver
+/// that runs a `trust_dns_resolver::TokioAsyncResolver` against the
+/// system DNS config; tests inject a [`StaticDmarcResolver`] that
+/// returns a fixed policy per domain.
+#[async_trait::async_trait]
+pub trait DmarcPolicyResolver: Send + Sync {
+    /// Resolve the DMARC policy for `sender_domain`.  Returns
+    /// [`DmarcPolicy::none()`] when no record is published.
+    async fn resolve(&self, sender_domain: &str) -> DmarcPolicy;
+}
+
+/// Static resolver used by the M3 integration tests.  Maps a domain
+/// to a fixed policy.  Domains absent from the map resolve to
+/// [`DmarcPolicy::none()`].
+pub struct StaticDmarcResolver {
+    map: std::sync::Mutex<HashMap<String, DmarcPolicy>>,
+}
+
+impl Default for StaticDmarcResolver {
+    fn default() -> Self {
+        Self {
+            map: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl StaticDmarcResolver {
+    /// Construct an empty resolver.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the policy for `domain`.
+    pub fn set(&self, domain: &str, policy: DmarcPolicy) {
+        self.map
+            .lock()
+            .expect("dmarc resolver mutex")
+            .insert(domain.to_ascii_lowercase(), policy);
+    }
+}
+
+#[async_trait::async_trait]
+impl DmarcPolicyResolver for StaticDmarcResolver {
+    async fn resolve(&self, sender_domain: &str) -> DmarcPolicy {
+        self.map
+            .lock()
+            .expect("dmarc resolver mutex")
+            .get(&sender_domain.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_else(DmarcPolicy::none)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M3: in-memory quarantine store
+// ---------------------------------------------------------------------------
+
+/// A single quarantined message.  M3 stores these in memory; a
+/// follow-up milestone adds a `chat_quarantined_messages` schema
+/// migration if persistence is required.
+#[derive(Debug, Clone)]
+pub struct QuarantinedEmail {
+    /// Tenant the install belongs to.
+    pub tenant_id: String,
+    /// `chat_org_installs.id` the message came in through.
+    pub install_id: i64,
+    /// Sender address.
+    pub from: String,
+    /// Recipient address (the bot's mailbox).
+    pub to: String,
+    /// Subject.
+    pub subject: String,
+    /// Message-ID.
+    pub message_id: String,
+    /// Reason for the quarantine.
+    pub reason: String,
+    /// Time the message was buffered.
+    pub quarantined_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// In-memory FIFO + per-tenant index for quarantined messages.
+#[derive(Default)]
+pub struct QuarantineStore {
+    inner: tokio::sync::Mutex<Vec<QuarantinedEmail>>,
+}
+
+impl QuarantineStore {
+    /// Construct an empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Push a quarantined message.
+    pub async fn push(&self, msg: QuarantinedEmail) {
+        self.inner.lock().await.push(msg);
+    }
+
+    /// List quarantined messages for `tenant_id`.  Returns most-recent
+    /// first.
+    pub async fn list_for_tenant(&self, tenant_id: &str) -> Vec<QuarantinedEmail> {
+        let guard = self.inner.lock().await;
+        guard
+            .iter()
+            .rev()
+            .filter(|m| m.tenant_id == tenant_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Total entries currently held.
+    pub async fn len(&self) -> usize {
+        self.inner.lock().await.len()
+    }
 }
 
 /// Default per-row resolver returning a single shared client.
@@ -235,12 +355,23 @@ pub struct ProductionEmailDispatcher {
     pub chat_project_bindings: Arc<ChatProjectBindingStore>,
     /// Store for `chat_org_installs` (kept on the dispatcher so a
     /// future M3 multi-tenant supervisor can re-resolve installs at
-    /// dispatch time).  M2 doesn't read this on the hot path.
+    /// dispatch time).
     pub chat_org_installs: Arc<ChatOrgInstallStore>,
+    /// M3: DMARC policy resolver.  When `None`, DMARC enforcement
+    /// is skipped (matches M2 behavior).
+    pub dmarc_resolver: Option<Arc<dyn DmarcPolicyResolver>>,
+    /// M3: quarantine store — buffers messages that DMARC says to
+    /// `quarantine` without invoking the agent.
+    pub quarantine: Arc<QuarantineStore>,
+    /// M3: optional webhook-delivery store for recording DMARC drops.
+    /// When `None`, drops are only logged.
+    pub deliveries: Option<Arc<ah_bot_manager::ChatWebhookDeliveryStore>>,
 }
 
 impl ProductionEmailDispatcher {
-    /// Construct a new production dispatcher.
+    /// Construct a new production dispatcher (without DMARC enforcement).
+    /// This matches the M2 surface; M3 wires DMARC via
+    /// [`Self::with_dmarc`] when a resolver is available.
     pub fn new(
         inner: Arc<dyn EmailInboundDispatcher>,
         start_token_signer: Arc<StartTokenSigner>,
@@ -256,7 +387,90 @@ impl ProductionEmailDispatcher {
             chat_bindings,
             chat_project_bindings,
             chat_org_installs,
+            dmarc_resolver: None,
+            quarantine: Arc::new(QuarantineStore::new()),
+            deliveries: None,
         })
+    }
+
+    /// M3: construct with DMARC enforcement + quarantine store +
+    /// optional webhook-delivery audit.  Drop-recording uses
+    /// `deliveries.record_if_new` with `reason="dmarc_reject"` when
+    /// supplied.
+    pub fn with_dmarc(
+        inner: Arc<dyn EmailInboundDispatcher>,
+        start_token_signer: Arc<StartTokenSigner>,
+        start_token_seen: Arc<dyn JtiSeenSet>,
+        chat_bindings: Arc<ChatBindingStore>,
+        chat_project_bindings: Arc<ChatProjectBindingStore>,
+        chat_org_installs: Arc<ChatOrgInstallStore>,
+        dmarc_resolver: Arc<dyn DmarcPolicyResolver>,
+        quarantine: Arc<QuarantineStore>,
+        deliveries: Option<Arc<ah_bot_manager::ChatWebhookDeliveryStore>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            start_token_signer,
+            start_token_seen,
+            chat_bindings,
+            chat_project_bindings,
+            chat_org_installs,
+            dmarc_resolver: Some(dmarc_resolver),
+            quarantine,
+            deliveries,
+        })
+    }
+
+    /// M3: compute the DMARC verdict for `event` under the install's
+    /// per-tenant override.  Returns `Pass` when no resolver is wired
+    /// (i.e. M2 mode) so the caller falls through to the legacy
+    /// drop-on-Fail behavior.
+    async fn dmarc_verdict_for(
+        &self,
+        install: &ChatOrgInstall,
+        event: &ParsedEmailEvent,
+    ) -> DmarcVerdict {
+        let Some(resolver) = self.dmarc_resolver.as_ref() else {
+            return DmarcVerdict::Pass;
+        };
+        // Per-tenant override.
+        let override_str = install
+            .metadata_json()
+            .get("dmarc_policy_override")
+            .and_then(|v| v.as_str())
+            .unwrap_or("enforce")
+            .to_string();
+        let override_ = DmarcOverride::from_str(&override_str).unwrap_or_default();
+        if matches!(override_, DmarcOverride::Off) {
+            return DmarcVerdict::Pass;
+        }
+        // Resolve the policy for the sender's domain.
+        let domain = event
+            .parsed
+            .from
+            .rsplit_once('@')
+            .map(|(_, d)| d.trim_matches('>').to_string())
+            .unwrap_or_default();
+        if domain.is_empty() {
+            return DmarcVerdict::Pass;
+        }
+        let policy = resolver.resolve(&domain).await;
+        let dkim_passed = matches!(
+            event.dkim,
+            DkimResult::Pass | DkimResult::Neutral | DkimResult::None
+        );
+        let verdict = evaluate_dmarc_verdict(dkim_passed, &policy, override_);
+        if matches!(override_, DmarcOverride::Monitor) {
+            tracing::info!(
+                install_id = install.id,
+                domain = %domain,
+                policy = ?policy.p,
+                verdict = ?verdict,
+                "email_inbound: DMARC monitor mode"
+            );
+            return DmarcVerdict::Pass;
+        }
+        verdict
     }
 
     /// Send a confirmation / hint reply via SMTP, honoring the
@@ -364,14 +578,71 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
         event: ParsedEmailEvent,
         client: Arc<dyn EmailApiClient>,
     ) -> anyhow::Result<()> {
-        // 1. DKIM Fail → drop.
+        // 1. DKIM Fail → consult DMARC policy.  When the dispatcher
+        //    has no DMARC resolver wired, fall back to M1/M2 behavior
+        //    (drop on Fail).  Otherwise the policy gates the action.
         if matches!(event.dkim, DkimResult::Fail) {
-            tracing::warn!(
-                uid = event.uid,
-                message_id = %event.parsed.message_id,
-                "email_inbound: DKIM Fail; dropping message"
-            );
-            return Ok(());
+            let verdict = self.dmarc_verdict_for(&install, &event).await;
+            match verdict {
+                DmarcVerdict::Reject => {
+                    tracing::warn!(
+                        uid = event.uid,
+                        message_id = %event.parsed.message_id,
+                        sender = %event.parsed.from,
+                        "email_inbound: DKIM Fail + DMARC p=reject; dropping"
+                    );
+                    if let Some(deliveries) = &self.deliveries {
+                        let key = if event.parsed.message_id.is_empty() {
+                            format!("email-dmarc-reject-{}", event.uid)
+                        } else {
+                            format!("dmarc-reject:{}", event.parsed.message_id)
+                        };
+                        let _ = deliveries
+                            .record_if_new(&key, "email", Some(install.id), None)
+                            .await;
+                    }
+                    let org = install_to_org(&install);
+                    let _ = client.mark_as_seen(&org, event.uid).await;
+                    return Ok(());
+                }
+                DmarcVerdict::Quarantine => {
+                    tracing::warn!(
+                        uid = event.uid,
+                        message_id = %event.parsed.message_id,
+                        sender = %event.parsed.from,
+                        "email_inbound: DKIM Fail + DMARC p=quarantine; buffering"
+                    );
+                    self.quarantine
+                        .push(QuarantinedEmail {
+                            tenant_id: install.tenant_id.clone(),
+                            install_id: install.id,
+                            from: event.parsed.from.clone(),
+                            to: event.parsed.to.join(","),
+                            subject: event.parsed.subject.clone(),
+                            message_id: event.parsed.message_id.clone(),
+                            reason: "dmarc_quarantine".to_string(),
+                            quarantined_at: chrono::Utc::now(),
+                        })
+                        .await;
+                    let org = install_to_org(&install);
+                    let _ = client.mark_as_seen(&org, event.uid).await;
+                    return Ok(());
+                }
+                DmarcVerdict::Pass => {
+                    // No DMARC verdict (or override=off/monitor; or
+                    // p=none).  Fall through to M2 behavior — DKIM
+                    // Fail still drops when there's no DMARC resolver.
+                    if self.dmarc_resolver.is_none() {
+                        tracing::warn!(
+                            uid = event.uid,
+                            message_id = %event.parsed.message_id,
+                            "email_inbound: DKIM Fail; dropping message (no DMARC resolver)"
+                        );
+                        return Ok(());
+                    }
+                    // DMARC said pass → proceed.
+                }
+            }
         }
 
         let sender = normalize_address(&event.parsed.from);
@@ -779,4 +1050,420 @@ pub fn spawn_mailbox_poll_loop(
             }
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// M3: MailboxPollSupervisor (multi-tenant)
+// ---------------------------------------------------------------------------
+
+/// Default global cap on concurrent IMAP connections across all
+/// installs.  Mirrors `ServerConfig::email_max_concurrent_polls`.
+pub const DEFAULT_EMAIL_MAX_CONCURRENT_POLLS: usize = 50;
+
+/// Threshold above which a per-install poll task updates
+/// `chat_org_installs.last_error` to `"mailbox degraded"`.
+const DEGRADED_FAILURE_THRESHOLD: u32 = 3;
+
+/// Threshold above which a per-install poll task updates
+/// `chat_org_installs.last_error` to `"mailbox unreachable"`.
+const UNREACHABLE_FAILURE_THRESHOLD: u32 = 30;
+
+/// Initial backoff between IMAP reconnect attempts.
+const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Cap on the exponential reconnect backoff.
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(300);
+
+/// One spawned per-install worker handle.  Drop the supervisor to
+/// abort every worker.
+pub struct MailboxPollWorker {
+    /// `chat_org_installs.id` of the install this worker drives.
+    pub install_id: i64,
+    /// Cancellation token; signal it to stop the worker.
+    pub cancel: tokio_util::sync::CancellationToken,
+    /// Join handle for the spawned task.
+    pub handle: tokio::task::JoinHandle<()>,
+}
+
+/// Multi-tenant supervisor for `chat_org_installs` rows whose
+/// `install_metadata.transport` selects IMAP-pull.  On boot the
+/// supervisor enumerates all active email installs and spawns one
+/// [`MailboxPollWorker`] per install.  A global semaphore caps
+/// concurrent IMAP connections.
+pub struct MailboxPollSupervisor {
+    /// One worker per install_id.
+    workers: tokio::sync::Mutex<HashMap<i64, MailboxPollWorker>>,
+    /// Global concurrency limiter.
+    semaphore: Arc<tokio::sync::Semaphore>,
+    /// Resolver used to pick the API client per install.
+    resolver: Arc<dyn EmailApiClientResolver>,
+    /// Dispatcher shared across all workers.
+    dispatcher: Arc<dyn EmailInboundDispatcher>,
+    /// Deliveries store used for dedup.
+    deliveries: Arc<ah_bot_manager::ChatWebhookDeliveryStore>,
+    /// Installs store used to update `last_error`.
+    install_store: Arc<ChatOrgInstallStore>,
+    /// Poll tick used when IDLE is unavailable.
+    poll_tick: Duration,
+}
+
+impl MailboxPollSupervisor {
+    /// Construct a supervisor.  The caller spawns workers via
+    /// [`Self::start_all`] (or [`Self::spawn_for_install`] for a
+    /// single install).
+    pub fn new(
+        resolver: Arc<dyn EmailApiClientResolver>,
+        dispatcher: Arc<dyn EmailInboundDispatcher>,
+        deliveries: Arc<ah_bot_manager::ChatWebhookDeliveryStore>,
+        install_store: Arc<ChatOrgInstallStore>,
+        max_concurrent: usize,
+        poll_tick: Duration,
+    ) -> Arc<Self> {
+        let max = max_concurrent.max(1);
+        Arc::new(Self {
+            workers: tokio::sync::Mutex::new(HashMap::new()),
+            semaphore: Arc::new(tokio::sync::Semaphore::new(max)),
+            resolver,
+            dispatcher,
+            deliveries,
+            install_store,
+            poll_tick,
+        })
+    }
+
+    /// Spawn workers for every active IMAP-pull email install.  Relay
+    /// installs (transport = sendgrid/mailgun/postmark) are skipped —
+    /// they're served by the webhook handler.
+    pub async fn start_all(self: &Arc<Self>) -> anyhow::Result<()> {
+        let installs = self
+            .install_store
+            .list_active_by_channel_type(ah_bot_manager::EMAIL_CHANNEL_TYPE)
+            .await
+            .map_err(|e| anyhow::anyhow!("list installs: {e}"))?;
+        for install in installs {
+            // Skip relay-mode installs — those have no poll loop.
+            let transport = install
+                .metadata_json()
+                .get("transport")
+                .and_then(|v| v.as_str())
+                .unwrap_or("imap")
+                .to_string();
+            if transport != "imap" {
+                continue;
+            }
+            self.spawn_for_install(install).await;
+        }
+        Ok(())
+    }
+
+    /// Spawn one worker for a specific install.  Idempotent: a
+    /// pre-existing worker for the same install id is left in place.
+    pub async fn spawn_for_install(self: &Arc<Self>, install: ChatOrgInstall) {
+        let mut guard = self.workers.lock().await;
+        if guard.contains_key(&install.id) {
+            return;
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let install_id = install.id;
+        let resolver = self.resolver.clone();
+        let dispatcher = self.dispatcher.clone();
+        let deliveries = self.deliveries.clone();
+        let install_store = self.install_store.clone();
+        let semaphore = self.semaphore.clone();
+        let tick = self.poll_tick;
+        let handle = tokio::spawn(async move {
+            run_install_worker(
+                install,
+                resolver,
+                dispatcher,
+                deliveries,
+                install_store,
+                semaphore,
+                tick,
+                cancel_clone,
+            )
+            .await;
+        });
+        guard.insert(
+            install_id,
+            MailboxPollWorker {
+                install_id,
+                cancel,
+                handle,
+            },
+        );
+    }
+
+    /// Stop a single install's worker (used by the revoke handler).
+    pub async fn stop_install(&self, install_id: i64) {
+        let mut guard = self.workers.lock().await;
+        if let Some(worker) = guard.remove(&install_id) {
+            worker.cancel.cancel();
+            // Best-effort: wait briefly for the worker to exit; if it
+            // doesn't (it's stuck in IDLE), the abort fallback covers.
+            let _ = tokio::time::timeout(Duration::from_secs(1), worker.handle).await;
+        }
+    }
+
+    /// Number of running workers.
+    pub async fn worker_count(&self) -> usize {
+        self.workers.lock().await.len()
+    }
+
+    /// Shut down every worker (best-effort).  Returns once all signal
+    /// futures complete or the 5s deadline elapses.
+    pub async fn shutdown(&self) {
+        let mut guard = self.workers.lock().await;
+        let workers: Vec<MailboxPollWorker> = guard.drain().map(|(_, w)| w).collect();
+        drop(guard);
+        for w in &workers {
+            w.cancel.cancel();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+            for w in workers {
+                let _ = w.handle.await;
+            }
+        })
+        .await;
+    }
+}
+
+/// Per-install poll worker.  Owns the IMAP IDLE wait + poll-cycle
+/// loop; runs until `cancel` fires.
+#[allow(clippy::too_many_arguments)]
+async fn run_install_worker(
+    install: ChatOrgInstall,
+    resolver: Arc<dyn EmailApiClientResolver>,
+    dispatcher: Arc<dyn EmailInboundDispatcher>,
+    deliveries: Arc<ah_bot_manager::ChatWebhookDeliveryStore>,
+    install_store: Arc<ChatOrgInstallStore>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    tick: Duration,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let mut consecutive_failures: u32 = 0;
+    let mut backoff = INITIAL_RECONNECT_BACKOFF;
+    let client = resolver.resolve(&install);
+    let org = install_to_org(&install);
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+
+        // Acquire a permit on the global semaphore so we cap the total
+        // concurrent IMAP connections.  Drop the permit at the end of
+        // one cycle (after the poll + dispatch fan-out) so other
+        // installs can advance.
+        let _permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            p = semaphore.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
+
+        let poll_result = run_one_poll_cycle(
+            &install,
+            &org,
+            client.clone(),
+            dispatcher.clone(),
+            deliveries.clone(),
+        )
+        .await;
+
+        match poll_result {
+            Ok(()) => {
+                if consecutive_failures > 0 {
+                    // Clear the last_error column on recovery.
+                    if let Err(e) =
+                        install_store.update_last_error(install.id, None).await
+                    {
+                        tracing::debug!(install_id = install.id, error = %e, "clear last_error");
+                    }
+                }
+                consecutive_failures = 0;
+                backoff = INITIAL_RECONNECT_BACKOFF;
+            }
+            Err(err) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                tracing::warn!(
+                    install_id = install.id,
+                    error = %err,
+                    consecutive_failures,
+                    "email supervisor: poll cycle error; backing off"
+                );
+                let status = if consecutive_failures >= UNREACHABLE_FAILURE_THRESHOLD {
+                    Some("mailbox unreachable")
+                } else if consecutive_failures >= DEGRADED_FAILURE_THRESHOLD {
+                    Some("mailbox degraded")
+                } else {
+                    None
+                };
+                if let Some(s) = status {
+                    if let Err(e) = install_store
+                        .update_last_error(install.id, Some(s.to_string()))
+                        .await
+                    {
+                        tracing::debug!(install_id = install.id, error = %e, "set last_error");
+                    }
+                    if consecutive_failures >= UNREACHABLE_FAILURE_THRESHOLD {
+                        tracing::error!(
+                            install_id = install.id,
+                            "email supervisor: mailbox unreachable; {consecutive_failures} consecutive failures"
+                        );
+                    }
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(backoff + jitter(backoff)) => {}
+                }
+                backoff = (backoff * 2).min(MAX_RECONNECT_BACKOFF);
+                continue;
+            }
+        }
+
+        // Wait `tick` between cycles (or until cancelled).
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(tick) => {}
+        }
+    }
+}
+
+/// Run one poll cycle: open the inbox stream, fetch + dispatch every
+/// new UID.  Returns Err on transport errors so the supervisor can
+/// apply the failure-count + backoff policy.
+async fn run_one_poll_cycle(
+    install: &ChatOrgInstall,
+    org: &OrgInstall,
+    client: Arc<dyn EmailApiClient>,
+    dispatcher: Arc<dyn EmailInboundDispatcher>,
+    deliveries: Arc<ah_bot_manager::ChatWebhookDeliveryStore>,
+) -> Result<(), String> {
+    let stream = client.poll_inbox(org).await.map_err(|e| e.to_string())?;
+    let mut s = stream;
+    while let Some(item) = s.next().await {
+        let uid_record = match item {
+            Ok(u) => u,
+            Err(err) => {
+                tracing::warn!(install_id = install.id, error = %err, "email supervisor: stream error");
+                continue;
+            }
+        };
+        let uid = uid_record.uid;
+        let raw = match client.fetch_message_by_uid(org, uid).await {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(install_id = install.id, uid, error = %err, "email supervisor: fetch error");
+                continue;
+            }
+        };
+        let parsed = match ah_bot_manager::adapters::email::mime::ParsedEmail::parse(&raw.raw) {
+            Some(p) => p,
+            None => {
+                tracing::warn!(install_id = install.id, uid, "email supervisor: MIME parse failed");
+                continue;
+            }
+        };
+        let from_domain = parsed
+            .from
+            .split_once('@')
+            .map(|(_, d)| d.to_string())
+            .unwrap_or_default();
+        let dkim = client.verify_dkim(&raw.raw, &from_domain).await;
+        let dedup_key = if parsed.message_id.is_empty() {
+            format!("email-no-msgid-uid-{uid}")
+        } else {
+            parsed.message_id.clone()
+        };
+        let fresh = match deliveries
+            .record_if_new(&dedup_key, "email", Some(install.id), None)
+            .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!(install_id = install.id, error = %err, "email supervisor: dedup error");
+                let _ = client.mark_as_seen(org, uid).await;
+                continue;
+            }
+        };
+        if !fresh {
+            let _ = client.mark_as_seen(org, uid).await;
+            continue;
+        }
+        let event = match parse_email_event(uid, &raw.raw, dkim) {
+            Some(e) => e,
+            None => continue,
+        };
+        if let Err(err) = dispatcher.dispatch(install.clone(), event, client.clone()).await {
+            tracing::warn!(install_id = install.id, error = %err, "email supervisor: dispatch error");
+        }
+    }
+    Ok(())
+}
+
+/// Random jitter ±30s applied on top of the configured backoff.
+fn jitter(backoff: Duration) -> Duration {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let max = backoff.as_millis().min(30_000) as u64;
+    let raw = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let signed_delta = (raw % (2 * max + 1)) as i64 - max as i64;
+    if signed_delta < 0 {
+        Duration::from_millis(0)
+    } else {
+        Duration::from_millis(signed_delta as u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M3: Dispatch a raw email (used by the relay-mode webhook handler).
+// ---------------------------------------------------------------------------
+
+/// Process a raw MIME blob received via a relay-mode webhook.  The
+/// pipeline mirrors the IMAP-pull worker's: parse → DKIM verify →
+/// dedup → dispatch.  The caller passes a synthetic `uid` for the
+/// audit trail.
+pub async fn dispatch_raw_email(
+    install: ChatOrgInstall,
+    client: Arc<dyn EmailApiClient>,
+    dispatcher: Arc<dyn EmailInboundDispatcher>,
+    deliveries: Arc<ah_bot_manager::ChatWebhookDeliveryStore>,
+    raw_bytes: Vec<u8>,
+    synthetic_uid: u32,
+) -> anyhow::Result<()> {
+    let parsed = match ah_bot_manager::adapters::email::mime::ParsedEmail::parse(&raw_bytes) {
+        Some(p) => p,
+        None => {
+            anyhow::bail!("MIME parse failed");
+        }
+    };
+    let from_domain = parsed
+        .from
+        .split_once('@')
+        .map(|(_, d)| d.to_string())
+        .unwrap_or_default();
+    let dkim = client.verify_dkim(&raw_bytes, &from_domain).await;
+    let dedup_key = if parsed.message_id.is_empty() {
+        format!("email-relay-uid-{synthetic_uid}")
+    } else {
+        parsed.message_id.clone()
+    };
+    let fresh = deliveries
+        .record_if_new(&dedup_key, "email", Some(install.id), None)
+        .await
+        .map_err(|e| anyhow::anyhow!("dedup: {e}"))?;
+    if !fresh {
+        return Ok(());
+    }
+    let event = match parse_email_event(synthetic_uid, &raw_bytes, dkim) {
+        Some(e) => e,
+        None => anyhow::bail!("parse_email_event returned None"),
+    };
+    dispatcher.dispatch(install, event, client).await
 }

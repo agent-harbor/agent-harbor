@@ -365,6 +365,10 @@ impl MockServerDependencies {
             ),
             email_dispatcher: None,
             email_api_per_row: None,
+            email_quarantine: std::sync::Arc::new(
+                crate::email_inbound::QuarantineStore::new(),
+            ),
+            email_supervisor: None,
         };
 
         Ok(Self {
@@ -1662,6 +1666,10 @@ impl RealAgentDependencies {
             ),
             email_dispatcher: None,
             email_api_per_row: None,
+            email_quarantine: std::sync::Arc::new(
+                crate::email_inbound::QuarantineStore::new(),
+            ),
+            email_supervisor: None,
         };
 
         Ok(Self {

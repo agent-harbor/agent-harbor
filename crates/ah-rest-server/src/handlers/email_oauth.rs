@@ -249,8 +249,9 @@ pub async fn revoke(
         .revoke(id)
         .await
         .map_err(|e| ServerError::Internal(format!("chat_org_installs.revoke: {e}")))?;
-    // The single-install MailboxPollLoop spawned at server boot
-    // continues to run until the process restarts; M3 wires the
-    // cancellation-token shutdown signal.  See module-level docs.
+    // Email-Channel M3: signal the per-install poll worker to stop.
+    if let Some(supervisor) = state.email_supervisor.as_ref() {
+        supervisor.stop_install(id).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }

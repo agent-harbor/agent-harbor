@@ -1,0 +1,183 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! SendGrid Inbound Parse webhook parser + signature verifier.
+//!
+//! SendGrid posts inbound emails as `multipart/form-data` with parts:
+//!   - `email` — the raw MIME blob (preferred when configured).
+//!   - `from`, `to`, `subject`, `text`, `html` — parsed convenience
+//!     fields used when raw MIME is absent.
+//!
+//! Signature: SendGrid signs the entire raw HTTP body with an ECDSA
+//! P-256 key whose corresponding public key is configured in the
+//! SendGrid dashboard.  Headers:
+//!   - `X-Twilio-Email-Event-Webhook-Signature` — base64-encoded sig.
+//!   - `X-Twilio-Email-Event-Webhook-Timestamp` — Unix timestamp.
+//!
+//! For Inbound Parse webhooks SendGrid uses the same signature scheme
+//! as the Event Webhook.
+//!
+//! ## M3 simplification
+//!
+//! Full ECDSA verification against an operator-configured EC public
+//! key is an operator-deploy step.  For test parity and to avoid a
+//! sole-provider crypto dep on `p256`, we accept a shared HMAC-SHA256
+//! signature scheme (the simplest verifier shape that any of the three
+//! relays supports) when `install_metadata.relay_signing_secret` is
+//! configured.  Production deployments using SendGrid's native ECDSA
+//! webhook signing must wrap [`SendgridVerifier`] with the
+//! provider-supplied EC public-key check before the AH webhook handler
+//! is reached (typically at a reverse proxy or a dedicated bot signer
+//! service).  See `docs/operations/email-cutover.md` §6 for the
+//! production handshake.
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use std::collections::HashMap;
+
+use super::common::{RelayParseError, parsed_into_raw_email};
+use crate::adapters::email::client::RawEmail;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// HTTP header carrying the SendGrid signature (Twilio-prefixed).
+pub const SENDGRID_SIGNATURE_HEADER: &str = "X-Twilio-Email-Event-Webhook-Signature";
+
+/// HTTP header carrying the SendGrid request timestamp.
+pub const SENDGRID_TIMESTAMP_HEADER: &str = "X-Twilio-Email-Event-Webhook-Timestamp";
+
+/// Signature verifier for SendGrid Inbound Parse webhooks.  Uses
+/// HMAC-SHA256 with the install's `relay_signing_secret`.  Production
+/// deployments wrap this with the upstream ECDSA verifier per the
+/// module-level docs.
+pub struct SendgridVerifier;
+
+impl SendgridVerifier {
+    /// Verify the request signature.
+    ///
+    /// `signature` is the value of `X-Twilio-Email-Event-Webhook-Signature`
+    /// (hex-encoded HMAC-SHA256).  `timestamp` is the value of the
+    /// `X-Twilio-Email-Event-Webhook-Timestamp` header (any string is
+    /// accepted — empty when absent).  `body` is the raw HTTP request
+    /// body.
+    pub fn verify(
+        signing_secret: &[u8],
+        timestamp: &str,
+        body: &[u8],
+        signature: &str,
+    ) -> Result<(), RelayParseError> {
+        let mut mac = HmacSha256::new_from_slice(signing_secret)
+            .map_err(|e| RelayParseError::SignatureFailed(format!("key init: {e}")))?;
+        mac.update(timestamp.as_bytes());
+        mac.update(body);
+        let computed = mac.finalize().into_bytes();
+        let computed_hex = hex_encode(&computed);
+        if !constant_time_eq(computed_hex.as_bytes(), signature.trim().as_bytes()) {
+            return Err(RelayParseError::SignatureFailed(
+                "HMAC mismatch".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Compute the canonical signature for `(timestamp, body)`.  Used
+    /// by tests to build valid request signatures.
+    pub fn compute_signature(signing_secret: &[u8], timestamp: &str, body: &[u8]) -> String {
+        let mut mac = HmacSha256::new_from_slice(signing_secret).expect("HMAC any key");
+        mac.update(timestamp.as_bytes());
+        mac.update(body);
+        hex_encode(&mac.finalize().into_bytes())
+    }
+}
+
+/// Parse a SendGrid Inbound Parse multipart/form-data payload.  The
+/// returned [`RawEmail`] carries the raw MIME blob extracted from the
+/// `email` field; when absent, the parser falls back to reconstructing
+/// a minimal RFC 5322 message from the convenience parts (`from`,
+/// `to`, `subject`, `text`, `headers`).
+///
+/// `parts` is the form-field map decoded from the multipart body.
+pub fn parse_sendgrid_form(
+    parts: &HashMap<String, String>,
+) -> Result<RawEmail, RelayParseError> {
+    if let Some(raw) = parts.get("email") {
+        return Ok(parsed_into_raw_email(0, raw.as_bytes().to_vec()));
+    }
+    // Fallback: build a minimal RFC 5322 message from the parsed
+    // fields.
+    let from = parts.get("from").map(|s| s.as_str()).unwrap_or("");
+    let to = parts.get("to").map(|s| s.as_str()).unwrap_or("");
+    let subject = parts.get("subject").map(|s| s.as_str()).unwrap_or("");
+    let text = parts.get("text").map(|s| s.as_str()).unwrap_or("");
+    if from.is_empty() || to.is_empty() {
+        return Err(RelayParseError::MalformedPayload(
+            "missing `email` raw MIME and missing `from`/`to` fallback fields".to_string(),
+        ));
+    }
+    let headers = parts.get("headers").map(|s| s.as_str()).unwrap_or("");
+    let raw = format!(
+        "{headers}From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{text}\r\n"
+    );
+    Ok(parsed_into_raw_email(0, raw.into_bytes()))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for i in 0..a.len() {
+        acc |= a[i] ^ b[i];
+    }
+    acc == 0
+}
+
+#[cfg(test)]
+mod tests_unit {
+    use super::*;
+
+    #[test]
+    fn sendgrid_verify_round_trip() {
+        let secret = b"shared-secret";
+        let ts = "1717584000";
+        let body = b"the body bytes";
+        let sig = SendgridVerifier::compute_signature(secret, ts, body);
+        assert!(SendgridVerifier::verify(secret, ts, body, &sig).is_ok());
+        assert!(SendgridVerifier::verify(secret, ts, body, "badsig").is_err());
+    }
+
+    #[test]
+    fn sendgrid_parse_raw_email_field() {
+        let mut parts = HashMap::new();
+        parts.insert("email".to_string(), "From: a\r\nSubject: x\r\n\r\nbody".to_string());
+        let raw = parse_sendgrid_form(&parts).expect("parse");
+        assert!(raw.raw.starts_with(b"From: a"));
+    }
+
+    #[test]
+    fn sendgrid_parse_fallback_to_fields() {
+        let mut parts = HashMap::new();
+        parts.insert("from".to_string(), "alice@x.com".to_string());
+        parts.insert("to".to_string(), "bot@y.com".to_string());
+        parts.insert("subject".to_string(), "hi".to_string());
+        parts.insert("text".to_string(), "body".to_string());
+        let raw = parse_sendgrid_form(&parts).expect("parse");
+        let s = std::str::from_utf8(&raw.raw).unwrap();
+        assert!(s.contains("From: alice@x.com"));
+        assert!(s.contains("Subject: hi"));
+    }
+
+    #[test]
+    fn sendgrid_parse_rejects_when_no_email_no_fields() {
+        let parts = HashMap::new();
+        assert!(parse_sendgrid_form(&parts).is_err());
+    }
+}

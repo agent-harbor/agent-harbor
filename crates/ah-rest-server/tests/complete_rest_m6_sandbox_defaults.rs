@@ -203,6 +203,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         ),
         email_dispatcher: None,
         email_api_per_row: None,
+        email_quarantine: std::sync::Arc::new(ah_rest_server::email_inbound::QuarantineStore::new()),
+        email_supervisor: None,
     };
 
     let server = Server::with_state(config, state).await?;

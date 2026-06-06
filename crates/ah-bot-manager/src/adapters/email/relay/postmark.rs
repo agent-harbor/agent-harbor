@@ -1,0 +1,153 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Postmark Inbound webhook parser + auth verifier.
+//!
+//! Postmark posts inbound emails as `application/json`.  The payload
+//! shape (abridged):
+//!   - `From`, `To`, `Subject`, `MessageID`, `TextBody`, `HtmlBody`.
+//!   - `RawEmail` — the full RFC 5322 blob (only present when the
+//!     "Include raw email content" toggle is enabled on the server's
+//!     Inbound stream).
+//!   - `Headers` — array of `{ Name, Value }` pairs.
+//!
+//! Auth: HTTP Basic Auth, with the credentials configured in the
+//! Postmark account.  The `Authorization: Basic <base64(user:pass)>`
+//! header is required.
+
+use base64::Engine;
+
+use super::common::{RelayParseError, parsed_into_raw_email};
+use crate::adapters::email::client::RawEmail;
+
+/// Auth verifier for Postmark Inbound webhooks.
+pub struct PostmarkAuth;
+
+impl PostmarkAuth {
+    /// Verify the `Authorization` header.
+    ///
+    /// `auth_header` is the value of the `Authorization` request
+    /// header (the `"Basic <base64>"` form).  `expected_user` +
+    /// `expected_pass` are the credentials configured in Postmark.
+    pub fn verify(
+        auth_header: &str,
+        expected_user: &str,
+        expected_pass: &str,
+    ) -> Result<(), RelayParseError> {
+        let trimmed = auth_header.trim();
+        let rest = trimmed.strip_prefix("Basic ").or_else(|| trimmed.strip_prefix("basic "));
+        let encoded = match rest {
+            Some(r) => r,
+            None => {
+                return Err(RelayParseError::SignatureFailed(
+                    "missing or non-Basic Authorization header".to_string(),
+                ));
+            }
+        };
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .map_err(|e| RelayParseError::SignatureFailed(format!("base64 decode: {e}")))?;
+        let s = std::str::from_utf8(&decoded)
+            .map_err(|e| RelayParseError::SignatureFailed(format!("utf-8 decode: {e}")))?;
+        let (user, pass) = match s.split_once(':') {
+            Some(p) => p,
+            None => {
+                return Err(RelayParseError::SignatureFailed(
+                    "Basic auth missing colon separator".to_string(),
+                ));
+            }
+        };
+        if !constant_time_eq(user.as_bytes(), expected_user.as_bytes())
+            || !constant_time_eq(pass.as_bytes(), expected_pass.as_bytes())
+        {
+            return Err(RelayParseError::SignatureFailed(
+                "Basic auth credentials mismatch".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Parse a Postmark Inbound webhook JSON payload.  Prefers the
+/// `RawEmail` field; falls back to reconstructing a minimal RFC 5322
+/// message from the parsed fields.
+pub fn parse_postmark_json(value: &serde_json::Value) -> Result<RawEmail, RelayParseError> {
+    if let Some(raw) = value.get("RawEmail").and_then(|v| v.as_str()) {
+        if !raw.is_empty() {
+            return Ok(parsed_into_raw_email(0, raw.as_bytes().to_vec()));
+        }
+    }
+    let from = value.get("From").and_then(|v| v.as_str()).unwrap_or("");
+    let to = value.get("To").and_then(|v| v.as_str()).unwrap_or("");
+    let subject = value.get("Subject").and_then(|v| v.as_str()).unwrap_or("");
+    let text = value.get("TextBody").and_then(|v| v.as_str()).unwrap_or("");
+    let message_id = value.get("MessageID").and_then(|v| v.as_str()).unwrap_or("");
+    if from.is_empty() || to.is_empty() {
+        return Err(RelayParseError::MalformedPayload(
+            "missing `RawEmail` and missing From/To fallback fields".to_string(),
+        ));
+    }
+    let msg_id_header = if message_id.is_empty() {
+        String::new()
+    } else {
+        format!("Message-ID: <{message_id}>\r\n")
+    };
+    let raw = format!(
+        "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n{msg_id_header}\r\n{text}\r\n"
+    );
+    Ok(parsed_into_raw_email(0, raw.into_bytes()))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for i in 0..a.len() {
+        acc |= a[i] ^ b[i];
+    }
+    acc == 0
+}
+
+#[cfg(test)]
+mod tests_unit {
+    use super::*;
+
+    #[test]
+    fn postmark_auth_round_trip() {
+        let user = "ah-user";
+        let pass = "ah-pass";
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        let header = format!("Basic {encoded}");
+        assert!(PostmarkAuth::verify(&header, user, pass).is_ok());
+        assert!(PostmarkAuth::verify(&header, user, "wrong").is_err());
+        assert!(PostmarkAuth::verify("Bearer x", user, pass).is_err());
+    }
+
+    #[test]
+    fn postmark_parse_raw_email_field() {
+        let payload = serde_json::json!({ "RawEmail": "From: a\r\n\r\nbody" });
+        let raw = parse_postmark_json(&payload).expect("parse");
+        assert!(raw.raw.starts_with(b"From: a"));
+    }
+
+    #[test]
+    fn postmark_parse_fallback() {
+        let payload = serde_json::json!({
+            "From": "alice@x.com",
+            "To": "bot@y.com",
+            "Subject": "hi",
+            "TextBody": "body",
+        });
+        let raw = parse_postmark_json(&payload).expect("parse");
+        let s = std::str::from_utf8(&raw.raw).unwrap();
+        assert!(s.contains("From: alice@x.com"));
+    }
+
+    #[test]
+    fn postmark_parse_rejects_missing_fields() {
+        let payload = serde_json::json!({});
+        assert!(parse_postmark_json(&payload).is_err());
+    }
+}

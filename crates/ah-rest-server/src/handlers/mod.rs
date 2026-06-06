@@ -19,6 +19,7 @@ pub mod delta;
 pub mod drafts;
 pub mod editor_support;
 pub mod email_oauth;
+pub mod email_relay;
 pub mod executors;
 pub mod feedback;
 pub mod file_content;

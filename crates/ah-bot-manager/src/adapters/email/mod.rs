@@ -54,9 +54,11 @@ pub mod bounce;
 pub mod client;
 pub mod commands;
 pub mod dkim;
+pub mod dmarc;
 pub mod events;
 pub mod imap;
 pub mod mime;
+pub mod relay;
 pub mod smtp;
 pub mod spf;
 
@@ -70,6 +72,14 @@ pub use client::{
 };
 pub use commands::{ParsedCommand, parse_command};
 pub use dkim::{StaticDkimResolver, verify_dkim_with_resolver};
+pub use dmarc::{
+    DmarcAction, DmarcOverride, DmarcPolicy, DmarcVerdict, evaluate_dmarc_verdict,
+    parse_dmarc_record, resolve_dmarc_policy,
+};
 pub use events::{ParsedEmailEvent, parse_email_event};
 pub use mime::ParsedEmail;
+pub use relay::{
+    MailgunVerifier, PostmarkAuth, RelayParseError, RelayProvider, SendgridVerifier,
+    parse_mailgun_form, parse_postmark_json, parse_sendgrid_form, parsed_into_raw_email,
+};
 pub use spf::{SpfRecord, SpfResult};

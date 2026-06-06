@@ -148,36 +148,39 @@ impl Server {
         // sweeping can call `sweep_pause_state_once` directly.
         let _sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
 
-        // Email-Channel M1: when an email dispatcher + per-row
-        // resolver are wired, spawn the single-install MailboxPoll
-        // loop.  M1 supports ONE install per boot — the loop reads
-        // the first non-revoked email install row from the DB and
-        // polls it forever.  M3's `OrgInstallSupervisor` generalizes
-        // to many installs with a global concurrency semaphore.
+        // Email-Channel M3: when an email dispatcher + per-row
+        // resolver are wired, spawn the multi-tenant
+        // `MailboxPollSupervisor`.  One worker per active install row
+        // whose `install_metadata.transport` is `"imap"` (or unset).
+        // Relay-mode installs (sendgrid/mailgun/postmark) are skipped
+        // — those are served by the relay webhook handler.  A global
+        // semaphore caps concurrent IMAP connections.
+        let mut maybe_state = state.clone();
         if let (Some(dispatcher), Some(resolver)) =
             (state.email_dispatcher.clone(), state.email_api_per_row.clone())
         {
-            if let Ok(rows) = state
-                .chat_org_installs
-                .list_active_by_channel_type(ah_bot_manager::EMAIL_CHANNEL_TYPE)
-                .await
-            {
-                if let Some(install) = rows.into_iter().next() {
-                    let client = resolver.resolve(&install);
-                    let deliveries = state.chat_webhook_deliveries.clone();
-                    let _handle = crate::email_inbound::spawn_mailbox_poll_loop(
-                        install,
-                        client,
-                        dispatcher,
-                        deliveries,
-                        std::time::Duration::from_millis(250),
-                    );
-                }
+            let deliveries = state.chat_webhook_deliveries.clone();
+            let install_store = state.chat_org_installs.clone();
+            let supervisor = crate::email_inbound::MailboxPollSupervisor::new(
+                resolver,
+                dispatcher,
+                deliveries,
+                install_store,
+                crate::email_inbound::DEFAULT_EMAIL_MAX_CONCURRENT_POLLS,
+                std::time::Duration::from_millis(250),
+            );
+            if let Err(err) = supervisor.start_all().await {
+                tracing::warn!(error = %err, "email supervisor: start_all failed");
             }
+            maybe_state.email_supervisor = Some(supervisor);
         }
+        let state = maybe_state;
 
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
         let app = Self::build_app(state.clone(), &config);
+        // Touch the supervisor so the unused-result warning doesn't fire
+        // when no email installs are present.
+        let _ = state.email_supervisor.as_ref();
         Ok(Self {
             config: config.clone(),
             app,
@@ -984,6 +987,17 @@ impl Server {
             .route(
                 "/chat/email/install/:id",
                 delete(handlers::email_oauth::revoke),
+            )
+            // Email-Channel M3: relay-mode inbound webhook (SendGrid /
+            // Mailgun / Postmark).
+            .route(
+                "/chat/email/relay-webhook/:secret",
+                post(handlers::email_relay::relay_webhook),
+            )
+            // Email-Channel M3: admin listing of quarantined messages.
+            .route(
+                "/chat/email/quarantine",
+                get(handlers::email_relay::list_quarantine),
             )
             // Network-agnostic chat deep-link onboarding (M6, renamed
             // from M2's `/telegram/*` routes).

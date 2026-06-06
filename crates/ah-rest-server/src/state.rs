@@ -1953,6 +1953,18 @@ pub struct AppState {
     /// `StaticDkimResolver`.
     pub email_api_per_row:
         Option<std::sync::Arc<dyn crate::email_inbound::EmailApiClientResolver>>,
+
+    /// Email-Channel M3: in-memory quarantine store for DMARC
+    /// `p=quarantine` verdicts.  Always populated; the DMARC enforcer
+    /// pushes onto it and the admin endpoint
+    /// `GET /api/v1/chat/email/quarantine` reads from it.
+    pub email_quarantine: std::sync::Arc<crate::email_inbound::QuarantineStore>,
+
+    /// Email-Channel M3: multi-tenant mailbox poll supervisor.
+    /// `None` when no email installs are active.  Owns one
+    /// per-install poll worker per `chat_org_installs` row whose
+    /// `install_metadata.transport` is `"imap"` (or unset).
+    pub email_supervisor: Option<std::sync::Arc<crate::email_inbound::MailboxPollSupervisor>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

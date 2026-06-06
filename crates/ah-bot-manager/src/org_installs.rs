@@ -359,6 +359,34 @@ impl ChatOrgInstallStore {
         Ok(())
     }
 
+    /// Email-Channel M3: update `install_metadata.last_error` to the
+    /// supplied string (or clear it when `error` is `None`).  Mirrors
+    /// the GitHub-Channel `chat_org_installs.last_error` invariant the
+    /// supervisor enforces when an install's poll loop fails N times
+    /// in a row.
+    pub async fn update_last_error(
+        &self,
+        id: i64,
+        error: Option<String>,
+    ) -> Result<(), ChatOrgInstallError> {
+        let install = self.get_by_id(id).await?.ok_or(ChatOrgInstallError::NotFound)?;
+        let metadata = install.metadata_json();
+        let mut map = match metadata {
+            serde_json::Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        match error {
+            Some(s) => {
+                map.insert("last_error".to_string(), serde_json::Value::String(s));
+            }
+            None => {
+                map.remove("last_error");
+            }
+        }
+        let updated = serde_json::Value::Object(map);
+        self.update_install_metadata(id, &updated).await
+    }
+
     /// GitHub-Channel M3: mark an install as revoked.  Idempotent —
     /// no-op when the row is already revoked or missing.  Used by the
     /// `installation.deleted` webhook handler.

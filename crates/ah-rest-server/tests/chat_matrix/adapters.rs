@@ -12,6 +12,7 @@
 //! copies are clearly marked with a `// Copied from <test_file>` note
 //! at the head of each helper.
 
+pub mod email;
 pub mod github;
 pub mod gitlab;
 pub mod linear;

@@ -399,6 +399,13 @@ impl DefaultServerDependencies {
             // `Server::with_state`.
             email_dispatcher: None,
             email_api_per_row: None,
+            // Email-Channel M3: quarantine store always present.  The
+            // DMARC enforcer pushes onto it; the admin endpoint reads
+            // from it.
+            email_quarantine: std::sync::Arc::new(
+                crate::email_inbound::QuarantineStore::new(),
+            ),
+            email_supervisor: None,
         };
 
         Ok(Self {
