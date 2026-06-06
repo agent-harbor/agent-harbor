@@ -36,6 +36,7 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)",
     "binary(integration_tests) & test(/^tests::(gui|pty)::/)",
     "package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)",
+    "package(ah-recorder) & binary(passthrough_recorder_windows_piped)",
     "package(tui-testing)",
     "test(/^integration_tests::/)",
     "binary(region_monitoring_test)",
@@ -54,7 +55,7 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "package(mock-agent) & binary(acp_integration)",
     "package(acp-client-runs-scenario)",
     "binary(/native_tui/)",
-    "binary(/^(matrix_harness_parity|opencode_native_tui)$/)",
+    "binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)",
     "package(ide-e2e-emacs)",
     "package(ide-e2e-vim)",
     IDE_E2E_HARNESS_EDITOR_SELECTOR,
@@ -152,6 +153,17 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         path: "crates/ah-recorder/src/pty_utils.rs",
         filter_fragments: &[
             "package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        // Windows-only integration test for the `PassthroughRecorder` piped-stdio
+        // backend (matches the production code path on Windows where
+        // portable-pty's ConPTY does not execute headless children). Spawns
+        // `cmd.exe` under the recorder, asserts captured bytes / .ahr Data
+        // records / session-socket PtyData frames.
+        path: "crates/ah-recorder/tests/passthrough_recorder_windows_piped.rs",
+        filter_fragments: &[
+            "package(ah-recorder) & binary(passthrough_recorder_windows_piped)",
         ],
     },
     CoveredPtySource {
@@ -328,7 +340,7 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
-            "binary(/^(matrix_harness_parity|opencode_native_tui)$/)",
+            "binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)",
         ],
     },
     CoveredPtySource {
@@ -347,7 +359,18 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/opencode_native_tui.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
-            "binary(/^(matrix_harness_parity|opencode_native_tui)$/)",
+            "binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)",
+        ],
+    },
+    CoveredPtySource {
+        // Probe: stock Claude Code tolerates a multi-second TTFB hold while
+        // the production proxy honors an upstream `Retry-After`. Spawns
+        // real `claude` and middle/upstream proxies via the
+        // `NativeTuiHarnessBuilder` — PTY-backed.
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/retry_after_long_wait.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)",
         ],
     },
     CoveredPtySource {

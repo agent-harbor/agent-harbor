@@ -100,17 +100,31 @@ pub struct MockSocketModeTransport {
 
 #[derive(Debug, Default)]
 struct MockInner {
-    /// Sender half of the channel.  Initialized lazily on first
-    /// `subscribe`; pushes before `subscribe` are queued in
-    /// `pre_subscribe`.
-    sender: Mutex<Option<mpsc::Sender<serde_json::Value>>>,
-    /// Buffered envelopes pushed before `subscribe` was called.
-    pre_subscribe: Mutex<Vec<serde_json::Value>>,
+    /// Sender state + pre-subscribe buffer guarded by a single mutex.
+    /// They must be inspected atomically: subscribe drains the buffer
+    /// *and* installs the sender under one critical section, and push
+    /// reads the sender *and* (if absent) appends to the buffer under
+    /// the same lock. Splitting them across two mutexes previously
+    /// exposed a lost-message race — subscribe could drain an empty
+    /// buffer, push could observe `sender == None` and append, then
+    /// subscribe could install the sender, leaving the envelope
+    /// stranded in `pre_subscribe` forever.
+    state: Mutex<MockSenderState>,
     /// Envelope ids the receiver has acked.  Tests inspect via
     /// [`MockSocketModeTransport::acks`].
     acks: Mutex<Vec<String>>,
     /// Auto-incrementing envelope id counter.
     next_envelope_id: Mutex<u64>,
+}
+
+#[derive(Debug, Default)]
+struct MockSenderState {
+    /// Sender half of the channel. Initialized lazily on first
+    /// `subscribe`; pushes before `subscribe` are queued in
+    /// `pre_subscribe`.
+    sender: Option<mpsc::Sender<serde_json::Value>>,
+    /// Buffered envelopes pushed before `subscribe` was called.
+    pre_subscribe: Vec<serde_json::Value>,
 }
 
 impl MockSocketModeTransport {
@@ -139,17 +153,36 @@ impl MockSocketModeTransport {
             );
         }
 
-        let sender_opt = self.inner.sender.lock().expect("sender lock").clone();
+        // Inspect the sender and (if needed) append to the pre-subscribe
+        // buffer atomically: see the doc comment on `MockInner::state`
+        // for the lost-message race we used to expose by splitting these
+        // into two separate mutexes. Clone the `Sender` while we hold
+        // the lock so we can release it before calling `try_send`
+        // (which would otherwise hold the state lock across the call
+        // and serialize all pushes on the test thread).
+        let sender_opt = {
+            let state = self.inner.state.lock().expect("state lock");
+            state.sender.clone()
+        };
         if let Some(sender) = sender_opt {
-            // Use blocking_send if no subscriber is awake yet; otherwise
-            // we'd need an async push.  For tests the channel is large
-            // enough that blocking_send returns immediately, but it does
-            // require a runtime.  Use `try_send` to keep `push` sync.
             sender
                 .try_send(envelope)
                 .map_err(|e| SlackError::Invalid(format!("socket-mode mock push failed: {e}")))?;
         } else {
-            self.inner.pre_subscribe.lock().expect("pre-subscribe lock").push(envelope);
+            let mut state = self.inner.state.lock().expect("state lock");
+            // Re-check under the lock: a subscribe call could have
+            // installed the sender between our clone-snapshot above and
+            // re-locking here. If so, route the envelope to the live
+            // channel just like the fast path would, instead of leaving
+            // it stranded in `pre_subscribe`.
+            if let Some(sender) = state.sender.clone() {
+                drop(state);
+                sender.try_send(envelope).map_err(|e| {
+                    SlackError::Invalid(format!("socket-mode mock push failed: {e}"))
+                })?;
+            } else {
+                state.pre_subscribe.push(envelope);
+            }
         }
         Ok(envelope_id)
     }
@@ -165,17 +198,24 @@ impl SocketModeTransport for MockSocketModeTransport {
     async fn subscribe(&self) -> Result<mpsc::Receiver<serde_json::Value>, SlackError> {
         let (tx, rx) = mpsc::channel(MOCK_CHANNEL_CAPACITY);
 
-        // Replay any buffered envelopes.
+        // Take the buffered envelopes *and* install the sender under a
+        // single critical section so no concurrent push observes
+        // `sender == None` while we have already drained `pre_subscribe`
+        // (which would strand the envelope in the buffer forever — see
+        // the doc comment on `MockInner::state`). The `tx.send` calls
+        // happen outside the lock because they're async and we don't
+        // want to hold the std mutex across an `await`.
         let buffered: Vec<serde_json::Value> = {
-            let mut q = self.inner.pre_subscribe.lock().expect("pre-subscribe lock");
-            std::mem::take(&mut *q)
+            let mut state = self.inner.state.lock().expect("state lock");
+            let buffered = std::mem::take(&mut state.pre_subscribe);
+            state.sender = Some(tx.clone());
+            buffered
         };
         for env in buffered {
             tx.send(env)
                 .await
                 .map_err(|e| SlackError::Invalid(format!("socket-mode mock replay failed: {e}")))?;
         }
-        *self.inner.sender.lock().expect("sender lock") = Some(tx);
         Ok(rx)
     }
 

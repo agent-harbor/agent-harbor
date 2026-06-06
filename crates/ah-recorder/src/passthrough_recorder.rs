@@ -796,15 +796,30 @@ impl PassthroughRecorder {
     /// `PtyEvent` channel (Windows path).
     ///
     /// This bypasses portable-pty entirely on Windows. The child is spawned
-    /// with `std::process::Command`, its stdin is wrapped as the recorder's
-    /// input writer (so follower-injected bytes still reach the child), and
-    /// two dedicated OS threads pump stdout/stderr into `PtyEvent::Data`
-    /// frames. A third thread joins the reader threads, waits for the
-    /// child, and emits `PtyEvent::Exit` so the recorder event loop unblocks
-    /// — matching the Unix PTY semantics consumed by `run_spawned`. The
-    /// child killer is cloned from the live child using portable-pty's
-    /// existing `ChildKiller for std::process::Child` impl, which gives a
+    /// with `std::process::Command`; stdout/stderr are piped and pumped by
+    /// two dedicated OS threads into `PtyEvent::Data` frames. A third
+    /// thread joins the reader threads, waits for the child, and emits
+    /// `PtyEvent::Exit` so the recorder event loop unblocks — matching the
+    /// Unix PTY semantics consumed by `run_spawned`. The child killer is
+    /// cloned from the live child using portable-pty's existing
+    /// `ChildKiller for std::process::Child` impl, which gives a
     /// `Send + Sync` handle independent of the reader threads.
+    ///
+    /// **Stdin behaviour:** `Stdio::null()` is used so the child sees an
+    /// empty stdin (immediate EOF on read). This matches the pre-existing
+    /// `--non-interactive` contract that headless agents (codex, opencode,
+    /// claude-code, etc.) rely on — `Stdio::piped()` here would leave an
+    /// open named pipe with no data, and any child that calls `read(stdin)`
+    /// during startup (interactive-mode detection, TTY probing, prompt
+    /// loops) would block until kingdom come. The Unix path doesn't have
+    /// this problem because the PTY master signals readiness via its own
+    /// state, not by EOF on the slave. Input injection from
+    /// session-socket followers (the `inject_rx` channel) is consequently
+    /// a no-op on Windows — same as before this commit; making it
+    /// functional requires switching the child to `Stdio::piped()` only
+    /// when a follower is actively attached AND closing the writer
+    /// otherwise, which is best done as a follow-up. See
+    /// `specs/Public/Command-Execution-Tracing.md` § "Platform Backends".
     #[cfg(windows)]
     fn spawn_piped_backend(
         config: &PassthroughRecorderConfig,
@@ -820,7 +835,7 @@ impl PassthroughRecorder {
 
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args)
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Ok(cwd) = std::env::current_dir() {
@@ -836,7 +851,6 @@ impl PassthroughRecorder {
 
         info!(pid = child.id(), "Command spawned with piped stdio (Windows)");
 
-        let stdin = child.stdin.take();
         let stdout = child
             .stdout
             .take()
@@ -847,8 +861,11 @@ impl PassthroughRecorder {
             .expect("stderr was configured as piped");
         let child_killer = ChildKiller::clone_killer(&child);
 
-        let pty_writer: Option<Box<dyn std::io::Write + Send>> =
-            stdin.map(|s| Box::new(s) as Box<dyn std::io::Write + Send>);
+        // No PTY writer on Windows: stdin is `Stdio::null()` (immediate EOF
+        // on read), so input injection from followers becomes a no-op —
+        // see the doc comment above for the rationale and the follow-up
+        // path.
+        let pty_writer: Option<Box<dyn std::io::Write + Send>> = None;
 
         let (tx, rx) = mpsc::unbounded_channel::<PtyEvent>();
 

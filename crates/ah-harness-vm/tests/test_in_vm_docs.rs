@@ -100,7 +100,9 @@ fn verify_documentation_warns_against_host_test_invocation() {
     //    host configuration). The semantic contract is "agents reading
     //    either file get the same guidance"; that holds iff CLAUDE.md
     //    is a symlink pointing at AGENTS.md *or* its content matches
-    //    AGENTS.md byte-for-byte.
+    //    AGENTS.md byte-for-byte *or* (on Windows checkouts with
+    //    `core.symlinks=false`, which is the default) it is a regular
+    //    file whose content is literally the symlink target path.
     let claude_path = root.join("CLAUDE.md");
     let claude_meta = std::fs::symlink_metadata(&claude_path)
         .unwrap_or_else(|e| panic!("CLAUDE.md must exist: {e}"));
@@ -116,14 +118,40 @@ fn verify_documentation_warns_against_host_test_invocation() {
             target_str
         );
     } else {
-        // Regular file — must match AGENTS byte-for-byte so guidance
-        // doesn't diverge between the two.
+        // Regular file. Two valid shapes:
+        //
+        //   (a) byte-for-byte copy of AGENTS.md — the original
+        //       "regular file" case the test was written for.
+        //   (b) on Windows, `git` clones with `core.symlinks=false`
+        //       by default (creating real symlinks requires either
+        //       admin rights or Developer Mode), so a git-tracked
+        //       symlink is checked out as a regular file containing
+        //       the link target name (the same blob bytes that
+        //       `read-tree` would write for mode 120000). The
+        //       semantic contract still holds: a contributor opening
+        //       CLAUDE.md is unambiguously redirected to AGENTS.md
+        //       by name, and any tooling that follows links via
+        //       `git cat-file -p HEAD:CLAUDE.md` resolves correctly.
+        //
+        // Reject any other regular-file content because it would
+        // mean Claude-vs-other-agents guidance has been forked.
         let claude_content = read(&claude_path);
-        assert_eq!(
-            claude_content, agents,
-            "CLAUDE.md (regular file) must match AGENTS.md byte-for-byte; \
-             otherwise Claude-vs-other-agents guidance can diverge"
-        );
+        if claude_content == agents {
+            // (a) byte-for-byte copy.
+        } else {
+            // (b) git symlink fallback: file content is the literal
+            // target path. Accept if the trimmed content ends with
+            // "AGENTS.md" and the whole file is small enough to be a
+            // pathname rather than a forked document.
+            assert!(
+                claude_content.trim().ends_with("AGENTS.md") && claude_content.len() <= 32,
+                "CLAUDE.md (regular file) must either match AGENTS.md byte-for-byte \
+                 or be a git symlink fallback whose content is the literal target \
+                 path \"AGENTS.md\"; got {claude_content:?} ({} bytes). Otherwise \
+                 Claude-vs-other-agents guidance can diverge.",
+                claude_content.len(),
+            );
+        }
     }
 
     // 4. Justfile — the `test-all` recipe itself must print the

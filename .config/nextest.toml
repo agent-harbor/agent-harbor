@@ -352,6 +352,7 @@ package(ah-mux) & (
   | binary(integration_tests) & test(/^tests::(gui|pty)::/)
 )
 | package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)
+| package(ah-recorder) & binary(passthrough_recorder_windows_piped)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
@@ -371,7 +372,7 @@ package(ah-mux) & (
 | package(mock-agent) & binary(acp_integration)
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)
-  | binary(/^(matrix_harness_parity|opencode_native_tui)$/)
+  | binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)
 )
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 | package(ide-e2e-emacs) & binary(multiplexer_dispatch)
@@ -458,6 +459,17 @@ slow-timeout = { period = "120s", terminate-after = 5, grace-period = "30s" }
 # proxy's overload-retry wait. Default 60s would kill the probe mid-hold.
 [[profile.default.overrides]]
 filter = 'package(acp-client-runs-scenario) & binary(retry_after_long_wait)'
+slow-timeout = { period = "180s", terminate-after = 3, grace-period = "30s" }
+
+# Override for the per-agent TTFB tolerance probe. When the (agent, version)
+# pair is in `validated_versions::VALIDATED` the test short-circuits in
+# milliseconds; on cache miss it spawns a chained-proxy probe that holds the
+# upstream response for `DEFAULT_MAX_TTFB_SECONDS` (= 300s, matching the
+# proxy's `OVERLOAD_RETRY_BUDGET`). Default 60s would kill that probe mid-hold
+# and surface the failure as a flaky timeout instead of a real regression.
+# Budget: 180s × 3 = 540s total — comfortably above 300s + agent startup.
+[[profile.default.overrides]]
+filter = 'package(agent-ttfb-tolerance) & binary(agent_ttfb)'
 slow-timeout = { period = "180s", terminate-after = 3, grace-period = "30s" }
 
 # Override for ah-core repository catalog proptests. These tests can exceed
@@ -547,6 +559,7 @@ package(ah-mux) & (
   | binary(integration_tests) & test(/^tests::(gui|pty)::/)
 )
 | package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)
+| package(ah-recorder) & binary(passthrough_recorder_windows_piped)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
@@ -566,7 +579,7 @@ package(ah-mux) & (
 | package(mock-agent) & binary(acp_integration)
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)
-  | binary(/^(matrix_harness_parity|opencode_native_tui)$/)
+  | binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)
 )
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 | package(ide-e2e-emacs) & binary(multiplexer_dispatch)

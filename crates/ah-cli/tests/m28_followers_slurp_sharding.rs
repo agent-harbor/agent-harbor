@@ -139,7 +139,16 @@ fn integration_ah_agent_followers_slurp_multi_host() {
     assert_eq!(json["fileset"], "logs");
     let arr = json["results"].as_array().expect("results array");
     assert_eq!(arr.len(), 3);
-    assert!(arr[0]["local-dest"].as_str().unwrap().ends_with("/logs/linux-01"));
+    // Use `Path::ends_with` rather than a string `ends_with("/logs/linux-01")`
+    // because `PathBuf::join` on Windows uses `\` as the separator and the
+    // serialised string ends in `\logs\linux-01` — a literal substring check
+    // would fail on Windows even though the path components are correct.
+    let local_dest_str = arr[0]["local-dest"].as_str().unwrap();
+    let local_dest_path = std::path::Path::new(local_dest_str);
+    assert!(
+        local_dest_path.ends_with(std::path::Path::new("logs").join("linux-01")),
+        "local-dest must end with logs/<host>; got {local_dest_str:?}"
+    );
 }
 
 /// integration_ah_agent_followers_sharding
