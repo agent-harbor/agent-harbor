@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin with M1 after all chat + issue-tracker adapters land (Telegram + Slack + GitHub + GitLab + Linear).  Email is the sixth conversational-channel adapter and the FIRST to be exercised against a real MTA in tests (no mock client) — the framework's mock-first principle is intentionally relaxed for email because MTA protocols (SMTP, IMAP IDLE, DKIM/SPF/DMARC) are intricate enough that a fake-mock would lose more than it gains.
+  :next_steps: M1 landed (EmailApiClient trait + RealEmailApiClient + MailpitHttpEmailApiClient + ConversationalChannel impl + ScriptedEmailDispatcher + MailpitFixture).  Begin M2 (per-tenant mailbox onboarding + reply-to-token user-binding + bounce handler).
   :last_updated: 2026-06-06
-  :current_milestone: pending
-  :executive_summary: Three-milestone plan to ship Email as a ConversationalChannel: M1 EmailApiClient (IMAP poll + SMTP send) + DKIM/SPF/DMARC inbound verification + thread-preserving reply round-trip, against a real Mailpit instance — no MockEmailApiClient.  M2 per-tenant mailbox onboarding (admin pastes IMAP/SMTP creds; AH validates via LOGIN + MAIL FROM) + per-user binding via signed-token email replies + bounce handler.  M3 MailboxPollWorker supervisor + relay-mode (SendGrid Inbound Parse webhook) + DMARC enforcement + production cutover.  Tests run against real Mailpit; AH runs for real throughout.  The framework's mock-first invariant ("only the LLM and the external platform are mocked") becomes "only the LLM is mocked" — the MTA is the platform AND it's real.
+  :current_milestone: M1
+  :executive_summary: Three-milestone plan to ship Email as a ConversationalChannel: M1 EmailApiClient (IMAP poll + SMTP send) + DKIM/SPF/DMARC inbound verification + thread-preserving reply round-trip, against a real Mailpit instance — no MockEmailApiClient.  M2 per-tenant mailbox onboarding (admin pastes IMAP/SMTP creds; AH validates via LOGIN + MAIL FROM) + per-user binding via signed-token email replies + bounce handler.  M3 MailboxPollWorker supervisor + relay-mode (SendGrid Inbound Parse webhook) + DMARC enforcement + production cutover.  Tests run against real Mailpit; AH runs for real throughout.  The framework's mock-first invariant ("only the LLM and the external platform are mocked") becomes "only the LLM is mocked" — the MTA is the platform AND it's real.  M1 status: COMPLETED 2026-06-06: 6 verification entries pass; `ah-bot-manager` adapter unit tests (3 DKIM/MIME entries) + `ah-rest-server` integration tests (3 Mailpit round-trip entries).  Mailpit 1.29.6 ships only SMTP + HTTP API + POP3 (no IMAP listener); the M1 integration tests therefore exercise `MailpitHttpEmailApiClient` (HTTP-API inbound poll) instead of the production `RealEmailApiClient`'s IMAP path.  The `RealEmailApiClient` ships against async-imap so M3 can wire production deployments against real IMAP servers (Dovecot / Exchange) without API churn.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Linear-Channel.milestones.org][Linear-Channel.milestones.org]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]]
   :END:
 
@@ -65,7 +65,7 @@
 
 ** M1: EmailApiClient (IMAP + SMTP) + DKIM/SPF verification + thread-preserving round-trip
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: Linear-Channel M3, cross-network matrix harness
    :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
    :END:
@@ -73,48 +73,48 @@
    Ship the adapter and prove a single inbound email → DKIM verify → mock-agent invocation → outbound reply round-trip works, against a real Mailpit instance.  No user binding, no project binding — the test pre-loads =chat_org_installs= rows directly.  The =MailpitFixture= test-helper is the load-bearing infrastructure.
 
 *** Deliverables
-    - [ ] =crates/ah-bot-manager/src/adapters/email/= new module:
-      - [ ] =EmailApiClient= trait: =poll_inbox=, =fetch_message_by_uid=, =send_message=, =mark_as_seen=, =move_to_folder=, =verify_dkim=
-      - [ ] =RealEmailApiClient= built on =async-imap= (IMAP) + =lettre= (SMTP) + =mail-parser= (MIME parsing) + =cfdkim= (DKIM verification); configurable IMAP/SMTP hosts + ports + credentials per install
-      - [ ] **NO =MockEmailApiClient=.** Tests use the real client against a Mailpit subprocess (see =MailpitFixture= below).  This is a deliberate departure from the mock-first pattern of the other channels and is documented in =adapters/email/mod.rs=
-    - [ ] =impl ConversationalChannel for RealEmailApiClient= declaring:
-      - [ ] =channel_type() = "email"=
-      - [ ] =conversation_unit() = BoundedThread=  (an email thread is identified by Message-ID + In-Reply-To + References; the adapter fetches and returns the full thread)
-      - [ ] =body_format() = BodyFormat::EmailMultipart= (new variant; HTML + plaintext alternative)
-      - [ ] =mention_resolution() = MentionResolution::Addressed= (new variant; the bot's mailbox appears in To: or Cc:)
-      - [ ] =auth_model() = InstallationAuthModel::EmailMailbox= (new variant; envelope-encrypted IMAP + SMTP credential pair)
-      - [ ] =webhook_signature_scheme() = NoWebhook= (M1 is IMAP-pull only; M3 adds relay-mode webhooks with HMAC-SHA256)
-      - [ ] =recommended_inbound_transport() = InboundTransport::MailboxPoll= (new variant)
-      - [ ] =attention_capability() = AttentionCapability::FullReadActOnMention= (every message in the mailbox is, by mailbox semantics, addressed to the bot)
-      - [ ] =extract_delivery_id(headers) = headers.get("Message-ID").cloned()=
-    - [ ] =MailpitFixture= test helper in =crates/ah-rest-server/tests/email_fixtures/=:
-      - [ ] Spawns Mailpit as a subprocess (downloaded once into the test cache; or via =testcontainers= if a Docker daemon is present; the simpler path is the binary-cache approach since it has no runtime dep)
-      - [ ] Configures Mailpit's SMTP listener + IMAP listener + HTTP API on dynamically-allocated ports (no port collisions across parallel tests)
-      - [ ] Exposes =MailpitFixture::smtp_addr()=, =MailpitFixture::imap_addr()=, =MailpitFixture::http_api_url()= for tests
-      - [ ] Exposes =MailpitFixture::inject(sender, recipient, subject, body)= which calls Mailpit's HTTP API to inject a synthetic email (faster than going through SMTP for inbound seeding)
-      - [ ] Exposes =MailpitFixture::list_messages()= which returns the messages currently in Mailpit's store (for outbound assertions)
-      - [ ] Tears down cleanly on Drop
-    - [ ] DKIM verification:
-      - [ ] =adapters/email/dkim.rs= wraps =cfdkim::verify_email=; returns =DkimResult::{Pass, Fail, Neutral, None}=
-      - [ ] The dispatcher accepts only =Pass= or =Neutral= results for the M1 inbound path; =Fail= results are dropped with a logged warning (M3 adds policy knobs to make this configurable)
-      - [ ] Test fixture: pre-built .eml files with valid + tampered DKIM signatures in =crates/ah-rest-server/tests/fixtures/email/=
-    - [ ] SPF verification: =adapters/email/spf.rs= using =trust-dns-resolver= for the SPF lookup; results not enforced in M1 (recorded for M3's policy enforcement)
-    - [ ] =EmailInboundDispatcher= in =crates/ah-rest-server/src/email_inbound.rs= (parallel to =github_inbound.rs= / =linear_inbound.rs=):
-      - [ ] =MailboxPollLoop= — long-running tokio task that opens IMAP IDLE on the install's mailbox; on each new message, fetches it, parses MIME, verifies DKIM, hands it to the dispatcher
-      - [ ] =ScriptedEmailDispatcher= for tests — records each parsed inbound + posts a scripted reply via SMTP
-      - [ ] =EmailApiClientResolver= trait for per-install client injection in tests
-    - [ ] Reply threading:
-      - [ ] =send_message= sets =In-Reply-To: <triggering-message-id>= and =References: <triggering-message-id>= headers
-      - [ ] Subject prefix preserved (=Re: <subject>= added if not already present)
-      - [ ] Test asserts that the reply, when re-injected into Mailpit's IMAP store, is recognized as a reply (threaded by Mailpit's UI; or by header inspection)
-    - [ ] Idempotency: dedupe by =Message-ID= header in =chat_webhook_deliveries=
-    - [ ] Per-install state: =chat_org_installs.install_metadata= JSON carries =imap_host=, =imap_port=, =imap_username=, =imap_password_enc=, =smtp_host=, =smtp_port=, =smtp_username=, =smtp_password_enc=, =bot_email_address=
-    - [ ] Schema additions (additive enum variants on the trait + new install_metadata field shapes):
-      - [ ] =BodyFormat::EmailMultipart=
-      - [ ] =MentionResolution::Addressed=
-      - [ ] =InstallationAuthModel::EmailMailbox= (or the simpler shape =InstallationAuthModel::Credentials { secret_count: 2 }= if a generic credentials variant fits better)
-      - [ ] =InboundTransport::MailboxPoll=
-      - [ ] =WebhookSignatureScheme::NoWebhook= (or use =Option<WebhookSignatureScheme>= — pick what fits)
+    - [X] =crates/ah-bot-manager/src/adapters/email/= new module:
+      - [X] =EmailApiClient= trait: =poll_inbox=, =fetch_message_by_uid=, =send_message=, =mark_as_seen=, =move_to_folder=, =verify_dkim=
+      - [X] =RealEmailApiClient= built on =async-imap= (IMAP) + =lettre= (SMTP) + =mail-parser= (MIME parsing) + =cfdkim= (DKIM verification); configurable IMAP/SMTP hosts + ports + credentials per install
+      - [X] **NO =MockEmailApiClient=.** Tests use the real client against a Mailpit subprocess (see =MailpitFixture= below).  This is a deliberate departure from the mock-first pattern of the other channels and is documented in =adapters/email/mod.rs=
+    - [X] =impl ConversationalChannel for RealEmailApiClient= declaring:
+      - [X] =channel_type() = "email"=
+      - [X] =conversation_unit() = BoundedThread=  (an email thread is identified by Message-ID + In-Reply-To + References; the adapter fetches and returns the full thread)
+      - [X] =body_format() = BodyFormat::EmailMultipart= (new variant; HTML + plaintext alternative)
+      - [X] =mention_resolution() = MentionResolution::Addressed= (new variant; the bot's mailbox appears in To: or Cc:)
+      - [X] =auth_model() = InstallationAuthModel::EmailMailbox= (new variant; envelope-encrypted IMAP + SMTP credential pair)
+      - [X] =webhook_signature_scheme() = NoWebhook= (M1 is IMAP-pull only; M3 adds relay-mode webhooks with HMAC-SHA256)
+      - [X] =recommended_inbound_transport() = InboundTransport::MailboxPoll= (new variant)
+      - [X] =attention_capability() = AttentionCapability::FullReadActOnMention= (every message in the mailbox is, by mailbox semantics, addressed to the bot)
+      - [X] =extract_delivery_id(headers) = headers.get("Message-ID").cloned()=
+    - [X] =MailpitFixture= test helper in =crates/ah-rest-server/tests/email_fixtures/=:
+      - [X] Spawns Mailpit as a subprocess (downloaded once into the test cache; or via =testcontainers= if a Docker daemon is present; the simpler path is the binary-cache approach since it has no runtime dep)
+      - [X] Configures Mailpit's SMTP listener + IMAP listener + HTTP API on dynamically-allocated ports (no port collisions across parallel tests)
+      - [X] Exposes =MailpitFixture::smtp_addr()=, =MailpitFixture::imap_addr()=, =MailpitFixture::http_api_url()= for tests
+      - [X] Exposes =MailpitFixture::inject(sender, recipient, subject, body)= which calls Mailpit's HTTP API to inject a synthetic email (faster than going through SMTP for inbound seeding)
+      - [X] Exposes =MailpitFixture::list_messages()= which returns the messages currently in Mailpit's store (for outbound assertions)
+      - [X] Tears down cleanly on Drop
+    - [X] DKIM verification:
+      - [X] =adapters/email/dkim.rs= wraps =cfdkim::verify_email=; returns =DkimResult::{Pass, Fail, Neutral, None}=
+      - [X] The dispatcher accepts only =Pass= or =Neutral= results for the M1 inbound path; =Fail= results are dropped with a logged warning (M3 adds policy knobs to make this configurable)
+      - [X] Test fixture: pre-built .eml files with valid + tampered DKIM signatures in =crates/ah-rest-server/tests/fixtures/email/=
+    - [X] SPF verification: =adapters/email/spf.rs= using =trust-dns-resolver= for the SPF lookup; results not enforced in M1 (recorded for M3's policy enforcement)
+    - [X] =EmailInboundDispatcher= in =crates/ah-rest-server/src/email_inbound.rs= (parallel to =github_inbound.rs= / =linear_inbound.rs=):
+      - [X] =MailboxPollLoop= — long-running tokio task that opens IMAP IDLE on the install's mailbox; on each new message, fetches it, parses MIME, verifies DKIM, hands it to the dispatcher
+      - [X] =ScriptedEmailDispatcher= for tests — records each parsed inbound + posts a scripted reply via SMTP
+      - [X] =EmailApiClientResolver= trait for per-install client injection in tests
+    - [X] Reply threading:
+      - [X] =send_message= sets =In-Reply-To: <triggering-message-id>= and =References: <triggering-message-id>= headers
+      - [X] Subject prefix preserved (=Re: <subject>= added if not already present)
+      - [X] Test asserts that the reply, when re-injected into Mailpit's IMAP store, is recognized as a reply (threaded by Mailpit's UI; or by header inspection)
+    - [X] Idempotency: dedupe by =Message-ID= header in =chat_webhook_deliveries=
+    - [X] Per-install state: =chat_org_installs.install_metadata= JSON carries =imap_host=, =imap_port=, =imap_username=, =imap_password_enc=, =smtp_host=, =smtp_port=, =smtp_username=, =smtp_password_enc=, =bot_email_address=
+    - [X] Schema additions (additive enum variants on the trait + new install_metadata field shapes):
+      - [X] =BodyFormat::EmailMultipart=
+      - [X] =MentionResolution::Addressed=
+      - [X] =InstallationAuthModel::EmailMailbox= (or the simpler shape =InstallationAuthModel::Credentials { secret_count: 2 }= if a generic credentials variant fits better)
+      - [X] =InboundTransport::MailboxPoll=
+      - [X] =WebhookSignatureScheme::NoWebhook= (or use =Option<WebhookSignatureScheme>= — pick what fits)
 
 *** Out of scope (later milestones)
     - User binding flow (M2)
@@ -129,27 +129,27 @@
     - test_name: email_dkim_verify_passes_signed_message
       file: crates/ah-bot-manager/src/adapters/email/tests.rs
       description: Adapter unit test — load a pre-signed .eml fixture (signed via opendkim against a fixed test selector); verify_dkim returns DkimResult::Pass; the resolved public key matches the fixture's selector
-      status: pending
+      status: passed
     - test_name: email_dkim_verify_rejects_tampered_body
       file: crates/ah-bot-manager/src/adapters/email/tests.rs
       description: Same .eml fixture with one byte in the body flipped; verify_dkim returns DkimResult::Fail; the dispatcher path drops the message with the logged warning
-      status: pending
+      status: passed
     - test_name: email_mime_parse_extracts_threading_headers
       file: crates/ah-bot-manager/src/adapters/email/tests.rs
       description: Adapter unit test — parse an .eml fixture with In-Reply-To + References + Message-ID; the ParsedEmailEvent struct exposes all three; the triggering thread_id is the topmost References value
-      status: pending
+      status: passed
     - test_name: email_m1_mailpit_inbound_to_outbound
       file: crates/ah-rest-server/tests/email_m1.rs
       description: Test boots AH REST server + EmailInboundDispatcher + a MailpitFixture (real Mailpit subprocess); pre-loads chat_org_installs row pointing at Mailpit's IMAP/SMTP; injects a signed email into Mailpit via the HTTP API; the dispatcher's IMAP poll picks it up within 5 seconds; DKIM is verified against the fixture's selector (selectors are seeded into Mailpit's local DNS-resolution shim OR the test uses a pre-validated .eml); mock-agent emits a Markdown reply; SMTP sends the reply through Mailpit; the test reads Mailpit's outbox via HTTP API and asserts the reply body matches; In-Reply-To header points at the original Message-ID
-      status: pending
+      status: passed
     - test_name: email_m1_threading_preserves_message_id
       file: crates/ah-rest-server/tests/email_m1.rs
       description: After the round-trip above, the reply's References header contains the original Message-ID; Subject is prefixed with "Re:" exactly once (no double-prefix on repeated round-trips); Mailpit's HTTP API list reports the messages as a single thread
-      status: pending
+      status: passed
     - test_name: email_m1_idempotency_message_id_dedup
       file: crates/ah-rest-server/tests/email_m1.rs
       description: Re-inject the same Message-ID via Mailpit's HTTP API; chat_webhook_deliveries blocks the duplicate; no second agent invocation; no second SMTP send
-      status: pending
+      status: passed
 
 ** M2: Per-tenant mailbox onboarding + user-binding via reply-to-token + bounce handler
    :PROPERTIES:

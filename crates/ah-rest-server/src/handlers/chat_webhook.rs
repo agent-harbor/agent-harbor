@@ -57,7 +57,8 @@ use axum::{
 use std::sync::Arc;
 
 /// Networks the unified webhook handler accepts.
-const SUPPORTED_NETWORKS: &[&str] = &["telegram", "slack", "github", "gitlab", "linear"];
+const SUPPORTED_NETWORKS: &[&str] =
+    &["telegram", "slack", "github", "gitlab", "linear", "email"];
 
 /// `POST /api/v1/chat/{network}/webhook/{secret}`.
 ///
@@ -81,8 +82,37 @@ pub async fn handle_webhook(
         "github" => handle_github(state, secret, headers, body).await,
         "gitlab" => handle_gitlab(state, secret, headers, body).await,
         "linear" => handle_linear(state, secret, headers, body).await,
+        "email" => handle_email(state, secret, headers, body).await,
         _ => generic_404(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Email-Channel M1: no webhook — IMAP-pull only.
+// ---------------------------------------------------------------------------
+//
+// The Email adapter does not accept inbound webhooks in M1.  It runs
+// the `MailboxPollLoop` task at server boot (see `server.rs`) and
+// consumes IMAP IDLE pushes / Mailpit HTTP-API polls from there.
+// M3's relay-mode (SendGrid / Mailgun / Postmark Inbound Parse) will
+// expose `POST /api/v1/chat/email/relay-webhook/{secret}` for those
+// providers.  This stub returns a defensive 200 with a JSON message
+// so external probes don't see the bare path 404.
+
+async fn handle_email(
+    _state: AppState,
+    _secret: String,
+    _headers: HeaderMap,
+    _body: Bytes,
+) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        r#"{"message":"email channel uses MailboxPoll (IMAP/HTTP-API) inbound transport, not webhooks; \
+            M3 will expose POST /api/v1/chat/email/relay-webhook/{secret} for SendGrid / Mailgun / \
+            Postmark relay-mode tenants"}"#,
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------

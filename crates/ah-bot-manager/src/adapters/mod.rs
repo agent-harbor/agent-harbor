@@ -27,6 +27,7 @@
 //! The top-level `crate::ConversationalChannel` trait is the
 //! network-agnostic contract every adapter implements.
 
+pub mod email;
 pub mod github;
 pub mod gitlab;
 pub mod linear;

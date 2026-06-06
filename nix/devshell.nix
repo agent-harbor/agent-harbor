@@ -119,6 +119,14 @@
           # PostgreSQL for multi-tenant development mode
           pkgs.postgresql_16 # PostgreSQL server and client tools
 
+          # Email-Channel M1: Mailpit is a single Go binary that
+          # provides a real SMTP listener + HTTP API for the
+          # Email-Channel integration tests in
+          # `crates/ah-rest-server/tests/email_m1.rs`.  The fixture
+          # spawns it as a subprocess; tests panic with a clear
+          # install hint if the binary is missing from PATH.
+          pkgs.mailpit
+
           # Identity provider testing services (M3: Vault, M6: SPIRE)
           pkgs.spire # SPIFFE Runtime Environment for SVID provisioning
 

@@ -53,6 +53,10 @@ pub enum BodyFormat {
     SlackBlockKit,
     /// CommonMark / GitHub-flavoured Markdown.
     GfmMarkdown,
+    /// Email-Channel M1: multipart MIME body — `text/plain` plus an
+    /// optional `text/html` alternative.  The dispatcher renders the
+    /// agent's canonical Markdown into both legs.
+    EmailMultipart,
 }
 
 /// How a network identifies "this message is addressed to the bot".
@@ -95,6 +99,12 @@ pub enum MentionResolution {
     /// mode).  No string-scan or structured-field comparison required —
     /// the classifier short-circuits to "invoke" on every inbound.
     EventDriven,
+    /// Email-Channel M1: the bot's mailbox address appears in the
+    /// `To:` or `Cc:` header of the inbound message.  No body scan —
+    /// the transport layer's recipient field IS the addressing.  The
+    /// classifier short-circuits to "invoke" on every inbound that
+    /// passes the recipient-match.
+    Addressed,
 }
 
 /// Installation auth model — how the bot/app obtains credentials.
@@ -154,6 +164,13 @@ pub enum InstallationAuthModel {
         /// access token (`"installation.id"` on GitHub).
         installation_id_field: String,
     },
+    /// Email-Channel M1: paired IMAP + SMTP credentials, both
+    /// envelope-encrypted under the per-tenant DEK.  The supervisor
+    /// authenticates to IMAP for inbound polling and to SMTP for
+    /// outbound replies.  Onboarding (M2) inserts the credentials
+    /// after validating them via an IMAP LOGIN + SMTP MAIL FROM
+    /// ping.
+    EmailMailbox,
 }
 
 /// Webhook signature verification scheme.
@@ -179,6 +196,12 @@ pub enum WebhookSignatureScheme {
     },
     /// Per-platform proprietary scheme (no built-in variant fits).
     Custom,
+    /// Email-Channel M1: no webhook at all.  The IMAP-pull inbound
+    /// transport is the only path; the dispatcher dedup-keys on
+    /// `Message-ID` extracted from the parsed envelope.  M3's
+    /// relay-mode fallback (SendGrid / Mailgun / Postmark Inbound
+    /// Parse) will introduce per-relay variants here.
+    NoWebhook,
 }
 
 /// Where the verification secret used by [`WebhookSignatureScheme::HmacSha256`]
@@ -229,6 +252,11 @@ pub enum InboundTransport {
     /// Persistent WebSocket / gateway connection (Discord, Slack Socket
     /// Mode).
     Gateway,
+    /// Email-Channel M1: long-lived IMAP IDLE connection (or
+    /// HTTP-API poll loop, in the M1 Mailpit integration tests) per
+    /// install's mailbox.  The supervisor owns one task per install;
+    /// each new UID triggers a fetch + parse + DKIM-verify + dispatch.
+    MailboxPoll,
 }
 
 /// What attention model the network supports.

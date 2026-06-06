@@ -186,6 +186,33 @@ serial_test = "3"
 tempfile = "3"
 tracing-test = "0.2"
 wiremock = "0.6"
+# Email-Channel M1: locate the `mailpit` binary on PATH for the
+# MailpitFixture test helper.  Fixture panics with an install hint
+# when the binary is missing — tests are NOT skipped.
+which = "6"
+# Email-Channel M1: SMTP client used by the MailpitFixture's
+# inject_raw helper (preserves a pre-signed DKIM Message-ID by
+# speaking SMTP directly instead of going through Mailpit's
+# `POST /send` rewrite path).
+lettre = { workspace = true }
+# Email-Channel M1: anyhow for the fixture's Result type.
+anyhow = { workspace = true }
+# Email-Channel M1: DKIM signing in the integration test fixture
+# (the test builds a fresh signed `.eml` per scenario so the
+# Message-ID is deterministic per test).
+cfdkim = { workspace = true }
+# Email-Channel M1: RSA key parsing for the integration test
+# fixture's DKIM signer (matches the unit-test dev-dep on
+# ah-bot-manager).
+rsa = { version = "0.9", features = ["pem"] }
+# Email-Channel M1: low-level mail parser used by the cfdkim signer
+# API surface in tests.
+mailparse = "0.14"
+# Email-Channel M1: slog Logger required by cfdkim's signer API.
+slog = "2.7"
+# Email-Channel M1: tracing-subscriber to surface dispatcher logs
+# when a test fails.
+tracing-subscriber = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, features = ["abi-7-40"] }

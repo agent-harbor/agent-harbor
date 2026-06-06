@@ -1937,6 +1937,22 @@ pub struct AppState {
     /// is about to expire, only one hits `/oauth/token`; the other
     /// waits on the per-install mutex.  Always populated.
     pub linear_refresh_locks: std::sync::Arc<crate::linear_inbound::LinearRefreshLocks>,
+
+    /// Email-Channel M1: optional dispatcher for inbound Email events.
+    /// When `None`, the boot path does not spawn a `MailboxPollLoop`
+    /// task — useful for non-email server boots and the unset-dispatcher
+    /// onboarding tests.
+    pub email_dispatcher:
+        Option<std::sync::Arc<dyn crate::email_inbound::EmailInboundDispatcher>>,
+
+    /// Email-Channel M1: per-row Email API client resolver.  When
+    /// `None`, the boot path constructs a fresh
+    /// [`ah_bot_manager::RealEmailApiClient`] with the system-DNS
+    /// resolver; tests override with a resolver that returns a
+    /// per-row [`ah_bot_manager::MailpitHttpEmailApiClient`] +
+    /// `StaticDkimResolver`.
+    pub email_api_per_row:
+        Option<std::sync::Arc<dyn crate::email_inbound::EmailApiClientResolver>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

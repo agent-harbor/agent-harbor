@@ -199,6 +199,31 @@ impl ChatOrgInstallStore {
         Ok(row.map(row_to_install))
     }
 
+    /// Email-Channel M1: list every active install matching
+    /// `channel_type` across all tenants.  Used by the email
+    /// `MailboxPollLoop` to find the single install row to drive.
+    /// M3's `OrgInstallSupervisor` consumes the same list to spawn
+    /// one task per install.
+    pub async fn list_active_by_channel_type(
+        &self,
+        channel_type: &str,
+    ) -> Result<Vec<ChatOrgInstall>, ChatOrgInstallError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
+                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   installed_at, revoked_at, install_metadata, enterprise_id
+            FROM chat_org_installs
+            WHERE channel_type = ? AND revoked_at IS NULL
+            ORDER BY installed_at DESC
+            "#,
+        )
+        .bind(channel_type)
+        .fetch_all(self.db.pool())
+        .await?;
+        Ok(rows.into_iter().map(row_to_install).collect())
+    }
+
     /// List every active install for `tenant_id` matching `channel_type`.
     /// Used by M2's `invite-dm` handler to resolve the workspace token
     /// when a tenant admin wants to message a Slack user.

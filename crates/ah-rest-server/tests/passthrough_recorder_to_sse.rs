@@ -198,6 +198,8 @@ impl PassthroughRecorderTestHarness {
             linear_refresh_locks: std::sync::Arc::new(
                 ah_rest_server::linear_inbound::LinearRefreshLocks::new(),
             ),
+            email_dispatcher: None,
+            email_api_per_row: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

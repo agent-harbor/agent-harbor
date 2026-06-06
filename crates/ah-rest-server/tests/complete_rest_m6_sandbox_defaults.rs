@@ -201,6 +201,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         linear_refresh_locks: std::sync::Arc::new(
             ah_rest_server::linear_inbound::LinearRefreshLocks::new(),
         ),
+        email_dispatcher: None,
+        email_api_per_row: None,
     };
 
     let server = Server::with_state(config, state).await?;

@@ -86,6 +86,12 @@ pub use telegram_api::{
     Update, User, WebhookInfo,
 };
 
+pub use adapters::email::{
+    DkimResult as EmailDkimResult, EMAIL_CHANNEL_TYPE, EmailApiClient, EmailError,
+    EmailInboxStream, InboundMessageUid, MailpitHttpEmailApiClient, OutboundEmail,
+    ParsedEmail as ParsedEmailMessage, ParsedEmailEvent, RawEmail, RealEmailApiClient,
+    SpfRecord, SpfResult, StaticDkimResolver,
+};
 pub use adapters::github::{
     DEFAULT_PER_INSTALL_CONCURRENCY, GITHUB_CHANNEL_TYPE, GITHUB_DELIVERY_HEADER,
     GITHUB_EVENT_HEADER, GITHUB_SIGNATURE_HEADER, GitHubApiClient, GitHubComment, GitHubError,

@@ -451,6 +451,29 @@ lettre = { version = "0.11", default-features = false, features = [
   "builder",
 ] }
 
+# Email-Channel M1: MIME parsing for inbound emails (headers, multipart,
+# threading: Message-ID / In-Reply-To / References).
+mail-parser = "0.11"
+
+# Email-Channel M1: async IMAP client for the `MailboxPoll` inbound
+# transport (IDLE + UID fetch).  Not exercised against IMAP in the M1
+# Mailpit fixture (Mailpit 1.29.6 has no IMAP listener) but the
+# RealEmailApiClient surface is shipped so M3 can wire production.
+async-imap = "0.11"
+
+# Email-Channel M1: DKIM signature verification.  Pure-Rust impl that
+# accepts a custom DNS resolver so tests can supply the fixture's
+# public key without hitting real DNS.
+cfdkim = "0.3"
+
+# Email-Channel M1: DNS resolver used by the production DKIM + SPF
+# paths.  cfdkim 0.3 ships against trust-dns-resolver 0.23; we use
+# the same crate so we can share the resolver between DKIM and SPF.
+trust-dns-resolver = { version = "0.23", default-features = false, features = [
+  "tokio-runtime",
+  "system-config",
+] }
+
 # Concurrent hash maps with fine-grained locking
 dashmap = "6.1"
 

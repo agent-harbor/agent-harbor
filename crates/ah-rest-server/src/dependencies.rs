@@ -392,6 +392,13 @@ impl DefaultServerDependencies {
             linear_refresh_locks: std::sync::Arc::new(
                 crate::linear_inbound::LinearRefreshLocks::new(),
             ),
+            // Email-Channel M1: dispatcher + per-row resolver default
+            // to `None` so the boot path does not spawn a
+            // `MailboxPollLoop` task.  Tests wire both fields after
+            // calling `into_state` and BEFORE calling
+            // `Server::with_state`.
+            email_dispatcher: None,
+            email_api_per_row: None,
         };
 
         Ok(Self {

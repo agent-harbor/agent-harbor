@@ -148,6 +148,34 @@ impl Server {
         // sweeping can call `sweep_pause_state_once` directly.
         let _sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
 
+        // Email-Channel M1: when an email dispatcher + per-row
+        // resolver are wired, spawn the single-install MailboxPoll
+        // loop.  M1 supports ONE install per boot — the loop reads
+        // the first non-revoked email install row from the DB and
+        // polls it forever.  M3's `OrgInstallSupervisor` generalizes
+        // to many installs with a global concurrency semaphore.
+        if let (Some(dispatcher), Some(resolver)) =
+            (state.email_dispatcher.clone(), state.email_api_per_row.clone())
+        {
+            if let Ok(rows) = state
+                .chat_org_installs
+                .list_active_by_channel_type(ah_bot_manager::EMAIL_CHANNEL_TYPE)
+                .await
+            {
+                if let Some(install) = rows.into_iter().next() {
+                    let client = resolver.resolve(&install);
+                    let deliveries = state.chat_webhook_deliveries.clone();
+                    let _handle = crate::email_inbound::spawn_mailbox_poll_loop(
+                        install,
+                        client,
+                        dispatcher,
+                        deliveries,
+                        std::time::Duration::from_millis(250),
+                    );
+                }
+            }
+        }
+
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
         let app = Self::build_app(state.clone(), &config);
         Ok(Self {

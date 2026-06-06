@@ -363,6 +363,8 @@ impl MockServerDependencies {
             linear_refresh_locks: std::sync::Arc::new(
                 crate::linear_inbound::LinearRefreshLocks::new(),
             ),
+            email_dispatcher: None,
+            email_api_per_row: None,
         };
 
         Ok(Self {
@@ -1658,6 +1660,8 @@ impl RealAgentDependencies {
             linear_refresh_locks: std::sync::Arc::new(
                 crate::linear_inbound::LinearRefreshLocks::new(),
             ),
+            email_dispatcher: None,
+            email_api_per_row: None,
         };
 
         Ok(Self {

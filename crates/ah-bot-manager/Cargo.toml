@@ -97,7 +97,58 @@ uuid = { workspace = true }
 # Zeroize plaintext key material on drop.
 zeroize = { version = "1.6", features = ["zeroize_derive"] }
 
+# Email-Channel M1: SMTP transport for outbound replies.
+lettre = { workspace = true }
+
+# Email-Channel M1: MIME parser used to extract Message-ID /
+# In-Reply-To / References / From / To / Cc / Subject and the
+# text+html bodies from the raw RFC 5322 blob the IMAP/HTTP-API
+# fetch returns.
+mail-parser = { workspace = true }
+
+# Email-Channel M1: async IMAP client.  Reserved for M3's
+# MailboxPollWorker supervisor (which will bridge tokio TCP streams
+# via `tokio-util::compat` + add TLS); M1 integration tests exercise
+# the Mailpit HTTP-API client instead (Mailpit 1.29.6 has no IMAP
+# listener).  Keeping the dep in M1 guarantees Cargo.lock convergence
+# between M1 and M3.
+async-imap = { workspace = true }
+
+# Email-Channel M1: DKIM signature verification.  Accepts a custom
+# resolver via the `cfdkim::DnsLookup` trait — tests provide a stub
+# that returns the fixture's public TXT record without hitting real
+# DNS.
+cfdkim = { workspace = true }
+
+# Email-Channel M1: DNS resolver used by the production DKIM/SPF
+# paths.  cfdkim 0.3 ships against trust-dns-resolver 0.23; we use
+# the same crate so we can share the resolver between DKIM and SPF
+# without a second DNS-client dep.
+trust-dns-resolver = { workspace = true }
+
+# Email-Channel M1: futures combinators used by the cfdkim Lookup
+# trait return type and the IMAP/HTTP-poll stream surface.
+futures = { workspace = true }
+
+# Email-Channel M1: low-level RFC 5322 parser used by the DKIM
+# verifier — cfdkim's verify_email_with_resolver takes a
+# `mailparse::ParsedMail`, so the adapter needs the same crate for
+# the verify_dkim path.  Already pulled transitively by cfdkim 0.3.
+mailparse = "0.14"
+
+# Email-Channel M1: structured logging facade `slog`.  cfdkim's
+# verifier API requires an `slog::Logger`.  We construct
+# `Logger::root(slog::Discard, slog::o!())` to discard log output
+# (production uses the `tracing` stack; DKIM internals are
+# debug-level only).
+slog = "2.7"
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true }
 wiremock = "0.6"
+# Email-Channel M1: RSA key parsing for the DKIM signed-fixture
+# generation in `adapters/email/tests.rs`.  cfdkim already pulls
+# `rsa` 0.9 transitively so this dev-dep matches without adding a
+# fresh crate to the workspace.
+rsa = { version = "0.9", features = ["pem"] }

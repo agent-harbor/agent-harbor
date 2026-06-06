@@ -24,6 +24,7 @@ pub mod editor_retarget;
 pub mod error;
 pub mod executor;
 pub mod fleet_assignment;
+pub mod email_inbound;
 pub mod github_inbound;
 pub mod gitlab_inbound;
 pub mod group_attention;
