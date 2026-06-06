@@ -644,6 +644,18 @@ test-in-vm-agentfs:
 test-in-vm-electron-app:
     just test-in-vm electron-app
 
+# Operator escape hatch: run the workspace test suite inside a pre-built
+# Tart VM. This is the WORKING path today while ah-harness-vm's real
+# backends are still landing (M37). The script syncs the worktree into
+# the guest, runs `cargo nextest run --workspace` with mold + slim debug
+# info, and streams output back to target/vm-tests/<timestamp>.log.
+#
+# Requires a one-time VM build (see scripts/run-test-suite-in-vm.sh
+# header for the prereq checklist). Forward extra args to nextest after
+# `--`, e.g.  just test-in-vm-tart -- -p ah-tui --no-fail-fast
+test-in-vm-tart *args:
+    ./scripts/run-test-suite-in-vm.sh {{args}}
+
 # Validate the test-isolation plan without spawning any backend. Use
 # this to check your --vcpus / --ram-mib / --workspace combinations
 # before kicking off a real run.
@@ -665,9 +677,13 @@ test-all *args:
     HOST. This has been known to lock up macOS developer machines (heavy
     parallel cargo + FUSE-heavy AgentFS tests + electron e2e load).
     The recommended way to run the heavy suite is:
-        just test-in-vm
-    which executes the suite INSIDE a NixOS aarch64 guest VM and pulls
-    the JUnit XML back to target/nextest/test-in-vm/junit.xml.
+        just test-in-vm-tart       (working today, Tart-based escape hatch)
+        just test-in-vm            (NixOS-backed harness — mock backend
+                                    until M37 wires real backends in)
+    Both execute the suite INSIDE a guest VM so a runaway linker or
+    leaked FUSE mount cannot OOM-kill the host. The Tart path streams
+    output to target/vm-tests/<timestamp>.log; the harness path drops
+    JUnit XML at target/nextest/test-in-vm/junit.xml.
     If you are running this from a CI worker that ALREADY isolates the
     test run (its own container, VM, or runner sandbox), set
     AH_TEST_ALL_ACK=1 in the environment to skip this warning.
