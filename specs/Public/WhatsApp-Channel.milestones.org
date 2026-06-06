@@ -1,0 +1,209 @@
+#+TITLE: WhatsApp Channel Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin with M1 after Email-Channel lands.  WhatsApp is the seventh conversational-channel adapter and the first that targets a mass-consumer surface (mobile phones). The Cloud API webhook + signature shape is nearly identical to GitHub's X-Hub-Signature-256, so most of the M1 work is REST plumbing around Meta's Graph API endpoints + handling the 24-hour session-message window.
+  :last_updated: 2026-06-06
+  :current_milestone: pending
+  :executive_summary: Three-milestone plan to ship WhatsApp Business as a ConversationalChannel: M1 WhatsAppApiClient (Cloud API Graph endpoints) + X-Hub-Signature webhook + session-message outbound + template-message support; M2 per-tenant phone-number install + per-user phone-number bindings + 24h session-window enforcement; M3 multi-tenant supervisor + Cloud API rate-limit handling + production cutover.  Tests run against the Cloud API via wiremock; AH runs for real throughout.  WhatsApp is SlidingWindow per-recipient (1:1 conversations); group MMS is out of scope for v1.
+  :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Let any Agent Harbor tenant integrate a WhatsApp Business mailbox with the Manager Agent.  End users send a WhatsApp message to the tenant's WhatsApp Business phone number; the agent replies via the WhatsApp Cloud API.  Per-user bindings established via signed-token onboarding flow (the user texts the token to the bot's number).
+  :END:
+
+  WhatsApp is the **seventh conversational-channel adapter** and
+  introduces one first-time abstraction:
+
+  1. **24-hour session window.** WhatsApp Business has a strict
+     compliance rule: outside a 24-hour window since the user's last
+     message, the bot may NOT send free-form messages — only
+     pre-approved =template messages= (rendered with parameter
+     substitution).  The adapter tracks the session window per
+     recipient phone number and selects between session-message and
+     template-message outbound modes automatically.
+
+  Phone numbers are stable globally-unique identifiers (E.164 format,
+  e.g. =+14155551234=); they are the natural =platform_user_id= for
+  WhatsApp bindings.  The bot's phone number IS the tenant's install —
+  there's no group-room concept (group chat is on Meta's roadmap but
+  not generally available via the Cloud API as of writing).
+
+  **Mock-first development with wiremock for Cloud API.** The Cloud
+  API is HTTPS REST; wiremock substitutes for =graph.facebook.com=.
+  The X-Hub-Signature-256 webhook signature scheme is identical to
+  GitHub's, so the existing HMAC-SHA256 verifier is reused.
+
+  Research that motivated this plan: see =project_whatsapp_research.md=
+  in the AH memory store for the per-feature breakdown.
+
+* Milestones
+
+** M1: WhatsAppApiClient + webhook + session-message outbound + template support
+   :PROPERTIES:
+   :status: pending
+   :depends_on: Email-Channel M3
+   :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
+   :END:
+
+   Ship the adapter and prove a single inbound text → mock-agent invocation → outbound reply round-trip against wiremock Cloud API.  No user binding, no per-tenant install — the test pre-loads =chat_org_installs= rows directly.
+
+*** Deliverables
+    - [ ] =crates/ah-bot-manager/src/adapters/whatsapp/= new module:
+      - [ ] =WhatsAppApiClient= trait: =send_text_message=, =send_template_message=, =send_interactive_message=, =mark_as_read=, =upload_media=, =download_media=, =get_business_profile=
+      - [ ] =RealWhatsAppApiClient= built on =reqwest=; configurable base URL (default =https://graph.facebook.com/v18.0/=); uses =install.extra.access_token= bearer auth
+      - [ ] =MockWhatsAppApiClient= — recording proxy following the existing per-network mock pattern
+    - [ ] =impl ConversationalChannel for RealWhatsAppApiClient= declaring:
+      - [ ] =channel_type() = "whatsapp"=
+      - [ ] =conversation_unit() = SlidingWindow { default_n: 10 }= (per-recipient 1:1)
+      - [ ] =body_format() = BodyFormat::Markdown= (WhatsApp accepts basic Markdown: =*bold*=, =_italic_=, =~strikethrough~=, =`code`=)
+      - [ ] =mention_resolution() = MentionResolution::Addressed= (every inbound from a known phone number IS addressed to the bot)
+      - [ ] =auth_model() = InstallationAuthModel::BotToken= (the Cloud API access token is a long-lived per-app token; Meta calls it "permanent access token" once the app is in Live mode)
+      - [ ] =webhook_signature_scheme() = HmacSha256 { header: "X-Hub-Signature-256", secret_source: PerInstallSecret }=
+      - [ ] =recommended_inbound_transport() = InboundTransport::Webhook=
+      - [ ] =attention_capability() = AttentionCapability::FullReadActOnMention=
+      - [ ] =extract_delivery_id(headers) = body.entry[0].changes[0].value.messages[0].id= (the wamid; extracted from body not headers — adapter's webhook handler walks the JSON)
+    - [ ] Webhook handler extension in =chat_webhook.rs= for =network = "whatsapp"=:
+      - [ ] Verify =X-Hub-Signature-256= against =install_metadata.app_secret=
+      - [ ] Handle Meta's webhook-verification handshake (=GET= request with =hub.mode=subscribe&hub.challenge=<token>=) — return the challenge
+      - [ ] Parse the =entry[].changes[].value.messages[]= array; for each message dispatch via =WhatsAppInboundDispatcher=
+      - [ ] Acknowledge with 200 within 20 seconds (Meta retries on timeout)
+    - [ ] Session-window tracking:
+      - [ ] =SessionWindowTracker= per-recipient last-inbound-timestamp store (in-memory =Arc<Mutex<HashMap<phone, i64>>>=); on each inbound, update; on each outbound, check =now < last_inbound + 24h=
+      - [ ] If within session: =send_text_message= (free-form)
+      - [ ] If outside session: caller must provide a pre-approved =template_name=; otherwise =WhatsAppError::OutsideSessionWindow=
+    - [ ] Template messages:
+      - [ ] =WhatsAppTemplate { name, language_code, parameters: Vec<TemplateParameter> }=
+      - [ ] =send_template_message= renders the template via the Cloud API's =messages= endpoint with =\{type: "template", template: \{name, language, components\}\}=
+    - [ ] Interactive messages: =send_interactive_message= supports button + list payloads (M1 ships the API; M2 wires the click events into the dispatcher for /connect-style flows)
+    - [ ] Idempotency: dedupe by =wamid= in =chat_webhook_deliveries=
+
+*** Out of scope (later milestones)
+    - Per-tenant phone-number install + bot-handle provisioning (M2)
+    - Per-user binding flow (M2)
+    - Multi-tenant supervisor (M3)
+    - Cloud API rate-limit handling (M3)
+    - Production cutover (M3)
+
+*** Verification
+    - test_name: whatsapp_webhook_signature_verification
+      file: crates/ah-bot-manager/src/adapters/whatsapp/tests.rs
+      description: Adapter verify_signature accepts a body signed with the test app_secret in X-Hub-Signature-256; rejects tampered bodies; rejects missing/malformed header
+      status: pending
+    - test_name: whatsapp_session_window_tracker
+      file: crates/ah-bot-manager/src/adapters/whatsapp/tests.rs
+      description: Adapter unit test — record inbound at t=0; outbound at t=23h59m is allowed (free-form); outbound at t=24h1m requires a template_name; the test runs against a stubbed clock for determinism
+      status: pending
+    - test_name: whatsapp_template_message_render
+      file: crates/ah-bot-manager/src/adapters/whatsapp/tests.rs
+      description: Adapter unit test — render a 2-parameter template; assert the JSON body matches Meta's documented shape for a template-message POST
+      status: pending
+    - test_name: whatsapp_m1_inbound_to_outbound
+      file: crates/ah-rest-server/tests/whatsapp_m1.rs
+      description: Test boots AH REST server + WhatsAppInboundDispatcher + wiremock for graph.facebook.com; pre-loads chat_org_installs (phone_number_id, access_token); POSTs a scripted webhook payload at /api/v1/chat/whatsapp/webhook/{secret} with valid X-Hub-Signature-256; the dispatcher parses, fires mock-agent, sends a reply via Cloud API; wiremock observes the POST to /v18.0/<phone_number_id>/messages with the right body
+      status: pending
+    - test_name: whatsapp_m1_verification_handshake
+      file: crates/ah-rest-server/tests/whatsapp_m1.rs
+      description: GET /api/v1/chat/whatsapp/webhook/{secret}?hub.mode=subscribe&hub.challenge=test123&hub.verify_token=<configured> returns 200 with body "test123"; mismatched verify_token returns 403
+      status: pending
+    - test_name: whatsapp_m1_idempotency_wamid_dedup
+      file: crates/ah-rest-server/tests/whatsapp_m1.rs
+      description: POST the same webhook twice with the same wamid; chat_webhook_deliveries blocks the duplicate; no second agent invocation; no second Cloud API call
+      status: pending
+
+** M2: Phone-number install + signed-token user binding + 24h-window enforcement
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M1
+   :END:
+
+   Ship the onboarding paths so real tenants can connect their WhatsApp Business numbers + bind individual users.
+
+*** Deliverables
+    - [ ] Per-tenant phone-number install:
+      - [ ] =POST /api/v1/chat/whatsapp/install= with body =\{tenant_id, phone_number_id, business_account_id, access_token, app_secret, verify_token\}=
+      - [ ] AH validates the access_token by calling =GET /v18.0/<phone_number_id>= and confirming the response has the expected business_account_id
+      - [ ] Insert =chat_org_installs= row with envelope-encrypted access_token + app_secret
+      - [ ] Respond with the webhook URL the tenant configures in Meta's app dashboard
+    - [ ] User-binding flow (text-the-token):
+      - [ ] =POST /api/v1/chat/start-tokens= with =\{network: "whatsapp", tenant_id\}= returns =\{token, expires_at, deep_link\}= where deep_link is =https://wa.me/<bot_phone>?text=/bind%20<token>=
+      - [ ] User clicks the wa.me link OR sends a manual WhatsApp message with body =/bind <token>=
+      - [ ] AH's dispatcher parses the inbound, consumes the token, inserts =chat_user_bindings= keyed by =(channel_type="whatsapp", platform_user_id=<sender_phone_number>)=
+      - [ ] Confirmation reply sent via Cloud API
+    - [ ] Sender-allowlist enforcement: inbound from unbound numbers gets a friendly reply with the binding instructions (configurable via =install_metadata.send_unbound_hint=)
+    - [ ] 24-hour session-window enforcement in the production dispatcher:
+      - [ ] Each inbound bumps the session window for that phone number
+      - [ ] When the dispatcher's outbound path attempts a free-form send outside the window, it falls back to a pre-approved =agent_reply_template= (configurable per install) OR drops the message with =WhatsAppError::OutsideSessionWindow=
+    - [ ] Interactive replies — agent's reply may include button suggestions (M3 builds a richer interactive surface; M2 ships the basic button-array support)
+
+*** Out of scope
+    - Multi-tenant supervisor (M3)
+    - Cloud API rate-limit defense (M3)
+    - WhatsApp Flows (Meta's form-builder) (post-M3 follow-up)
+    - Production cutover (M3)
+
+*** Verification
+    - test_name: whatsapp_install_validates_access_token
+      file: crates/ah-rest-server/tests/whatsapp_m2.rs
+      description: wiremock stubs GET /v18.0/<phone_number_id> returning the business profile; POST /chat/whatsapp/install with valid creds inserts the row; with an invalid token (wiremock returns 401) returns 400 + no row inserted
+      status: pending
+    - test_name: whatsapp_user_bind_via_text_token
+      file: crates/ah-rest-server/tests/whatsapp_m2.rs
+      description: POST /chat/start-tokens with network=whatsapp returns a wa.me deep_link; POST a webhook payload with body "/bind <token>" From sender phone +14155551234; chat_user_bindings row inserted; confirmation reply observed in wiremock outbound
+      status: pending
+    - test_name: whatsapp_user_bind_rejects_replayed_token
+      file: crates/ah-rest-server/tests/whatsapp_m2.rs
+      description: Second webhook with same token — no second binding, no second reply
+      status: pending
+    - test_name: whatsapp_unbound_sender_gets_hint
+      file: crates/ah-rest-server/tests/whatsapp_m2.rs
+      description: Inbound from unbound number with send_unbound_hint=true triggers a friendly reply containing the bind instructions; without the flag set, the message is silently dropped
+      status: pending
+    - test_name: whatsapp_session_window_falls_back_to_template
+      file: crates/ah-rest-server/tests/whatsapp_m2.rs
+      description: Agent attempts outbound 25 hours after the last inbound; dispatcher falls back to the configured agent_reply_template; wiremock observes the template-message POST not the free-form text POST
+      status: pending
+
+** M3: Multi-tenant supervisor + Cloud API rate-limit defense + cutover
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] =OrgInstallSupervisor= picks up WhatsApp installs (push-webhook transport — no per-install task needed beyond the webhook handler)
+    - [ ] Cloud API rate-limit handling: track per-install request budget; on 429 responses parse Retry-After + back off; on 95% of documented budget consumed queue webhook deliveries
+    - [ ] Per-install observability: cumulative session messages, template messages, rate-limit hits surfaced via the existing manager-status REST endpoint
+    - [ ] Production cutover runbook =docs/operations/whatsapp-cutover.md=:
+      - [ ] Register a Meta Business app at developers.facebook.com
+      - [ ] Set up the WhatsApp Business product with a test phone number
+      - [ ] Pre-approve at least one =agent_reply_template= via the WhatsApp Business Manager
+      - [ ] Generate a permanent access token (System User token)
+      - [ ] Install via =POST /api/v1/chat/whatsapp/install=
+      - [ ] Run the canary scenario (send a test message; observe the reply)
+    - [ ] Cross-network matrix parity: add WhatsApp as a column in =crates/ah-rest-server/tests/chat_matrix_addressed_only.rs= (alongside Email)
+
+*** Verification
+    - test_name: whatsapp_rate_limit_pause_and_resume
+      file: crates/ah-rest-server/tests/whatsapp_m3.rs
+      description: wiremock returns 429 with Retry-After:2 on Cloud API send; AH supervisor pauses outbound for the install; subsequent webhook is queued; after the retry window resumes; the queued delivery completes
+      status: pending
+    - test_name: whatsapp_per_install_observability
+      file: crates/ah-rest-server/tests/whatsapp_m3.rs
+      description: After several inbound + outbound cycles, the manager-status endpoint surfaces session_messages_sent, template_messages_sent, and rate_limit_hits counters per install
+      status: pending
+    - test_name: whatsapp_e2e_real_business_canary
+      file: docs/operations/whatsapp-cutover.md (manual test plan)
+      description: Operator-driven manual cutover: register a real Meta app, provision a test phone number, install via /chat/whatsapp/install, send a real WhatsApp message from a personal phone, observe the agent's reply
+      status: pending
+    - test_name: chat_matrix_addressed_only_whatsapp
+      file: crates/ah-rest-server/tests/chat_matrix_addressed_only.rs
+      description: WhatsApp joins Email as a column in the Addressed-only matrix; every inbound is, by phone-number routing, addressed to the bot; the classifier returns Invoke unconditionally
+      status: pending
+
+* References
+  - WhatsApp Cloud API: https://developers.facebook.com/docs/whatsapp/cloud-api
+  - X-Hub-Signature-256: same as GitHub
+  - Template messages: https://developers.facebook.com/docs/whatsapp/cloud-api/guides/send-message-templates
