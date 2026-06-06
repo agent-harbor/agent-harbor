@@ -380,6 +380,8 @@ impl MockServerDependencies {
             whatsapp_metrics: std::sync::Arc::new(
                 crate::whatsapp_inbound::WhatsAppMetricsRegistry::new(),
             ),
+            irc_dispatcher: None,
+            irc_supervisor: None,
         };
 
         Ok(Self {
@@ -1692,6 +1694,8 @@ impl RealAgentDependencies {
             whatsapp_metrics: std::sync::Arc::new(
                 crate::whatsapp_inbound::WhatsAppMetricsRegistry::new(),
             ),
+            irc_dispatcher: None,
+            irc_supervisor: None,
         };
 
         Ok(Self {

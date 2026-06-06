@@ -2006,6 +2006,20 @@ pub struct AppState {
     /// `GET /api/v1/chat/whatsapp/metrics?install_id=<id>` endpoint.
     pub whatsapp_metrics:
         std::sync::Arc<crate::whatsapp_inbound::WhatsAppMetricsRegistry>,
+
+    /// IRC-Channel M1: optional dispatcher for inbound IRC PRIVMSG
+    /// events.  When `None`, the boot path does NOT spawn the
+    /// `IrcGatewaySupervisor` — useful for non-IRC server boots.
+    /// Tests inject a [`crate::irc_inbound::ScriptedIrcDispatcher`]
+    /// before calling `Server::with_state`.
+    pub irc_dispatcher: Option<std::sync::Arc<dyn crate::irc_inbound::IrcInboundDispatcher>>,
+
+    /// IRC-Channel M1: multi-install (single-install in M1) gateway
+    /// supervisor.  `None` when [`Self::irc_dispatcher`] is None or
+    /// when there are no active IRC installs.  Owns one persistent
+    /// TCP connection per active `chat_org_installs` row whose
+    /// `channel_type = "irc"`.
+    pub irc_supervisor: Option<std::sync::Arc<crate::irc_inbound::IrcGatewaySupervisor>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

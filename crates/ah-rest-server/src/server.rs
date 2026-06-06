@@ -183,6 +183,27 @@ impl Server {
             }
             maybe_state.email_supervisor = Some(supervisor);
         }
+
+        // IRC-Channel M1: when an IRC dispatcher is wired AND at
+        // least one active IRC install exists, spawn the
+        // `IrcGatewaySupervisor`.  M1 supports a single install (the
+        // supervisor enumerates every active row but the test path
+        // seeds one); M3 generalizes with reconnect backoff.
+        if let Some(dispatcher) = state.irc_dispatcher.clone() {
+            let install_store = state.chat_org_installs.clone();
+            let client: std::sync::Arc<dyn ah_bot_manager::IrcApiClient> =
+                std::sync::Arc::new(ah_bot_manager::RealIrcApiClient::new());
+            let supervisor = crate::irc_inbound::IrcGatewaySupervisor::new(
+                client,
+                dispatcher,
+                install_store,
+            );
+            if let Err(err) = supervisor.start_all().await {
+                tracing::warn!(error = %err, "irc supervisor: start_all failed");
+            }
+            maybe_state.irc_supervisor = Some(supervisor);
+        }
+
         let state = maybe_state;
 
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
@@ -190,6 +211,7 @@ impl Server {
         // Touch the supervisor so the unused-result warning doesn't fire
         // when no email installs are present.
         let _ = state.email_supervisor.as_ref();
+        let _ = state.irc_supervisor.as_ref();
         Ok(Self {
             config: config.clone(),
             app,

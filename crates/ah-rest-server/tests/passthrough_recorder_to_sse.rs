@@ -207,6 +207,8 @@ impl PassthroughRecorderTestHarness {
             whatsapp_session_tracker: std::sync::Arc::new(ah_bot_manager::SessionWindowTracker::new()),
             whatsapp_rate_limit: std::sync::Arc::new(ah_bot_manager::WhatsAppRateLimitState::new()),
             whatsapp_metrics: std::sync::Arc::new(ah_rest_server::whatsapp_inbound::WhatsAppMetricsRegistry::new()),
+            irc_dispatcher: None,
+            irc_supervisor: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

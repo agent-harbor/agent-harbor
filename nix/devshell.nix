@@ -127,6 +127,14 @@
           # install hint if the binary is missing from PATH.
           pkgs.mailpit
 
+          # IRC-Channel M1: ergo is a modern Go-based IRC server
+          # used by the ErgoFixture test helper in
+          # `crates/ah-rest-server/tests/irc_fixtures/`.  Mirrors the
+          # Mailpit pattern: the fixture spawns ergo as a subprocess;
+          # tests panic with a clear install hint if the binary is
+          # missing from PATH.
+          pkgs.ergochat
+
           # Identity provider testing services (M3: Vault, M6: SPIRE)
           pkgs.spire # SPIFFE Runtime Environment for SVID provisioning
 

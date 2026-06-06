@@ -426,6 +426,14 @@ impl DefaultServerDependencies {
             whatsapp_metrics: std::sync::Arc::new(
                 crate::whatsapp_inbound::WhatsAppMetricsRegistry::new(),
             ),
+            // IRC-Channel M1: dispatcher + supervisor default to `None`
+            // so the boot path does not open a persistent IRC TCP
+            // connection.  Tests wire `irc_dispatcher` after calling
+            // `into_state` and BEFORE calling `Server::with_state`; the
+            // supervisor is constructed by `Server::with_state` when an
+            // active IRC install + dispatcher are both present.
+            irc_dispatcher: None,
+            irc_supervisor: None,
         };
 
         Ok(Self {

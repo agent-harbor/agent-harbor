@@ -180,6 +180,13 @@ pub enum InstallationAuthModel {
     /// after validating them via an IMAP LOGIN + SMTP MAIL FROM
     /// ping.
     EmailMailbox,
+    /// IRC-Channel M1: generic credential pair (e.g. SASL PLAIN
+    /// nick + password).  Envelope-encrypted under the per-tenant DEK
+    /// in production; M1 carries credentials in `install.extra` for the
+    /// integration tests.  Distinct from [`Self::BotToken`] because
+    /// the credential is a `(username, password)` pair, not a single
+    /// long-lived token.
+    Credentials,
 }
 
 /// Webhook signature verification scheme.
@@ -266,6 +273,16 @@ pub enum InboundTransport {
     /// install's mailbox.  The supervisor owns one task per install;
     /// each new UID triggers a fetch + parse + DKIM-verify + dispatch.
     MailboxPoll,
+    /// IRC-Channel M1: long-lived TCP (or TLS in M3) connection per
+    /// install — the fifth `InboundTransport` class.  Distinct from
+    /// [`Self::Gateway`] (Discord / Slack Socket Mode WebSocket) and
+    /// [`Self::MailboxPoll`] (IMAP IDLE) because IRC carries its own
+    /// line-based wire protocol with PING/PONG liveness, server-side
+    /// JOIN/PART echoes, and SASL handshakes.  The
+    /// `IrcGatewaySupervisor` owns one [`super::ConversationalChannel`]
+    /// adapter per install + one reader task that decodes
+    /// [`super::ConversationalChannel`]-agnostic events.
+    IrcGateway,
 }
 
 /// What attention model the network supports.

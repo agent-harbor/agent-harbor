@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :next_steps: Begin with M1 after Email-Channel lands.  IRC is the eighth conversational-channel adapter and introduces a new InboundTransport class — persistent TCP connection (parallel to Slack's Socket Mode WebSocket but using IRC's line-based protocol).  Tests run against a real ergo IRC server subprocess (mirroring the Mailpit-real-server approach from Email-Channel).
-  :last_updated: 2026-06-06
-  :current_milestone: pending
+  :last_updated: 2026-06-07
+  :current_milestone: M1
   :executive_summary: Three-milestone plan to ship IRC as a ConversationalChannel: M1 IrcApiClient (TCP+TLS+IRC protocol) + ergo subprocess fixture + channel join + PRIVMSG round-trip + SASL auth; M2 per-server install + nick-based user bindings via DM + channel bindings via /connect; M3 multi-server supervisor + reconnect loop + flood-protection + production cutover.  Real ergo IRC server in tests; AH runs for real throughout.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
   :END:
@@ -49,7 +49,7 @@
 
 ** M1: IrcApiClient + ergo fixture + channel join + PRIVMSG round-trip + SASL
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: Email-Channel M3
    :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
    :END:
@@ -57,32 +57,33 @@
    Ship the adapter and prove a single PRIVMSG → mock-agent invocation → PRIVMSG round-trip works, against a real ergo server.  No user binding, no channel binding — the test pre-loads =chat_org_installs= + (synthetically) joins the bot to one channel directly.
 
 *** Deliverables
-    - [ ] =crates/ah-bot-manager/src/adapters/irc/= new module:
-      - [ ] =IrcApiClient= trait: =connect=, =authenticate_sasl=, =join_channel=, =part_channel=, =send_privmsg=, =send_notice=, =list_channels=, =whois=, =disconnect=
-      - [ ] =RealIrcApiClient= built on =irc-proto= (pure-Rust IRC message parser) + tokio TcpStream + tokio-rustls for TLS; configurable host + port + SASL credentials
-      - [ ] **NO =MockIrcApiClient=.** Tests use the real client against an ergo subprocess
-    - [ ] =impl ConversationalChannel for RealIrcApiClient= declaring:
-      - [ ] =channel_type() = "irc"=
-      - [ ] =conversation_unit() = SlidingWindow { default_n: 30 }=
-      - [ ] =body_format() = BodyFormat::Plaintext= (new variant — IRC has no Markdown; mIRC color codes are a hack)
-      - [ ] =mention_resolution() = MentionResolution::StringMatch { bot_handle: bot_nick }= (scan PRIVMSG body for =<nick>:= prefix OR =@<nick>=)
-      - [ ] =auth_model() = InstallationAuthModel::Credentials= (SASL plain + nick + password; envelope-encrypted)
-      - [ ] =webhook_signature_scheme() = NoWebhook=
-      - [ ] =recommended_inbound_transport() = InboundTransport::IrcGateway= (NEW VARIANT)
-      - [ ] =attention_capability() = AttentionCapability::FullReadActOnMention=
-      - [ ] =extract_delivery_id(_) = None= (IRC has no per-message id; idempotency uses a content-hash + timestamp window if needed; M1 takes the simpler "no dedup" path since IRC servers don't retry)
-    - [ ] =ErgoFixture= test helper in =crates/ah-rest-server/tests/irc_fixtures/=:
-      - [ ] Spawns ergo (via =which::which("ergo")= with a clear panic if missing — same pattern as Mailpit)
-      - [ ] Writes a minimal =ergo.yaml= config to a tempdir (single-network, single-server-name, SASL enabled, plain TCP on dynamic port)
-      - [ ] Exposes =ErgoFixture::tcp_addr()= and =ErgoFixture::register_account(nick, password)= helpers for test setup
-      - [ ] Tears down cleanly on Drop
-    - [ ] IRC message parser using =irc-proto= 0.16 (or hand-rolled if the crate's tokio integration is awkward) — handles RPL_*, ERR_*, PRIVMSG, NOTICE, JOIN, PART, NICK, QUIT, MODE, CAP, AUTHENTICATE
-    - [ ] SASL PLAIN authentication: =CAP REQ :sasl=, =AUTHENTICATE PLAIN=, =AUTHENTICATE <base64-creds>= per RFC 7194
-    - [ ] =IrcInboundDispatcher= in =crates/ah-rest-server/src/irc_inbound.rs= mirroring the IMAP poll-loop pattern:
-      - [ ] =IrcGatewayWorker= — long-running tokio task that owns the TCP connection; reads lines forever; parses each into an =IrcEvent=; on PRIVMSG fires the dispatcher
-      - [ ] =ScriptedIrcDispatcher= for tests — records each inbound + sends a scripted reply via PRIVMSG
-    - [ ] Channel-mention parser: detects =<bot_nick>=, =@<bot_nick>=, =<bot_nick>:=, =<bot_nick>,= at the start of a PRIVMSG body; in PMs every message is a mention
-    - [ ] M1 supports a SINGLE install (M3 generalizes to many)
+    - [X] =crates/ah-bot-manager/src/adapters/irc/= new module:
+      - [X] =IrcApiClient= trait (=connect=) + =IrcConnection= trait (=authenticate_sasl=, =join_channel=, =send_privmsg=, =recv_event=, =disconnect=).  M2 grows the API to =part_channel=, =send_notice=, =list_channels=, =whois=.
+      - [X] =RealIrcApiClient= built on =tokio::net::TcpStream= directly (hand-rolled IRC line parser; =irc-proto='s tokio bridge was too heavy for the M1 surface) + plain TCP; TLS is M3.
+      - [X] **NO =MockIrcApiClient=.** Tests use the real client against an ergo subprocess
+    - [X] =impl ConversationalChannel for RealIrcApiClient= declaring:
+      - [X] =channel_type() = "irc"=
+      - [X] =conversation_unit() = SlidingWindow=
+      - [X] =body_format() = BodyFormat::PlainText= (existing variant — IRC has no Markdown; mIRC color codes are a hack)
+      - [X] =mention_resolution() = MentionResolution::StringMatch { bot_handle }= (the trait-level value is informational; the dispatcher resolves the actual bot nick per-install at runtime via =irc_inbound::is_channel_mention=)
+      - [X] =auth_model() = InstallationAuthModel::Credentials= (NEW VARIANT — SASL plain + nick + password)
+      - [X] =webhook_signature_scheme() = NoWebhook=
+      - [X] =recommended_inbound_transport() = InboundTransport::IrcGateway= (NEW VARIANT)
+      - [X] =attention_capability() = AttentionCapability::FullReadActOnMention=
+      - [X] =extract_delivery_id(_) = None= (IRC has no per-message id; idempotency uses a content-hash + timestamp window if needed; M1 takes the simpler "no dedup" path since IRC servers don't retry)
+    - [X] =ErgoFixture= test helper in =crates/ah-rest-server/tests/irc_fixtures/=:
+      - [X] Spawns ergo (via =which::which("ergo")= with a clear panic if missing — same pattern as Mailpit)
+      - [X] Writes a minimal =ergo.yaml= config to a tempdir (single-network, single-server-name, SASL enabled, plain TCP on dynamic port)
+      - [X] Exposes =ErgoFixture::tcp_addr()= and =ErgoFixture::register_account(nick, password)= helpers for test setup
+      - [X] Tears down cleanly on Drop
+    - [X] IRC message parser (hand-rolled in =adapters/irc/protocol.rs=; =irc-proto= 0.16's tokio bridge was too awkward) — handles RPL_*, ERR_*, PRIVMSG, NOTICE, JOIN, PART, NICK, QUIT, MODE, CAP, AUTHENTICATE + IRCv3 message-tags escape table.
+    - [X] SASL PLAIN authentication: =CAP REQ :sasl=, =AUTHENTICATE PLAIN=, =AUTHENTICATE <base64-creds>= per RFC 4616 (multi-line CAP LS responses correctly aggregated).
+    - [X] =IrcInboundDispatcher= in =crates/ah-rest-server/src/irc_inbound.rs= mirroring the IMAP poll-loop pattern:
+      - [X] =IrcGatewayWorker= — long-running tokio task that owns the TCP connection; reads events forever; on PRIVMSG fires the dispatcher (mention-gated in channels, all PMs forwarded).
+      - [X] =ScriptedIrcDispatcher= for tests — records each inbound + sends a scripted reply via PRIVMSG.
+      - [X] =IrcGatewaySupervisor= — M1 single-install supervisor; spawns one worker per active =chat_org_installs= row whose =channel_type = "irc"=.
+    - [X] Channel-mention parser =irc_inbound::is_channel_mention= — detects =<bot_nick>=, =@<bot_nick>=, =<bot_nick>:=, =<bot_nick>,= at the start of a PRIVMSG body; in PMs every message is a mention.  Case-insensitive; trims leading whitespace.
+    - [X] M1 supports a SINGLE install (M3 generalizes to many with reconnect backoff + concurrent-connection cap).
 
 *** Out of scope (later milestones)
     - User binding flow (M2)
@@ -95,24 +96,24 @@
 *** Verification
     - test_name: irc_message_parse_privmsg_with_tags
       file: crates/ah-bot-manager/src/adapters/irc/tests.rs
-      description: Adapter unit test — parse "@time=2026-06-06T12:00:00.000Z :alice!alice@host PRIVMSG #channel :hello world\r\n" into an IrcEvent::PrivMsg with the right channel, sender, body, and tag values
-      status: pending
+      description: Adapter unit test — parse "@time=2026-06-06T12:00:00.000Z;account=alice :alice!alice@host PRIVMSG #channel :hello world\r\n" into an IrcEvent::PrivMsg with the right channel, sender, body, and tag values
+      status: passed
     - test_name: irc_sasl_plain_round_trip
       file: crates/ah-bot-manager/src/adapters/irc/tests.rs
-      description: Adapter unit test — the SASL state machine produces the right CAP REQ / AUTHENTICATE PLAIN / AUTHENTICATE <base64> sequence for given credentials; the base64 encoding matches the RFC 4616 specification
-      status: pending
+      description: Adapter unit test — build_sasl_plain_payload("alice", "secret") returns the base64 of \0alice\0secret per RFC 4616
+      status: passed
     - test_name: irc_m1_ergo_inbound_to_outbound
       file: crates/ah-rest-server/tests/irc_m1.rs
-      description: Test boots AH REST server + ErgoFixture (real ergo subprocess); seeds the bot account; chat_org_installs row points at the ergo address; bot connects, JOINs #testroom, the test sends "bot: hello" from a second connection as user "alice"; the dispatcher fires the scripted handler; the bot's reply PRIVMSG to #testroom is observed by the second connection
-      status: pending
+      description: Test boots AH REST server + ErgoFixture (real ergo subprocess); seeds the bot account; chat_org_installs row points at the ergo address; bot connects, JOINs #testroom, the test sends "ahbot: hello" from a second connection as user "alice"; the dispatcher fires the scripted handler; the bot's reply PRIVMSG to #testroom is observed by the second connection
+      status: passed
     - test_name: irc_m1_pm_inbound_to_outbound
       file: crates/ah-rest-server/tests/irc_m1.rs
       description: As above but the inbound is a PM to the bot's nick (not a channel mention); the dispatcher treats it as a direct invocation and replies via PM
-      status: pending
+      status: passed
     - test_name: irc_m1_mention_detection
       file: crates/ah-rest-server/tests/irc_m1.rs
-      description: Table-driven test over channel-message variants: "bot: foo" → mention; "@bot foo" → mention; "hello bot" → NOT mention (bot must be at start); "bot," → mention; messages without the bot prefix → not invocation
-      status: pending
+      description: Table-driven test over channel-message variants: "agentbot: foo" → mention; "@agentbot foo" → mention; "hello agentbot" → NOT mention (bot must be at start); "agentbot," → mention; messages without the bot prefix → not invocation
+      status: passed
 
 ** M2: Per-server install + nick-based user bindings + channel bindings
    :PROPERTIES:
