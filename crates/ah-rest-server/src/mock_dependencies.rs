@@ -374,6 +374,12 @@ impl MockServerDependencies {
             whatsapp_session_tracker: std::sync::Arc::new(
                 ah_bot_manager::SessionWindowTracker::new(),
             ),
+            whatsapp_rate_limit: std::sync::Arc::new(
+                ah_bot_manager::WhatsAppRateLimitState::new(),
+            ),
+            whatsapp_metrics: std::sync::Arc::new(
+                crate::whatsapp_inbound::WhatsAppMetricsRegistry::new(),
+            ),
         };
 
         Ok(Self {
@@ -1679,6 +1685,12 @@ impl RealAgentDependencies {
             whatsapp_api_per_row: None,
             whatsapp_session_tracker: std::sync::Arc::new(
                 ah_bot_manager::SessionWindowTracker::new(),
+            ),
+            whatsapp_rate_limit: std::sync::Arc::new(
+                ah_bot_manager::WhatsAppRateLimitState::new(),
+            ),
+            whatsapp_metrics: std::sync::Arc::new(
+                crate::whatsapp_inbound::WhatsAppMetricsRegistry::new(),
             ),
         };
 

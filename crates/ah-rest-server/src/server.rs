@@ -148,6 +148,15 @@ impl Server {
         // sweeping can call `sweep_pause_state_once` directly.
         let _sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
 
+        // WhatsApp-Channel M3: spawn the rate-limit sweeper task.  Same
+        // 5 s cadence as GitHub's; drains queued deliveries for any
+        // install whose pause window has elapsed and re-dispatches each
+        // through the regular dispatcher path.  Tests drive a single
+        // tick deterministically via
+        // [`crate::whatsapp_inbound::sweep_rate_limit_once`].
+        let _whatsapp_sweeper =
+            crate::whatsapp_inbound::spawn_rate_limit_sweeper(state.clone());
+
         // Email-Channel M3: when an email dispatcher + per-row
         // resolver are wired, spawn the multi-tenant
         // `MailboxPollSupervisor`.  One worker per active install row
@@ -1004,6 +1013,12 @@ impl Server {
             .route(
                 "/chat/whatsapp/install",
                 post(handlers::whatsapp_oauth::install),
+            )
+            // WhatsApp-Channel M3: per-install observability counters
+            // (session messages, template messages, rate-limit hits).
+            .route(
+                "/chat/whatsapp/metrics",
+                get(handlers::whatsapp_oauth::metrics),
             )
             // Email-Channel M3: relay-mode inbound webhook (SendGrid /
             // Mailgun / Postmark).

@@ -24,6 +24,7 @@
 //! This documents the contract for future XMPP / Matrix adapters that
 //! join the matrix.
 
+mod chat_matrix;
 mod email_fixtures;
 
 use std::collections::HashMap;
@@ -224,4 +225,98 @@ async fn chat_matrix_addressed_only_email() {
     let (install, event) = &seen[0];
     assert_eq!(install.platform_org_id, BOT_EMAIL);
     assert_eq!(event.parsed.from, "alice@example.com");
+}
+
+// ---------------------------------------------------------------------------
+// WhatsApp column — Addressed-only contract
+// ---------------------------------------------------------------------------
+//
+// WhatsApp's `MentionResolution` is `Addressed`: every inbound from a
+// known phone number IS addressed to the bot, regardless of body
+// content.  The matrix scenario pushes 3 ambient text messages from
+// a bound sender and asserts the scripted inner dispatcher recorded
+// 3 events — confirming the classifier returns Invoke
+// unconditionally.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_matrix_addressed_only_whatsapp() {
+    use ah_bot_manager::MockWhatsAppApiClient;
+    use chat_matrix::adapters::whatsapp::WhatsAppMatrixAdapter;
+    use chat_matrix::ChatMatrixAdapter;
+
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        // The matrix harness must NOT share an in-memory DB across
+        // tests — each `:memory:` opens a fresh SQLite pool which the
+        // encryption layer authenticates against, but the aliasing
+        // behaviour in shared-cache mode bites us elsewhere.  A
+        // unique temp-file keeps WAL semantics + isolation.
+        database_path: {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            let n = N.fetch_add(1, Ordering::SeqCst);
+            let p = std::env::temp_dir().join(format!(
+                "ah_matrix_addressed_only_whatsapp_{pid}_{n}.sqlite"
+            ));
+            let _ = std::fs::remove_file(&p);
+            format!("sqlite:{}", p.display())
+        },
+        ..ServerConfig::default()
+    };
+
+    let mut state = DefaultServerDependencies::new(config.clone())
+        .await
+        .expect("deps")
+        .into_state();
+
+    let adapter = WhatsAppMatrixAdapter::new();
+    let ctx = adapter
+        .setup_install_with_binding(&mut state, "ws-whatsapp-addressed-only")
+        .await;
+
+    let server = Server::with_state(config, state.clone()).await.expect("server");
+    let bound = server.bind().await.expect("bind");
+    let addr = bound.local_addr();
+    let _serve = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    // Push 3 ambient text messages.  Every one is treated as
+    // addressed-to-the-bot by the classifier — the bound sender's
+    // phone number IS the address signal.
+    for i in 0..3 {
+        adapter
+            .push_ambient_event(addr, &ctx, &format!("addressed-only ambient {i}"))
+            .await
+            .expect("push ambient");
+    }
+
+    // Wait for 3 outbound replies (one per inbound).  The wrapper
+    // captures every outbound through the mock client's outbox.
+    let mock = ctx
+        .mock_client
+        .clone()
+        .downcast::<MockWhatsAppApiClient>()
+        .expect("downcast whatsapp mock");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if mock.text_outbox().len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let outbox = mock.text_outbox();
+    assert_eq!(
+        outbox.len(),
+        3,
+        "addressed-only whatsapp: every inbound from a bound sender invokes the agent; \
+         got {} outbound replies",
+        outbox.len()
+    );
+    for call in &outbox {
+        assert_eq!(call.to, "14155556789");
+    }
 }

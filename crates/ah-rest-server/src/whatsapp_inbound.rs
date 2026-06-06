@@ -33,13 +33,16 @@
 //!     `install_metadata.agent_reply_template` (or logs a WARN +
 //!     drops the message when no template is configured).
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_bot_manager::adapters::whatsapp::events::ParsedWhatsAppEvent;
 use ah_bot_manager::adapters::whatsapp::TemplateParameter as WhatsAppTemplateParameter;
 use ah_bot_manager::{
     CHAT_USER_BIND_SCOPE, ChatBindingStore, ChatOrgInstall, ChatOrgInstallStore, JtiSeenSet,
-    SessionWindowTracker, StartTokenError, StartTokenSigner, WhatsAppApiClient, WhatsAppTemplate,
+    QueuedWhatsAppDelivery, SessionWindowTracker, StartTokenError, StartTokenSigner,
+    WhatsAppApiClient, WhatsAppError, WhatsAppRateLimitState, WhatsAppTemplate,
 };
 
 /// Trait implemented by the per-tenant dispatcher that consumes a
@@ -214,6 +217,14 @@ pub struct ProductionWhatsAppDispatcher {
     chat_bindings: Arc<ChatBindingStore>,
     chat_org_installs: Arc<ChatOrgInstallStore>,
     session_tracker: Arc<SessionWindowTracker>,
+    /// M3: per-install rate-limit pause + queue state.  Defaults to a
+    /// fresh empty state when not supplied via
+    /// [`Self::with_rate_limit`].
+    rate_limit: Arc<WhatsAppRateLimitState>,
+    /// M3: per-install observability counter registry.  Defaults to a
+    /// fresh empty registry when not supplied via
+    /// [`Self::with_metrics`].
+    metrics: Arc<WhatsAppMetricsRegistry>,
     /// Optional clock for tests; production uses `chrono::Utc::now()`.
     now_fn: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -238,7 +249,47 @@ impl ProductionWhatsAppDispatcher {
             chat_bindings,
             chat_org_installs,
             session_tracker,
+            rate_limit: Arc::new(WhatsAppRateLimitState::new()),
+            metrics: Arc::new(WhatsAppMetricsRegistry::new()),
             now_fn: Arc::new(|| chrono::Utc::now().timestamp()),
+        })
+    }
+
+    /// M3: bolt the shared rate-limit state onto the dispatcher.  Used
+    /// by `Server::with_state` so the webhook handler + dispatcher
+    /// observe the same per-install pause-state.
+    pub fn with_rate_limit(
+        self: Arc<Self>,
+        rate_limit: Arc<WhatsAppRateLimitState>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: self.inner.clone(),
+            start_token_signer: self.start_token_signer.clone(),
+            start_token_seen: self.start_token_seen.clone(),
+            chat_bindings: self.chat_bindings.clone(),
+            chat_org_installs: self.chat_org_installs.clone(),
+            session_tracker: self.session_tracker.clone(),
+            rate_limit,
+            metrics: self.metrics.clone(),
+            now_fn: self.now_fn.clone(),
+        })
+    }
+
+    /// M3: bolt the shared metrics registry onto the dispatcher.
+    pub fn with_metrics(
+        self: Arc<Self>,
+        metrics: Arc<WhatsAppMetricsRegistry>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: self.inner.clone(),
+            start_token_signer: self.start_token_signer.clone(),
+            start_token_seen: self.start_token_seen.clone(),
+            chat_bindings: self.chat_bindings.clone(),
+            chat_org_installs: self.chat_org_installs.clone(),
+            session_tracker: self.session_tracker.clone(),
+            rate_limit: self.rate_limit.clone(),
+            metrics,
+            now_fn: self.now_fn.clone(),
         })
     }
 
@@ -254,6 +305,8 @@ impl ProductionWhatsAppDispatcher {
             chat_bindings: self.chat_bindings.clone(),
             chat_org_installs: self.chat_org_installs.clone(),
             session_tracker: self.session_tracker.clone(),
+            rate_limit: self.rate_limit.clone(),
+            metrics: self.metrics.clone(),
             now_fn,
         })
     }
@@ -293,11 +346,20 @@ impl ProductionWhatsAppDispatcher {
         let org = install_to_org(install);
         let now = self.now();
         if self.session_tracker.is_in_session(to, now) {
-            client
-                .send_text_message(&org, to, body)
-                .await
-                .map_err(|e| anyhow::anyhow!("send_text_message: {e}"))?;
-            return Ok(());
+            match client.send_text_message(&org, to, body).await {
+                Ok(_) => {
+                    self.metrics.increment_session_messages(install.id);
+                    return Ok(());
+                }
+                Err(WhatsAppError::RateLimited { resume_at }) => {
+                    self.metrics.increment_rate_limit_hits(install.id);
+                    self.rate_limit.pause_until(install.id, resume_at);
+                    return Err(anyhow::anyhow!(
+                        "send_text_message rate-limited; resume_at={resume_at}"
+                    ));
+                }
+                Err(e) => return Err(anyhow::anyhow!("send_text_message: {e}")),
+            }
         }
 
         let metadata = install.metadata_json();
@@ -324,11 +386,20 @@ impl ProductionWhatsAppDispatcher {
             language_code,
             vec![WhatsAppTemplateParameter::text(body.to_string())],
         );
-        client
-            .send_template_message(&org, to, &template)
-            .await
-            .map_err(|e| anyhow::anyhow!("send_template_message: {e}"))?;
-        Ok(())
+        match client.send_template_message(&org, to, &template).await {
+            Ok(_) => {
+                self.metrics.increment_template_messages(install.id);
+                Ok(())
+            }
+            Err(WhatsAppError::RateLimited { resume_at }) => {
+                self.metrics.increment_rate_limit_hits(install.id);
+                self.rate_limit.pause_until(install.id, resume_at);
+                Err(anyhow::anyhow!(
+                    "send_template_message rate-limited; resume_at={resume_at}"
+                ))
+            }
+            Err(e) => Err(anyhow::anyhow!("send_template_message: {e}")),
+        }
     }
 
     async fn handle_bind(
@@ -452,13 +523,17 @@ impl WhatsAppInboundDispatcher for ProductionWhatsAppDispatcher {
 
         // 3. Bound sender — delegate to inner with a session-window-
         // aware client wrapper so any free-form send the inner makes
-        // gets template-routed when outside the window.
+        // gets template-routed when outside the window.  The wrapper
+        // also bumps the per-install metric counters and converts
+        // `RateLimited` responses into pause-state records.
         let session_aware: Arc<dyn WhatsAppApiClient> =
             Arc::new(SessionWindowAwareClient {
                 inner: client.clone(),
                 session_tracker: self.session_tracker.clone(),
                 install: install.clone(),
                 now_fn: self.now_fn.clone(),
+                metrics: self.metrics.clone(),
+                rate_limit: self.rate_limit.clone(),
             });
         self.inner.dispatch(install, event, session_aware).await
     }
@@ -474,11 +549,22 @@ impl WhatsAppInboundDispatcher for ProductionWhatsAppDispatcher {
 /// to a `send_template_message` against the install's configured
 /// `agent_reply_template` (or drops the message with a WARN when no
 /// template is set).
+///
+/// M3 extensions:
+///   * Bumps per-install observability counters
+///     (`session_messages_sent` / `template_messages_sent` /
+///     `rate_limit_hits`) keyed by `install.id` in `metrics`.
+///   * On a `WhatsAppError::RateLimited { resume_at }` return from any
+///     downstream call, records `rate_limit.pause_until(install.id,
+///     resume_at)` so subsequent webhooks for the install will be
+///     queued instead of dispatched.
 struct SessionWindowAwareClient {
     inner: Arc<dyn WhatsAppApiClient>,
     session_tracker: Arc<SessionWindowTracker>,
     install: ChatOrgInstall,
     now_fn: Arc<dyn Fn() -> i64 + Send + Sync>,
+    metrics: Arc<WhatsAppMetricsRegistry>,
+    rate_limit: Arc<WhatsAppRateLimitState>,
 }
 
 impl SessionWindowAwareClient {
@@ -507,6 +593,22 @@ impl SessionWindowAwareClient {
     }
 }
 
+impl SessionWindowAwareClient {
+    /// Convert a downstream API result into the same `Result` and
+    /// side-effect metrics + rate-limit state.
+    fn observe_result(
+        &self,
+        result: Result<String, WhatsAppError>,
+    ) -> Result<String, WhatsAppError> {
+        if let Err(WhatsAppError::RateLimited { resume_at }) = result {
+            self.metrics.increment_rate_limit_hits(self.install.id);
+            self.rate_limit.pause_until(self.install.id, resume_at);
+            return Err(WhatsAppError::RateLimited { resume_at });
+        }
+        result
+    }
+}
+
 #[async_trait::async_trait]
 impl WhatsAppApiClient for SessionWindowAwareClient {
     async fn send_text_message(
@@ -517,10 +619,22 @@ impl WhatsAppApiClient for SessionWindowAwareClient {
     ) -> Result<String, ah_bot_manager::WhatsAppError> {
         let now = self.now();
         if self.session_tracker.is_in_session(to, now) {
-            return self.inner.send_text_message(install, to, body).await;
+            let result = self.inner.send_text_message(install, to, body).await;
+            let result = self.observe_result(result);
+            if result.is_ok() {
+                self.metrics.increment_session_messages(self.install.id);
+            }
+            return result;
         }
         match self.template_for_install(body) {
-            Some(template) => self.inner.send_template_message(install, to, &template).await,
+            Some(template) => {
+                let result = self.inner.send_template_message(install, to, &template).await;
+                let result = self.observe_result(result);
+                if result.is_ok() {
+                    self.metrics.increment_template_messages(self.install.id);
+                }
+                result
+            }
             None => {
                 tracing::warn!(
                     install_id = self.install.id,
@@ -538,7 +652,12 @@ impl WhatsAppApiClient for SessionWindowAwareClient {
         to: &str,
         template: &WhatsAppTemplate,
     ) -> Result<String, ah_bot_manager::WhatsAppError> {
-        self.inner.send_template_message(install, to, template).await
+        let result = self.inner.send_template_message(install, to, template).await;
+        let result = self.observe_result(result);
+        if result.is_ok() {
+            self.metrics.increment_template_messages(self.install.id);
+        }
+        result
     }
 
     async fn send_interactive_message(
@@ -580,5 +699,179 @@ impl WhatsAppApiClient for SessionWindowAwareClient {
         install: &ah_bot_manager::OrgInstall,
     ) -> Result<ah_bot_manager::WhatsAppBusinessProfile, ah_bot_manager::WhatsAppError> {
         self.inner.get_business_profile(install).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M3: per-install observability counters
+// ---------------------------------------------------------------------------
+
+/// Per-install observability counters surfaced via
+/// `GET /api/v1/chat/whatsapp/metrics?install_id=<id>`.  All counters
+/// are monotonically increasing `u64`s — the endpoint serialises a
+/// snapshot.
+#[derive(Debug, Default)]
+pub struct WhatsAppMetrics {
+    /// Free-form text messages dispatched (inside the 24-hour session
+    /// window).
+    pub session_messages_sent: AtomicU64,
+    /// Template messages dispatched (outside the 24-hour session
+    /// window OR explicitly chosen).
+    pub template_messages_sent: AtomicU64,
+    /// Cloud-API 429 responses observed against this install.
+    pub rate_limit_hits: AtomicU64,
+}
+
+impl WhatsAppMetrics {
+    /// Construct a fresh metric set with all counters at zero.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Snapshot of the three counters as a triple of `u64`s.
+    pub fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.session_messages_sent.load(Ordering::Relaxed),
+            self.template_messages_sent.load(Ordering::Relaxed),
+            self.rate_limit_hits.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Registry of per-install metric sets.  Keyed by `ChatOrgInstall.id`.
+/// Cloned cheaply — the inner state lives behind an `Arc<Mutex<HashMap>>`.
+#[derive(Debug, Default)]
+pub struct WhatsAppMetricsRegistry {
+    inner: std::sync::Mutex<HashMap<i64, Arc<WhatsAppMetrics>>>,
+}
+
+impl WhatsAppMetricsRegistry {
+    /// Build an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_or_init(&self, install_id: i64) -> Arc<WhatsAppMetrics> {
+        let mut guard = self.inner.lock().expect("whatsapp metrics registry lock");
+        guard.entry(install_id).or_insert_with(|| Arc::new(WhatsAppMetrics::new())).clone()
+    }
+
+    /// Bump the session-message counter for `install_id`.
+    pub fn increment_session_messages(&self, install_id: i64) {
+        self.get_or_init(install_id)
+            .session_messages_sent
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bump the template-message counter for `install_id`.
+    pub fn increment_template_messages(&self, install_id: i64) {
+        self.get_or_init(install_id)
+            .template_messages_sent
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bump the rate-limit-hit counter for `install_id`.
+    pub fn increment_rate_limit_hits(&self, install_id: i64) {
+        self.get_or_init(install_id).rate_limit_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshot one install's counter triple, or `(0,0,0)` when the
+    /// install has never been recorded.
+    pub fn snapshot(&self, install_id: i64) -> (u64, u64, u64) {
+        let guard = self.inner.lock().expect("whatsapp metrics registry lock");
+        guard
+            .get(&install_id)
+            .map(|m| m.snapshot())
+            .unwrap_or((0, 0, 0))
+    }
+
+    /// Iterate over every recorded install + its counter snapshot.
+    /// Used by aggregate reporting paths.
+    pub fn snapshot_all(&self) -> Vec<(i64, (u64, u64, u64))> {
+        let guard = self.inner.lock().expect("whatsapp metrics registry lock");
+        guard.iter().map(|(id, m)| (*id, m.snapshot())).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M3: background rate-limit sweeper
+// ---------------------------------------------------------------------------
+
+/// Sweeper tick frequency.  5 s in production (mirrors GitHub-Channel
+/// M3's `SWEEPER_TICK`).  Tests can drive a single tick deterministically
+/// via [`sweep_rate_limit_once`].
+pub const WHATSAPP_SWEEPER_TICK: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Spawn the WhatsApp rate-limit sweeper task.  Returns a `JoinHandle`
+/// the server holds — `tokio::spawn` detaches the task so dropping the
+/// handle does not abort it; the task ends when the AH server shuts
+/// down.
+pub fn spawn_rate_limit_sweeper(
+    state: crate::state::AppState,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(WHATSAPP_SWEEPER_TICK);
+        // Skip the first tick (interval fires immediately).
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            sweep_rate_limit_once(&state).await;
+        }
+    })
+}
+
+/// Drive one sweeper tick deterministically.  Drains queued
+/// deliveries for any install whose pause window has elapsed and
+/// re-dispatches each through the regular `dispatch` path.  Public so
+/// tests do not have to race the 5-second interval.
+pub async fn sweep_rate_limit_once(state: &crate::state::AppState) {
+    let now = chrono::Utc::now().timestamp();
+    let expired = state.whatsapp_rate_limit.expired(now);
+    if expired.is_empty() {
+        return;
+    }
+    for install_id in expired {
+        let drained = state.whatsapp_rate_limit.drain_ready(install_id, now);
+        if drained.is_empty() {
+            continue;
+        }
+        tracing::info!(
+            install_id = install_id,
+            queued = drained.len(),
+            "chat_webhook/whatsapp: pause window expired; re-dispatching queued deliveries"
+        );
+        for delivery in drained {
+            redispatch_queued(state, delivery).await;
+        }
+    }
+}
+
+async fn redispatch_queued(
+    state: &crate::state::AppState,
+    delivery: QueuedWhatsAppDelivery,
+) {
+    let Some(dispatcher) = state.whatsapp_dispatcher.clone() else {
+        tracing::warn!(
+            install_id = delivery.install.id,
+            wamid = %delivery.event.wamid,
+            "chat_webhook/whatsapp: queued delivery has no dispatcher; dropping"
+        );
+        return;
+    };
+    let client = match state.whatsapp_api_per_row.as_ref() {
+        Some(resolver) => resolver.resolve(&delivery.install),
+        None => Arc::new(ah_bot_manager::RealWhatsAppApiClient::new()),
+    };
+    if let Err(err) = dispatcher
+        .dispatch(delivery.install.clone(), delivery.event.clone(), client)
+        .await
+    {
+        tracing::warn!(
+            install_id = delivery.install.id,
+            wamid = %delivery.event.wamid,
+            error = %err,
+            "chat_webhook/whatsapp: queued delivery re-dispatch failed; dropping"
+        );
     }
 }

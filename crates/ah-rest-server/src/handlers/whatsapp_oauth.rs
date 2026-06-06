@@ -346,3 +346,51 @@ fn compose_webhook_url(state: &AppState, webhook_secret: &str) -> String {
     // public hostname themselves.
     format!("/api/v1/chat/whatsapp/webhook/{webhook_secret}")
 }
+
+// ---------------------------------------------------------------------------
+// M3: per-install observability endpoint
+// ---------------------------------------------------------------------------
+
+/// Query string parameters for
+/// `GET /api/v1/chat/whatsapp/metrics?install_id=<id>`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MetricsQuery {
+    /// Install row id whose counters to surface.  Required.
+    pub install_id: i64,
+}
+
+/// Response body of the metrics endpoint.  Counter triple: session
+/// vs template messages sent + rate-limit 429 hits.  All counters
+/// are monotonically increasing since process start (in-memory; M4
+/// will add persistence).
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricsResponse {
+    /// Install id the counters are for (echoed for clarity).
+    pub install_id: i64,
+    /// Free-form text messages sent through the Cloud API.
+    pub session_messages_sent: u64,
+    /// Pre-approved template messages sent through the Cloud API.
+    pub template_messages_sent: u64,
+    /// Cloud API 429 responses observed against this install.
+    pub rate_limit_hits: u64,
+}
+
+/// `GET /api/v1/chat/whatsapp/metrics?install_id=<id>` — surface the
+/// per-install observability counters maintained by the M3 production
+/// dispatcher.  Counters are in-memory + reset on AH restart.
+///
+/// Open to any tenant; the install row is identified by its primary
+/// key.  Production deployments may want to layer tenant-scoping —
+/// for M3 the counters are non-sensitive operational telemetry.
+pub async fn metrics(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<MetricsQuery>,
+) -> Result<Json<MetricsResponse>, ServerError> {
+    let (session, template, rl) = state.whatsapp_metrics.snapshot(query.install_id);
+    Ok(Json(MetricsResponse {
+        install_id: query.install_id,
+        session_messages_sent: session,
+        template_messages_sent: template,
+        rate_limit_hits: rl,
+    }))
+}

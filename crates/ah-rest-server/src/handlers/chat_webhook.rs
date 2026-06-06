@@ -3070,6 +3070,28 @@ async fn handle_whatsapp(
         // outbound path sees the most-recent inbound timestamp.
         state.whatsapp_session_tracker.record_inbound(&parsed.sender_phone, parsed.timestamp);
 
+        // M3: if the install is paused due to a prior 429, enqueue
+        // this delivery and skip dispatch.  The background sweeper
+        // will drain the queue once the pause window elapses.  The
+        // wamid has already been recorded in `chat_webhook_deliveries`
+        // so Meta's retries are still deduped.
+        let now = chrono::Utc::now().timestamp();
+        if state.whatsapp_rate_limit.is_paused(install.id, now) {
+            tracing::info!(
+                install_id = install.id,
+                wamid = %parsed.wamid,
+                "chat_webhook/whatsapp: install paused (rate-limited); enqueuing delivery"
+            );
+            state.whatsapp_rate_limit.enqueue(
+                install.id,
+                ah_bot_manager::QueuedWhatsAppDelivery {
+                    install: install.clone(),
+                    event: parsed.clone(),
+                },
+            );
+            continue;
+        }
+
         let Some(dispatcher) = state.whatsapp_dispatcher.clone() else {
             tracing::info!(
                 install_id = install.id,
@@ -3080,12 +3102,29 @@ async fn handle_whatsapp(
         };
 
         let client = resolve_whatsapp_client(&state, &install);
+        let install_for_queue = install.clone();
+        let parsed_for_queue = parsed.clone();
         if let Err(err) = dispatch_whatsapp(dispatcher, install.clone(), parsed, client).await {
             tracing::warn!(
                 install_id = install.id,
                 error = %err,
                 "chat_webhook/whatsapp: dispatcher returned error; continuing with remaining messages"
             );
+            // M3: when the dispatcher returns AND the install ended up
+            // paused as a side-effect of a 429, enqueue this delivery
+            // so the sweeper can re-dispatch it once the pause lifts.
+            // (The dispatcher's session-aware client already recorded
+            // the pause-state via `pause_until`.)
+            let now2 = chrono::Utc::now().timestamp();
+            if state.whatsapp_rate_limit.is_paused(install_for_queue.id, now2) {
+                state.whatsapp_rate_limit.enqueue(
+                    install_for_queue.id,
+                    ah_bot_manager::QueuedWhatsAppDelivery {
+                        install: install_for_queue,
+                        event: parsed_for_queue,
+                    },
+                );
+            }
             // Do NOT surface 500 — Meta would retry the whole envelope
             // including the messages we already dispatched.  Failed
             // dispatches are recorded in the tracing log; M2 wires a

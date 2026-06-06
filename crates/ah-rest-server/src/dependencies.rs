@@ -417,6 +417,15 @@ impl DefaultServerDependencies {
             whatsapp_session_tracker: std::sync::Arc::new(
                 ah_bot_manager::SessionWindowTracker::new(),
             ),
+            // WhatsApp-Channel M3: fresh in-memory rate-limit state +
+            // metrics registry (per-install counters).  Empty at boot;
+            // populated by the webhook + dispatcher on the hot path.
+            whatsapp_rate_limit: std::sync::Arc::new(
+                ah_bot_manager::WhatsAppRateLimitState::new(),
+            ),
+            whatsapp_metrics: std::sync::Arc::new(
+                crate::whatsapp_inbound::WhatsAppMetricsRegistry::new(),
+            ),
         };
 
         Ok(Self {

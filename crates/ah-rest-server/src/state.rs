@@ -1989,6 +1989,23 @@ pub struct AppState {
     /// the outbound dispatcher's session-vs-template gating against
     /// this store.
     pub whatsapp_session_tracker: std::sync::Arc<ah_bot_manager::SessionWindowTracker>,
+
+    /// WhatsApp-Channel M3: per-install rate-limit pause + queue state.
+    /// The webhook handler consults this state before each dispatch:
+    /// if the install is currently paused, the inbound is enqueued and
+    /// the handler 200-acks Meta so the platform does not retry.  A
+    /// background sweeper (spawned in `Server::with_state`) drains the
+    /// queue once the pause window elapses.
+    pub whatsapp_rate_limit:
+        std::sync::Arc<ah_bot_manager::WhatsAppRateLimitState>,
+
+    /// WhatsApp-Channel M3: per-install observability counters.  Keyed
+    /// by `chat_org_installs.id`.  Mutated by the production dispatcher
+    /// and `SessionWindowAwareClient` to record session vs template
+    /// outbound counts plus rate-limit hits.  Exposed via the
+    /// `GET /api/v1/chat/whatsapp/metrics?install_id=<id>` endpoint.
+    pub whatsapp_metrics:
+        std::sync::Arc<crate::whatsapp_inbound::WhatsAppMetricsRegistry>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

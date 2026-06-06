@@ -82,6 +82,15 @@ pub enum WhatsAppError {
     /// M1 exposes the variant; the dispatcher gating lands in M2.
     #[error("outside 24-hour session window; template message required")]
     OutsideSessionWindow,
+    /// M3: Cloud API returned a `429 Too Many Requests`.  Caller must
+    /// pause outbound for the install until `resume_at` (Unix-seconds)
+    /// has passed.  Parsed from the `Retry-After` header on the
+    /// response (seconds OR HTTP-date form).
+    #[error("WhatsApp Cloud API rate-limited; resume at {resume_at}")]
+    RateLimited {
+        /// Unix-seconds wall-clock at which the caller may retry.
+        resume_at: i64,
+    },
 }
 
 impl From<reqwest::Error> for WhatsAppError {
@@ -356,7 +365,25 @@ impl RealWhatsAppApiClient {
 
     async fn decode_response(resp: reqwest::Response) -> Result<Value, WhatsAppError> {
         let status = resp.status();
+        // M3: extract the `Retry-After` header BEFORE consuming the
+        // response body so a 429 can surface a typed
+        // `WhatsAppError::RateLimited { resume_at }`.
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let text = resp.text().await.map_err(WhatsAppError::from)?;
+        if status.as_u16() == 429 {
+            let now = chrono::Utc::now().timestamp();
+            let resume_at = super::rate_limit::parse_retry_after(retry_after.as_deref(), now)
+                // Default fallback when Meta omits Retry-After: 60s
+                // pause (a conservative back-off — Meta's docs say
+                // a per-app bucket recovers within "a few seconds to a
+                // minute" depending on the breach).
+                .unwrap_or(now + 60);
+            return Err(WhatsAppError::RateLimited { resume_at });
+        }
         if !status.is_success() {
             let message = if text.is_empty() {
                 "(no body)".to_string()

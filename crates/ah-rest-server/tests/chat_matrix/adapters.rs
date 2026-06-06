@@ -18,3 +18,4 @@ pub mod gitlab;
 pub mod linear;
 pub mod slack;
 pub mod telegram;
+pub mod whatsapp;

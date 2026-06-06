@@ -37,6 +37,7 @@
 
 pub mod client;
 pub mod events;
+pub mod rate_limit;
 pub mod session;
 pub mod signature;
 pub mod templates;
@@ -51,6 +52,9 @@ pub use client::{
     WHATSAPP_CHANNEL_TYPE, WhatsAppApiClient, WhatsAppError, interactive_payload_to_json,
 };
 pub use events::{ParsedWhatsAppEvent, WhatsAppMessageKind, parse_inbound};
+pub use rate_limit::{
+    QueuedWhatsAppDelivery, WhatsAppRateLimitState, parse_retry_after,
+};
 pub use session::{DEFAULT_SESSION_WINDOW_SECS, SessionWindowTracker};
 pub use signature::{SignatureError, WHATSAPP_SIGNATURE_HEADER, compute_signature, verify_signature};
 pub use templates::{TemplateParameter, WhatsAppTemplate};

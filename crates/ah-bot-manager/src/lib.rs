@@ -133,13 +133,13 @@ pub use adapters::whatsapp::{
     DEFAULT_WHATSAPP_BASE_URL, InteractiveButton as WhatsAppInteractiveButton,
     InteractiveListRow as WhatsAppInteractiveListRow, InteractivePayload as WhatsAppInteractivePayload,
     MarkAsReadCall as WhatsAppMarkAsReadCall, MockWhatsAppApiClient,
-    ParsedWhatsAppEvent, RealWhatsAppApiClient,
+    ParsedWhatsAppEvent, QueuedWhatsAppDelivery, RealWhatsAppApiClient,
     SendInteractiveMessageCall as WhatsAppSendInteractiveMessageCall,
     SendTemplateMessageCall as WhatsAppSendTemplateMessageCall,
     SendTextMessageCall as WhatsAppSendTextMessageCall, SessionWindowTracker,
     TemplateParameter as WhatsAppTemplateParameter, UploadMediaCall as WhatsAppUploadMediaCall,
     WHATSAPP_CHANNEL_TYPE, WHATSAPP_SIGNATURE_HEADER, WhatsAppApiClient, WhatsAppError,
-    WhatsAppMessageKind, WhatsAppTemplate,
+    WhatsAppMessageKind, WhatsAppRateLimitState, WhatsAppTemplate,
 };
 pub use org_installs::{
     ChatOrgInstall, ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams, WebhookHealth,
