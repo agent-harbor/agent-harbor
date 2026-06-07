@@ -184,6 +184,29 @@ impl Server {
             maybe_state.email_supervisor = Some(supervisor);
         }
 
+        // Zulip-Channel M3: when a Zulip dispatcher + per-row resolver
+        // are wired, spawn the multi-realm `ZulipEventQueueSupervisor`.
+        // One worker per active install row whose
+        // `install_metadata.transport == "event_queue"`.  Webhook-mode
+        // installs (the default) are skipped — those are served by the
+        // generic webhook handler.  A global semaphore caps in-flight
+        // long-polls (see `ServerConfig::zulip_max_concurrent_polls`).
+        if let (Some(dispatcher), Some(resolver)) =
+            (state.zulip_dispatcher.clone(), state.zulip_api_per_row.clone())
+        {
+            let install_store = state.chat_org_installs.clone();
+            let supervisor = crate::zulip_inbound::ZulipEventQueueSupervisor::new(
+                resolver,
+                dispatcher,
+                install_store,
+                config.zulip_max_concurrent_polls,
+            );
+            if let Err(err) = supervisor.start_all().await {
+                tracing::warn!(error = %err, "zulip supervisor: start_all failed");
+            }
+            maybe_state.zulip_supervisor = Some(supervisor);
+        }
+
         // IRC-Channel M1+M3: when an IRC dispatcher is wired, spawn
         // the `IrcGatewaySupervisor`.  M3 carries the
         // concurrent-connection cap from `ServerConfig` + a
@@ -221,6 +244,7 @@ impl Server {
         // when no email installs are present.
         let _ = state.email_supervisor.as_ref();
         let _ = state.irc_supervisor.as_ref();
+        let _ = state.zulip_supervisor.as_ref();
         Ok(Self {
             config: config.clone(),
             app,

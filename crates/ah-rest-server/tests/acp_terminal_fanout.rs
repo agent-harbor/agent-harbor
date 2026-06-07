@@ -160,6 +160,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         irc_flood_limiter: None,
         zulip_dispatcher: None,
         zulip_api_per_row: None,
+        zulip_supervisor: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

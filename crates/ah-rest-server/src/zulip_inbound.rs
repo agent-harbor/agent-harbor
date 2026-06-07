@@ -20,10 +20,12 @@
 use ah_bot_manager::adapters::zulip::events::{ParsedZulipChatKind, ParsedZulipEvent};
 use ah_bot_manager::{
     CHAT_PROJECT_BIND_SCOPE, CHAT_USER_BIND_SCOPE, ChatBindingStore, ChatOrgInstall,
-    ChatRoomBindingStore, JtiSeenSet, StartTokenError, StartTokenSigner, ZULIP_CHANNEL_TYPE,
-    ZulipApiClient,
+    ChatOrgInstallStore, ChatRoomBindingStore, JtiSeenSet, StartTokenError, StartTokenSigner,
+    ZULIP_CHANNEL_TYPE, ZulipApiClient, ZulipError, ZulipEventQueueRegistration,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::channel_inbound::{
     EmptyWorkspaceList, PickerState, WorkspaceListLookup,
@@ -765,4 +767,484 @@ impl ZulipInboundDispatcher for ProductionZulipDispatcher {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// M3: ZulipEventQueueSupervisor (long-poll multi-realm)
+// ---------------------------------------------------------------------------
+
+/// Default global cap on concurrent EventQueue long-polls across all
+/// installs.  Mirrors `ServerConfig::zulip_max_concurrent_polls`.
+pub const DEFAULT_ZULIP_MAX_CONCURRENT_POLLS: usize = 50;
+
+/// Install-metadata transport selector that opts an install in to the
+/// EventQueue long-poll path.  Installs whose metadata's `transport`
+/// field is anything else (including unset) are skipped by the
+/// supervisor — those installs are served by the webhook handler.
+pub const ZULIP_TRANSPORT_EVENT_QUEUE: &str = "event_queue";
+
+/// Initial backoff between EventQueue reconnect attempts (after a
+/// transport failure).
+const ZULIP_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Cap on the exponential reconnect backoff.
+const ZULIP_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// One spawned per-install EventQueue worker handle.  Drop the
+/// supervisor to abort every worker.
+pub struct ZulipEventQueueWorker {
+    /// `chat_org_installs.id` of the install this worker drives.
+    pub install_id: i64,
+    /// Cancellation token; signal it to stop the worker.
+    pub cancel: tokio_util::sync::CancellationToken,
+    /// Join handle for the spawned task.
+    pub handle: tokio::task::JoinHandle<()>,
+}
+
+/// Multi-realm supervisor for `chat_org_installs` rows whose
+/// `install_metadata.transport == "event_queue"`.  On boot the
+/// supervisor enumerates all active Zulip installs and spawns one
+/// [`ZulipEventQueueWorker`] per such install.  A global semaphore
+/// caps the number of in-flight long-polls (default
+/// [`DEFAULT_ZULIP_MAX_CONCURRENT_POLLS`]).
+///
+/// Workers are independent — no shared state besides the dispatcher's
+/// in-memory routing tables, which key by `tenant_id`.  This is the
+/// multi-realm-isolation invariant: messages from realm A reach only
+/// realm A's tenant dispatcher path.
+pub struct ZulipEventQueueSupervisor {
+    /// One worker per install_id.
+    workers: tokio::sync::Mutex<HashMap<i64, ZulipEventQueueWorker>>,
+    /// Global concurrency limiter for in-flight `/events` long-polls.
+    semaphore: Arc<tokio::sync::Semaphore>,
+    /// Resolver used to pick the API client per install.
+    resolver: Arc<dyn ZulipApiClientResolver>,
+    /// Dispatcher shared across all workers.
+    dispatcher: Arc<dyn ZulipInboundDispatcher>,
+    /// Installs store used to persist `(queue_id, last_event_id)` in
+    /// `install_metadata` so a restart can resume.
+    install_store: Arc<ChatOrgInstallStore>,
+}
+
+impl ZulipEventQueueSupervisor {
+    /// Construct a supervisor.  The caller spawns workers via
+    /// [`Self::start_all`] (or [`Self::spawn_for_install`] for a
+    /// single install).
+    pub fn new(
+        resolver: Arc<dyn ZulipApiClientResolver>,
+        dispatcher: Arc<dyn ZulipInboundDispatcher>,
+        install_store: Arc<ChatOrgInstallStore>,
+        max_concurrent: usize,
+    ) -> Arc<Self> {
+        let max = max_concurrent.max(1);
+        Arc::new(Self {
+            workers: tokio::sync::Mutex::new(HashMap::new()),
+            semaphore: Arc::new(tokio::sync::Semaphore::new(max)),
+            resolver,
+            dispatcher,
+            install_store,
+        })
+    }
+
+    /// Spawn workers for every active EventQueue-mode Zulip install.
+    /// Webhook-mode installs (the default) are skipped — those are
+    /// served by `/api/v1/chat/zulip/webhook/{secret}`.
+    pub async fn start_all(self: &Arc<Self>) -> anyhow::Result<()> {
+        let installs = self
+            .install_store
+            .list_active_by_channel_type(ZULIP_CHANNEL_TYPE)
+            .await
+            .map_err(|e| anyhow::anyhow!("list zulip installs: {e}"))?;
+        for install in installs {
+            if !is_event_queue_install(&install) {
+                continue;
+            }
+            self.spawn_for_install(install).await;
+        }
+        Ok(())
+    }
+
+    /// Spawn one worker for a specific install.  Idempotent: a
+    /// pre-existing worker for the same install id is left in place.
+    pub async fn spawn_for_install(self: &Arc<Self>, install: ChatOrgInstall) {
+        let mut guard = self.workers.lock().await;
+        if guard.contains_key(&install.id) {
+            return;
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let install_id = install.id;
+        let resolver = self.resolver.clone();
+        let dispatcher = self.dispatcher.clone();
+        let install_store = self.install_store.clone();
+        let semaphore = self.semaphore.clone();
+        let handle = tokio::spawn(async move {
+            run_event_queue_worker(
+                install,
+                resolver,
+                dispatcher,
+                install_store,
+                semaphore,
+                cancel_clone,
+            )
+            .await;
+        });
+        guard.insert(
+            install_id,
+            ZulipEventQueueWorker {
+                install_id,
+                cancel,
+                handle,
+            },
+        );
+    }
+
+    /// Stop a single install's worker (used by the revoke handler).
+    pub async fn stop_install(&self, install_id: i64) {
+        let mut guard = self.workers.lock().await;
+        if let Some(worker) = guard.remove(&install_id) {
+            worker.cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(1), worker.handle).await;
+        }
+    }
+
+    /// Number of running workers.
+    pub async fn worker_count(&self) -> usize {
+        self.workers.lock().await.len()
+    }
+
+    /// Shut down every worker (best-effort).  Returns once all signal
+    /// futures complete or the 5s deadline elapses.
+    pub async fn shutdown(&self) {
+        let mut guard = self.workers.lock().await;
+        let workers: Vec<ZulipEventQueueWorker> = guard.drain().map(|(_, w)| w).collect();
+        drop(guard);
+        for w in &workers {
+            w.cancel.cancel();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+            for w in workers {
+                let _ = w.handle.await;
+            }
+        })
+        .await;
+    }
+}
+
+/// True when this install opts in to the EventQueue long-poll
+/// transport via `install_metadata.transport == "event_queue"`.
+pub fn is_event_queue_install(install: &ChatOrgInstall) -> bool {
+    install
+        .metadata_json()
+        .get("transport")
+        .and_then(|v| v.as_str())
+        .map(|s| s == ZULIP_TRANSPORT_EVENT_QUEUE)
+        .unwrap_or(false)
+}
+
+/// Per-install EventQueue long-poll worker.
+///
+/// Lifecycle per iteration:
+///   1. Acquire (or recover) `(queue_id, last_event_id)` — either from
+///      `install_metadata` (restart-recovery) or by calling
+///      `register_event_queue`.
+///   2. Persist `(queue_id, last_event_id)` to `install_metadata`.
+///   3. Acquire a permit on the global semaphore.
+///   4. Long-poll `get_events`.
+///   5. For every `type=message` event, build a synthetic
+///      [`ParsedZulipEvent`] envelope and dispatch via the shared
+///      [`ZulipInboundDispatcher`].
+///   6. Advance `last_event_id`; persist; loop.
+///   7. On `BAD_EVENT_QUEUE_ID`: re-register transparently; loop.
+///   8. On other transport errors: exponential backoff reconnect.
+async fn run_event_queue_worker(
+    install: ChatOrgInstall,
+    resolver: Arc<dyn ZulipApiClientResolver>,
+    dispatcher: Arc<dyn ZulipInboundDispatcher>,
+    install_store: Arc<ChatOrgInstallStore>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let client = resolver.resolve(&install);
+    let mut install = install;
+    let mut backoff = ZULIP_INITIAL_BACKOFF;
+
+    // Seed cursor: try the cached `(queue_id, last_event_id)` from
+    // `install_metadata` first (restart-recovery).  When absent, fall
+    // through to `register_event_queue`.
+    let (mut queue_id, mut last_event_id) = read_cursor(&install);
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+
+        // (Re-)register when the cursor is empty.
+        if queue_id.is_empty() {
+            match register(&install, client.clone()).await {
+                Ok(reg) => {
+                    queue_id = reg.queue_id.clone();
+                    last_event_id = reg.last_event_id;
+                    if let Err(e) =
+                        persist_cursor(&install_store, &mut install, &queue_id, last_event_id)
+                            .await
+                    {
+                        tracing::warn!(
+                            install_id = install.id,
+                            error = %e,
+                            "zulip event-queue: persist register cursor failed"
+                        );
+                    }
+                    tracing::info!(
+                        install_id = install.id,
+                        queue_id = %queue_id,
+                        last_event_id,
+                        "zulip event-queue: registered"
+                    );
+                    backoff = ZULIP_INITIAL_BACKOFF;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        install_id = install.id,
+                        error = %err,
+                        "zulip event-queue: register failed; backing off"
+                    );
+                    if sleep_with_cancel(backoff, &cancel).await {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(ZULIP_MAX_BACKOFF);
+                    continue;
+                }
+            }
+        }
+
+        // Acquire a permit on the global semaphore so we cap the total
+        // concurrent long-polls.
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            p = semaphore.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
+
+        // Long-poll `/events`.
+        let org = install_to_org(&install);
+        let poll = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                drop(permit);
+                break;
+            }
+            r = client.get_events(&org, &queue_id, last_event_id) => r,
+        };
+        drop(permit);
+
+        match poll {
+            Ok(events) => {
+                backoff = ZULIP_INITIAL_BACKOFF;
+                let mut max_seen = last_event_id;
+                for ev in events {
+                    if ev.id > max_seen {
+                        max_seen = ev.id;
+                    }
+                    if ev.r#type != "message" {
+                        continue;
+                    }
+                    let Some(message) = ev.message else { continue };
+                    let parsed = match build_parsed_event(&message) {
+                        Some(p) => p,
+                        None => continue,
+                    };
+                    if let Err(e) = dispatcher
+                        .dispatch(install.clone(), parsed, client.clone())
+                        .await
+                    {
+                        tracing::warn!(
+                            install_id = install.id,
+                            error = %e,
+                            "zulip event-queue: dispatcher returned error"
+                        );
+                    }
+                }
+                if max_seen != last_event_id {
+                    last_event_id = max_seen;
+                    if let Err(e) =
+                        persist_cursor(&install_store, &mut install, &queue_id, last_event_id)
+                            .await
+                    {
+                        tracing::debug!(
+                            install_id = install.id,
+                            error = %e,
+                            "zulip event-queue: persist last_event_id failed"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                if is_bad_queue_id_error(&err) {
+                    tracing::info!(
+                        install_id = install.id,
+                        stale_queue_id = %queue_id,
+                        "zulip event-queue: BAD_EVENT_QUEUE_ID — re-registering"
+                    );
+                    queue_id.clear();
+                    last_event_id = 0;
+                    if let Err(e) =
+                        persist_cursor(&install_store, &mut install, "", 0).await
+                    {
+                        tracing::debug!(
+                            install_id = install.id,
+                            error = %e,
+                            "zulip event-queue: clear cursor failed"
+                        );
+                    }
+                    // Loop straight back to the register branch.
+                    continue;
+                }
+                tracing::warn!(
+                    install_id = install.id,
+                    error = %err,
+                    "zulip event-queue: get_events failed; backing off"
+                );
+                if sleep_with_cancel(backoff, &cancel).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(ZULIP_MAX_BACKOFF);
+            }
+        }
+    }
+}
+
+async fn register(
+    install: &ChatOrgInstall,
+    client: Arc<dyn ZulipApiClient>,
+) -> Result<ZulipEventQueueRegistration, ZulipError> {
+    let org = install_to_org(install);
+    client.register_event_queue(&org, &["message"]).await
+}
+
+/// True when an error is Zulip's `BAD_EVENT_QUEUE_ID` (queue expired
+/// after ~10 minutes of inactivity, or because the server restarted).
+fn is_bad_queue_id_error(err: &ZulipError) -> bool {
+    match err {
+        ZulipError::Api { code, .. } => {
+            code.as_deref() == Some("BAD_EVENT_QUEUE_ID")
+        }
+        _ => false,
+    }
+}
+
+fn read_cursor(install: &ChatOrgInstall) -> (String, i64) {
+    let metadata = install.metadata_json();
+    let queue_id = metadata
+        .get("event_queue_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let last_event_id = metadata
+        .get("event_queue_last_event_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    (queue_id, last_event_id)
+}
+
+/// Persist `(queue_id, last_event_id)` into `install_metadata` so a
+/// restart can resume the long-poll without re-registering.  Performs a
+/// read-modify-write on the JSON object so other metadata keys
+/// (`webhook_secret`, `bot_email`, ...) survive untouched.
+async fn persist_cursor(
+    store: &ChatOrgInstallStore,
+    install: &mut ChatOrgInstall,
+    queue_id: &str,
+    last_event_id: i64,
+) -> Result<(), String> {
+    let mut metadata = install.metadata_json();
+    if !metadata.is_object() {
+        metadata = serde_json::json!({});
+    }
+    if let serde_json::Value::Object(map) = &mut metadata {
+        if queue_id.is_empty() {
+            map.remove("event_queue_id");
+            map.remove("event_queue_last_event_id");
+        } else {
+            map.insert(
+                "event_queue_id".to_string(),
+                serde_json::Value::String(queue_id.to_string()),
+            );
+            map.insert(
+                "event_queue_last_event_id".to_string(),
+                serde_json::Value::Number(serde_json::Number::from(last_event_id)),
+            );
+        }
+    }
+    store
+        .update_install_metadata(install.id, &metadata)
+        .await
+        .map_err(|e| e.to_string())?;
+    install.install_metadata = Some(metadata.to_string());
+    Ok(())
+}
+
+/// Sleep `dur` honoring the cancel token.  Returns `true` when the
+/// worker should exit because cancel fired.
+async fn sleep_with_cancel(
+    dur: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => true,
+        _ = tokio::time::sleep(dur) => false,
+    }
+}
+
+/// Build a [`ParsedZulipEvent`] from a [`ah_bot_manager::ZulipMessage`].
+/// The mapping mirrors the webhook envelope parser
+/// [`ah_bot_manager::adapters::zulip::events::parse_inbound`] so the
+/// downstream dispatcher cannot tell webhook events apart from
+/// EventQueue events.
+fn build_parsed_event(
+    msg: &ah_bot_manager::ZulipMessage,
+) -> Option<ParsedZulipEvent> {
+    let (chat_kind, stream_id, stream_name, topic, dm_user_ids) = match msg.r#type.as_str() {
+        "stream" => (
+            ParsedZulipChatKind::Stream,
+            msg.stream_id,
+            // EventQueue events don't carry a per-message
+            // `display_recipient` string the way Generic webhook
+            // envelopes do.  The stream name is recoverable via
+            // `get_streams` but the dispatcher only needs it for
+            // outbound replies (and the production path resolves the
+            // stream name via the API client when needed).  Leaving it
+            // empty matches the M1 invariant: the dispatcher prefers
+            // stream_id when present.
+            String::new(),
+            msg.subject.clone(),
+            Vec::new(),
+        ),
+        "private" => (
+            ParsedZulipChatKind::Private,
+            None,
+            String::new(),
+            String::new(),
+            Vec::new(),
+        ),
+        _ => return None,
+    };
+    Some(ParsedZulipEvent {
+        message_id: msg.id,
+        sender_id: msg.sender_id,
+        sender_email: String::new(),
+        sender_full_name: String::new(),
+        stream_id,
+        stream_name,
+        topic,
+        dm_user_ids,
+        content: msg.content.clone(),
+        chat_kind,
+        timestamp: msg.timestamp,
+        channel_type: ZULIP_CHANNEL_TYPE,
+    })
 }

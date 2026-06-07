@@ -2050,6 +2050,13 @@ pub struct AppState {
     /// instance.
     pub zulip_api_per_row:
         Option<std::sync::Arc<dyn crate::zulip_inbound::ZulipApiClientResolver>>,
+
+    /// Zulip-Channel M3: optional handle to the EventQueue long-poll
+    /// supervisor.  Populated by [`crate::server::Server::bind`] when
+    /// `zulip_dispatcher` and `zulip_api_per_row` are both wired and
+    /// at least one Zulip install opts in to the event-queue transport.
+    pub zulip_supervisor:
+        Option<std::sync::Arc<crate::zulip_inbound::ZulipEventQueueSupervisor>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

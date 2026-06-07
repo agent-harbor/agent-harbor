@@ -446,6 +446,10 @@ impl DefaultServerDependencies {
             // tests inject a `ScriptedZulipDispatcher`.
             zulip_dispatcher: None,
             zulip_api_per_row: None,
+            // Zulip-Channel M3: the supervisor is wired by
+            // `Server::bind` when the dispatcher + resolver are present
+            // and at least one install opts in to event_queue transport.
+            zulip_supervisor: None,
         };
 
         Ok(Self {

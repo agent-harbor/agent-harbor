@@ -390,6 +390,14 @@ pub struct ServerConfig {
     /// to 2.0 (two lines instantly, then paced).  Bursts beyond this
     /// limit are queued, not dropped.
     pub irc_flood_burst: f64,
+
+    /// Zulip-Channel M3: global cap on concurrent EventQueue long-polls
+    /// the supervisor will issue across all installs.  Each active
+    /// `chat_org_installs` row whose `install_metadata.transport ==
+    /// "event_queue"` consumes one permit when its worker is
+    /// long-polling.  Defaults to 50; operators with many realms raise
+    /// this in production.
+    pub zulip_max_concurrent_polls: usize,
 }
 
 impl ServerConfig {
@@ -547,6 +555,9 @@ impl Default for ServerConfig {
             irc_max_concurrent_connections: 50,
             irc_flood_rate: ah_bot_manager::DEFAULT_IRC_FLOOD_RATE_PER_SEC,
             irc_flood_burst: ah_bot_manager::DEFAULT_IRC_FLOOD_BURST,
+            // Zulip-Channel M3.
+            zulip_max_concurrent_polls:
+                crate::zulip_inbound::DEFAULT_ZULIP_MAX_CONCURRENT_POLLS,
         }
     }
 }

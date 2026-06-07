@@ -331,6 +331,7 @@ async fn spawn_m2_server() -> anyhow::Result<M2Server> {
         irc_flood_limiter: None,
         zulip_dispatcher: None,
         zulip_api_per_row: None,
+        zulip_supervisor: None,
     };
 
     let server = Server::with_state(config, state).await?;

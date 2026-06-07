@@ -1,0 +1,263 @@
+# Zulip production cutover runbook
+
+This runbook is the operational guide for installing the **Agent
+Harbor** Zulip integration against a real Zulip realm (Cloud
+`<org>.zulipchat.com` or self-hosted `chat.<your-domain>`) and
+verifying the end-to-end inbound → dispatch → agent invocation →
+outbound reply path on production infrastructure.
+
+It doubles as the verification artifact for the Zulip-Channel M3
+milestone's `zulip_e2e_real_realm_canary` entry — an
+operator-driven manual test. M1+M2+M3 ship hermetic wiremock
+coverage; this runbook is the one path that exercises a real Zulip
+realm.
+
+Audience: Agent Harbor operators / SREs. Assumes familiarity with the
+AH server configuration model, Zulip's REST API
+(<https://zulip.com/api/>), and the Zulip realm's organisation
+settings panel.
+
+## 1. Prerequisites
+
+- An AH server reachable from the public internet at a stable HTTPS
+  hostname when the chosen transport is `webhook`. The
+  `event_queue` (long-poll) transport requires only **outbound**
+  reachability to the Zulip realm — no inbound webhook endpoint is
+  needed.
+- A Zulip realm you administer:
+  - **Cloud:** an org on <https://zulipchat.com>. Sign in as an
+    organisation administrator.
+  - **Self-hosted:** a Zulip Server ≥ 7.0 deployment with administrative
+    access. Note the realm's base URL (e.g.
+    `https://chat.acme.com`).
+- The following AH database migrations have run:
+  - `chat_org_installs`
+  - `chat_user_bindings`
+  - `chat_room_bindings`
+  - `chat_webhook_deliveries`
+  - `start_token_uses`
+- A stream the bot should answer in (typically `bots` or
+  `agent-harbor`). The bot must be subscribed to this stream.
+- A tenant identifier in AH (the install rolls up under this tenant).
+
+## 2. Create the bot account
+
+Zulip identifies bots by an email address and a long-lived API key.
+
+1. Open the realm's organisation settings:
+   `https://<realm>/#organization/bot-list-admin`.
+   The exact path is the **Bots** tab under
+   **Organisation → Organisation settings**.
+2. Click **Add a new bot**.
+3. Pick the bot type that matches the chosen transport:
+   - **Generic bot** for the `webhook` transport (you will paste an
+     AH-issued webhook URL into Zulip's Generic webhook integration
+     below).
+   - **Generic bot** for the `event_queue` transport (the same bot
+     type — Zulip does not distinguish between transports at the bot
+     level; the EventQueue long-poll is performed by AH against the
+     bot's API key).
+4. Choose a bot name (`Agent Harbor`) and email
+   (`agent-harbor-bot@<realm>`). The email must match the realm
+   domain. Optionally upload an avatar.
+5. After creation, click the bot to reveal its **API key**. Copy it
+   — Zulip displays it once. AH stores it envelope-encrypted in
+   `chat_org_installs.install_metadata.bot_api_key_enc_ciphertext`,
+   but you will need it in §4 below.
+6. Subscribe the bot to the streams it should answer in. Open each
+   stream's settings → Subscribers → add the bot. The bot's full
+   inbound surface depends on this subscription (AH cannot fetch
+   messages from streams the bot is not in).
+
+## 3. Pick a transport
+
+AH supports two inbound transports for Zulip:
+
+### 3.1 `webhook` (Zulip's Generic Webhook integration)
+
+Lowest operational footprint: Zulip POSTs every inbound message to
+AH. Requires the AH server to be reachable from Zulip's egress.
+
+1. In the realm, open **Personal settings → Integrations → Generic**.
+2. Note the webhook URL Zulip generates — the URL embeds the bot's
+   API key, so anyone with the URL can impersonate the bot. Keep it
+   secret.
+3. Skip to §4 — the AH install handler will return a webhook URL
+   you paste into Zulip's outgoing-webhook configuration (the
+   Zulip-side step is mostly for inbound; the per-install
+   `webhook_secret` AH generates is the shared-secret AH checks on
+   every POST).
+
+### 3.2 `event_queue` (recommended for production)
+
+AH long-polls Zulip's `/api/v1/events`. No inbound surface needed
+— ideal when AH lives behind a corporate firewall, on a private
+VPC, or otherwise cannot accept Zulip's webhook POSTs.
+
+Behind the scenes the AH `ZulipEventQueueSupervisor` spawns one
+tokio worker per install (transport=`event_queue`), registers a
+queue via `POST /api/v1/register` to acquire `(queue_id, last_event_id)`,
+then issues long-poll `GET /api/v1/events?queue_id=…&last_event_id=…`
+requests. The cursor (`queue_id` + `last_event_id`) is persisted in
+`chat_org_installs.install_metadata.event_queue_id` /
+`event_queue_last_event_id` so a restart resumes without re-registering.
+On `BAD_EVENT_QUEUE_ID` (Zulip expires idle queues after ~10
+minutes) the worker re-registers transparently and continues. A
+global semaphore (`ServerConfig::zulip_max_concurrent_polls`,
+default 50) caps in-flight `/events` calls.
+
+Operators with > 50 realms should raise the cap to match the
+expected concurrency. The cap is global to the AH process, not
+per-install.
+
+## 4. Install via `POST /chat/zulip/install`
+
+```bash
+curl -X POST https://<ah-instance>/api/v1/chat/zulip/install \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_id": "<tenant-id>",
+    "base_url": "https://<realm>",
+    "bot_email": "agent-harbor-bot@<realm>",
+    "bot_api_key": "<api-key-from-§2.5>",
+    "bot_full_name": "Agent Harbor"
+  }'
+```
+
+The handler:
+
+1. Validates the API key by calling `GET /api/v1/users/me` on the
+   realm (resolving `bot_user_id` and confirming the credentials work).
+2. Encrypts the API key under the tenant's data-encryption key (DEK).
+3. Inserts a `chat_org_installs` row carrying:
+   - `platform_base_url = <realm>`
+   - `platform_org_id   = <realm>` (M3 uses the realm URL as the
+     platform-side org id — Zulip has no separate realm-id field
+     analogous to Slack's `team_id`).
+   - `install_metadata.bot_email`, `bot_full_name`, `bot_user_id`,
+     and (for webhook transport) a random per-install
+     `webhook_secret`.
+4. Returns `install_id` plus, for webhook transport, the canonical
+   webhook URL of the form
+   `https://<ah-instance>/api/v1/chat/zulip/webhook/<webhook-secret>`.
+
+**Transport selection.** The install handler defaults to `webhook`.
+To opt in to `event_queue` add `"transport": "event_queve"` to the
+request body OR, equivalently, run a follow-up
+`PATCH /chat/zulip/install/{id}` that updates
+`install_metadata.transport`. After the patch the supervisor will
+pick up the install on the next `start_all` (server boot) or when
+the new dedicated `spawn_for_install` admin endpoint is called
+(M3.x).
+
+### 4.1 (Webhook transport only) Configure Zulip's Generic webhook
+
+1. In the realm, open the bot's settings page.
+2. Configure an **outgoing webhook** (a.k.a. Generic incoming
+   webhook) on each stream the bot answers in. Paste the webhook
+   URL the install handler returned in §4.
+3. Set the trigger to `mention` (so the bot only fires when
+   mentioned with `@**Agent Harbor**`) plus `private_message`
+   (so DMs reach the bot regardless of mentions). Save.
+
+### 4.2 (EventQueue transport only) Verify worker startup
+
+After patching the install's `transport` to `event_queue` and
+restarting AH (or hitting the supervisor's admin endpoint), tail
+the server log and confirm a line of the shape:
+
+```
+INFO zulip event-queue: registered install_id=<id> queue_id=<q> last_event_id=<n>
+```
+
+Once the line appears the worker is running and consuming events.
+
+## 5. Canary scenario
+
+End-to-end smoke test, ~2 minutes:
+
+1. As any user **other than the bot**, post in a stream the bot is
+   subscribed to:
+
+   ```
+   @**Agent Harbor** ping
+   ```
+
+   (The body is intentionally trivial — the canary is verifying
+   plumbing, not agent behaviour.)
+
+2. Within ~5 seconds, observe the bot reply in the same stream **and
+   the same topic**. The reply body is whatever the wired agent
+   handler produces — for the canary, a scripted dispatcher is
+   appropriate (the agent need not be a real LLM).
+
+3. In `chat_webhook_deliveries`, confirm a row exists for the
+   inbound message's `message.id` and a `dispatched_at` timestamp.
+   This is the idempotency record — duplicate inbound (Zulip retries
+   on 5xx) will not re-dispatch.
+
+4. (EventQueue transport only) Confirm
+   `chat_org_installs.install_metadata.event_queue_last_event_id`
+   has advanced past the queue's `register` value. This is the
+   restart-recovery cursor.
+
+5. DM the bot `/bind <token>` (where `<token>` is minted via
+   `POST /api/v1/chat/start-tokens` with `network=zulip`). Confirm
+   a `chat_user_bindings` row appears and the bot DMs a
+   confirmation containing the success prefix.
+
+6. (Optional) Test `/connect <token>` in a stream to verify the
+   stream-binding path. A `chat_room_bindings` row should appear
+   keyed by `(channel_type="zulip", platform_chat_id=<stream_id>)`.
+
+## 6. Rollback
+
+If the canary fails or the install needs to be revoked:
+
+1. `DELETE /api/v1/chat/zulip/install/{id}` — flips
+   `chat_org_installs.revoked_at`. The supervisor's next
+   reconciliation tick stops the EventQueue worker for this install
+   (webhook transport: subsequent inbound POSTs are 403'd by the
+   webhook-secret check after the row is gone).
+2. (EventQueue transport) For an immediate stop without waiting for
+   the reconciliation tick, restart the AH process — workers do not
+   re-spawn for revoked installs.
+3. In the realm, deactivate the bot via the Bots admin tab. This
+   invalidates the API key on the Zulip side; even if AH still has
+   the encrypted key, calls to the realm will fail with
+   `INVALID_API_KEY`.
+4. Optionally, rotate the bot's API key (Zulip → Bots → Regenerate
+   API key) and re-install via §4 with the fresh key.
+
+## 7. Transport switching (webhook ↔ event_queue)
+
+Both transports can be flipped without re-creating the install:
+
+### 7.1 Webhook → EventQueue
+
+1. PATCH the install's `install_metadata.transport` to
+   `event_queue`.
+2. Restart AH (or invoke the admin endpoint that calls
+   `ZulipEventQueueSupervisor::spawn_for_install`).
+3. In Zulip, optionally disable the outgoing-webhook integration on
+   the bot's streams. The webhook handler will silently drop any
+   straggler POSTs (the install row still validates the secret, so
+   nothing leaks).
+
+### 7.2 EventQueue → Webhook
+
+1. Stop the EventQueue worker (`stop_install(id)` on the
+   supervisor, or restart AH after the PATCH).
+2. PATCH `install_metadata.transport` to `webhook`. Ensure a
+   `webhook_secret` is present (the install handler generated one
+   at create time; if missing, run a fresh install).
+3. In Zulip, configure the outgoing-webhook integration on the
+   bot's streams with the URL
+   `https://<ah-instance>/api/v1/chat/zulip/webhook/<webhook-secret>`.
+4. Test by mentioning the bot — the inbound should reach the
+   webhook handler and dispatch as before.
+
+In both directions the dispatcher path is identical: the
+EventQueue worker and the webhook handler both produce
+`ParsedZulipEvent` and call the same `ZulipInboundDispatcher`. No
+agent-handler code changes are required to switch transport.
