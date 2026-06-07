@@ -221,6 +221,8 @@ impl XpcControlService {
             Request::ListCrossProcessHandlesForPid(_) => {
                 todo!("ListCrossProcessHandlesForPid not implemented for XPC control")
             }
+            Request::CloseSession(_) => todo!("CloseSession not implemented for XPC control"),
+            Request::SnapshotInfo(_) => todo!("SnapshotInfo not implemented for XPC control"),
         }
     }
 
