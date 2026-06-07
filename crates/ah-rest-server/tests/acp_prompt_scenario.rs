@@ -276,6 +276,8 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         irc_supervisor: None,
         irc_api_client: None,
         irc_flood_limiter: None,
+        zulip_dispatcher: None,
+        zulip_api_per_row: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

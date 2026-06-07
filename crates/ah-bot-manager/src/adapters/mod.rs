@@ -34,3 +34,4 @@ pub mod irc;
 pub mod linear;
 pub mod slack;
 pub mod whatsapp;
+pub mod zulip;

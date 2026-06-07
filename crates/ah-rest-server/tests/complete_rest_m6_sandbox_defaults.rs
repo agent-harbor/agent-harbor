@@ -214,6 +214,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         irc_supervisor: None,
         irc_api_client: None,
         irc_flood_limiter: None,
+        zulip_dispatcher: None,
+        zulip_api_per_row: None,
     };
 
     let server = Server::with_state(config, state).await?;

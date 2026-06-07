@@ -2034,6 +2034,22 @@ pub struct AppState {
     /// `ServerConfig::irc_flood_burst`.  Tests inject a tighter
     /// limiter to exercise the pacing path.
     pub irc_flood_limiter: Option<std::sync::Arc<ah_bot_manager::IrcFloodLimiter>>,
+
+    /// Zulip-Channel M1: optional dispatcher for inbound Zulip events.
+    /// When `None`, the webhook handler 200-accepts inbound deliveries
+    /// (after dedup + URL-secret validation) so Zulip's webhook retry
+    /// machinery does not loop.  Tests inject a
+    /// [`crate::zulip_inbound::ScriptedZulipDispatcher`].
+    pub zulip_dispatcher: Option<std::sync::Arc<dyn crate::zulip_inbound::ZulipInboundDispatcher>>,
+
+    /// Zulip-Channel M1: per-row Zulip API client resolver.  When
+    /// `None`, the webhook handler constructs a fresh
+    /// [`ah_bot_manager::RealZulipApiClient`] for every dispatch (the
+    /// install's `platform_base_url` carries the per-realm URL).
+    /// Tests override with a per-row resolver that points at a wiremock
+    /// instance.
+    pub zulip_api_per_row:
+        Option<std::sync::Arc<dyn crate::zulip_inbound::ZulipApiClientResolver>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

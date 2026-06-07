@@ -440,6 +440,12 @@ impl DefaultServerDependencies {
             // inject a custom client or a tighter limiter.
             irc_api_client: None,
             irc_flood_limiter: None,
+            // Zulip-Channel M1: dispatcher + per-row resolver default
+            // to `None` so the webhook handler 200-accepts inbound
+            // deliveries (after dedup + URL-secret validation) until
+            // tests inject a `ScriptedZulipDispatcher`.
+            zulip_dispatcher: None,
+            zulip_api_per_row: None,
         };
 
         Ok(Self {

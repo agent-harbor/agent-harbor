@@ -187,6 +187,17 @@ pub enum InstallationAuthModel {
     /// the credential is a `(username, password)` pair, not a single
     /// long-lived token.
     Credentials,
+    /// Zulip-Channel M1: long-lived API key issued to a bot account.
+    /// Zulip bot accounts get a stable API key from the realm's bot-list
+    /// admin screen; the API uses HTTP Basic auth with
+    /// `<bot_email>:<bot_api_key>`.  Distinct from [`Self::BotToken`]
+    /// because the credential is an `(email, api_key)` pair rather than
+    /// a single bearer token, and distinct from [`Self::Credentials`]
+    /// because the key is meant for an automation account (bot user)
+    /// rather than a human SASL identity.  Envelope-encrypted under the
+    /// per-tenant DEK in production; M1's integration tests carry the
+    /// key in `install.extra` as plaintext for fixture seeding.
+    ApiKey,
 }
 
 /// Webhook signature verification scheme.
@@ -382,6 +393,29 @@ pub struct ThreadRef {
     pub id: String,
 }
 
+/// Zulip-Channel M1: context the dispatcher hands to
+/// [`ConversationalChannel::conversation_unit_for`] so the adapter can
+/// pick the right conversation unit per inbound (stream vs. topic vs.
+/// DM).  This is the FIRST adapter to use a context-aware unit — Zulip's
+/// `stream:topic` model behaves like a sliding window at the stream
+/// level but like a bounded thread at the topic level.  Other adapters
+/// ignore the context (their [`Self::conversation_unit_for`] default
+/// falls back to [`Self::conversation_unit`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextRef {
+    /// Platform stream id when the inbound is a stream message.  Zulip
+    /// streams correspond to Slack channels.  `None` for DMs.
+    pub stream_id: Option<u64>,
+    /// Topic subject when the inbound is a stream message in a topic.
+    /// Zulip topics are the per-stream conversation containers.  `None`
+    /// for DMs and for stream messages without a topic (which Zulip's
+    /// realm policy may or may not allow).
+    pub topic: Option<String>,
+    /// User ids on the DM thread when the inbound is a Zulip DM.
+    /// `None` for stream messages.
+    pub dm_users: Option<Vec<u64>>,
+}
+
 /// Search query shape passed to [`ConversationalChannel::search_messages`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSearchQuery {
@@ -463,6 +497,19 @@ pub trait ConversationalChannel: Send + Sync {
 
     /// The conversation unit this network exposes.
     fn conversation_unit(&self) -> ConversationUnit;
+
+    /// Zulip-Channel M1: context-aware variant of
+    /// [`Self::conversation_unit`].  The dispatcher hands the adapter
+    /// an optional [`ContextRef`] describing the inbound (stream id,
+    /// topic, DM peers).  Adapters that don't care about context
+    /// (Slack, Telegram, Discord, ...) inherit the default impl which
+    /// returns [`Self::conversation_unit`].  Zulip overrides to return
+    /// [`ConversationUnit::BoundedThread`] when the inbound is in a
+    /// topic and [`ConversationUnit::SlidingWindow`] when the inbound
+    /// is a DM or a stream message without a topic.
+    fn conversation_unit_for(&self, _ctx: Option<&ContextRef>) -> ConversationUnit {
+        self.conversation_unit()
+    }
 
     /// Outbound body format.  The dispatcher renders the agent's
     /// canonical Markdown into this before [`Self::send`].

@@ -384,6 +384,8 @@ impl MockServerDependencies {
             irc_supervisor: None,
             irc_api_client: None,
             irc_flood_limiter: None,
+            zulip_dispatcher: None,
+            zulip_api_per_row: None,
         };
 
         Ok(Self {
@@ -1700,6 +1702,8 @@ impl RealAgentDependencies {
             irc_supervisor: None,
             irc_api_client: None,
             irc_flood_limiter: None,
+            zulip_dispatcher: None,
+            zulip_api_per_row: None,
         };
 
         Ok(Self {

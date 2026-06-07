@@ -183,6 +183,8 @@ async fn spawn_export_server(
         irc_supervisor: None,
         irc_api_client: None,
         irc_flood_limiter: None,
+        zulip_dispatcher: None,
+        zulip_api_per_row: None,
     };
 
     let server = Server::with_state(config, state).await?;

@@ -54,9 +54,9 @@ pub mod webhook_deliveries;
 pub use bindings::{ChatBindingError, ChatBindingStore, ChatUserBinding, DbJtiSeenSet};
 pub use cipher::{TokenCipher, WrappedSecret};
 pub use conversational_channel::{
-    AttentionCapability, BodyFormat, BoundedThread, ChatError, ChatSearchQuery, ConversationUnit,
-    ConversationalChannel, HeaderMap, InboundMessage as ChatInboundMessage, InboundTransport,
-    InstallationAuthModel, MentionResolution, OnboardingStrategy, OrgInstall,
+    AttentionCapability, BodyFormat, BoundedThread, ChatError, ChatSearchQuery, ContextRef,
+    ConversationUnit, ConversationalChannel, HeaderMap, InboundMessage as ChatInboundMessage,
+    InboundTransport, InstallationAuthModel, MentionResolution, OnboardingStrategy, OrgInstall,
     OutboundMessage as ChatOutboundMessage, SecretSource, ThreadRef, WebhookSignatureScheme,
 };
 pub use data_keys::TenantDataKeyManager;
@@ -132,6 +132,13 @@ pub use adapters::slack::{
     MockSlackApiClient, MockSocketModeTransport, PostMessageCall, RealSlackApiClient,
     RealSocketModeTransport, SOCKET_MODE_ENVELOPE_ID_KEY, SlackApiClient, SlackAuthTest,
     SlackError, SlackMessage, SlackUser, SocketModeAck, SocketModeTransport,
+};
+pub use adapters::zulip::{
+    DEFAULT_ZULIP_BASE_URL, EventQueueRegistration as ZulipEventQueueRegistration,
+    MockZulipApiClient, ParsedZulipChatKind, ParsedZulipEvent, RealZulipApiClient,
+    SendDmMessageCall as ZulipSendDmMessageCall,
+    SendStreamMessageCall as ZulipSendStreamMessageCall, ZULIP_CHANNEL_TYPE, ZulipApiClient,
+    ZulipError, ZulipEvent, ZulipMessage, ZulipStream, ZulipTopic, ZulipUser,
 };
 pub use adapters::whatsapp::{
     BusinessProfile as WhatsAppBusinessProfile, DEFAULT_SESSION_WINDOW_SECS,

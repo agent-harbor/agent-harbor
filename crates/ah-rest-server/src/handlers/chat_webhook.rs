@@ -38,6 +38,7 @@ use crate::linear_inbound::LinearInboundDispatcher;
 use crate::slack_inbound::SlackInboundDispatcher;
 use crate::state::AppState;
 use crate::whatsapp_inbound::WhatsAppInboundDispatcher;
+use crate::zulip_inbound::ZulipInboundDispatcher;
 use ah_bot_manager::adapters::github::events as github_events;
 use ah_bot_manager::adapters::github::signature as github_sig;
 use ah_bot_manager::adapters::gitlab::events as gitlab_events;
@@ -48,9 +49,10 @@ use ah_bot_manager::adapters::slack::events::{ParsedChatKind, ParsedSlackEvent};
 use ah_bot_manager::adapters::slack::{events as slack_events, signature as slack_sig};
 use ah_bot_manager::adapters::whatsapp::events as whatsapp_events;
 use ah_bot_manager::adapters::whatsapp::signature as whatsapp_sig;
+use ah_bot_manager::adapters::zulip::events as zulip_events;
 use ah_bot_manager::{
     ChatOrgInstall, GitHubApiClient, GitLabApiClient, LinearApiClient, SlackApiClient, Update,
-    WhatsAppApiClient,
+    WhatsAppApiClient, ZulipApiClient,
 };
 use axum::{
     body::Bytes,
@@ -63,7 +65,7 @@ use std::sync::Arc;
 
 /// Networks the unified webhook handler accepts.
 const SUPPORTED_NETWORKS: &[&str] =
-    &["telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp"];
+    &["telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp", "zulip"];
 
 /// `POST /api/v1/chat/{network}/webhook/{secret}`.
 ///
@@ -89,6 +91,7 @@ pub async fn handle_webhook(
         "linear" => handle_linear(state, secret, headers, body).await,
         "email" => handle_email(state, secret, headers, body).await,
         "whatsapp" => handle_whatsapp(state, secret, headers, body).await,
+        "zulip" => handle_zulip(state, secret, headers, body).await,
         _ => generic_404(),
     }
 }
@@ -3213,4 +3216,135 @@ async fn handle_whatsapp_verification(
         challenge.to_string(),
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Zulip branch (Zulip-Channel M1)
+// ---------------------------------------------------------------------------
+//
+// Zulip's Generic incoming webhook integration POSTs to a URL the tenant
+// pastes into AH's manager dashboard.  The URL includes a shared secret
+// in the path component (`/api/v1/chat/zulip/webhook/<secret>`) — this
+// IS the authentication gate.  Zulip does NOT sign webhook deliveries
+// with HMAC, so there's no signature header to verify.  We resolve the
+// install by URL-secret, dedup by `message.id` in
+// `chat_webhook_deliveries`, parse the envelope, and dispatch via
+// `ZulipInboundDispatcher`.
+
+async fn handle_zulip(
+    state: AppState,
+    secret: String,
+    _headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Step 1: resolve the install by URL-secret.  The shared secret in
+    // the URL path IS the authentication gate (Zulip's Generic webhook
+    // doesn't HMAC).
+    let install = match state.chat_org_installs.find_by_webhook_secret("zulip", &secret).await {
+        Ok(Some(i)) => i,
+        Ok(None) => return generic_404(),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/zulip: find_by_webhook_secret failed; returning 404"
+            );
+            return generic_404();
+        }
+    };
+
+    // Step 2: parse the envelope.  Malformed JSON → 400.
+    let envelope: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "chat_webhook/zulip: malformed envelope JSON; returning 400"
+            );
+            return (StatusCode::BAD_REQUEST, "").into_response();
+        }
+    };
+
+    // Step 3: parse the envelope into ParsedZulipEvent.  Unknown
+    // envelope shapes are 200-accepted so Zulip doesn't retry.
+    let parsed = match zulip_events::parse_inbound(&envelope) {
+        Some(p) => p,
+        None => {
+            tracing::info!(
+                install_id = install.id,
+                "chat_webhook/zulip: unparseable envelope; 200-accepting"
+            );
+            return ok_empty_json();
+        }
+    };
+
+    // Step 4: idempotency — INSERT OR IGNORE keyed on the Zulip message
+    // id.  A second delivery with the same id (a Zulip retry, an
+    // operator manually re-posting an envelope) is dropped.
+    let delivery_id = parsed.message_id.to_string();
+    let inserted = match state
+        .chat_webhook_deliveries
+        .record_if_new(&delivery_id, "zulip", Some(install.id), Some("message"))
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(
+                install_id = install.id,
+                delivery_id = %delivery_id,
+                error = %err,
+                "chat_webhook/zulip: record_if_new failed; 200-accepting"
+            );
+            return ok_empty_json();
+        }
+    };
+    if !inserted {
+        tracing::info!(
+            install_id = install.id,
+            delivery_id = %delivery_id,
+            "chat_webhook/zulip: duplicate message id; skipping"
+        );
+        return ok_empty_json();
+    }
+
+    // Step 5: dispatch (or 200-accept-without-route when no dispatcher
+    // is wired).
+    let Some(dispatcher) = state.zulip_dispatcher.clone() else {
+        tracing::info!(
+            install_id = install.id,
+            delivery_id = %delivery_id,
+            "chat_webhook/zulip: parsed event with no dispatcher; accepting"
+        );
+        return ok_empty_json();
+    };
+
+    let client = resolve_zulip_client(&state, &install);
+    if let Err(err) = dispatch_zulip(dispatcher, install.clone(), parsed, client).await {
+        tracing::warn!(
+            install_id = install.id,
+            error = %err,
+            "chat_webhook/zulip: dispatcher returned error; surfacing 500"
+        );
+        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+    }
+
+    ok_empty_json()
+}
+
+async fn dispatch_zulip(
+    dispatcher: Arc<dyn ZulipInboundDispatcher>,
+    install: ChatOrgInstall,
+    event: zulip_events::ParsedZulipEvent,
+    client: Arc<dyn ZulipApiClient>,
+) -> anyhow::Result<()> {
+    dispatcher.dispatch(install, event, client).await
+}
+
+fn resolve_zulip_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn ZulipApiClient> {
+    if let Some(resolver) = state.zulip_api_per_row.as_ref() {
+        return resolver.resolve(install);
+    }
+    // Production fallback — a freshly-constructed RealZulipApiClient.
+    // The install's `platform_base_url` carries the per-realm URL
+    // (resolved at call time inside the client).
+    Arc::new(ah_bot_manager::RealZulipApiClient::new())
 }
