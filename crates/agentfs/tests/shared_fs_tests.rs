@@ -414,6 +414,20 @@ fn transport_available(transport: Transport) -> bool {
     match transport {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Transport::Interpose => {
+            // On macOS the interpose shim mediates through the AgentFS
+            // FSKit-backed mount. Without the FSKit System Extension
+            // deployed + approved (which requires an Apple Developer
+            // signing identity + a one-time user interaction in System
+            // Settings — neither is automatable on a fresh test VM),
+            // the helper binary's basic-open / read-back probes hang or
+            // exit 1 partway through. Treat this as "transport
+            // unavailable" rather than "test failed" so a developer who
+            // hasn't run `just deploy-fskit-extension` sees a tracked
+            // skip instead of a 50+ fixture failure cluster.
+            #[cfg(target_os = "macos")]
+            if !agentfs::modes::is_fskit_extension_active() {
+                return false;
+            }
             // Check if daemon and shim library exist
             agentfs::modes::find_daemon_path().is_ok() && agentfs::modes::find_shim_path().is_ok()
         }
