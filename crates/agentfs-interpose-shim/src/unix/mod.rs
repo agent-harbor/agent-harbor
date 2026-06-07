@@ -4001,6 +4001,7 @@ mod interpose {
             return Err("dirent name overflows libc::dirent::d_name");
         }
         dirent.d_ino = (position as u64).wrapping_add(1);
+        // glibc's `dirent` has `d_off`; Apple libc has `d_seekoff` instead.
         #[cfg(target_os = "linux")]
         {
             dirent.d_off = position as i64 + 1;
@@ -5223,6 +5224,7 @@ mod interpose {
     // through to the existing send_*_request helpers.
 
     /// Interposed stat64 — _FILE_OFFSET_BITS=64 variant of stat.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn stat64(path: *const c_char, buf: *mut libc::stat64) -> c_int => my_stat64 {
             if path.is_null() || buf.is_null() {
@@ -5258,6 +5260,7 @@ mod interpose {
     }
 
     /// Interposed lstat64 — _FILE_OFFSET_BITS=64 variant of lstat.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn lstat64(path: *const c_char, buf: *mut libc::stat64) -> c_int => my_lstat64 {
             if path.is_null() || buf.is_null() {
@@ -5291,6 +5294,7 @@ mod interpose {
     }
 
     /// Interposed fstat64 — _FILE_OFFSET_BITS=64 variant of fstat.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn fstat64(fd: c_int, buf: *mut libc::stat64) -> c_int => my_fstat64 {
             if buf.is_null() {
@@ -5330,6 +5334,7 @@ mod interpose {
     }
 
     /// Interposed fstatat64 — _FILE_OFFSET_BITS=64 variant of fstatat.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn fstatat64(dirfd: c_int, path: *const c_char, buf: *mut libc::stat64, flags: c_int) -> c_int => my_fstatat64 {
             if path.is_null() || buf.is_null() {
