@@ -207,6 +207,27 @@ impl Server {
             maybe_state.zulip_supervisor = Some(supervisor);
         }
 
+        // Matrix-Channel M1: when a Matrix dispatcher + per-row
+        // resolver are wired, spawn the `MatrixSyncSupervisor`.  One
+        // worker per active install row whose `channel_type =
+        // "matrix"`.  The worker long-polls /sync, auto-joins
+        // invitations, and dispatches mention-bearing m.room.message
+        // events.
+        if let (Some(dispatcher), Some(resolver)) =
+            (state.matrix_dispatcher.clone(), state.matrix_api_per_row.clone())
+        {
+            let install_store = state.chat_org_installs.clone();
+            let supervisor = crate::matrix_inbound::MatrixSyncSupervisor::new(
+                resolver,
+                dispatcher,
+                install_store,
+            );
+            if let Err(err) = supervisor.start_all().await {
+                tracing::warn!(error = %err, "matrix supervisor: start_all failed");
+            }
+            maybe_state.matrix_sync_worker = Some(supervisor);
+        }
+
         // IRC-Channel M1+M3: when an IRC dispatcher is wired, spawn
         // the `IrcGatewaySupervisor`.  M3 carries the
         // concurrent-connection cap from `ServerConfig` + a
@@ -245,6 +266,7 @@ impl Server {
         let _ = state.email_supervisor.as_ref();
         let _ = state.irc_supervisor.as_ref();
         let _ = state.zulip_supervisor.as_ref();
+        let _ = state.matrix_sync_worker.as_ref();
         Ok(Self {
             config: config.clone(),
             app,

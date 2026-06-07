@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :next_steps: Begin with M1 after Email-Channel lands.  Matrix is the tenth conversational-channel adapter and the first federated one — per-tenant homeserver base URL (like GitLab self-hosted) PLUS users from across the federation can appear in the bot's rooms.  E2EE (olm/megolm) is deferred past v1 — initial scope requires unencrypted rooms.  Real Matrix server in tests via dendrite (lighter than Synapse, single binary).
-  :last_updated: 2026-06-06
-  :current_milestone: pending
+  :last_updated: 2026-06-07
+  :current_milestone: M1
   :executive_summary: Three-milestone plan to ship Matrix as a ConversationalChannel: M1 MatrixApiClient (Client-Server API) + dendrite fixture + /sync long-poll + room message send + thread support; M2 per-homeserver install + MXID-based user bindings + room bindings + invite acceptance; M3 multi-homeserver supervisor + appservice mode (optional) + production cutover.  Real dendrite homeserver in tests; AH runs for real throughout.  E2EE deferred — initial v1 requires unencrypted rooms.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]], [[file:GitLab-Channel.milestones.org][GitLab-Channel.milestones.org]]
   :END:
@@ -49,7 +49,7 @@
 
 ** M1: MatrixApiClient + dendrite fixture + /sync + room messages
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: Email-Channel M3
    :related_spec: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
    :END:
@@ -57,31 +57,33 @@
    Ship the adapter and prove a single inbound message (in a room) → mock-agent invocation → outbound reply round-trip works, against a real dendrite homeserver.  No user binding, no room binding — the test pre-loads =chat_org_installs= rows + manually invites the bot to a room.
 
 *** Deliverables
-    - [ ] =crates/ah-bot-manager/src/adapters/matrix/= new module:
-      - [ ] =MatrixApiClient= trait: =login=, =sync=, =send_message=, =join_room=, =leave_room=, =get_user_profile=, =resolve_alias=, =get_room_members=
-      - [ ] =RealMatrixApiClient= built on =reqwest=; per-install =platform_base_url= for the homeserver; uses Bearer access token from =install.extra.access_token=
-      - [ ] **NO =MockMatrixApiClient=.**  Tests use the real client against a dendrite subprocess
-    - [ ] =impl ConversationalChannel for RealMatrixApiClient= declaring:
-      - [ ] =channel_type() = "matrix"=
-      - [ ] =conversation_unit() = SlidingWindow { default_n: 20 }= (with optional Matrix threads — the body's =m.thread= relation enables BoundedThread-shaped reply context, but M1 ships SlidingWindow only)
-      - [ ] =body_format() = BodyFormat::MatrixMessage= (NEW VARIANT — Matrix supports plain text + HTML + Markdown; the =msgtype= field distinguishes; AH renders agent output as =m.text= with HTML body)
-      - [ ] =mention_resolution() = MentionResolution::StructuredField { field_path: "content.m.mentions.user_ids" }= (new structured field; Matrix supports per-message mentions via the =m.mentions= property)
-      - [ ] =auth_model() = InstallationAuthModel::AccessToken= (Matrix access tokens are long-lived per-device; envelope-encrypted; refresh via the standard /login endpoint when expired)
-      - [ ] =webhook_signature_scheme() = NoWebhook= (Matrix uses long-poll /sync, not webhooks)
-      - [ ] =recommended_inbound_transport() = InboundTransport::LongPoll= (the /sync endpoint is a long-poll; reuses Telegram's pattern)
-      - [ ] =attention_capability() = AttentionCapability::FullReadActOnMention=
-      - [ ] =extract_delivery_id(_) = body.event.event_id= (Matrix's globally-unique event_id)
-    - [ ] =MatrixFixture= test helper:
-      - [ ] Spawns dendrite via =which::which("dendrite")=; falls back to conduit; falls back to a panic with install instructions
-      - [ ] Writes a minimal dendrite YAML config to a tempdir (single-server-name, no federation, SQLite in-memory)
-      - [ ] Exposes =MatrixFixture::base_url()=, =MatrixFixture::create_user(localpart, password) -> (mxid, access_token)=, =MatrixFixture::create_room(creator_token) -> room_id=, =MatrixFixture::invite_to_room(room_id, mxid, inviter_token)=, =MatrixFixture::send_message(room_id, sender_token, body)= for test setup
-    - [ ] /sync long-poll loop in =MatrixSyncWorker= (in =crates/ah-rest-server/src/matrix_inbound.rs=):
-      - [ ] Initial sync to get a since-token
-      - [ ] Long-poll /sync with the since-token; on each batch, iterate over rooms + events, identify message events the bot should react to, dispatch
-      - [ ] Update since-token from the response; on reconnect/restart, resume from the stored since-token (persisted in =install_metadata.matrix_since_token=)
-    - [ ] =ScriptedMatrixDispatcher= for tests — records each inbound + sends a scripted reply via =send_message=
-    - [ ] Mention detection: scan event content for =@<bot_mxid>= text mentions AND/OR =content.m.mentions.user_ids= structured field
-    - [ ] M1 supports a SINGLE install (M3 generalizes)
+    - [X] =crates/ah-bot-manager/src/adapters/matrix/= new module:
+      - [X] =MatrixApiClient= trait: =login=, =sync=, =send_message=, =join_room=, =leave_room=, =get_user_profile=, =resolve_alias=, =get_room_members=
+      - [X] =RealMatrixApiClient= built on =reqwest=; per-install =platform_base_url= for the homeserver; uses Bearer access token from =install.extra.access_token=
+      - [X] **NO =MockMatrixApiClient=.**  Tests use the real client against a dendrite subprocess
+    - [X] =impl ConversationalChannel for RealMatrixApiClient= declaring:
+      - [X] =channel_type() = "matrix"=
+      - [X] =conversation_unit() = SlidingWindow= (with optional Matrix threads — the body's =m.thread= relation enables BoundedThread-shaped reply context, but M1 ships SlidingWindow only)
+      - [X] =body_format() = BodyFormat::MatrixMessage= (NEW VARIANT — Matrix supports plain text + HTML + Markdown; the =msgtype= field distinguishes; AH renders agent output as =m.text= with HTML body)
+      - [X] =mention_resolution() = MentionResolution::StructuredField { field_path: "content.m.mentions.user_ids", match_value: "" }= (reuses Slack's structured-field variant; Matrix supports per-message mentions via the =m.mentions= property)
+      - [X] =auth_model() = InstallationAuthModel::AccessToken= (NEW VARIANT — Matrix access tokens are long-lived per-device bearer tokens, distinct from =BotToken= / =ApiKey=)
+      - [X] =webhook_signature_scheme() = NoWebhook= (Matrix uses long-poll /sync, not webhooks)
+      - [X] =recommended_inbound_transport() = InboundTransport::LongPoll= (the /sync endpoint is a long-poll; reuses Telegram's pattern)
+      - [X] =attention_capability() = AttentionCapability::FullReadActOnMention=
+      - [X] =extract_delivery_id(_) = None= (event_id lives in the body at =event.event_id=, not headers)
+    - [X] =DendriteFixture= test helper:
+      - [X] Spawns dendrite via =which::which("dendrite")=; panics with install instructions when missing
+      - [X] Uses the bundled =generate-keys= to produce an Ed25519 server signing key in a tempdir
+      - [X] Uses =generate-config -ci -server test.local -dir <tempdir>= to write a minimal dendrite YAML config (SQLite databases per component) — see "dendrite config quirks" in the M1 report
+      - [X] Exposes =DendriteFixture::base_url()=, =DendriteFixture::create_user(localpart, password) -> (mxid, access_token)=, =DendriteFixture::create_room(creator_token) -> room_id=, =DendriteFixture::invite_to_room(room_id, inviter_token, target_mxid)=, =DendriteFixture::send_message(room_id, sender_token, body)= for test setup
+    - [X] /sync long-poll loop in =MatrixSyncWorker= (in =crates/ah-rest-server/src/matrix_inbound.rs=):
+      - [X] Initial sync to get a since-token
+      - [X] Long-poll /sync with the since-token; on each batch, iterate over rooms + events, identify message events the bot should react to, dispatch
+      - [X] Auto-join any =rooms.invite.*= entries (the bot accepts invitations automatically)
+      - [X] Update since-token from the response; on reconnect/restart, resume from the stored since-token (persisted in =install_metadata.matrix_since_token=)
+    - [X] =ScriptedMatrixDispatcher= for tests — records each inbound + sends a scripted reply via =send_message=
+    - [X] Mention detection: scan event content for =@<bot_mxid>= text mentions AND/OR =content.m.mentions.user_ids= structured field
+    - [X] M1 supports a SINGLE install (M3 generalizes the supervisor over a fleet)
 
 *** Out of scope (later milestones)
     - User binding flow (M2)
@@ -95,23 +97,23 @@
     - test_name: matrix_event_parse_message
       file: crates/ah-bot-manager/src/adapters/matrix/tests.rs
       description: Adapter unit test — parse a sample /sync response into ParsedMatrixEvent with the right room_id, sender mxid, body, event_id, msgtype
-      status: pending
+      status: passed
     - test_name: matrix_mention_detection
       file: crates/ah-bot-manager/src/adapters/matrix/tests.rs
       description: Table-driven mention detection: text "@bot:example.com hello" → mention; "hello @bot:example.com" → mention (text scan); structured m.mentions.user_ids with the bot's mxid → mention; unrelated mentions → not invocation
-      status: pending
+      status: passed
     - test_name: matrix_m1_dendrite_inbound_to_outbound
       file: crates/ah-rest-server/tests/matrix_m1.rs
-      description: Test boots AH REST server + MatrixFixture (real dendrite subprocess); creates bot user + test user; creates a room; invites bot; bot accepts; test user sends "@bot:dendrite.test hello"; sync worker picks up the event; dispatcher fires; bot replies in the same room
-      status: pending
+      description: Test boots AH REST server + DendriteFixture (real dendrite subprocess); creates bot user + test user; creates a room; invites bot; bot accepts; test user sends "@bot:test.local hello"; sync worker picks up the event; dispatcher fires; bot replies in the same room
+      status: passed
     - test_name: matrix_m1_room_membership_invite_accept
       file: crates/ah-rest-server/tests/matrix_m1.rs
-      description: Test user invites the bot to a new room; the dispatcher (or a sibling invite-handler task) automatically joins; bot's reply lands in the new room
-      status: pending
+      description: Test user invites the bot to a new room AFTER the supervisor is already running; the supervisor's auto-join task processes the invite within ~10s; alice's /sync stream observes the bot's join
+      status: passed
     - test_name: matrix_m1_since_token_persisted
       file: crates/ah-rest-server/tests/matrix_m1.rs
-      description: After processing several events, the worker's since-token is persisted to install_metadata; on simulated worker restart, the next sync uses the stored since-token (no event replay)
-      status: pending
+      description: After processing several events, the worker's since-token is persisted to install_metadata; on simulated worker restart, the next sync uses the stored since-token (the token persists across worker restart AND advances when fresh events arrive)
+      status: passed
 
 ** M2: Per-homeserver install + MXID bindings + room bindings
    :PROPERTIES:

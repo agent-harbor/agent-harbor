@@ -450,6 +450,15 @@ impl DefaultServerDependencies {
             // `Server::bind` when the dispatcher + resolver are present
             // and at least one install opts in to event_queue transport.
             zulip_supervisor: None,
+            // Matrix-Channel M1: dispatcher + per-row resolver default
+            // to `None` so the boot path does not spawn the
+            // `MatrixSyncSupervisor` (and thus no long-poll connection
+            // to a homeserver).  Tests inject a
+            // `ScriptedMatrixDispatcher` after calling `into_state` and
+            // BEFORE calling `Server::with_state`.
+            matrix_dispatcher: None,
+            matrix_api_per_row: None,
+            matrix_sync_worker: None,
         };
 
         Ok(Self {

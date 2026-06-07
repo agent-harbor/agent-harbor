@@ -66,6 +66,16 @@ pub enum BodyFormat {
     /// [`Self::GfmMarkdown`] (link/list/image syntax is not honoured)
     /// and from [`Self::MarkdownV2`] (no MTProto-specific entities).
     Markdown,
+    /// Matrix-Channel M1: an `m.room.message` event of
+    /// `msgtype = "m.text"` with a plain-text `body` and (optionally) an
+    /// HTML `formatted_body` (`format = "org.matrix.custom.html"`).  The
+    /// dispatcher renders the agent's canonical Markdown into both legs
+    /// so Matrix clients that don't render HTML still see the plain
+    /// text.  Distinct from [`Self::Html`] (which is Telegram-flavoured
+    /// HTML) and from [`Self::GfmMarkdown`] (Matrix HTML is a subset of
+    /// HTML, not the GitHub-style Markdown reference).  See
+    /// <https://spec.matrix.org/latest/client-server-api/#mtext>.
+    MatrixMessage,
 }
 
 /// How a network identifies "this message is addressed to the bot".
@@ -198,6 +208,17 @@ pub enum InstallationAuthModel {
     /// per-tenant DEK in production; M1's integration tests carry the
     /// key in `install.extra` as plaintext for fixture seeding.
     ApiKey,
+    /// Matrix-Channel M1: long-lived per-device access token issued by
+    /// the homeserver's `/login` endpoint.  Matrix bot accounts log in
+    /// with `(user, password)` once and receive an access token + device
+    /// id; subsequent API calls authenticate with `Bearer <access_token>`.
+    /// Distinct from [`Self::BotToken`] because Matrix's token is
+    /// device-scoped (not account-scoped) and from [`Self::ApiKey`]
+    /// because the token is delivered via a bearer header (not HTTP
+    /// Basic).  Envelope-encrypted under the per-tenant DEK in
+    /// production; M1's integration tests carry the token in
+    /// `install.extra` as plaintext for fixture seeding.
+    AccessToken,
 }
 
 /// Webhook signature verification scheme.

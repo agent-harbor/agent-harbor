@@ -2057,6 +2057,30 @@ pub struct AppState {
     /// at least one Zulip install opts in to the event-queue transport.
     pub zulip_supervisor:
         Option<std::sync::Arc<crate::zulip_inbound::ZulipEventQueueSupervisor>>,
+
+    /// Matrix-Channel M1: optional dispatcher for inbound Matrix
+    /// `m.room.message` events.  When `None`, the boot path does NOT
+    /// spawn the `MatrixSyncSupervisor` — useful for non-Matrix server
+    /// boots.  Tests inject a
+    /// [`crate::matrix_inbound::ScriptedMatrixDispatcher`] before
+    /// calling `Server::with_state`.
+    pub matrix_dispatcher:
+        Option<std::sync::Arc<dyn crate::matrix_inbound::MatrixInboundDispatcher>>,
+
+    /// Matrix-Channel M1: per-row Matrix API client resolver.  Tests
+    /// override with a per-row resolver that points each install at the
+    /// dendrite fixture's URL.  Production returns a shared
+    /// [`ah_bot_manager::RealMatrixApiClient`].
+    pub matrix_api_per_row:
+        Option<std::sync::Arc<dyn crate::matrix_inbound::MatrixApiClientResolver>>,
+
+    /// Matrix-Channel M1: multi-install (single-install in M1) sync
+    /// supervisor.  `None` when [`Self::matrix_dispatcher`] is None or
+    /// when there are no active Matrix installs.  Owns one persistent
+    /// /sync long-poll worker per active `chat_org_installs` row whose
+    /// `channel_type = "matrix"`.
+    pub matrix_sync_worker:
+        Option<std::sync::Arc<crate::matrix_inbound::MatrixSyncSupervisor>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

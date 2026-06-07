@@ -135,6 +135,16 @@
           # missing from PATH.
           pkgs.ergochat
 
+          # Matrix-Channel M1: dendrite is a Go-based Matrix homeserver
+          # used by the DendriteFixture test helper in
+          # `crates/ah-rest-server/tests/matrix_fixtures/`.  The fixture
+          # spawns it as a subprocess (real Matrix in tests — no
+          # MockMatrixApiClient); tests panic with a clear install hint
+          # if the binary is missing from PATH.  generate-keys +
+          # generate-config from the same package are used by the
+          # fixture to seed the per-test tempdir.
+          pkgs.matrix-dendrite
+
           # Identity provider testing services (M3: Vault, M6: SPIRE)
           pkgs.spire # SPIFFE Runtime Environment for SVID provisioning
 

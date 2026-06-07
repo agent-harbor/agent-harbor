@@ -31,6 +31,7 @@ pub mod group_attention;
 pub mod handlers;
 pub mod irc_inbound;
 pub mod linear_inbound;
+pub mod matrix_inbound;
 pub mod middleware;
 pub mod milestone_parser;
 pub mod mock_control;

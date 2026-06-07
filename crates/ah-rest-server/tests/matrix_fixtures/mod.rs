@@ -1,0 +1,378 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! dendrite Matrix homeserver test fixture — spawns a real `dendrite`
+//! Go subprocess for the Matrix-Channel M1 integration tests.
+//!
+//! ## Why a real subprocess
+//!
+//! Per the Matrix-Channel spec there is intentionally NO
+//! `MockMatrixApiClient`.  Every M1 integration test runs against a
+//! real dendrite instance: real HTTP, real Matrix Client-Server JSON,
+//! real `/sync` long-poll.  Mirrors the Mailpit-real-server pattern from
+//! Email-Channel M1 and the ergo-real-server pattern from IRC-Channel
+//! M1.
+//!
+//! ## dendrite availability
+//!
+//! The fixture looks for `dendrite`, `generate-keys` and
+//! `generate-config` on `PATH` via `which`.  When absent, it `panic!`s
+//! with a clear install hint — tests are NOT skipped when dendrite is
+//! missing.  Install via:
+//!
+//! - Nix: enter the ah devshell (`matrix-dendrite` is included in
+//!   `nix/devshell.nix`).
+//! - macOS / Linux: download the release archive from
+//!   <https://github.com/element-hq/dendrite/releases>.
+//!
+//! ## What this fixture exposes
+//!
+//! - [`DendriteFixture::start().await`] — spawns the subprocess on a
+//!   dynamic HTTP port; waits for `/_matrix/client/versions` to
+//!   respond (cap 20 s — dendrite's initial DB migration takes a few
+//!   seconds).
+//! - [`DendriteFixture::base_url`] — `http://127.0.0.1:<port>`.
+//! - [`DendriteFixture::server_name`] — `test.local` (constant).
+//! - [`DendriteFixture::create_user`] — registers a new user (open
+//!   registration is enabled via the `--really-enable-open-registration`
+//!   flag).
+//! - [`DendriteFixture::create_room`] — creates a private room.
+//! - [`DendriteFixture::invite_to_room`] — invites an mxid to a room.
+//! - [`DendriteFixture::send_message`] — sends an `m.text` message to a
+//!   room (used by the tests to play "alice" without touching the
+//!   adapter under test).
+//! - Drop kills the subprocess.
+
+#![allow(dead_code)]
+
+use std::net::TcpListener;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+/// Stable server-name used by the fixture.  All test mxids are of the
+/// form `@<localpart>:test.local`.
+pub const FIXTURE_SERVER_NAME: &str = "test.local";
+
+/// Allocate an OS-assigned free port on 127.0.0.1.
+pub fn pick_free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local_addr").port();
+    drop(listener);
+    port
+}
+
+/// One dendrite subprocess + the HTTP port it listens on + its tempdir.
+pub struct DendriteFixture {
+    http_port: u16,
+    child: Option<Child>,
+    http: reqwest::Client,
+    /// Held so the temp dir lives as long as the fixture (matrix_key.pem
+    /// + dendrite.yaml + the SQLite databases live here).
+    _tempdir: TempDir,
+}
+
+impl DendriteFixture {
+    /// Spawn dendrite on a dynamic port; return once
+    /// `/_matrix/client/versions` responds (max 20 s wait).
+    pub async fn start() -> Self {
+        let port = pick_free_port();
+        Self::start_on_port(port).await
+    }
+
+    /// Spawn dendrite on `port`.  Caller is responsible for ensuring
+    /// the port is free.
+    pub async fn start_on_port(port: u16) -> Self {
+        let dendrite_bin = which::which("dendrite").unwrap_or_else(|err| {
+            panic!(
+                "dendrite binary not found on PATH (which::which error: {err}).\n\n\
+                 Install via:\n  \
+                 - Nix:   enter the ah devshell (includes matrix-dendrite)\n  \
+                 - Linux / macOS: download from \
+                   https://github.com/element-hq/dendrite/releases"
+            )
+        });
+        let generate_keys_bin = which::which("generate-keys").unwrap_or_else(|err| {
+            panic!("generate-keys binary not found on PATH: {err}")
+        });
+        let generate_config_bin = which::which("generate-config").unwrap_or_else(|err| {
+            panic!("generate-config binary not found on PATH: {err}")
+        });
+
+        let tempdir = TempDir::new().expect("tempdir");
+        let dir_path = tempdir.path();
+
+        // 1. Generate the Ed25519 server signing key (matrix_key.pem).
+        let key_path = dir_path.join("matrix_key.pem");
+        let key_status = Command::new(&generate_keys_bin)
+            .arg("-private-key")
+            .arg(&key_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap_or_else(|e| panic!("spawn generate-keys: {e}"));
+        if !key_status.success() {
+            panic!("generate-keys failed with status {key_status}");
+        }
+
+        // 2. Generate the dendrite.yaml config (with -ci defaults +
+        //    -server test.local).  generate-config writes to stdout.
+        let config_path = dir_path.join("dendrite.yaml");
+        let config_out = Command::new(&generate_config_bin)
+            .arg("-dir")
+            .arg(dir_path)
+            .arg("-ci")
+            .arg("-server")
+            .arg(FIXTURE_SERVER_NAME)
+            .stderr(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("spawn generate-config: {e}"));
+        if !config_out.status.success() {
+            panic!("generate-config failed with status {}", config_out.status);
+        }
+        std::fs::write(&config_path, &config_out.stdout).expect("write dendrite.yaml");
+
+        // 3. Spawn the long-running dendrite server.  Run from the
+        //    tempdir so the relative `matrix_key.pem` path in the
+        //    config resolves.
+        let child = Command::new(&dendrite_bin)
+            .arg("--config")
+            .arg(&config_path)
+            .arg("--http-bind-address")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("--really-enable-open-registration")
+            .current_dir(dir_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn dendrite: {e}"));
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build reqwest client");
+
+        let fixture = Self {
+            http_port: port,
+            child: Some(child),
+            http,
+            _tempdir: tempdir,
+        };
+
+        // 4. Poll `/_matrix/client/versions` until it responds 200.
+        //    dendrite's initial DB migration takes a few seconds — cap
+        //    at 20 s for cold starts on slow CI runners.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if Instant::now() > deadline {
+                panic!(
+                    "dendrite subprocess did not become ready within 20s (HTTP at {})",
+                    fixture.base_url(),
+                );
+            }
+            let resp = fixture
+                .http
+                .get(format!("{}/_matrix/client/versions", fixture.base_url()))
+                .send()
+                .await;
+            if let Ok(r) = resp {
+                if r.status().is_success() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        fixture
+    }
+
+    /// Base URL `http://127.0.0.1:<port>` (no trailing slash).
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.http_port)
+    }
+
+    /// HTTP port half of [`Self::base_url`].
+    pub fn http_port(&self) -> u16 {
+        self.http_port
+    }
+
+    /// The server-name dendrite is configured with.  All mxids issued
+    /// by the fixture are of the form `@<localpart>:test.local`.
+    pub fn server_name(&self) -> &str {
+        FIXTURE_SERVER_NAME
+    }
+
+    /// Register a new user via `POST /_matrix/client/v3/register`
+    /// using `m.login.dummy` auth (open registration is enabled at
+    /// dendrite startup).  Returns `(mxid, access_token)`.
+    pub async fn create_user(
+        &self,
+        localpart: &str,
+        password: &str,
+    ) -> anyhow::Result<(String, String)> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/_matrix/client/v3/register",
+                self.base_url()
+            ))
+            .json(&serde_json::json!({
+                "username": localpart,
+                "password": password,
+                "auth": { "type": "m.login.dummy" },
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await?;
+        if !status.is_success() {
+            anyhow::bail!("register failed ({status}): {body}");
+        }
+        let user_id = body
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing user_id in register response: {body}"))?
+            .to_string();
+        let access_token = body
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing access_token in register response: {body}"))?
+            .to_string();
+        Ok((user_id, access_token))
+    }
+
+    /// Create a private chat room.  Returns the new `!room_id:server`.
+    pub async fn create_room(&self, creator_token: &str) -> anyhow::Result<String> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/_matrix/client/v3/createRoom",
+                self.base_url()
+            ))
+            .bearer_auth(creator_token)
+            .json(&serde_json::json!({ "preset": "private_chat" }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await?;
+        if !status.is_success() {
+            anyhow::bail!("createRoom failed ({status}): {body}");
+        }
+        let room_id = body
+            .get("room_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing room_id: {body}"))?
+            .to_string();
+        Ok(room_id)
+    }
+
+    /// Invite `target_mxid` to `room_id` as `inviter_token`.
+    pub async fn invite_to_room(
+        &self,
+        room_id: &str,
+        inviter_token: &str,
+        target_mxid: &str,
+    ) -> anyhow::Result<()> {
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/invite",
+            urlencoding::encode(room_id),
+        );
+        let resp = self
+            .http
+            .post(format!("{}{}", self.base_url(), path))
+            .bearer_auth(inviter_token)
+            .json(&serde_json::json!({ "user_id": target_mxid }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("invite failed ({status}): {body}");
+        }
+        Ok(())
+    }
+
+    /// Send an `m.text` message into `room_id` as `sender_token`.  The
+    /// transaction id is monotonic per-call so retries are safe.
+    pub async fn send_message(
+        &self,
+        room_id: &str,
+        sender_token: &str,
+        body: &str,
+    ) -> anyhow::Result<String> {
+        // Per-call monotonic txn id using nanos to avoid collisions
+        // across rapid sends.
+        let txn = format!(
+            "fixture-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
+            urlencoding::encode(room_id),
+            urlencoding::encode(&txn),
+        );
+        let resp = self
+            .http
+            .put(format!("{}{}", self.base_url(), path))
+            .bearer_auth(sender_token)
+            .json(&serde_json::json!({
+                "msgtype": "m.text",
+                "body": body,
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await?;
+        if !status.is_success() {
+            anyhow::bail!("send_message failed ({status}): {body}");
+        }
+        let event_id = body
+            .get("event_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing event_id: {body}"))?
+            .to_string();
+        Ok(event_id)
+    }
+
+    /// Perform an authenticated `/sync` long-poll for the caller (used
+    /// by the test to verify the bot's reply landed in alice's stream).
+    pub async fn sync_once(
+        &self,
+        access_token: &str,
+        since: Option<&str>,
+        timeout_ms: u32,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut req = self
+            .http
+            .get(format!(
+                "{}/_matrix/client/v3/sync",
+                self.base_url()
+            ))
+            .bearer_auth(access_token)
+            .query(&[("timeout", timeout_ms.to_string())]);
+        if let Some(s) = since {
+            if !s.is_empty() {
+                req = req.query(&[("since", s.to_string())]);
+            }
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await?;
+        if !status.is_success() {
+            anyhow::bail!("sync failed ({status}): {body}");
+        }
+        Ok(body)
+    }
+}
+
+impl Drop for DendriteFixture {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}

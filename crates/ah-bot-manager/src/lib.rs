@@ -118,6 +118,12 @@ pub use adapters::irc::{
     IrcConnection, IrcError, IrcEvent, IrcFloodLimiter, IrcMessage, RealIrcApiClient,
     RealIrcConnection, TokenBucket, build_sasl_plain_payload,
 };
+pub use adapters::matrix::{
+    MATRIX_CHANNEL_TYPE, MatrixApiClient, MatrixError, MatrixLoginResponse, MatrixMember,
+    MatrixSyncResponse, MatrixUserProfile, MentionScan as MatrixMentionScan, ParsedMatrixEvent,
+    ParsedMatrixInvite, RealMatrixApiClient, detect_mention as detect_matrix_mention,
+    parse_sync_response as parse_matrix_sync_response,
+};
 pub use adapters::linear::{
     ALERT_CLEAR_THRESHOLD_PCT as LINEAR_ALERT_CLEAR_THRESHOLD_PCT,
     ALERT_THRESHOLD_PCT as LINEAR_ALERT_THRESHOLD_PCT,

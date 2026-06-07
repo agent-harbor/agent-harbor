@@ -214,6 +214,9 @@ impl PassthroughRecorderTestHarness {
             zulip_dispatcher: None,
             zulip_api_per_row: None,
             zulip_supervisor: None,
+            matrix_dispatcher: None,
+            matrix_api_per_row: None,
+            matrix_sync_worker: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");
