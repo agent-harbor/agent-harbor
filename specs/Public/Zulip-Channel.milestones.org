@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Begin with M1 after Email-Channel lands.  Zulip is the ninth conversational-channel adapter and the first to exercise the hybrid ConversationUnit selector (stream-level SlidingWindow + topic-level BoundedThread).  Real Zulip server in tests via the official docker image OR the upstream zulip-server git checkout running on a CI step.
   :last_updated: 2026-06-07
-  :current_milestone: M1
+  :current_milestone: M2
   :executive_summary: Three-milestone plan to ship Zulip as a ConversationalChannel: M1 ZulipApiClient (REST) + per-realm base URL + webhook + topic-aware threading + message round-trip; M2 per-realm install via API key + Sign-in-with-Zulip OAuth-ish flow + stream + topic bindings; M3 EventQueue long-poll supervisor + BAD_EVENT_QUEUE_ID handling + production cutover.  Tests use a real Zulip server subprocess (docker compose OR upstream tarball); AH runs for real throughout.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
   :END:
@@ -117,49 +117,60 @@
 
 ** M2: Per-realm install + Sign-in-with-Zulip + stream + topic bindings
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M1
    :END:
 
+   **Deviation from the original brief:** the M2 verification entries
+   continue to use [`wiremock`] in place of a real Zulip subprocess,
+   carrying through the M1 deviation documented in
+   =crates/ah-bot-manager/src/adapters/zulip/mod.rs=.  The rationale is
+   identical to M1 (Zulip's docker image is ~2 GB / 5+ minute start time
+   — unrealistic for routine CI runs), and the M3 "production cutover
+   canary" deliverable retains responsibility for the real-realm path.
+
 *** Deliverables
-    - [ ] Per-realm install:
-      - [ ] =POST /api/v1/chat/zulip/install= with body =\{tenant_id, base_url, bot_email, bot_api_key\}=
-      - [ ] AH validates by calling =GET /api/v1/users/me= with the API key
-      - [ ] Insert =chat_org_installs= row with =platform_base_url= + envelope-encrypted API key
-    - [ ] User-binding flow:
-      - [ ] =POST /chat/start-tokens= with network=zulip returns =\{token, instructions: ["DM the bot with body =/bind <token>="]\}=
-      - [ ] User DMs the bot =/bind <token>=; dispatcher consumes the token, inserts =chat_user_bindings= keyed by =(channel_type="zulip", platform_user_id=<sender_user_id>)=
-      - [ ] Confirmation DM
-    - [ ] Stream binding (Flow A):
-      - [ ] =POST /chat/project-tokens= with workspace_id + platform_project_id=<stream_id>
-      - [ ] Dispatcher consumes a stream message =@**bot** /connect <token>= and inserts =chat_room_bindings= for the stream
-    - [ ] Stream binding (Flow B):
-      - [ ] Bound user posts =@**bot** /connect= in a stream; bot DMs a numbered picker; user selects
-    - [ ] Topic-specific bindings (optional, opt-in via =install_metadata.allow_per_topic_bindings=true=):
-      - [ ] Override the stream binding for a specific topic — useful when one stream serves multiple workspaces with topic-level scoping
-    - [ ] Sender allowlist: unbound senders dropped silently; in DMs send the bind hint
+    - [X] Per-realm install:
+      - [X] =POST /api/v1/chat/zulip/install= with body =\{tenant_id, base_url, bot_email, bot_api_key\}=
+      - [X] AH validates by calling =GET /api/v1/users/me= with the API key (new =get_user_me= method on =ZulipApiClient=)
+      - [X] Insert =chat_org_installs= row with =platform_base_url= + envelope-encrypted API key (via =TenantDataKeyManager= → =bot_api_key_enc_{nonce,ciphertext}= in =install_metadata=)
+      - [X] =DELETE /api/v1/chat/zulip/install/{id}= revokes the install row (M3 wires the supervisor's shutdown signal)
+    - [X] User-binding flow:
+      - [X] =POST /chat/start-tokens= with network=zulip returns =\{token, instructions: ["DM <bot_email> on <base_url> with body: /bind <token>"]\}=
+      - [X] User DMs the bot =/bind <token>=; dispatcher consumes the token, inserts =chat_user_bindings= keyed by =(channel_type="zulip", platform_user_id=<sender_id>)= (=platform_chat_id= = sender's email for outbound DM addressing)
+      - [X] Confirmation DM (=ZULIP_BIND_SUCCESS_PREFIX=)
+    - [X] Stream binding (Flow A):
+      - [X] =POST /chat/project-tokens= accepts =network="zulip"= with workspace_id; instructions tell the user to post =@**<bot>** /connect <token>= in the stream
+      - [X] Dispatcher consumes a stream message =@**bot** /connect <token>= and inserts =chat_room_bindings= for the stream (key = =<stream_id>= for stream-level)
+      - [X] Confirmation posted in the same topic (=ZULIP_CONNECT_SUCCESS_PREFIX=)
+    - [X] Stream binding (Flow B):
+      - [X] Bound user posts =@**bot** /connect= in a stream; dispatcher looks up the user binding, opens a numbered picker via =WorkspaceListLookup=, stashes state in shared =PickerState= keyed by =(label="zulip-picker", stream_id, sender_id)=
+      - [X] Bot DMs the numbered list; user replies via DM =/connect <N>=; dispatcher consumes the picker entry by user (cross-channel — DM has no stream context) and writes the binding
+    - [X] Topic-specific bindings (opt-in via =install_metadata.allow_per_topic_bindings=true=):
+      - [X] =/connect <token>= in a topic stashes the binding under =<stream_id>:<topic>= when the install opts in; dispatcher's =resolve_room_binding= checks the topic-specific key first, then falls back to the stream-level =<stream_id>= binding
+    - [X] Sender allowlist: unbound senders in a stream are dropped silently after mention-strip + command-classify; unbound senders in DMs receive the bind hint (=ZULIP_BIND_HINT=)
 
 *** Verification
     - test_name: zulip_install_validates_api_key
       file: crates/ah-rest-server/tests/zulip_m2.rs
-      description: Real Zulip fixture; POST /chat/zulip/install with valid API key inserts the row; with an invalid key the install rejects
-      status: pending
+      description: Wiremock stubs `/api/v1/users/me`; POST /chat/zulip/install with valid API key inserts the row + encrypts bot_api_key under the tenant DEK; a separate bad-creds wiremock returning 401 + result=error → 400 with "Zulip API key validation failed" and no row inserted
+      status: passed
     - test_name: zulip_user_bind_via_dm_token
       file: crates/ah-rest-server/tests/zulip_m2.rs
-      description: User DMs "/bind <token>"; binding inserted; confirmation DM
-      status: pending
+      description: POST /chat/start-tokens(zulip) returns instructions mentioning the bot email + /bind keyword; user webhook DM "/bind <token>" inserts chat_user_bindings(platform_user_id="100"); confirmation DM observed in wiremock with type=private + ZULIP_BIND_SUCCESS_PREFIX in content
+      status: passed
     - test_name: zulip_stream_flow_a_token_bind
       file: crates/ah-rest-server/tests/zulip_m2.rs
-      description: WebUI mints project-bind token; user posts "@**bot** /connect <token>" in a stream; chat_room_bindings inserted; subsequent stream messages route correctly
-      status: pending
+      description: Direct StartTokenSigner mint of a project-bind token; webhook stream message "@**Agent Harbor** /connect <token>" inserts chat_room_bindings(platform_chat_id="200", workspace_id="ws-acme-web"); a subsequent non-command stream message in the same stream is routed to the inner dispatcher
+      status: passed
     - test_name: zulip_stream_flow_b_workspace_picker
       file: crates/ah-rest-server/tests/zulip_m2.rs
-      description: Bound user posts "@**bot** /connect" bare in a stream; bot DMs the picker; user picks; binding inserted
-      status: pending
+      description: Pre-bound alice posts bare "@**bot** /connect" in stream_id=300; FixedWorkspaceList yields {acme/web, acme/infra}; bot DMs a numbered picker (asserted via form-decoded wiremock recorder); follow-up DM "/connect 2" inserts chat_room_bindings(stream_id=300 -> workspace_id="ws-acme-infra")
+      status: passed
     - test_name: zulip_per_topic_override
       file: crates/ah-rest-server/tests/zulip_m2.rs
-      description: With allow_per_topic_bindings=true, a stream-level binding plus a topic-specific override; messages in the override-topic route to workspace B while others route to workspace A
-      status: pending
+      description: With allow_per_topic_bindings=true, seed stream 300 -> workspace A (key="300") and stream 300:"ops" -> workspace B (key="300:ops"); messages in topic "ops" route to workspace B via resolve_room_binding (topic-first lookup); messages in topic "general" fall back to workspace A
+      status: passed
 
 ** M3: EventQueue long-poll supervisor + BAD_EVENT_QUEUE_ID handling + cutover
    :PROPERTIES:

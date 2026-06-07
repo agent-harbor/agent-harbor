@@ -250,6 +250,12 @@ pub trait ZulipApiClient: Send + Sync {
     /// `GET /api/v1/users/<user_id>`.
     async fn get_user(&self, install: &OrgInstall, user_id: u64) -> Result<ZulipUser, ZulipError>;
 
+    /// `GET /api/v1/users/me` — Zulip's "who am I?" endpoint.  Used by
+    /// the install handler to validate the bot's API key + extract
+    /// the bot's numeric `user_id` (which the dispatcher later compares
+    /// against `sender_id` when filtering out self-echoes).
+    async fn get_user_me(&self, install: &OrgInstall) -> Result<ZulipUser, ZulipError>;
+
     /// `GET /api/v1/users/<email>`.
     async fn get_user_by_email(
         &self,
@@ -547,6 +553,53 @@ impl ZulipApiClient for RealZulipApiClient {
         Ok(r.user)
     }
 
+    async fn get_user_me(&self, install: &OrgInstall) -> Result<ZulipUser, ZulipError> {
+        let email = self.bot_email(install)?;
+        let api_key = self.bot_api_key(install)?;
+        let resp = self
+            .client
+            .get(self.endpoint(install, "/users/me"))
+            .basic_auth(email, Some(api_key))
+            .send()
+            .await?;
+        // Zulip's `/users/me` response carries the user's fields at the
+        // top level of the JSON object (not under a `user` key) — the
+        // common envelope (`result`, `msg`) is on the side.
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        let raw: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            ZulipError::Http(format!(
+                "non-JSON Zulip response (status {status}): {e}"
+            ))
+        })?;
+        let result = raw.get("result").and_then(Value::as_str).unwrap_or("");
+        if result != "success" {
+            let code = raw.get("code").and_then(Value::as_str).map(String::from);
+            let message = raw
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("(no msg)")
+                .to_string();
+            return Err(ZulipError::Api { code, message });
+        }
+        // Build a ZulipUser from top-level fields.  The realm fills in
+        // `user_id`, `full_name`, `email`, `is_bot` directly on /users/me.
+        Ok(ZulipUser {
+            user_id: raw.get("user_id").and_then(Value::as_u64).unwrap_or(0),
+            full_name: raw
+                .get("full_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            email: raw
+                .get("email")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            is_bot: raw.get("is_bot").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
     async fn get_user_by_email(
         &self,
         install: &OrgInstall,
@@ -668,6 +721,7 @@ struct MockState {
     next_id: Mutex<u64>,
     users: Mutex<std::collections::HashMap<u64, ZulipUser>>,
     users_by_email: Mutex<std::collections::HashMap<String, ZulipUser>>,
+    me_user: Mutex<Option<ZulipUser>>,
     streams: Mutex<Vec<ZulipStream>>,
     topics: Mutex<std::collections::HashMap<u64, Vec<ZulipTopic>>>,
     messages: Mutex<std::collections::HashMap<String, Vec<ZulipMessage>>>,
@@ -701,6 +755,11 @@ impl MockZulipApiClient {
             .lock()
             .expect("mock users-by-email lock")
             .insert(email.to_string(), user);
+    }
+
+    /// Script the `get_user_me` response.
+    pub fn set_me_user(&self, user: ZulipUser) {
+        *self.inner.me_user.lock().expect("mock me_user lock") = Some(user);
     }
 
     /// Script the `get_streams` response.
@@ -809,6 +868,18 @@ impl ZulipApiClient for MockZulipApiClient {
                 message: format!("user {user_id} not found"),
             },
         )
+    }
+
+    async fn get_user_me(&self, _install: &OrgInstall) -> Result<ZulipUser, ZulipError> {
+        self.inner
+            .me_user
+            .lock()
+            .expect("mock me_user lock")
+            .clone()
+            .ok_or_else(|| ZulipError::Api {
+                code: Some("UNAUTHORIZED".to_string()),
+                message: "no me_user scripted".to_string(),
+            })
     }
 
     async fn get_user_by_email(

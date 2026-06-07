@@ -28,7 +28,7 @@ use std::sync::Arc;
 /// Networks the project-token endpoint accepts.  GitHub is the first
 /// BoundedThread adapter; future entries (GitLab, Linear, JIRA) will
 /// land alongside their adapters.
-const SUPPORTED_NETWORKS: &[&str] = &["github", "gitlab", "linear", "email", "irc"];
+const SUPPORTED_NETWORKS: &[&str] = &["github", "gitlab", "linear", "email", "irc", "zulip"];
 
 const MAX_TTL_SECS: i64 = 60 * 60;
 const DEFAULT_TTL_SECS: i64 = 15 * 60;
@@ -166,6 +166,12 @@ pub async fn create_project_token(
                 "Invite the bot to your IRC channel (`/invite <bot_nick>`).",
             ),
             format!("Then say in the channel: <bot_nick>: /connect {token}"),
+        ],
+        "zulip" => vec![
+            String::from(
+                "Subscribe the AH bot to the target stream (Zulip → stream settings → Add subscribers).",
+            ),
+            format!("Then post in the stream: @**<bot>** /connect {token}"),
         ],
         _ => unreachable!("network already validated"),
     };

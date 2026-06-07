@@ -18,8 +18,17 @@
 //! [`ZulipApiClient::send_message_dm`] (for private-message inbounds).
 
 use ah_bot_manager::adapters::zulip::events::{ParsedZulipChatKind, ParsedZulipEvent};
-use ah_bot_manager::{ChatOrgInstall, ZulipApiClient};
+use ah_bot_manager::{
+    CHAT_PROJECT_BIND_SCOPE, CHAT_USER_BIND_SCOPE, ChatBindingStore, ChatOrgInstall,
+    ChatRoomBindingStore, JtiSeenSet, StartTokenError, StartTokenSigner, ZULIP_CHANNEL_TYPE,
+    ZulipApiClient,
+};
 use std::sync::Arc;
+
+use crate::channel_inbound::{
+    EmptyWorkspaceList, PickerState, WorkspaceListLookup,
+};
+use crate::irc_inbound::PickerStateExt;
 
 /// Trait implemented by the per-tenant dispatcher that consumes a
 /// parsed Zulip event.  M1's scope is the smoke round-trip; M2 wires
@@ -198,5 +207,562 @@ impl ZulipInboundDispatcher for ScriptedZulipDispatcher {
             }
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Production dispatcher (M2)
+// ---------------------------------------------------------------------------
+
+/// Confirmation text DM'd back after a successful `/bind`.
+pub const ZULIP_BIND_SUCCESS_PREFIX: &str = "Bound. (Your Zulip user id is";
+
+/// Reply text posted in-stream after a successful Flow-A `/connect`.
+pub const ZULIP_CONNECT_SUCCESS_PREFIX: &str = "Stream bound to workspace";
+
+/// Hint reply DM'd to an unbound Zulip user when they DM the bot
+/// without first running `/bind <token>`.
+pub const ZULIP_BIND_HINT: &str =
+    "This Zulip account is not yet bound to an AH user. Mint a `/bind` token in the AH WebUI (Settings -> Chat networks -> Zulip) and DM me: /bind <token>";
+
+/// Picker-state channel-type label used to namespace Zulip's bare
+/// `/connect` Flow B pickers within the shared [`PickerState`].
+pub const ZULIP_PICKER_LABEL: &str = "zulip-picker";
+
+/// Production [`ZulipInboundDispatcher`] (M2): implements the `/bind`
+/// (DM), `/connect <token>` (Flow A, in-stream), and bare `/connect`
+/// picker (Flow B, in-stream → DM picker → DM `/connect <N>`) flows.
+/// Plus per-topic binding-override lookup when
+/// `install_metadata.allow_per_topic_bindings = true`.
+///
+/// The dispatcher delegates ordinary inbound (bound sender + mention,
+/// or DM-and-bound) to `inner` so the agent-handler invocation path
+/// can be swapped per-deployment.
+pub struct ProductionZulipDispatcher {
+    chat_bindings: Arc<ChatBindingStore>,
+    chat_room_bindings: Arc<ChatRoomBindingStore>,
+    start_token_signer: Arc<StartTokenSigner>,
+    start_token_seen: Arc<dyn JtiSeenSet>,
+    workspace_list: Option<Arc<dyn WorkspaceListLookup>>,
+    picker_state: PickerState,
+    inner: Arc<dyn ZulipInboundDispatcher>,
+}
+
+impl ProductionZulipDispatcher {
+    /// Construct a production dispatcher.  `inner` runs the
+    /// bound-sender path (typically a scripted handler in tests; a
+    /// real agent dispatcher in production).
+    pub fn new(
+        chat_bindings: Arc<ChatBindingStore>,
+        chat_room_bindings: Arc<ChatRoomBindingStore>,
+        start_token_signer: Arc<StartTokenSigner>,
+        start_token_seen: Arc<dyn JtiSeenSet>,
+        picker_state: PickerState,
+        inner: Arc<dyn ZulipInboundDispatcher>,
+    ) -> Self {
+        Self {
+            chat_bindings,
+            chat_room_bindings,
+            start_token_signer,
+            start_token_seen,
+            workspace_list: None,
+            picker_state,
+            inner,
+        }
+    }
+
+    /// Install a [`WorkspaceListLookup`] consulted on the bare
+    /// `/connect` (Flow B) path.  `None` falls back to
+    /// [`EmptyWorkspaceList`] which renders a polite "no workspaces"
+    /// DM.
+    pub fn with_workspace_list(mut self, list: Arc<dyn WorkspaceListLookup>) -> Self {
+        self.workspace_list = Some(list);
+        self
+    }
+
+    /// Wrap the constructed dispatcher in an Arc for installation into
+    /// `AppState::zulip_dispatcher`.
+    pub fn into_arc(self) -> Arc<Self> {
+        Arc::new(self)
+    }
+
+    /// Strip a Zulip `@**bot full name**` mention from `body`,
+    /// returning the remainder trimmed of leading whitespace + an
+    /// optional separator (`:` or `,`).  When the body doesn't start
+    /// with a mention, returns the body unchanged.
+    fn strip_bot_mention<'a>(body: &'a str, bot_full_name: &str) -> &'a str {
+        if bot_full_name.is_empty() {
+            return body;
+        }
+        let trimmed = body.trim_start();
+        let prefix = format!("@**{bot_full_name}**");
+        let rest = match trimmed.strip_prefix(prefix.as_str()) {
+            Some(r) => r,
+            None => return body,
+        };
+        let stripped = match rest.chars().next() {
+            None => "",
+            Some(':') | Some(',') => &rest[1..],
+            Some(c) if c.is_whitespace() => rest,
+            _ => return body,
+        };
+        stripped.trim_start()
+    }
+
+    /// Try to parse `/bind <token>` from the body.  Tolerates leading
+    /// whitespace.
+    fn parse_bind_command(text: &str) -> Option<&str> {
+        let trimmed = text.trim();
+        let rest = trimmed.strip_prefix("/bind")?;
+        let after = rest.strip_prefix(|c: char| c.is_whitespace())?;
+        let token = after.trim();
+        if token.is_empty() {
+            None
+        } else {
+            Some(token)
+        }
+    }
+
+    /// Try to parse `/connect <token>` from a body that has already
+    /// had the bot's mention stripped.  Returns:
+    /// - `Some(token)` when a non-empty token follows
+    /// - `Some("")` when the command is bare (`/connect` with no arg)
+    /// - `None` when the body is not a `/connect` command at all
+    fn parse_connect_command(text: &str) -> Option<String> {
+        let trimmed = text.trim();
+        let rest = trimmed.strip_prefix("/connect")?;
+        match rest.chars().next() {
+            None => Some(String::new()),
+            Some(c) if c.is_whitespace() => Some(rest.trim().to_string()),
+            _ => None,
+        }
+    }
+
+    /// True when this install opts in to topic-specific binding
+    /// overrides (the dispatcher tries `<stream_id>:<topic>` BEFORE
+    /// falling back to `<stream_id>`).
+    fn allow_per_topic(install: &ChatOrgInstall) -> bool {
+        install
+            .metadata_json()
+            .get("allow_per_topic_bindings")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// Resolve the most-specific active room binding for the
+    /// `(stream_id, topic)` combination.  When the install opts in to
+    /// per-topic overrides, tries `<stream_id>:<topic>` first; in all
+    /// cases falls back to the stream-level `<stream_id>` binding.
+    ///
+    /// Returns the matched binding when found, else `None`.
+    pub async fn resolve_room_binding(
+        chat_room_bindings: &ChatRoomBindingStore,
+        install: &ChatOrgInstall,
+        stream_id: u64,
+        topic: &str,
+    ) -> Option<ah_bot_manager::ChatRoomBinding> {
+        if Self::allow_per_topic(install) && !topic.is_empty() {
+            let topic_key = format!("{stream_id}:{topic}");
+            if let Ok(Some(b)) =
+                chat_room_bindings.get_active(ZULIP_CHANNEL_TYPE, &topic_key).await
+            {
+                if b.is_active() {
+                    return Some(b);
+                }
+            }
+        }
+        let stream_key = stream_id.to_string();
+        match chat_room_bindings.get_active(ZULIP_CHANNEL_TYPE, &stream_key).await {
+            Ok(Some(b)) if b.is_active() => Some(b),
+            _ => None,
+        }
+    }
+
+    async fn send_dm(
+        client: &Arc<dyn ZulipApiClient>,
+        install: &ChatOrgInstall,
+        to_user_id: u64,
+        body: &str,
+    ) -> anyhow::Result<()> {
+        let org = install_to_org(install);
+        client
+            .send_message_dm(&org, &[to_user_id], body)
+            .await
+            .map_err(|e| anyhow::anyhow!("send_message_dm: {e}"))?;
+        Ok(())
+    }
+
+    async fn send_stream(
+        client: &Arc<dyn ZulipApiClient>,
+        install: &ChatOrgInstall,
+        stream: &str,
+        topic: &str,
+        body: &str,
+    ) -> anyhow::Result<()> {
+        let org = install_to_org(install);
+        client
+            .send_message_stream(&org, stream, topic, body)
+            .await
+            .map_err(|e| anyhow::anyhow!("send_message_stream: {e}"))?;
+        Ok(())
+    }
+
+    async fn handle_user_bind(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedZulipEvent,
+        client: Arc<dyn ZulipApiClient>,
+        token: &str,
+    ) -> anyhow::Result<()> {
+        match self.start_token_signer.consume(
+            token,
+            CHAT_USER_BIND_SCOPE,
+            self.start_token_seen.as_ref(),
+        ) {
+            Ok(claims) => {
+                let key = event.sender_id.to_string();
+                self.chat_bindings
+                    .upsert(
+                        ZULIP_CHANNEL_TYPE,
+                        &key,
+                        &event.sender_email,
+                        &claims.tenant_id,
+                        &claims.ah_user_id,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("chat_bindings.upsert: {e}"))?;
+                let msg = format!("{ZULIP_BIND_SUCCESS_PREFIX} `{key}`.)");
+                Self::send_dm(&client, &install, event.sender_id, &msg).await?;
+                Ok(())
+            }
+            Err(StartTokenError::Replayed) => {
+                tracing::warn!(
+                    install_id = install.id,
+                    sender = event.sender_id,
+                    "zulip_inbound: /bind token replayed — dropping silently"
+                );
+                Ok(())
+            }
+            Err(err) => {
+                tracing::warn!(
+                    install_id = install.id,
+                    sender = event.sender_id,
+                    error = %err,
+                    "zulip_inbound: /bind token invalid"
+                );
+                Self::send_dm(
+                    &client,
+                    &install,
+                    event.sender_id,
+                    "Your bind token was invalid or expired. Mint a fresh token in the AH WebUI.",
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn handle_stream_connect_token(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedZulipEvent,
+        client: Arc<dyn ZulipApiClient>,
+        token: &str,
+    ) -> anyhow::Result<()> {
+        let claims = match self.start_token_signer.consume(
+            token,
+            CHAT_PROJECT_BIND_SCOPE,
+            self.start_token_seen.as_ref(),
+        ) {
+            Ok(c) => c,
+            Err(StartTokenError::Replayed) => {
+                Self::send_stream(
+                    &client,
+                    &install,
+                    &event.stream_name,
+                    &event.topic,
+                    "This /connect token has already been used. Mint a fresh one in the AH WebUI.",
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    install_id = install.id,
+                    error = %err,
+                    "zulip_inbound: /connect token invalid"
+                );
+                Self::send_stream(
+                    &client,
+                    &install,
+                    &event.stream_name,
+                    &event.topic,
+                    "This /connect token is invalid or expired. Mint a fresh one in the AH WebUI.",
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let Some(workspace_id) = claims.workspace_id.clone() else {
+            tracing::warn!(
+                install_id = install.id,
+                "zulip_inbound: /connect token missing workspace_id claim"
+            );
+            return Ok(());
+        };
+        let Some(stream_id) = event.stream_id else {
+            tracing::warn!(
+                install_id = install.id,
+                "zulip_inbound: /connect token consumed but inbound has no stream_id"
+            );
+            return Ok(());
+        };
+
+        // Choose the binding key based on whether the install opts in
+        // to per-topic overrides AND the inbound carries a topic.
+        let platform_chat_id = if Self::allow_per_topic(&install) && !event.topic.is_empty() {
+            format!("{stream_id}:{}", event.topic)
+        } else {
+            stream_id.to_string()
+        };
+
+        self.chat_room_bindings
+            .upsert(
+                ZULIP_CHANNEL_TYPE,
+                &platform_chat_id,
+                &claims.tenant_id,
+                &workspace_id,
+                &claims.ah_user_id,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("chat_room_bindings.upsert: {e}"))?;
+
+        let reply = format!("{ZULIP_CONNECT_SUCCESS_PREFIX} `{workspace_id}`.");
+        Self::send_stream(&client, &install, &event.stream_name, &event.topic, &reply).await?;
+        Ok(())
+    }
+
+    async fn handle_bare_connect(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedZulipEvent,
+        client: Arc<dyn ZulipApiClient>,
+    ) -> anyhow::Result<()> {
+        let key = event.sender_id.to_string();
+        let binding = self
+            .chat_bindings
+            .get_active(ZULIP_CHANNEL_TYPE, &key)
+            .await
+            .map_err(|e| anyhow::anyhow!("chat_bindings.get_active: {e}"))?
+            .filter(|b| b.is_active());
+        let Some(binding) = binding else {
+            // Unbound user — drop silently in-stream (sender allowlist).
+            tracing::info!(
+                install_id = install.id,
+                sender = event.sender_id,
+                "zulip_inbound: bare /connect from unbound sender; dropping"
+            );
+            return Ok(());
+        };
+
+        let lookup: Arc<dyn WorkspaceListLookup> = self
+            .workspace_list
+            .clone()
+            .unwrap_or_else(|| Arc::new(EmptyWorkspaceList) as Arc<dyn WorkspaceListLookup>);
+        let choices = lookup
+            .list_workspaces(&binding.ah_user_id, ZULIP_CHANNEL_TYPE, &key)
+            .await
+            .map_err(|e| anyhow::anyhow!("workspace_list.list_workspaces: {e}"))?;
+
+        if choices.is_empty() {
+            Self::send_dm(
+                &client,
+                &install,
+                event.sender_id,
+                "No workspaces available to bind this stream to. Ask a workspace admin to mint a project-bind token in the AH WebUI.",
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let Some(stream_id) = event.stream_id else {
+            return Ok(());
+        };
+
+        // Stash the picker keyed by (channel_type label,
+        // platform_chat_id=<stream_id>, platform_user_id=<sender_id>).
+        let pending_room_id = if Self::allow_per_topic(&install) && !event.topic.is_empty() {
+            format!("{stream_id}:{}", event.topic)
+        } else {
+            stream_id.to_string()
+        };
+        self.picker_state.insert(
+            ZULIP_PICKER_LABEL,
+            &pending_room_id,
+            &key,
+            &binding.ah_user_id,
+            &binding.tenant_id,
+            choices.clone(),
+        );
+
+        let mut text = String::from("Pick a workspace to bind this stream to:\n");
+        for (i, ch) in choices.iter().enumerate() {
+            text.push_str(&format!("{}. {}\n", i + 1, ch.display_name));
+        }
+        text.push_str("DM me back with: /connect <N>");
+        Self::send_dm(&client, &install, event.sender_id, &text).await?;
+        Ok(())
+    }
+
+    async fn handle_dm_pick(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedZulipEvent,
+        client: Arc<dyn ZulipApiClient>,
+        n: usize,
+    ) -> anyhow::Result<()> {
+        let key = event.sender_id.to_string();
+        let Some(consumed) = self.picker_state.consume_for_user(ZULIP_PICKER_LABEL, &key, n)
+        else {
+            Self::send_dm(
+                &client,
+                &install,
+                event.sender_id,
+                "No pending workspace picker for you, or the number is out of range. Open a picker first: in your stream, say `@**<bot>** /connect`.",
+            )
+            .await?;
+            return Ok(());
+        };
+
+        let platform_chat_id = consumed.room_key.clone();
+        self.chat_room_bindings
+            .upsert(
+                ZULIP_CHANNEL_TYPE,
+                &platform_chat_id,
+                &consumed.pick.tenant_id,
+                &consumed.pick.choice.workspace_id,
+                &consumed.pick.ah_user_id,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("chat_room_bindings.upsert: {e}"))?;
+
+        let reply = format!(
+            "{ZULIP_CONNECT_SUCCESS_PREFIX} `{}`.",
+            consumed.pick.choice.workspace_id
+        );
+        Self::send_dm(&client, &install, event.sender_id, &reply).await?;
+        Ok(())
+    }
+}
+
+/// Parse `/connect <N>` from a DM body — returns the picker number on
+/// match.  Mirrors `channel_inbound::parse_picker_number` but takes the
+/// `/connect ` prefix into account (Zulip DMs carry the literal command
+/// the same way IRC PMs do).
+fn parse_dm_pick_number(text: &str) -> Option<usize> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix("/connect")?;
+    let after = rest.strip_prefix(|c: char| c.is_whitespace())?;
+    after.trim().parse().ok()
+}
+
+#[async_trait::async_trait]
+impl ZulipInboundDispatcher for ProductionZulipDispatcher {
+    async fn dispatch(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedZulipEvent,
+        client: Arc<dyn ZulipApiClient>,
+    ) -> anyhow::Result<()> {
+        // Self-echo guard: ignore messages the bot itself sent.
+        let bot_user_id = install
+            .metadata_json()
+            .get("bot_user_id")
+            .and_then(|v| v.as_u64());
+        if bot_user_id == Some(event.sender_id) {
+            return Ok(());
+        }
+        let bot_full_name = install
+            .metadata_json()
+            .get("bot_full_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        match event.chat_kind {
+            ParsedZulipChatKind::Stream => {
+                // Strip the bot's `@**bot**` mention from the body to
+                // surface the command (if any).
+                let cmd_body =
+                    Self::strip_bot_mention(&event.content, &bot_full_name).to_string();
+                if let Some(token) = Self::parse_connect_command(&cmd_body) {
+                    if token.is_empty() {
+                        return self
+                            .handle_bare_connect(install, event, client)
+                            .await;
+                    }
+                    return self
+                        .handle_stream_connect_token(install, event, client, &token)
+                        .await;
+                }
+
+                // Not a command — check the room binding (with topic
+                // override) and route to inner only if the stream (or
+                // stream:topic) is bound.
+                let Some(stream_id) = event.stream_id else {
+                    return Ok(());
+                };
+                let bound = Self::resolve_room_binding(
+                    &self.chat_room_bindings,
+                    &install,
+                    stream_id,
+                    &event.topic,
+                )
+                .await;
+                if bound.is_none() {
+                    tracing::info!(
+                        install_id = install.id,
+                        stream_id,
+                        topic = %event.topic,
+                        "zulip_inbound: stream message in unbound stream/topic; dropping"
+                    );
+                    return Ok(());
+                }
+                // Forward to inner with the cleaned body (mention
+                // stripped) so the agent sees the prompt directly.
+                let forwarded = ParsedZulipEvent {
+                    content: cmd_body,
+                    ..event
+                };
+                self.inner.dispatch(install, forwarded, client).await
+            }
+            ParsedZulipChatKind::Private => {
+                let body_trim = event.content.trim().to_string();
+                if let Some(token) = Self::parse_bind_command(&body_trim) {
+                    let token = token.to_string();
+                    return self
+                        .handle_user_bind(install, event, client, &token)
+                        .await;
+                }
+                if let Some(n) = parse_dm_pick_number(&body_trim) {
+                    return self.handle_dm_pick(install, event, client, n).await;
+                }
+
+                // Non-command DM.  Sender allowlist: unbound users get
+                // the hint, bound users get forwarded to inner.
+                let key = event.sender_id.to_string();
+                let binding = self
+                    .chat_bindings
+                    .get_active(ZULIP_CHANNEL_TYPE, &key)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("chat_bindings.get_active: {e}"))?;
+                let bound = binding.as_ref().map(|b| b.is_active()).unwrap_or(false);
+                if !bound {
+                    Self::send_dm(&client, &install, event.sender_id, ZULIP_BIND_HINT).await?;
+                    return Ok(());
+                }
+                self.inner.dispatch(install, event, client).await
+            }
+        }
     }
 }

@@ -1044,6 +1044,20 @@ impl Server {
                 "/chat/irc/install/:id",
                 delete(handlers::irc_oauth::revoke),
             )
+            // Zulip-Channel M2: per-realm install.  Admin POSTs the
+            // realm base URL + bot email + bot API key; the handler
+            // validates by calling the realm's `GET /api/v1/users/me`
+            // with HTTP Basic auth, envelope-encrypts the API key
+            // under the tenant's DEK, and persists the
+            // `chat_org_installs` row.
+            .route(
+                "/chat/zulip/install",
+                post(handlers::zulip_oauth::install),
+            )
+            .route(
+                "/chat/zulip/install/:id",
+                delete(handlers::zulip_oauth::revoke),
+            )
             // WhatsApp-Channel M2: per-tenant phone-number install.
             // Admin POSTs the Cloud API credentials (phone_number_id,
             // business_account_id, access_token, app_secret,

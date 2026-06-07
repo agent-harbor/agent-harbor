@@ -53,3 +53,4 @@ pub mod user;
 pub mod voice;
 pub mod whatsapp_oauth;
 pub mod workspaces;
+pub mod zulip_oauth;
