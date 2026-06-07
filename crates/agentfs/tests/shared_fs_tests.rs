@@ -439,6 +439,22 @@ fn transport_available(transport: Transport) -> bool {
             {
                 return false;
             }
+            // Direct check: on macOS, also bail when macFUSE isn't
+            // installed so callers that go through cargo nextest
+            // directly (not scripts/run-test-suite.sh) still see the
+            // FUSE transport as unavailable instead of panicking
+            // mid-mount. macFUSE drops its bundle's Info.plist at
+            // /Library/Filesystems/macfuse.fs/Contents/Info.plist;
+            // absence is a reliable proxy for "the user hasn't run the
+            // .pkg installer and approved the system extension."
+            #[cfg(target_os = "macos")]
+            if !std::path::Path::new(
+                "/Library/Filesystems/macfuse.fs/Contents/Info.plist",
+            )
+            .exists()
+            {
+                return false;
+            }
             // Check if FUSE host binary exists
             agentfs::modes::find_fuse_host_path().is_ok()
         }
