@@ -212,6 +212,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         whatsapp_metrics: std::sync::Arc::new(ah_rest_server::whatsapp_inbound::WhatsAppMetricsRegistry::new()),
         irc_dispatcher: None,
         irc_supervisor: None,
+        irc_api_client: None,
+        irc_flood_limiter: None,
     };
 
     let server = Server::with_state(config, state).await?;

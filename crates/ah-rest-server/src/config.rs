@@ -371,6 +371,25 @@ pub struct ServerConfig {
     /// that `actor=app` is in this list before redirecting; absent it,
     /// the install is rejected with 400.
     pub linear_install_scopes: Vec<String>,
+
+    /// IRC-Channel M3: global cap on concurrent IRC TCP connections
+    /// the supervisor will open.  Each `chat_org_installs` row whose
+    /// `channel_type = "irc"` consumes one permit when its worker
+    /// holds an active TCP connection.  Defaults to 50; operators with
+    /// many installs raise this in production.
+    pub irc_max_concurrent_connections: usize,
+
+    /// IRC-Channel M3: per-target outbound rate, tokens per second.
+    /// Defaults to 1.0 (one line per second on average); paired with
+    /// [`Self::irc_flood_burst`] to allow short bursts.  Lowered when
+    /// the operator targets an aggressive-flood network; raised when
+    /// the target network's policy is generous.
+    pub irc_flood_rate: f64,
+
+    /// IRC-Channel M3: per-target outbound burst, in tokens.  Defaults
+    /// to 2.0 (two lines instantly, then paced).  Bursts beyond this
+    /// limit are queued, not dropped.
+    pub irc_flood_burst: f64,
 }
 
 impl ServerConfig {
@@ -524,6 +543,10 @@ impl Default for ServerConfig {
                 "app:mentionable".to_string(),
                 "actor=app".to_string(),
             ],
+            // IRC-Channel M3.
+            irc_max_concurrent_connections: 50,
+            irc_flood_rate: ah_bot_manager::DEFAULT_IRC_FLOOD_RATE_PER_SEC,
+            irc_flood_burst: ah_bot_manager::DEFAULT_IRC_FLOOD_BURST,
         }
     }
 }

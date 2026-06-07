@@ -184,19 +184,28 @@ impl Server {
             maybe_state.email_supervisor = Some(supervisor);
         }
 
-        // IRC-Channel M1: when an IRC dispatcher is wired AND at
-        // least one active IRC install exists, spawn the
-        // `IrcGatewaySupervisor`.  M1 supports a single install (the
-        // supervisor enumerates every active row but the test path
-        // seeds one); M3 generalizes with reconnect backoff.
+        // IRC-Channel M1+M3: when an IRC dispatcher is wired, spawn
+        // the `IrcGatewaySupervisor`.  M3 carries the
+        // concurrent-connection cap from `ServerConfig` + a
+        // per-target flood limiter shared across every worker.
         if let Some(dispatcher) = state.irc_dispatcher.clone() {
             let install_store = state.chat_org_installs.clone();
             let client: std::sync::Arc<dyn ah_bot_manager::IrcApiClient> =
-                std::sync::Arc::new(ah_bot_manager::RealIrcApiClient::new());
-            let supervisor = crate::irc_inbound::IrcGatewaySupervisor::new(
+                state.irc_api_client.clone().unwrap_or_else(|| {
+                    std::sync::Arc::new(ah_bot_manager::RealIrcApiClient::new())
+                });
+            let limiter = state.irc_flood_limiter.clone().unwrap_or_else(|| {
+                ah_bot_manager::IrcFloodLimiter::new(
+                    config.irc_flood_rate,
+                    config.irc_flood_burst,
+                )
+            });
+            let supervisor = crate::irc_inbound::IrcGatewaySupervisor::with_caps(
                 client,
                 dispatcher,
                 install_store,
+                config.irc_max_concurrent_connections,
+                limiter,
             );
             if let Err(err) = supervisor.start_all().await {
                 tracing::warn!(error = %err, "irc supervisor: start_all failed");

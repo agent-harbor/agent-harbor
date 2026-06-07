@@ -38,6 +38,7 @@
 //! `crates/ah-rest-server/tests/irc_fixtures/`.
 
 pub mod client;
+pub mod flood;
 pub mod protocol;
 pub mod sasl;
 
@@ -47,6 +48,9 @@ mod tests;
 pub use client::{
     IRC_CHANNEL_TYPE, IrcApiClient, IrcConnection, IrcError, IrcEvent, RealIrcApiClient,
     RealIrcConnection,
+};
+pub use flood::{
+    DEFAULT_IRC_FLOOD_BURST, DEFAULT_IRC_FLOOD_RATE_PER_SEC, IrcFloodLimiter, TokenBucket,
 };
 pub use protocol::IrcMessage;
 pub use sasl::build_sasl_plain_payload;

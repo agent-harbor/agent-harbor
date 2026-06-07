@@ -114,8 +114,9 @@ pub use adapters::gitlab::{
     MockGitLabApiClient, ParsedGitLabEvent, PostNoteCall, RealGitLabApiClient,
 };
 pub use adapters::irc::{
-    IRC_CHANNEL_TYPE, IrcApiClient, IrcConnection, IrcError, IrcEvent, IrcMessage,
-    RealIrcApiClient, RealIrcConnection, build_sasl_plain_payload,
+    DEFAULT_IRC_FLOOD_BURST, DEFAULT_IRC_FLOOD_RATE_PER_SEC, IRC_CHANNEL_TYPE, IrcApiClient,
+    IrcConnection, IrcError, IrcEvent, IrcFloodLimiter, IrcMessage, RealIrcApiClient,
+    RealIrcConnection, TokenBucket, build_sasl_plain_payload,
 };
 pub use adapters::linear::{
     ALERT_CLEAR_THRESHOLD_PCT as LINEAR_ALERT_CLEAR_THRESHOLD_PCT,

@@ -18,6 +18,8 @@
 
 #[allow(dead_code)]
 mod chat_matrix;
+#[allow(dead_code)]
+mod irc_fixtures;
 
 use crate::chat_matrix::adapters::linear::LinearMatrixAdapter;
 use crate::chat_matrix::scenarios::{

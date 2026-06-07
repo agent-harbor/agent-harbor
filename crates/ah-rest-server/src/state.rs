@@ -2020,6 +2020,20 @@ pub struct AppState {
     /// TCP connection per active `chat_org_installs` row whose
     /// `channel_type = "irc"`.
     pub irc_supervisor: Option<std::sync::Arc<crate::irc_inbound::IrcGatewaySupervisor>>,
+
+    /// IRC-Channel M3: optional override for the [`IrcApiClient`]
+    /// used by the supervisor.  Tests inject a custom client
+    /// (typically still [`ah_bot_manager::RealIrcApiClient`] but a
+    /// mock could go here).  Defaults to `None` → the supervisor uses
+    /// a freshly-constructed `RealIrcApiClient`.
+    pub irc_api_client: Option<std::sync::Arc<dyn ah_bot_manager::IrcApiClient>>,
+
+    /// IRC-Channel M3: optional override for the per-target outbound
+    /// [`IrcFloodLimiter`].  Defaults to `None` → the supervisor
+    /// builds one from `ServerConfig::irc_flood_rate` +
+    /// `ServerConfig::irc_flood_burst`.  Tests inject a tighter
+    /// limiter to exercise the pacing path.
+    pub irc_flood_limiter: Option<std::sync::Arc<ah_bot_manager::IrcFloodLimiter>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

@@ -213,6 +213,18 @@ filter = 'package(ah-cli) & test(/^health_/)'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# IRC-Channel M3 reconnect + flood tests drive a real ergo subprocess + the
+# supervisor's exponential-backoff reconnect loop.  `irc_reconnect_with_backoff`
+# kills ergo, waits for the DEGRADED counter to advance through 3 consecutive
+# failures (each separated by exponential backoff), then waits for the worker
+# to reconnect once a fresh ergo comes back online on the same port — the
+# worst-case wall-clock under default-profile contention exceeds 60s.
+# `irc_flood_protection_token_bucket` paces 10 outbound lines at 1/s after a
+# 2-line burst, taking ~10s by design.
+filter = 'package(ah-rest-server) & binary(irc_m3)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # ah-cli task integration/scenario tests spawn nested `ah task`/agent-recording
 # subprocess pipelines that touch git, sandboxing, fs-snapshots, and the
 # session viewer. Under full workspace load they can exceed the default 60s

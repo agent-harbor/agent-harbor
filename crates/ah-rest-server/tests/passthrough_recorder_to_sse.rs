@@ -209,6 +209,8 @@ impl PassthroughRecorderTestHarness {
             whatsapp_metrics: std::sync::Arc::new(ah_rest_server::whatsapp_inbound::WhatsAppMetricsRegistry::new()),
             irc_dispatcher: None,
             irc_supervisor: None,
+            irc_api_client: None,
+            irc_flood_limiter: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

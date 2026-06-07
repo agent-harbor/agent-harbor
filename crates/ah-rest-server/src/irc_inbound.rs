@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! IRC inbound-event dispatcher (IRC-Channel M1).
+//! IRC inbound-event dispatcher (IRC-Channel M1 + M3).
 //!
 //! ## Layers
 //!
@@ -16,19 +16,23 @@
 //!    [`ah_bot_manager::IrcConnection`]; reads events forever; for each
 //!    PRIVMSG runs mention detection + fires the dispatcher.
 //!
-//! 4. **[`IrcGatewaySupervisor`]** — M1 single-install supervisor.  At
+//! 4. **[`IrcGatewaySupervisor`]** — multi-install supervisor.  At
 //!    boot it enumerates active `chat_org_installs` rows with
 //!    `channel_type = "irc"` and spawns one [`IrcGatewayWorker`] per
-//!    install (M1 ships the single-install path; M3 generalizes the
-//!    enumerate/respawn-with-backoff logic).
+//!    install.  M3 added reconnect-with-backoff, per-install
+//!    last_error reporting, a global concurrent-connection cap (via
+//!    a tokio semaphore), and a per-target outbound flood-limiter.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use ah_bot_manager::{
-    ChatBindingStore, ChatOrgInstall, ChatOrgInstallStore, ChatRoomBindingStore,
-    CHAT_PROJECT_BIND_SCOPE, CHAT_USER_BIND_SCOPE, IRC_CHANNEL_TYPE, IrcApiClient, IrcConnection,
-    IrcError, IrcEvent, JtiSeenSet, OrgInstall, StartTokenError, StartTokenSigner,
+    CHAT_PROJECT_BIND_SCOPE, CHAT_USER_BIND_SCOPE, ChatBindingStore, ChatOrgInstall,
+    ChatOrgInstallStore, ChatRoomBindingStore, IRC_CHANNEL_TYPE, IrcApiClient, IrcConnection,
+    IrcError, IrcEvent, IrcFloodLimiter, JtiSeenSet, OrgInstall, StartTokenError,
+    StartTokenSigner,
 };
 
 use crate::channel_inbound::{
@@ -274,6 +278,26 @@ impl IrcInboundDispatcher for ScriptedIrcDispatcher {
 // Gateway worker
 // ---------------------------------------------------------------------------
 
+/// Initial wait between reconnect attempts.
+const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Cap on the exponential reconnect backoff (5 minutes).
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(300);
+
+/// 3 consecutive connect failures → mark the install "degraded".
+const DEGRADED_FAILURE_THRESHOLD: u32 = 3;
+
+/// 30 consecutive connect failures → mark the install "unreachable".
+const UNREACHABLE_FAILURE_THRESHOLD: u32 = 30;
+
+/// `install_metadata.last_error` value written after 3 consecutive
+/// reconnect failures.
+pub const IRC_DEGRADED_LAST_ERROR: &str = "irc degraded";
+
+/// `install_metadata.last_error` value written after 30 consecutive
+/// reconnect failures.
+pub const IRC_UNREACHABLE_LAST_ERROR: &str = "irc unreachable";
+
 /// One long-running tokio task that owns the persistent IRC connection
 /// for a single install.  Reads events forever; PRIVMSG events flow
 /// through mention detection and (when accepted) into the dispatcher.
@@ -284,31 +308,60 @@ pub struct IrcGatewayWorker {
     pub cancel: tokio_util::sync::CancellationToken,
     /// Join handle for the spawned task.
     pub handle: tokio::task::JoinHandle<()>,
+    /// Total number of consecutive connect-or-recv failures since the
+    /// last successful connect.  Atomically updated by the worker
+    /// loop; tests poll it to assert backoff behaviour without
+    /// round-tripping through the DB.
+    pub consecutive_failures: Arc<AtomicU32>,
 }
 
-/// Multi-tenant supervisor for IRC installs.  M1 ships the single-
-/// install path; M3 will extend the same surface with per-worker
-/// reconnect backoff + a concurrent-connection cap.
+/// Multi-tenant supervisor for IRC installs.  M3 ships the multi-
+/// install path: enumerates every active row at boot, spawns one
+/// worker per install, each with its own reconnect loop + a shared
+/// connection cap, plus a per-target outbound flood limiter.
 pub struct IrcGatewaySupervisor {
     workers: tokio::sync::Mutex<HashMap<i64, IrcGatewayWorker>>,
     client: Arc<dyn IrcApiClient>,
     dispatcher: Arc<dyn IrcInboundDispatcher>,
     install_store: Arc<ChatOrgInstallStore>,
+    /// M3 — concurrent-connection cap.  Each worker acquires a permit
+    /// while it holds an active TCP connection.
+    semaphore: Arc<tokio::sync::Semaphore>,
+    /// M3 — per-target outbound flood limiter, shared across every
+    /// worker so multiple installs targeting the same channel still
+    /// rate-limit independently (keyed internally by install_id).
+    flood_limiter: Arc<IrcFloodLimiter>,
 }
 
 impl IrcGatewaySupervisor {
-    /// Construct a fresh supervisor.  Workers are spawned by
-    /// [`Self::start_all`] or [`Self::spawn_for_install`].
+    /// Construct a fresh supervisor with default M3 caps.  Workers are
+    /// spawned by [`Self::start_all`] or [`Self::spawn_for_install`].
     pub fn new(
         client: Arc<dyn IrcApiClient>,
         dispatcher: Arc<dyn IrcInboundDispatcher>,
         install_store: Arc<ChatOrgInstallStore>,
     ) -> Arc<Self> {
+        Self::with_caps(client, dispatcher, install_store, 50, IrcFloodLimiter::with_defaults())
+    }
+
+    /// Construct a supervisor with explicit M3 caps.  `max_concurrent`
+    /// becomes the global semaphore permit count; `flood_limiter` is
+    /// the (potentially shared) per-target token-bucket registry.
+    pub fn with_caps(
+        client: Arc<dyn IrcApiClient>,
+        dispatcher: Arc<dyn IrcInboundDispatcher>,
+        install_store: Arc<ChatOrgInstallStore>,
+        max_concurrent: usize,
+        flood_limiter: Arc<IrcFloodLimiter>,
+    ) -> Arc<Self> {
+        let max = max_concurrent.max(1);
         Arc::new(Self {
             workers: tokio::sync::Mutex::new(HashMap::new()),
             client,
             dispatcher,
             install_store,
+            semaphore: Arc::new(tokio::sync::Semaphore::new(max)),
+            flood_limiter,
         })
     }
 
@@ -340,8 +393,23 @@ impl IrcGatewaySupervisor {
         let install_id = install.id;
         let client = self.client.clone();
         let dispatcher = self.dispatcher.clone();
+        let install_store = self.install_store.clone();
+        let semaphore = self.semaphore.clone();
+        let flood_limiter = self.flood_limiter.clone();
+        let consecutive_failures = Arc::new(AtomicU32::new(0));
+        let counter = consecutive_failures.clone();
         let handle = tokio::spawn(async move {
-            run_install_worker(install, client, dispatcher, cancel_clone).await;
+            run_install_worker(
+                install,
+                client,
+                dispatcher,
+                install_store,
+                semaphore,
+                flood_limiter,
+                counter,
+                cancel_clone,
+            )
+            .await;
         });
         guard.insert(
             install_id,
@@ -349,6 +417,7 @@ impl IrcGatewaySupervisor {
                 install_id,
                 cancel,
                 handle,
+                consecutive_failures,
             },
         );
     }
@@ -368,6 +437,15 @@ impl IrcGatewaySupervisor {
         self.workers.lock().await.len()
     }
 
+    /// Snapshot of one worker's `consecutive_failures` counter.  Used
+    /// by tests to assert backoff progress without round-tripping
+    /// through the install store.  Returns `None` when the worker
+    /// isn't tracked.
+    pub async fn consecutive_failures(&self, install_id: i64) -> Option<u32> {
+        let guard = self.workers.lock().await;
+        guard.get(&install_id).map(|w| w.consecutive_failures.load(Ordering::Relaxed))
+    }
+
     /// Best-effort shutdown of every worker.
     pub async fn shutdown(&self) {
         let mut guard = self.workers.lock().await;
@@ -385,13 +463,208 @@ impl IrcGatewaySupervisor {
     }
 }
 
-/// Per-install worker entry point: connect, JOIN, read-loop, dispatch.
+// ---------------------------------------------------------------------------
+// Flood-limited connection wrapper
+// ---------------------------------------------------------------------------
+
+/// [`IrcConnection`] decorator that defers each outbound `send_privmsg`
+/// through an [`IrcFloodLimiter`].  Every other method delegates to the
+/// underlying connection untouched.
+///
+/// The supervisor wraps every freshly-connected `Box<dyn IrcConnection>`
+/// in this decorator before installing it under the per-worker mutex,
+/// so dispatch-driven outbound respects the per-target token-bucket
+/// without each dispatcher needing to know about the limiter.
+pub struct FloodLimitedConnection {
+    inner: Box<dyn IrcConnection>,
+    limiter: Arc<IrcFloodLimiter>,
+    install_id: i64,
+}
+
+impl FloodLimitedConnection {
+    /// Wrap `inner` so every outbound `send_privmsg` first passes
+    /// through `limiter.throttle(install_id, target)`.
+    pub fn new(
+        inner: Box<dyn IrcConnection>,
+        limiter: Arc<IrcFloodLimiter>,
+        install_id: i64,
+    ) -> Self {
+        Self {
+            inner,
+            limiter,
+            install_id,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl IrcConnection for FloodLimitedConnection {
+    async fn authenticate_sasl(
+        &mut self,
+        username: &str,
+        password: &str,
+    ) -> Result<(), IrcError> {
+        self.inner.authenticate_sasl(username, password).await
+    }
+
+    async fn join_channel(&mut self, channel: &str) -> Result<(), IrcError> {
+        self.inner.join_channel(channel).await
+    }
+
+    async fn send_privmsg(&mut self, target: &str, body: &str) -> Result<(), IrcError> {
+        self.limiter.throttle(self.install_id, target).await;
+        self.inner.send_privmsg(target, body).await
+    }
+
+    async fn recv_event(&mut self) -> Result<IrcEvent, IrcError> {
+        self.inner.recv_event().await
+    }
+
+    async fn disconnect(&mut self) -> Result<(), IrcError> {
+        self.inner.disconnect().await
+    }
+}
+
+/// Per-install worker entry point: outer reconnect loop wrapping the
+/// inner connect+read loop.  On a successful connect the failure
+/// counter resets; on connect-or-recv failure the worker waits an
+/// exponential-with-jitter backoff before retrying.
+#[allow(clippy::too_many_arguments)]
 async fn run_install_worker(
     install: ChatOrgInstall,
     client: Arc<dyn IrcApiClient>,
     dispatcher: Arc<dyn IrcInboundDispatcher>,
+    install_store: Arc<ChatOrgInstallStore>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    flood_limiter: Arc<IrcFloodLimiter>,
+    consecutive_failures: Arc<AtomicU32>,
     cancel: tokio_util::sync::CancellationToken,
 ) {
+    let install_id = install.id;
+    let mut current_install = install;
+    let mut backoff = INITIAL_RECONNECT_BACKOFF;
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+
+        // Re-read the install row from the DB at the top of every
+        // reconnect cycle so config rotations (the operator updated
+        // `server_host`/`server_port`/SASL creds via the WebUI) are
+        // picked up on the next connect attempt.  If the row was
+        // revoked, exit.  If the lookup itself fails (transient DB
+        // error), fall back to the cached copy.
+        match install_store.get_by_id(install_id).await {
+            Ok(Some(row)) => {
+                if row.revoked_at.is_some() {
+                    tracing::info!(install_id, "irc supervisor: install revoked; exiting");
+                    return;
+                }
+                current_install = row;
+            }
+            Ok(None) => {
+                tracing::info!(install_id, "irc supervisor: install row gone; exiting");
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(install_id, error = %err, "irc supervisor: install re-read failed; using cached copy");
+            }
+        }
+
+        // Acquire a permit on the concurrent-connection semaphore.  The
+        // permit is held for the duration of one connect-and-read
+        // session; releasing it on disconnect lets a different install
+        // grab the slot during backoff.
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            p = semaphore.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return,
+            }
+        };
+
+        let session_result = run_one_session(
+            &current_install,
+            client.as_ref(),
+            dispatcher.clone(),
+            flood_limiter.clone(),
+            consecutive_failures.clone(),
+            install_store.clone(),
+            cancel.clone(),
+        )
+        .await;
+
+        // Drop the semaphore permit before we start backing off so
+        // other installs can connect during the wait.
+        drop(permit);
+
+        match session_result {
+            SessionOutcome::Cancelled => return,
+            SessionOutcome::ConnectFailed(err) => {
+                let n = consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::warn!(
+                    install_id,
+                    error = %err,
+                    consecutive_failures = n,
+                    "irc supervisor: session failed; backing off"
+                );
+                let status = if n >= UNREACHABLE_FAILURE_THRESHOLD {
+                    Some(IRC_UNREACHABLE_LAST_ERROR)
+                } else if n >= DEGRADED_FAILURE_THRESHOLD {
+                    Some(IRC_DEGRADED_LAST_ERROR)
+                } else {
+                    None
+                };
+                if let Some(s) = status {
+                    if let Err(e) = install_store
+                        .update_last_error(install_id, Some(s.to_string()))
+                        .await
+                    {
+                        tracing::debug!(install_id, error = %e, "irc supervisor: set last_error");
+                    }
+                }
+                let wait = backoff + jitter(backoff);
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                backoff = (backoff * 2).min(MAX_RECONNECT_BACKOFF);
+                continue;
+            }
+        }
+    }
+}
+
+/// Outcome of one connect-attempt session.  Drives the supervisor's
+/// outer reconnect loop.
+enum SessionOutcome {
+    /// Worker was cancelled mid-session; the loop must exit cleanly.
+    Cancelled,
+    /// Either the connect itself or a mid-session error caused the
+    /// session to end.  Treated as a failure for backoff purposes.
+    /// (IRC has no "graceful disconnect" path that doesn't warrant a
+    /// reconnect — if the server cleanly closed the socket we still
+    /// want to come back online.)
+    ConnectFailed(String),
+}
+
+/// Connect once, JOIN the configured channels, run the read loop until
+/// cancelled or the socket closes.  Returns a `SessionOutcome` the
+/// caller uses to decide reconnect timing.  Resets the failure counter
+/// + clears `last_error` once the connect succeeds, so the caller's
+/// degraded/unreachable thresholds only trigger on EXTENDED outages.
+#[allow(clippy::too_many_arguments)]
+async fn run_one_session(
+    install: &ChatOrgInstall,
+    client: &dyn IrcApiClient,
+    dispatcher: Arc<dyn IrcInboundDispatcher>,
+    flood_limiter: Arc<IrcFloodLimiter>,
+    consecutive_failures: Arc<AtomicU32>,
+    install_store: Arc<ChatOrgInstallStore>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> SessionOutcome {
     let install_id = install.id;
     let bot_nick = install
         .metadata_json()
@@ -410,22 +683,39 @@ async fn run_install_worker(
         })
         .unwrap_or_default();
 
-    let org = install_to_org(&install);
+    let org = install_to_org(install);
 
     // Connect.
     let conn = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return,
+        _ = cancel.cancelled() => return SessionOutcome::Cancelled,
         result = client.connect(&org) => match result {
             Ok(c) => c,
             Err(err) => {
-                tracing::warn!(install_id, error = %err, "irc supervisor: connect failed");
-                return;
+                return SessionOutcome::ConnectFailed(err.to_string());
             }
         }
     };
+
+    // Connect succeeded — reset the failure counter + clear
+    // `last_error` so the supervisor's degraded/unreachable thresholds
+    // only fire on EXTENDED outages.  We do this after the connect
+    // returns, BEFORE running the read loop, so a quick disconnect
+    // that immediately re-fails doesn't accumulate failures from the
+    // prior outage.
+    consecutive_failures.store(0, Ordering::Relaxed);
+    if let Err(e) = install_store.update_last_error(install_id, None).await {
+        tracing::debug!(install_id, error = %e, "irc supervisor: clear last_error");
+    }
+
+    // Wrap in the flood limiter before any outbound flows through.
+    let wrapped: Box<dyn IrcConnection> = Box::new(FloodLimitedConnection::new(
+        conn,
+        flood_limiter,
+        install_id,
+    ));
     let connection: Arc<tokio::sync::Mutex<Box<dyn IrcConnection>>> =
-        Arc::new(tokio::sync::Mutex::new(conn));
+        Arc::new(tokio::sync::Mutex::new(wrapped));
 
     // Join every configured channel.
     {
@@ -440,7 +730,7 @@ async fn run_install_worker(
     // Read loop.
     loop {
         if cancel.is_cancelled() {
-            break;
+            return SessionOutcome::Cancelled;
         }
         let event = {
             // We can NOT hold the connection lock across `recv_event`
@@ -451,7 +741,7 @@ async fn run_install_worker(
             let mut guard = connection.lock().await;
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => break,
+                _ = cancel.cancelled() => return SessionOutcome::Cancelled,
                 ev = guard.recv_event() => ev,
             }
         };
@@ -502,13 +792,34 @@ async fn run_install_worker(
             }
             Err(IrcError::Disconnected) => {
                 tracing::warn!(install_id, "irc supervisor: connection closed");
-                break;
+                return SessionOutcome::ConnectFailed("connection closed".into());
             }
             Err(err) => {
                 tracing::warn!(install_id, error = %err, "irc supervisor: recv error");
-                break;
+                return SessionOutcome::ConnectFailed(err.to_string());
             }
         }
+    }
+}
+
+/// Random jitter ±30s applied on top of the configured backoff.
+/// Mirrors the email supervisor's helper; centralized so future
+/// adapters can share it.
+fn jitter(backoff: Duration) -> Duration {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let max = backoff.as_millis().min(30_000) as u64;
+    if max == 0 {
+        return Duration::from_millis(0);
+    }
+    let raw = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let signed_delta = (raw % (2 * max + 1)) as i64 - max as i64;
+    if signed_delta < 0 {
+        Duration::from_millis(0)
+    } else {
+        Duration::from_millis(signed_delta as u64)
     }
 }
 

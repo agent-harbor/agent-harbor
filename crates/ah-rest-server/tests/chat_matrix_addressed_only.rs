@@ -26,6 +26,8 @@
 
 mod chat_matrix;
 mod email_fixtures;
+#[allow(dead_code)]
+mod irc_fixtures;
 
 use std::collections::HashMap;
 use std::sync::Arc;

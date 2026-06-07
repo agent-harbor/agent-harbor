@@ -16,6 +16,8 @@
 
 #[allow(dead_code)]
 mod chat_matrix;
+#[allow(dead_code)]
+mod irc_fixtures;
 
 use std::time::Duration;
 

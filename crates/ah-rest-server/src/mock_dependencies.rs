@@ -382,6 +382,8 @@ impl MockServerDependencies {
             ),
             irc_dispatcher: None,
             irc_supervisor: None,
+            irc_api_client: None,
+            irc_flood_limiter: None,
         };
 
         Ok(Self {
@@ -1696,6 +1698,8 @@ impl RealAgentDependencies {
             ),
             irc_dispatcher: None,
             irc_supervisor: None,
+            irc_api_client: None,
+            irc_flood_limiter: None,
         };
 
         Ok(Self {

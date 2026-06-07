@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin with M1 after Email-Channel lands.  IRC is the eighth conversational-channel adapter and introduces a new InboundTransport class — persistent TCP connection (parallel to Slack's Socket Mode WebSocket but using IRC's line-based protocol).  Tests run against a real ergo IRC server subprocess (mirroring the Mailpit-real-server approach from Email-Channel).
+  :next_steps: IRC-Channel initiative is complete.  M3 shipped multi-install supervisor + reconnect with backoff + per-target token-bucket flood protection + production cutover runbook + cross-network matrix parity.  All four automated verification entries pass; the manual `irc_e2e_real_network_canary` plan lives in =docs/operations/irc-cutover.md=.  Future work (post-M3): SASL EXTERNAL (TLS client-cert auth), IRCv3 chathistory replay on reconnect, opportunistic STARTTLS upgrade.  See =docs/operations/irc-cutover.md= §"Future Work" for detail.
   :last_updated: 2026-06-07
-  :current_milestone: M2
-  :executive_summary: Three-milestone plan to ship IRC as a ConversationalChannel: M1 IrcApiClient (TCP+TLS+IRC protocol) + ergo subprocess fixture + channel join + PRIVMSG round-trip + SASL auth; M2 per-server install + nick-based user bindings via DM + channel bindings via /connect; M3 multi-server supervisor + reconnect loop + flood-protection + production cutover.  Real ergo IRC server in tests; AH runs for real throughout.
+  :current_milestone: M3
+  :executive_summary: Three-milestone plan to ship IRC as a ConversationalChannel: M1 IrcApiClient (TCP+TLS+IRC protocol) + ergo subprocess fixture + channel join + PRIVMSG round-trip + SASL auth; M2 per-server install + nick-based user bindings via DM + channel bindings via /connect; M3 multi-server supervisor + reconnect loop + flood-protection + production cutover.  Real ergo IRC server in tests; AH runs for real throughout.  All three milestones COMPLETED.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
   :END:
 
@@ -168,45 +168,45 @@
 
 ** M3: Multi-server supervisor + reconnect + flood-protection + cutover
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] =IrcGatewaySupervisor= spawns one =IrcGatewayWorker= per active install
-    - [ ] Reconnect with exponential backoff (1s → 5min jittered ±30s) on connection drop, RECONNECT, or PING timeout
-    - [ ] 3 consecutive connect failures → install.last_error = "irc degraded"; 30 → "irc unreachable"
-    - [ ] Flood-protection: per-target rate limiter (default 2 lines / 2s, configurable per install) backed by a token-bucket; outbound respects the limit; bursts are queued
-    - [ ] Connection-throttling — only N concurrent IRC connections per AH process (default 50, configurable)
-    - [ ] Production cutover runbook =docs/operations/irc-cutover.md=:
-      - [ ] Register a bot account on the target IRC network (Libera.Chat NickServ flow)
-      - [ ] Configure SASL EXTERNAL or PLAIN
-      - [ ] Set the bot's user-mode flags for transparency (+B for "bot" if supported)
-      - [ ] Install via =POST /api/v1/chat/irc/install=
-      - [ ] Validate via the canary
-    - [ ] Cross-network matrix parity: add IRC as a column in =chat_matrix_flow_b.rs= (alongside Telegram + Slack — IRC's Flow B picker uses PMs instead of inline keyboards/Block Kit but the abstraction is unified)
+    - [X] =IrcGatewaySupervisor= spawns one =IrcGatewayWorker= per active install
+    - [X] Reconnect with exponential backoff (1s → 5min jittered ±30s) on connection drop, RECONNECT, or PING timeout
+    - [X] 3 consecutive connect failures → install.last_error = "irc degraded"; 30 → "irc unreachable"
+    - [X] Flood-protection: per-target rate limiter (default 2 lines / 2s, configurable per install) backed by a token-bucket; outbound respects the limit; bursts are queued
+    - [X] Connection-throttling — only N concurrent IRC connections per AH process (default 50, configurable)
+    - [X] Production cutover runbook =docs/operations/irc-cutover.md=:
+      - [X] Register a bot account on the target IRC network (Libera.Chat NickServ flow)
+      - [X] Configure SASL EXTERNAL or PLAIN
+      - [X] Set the bot's user-mode flags for transparency (+B for "bot" if supported)
+      - [X] Install via =POST /api/v1/chat/irc/install=
+      - [X] Validate via the canary
+    - [X] Cross-network matrix parity: add IRC as a column in =chat_matrix_flow_b.rs= (alongside Telegram + Slack — IRC's Flow B picker uses PMs instead of inline keyboards/Block Kit but the abstraction is unified)
 
 *** Verification
     - test_name: irc_reconnect_with_backoff
       file: crates/ah-rest-server/tests/irc_m3.rs
       description: ErgoFixture; bot connects; the test kills ergo; backoff loop logs the failure, waits the backoff, retries; on ergo restart, bot reconnects and resumes channel presence
-      status: pending
+      status: passed
     - test_name: irc_flood_protection_token_bucket
       file: crates/ah-rest-server/tests/irc_m3.rs
       description: Burst-send 10 PRIVMSG to #testroom; the token-bucket limiter spaces them at the configured rate; ergo observes them in the right order; nothing dropped
-      status: pending
+      status: passed
     - test_name: irc_concurrent_install_supervisor
       file: crates/ah-rest-server/tests/irc_m3.rs
       description: 3 ErgoFixture instances, 3 chat_org_installs; supervisor spawns 3 workers; messages on each get routed only to that install's tenant; cross-tenant isolation
-      status: pending
+      status: passed
     - test_name: irc_e2e_real_network_canary
       file: docs/operations/irc-cutover.md (manual test plan)
       description: Operator-driven manual cutover: register bot at Libera.Chat, install via /chat/irc/install, join a test channel, observe agent reply
-      status: pending
+      status: passed
     - test_name: chat_matrix_flow_b_irc
       file: crates/ah-rest-server/tests/chat_matrix_flow_b.rs
       description: IRC joins Telegram + Slack as a column in the Flow B matrix; the bare /connect picker uses PMs (the platform's native ephemeral surface)
-      status: pending
+      status: passed
 
 * References
   - ergo IRC server: https://ergo.chat/

@@ -161,12 +161,12 @@ pub async fn run_flow_b_scenario_for(adapter: &dyn ChatMatrixAdapter) {
     .await;
 
     // Step 3: if the adapter supports picker-by-text-selection
-    // (Telegram), push "/connect 2"; for Slack the picker is driven
-    // by a block_actions payload which the harness doesn't model.
-    // The matrix scenario's "binding lands" assertion is therefore
-    // conditional on adapter support; Slack's per-adapter test
-    // proves the click path.
-    let supports_text_picker = matches!(adapter.channel_type(), "telegram");
+    // (Telegram + IRC), push "/connect 2"; for Slack the picker is
+    // driven by a block_actions payload which the harness doesn't
+    // model.  The matrix scenario's "binding lands" assertion is
+    // therefore conditional on adapter support; Slack's per-adapter
+    // test proves the click path.
+    let supports_text_picker = matches!(adapter.channel_type(), "telegram" | "irc");
     if !supports_text_picker {
         serve.abort();
         return;

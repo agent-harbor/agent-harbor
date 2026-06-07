@@ -66,6 +66,15 @@ impl ErgoFixture {
     /// Spawn ergo on a dynamic port; return once the TCP listener
     /// accepts connections (max 10 s wait).
     pub async fn start() -> Self {
+        Self::start_on_port(pick_free_port()).await
+    }
+
+    /// Spawn ergo on `port` (the IRC-Channel M3 test calls this to
+    /// boot a SECOND ergo on the SAME port the first one used, so the
+    /// supervisor's reconnect loop hits the new instance on its next
+    /// retry without needing a metadata mutation).  Caller is
+    /// responsible for ensuring the port is free when called.
+    pub async fn start_on_port(port: u16) -> Self {
         let bin = which::which("ergo").unwrap_or_else(|err| {
             panic!(
                 "ergo binary not found on PATH (which::which error: {err}).\n\n\
@@ -75,7 +84,6 @@ impl ErgoFixture {
             )
         });
 
-        let port = pick_free_port();
         let tempdir = TempDir::new().expect("tempdir");
 
         let config_path = tempdir.path().join("ergo.yaml");

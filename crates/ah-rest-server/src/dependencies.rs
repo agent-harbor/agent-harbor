@@ -434,6 +434,12 @@ impl DefaultServerDependencies {
             // active IRC install + dispatcher are both present.
             irc_dispatcher: None,
             irc_supervisor: None,
+            // IRC-Channel M3: leave the API client + flood limiter
+            // as `None` so the supervisor falls back to defaults
+            // derived from `ServerConfig`.  Tests override either to
+            // inject a custom client or a tighter limiter.
+            irc_api_client: None,
+            irc_flood_limiter: None,
         };
 
         Ok(Self {
