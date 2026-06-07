@@ -17,6 +17,7 @@ pub mod github;
 pub mod gitlab;
 pub mod irc;
 pub mod linear;
+pub mod matrix;
 pub mod slack;
 pub mod telegram;
 pub mod whatsapp;

@@ -20,6 +20,8 @@
 mod chat_matrix;
 #[allow(dead_code)]
 mod irc_fixtures;
+#[allow(dead_code)]
+mod matrix_fixtures;
 
 use crate::chat_matrix::adapters::linear::LinearMatrixAdapter;
 use crate::chat_matrix::scenarios::{

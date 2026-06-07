@@ -398,6 +398,15 @@ pub struct ServerConfig {
     /// long-polling.  Defaults to 50; operators with many realms raise
     /// this in production.
     pub zulip_max_concurrent_polls: usize,
+
+    /// Matrix-Channel M3: global cap on concurrent /sync long-polls
+    /// the supervisor will issue across all installs.  Each active
+    /// `chat_org_installs` row whose `channel_type = "matrix"` and
+    /// `install_metadata.mode != "appservice"` consumes one permit
+    /// while its worker is inside the /sync long-poll.  Defaults to
+    /// [`crate::matrix_inbound::DEFAULT_MATRIX_MAX_CONCURRENT_SYNCS`];
+    /// operators with many homeservers raise this in production.
+    pub matrix_max_concurrent_syncs: usize,
 }
 
 impl ServerConfig {
@@ -558,6 +567,9 @@ impl Default for ServerConfig {
             // Zulip-Channel M3.
             zulip_max_concurrent_polls:
                 crate::zulip_inbound::DEFAULT_ZULIP_MAX_CONCURRENT_POLLS,
+            // Matrix-Channel M3.
+            matrix_max_concurrent_syncs:
+                crate::matrix_inbound::DEFAULT_MATRIX_MAX_CONCURRENT_SYNCS,
         }
     }
 }

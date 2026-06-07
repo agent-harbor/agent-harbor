@@ -17,6 +17,8 @@
 mod chat_matrix;
 #[allow(dead_code)]
 mod irc_fixtures;
+#[allow(dead_code)]
+mod matrix_fixtures;
 
 use crate::chat_matrix::adapters::slack::SlackMatrixAdapter;
 use crate::chat_matrix::adapters::telegram::TelegramMatrixAdapter;

@@ -35,6 +35,7 @@ use ah_bot_manager::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::channel_inbound::{
@@ -212,11 +213,62 @@ pub const MATRIX_SINCE_TOKEN_FIELD: &str = "matrix_since_token";
 /// ~30s; the bot uses a shorter timeout so test shutdown is quick).
 pub const DEFAULT_MATRIX_SYNC_TIMEOUT_MS: u32 = 5_000;
 
-/// Initial backoff between sync reconnect attempts.
-const MATRIX_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+/// M3 — initial backoff between sync reconnect attempts (1s).  The
+/// exponential schedule is `1s, 2s, 4s, 8s, 16s, 32s, 64s, 128s, 256s,
+/// 300s, 300s, ...` capped at [`MATRIX_MAX_BACKOFF`].
+const MATRIX_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 
-/// Cap on the exponential reconnect backoff.
-const MATRIX_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// M3 — cap on the exponential reconnect backoff (5 minutes).  Matches
+/// the IRC supervisor's cap so the cross-network parity is consistent.
+const MATRIX_MAX_BACKOFF: Duration = Duration::from_secs(300);
+
+/// M3 — 3 consecutive sync failures mark the install "degraded".
+const MATRIX_DEGRADED_FAILURE_THRESHOLD: u32 = 3;
+
+/// M3 — 30 consecutive sync failures mark the install "unreachable".
+const MATRIX_UNREACHABLE_FAILURE_THRESHOLD: u32 = 30;
+
+/// M3 — `install_metadata.last_error` value written after 3 consecutive
+/// /sync failures.  Matches the IRC supervisor's wording so operators
+/// reading per-install dashboards see a uniform vocabulary across
+/// networks.
+pub const MATRIX_DEGRADED_LAST_ERROR: &str = "matrix degraded";
+
+/// M3 — `install_metadata.last_error` value written after 30 consecutive
+/// /sync failures.
+pub const MATRIX_UNREACHABLE_LAST_ERROR: &str = "matrix unreachable";
+
+/// M3 — default concurrent /sync long-poll cap across all workers.
+/// Each active install consumes one permit while inside the per-call
+/// /sync long-poll; releasing it on disconnect lets other installs
+/// proceed.  Configurable via
+/// [`crate::config::ServerConfig::matrix_max_concurrent_syncs`].
+pub const DEFAULT_MATRIX_MAX_CONCURRENT_SYNCS: usize = 50;
+
+/// `install_metadata.mode` value that selects the appservice transport.
+/// When absent or `"client"`, the worker drives a /sync long-poll as
+/// usual.  When `"appservice"`, the worker does NOT /sync — the
+/// supervisor's dedicated transactions endpoint receives events from
+/// the homeserver as the appservice user.  See [`MATRIX_APPSERVICE_MODE`].
+pub const MATRIX_MODE_FIELD: &str = "mode";
+
+/// `install_metadata.mode == "appservice"` selects the appservice
+/// transport path.
+pub const MATRIX_APPSERVICE_MODE: &str = "appservice";
+
+/// `install_metadata.mode == "client"` (default) selects the long-poll
+/// /sync path.
+pub const MATRIX_CLIENT_MODE: &str = "client";
+
+/// `install_metadata` field holding the appservice access token (the
+/// per-tenant secret the homeserver sends with each appservice
+/// transaction).  Distinct from `access_token_enc` so client-mode and
+/// appservice-mode installs can coexist on the same row in the future.
+pub const MATRIX_APPSERVICE_TOKEN_FIELD: &str = "appservice_token";
+
+/// `install_metadata` field holding the appservice namespace user
+/// prefix (e.g. `@_ah_` for matching `@_ah_alice:matrix.org`).
+pub const MATRIX_APPSERVICE_NAMESPACE_FIELD: &str = "namespace_user_prefix";
 
 /// One spawned per-install Matrix sync worker handle.  Drop the
 /// supervisor to abort every worker.
@@ -227,12 +279,24 @@ pub struct MatrixSyncWorkerHandle {
     pub cancel: tokio_util::sync::CancellationToken,
     /// Join handle for the spawned task.
     pub handle: tokio::task::JoinHandle<()>,
+    /// M3 — total number of consecutive /sync failures since the last
+    /// successful long-poll.  Atomically updated by the worker loop;
+    /// tests poll it to assert backoff progress without round-tripping
+    /// through the install store.
+    pub consecutive_failures: Arc<AtomicU32>,
 }
 
-/// Multi-install Matrix sync supervisor.  M1 ships SINGLE install
-/// support (per the spec); M3 generalizes to a supervisor over a fleet
-/// of homeservers.  The same shape (`workers: HashMap<id, handle>`) is
-/// kept so M3 only has to drop the single-install assumption.
+/// Multi-install Matrix sync supervisor.  M3 generalizes M1's
+/// single-install scaffolding into a fleet supervisor:
+///
+/// - [`Self::start_all`] enumerates every active Matrix install at
+///   boot and spawns one [`run_sync_worker`] per row.
+/// - Each worker runs its own exponential-backoff reconnect loop with
+///   3 → degraded / 30 → unreachable thresholds writing
+///   `install_metadata.last_error`.
+/// - A global semaphore caps concurrent /sync long-polls (default
+///   [`DEFAULT_MATRIX_MAX_CONCURRENT_SYNCS`]); appservice-mode workers
+///   skip the long-poll entirely and therefore don't consume permits.
 pub struct MatrixSyncSupervisor {
     /// One worker per install_id.
     workers: tokio::sync::Mutex<HashMap<i64, MatrixSyncWorkerHandle>>,
@@ -245,6 +309,10 @@ pub struct MatrixSyncSupervisor {
     install_store: Arc<ChatOrgInstallStore>,
     /// Per-call /sync long-poll timeout in ms.
     sync_timeout_ms: u32,
+    /// M3 — concurrent /sync cap.  Each long-poll attempt acquires a
+    /// permit while in flight; releasing it on disconnect lets a
+    /// different install's worker grab the slot.
+    semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl MatrixSyncSupervisor {
@@ -271,12 +339,34 @@ impl MatrixSyncSupervisor {
         install_store: Arc<ChatOrgInstallStore>,
         sync_timeout_ms: u32,
     ) -> Arc<Self> {
+        Self::with_caps(
+            resolver,
+            dispatcher,
+            install_store,
+            sync_timeout_ms,
+            DEFAULT_MATRIX_MAX_CONCURRENT_SYNCS,
+        )
+    }
+
+    /// M3 — construct a supervisor with explicit per-call /sync timeout
+    /// AND concurrent-sync cap.  `max_concurrent_syncs.max(1)` permits
+    /// are issued via a shared semaphore each worker acquires for the
+    /// duration of one /sync long-poll.
+    pub fn with_caps(
+        resolver: Arc<dyn MatrixApiClientResolver>,
+        dispatcher: Arc<dyn MatrixInboundDispatcher>,
+        install_store: Arc<ChatOrgInstallStore>,
+        sync_timeout_ms: u32,
+        max_concurrent_syncs: usize,
+    ) -> Arc<Self> {
+        let max = max_concurrent_syncs.max(1);
         Arc::new(Self {
             workers: tokio::sync::Mutex::new(HashMap::new()),
             resolver,
             dispatcher,
             install_store,
             sync_timeout_ms,
+            semaphore: Arc::new(tokio::sync::Semaphore::new(max)),
         })
     }
 
@@ -295,6 +385,18 @@ impl MatrixSyncSupervisor {
 
     /// Spawn one worker for a specific install.  Idempotent: a
     /// pre-existing worker for the same install id is left in place.
+    /// The spawned task is one of two shapes:
+    ///
+    /// - `install_metadata.mode == "appservice"` → the worker is a
+    ///   noop placeholder that waits on `cancel` only; events are
+    ///   delivered out-of-band via the appservice transactions
+    ///   endpoint registered on the REST router.  M3 ships this
+    ///   scaffolding; M4 will fold the transactions endpoint into the
+    ///   per-worker dispatch loop.
+    /// - Otherwise (default `"client"` mode) → the worker runs the
+    ///   full M1+M3 /sync long-poll loop with reconnect, backoff,
+    ///   semaphore-gated long-polls, and persisted since-token
+    ///   recovery.
     pub async fn spawn_for_install(self: &Arc<Self>, install: ChatOrgInstall) {
         let mut guard = self.workers.lock().await;
         if guard.contains_key(&install.id) {
@@ -307,25 +409,53 @@ impl MatrixSyncSupervisor {
         let dispatcher = self.dispatcher.clone();
         let install_store = self.install_store.clone();
         let sync_timeout_ms = self.sync_timeout_ms;
-        let handle = tokio::spawn(async move {
-            run_sync_worker(
-                install,
-                resolver,
-                dispatcher,
-                install_store,
-                sync_timeout_ms,
-                cancel_clone,
-            )
-            .await;
-        });
+        let semaphore = self.semaphore.clone();
+        let consecutive_failures = Arc::new(AtomicU32::new(0));
+        let counter = consecutive_failures.clone();
+        let mode = install_mode(&install);
+        let handle = if mode == MATRIX_APPSERVICE_MODE {
+            // Appservice mode: the worker doesn't /sync.  It parks on
+            // the cancel token; events arrive via the appservice
+            // transactions endpoint (see `appservice_transaction`).
+            tokio::spawn(async move {
+                cancel_clone.cancelled().await;
+            })
+        } else {
+            tokio::spawn(async move {
+                run_sync_worker(
+                    install,
+                    resolver,
+                    dispatcher,
+                    install_store,
+                    sync_timeout_ms,
+                    semaphore,
+                    counter,
+                    cancel_clone,
+                )
+                .await;
+            })
+        };
         guard.insert(
             install_id,
             MatrixSyncWorkerHandle {
                 install_id,
                 cancel,
                 handle,
+                consecutive_failures,
             },
         );
+    }
+
+    /// M3 — snapshot of one worker's `consecutive_failures` counter.
+    /// Tests poll this to assert backoff progress without round-trip
+    /// through the install store.  Returns `None` for unknown
+    /// install_ids (including appservice-mode workers which never
+    /// increment the counter).
+    pub async fn consecutive_failures(&self, install_id: i64) -> Option<u32> {
+        let guard = self.workers.lock().await;
+        guard
+            .get(&install_id)
+            .map(|w| w.consecutive_failures.load(Ordering::Relaxed))
     }
 
     /// Stop a single install's worker (used by the revoke handler and
@@ -364,22 +494,32 @@ impl MatrixSyncSupervisor {
 /// Per-install `/sync` long-poll worker.
 ///
 /// Lifecycle per iteration:
-///   1. Long-poll `/sync` (with the persisted since-token; `None` on
+///   1. Acquire a permit on the supervisor's concurrent-/sync
+///      semaphore.  Released before the backoff sleep so other workers
+///      can proceed during the wait.
+///   2. Long-poll `/sync` (with the persisted since-token; `None` on
 ///      first iteration when no token has been persisted).
-///   2. Iterate `rooms.invite.*` and auto-join each.
-///   3. Iterate `rooms.join.<room>.timeline.events[]`; for each
+///   3. Iterate `rooms.invite.*` and auto-join each.
+///   4. Iterate `rooms.join.<room>.timeline.events[]`; for each
 ///      `m.room.message` event whose addressing fires the mention
 ///      detector (or the room is a 1:1 / private chat — always
 ///      addressed), dispatch via the configured
 ///      [`MatrixInboundDispatcher`].
-///   4. Persist `next_batch` into `install_metadata.matrix_since_token`.
-///   5. On transport error, exponential backoff reconnect.
+///   5. Persist `next_batch` into `install_metadata.matrix_since_token`.
+///   6. On transport error, exponential backoff reconnect with
+///      ±jitter; after 3 consecutive failures write `last_error =
+///      "matrix degraded"`; after 30, `"matrix unreachable"`.  A
+///      successful /sync resets the failure counter and clears
+///      `last_error`.
+#[allow(clippy::too_many_arguments)]
 async fn run_sync_worker(
     install: ChatOrgInstall,
     resolver: Arc<dyn MatrixApiClientResolver>,
     dispatcher: Arc<dyn MatrixInboundDispatcher>,
     install_store: Arc<ChatOrgInstallStore>,
     sync_timeout_ms: u32,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    consecutive_failures: Arc<AtomicU32>,
     cancel: tokio_util::sync::CancellationToken,
 ) {
     let client = resolver.resolve(&install);
@@ -395,10 +535,88 @@ async fn run_sync_worker(
     // the most recent observation.  Rooms are evicted on leave.
     let mut dm_cache: HashMap<String, bool> = HashMap::new();
 
+    // M3 — re-read the install row at the top of every iteration so
+    // a config rotation (operator updated `bot_mxid` / `device_id` /
+    // appservice fields via the WebUI) lands without a worker restart.
+    // The DB read is cheap relative to the long-poll itself.
     loop {
         if cancel.is_cancelled() {
             break;
         }
+
+        // M3 — re-read the install row so operator-driven config
+        // updates land without a worker restart.  Best-effort: a
+        // transient DB error falls back to the cached copy.
+        //
+        // Endpoint-change detection: if the row's
+        // `platform_base_url` or `access_token_enc` has changed since
+        // the last iteration, the in-memory since-token from the
+        // PRIOR homeserver is stale (since-tokens are per-server) —
+        // discard it so the worker re-runs an initial /sync against
+        // the new homeserver.  This is what makes the reconnect path
+        // work after an operator rewrites the install's endpoint.
+        match install_store.get_by_id(install.id).await {
+            Ok(Some(row)) => {
+                if row.revoked_at.is_some() {
+                    tracing::info!(
+                        install_id = install.id,
+                        "matrix sync: install revoked; exiting worker"
+                    );
+                    break;
+                }
+                let endpoint_changed = row.platform_base_url
+                    != install.platform_base_url
+                    || row.access_token_enc != install.access_token_enc;
+                install = row;
+                if endpoint_changed {
+                    tracing::info!(
+                        install_id = install.id,
+                        "matrix sync: endpoint changed; discarding since-token and metadata-token"
+                    );
+                    // The persisted since-token belongs to the OLD
+                    // homeserver and is meaningless against the new
+                    // one; discard both the in-memory copy AND the
+                    // persisted copy so the next /sync starts fresh.
+                    since = None;
+                    if let Err(e) = clear_since_token(&install_store, &mut install).await {
+                        tracing::debug!(
+                            install_id = install.id,
+                            error = %e,
+                            "matrix sync: clearing persisted since-token failed"
+                        );
+                    }
+                } else {
+                    since = read_since_token(&install).or(since);
+                }
+            }
+            Ok(None) => {
+                tracing::info!(
+                    install_id = install.id,
+                    "matrix sync: install row gone; exiting worker"
+                );
+                break;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    install_id = install.id,
+                    error = %err,
+                    "matrix sync: install re-read failed; using cached copy"
+                );
+            }
+        }
+
+        // M3 — acquire a permit on the concurrent-/sync semaphore.
+        // Held for the duration of one /sync long-poll; releasing it
+        // on completion (success OR error) lets other workers proceed
+        // during the backoff sleep.
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            p = semaphore.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
 
         let org = install_to_org(&install);
         let sync = tokio::select! {
@@ -406,9 +624,37 @@ async fn run_sync_worker(
             _ = cancel.cancelled() => break,
             r = client.sync(&org, since.as_deref(), sync_timeout_ms) => r,
         };
+        drop(permit);
 
         match sync {
             Ok(resp) => {
+                // M3 — successful /sync resets the failure counter +
+                // clears `install_metadata.last_error` so the
+                // supervisor's degraded/unreachable thresholds only
+                // fire on EXTENDED outages.  We ALSO refresh the
+                // in-memory `install.install_metadata` mirror after
+                // the clear so the upcoming `persist_since_token`
+                // doesn't write back a stale snapshot that restores
+                // the cleared error.
+                let prev = consecutive_failures.swap(0, Ordering::Relaxed);
+                if prev > 0 {
+                    if let Err(e) = install_store
+                        .update_last_error(install.id, None)
+                        .await
+                    {
+                        tracing::debug!(
+                            install_id = install.id,
+                            error = %e,
+                            "matrix sync: clear last_error failed"
+                        );
+                    } else {
+                        let mut metadata = install.metadata_json();
+                        if let serde_json::Value::Object(ref mut map) = metadata {
+                            map.remove("last_error");
+                        }
+                        install.install_metadata = Some(metadata.to_string());
+                    }
+                }
                 backoff = MATRIX_INITIAL_BACKOFF;
                 // M2: refresh the per-room DM cache from any room
                 // summary present in this batch.  Matrix only re-sends
@@ -510,11 +756,35 @@ async fn run_sync_worker(
                 }
             }
             Err(err) => {
+                // M3 — increment the per-worker consecutive-failures
+                // counter + write `install_metadata.last_error` at the
+                // degraded (>=3) and unreachable (>=30) thresholds.
+                let n = consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
                 tracing::warn!(
                     install_id = install.id,
                     error = %err,
+                    consecutive_failures = n,
                     "matrix sync: /sync failed; backing off"
                 );
+                let status = if n >= MATRIX_UNREACHABLE_FAILURE_THRESHOLD {
+                    Some(MATRIX_UNREACHABLE_LAST_ERROR)
+                } else if n >= MATRIX_DEGRADED_FAILURE_THRESHOLD {
+                    Some(MATRIX_DEGRADED_LAST_ERROR)
+                } else {
+                    None
+                };
+                if let Some(s) = status {
+                    if let Err(e) = install_store
+                        .update_last_error(install.id, Some(s.to_string()))
+                        .await
+                    {
+                        tracing::debug!(
+                            install_id = install.id,
+                            error = %e,
+                            "matrix sync: set last_error failed"
+                        );
+                    }
+                }
                 if matches!(err, MatrixError::Invalid(_)) {
                     // Configuration error (missing access_token or
                     // base URL) — don't busy-loop.  Stop the worker.
@@ -524,13 +794,48 @@ async fn run_sync_worker(
                     );
                     break;
                 }
-                if sleep_with_cancel(backoff, &cancel).await {
+                // M3 — exponential backoff 1s → 5min, with ±30s jitter.
+                let wait = backoff + jitter(backoff);
+                if sleep_with_cancel(wait, &cancel).await {
                     break;
                 }
                 backoff = (backoff * 2).min(MATRIX_MAX_BACKOFF);
             }
         }
     }
+}
+
+/// M3 — random jitter ±min(backoff, 30s) applied on top of the
+/// configured backoff.  Centralized so the IRC supervisor's helper and
+/// this one stay in sync.  When the backoff itself is small (initial
+/// 1s), jitter scales with it to avoid hammering the homeserver in a
+/// thundering-herd pattern across multiple workers.
+fn jitter(backoff: Duration) -> Duration {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let max = backoff.as_millis().min(30_000) as u64;
+    if max == 0 {
+        return Duration::from_millis(0);
+    }
+    let raw = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let signed_delta = (raw % (2 * max + 1)) as i64 - max as i64;
+    if signed_delta < 0 {
+        Duration::from_millis(0)
+    } else {
+        Duration::from_millis(signed_delta as u64)
+    }
+}
+
+/// Read `install_metadata.mode` defaulting to [`MATRIX_CLIENT_MODE`].
+fn install_mode(install: &ChatOrgInstall) -> String {
+    install
+        .metadata_json()
+        .get(MATRIX_MODE_FIELD)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| MATRIX_CLIENT_MODE.to_string())
 }
 
 /// M2: probe `room_obj` for a DM-indicating signal.
@@ -607,6 +912,26 @@ fn read_since_token(install: &ChatOrgInstall) -> Option<String> {
 /// resume the long-poll.  Performs a read-modify-write on the JSON
 /// object so other metadata keys (`bot_mxid`, `device_id`, ...)
 /// survive untouched.
+/// M3 — remove the persisted since-token from `install_metadata`.
+/// Used by the worker's endpoint-change detection path: the
+/// previously-persisted since-token belongs to the OLD homeserver and
+/// would 400 against the new one, so we drop it before the next /sync.
+async fn clear_since_token(
+    store: &ChatOrgInstallStore,
+    install: &mut ChatOrgInstall,
+) -> Result<(), String> {
+    let mut metadata = install.metadata_json();
+    if let serde_json::Value::Object(ref mut map) = metadata {
+        map.remove(MATRIX_SINCE_TOKEN_FIELD);
+    }
+    store
+        .update_install_metadata(install.id, &metadata)
+        .await
+        .map_err(|e| e.to_string())?;
+    install.install_metadata = Some(metadata.to_string());
+    Ok(())
+}
+
 async fn persist_since_token(
     store: &ChatOrgInstallStore,
     install: &mut ChatOrgInstall,

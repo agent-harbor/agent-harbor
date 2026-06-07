@@ -387,6 +387,43 @@ impl ChatOrgInstallStore {
         self.update_install_metadata(id, &updated).await
     }
 
+    /// Matrix-Channel M3: update an install's `platform_base_url`
+    /// and/or `access_token_enc` in place.  Used by the operator
+    /// when a tenant's homeserver migrates (new URL) or the bot's
+    /// access token rotates (re-login).  Either field can be
+    /// passed as `None` to leave the existing value untouched.
+    pub async fn update_endpoint(
+        &self,
+        id: i64,
+        platform_base_url: Option<&str>,
+        access_token_enc: Option<&[u8]>,
+    ) -> Result<(), ChatOrgInstallError> {
+        // sqlx doesn't natively support conditional COALESCE in `?`
+        // bindings on every driver — do a small read-then-write so
+        // the SQL stays portable across SQLite + Postgres.
+        let install = self.get_by_id(id).await?.ok_or(ChatOrgInstallError::NotFound)?;
+        let new_url = platform_base_url
+            .map(str::to_string)
+            .or(install.platform_base_url);
+        let new_token: Vec<u8> = access_token_enc
+            .map(|s| s.to_vec())
+            .unwrap_or(install.access_token_enc);
+        sqlx::query(
+            r#"
+            UPDATE chat_org_installs
+            SET platform_base_url = ?,
+                access_token_enc = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(new_url)
+        .bind(new_token)
+        .bind(id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
+    }
+
     /// GitHub-Channel M3: mark an install as revoked.  Idempotent —
     /// no-op when the row is already revoked or missing.  Used by the
     /// `installation.deleted` webhook handler.

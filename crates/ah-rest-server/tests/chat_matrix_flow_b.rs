@@ -17,7 +17,11 @@ mod chat_matrix;
 #[allow(dead_code)]
 mod irc_fixtures;
 
+#[allow(dead_code)]
+mod matrix_fixtures;
+
 use crate::chat_matrix::adapters::irc::IrcMatrixAdapter;
+use crate::chat_matrix::adapters::matrix::MatrixMatrixAdapter;
 use crate::chat_matrix::adapters::slack::SlackMatrixAdapter;
 use crate::chat_matrix::adapters::telegram::TelegramMatrixAdapter;
 use crate::chat_matrix::scenarios::run_flow_b_scenario_for;
@@ -50,4 +54,14 @@ async fn chat_matrix_flow_b() {
     // `chat_room_bindings` row lands for `ws-matrix-b`.
     let irc = IrcMatrixAdapter::new();
     run_flow_b_scenario_for(&irc).await;
+
+    // Matrix-Channel M3: the Flow B scenario now includes Matrix.
+    // The adapter brings up its own dendrite subprocess in
+    // `setup_install_for_flow_b`, drives the bare `@bot /connect`
+    // from alice + the picker selection DM, and asserts the
+    // `chat_room_bindings` row lands for `ws-matrix-b`.  Matrix is
+    // the 10th and final conversational-channel adapter — landing it
+    // in the cross-network parity matrix completes the initiative.
+    let matrix = MatrixMatrixAdapter::new();
+    run_flow_b_scenario_for(&matrix).await;
 }

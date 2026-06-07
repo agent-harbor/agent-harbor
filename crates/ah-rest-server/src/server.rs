@@ -217,10 +217,12 @@ impl Server {
             (state.matrix_dispatcher.clone(), state.matrix_api_per_row.clone())
         {
             let install_store = state.chat_org_installs.clone();
-            let supervisor = crate::matrix_inbound::MatrixSyncSupervisor::new(
+            let supervisor = crate::matrix_inbound::MatrixSyncSupervisor::with_caps(
                 resolver,
                 dispatcher,
                 install_store,
+                crate::matrix_inbound::DEFAULT_MATRIX_SYNC_TIMEOUT_MS,
+                config.matrix_max_concurrent_syncs,
             );
             if let Err(err) = supervisor.start_all().await {
                 tracing::warn!(error = %err, "matrix supervisor: start_all failed");
@@ -1105,6 +1107,18 @@ impl Server {
                 "/chat/matrix/install/:id",
                 delete(handlers::matrix_oauth::revoke),
             )
+            // Matrix-Channel M3 — appservice scaffolding.  Two
+            // endpoints: a tenant-facing install endpoint that
+            // persists the appservice token + namespace, and the
+            // homeserver-facing transactions endpoint that receives
+            // events sent by the homeserver as the appservice user.
+            // The latter is registered at the bare
+            // `/_matrix/app/v1/transactions/:txn_id` path so it lines
+            // up with the homeserver's outbound URL.
+            .route(
+                "/chat/matrix/install/appservice",
+                post(handlers::matrix_oauth::install_appservice),
+            )
             // Zulip-Channel M2: per-realm install.  Admin POSTs the
             // realm base URL + bot email + bot API key; the handler
             // validates by calling the realm's `GET /api/v1/users/me`
@@ -1271,10 +1285,22 @@ impl Server {
             .route("/openapi.json", get(handlers::openapi::openapi_spec))
             .route("/docs/", get(handlers::openapi::swagger_ui));
 
+        // Matrix-Channel M3 — appservice transactions endpoint.  Sits
+        // at the bare `/_matrix/app/v1/transactions/:txn_id` path so
+        // it matches the URL the homeserver POSTs to.  Bare path; not
+        // nested under `/api/v1`.
+        let matrix_appservice_routes = Router::new()
+            .route(
+                "/_matrix/app/v1/transactions/:txn_id",
+                axum::routing::put(handlers::matrix_oauth::appservice_transaction),
+            )
+            .with_state(state.clone());
+
         // Combine all routes
         let mut router = Router::new()
             .nest("/api/v1", api_routes)
             .nest("/api", onboard_routes)
+            .merge(matrix_appservice_routes)
             .nest("/", openapi_routes);
 
         // Add mock control routes if available (E2E testing)

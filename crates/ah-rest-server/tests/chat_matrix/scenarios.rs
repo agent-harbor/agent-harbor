@@ -166,7 +166,7 @@ pub async fn run_flow_b_scenario_for(adapter: &dyn ChatMatrixAdapter) {
     // model.  The matrix scenario's "binding lands" assertion is
     // therefore conditional on adapter support; Slack's per-adapter
     // test proves the click path.
-    let supports_text_picker = matches!(adapter.channel_type(), "telegram" | "irc");
+    let supports_text_picker = matches!(adapter.channel_type(), "telegram" | "irc" | "matrix");
     if !supports_text_picker {
         serve.abort();
         return;
