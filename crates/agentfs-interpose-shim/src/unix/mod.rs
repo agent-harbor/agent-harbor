@@ -3265,6 +3265,7 @@ mod interpose {
     }
 
     /// Interposed `open64` — glibc's _FILE_OFFSET_BITS=64 variant.
+    #[cfg(target_os = "linux")]
     ///
     /// On Linux with 64-bit off_t (the default on x86_64), apps compiled
     /// with `-D_FILE_OFFSET_BITS=64` (which is most modern C code,
@@ -3305,6 +3306,7 @@ mod interpose {
     }
 
     /// Interposed `__open64_2` — FORTIFY-checked open64 without mode.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn __open64_2(path: *const c_char, flags: c_int) -> c_int => my___open64_2 {
             unsafe {
@@ -3392,6 +3394,7 @@ mod interpose {
     /// Interposed `openat64` — _FILE_OFFSET_BITS=64 variant of openat.
     /// See the comment on `open64` for why this is required. Delegates
     /// to the same logic as `openat`.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn openat64(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_openat64 {
             if path.is_null() {
@@ -3725,6 +3728,7 @@ mod interpose {
     /// every `fopen` call from git bypasses the shim and reads/writes
     /// the workspace lower_dir directly, missing daemon-managed
     /// upper-layer state.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn fopen64(filename: *const c_char, mode: *const c_char) -> *mut libc::FILE => my_fopen64 {
             if filename.is_null() || mode.is_null() {
@@ -3762,6 +3766,7 @@ mod interpose {
     }
 
     /// Interposed `freopen64` — _FILE_OFFSET_BITS=64 variant of freopen.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn freopen64(filename: *const c_char, mode: *const c_char, stream: *mut libc::FILE) -> *mut libc::FILE => my_freopen64 {
             if filename.is_null() || mode.is_null() || stream.is_null() {
