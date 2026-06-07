@@ -250,6 +250,10 @@ const BOT_PASSWORD: &str = "botpass1";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn irc_m1_ergo_inbound_to_outbound() {
+    ci_skip_tracker::skip_void_if_binary_unavailable!(
+        "ergo",
+        "IRC integration tests require the ergochat IRC daemon"
+    );
     let _ = tracing_subscriber::fmt::try_init();
 
     let ergo = ErgoFixture::start().await;
@@ -358,6 +362,10 @@ async fn irc_m1_ergo_inbound_to_outbound() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn irc_m1_pm_inbound_to_outbound() {
+    ci_skip_tracker::skip_void_if_binary_unavailable!(
+        "ergo",
+        "IRC integration tests require the ergochat IRC daemon"
+    );
     let _ = tracing_subscriber::fmt::try_init();
 
     let ergo = ErgoFixture::start().await;

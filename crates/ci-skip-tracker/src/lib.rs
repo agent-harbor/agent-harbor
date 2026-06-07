@@ -416,6 +416,29 @@ macro_rules! skip_if_binary_unavailable {
     };
 }
 
+/// `()`-returning variant of [`skip_if_binary_unavailable!`].
+///
+/// Useful for `#[tokio::test]` / `#[test]` functions that return `()`
+/// (the majority of integration tests in the workspace). Same shape as
+/// [`skip_void_if_env_set!`] vs [`skip_if_env_set!`].
+#[macro_export]
+macro_rules! skip_void_if_binary_unavailable {
+    ($binary:expr, $reason:expr) => {
+        if which::which($binary).is_err() {
+            let test_name = $crate::current_test_name();
+            let full_reason = format!("{} (binary '{}' not in PATH)", $reason, $binary);
+            tracing::warn!(
+                test = %test_name,
+                binary = $binary,
+                reason = %full_reason,
+                "Skipping test: required binary not available"
+            );
+            $crate::record_skipped_test(&test_name, &full_reason);
+            return;
+        }
+    };
+}
+
 /// Skips the test if `env_var` is set to a non-empty value.
 ///
 /// This is the companion to [`skip_if_binary_unavailable!`] for cases
