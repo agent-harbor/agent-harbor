@@ -197,6 +197,36 @@ probe_agent_binary() {
 probe_agent_binary opencode-local AH_TEST_OPENCODE_INCOMPATIBLE \
   "OpenCode binary pre-flight"
 
+# ── Pre-flight: FUSE runtime availability ────────────────────────────────
+# Most macOS developers do NOT have macFUSE installed (it needs a system
+# extension that requires user approval through System Settings and a
+# reboot).  On those hosts, any test that mounts a FUSE filesystem fails
+# with `dyld: Library not loaded: /usr/local/lib/libfuse.2.dylib`, or
+# (worse) loads but immediately errors out from the mount syscall.
+#
+# Tests that exercise FUSE check `AH_TEST_FUSE_UNAVAILABLE` via
+# `skip_if_env_set!` so a missing macFUSE produces a tracked, transparent
+# skip instead of a panic or hang.
+#
+# Detection: presence of the macFUSE bundle's Info.plist. The bundle is
+# only installed by macFUSE's `.pkg` (or homebrew's `macfuse` cask), so
+# this is robust against stub `.dylib`s that may exist for build-time
+# linking. On Linux we assume FUSE is available (it's a kernel module
+# the distro normally ships; if it's missing the test infra will tell
+# us in a different way).
+probe_macfuse_runtime() {
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    return 0
+  fi
+  if [[ -f /Library/Filesystems/macfuse.fs/Contents/Info.plist ]]; then
+    return 0
+  fi
+  export AH_TEST_FUSE_UNAVAILABLE="macFUSE bundle not present at /Library/Filesystems/macfuse.fs (install via 'brew install --cask macfuse' and reboot to enable the system extension)"
+  echo "WARN: macFUSE runtime pre-flight: not installed; FUSE-dependent tests will skip (tracked)" >&2
+}
+
+probe_macfuse_runtime
+
 # ── Resource limits via cgroups ───────────────────────────────────────────
 # Wrap execution in a systemd transient scope to cap memory.  Gracefully
 # falls back to running without limits when systemd-run is not available

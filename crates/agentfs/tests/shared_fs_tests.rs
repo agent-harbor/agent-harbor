@@ -427,6 +427,18 @@ fn transport_available(transport: Transport) -> bool {
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Transport::Fuse => {
+            // Honour the suite-level FUSE runtime pre-flight: when the
+            // runner script (scripts/run-test-suite.sh) couldn't find a
+            // macFUSE bundle on macOS, it sets `AH_TEST_FUSE_UNAVAILABLE`
+            // so per-transport tests record a tracked skip via the
+            // common `transport_available() → skip_void!` path here.
+            if std::env::var("AH_TEST_FUSE_UNAVAILABLE")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .is_some()
+            {
+                return false;
+            }
             // Check if FUSE host binary exists
             agentfs::modes::find_fuse_host_path().is_ok()
         }
