@@ -3295,6 +3295,7 @@ mod interpose {
     /// mode (used when O_CREAT is NOT set; the compiler can prove
     /// safety at compile time and emits a call to `__open_2` instead
     /// of `open` so glibc can detect missing-mode bugs).
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn __open_2(path: *const c_char, flags: c_int) -> c_int => my___open_2 {
             unsafe {
@@ -3445,6 +3446,7 @@ mod interpose {
     }
 
     /// Interposed `__openat_2` — FORTIFY-checked openat without mode.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn __openat_2(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int => my___openat_2 {
             if path.is_null() {
@@ -3493,6 +3495,7 @@ mod interpose {
     }
 
     /// Interposed `__openat64_2` — FORTIFY-checked openat64 without mode.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn __openat64_2(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int => my___openat64_2 {
             if path.is_null() {
@@ -5369,6 +5372,7 @@ mod interpose {
     /// import `__xstat`. The version arg disambiguates struct layouts;
     /// _STAT_VER on x86_64 Linux is 1 for `struct stat` (same layout as
     /// stat64 on this arch).
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn __xstat(version: c_int, path: *const c_char, buf: *mut libc::stat) -> c_int => my___xstat {
             let _ = version;
@@ -5395,6 +5399,7 @@ mod interpose {
     }
 
     /// Interposed __lxstat — older glibc ABI helper for lstat.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn __lxstat(version: c_int, path: *const c_char, buf: *mut libc::stat) -> c_int => my___lxstat {
             let _ = version;
@@ -5421,6 +5426,7 @@ mod interpose {
     }
 
     /// Interposed __fxstat — older glibc ABI helper for fstat.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn __fxstat(version: c_int, fd: c_int, buf: *mut libc::stat) -> c_int => my___fxstat {
             let _ = version;
@@ -5449,6 +5455,7 @@ mod interpose {
     }
 
     /// Interposed __fxstatat — older glibc ABI helper for fstatat.
+    #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
         unsafe fn __fxstatat(version: c_int, dirfd: c_int, path: *const c_char, buf: *mut libc::stat, flags: c_int) -> c_int => my___fxstatat {
             let _ = version;
