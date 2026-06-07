@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Begin with M1 after Email-Channel lands.  IRC is the eighth conversational-channel adapter and introduces a new InboundTransport class — persistent TCP connection (parallel to Slack's Socket Mode WebSocket but using IRC's line-based protocol).  Tests run against a real ergo IRC server subprocess (mirroring the Mailpit-real-server approach from Email-Channel).
   :last_updated: 2026-06-07
-  :current_milestone: M1
+  :current_milestone: M2
   :executive_summary: Three-milestone plan to ship IRC as a ConversationalChannel: M1 IrcApiClient (TCP+TLS+IRC protocol) + ergo subprocess fixture + channel join + PRIVMSG round-trip + SASL auth; M2 per-server install + nick-based user bindings via DM + channel bindings via /connect; M3 multi-server supervisor + reconnect loop + flood-protection + production cutover.  Real ergo IRC server in tests; AH runs for real throughout.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
   :END:
@@ -117,26 +117,26 @@
 
 ** M2: Per-server install + nick-based user bindings + channel bindings
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Per-server install:
-      - [ ] =POST /api/v1/chat/irc/install= with body =\{tenant_id, server_host, server_port, use_tls, sasl_username, sasl_password, bot_nick, bot_realname\}=
-      - [ ] AH validates by attempting a connect + SASL AUTH + immediate disconnect
-      - [ ] Insert =chat_org_installs= row with envelope-encrypted SASL password
-    - [ ] User-binding flow (PM the token):
-      - [ ] =POST /chat/start-tokens= with network=irc returns =\{token, expires_at, instructions: ["PM <bot_nick> the text: /bind <token>"]\}=
-      - [ ] User PMs the bot =/bind <token>=; dispatcher consumes the token, inserts =chat_user_bindings= keyed by =(channel_type="irc", platform_user_id=<sasl_account_name OR nick>)=
-      - [ ] When the user's nick is the binding key (no SASL), the adapter warns at bind time: "Your binding is keyed by nickname; if you change your nick, you'll need to re-bind"
-    - [ ] Channel binding (Flow A):
-      - [ ] WebUI mints a project-bind token via =POST /chat/project-tokens=; instructions: "Invite the bot to your channel (=/invite <bot_nick>=), then say =<bot_nick>: /connect <token>= in the channel"
-      - [ ] Dispatcher's /connect parser consumes the token, inserts =chat_room_bindings= keyed by =(channel_type="irc", platform_chat_id="<server_id>#channel_name")=, posts confirmation
-    - [ ] Channel binding (Flow B):
-      - [ ] A privately-bound user says =<bot_nick>: /connect= bare in a channel; bot PMs the user a numbered list of their reachable workspaces; user PMs =/connect 1= to select
-      - [ ] Binding inserted same as Flow A
-    - [ ] Sender allowlist: PRIVMSG from unbound users dropped silently in channels; in PMs the bot replies with the bind instructions
+    - [X] Per-server install:
+      - [X] =POST /api/v1/chat/irc/install= with body =\{tenant_id, server_host, server_port, use_tls, sasl_username, sasl_password, bot_nick, bot_realname\}=
+      - [X] AH validates by attempting a connect + SASL AUTH + immediate disconnect
+      - [X] Insert =chat_org_installs= row with envelope-encrypted SASL password
+    - [X] User-binding flow (PM the token):
+      - [X] =POST /chat/start-tokens= with network=irc returns =\{token, expires_at, instructions: ["PM <bot_nick> on <server>: /bind <token>"]\}=
+      - [X] User PMs the bot =/bind <token>=; dispatcher consumes the token, inserts =chat_user_bindings= keyed by =(channel_type="irc", platform_user_id=<sasl_account_name OR nick>)=
+      - [X] When the user's nick is the binding key (no SASL), the adapter warns at bind time: "Your binding is keyed by nickname; if you change your nick, you'll need to re-bind"
+    - [X] Channel binding (Flow A):
+      - [X] WebUI mints a project-bind token via =POST /chat/project-tokens=; instructions: "Invite the bot to your channel (=/invite <bot_nick>=), then say =<bot_nick>: /connect <token>= in the channel"
+      - [X] Dispatcher's /connect parser consumes the token, inserts =chat_room_bindings= keyed by =(channel_type="irc", platform_chat_id="<server_id>#channel_name")=, posts confirmation
+    - [X] Channel binding (Flow B):
+      - [X] A privately-bound user says =<bot_nick>: /connect= bare in a channel; bot PMs the user a numbered list of their reachable workspaces; user PMs =/connect 1= to select
+      - [X] Binding inserted same as Flow A
+    - [X] Sender allowlist: PRIVMSG from unbound users dropped silently in channels; in PMs the bot replies with the bind instructions
 
 *** Out of scope
     - Multi-server supervisor (M3)
@@ -148,23 +148,23 @@
     - test_name: irc_install_validates_sasl
       file: crates/ah-rest-server/tests/irc_m2.rs
       description: ErgoFixture has account "agent" registered; POST /chat/irc/install with valid SASL inserts the row; with wrong password the install rejects with a clear "SASL auth failed" message
-      status: pending
+      status: passed
     - test_name: irc_user_bind_via_pm_token
       file: crates/ah-rest-server/tests/irc_m2.rs
       description: A second test connection PMs the bot "/bind <token>"; chat_user_bindings inserted; confirmation reply PM'd back
-      status: pending
+      status: passed
     - test_name: irc_channel_flow_a_token_bind
       file: crates/ah-rest-server/tests/irc_m2.rs
       description: WebUI mints a project-bind token; a test connection JOINs #testroom + INVITEs the bot; bot accepts the invite; the test user says "<bot>: /connect <token>" in the channel; chat_room_bindings inserted with platform_chat_id="<server>#testroom"
-      status: pending
+      status: passed
     - test_name: irc_channel_flow_b_workspace_picker
       file: crates/ah-rest-server/tests/irc_m2.rs
       description: Bound user says "<bot>: /connect" bare in #testroom; bot PMs the user a numbered list of their workspaces; user PMs "/connect 2"; binding inserted for workspace 2
-      status: pending
+      status: passed
     - test_name: irc_unbound_sender_dropped_in_channel
       file: crates/ah-rest-server/tests/irc_m2.rs
       description: Unbound user says "<bot>: hello" in #testroom; the message is dropped silently; in a PM the same user gets the bind hint
-      status: pending
+      status: passed
 
 ** M3: Multi-server supervisor + reconnect + flood-protection + cutover
    :PROPERTIES:

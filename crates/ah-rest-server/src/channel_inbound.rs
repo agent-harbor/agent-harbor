@@ -313,6 +313,63 @@ impl PickerState {
         })
     }
 
+    /// Scan all pending pickers for a user (matching
+    /// `channel_type` + `platform_user_id` regardless of room) and
+    /// consume entry `n` on the most-recently-inserted one.  Returns
+    /// the room key (the `platform_chat_id` the picker was opened
+    /// against) alongside the consumed pick.
+    ///
+    /// IRC-Channel M2: PM follow-ups (`/connect <N>`) arrive without
+    /// the channel context, so the dispatcher walks all pending
+    /// pickers for the user to find the right room key.  Other
+    /// adapters that DO know the room at pick time should keep using
+    /// [`Self::consume`] instead.
+    pub fn consume_by_user(
+        &self,
+        channel_type: &str,
+        platform_user_id: &str,
+        n: usize,
+    ) -> Option<(String, ConsumedPick)> {
+        let mut map = self.inner.lock().expect("picker state lock");
+        // Find the most-recently-inserted matching entry that is also
+        // still within the TTL.
+        let now = std::time::Instant::now();
+        let mut best: Option<(PickerKey, std::time::Instant)> = None;
+        for (k, e) in map.iter() {
+            if k.channel_type != channel_type || k.platform_user_id != platform_user_id {
+                continue;
+            }
+            if now.duration_since(e.inserted_at) > Self::TTL {
+                continue;
+            }
+            match &best {
+                None => best = Some((k.clone(), e.inserted_at)),
+                Some((_, ts)) if e.inserted_at > *ts => {
+                    best = Some((k.clone(), e.inserted_at));
+                }
+                _ => {}
+            }
+        }
+        let key = best.map(|(k, _)| k)?;
+        let entry = map.remove(&key)?;
+        if n == 0 || n > entry.choices.len() {
+            // Re-insert so the user can retry with a valid number.
+            let room_key = key.platform_chat_id.clone();
+            map.insert(key, entry);
+            let _ = room_key;
+            return None;
+        }
+        let choice = entry.choices[n - 1].clone();
+        Some((
+            key.platform_chat_id.clone(),
+            ConsumedPick {
+                choice,
+                ah_user_id: entry.ah_user_id,
+                tenant_id: entry.tenant_id,
+            },
+        ))
+    }
+
     /// Peek without consuming.  Used by tests; production callers go
     /// through [`Self::consume`].
     #[cfg(test)]

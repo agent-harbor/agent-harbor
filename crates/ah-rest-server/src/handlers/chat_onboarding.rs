@@ -41,7 +41,7 @@ use std::collections::HashMap;
 /// `"slack"`: the response shape is the same envelope but with an
 /// `authorize_url` (OIDC) instead of a `deep_link` (Telegram-style).
 const SUPPORTED_NETWORKS: &[&str] =
-    &["telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp"];
+    &["telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp", "irc"];
 
 /// Request body for `POST /api/v1/chat/start-tokens`.
 #[derive(Debug, Clone, Deserialize)]
@@ -176,6 +176,16 @@ pub async fn create_start_token(
     // by the sender's E.164 phone.
     if req.network == "whatsapp" {
         return create_whatsapp_start_token(&state, &tenant, &req).await;
+    }
+
+    // IRC-Channel M2: IRC user-bind flow returns an instruction string
+    // telling the user to PM the bot `/bind <token>`.  IRC has no
+    // universal deep-link scheme, so the response carries an
+    // `instructions` array.  The dispatcher's PM handler consumes the
+    // token + inserts the `chat_user_bindings` row keyed by either
+    // the sender's `account` IRCv3 tag (preferred) or their nick.
+    if req.network == "irc" {
+        return create_irc_start_token(&state, &tenant, &req).await;
     }
 
     // M5: when `channel_id` is set, mint a branded-bot-scoped start
@@ -694,6 +704,87 @@ async fn create_whatsapp_start_token(
         token,
         deep_link: Some(deep_link),
         open_chat_url: Some(open_chat_url),
+        authorize_url: None,
+        callback_state: None,
+        instructions: Some(instructions),
+        expires_at: claims.exp,
+    }))
+}
+
+/// IRC-Channel M2: mint a user-bind start token + return PM
+/// instructions.  IRC has no universal client deep-link scheme, so
+/// the WebUI displays the `instructions` array verbatim.
+///
+/// Resolution: the bot's nick + the server host:port come from the
+/// per-tenant `chat_org_installs` row's `install_metadata.{bot_nick,
+/// server_host, server_port}`.  Tenants without an active install
+/// return 400.
+async fn create_irc_start_token(
+    state: &AppState,
+    tenant: &TenantContext,
+    req: &CreateStartTokenRequest,
+) -> Result<Json<CreateStartTokenResponse>, ServerError> {
+    let target_tenant_id =
+        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+
+    let installs = state
+        .chat_org_installs
+        .list_active_for_tenant("irc", &target_tenant_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("list_active_for_tenant: {e}")))?;
+    let install = installs.into_iter().next().ok_or_else(|| {
+        ServerError::BadRequest(format!(
+            "no active IRC install for tenant '{target_tenant_id}'; \
+             complete the install flow via POST /api/v1/chat/irc/install first"
+        ))
+    })?;
+    let metadata = install.metadata_json();
+    let bot_nick = metadata
+        .get("bot_nick")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ServerError::Internal("irc install missing bot_nick in install_metadata".to_string())
+        })?;
+    let server_host = metadata
+        .get("server_host")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| install.platform_org_id.clone());
+    let server_port = metadata
+        .get("server_port")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(6667);
+
+    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
+    let now = chrono::Utc::now().timestamp();
+    let claims = StartTokenClaims {
+        network: "irc".to_string(),
+        tenant_id: target_tenant_id,
+        ah_user_id,
+        scope: CHAT_USER_BIND_SCOPE.to_string(),
+        exp: now + ttl,
+        iat: now,
+        jti: ah_bot_manager::fresh_jti(),
+        bot_channel_id: None,
+        workspace_id: None,
+    };
+    let token = state
+        .start_token_signer
+        .sign(&claims)
+        .map_err(|e| ServerError::Internal(format!("start-token sign failed: {e}")))?;
+
+    let instructions = vec![
+        format!("PM {bot_nick} on {server_host}:{server_port}: /bind {token}"),
+        "Your binding is keyed by nickname; if you change your nick, you'll need to re-bind.".to_string(),
+    ];
+
+    Ok(Json(CreateStartTokenResponse {
+        token,
+        deep_link: None,
+        open_chat_url: None,
         authorize_url: None,
         callback_state: None,
         instructions: Some(instructions),

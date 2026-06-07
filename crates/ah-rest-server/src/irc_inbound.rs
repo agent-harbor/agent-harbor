@@ -26,8 +26,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ah_bot_manager::{
-    ChatOrgInstall, ChatOrgInstallStore, IRC_CHANNEL_TYPE, IrcApiClient, IrcConnection, IrcError,
-    IrcEvent, OrgInstall,
+    ChatBindingStore, ChatOrgInstall, ChatOrgInstallStore, ChatRoomBindingStore,
+    CHAT_PROJECT_BIND_SCOPE, CHAT_USER_BIND_SCOPE, IRC_CHANNEL_TYPE, IrcApiClient, IrcConnection,
+    IrcError, IrcEvent, JtiSeenSet, OrgInstall, StartTokenError, StartTokenSigner,
+};
+
+use crate::channel_inbound::{
+    EmptyWorkspaceList, PickerState, WorkspaceListLookup, parse_picker_number,
 };
 
 /// Trait implemented by per-tenant dispatchers that consume one IRC
@@ -35,19 +40,51 @@ use ah_bot_manager::{
 /// to the user via the supplied connection handle.
 #[async_trait::async_trait]
 pub trait IrcInboundDispatcher: Send + Sync {
-    /// Dispatch one parsed IRC PRIVMSG.  `sender_is_channel_mention`
-    /// is true when the message arrived in a channel and the bot's
-    /// nick was matched at the start of the body; in PMs to the bot
-    /// it is also true (every PM is a mention).  Implementations send
-    /// the reply via `connection.send_privmsg(reply_target, ...)`.
+    /// Dispatch one parsed IRC PRIVMSG.  Implementations send the
+    /// reply via `connection.send_privmsg(ctx.reply_target, ...)`.
     async fn dispatch(
         &self,
-        install: ChatOrgInstall,
-        reply_target: String,
-        sender_nick: String,
-        body: String,
+        ctx: IrcInboundContext,
         connection: Arc<tokio::sync::Mutex<Box<dyn IrcConnection>>>,
     ) -> anyhow::Result<()>;
+}
+
+/// Per-inbound context handed to [`IrcInboundDispatcher::dispatch`].
+///
+/// M2 grew the call surface beyond the M1 quartet (install,
+/// reply_target, sender_nick, body) by adding:
+///
+/// - `is_channel`: true when the message arrived in a channel (target
+///   starts with `#` or `&`), false for PMs.  The reply path differs
+///   (channel PRIVMSG vs PM to the sender), and so does the
+///   command-parsing logic (channel mention required; PMs are
+///   implicitly addressed).
+/// - `target`: the original PRIVMSG target — either a channel name
+///   (channel inbound) or the bot's nick (PM inbound).  Distinct from
+///   `reply_target`, which is computed by the worker as the channel
+///   for channel inbound or the sender's nick for PMs.
+/// - `account`: the IRCv3 `account` tag, when the sender has
+///   identified to NickServ / authenticated SASL.  When `Some`, the
+///   binding handler prefers this over the nick (accounts are
+///   stable; nicks aren't).
+#[derive(Debug, Clone)]
+pub struct IrcInboundContext {
+    /// The install row the inbound arrived through.
+    pub install: ChatOrgInstall,
+    /// Reply target — channel for channel inbound, sender nick for
+    /// PMs.
+    pub reply_target: String,
+    /// Original PRIVMSG target — channel name or the bot's nick.
+    pub target: String,
+    /// Sender's nick (parsed from the PRIVMSG prefix).
+    pub sender_nick: String,
+    /// PRIVMSG body verbatim.
+    pub body: String,
+    /// True when `target` is a channel (`#…` or `&…`).
+    pub is_channel: bool,
+    /// IRCv3 `account` tag if the sender has identified.  Used as
+    /// the platform_user_id binding key when present.
+    pub account: Option<String>,
 }
 
 /// Reshape a [`ChatOrgInstall`] into the
@@ -89,6 +126,35 @@ pub fn install_to_org(install: &ChatOrgInstall) -> OrgInstall {
 // ---------------------------------------------------------------------------
 // Mention detection
 // ---------------------------------------------------------------------------
+
+/// Strip a leading bot mention from `body`, returning the remainder
+/// trimmed of leading whitespace + an optional separator.  When the
+/// body doesn't start with a mention, returns the body unchanged.
+///
+/// Accepts the same prefix shapes as [`is_channel_mention`]:
+/// `<bot_nick>:`, `<bot_nick>,`, `<bot_nick> `, `<bot_nick>\t`,
+/// `@<bot_nick>` + the same set of separators, plus the bare nick at
+/// end-of-string.
+pub fn strip_bot_mention<'a>(body: &'a str, bot_nick: &str) -> &'a str {
+    if bot_nick.is_empty() {
+        return body;
+    }
+    let trimmed = body.trim_start();
+    let rest = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let lower_rest = rest.to_ascii_lowercase();
+    let lower_nick = bot_nick.to_ascii_lowercase();
+    if !lower_rest.starts_with(&lower_nick) {
+        return body;
+    }
+    let after = &rest[bot_nick.len()..];
+    let stripped = match after.chars().next() {
+        None => "",
+        Some(':') | Some(',') => &after[1..],
+        Some(c) if c.is_whitespace() => after,
+        _ => return body,
+    };
+    stripped.trim_start()
+}
 
 /// True when `body` begins with an IRC-mention of `bot_nick` in a
 /// channel context.  Accepts:
@@ -176,12 +242,16 @@ impl ScriptedIrcDispatcher {
 impl IrcInboundDispatcher for ScriptedIrcDispatcher {
     async fn dispatch(
         &self,
-        install: ChatOrgInstall,
-        reply_target: String,
-        sender_nick: String,
-        body: String,
+        ctx: IrcInboundContext,
         connection: Arc<tokio::sync::Mutex<Box<dyn IrcConnection>>>,
     ) -> anyhow::Result<()> {
+        let IrcInboundContext {
+            install,
+            reply_target,
+            sender_nick,
+            body,
+            ..
+        } = ctx;
         self.seen
             .lock()
             .expect("scripted irc dispatcher seen lock")
@@ -387,6 +457,7 @@ async fn run_install_worker(
         };
         match event {
             Ok(IrcEvent::PrivMsg {
+                tags,
                 sender_nick,
                 target,
                 body,
@@ -409,16 +480,17 @@ async fn run_install_worker(
                 } else {
                     sender_nick.clone()
                 };
-                if let Err(err) = dispatcher
-                    .dispatch(
-                        install.clone(),
-                        reply_target,
-                        sender_nick,
-                        body,
-                        connection.clone(),
-                    )
-                    .await
-                {
+                let account = tags.get("account").cloned().filter(|s| !s.is_empty());
+                let ctx = IrcInboundContext {
+                    install: install.clone(),
+                    reply_target,
+                    target: target.clone(),
+                    sender_nick,
+                    body,
+                    is_channel,
+                    account,
+                };
+                if let Err(err) = dispatcher.dispatch(ctx, connection.clone()).await {
                     tracing::warn!(install_id, error = %err, "irc supervisor: dispatch failed");
                 }
             }
@@ -437,6 +509,522 @@ async fn run_install_worker(
                 break;
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Production dispatcher (M2)
+// ---------------------------------------------------------------------------
+
+/// Hint reply PM'd to an unbound IRC user when they PM the bot
+/// without first running `/bind <token>`.
+pub const IRC_BIND_HINT: &str =
+    "This IRC account is not yet bound to an AH user. Mint a `/bind` token in the AH WebUI (Settings -> Chat networks -> IRC) and reply: /bind <token>";
+
+/// Confirmation text PM'd back after a successful `/bind`.
+pub const IRC_BIND_SUCCESS_PREFIX: &str = "Bound. (Your binding key is";
+
+/// Reply text posted in-channel after a successful Flow-A `/connect`.
+pub const IRC_CONNECT_SUCCESS_PREFIX: &str = "Channel bound to workspace";
+
+/// Production [`IrcInboundDispatcher`] (M2): implements the `/bind`,
+/// `/connect <token>` (Flow A), and bare `/connect` picker (Flow B)
+/// flows, plus the sender-allowlist for un-bound senders in channels.
+///
+/// The dispatcher delegates ordinary (bound + mention or PM-and-bound)
+/// inbound to `inner` so the agent-handler invocation path can be
+/// swapped per-deployment.
+pub struct ProductionIrcDispatcher {
+    chat_bindings: Arc<ChatBindingStore>,
+    chat_room_bindings: Arc<ChatRoomBindingStore>,
+    start_token_signer: Arc<StartTokenSigner>,
+    start_token_seen: Arc<dyn JtiSeenSet>,
+    workspace_list: Option<Arc<dyn WorkspaceListLookup>>,
+    picker_state: PickerState,
+    inner: Arc<dyn IrcInboundDispatcher>,
+}
+
+impl ProductionIrcDispatcher {
+    /// Construct a production dispatcher.  `inner` runs the
+    /// bound-sender path (typically a scripted handler in tests; a real
+    /// agent dispatcher in production).
+    pub fn new(
+        chat_bindings: Arc<ChatBindingStore>,
+        chat_room_bindings: Arc<ChatRoomBindingStore>,
+        start_token_signer: Arc<StartTokenSigner>,
+        start_token_seen: Arc<dyn JtiSeenSet>,
+        picker_state: PickerState,
+        inner: Arc<dyn IrcInboundDispatcher>,
+    ) -> Self {
+        Self {
+            chat_bindings,
+            chat_room_bindings,
+            start_token_signer,
+            start_token_seen,
+            workspace_list: None,
+            picker_state,
+            inner,
+        }
+    }
+
+    /// Install a [`WorkspaceListLookup`] consulted on the bare
+    /// `/connect` (Flow B) path.  `None` falls back to
+    /// [`EmptyWorkspaceList`] which renders a polite "no workspaces"
+    /// PM.
+    pub fn with_workspace_list(mut self, list: Arc<dyn WorkspaceListLookup>) -> Self {
+        self.workspace_list = Some(list);
+        self
+    }
+
+    /// Wrap a constructed dispatcher in an Arc for installation into
+    /// `AppState::irc_dispatcher`.
+    pub fn into_arc(self) -> Arc<Self> {
+        Arc::new(self)
+    }
+
+    /// Resolve the platform_user_id key used to identify the inbound
+    /// user.  Prefers IRCv3 `account` tag (stable) over the nick
+    /// (unstable) when present.
+    fn binding_key(ctx: &IrcInboundContext) -> &str {
+        match ctx.account.as_deref().filter(|s| !s.is_empty()) {
+            Some(acc) => acc,
+            None => &ctx.sender_nick,
+        }
+    }
+
+    /// Send a PRIVMSG via the connection, swallowing errors with a
+    /// log so the dispatcher's overall return value isn't poisoned by
+    /// a downstream `SocketDisconnected`.
+    async fn send_privmsg(
+        connection: &Arc<tokio::sync::Mutex<Box<dyn IrcConnection>>>,
+        target: &str,
+        body: &str,
+    ) -> anyhow::Result<()> {
+        let mut guard = connection.lock().await;
+        guard
+            .send_privmsg(target, body)
+            .await
+            .map_err(|e| anyhow::anyhow!("send_privmsg: {e}"))
+    }
+
+    /// Try to parse `/bind <token>` from the body.  Tolerates a
+    /// leading `/` or no slash (some IRC clients normalize the slash
+    /// for slash-commands they don't recognize, others pass through).
+    fn parse_bind_command(text: &str) -> Option<&str> {
+        let trimmed = text.trim();
+        let body = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        let rest = body.strip_prefix("bind")?;
+        let after = rest.strip_prefix(|c: char| c.is_whitespace())?;
+        let token = after.trim();
+        if token.is_empty() {
+            None
+        } else {
+            Some(token)
+        }
+    }
+
+    /// Try to parse `/connect <token>` from a body that has ALREADY
+    /// had the bot's mention stripped.  Tolerates leading slash or
+    /// not.  Returns `Some("")` for the bare `/connect` form (Flow B
+    /// trigger).
+    ///
+    /// Returns:
+    /// - `Some(token)` when a non-empty token follows
+    /// - `Some("")` when the command is bare (`/connect` with no arg)
+    /// - `None` when the body is not a `/connect` command at all
+    fn parse_connect_command(text: &str) -> Option<String> {
+        let trimmed = text.trim();
+        let body = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        let rest = body.strip_prefix("connect")?;
+        match rest.chars().next() {
+            None => Some(String::new()),
+            Some(c) if c.is_whitespace() => Some(rest.trim().to_string()),
+            _ => None,
+        }
+    }
+
+    async fn handle_user_bind(
+        &self,
+        ctx: IrcInboundContext,
+        connection: Arc<tokio::sync::Mutex<Box<dyn IrcConnection>>>,
+        token: &str,
+    ) -> anyhow::Result<()> {
+        match self.start_token_signer.consume(
+            token,
+            CHAT_USER_BIND_SCOPE,
+            self.start_token_seen.as_ref(),
+        ) {
+            Ok(claims) => {
+                let key = Self::binding_key(&ctx).to_string();
+                self.chat_bindings
+                    .upsert(
+                        IRC_CHANNEL_TYPE,
+                        &key,
+                        &ctx.sender_nick,
+                        &claims.tenant_id,
+                        &claims.ah_user_id,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("chat_bindings.upsert: {e}"))?;
+                let msg = format!("{IRC_BIND_SUCCESS_PREFIX} `{key}`.)");
+                Self::send_privmsg(&connection, &ctx.reply_target, &msg).await?;
+                Ok(())
+            }
+            Err(StartTokenError::Replayed) => {
+                tracing::warn!(
+                    install_id = ctx.install.id,
+                    sender = %ctx.sender_nick,
+                    "irc_inbound: /bind token replayed — dropping silently"
+                );
+                Ok(())
+            }
+            Err(err) => {
+                tracing::warn!(
+                    install_id = ctx.install.id,
+                    sender = %ctx.sender_nick,
+                    error = %err,
+                    "irc_inbound: /bind token invalid"
+                );
+                Self::send_privmsg(
+                    &connection,
+                    &ctx.reply_target,
+                    "Your bind token was invalid or expired. Mint a fresh token in the AH WebUI.",
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn handle_channel_connect_token(
+        &self,
+        ctx: IrcInboundContext,
+        connection: Arc<tokio::sync::Mutex<Box<dyn IrcConnection>>>,
+        token: &str,
+    ) -> anyhow::Result<()> {
+        let claims = match self.start_token_signer.consume(
+            token,
+            CHAT_PROJECT_BIND_SCOPE,
+            self.start_token_seen.as_ref(),
+        ) {
+            Ok(c) => c,
+            Err(StartTokenError::Replayed) => {
+                Self::send_privmsg(
+                    &connection,
+                    &ctx.reply_target,
+                    "This /connect token has already been used. Mint a fresh one in the AH WebUI.",
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    install_id = ctx.install.id,
+                    error = %err,
+                    "irc_inbound: /connect token invalid"
+                );
+                Self::send_privmsg(
+                    &connection,
+                    &ctx.reply_target,
+                    "This /connect token is invalid or expired. Mint a fresh one in the AH WebUI.",
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let Some(workspace_id) = claims.workspace_id.clone() else {
+            tracing::warn!(
+                install_id = ctx.install.id,
+                "irc_inbound: /connect token missing workspace_id claim"
+            );
+            return Ok(());
+        };
+
+        // Compose the canonical platform_chat_id for IRC rooms:
+        // `<server_host>:<server_port>#<channel_name>`.  Matches the
+        // shape used by other adapters where the platform_chat_id is
+        // network-globally unique.
+        let metadata = ctx.install.metadata_json();
+        let server_host = metadata
+            .get("server_host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let server_port = metadata.get("server_port").and_then(|v| v.as_u64()).unwrap_or(6667);
+        let platform_chat_id =
+            format!("{server_host}:{server_port}{}", ctx.target);
+
+        self.chat_room_bindings
+            .upsert(
+                IRC_CHANNEL_TYPE,
+                &platform_chat_id,
+                &claims.tenant_id,
+                &workspace_id,
+                &claims.ah_user_id,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("chat_room_bindings.upsert: {e}"))?;
+
+        let reply = format!("{IRC_CONNECT_SUCCESS_PREFIX} `{workspace_id}`.");
+        Self::send_privmsg(&connection, &ctx.reply_target, &reply).await?;
+        Ok(())
+    }
+
+    async fn handle_bare_connect(
+        &self,
+        ctx: IrcInboundContext,
+        connection: Arc<tokio::sync::Mutex<Box<dyn IrcConnection>>>,
+    ) -> anyhow::Result<()> {
+        let key = Self::binding_key(&ctx).to_string();
+        // Resolve the user's private binding so we know who's calling.
+        let binding = self
+            .chat_bindings
+            .get_active(IRC_CHANNEL_TYPE, &key)
+            .await
+            .map_err(|e| anyhow::anyhow!("chat_bindings.get_active: {e}"))?
+            .filter(|b| b.is_active());
+        let Some(binding) = binding else {
+            // Unbound user — drop silently in-channel (sender
+            // allowlist rule).
+            tracing::info!(
+                install_id = ctx.install.id,
+                sender = %ctx.sender_nick,
+                "irc_inbound: bare /connect from unbound sender; dropping"
+            );
+            return Ok(());
+        };
+
+        let lookup: Arc<dyn WorkspaceListLookup> = self
+            .workspace_list
+            .clone()
+            .unwrap_or_else(|| Arc::new(EmptyWorkspaceList) as Arc<dyn WorkspaceListLookup>);
+        let choices = lookup
+            .list_workspaces(&binding.ah_user_id, IRC_CHANNEL_TYPE, &key)
+            .await
+            .map_err(|e| anyhow::anyhow!("workspace_list.list_workspaces: {e}"))?;
+
+        if choices.is_empty() {
+            Self::send_privmsg(
+                &connection,
+                &ctx.sender_nick,
+                "No workspaces available to bind this channel to. Ask a workspace admin to mint a project-bind token in the AH WebUI.",
+            )
+            .await?;
+            return Ok(());
+        }
+
+        // Compose the canonical platform_chat_id we'll use when the
+        // user PMs back with a number.  We key the picker by
+        // (channel, nick) so the PM follow-up can recover the channel.
+        let metadata = ctx.install.metadata_json();
+        let server_host = metadata
+            .get("server_host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let server_port = metadata.get("server_port").and_then(|v| v.as_u64()).unwrap_or(6667);
+        let pending_room_id = format!("{server_host}:{server_port}{}", ctx.target);
+
+        // Stash the picker state keyed by (channel_type="irc-picker",
+        // platform_chat_id=pending_room_id, platform_user_id=key).
+        // We use a custom channel-type label so it doesn't collide
+        // with other Flow B pickers that live in the same shared
+        // PickerState.
+        self.picker_state.insert(
+            IRC_PICKER_LABEL,
+            &pending_room_id,
+            &key,
+            &binding.ah_user_id,
+            &binding.tenant_id,
+            choices.clone(),
+        );
+
+        let mut text = String::from("Pick a workspace to bind this channel to:\n");
+        for (i, ch) in choices.iter().enumerate() {
+            text.push_str(&format!("{}. {}\n", i + 1, ch.display_name));
+        }
+        text.push_str("PM me back with: /connect <N>");
+        // Send each line as a separate PRIVMSG — IRC has no
+        // multi-line messages, and most clients render them better
+        // than embedded `\n`.
+        for line in text.split('\n') {
+            Self::send_privmsg(&connection, &ctx.sender_nick, line).await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_pm_pick(
+        &self,
+        ctx: IrcInboundContext,
+        connection: Arc<tokio::sync::Mutex<Box<dyn IrcConnection>>>,
+        n: usize,
+    ) -> anyhow::Result<()> {
+        let key = Self::binding_key(&ctx).to_string();
+        // Look at all pending pickers for this user; pick the most
+        // recent one.  We track per-(channel, nick) so a user can have
+        // multiple open at once; here we pop the first match by
+        // scanning manually.
+        let Some(consumed) = self.picker_state.consume_for_user(IRC_PICKER_LABEL, &key, n) else {
+            Self::send_privmsg(
+                &connection,
+                &ctx.reply_target,
+                "No pending workspace picker for you, or the number is out of range. Open a picker first: in your channel, say `<bot>: /connect`.",
+            )
+            .await?;
+            return Ok(());
+        };
+
+        // Recover the channel name from the consumed picker key.
+        // `consumed.platform_chat_id` has the shape
+        // `<server>:<port>#<channel_name>`.  Strip everything up to
+        // and including the first '#' to recover the channel.
+        let platform_chat_id = consumed.room_key.clone();
+        self.chat_room_bindings
+            .upsert(
+                IRC_CHANNEL_TYPE,
+                &platform_chat_id,
+                &consumed.pick.tenant_id,
+                &consumed.pick.choice.workspace_id,
+                &consumed.pick.ah_user_id,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("chat_room_bindings.upsert: {e}"))?;
+
+        let reply = format!(
+            "{IRC_CONNECT_SUCCESS_PREFIX} `{}`.",
+            consumed.pick.choice.workspace_id
+        );
+        Self::send_privmsg(&connection, &ctx.reply_target, &reply).await?;
+        Ok(())
+    }
+}
+
+/// Picker-state channel-type label used to namespace IRC's bare
+/// `/connect` Flow B pickers within the shared [`PickerState`].
+pub const IRC_PICKER_LABEL: &str = "irc-picker";
+
+#[async_trait::async_trait]
+impl IrcInboundDispatcher for ProductionIrcDispatcher {
+    async fn dispatch(
+        &self,
+        ctx: IrcInboundContext,
+        connection: Arc<tokio::sync::Mutex<Box<dyn IrcConnection>>>,
+    ) -> anyhow::Result<()> {
+        let bot_nick = ctx
+            .install
+            .metadata_json()
+            .get("bot_nick")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        if ctx.is_channel {
+            // Channel inbound — the worker already verified the body
+            // starts with the bot's mention.  Strip it to get the
+            // command body.
+            let cmd_body = strip_bot_mention(&ctx.body, &bot_nick).to_string();
+            if let Some(token) = Self::parse_connect_command(&cmd_body) {
+                if token.is_empty() {
+                    return self.handle_bare_connect(ctx, connection).await;
+                }
+                return self.handle_channel_connect_token(ctx, connection, &token).await;
+            }
+
+            // Any other channel mention: sender allowlist.
+            let key = Self::binding_key(&ctx).to_string();
+            let binding = self
+                .chat_bindings
+                .get_active(IRC_CHANNEL_TYPE, &key)
+                .await
+                .map_err(|e| anyhow::anyhow!("chat_bindings.get_active: {e}"))?;
+            let bound = binding.as_ref().map(|b| b.is_active()).unwrap_or(false);
+            if !bound {
+                tracing::info!(
+                    install_id = ctx.install.id,
+                    sender = %ctx.sender_nick,
+                    "irc_inbound: channel mention from unbound sender; dropping"
+                );
+                return Ok(());
+            }
+            // Bound sender — forward to inner with a body that has
+            // the mention stripped, so the agent sees the clean
+            // prompt.
+            let forwarded = IrcInboundContext {
+                body: cmd_body,
+                ..ctx
+            };
+            return self.inner.dispatch(forwarded, connection).await;
+        }
+
+        // PM inbound.
+        let body_trim = ctx.body.trim().to_string();
+        if let Some(token) = Self::parse_bind_command(&body_trim) {
+            let token = token.to_string();
+            return self.handle_user_bind(ctx, connection, &token).await;
+        }
+        if let Some(n) = parse_picker_number(&body_trim) {
+            return self.handle_pm_pick(ctx, connection, n).await;
+        }
+
+        // Non-command PM.  Sender allowlist.
+        let key = Self::binding_key(&ctx).to_string();
+        let binding = self
+            .chat_bindings
+            .get_active(IRC_CHANNEL_TYPE, &key)
+            .await
+            .map_err(|e| anyhow::anyhow!("chat_bindings.get_active: {e}"))?;
+        let bound = binding.as_ref().map(|b| b.is_active()).unwrap_or(false);
+        if !bound {
+            Self::send_privmsg(&connection, &ctx.reply_target, IRC_BIND_HINT).await?;
+            return Ok(());
+        }
+        self.inner.dispatch(ctx, connection).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PickerState shim for picker-by-user lookup
+// ---------------------------------------------------------------------------
+
+/// What [`PickerState::consume_for_user`] returns.
+#[derive(Debug, Clone)]
+pub struct ConsumedPickForUser {
+    /// Recovered `platform_chat_id` (the channel key the picker was
+    /// opened in).
+    pub room_key: String,
+    /// The picked workspace + the captured ah_user_id / tenant_id.
+    pub pick: crate::channel_inbound::ConsumedPick,
+}
+
+/// Extension trait for [`PickerState`] that scans all pending pickers
+/// for a user (we don't know the room ahead of time when the picker
+/// reply arrives via PM).
+pub trait PickerStateExt {
+    /// Find the user's most-recent pending picker (any channel) and
+    /// consume entry `n`.  Returns `None` if no picker is pending or
+    /// `n` is out of range.
+    fn consume_for_user(
+        &self,
+        channel_type: &str,
+        platform_user_id: &str,
+        n: usize,
+    ) -> Option<ConsumedPickForUser>;
+}
+
+impl PickerStateExt for PickerState {
+    fn consume_for_user(
+        &self,
+        channel_type: &str,
+        platform_user_id: &str,
+        n: usize,
+    ) -> Option<ConsumedPickForUser> {
+        // PickerState is `Arc<Mutex<HashMap<...>>>` keyed by
+        // (channel_type, platform_chat_id, platform_user_id).  We
+        // don't have the platform_chat_id, so we delegate to a
+        // dedicated method.  Use the lookup-friendly API exposed in
+        // channel_inbound.rs.
+        self.consume_by_user(channel_type, platform_user_id, n)
+            .map(|(room_key, pick)| ConsumedPickForUser { room_key, pick })
     }
 }
 

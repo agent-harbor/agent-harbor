@@ -1025,6 +1025,16 @@ impl Server {
                 "/chat/email/install/:id",
                 delete(handlers::email_oauth::revoke),
             )
+            // IRC-Channel M2: per-server install (validates SASL via
+            // a real TCP handshake) + revoke.
+            .route(
+                "/chat/irc/install",
+                post(handlers::irc_oauth::install),
+            )
+            .route(
+                "/chat/irc/install/:id",
+                delete(handlers::irc_oauth::revoke),
+            )
             // WhatsApp-Channel M2: per-tenant phone-number install.
             // Admin POSTs the Cloud API credentials (phone_number_id,
             // business_account_id, access_token, app_secret,
