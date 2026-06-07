@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Begin with M1 after Email-Channel lands.  Matrix is the tenth conversational-channel adapter and the first federated one — per-tenant homeserver base URL (like GitLab self-hosted) PLUS users from across the federation can appear in the bot's rooms.  E2EE (olm/megolm) is deferred past v1 — initial scope requires unencrypted rooms.  Real Matrix server in tests via dendrite (lighter than Synapse, single binary).
   :last_updated: 2026-06-07
-  :current_milestone: M1
+  :current_milestone: M2
   :executive_summary: Three-milestone plan to ship Matrix as a ConversationalChannel: M1 MatrixApiClient (Client-Server API) + dendrite fixture + /sync long-poll + room message send + thread support; M2 per-homeserver install + MXID-based user bindings + room bindings + invite acceptance; M3 multi-homeserver supervisor + appservice mode (optional) + production cutover.  Real dendrite homeserver in tests; AH runs for real throughout.  E2EE deferred — initial v1 requires unencrypted rooms.
   :related_specs: [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]], [[file:GitLab-Channel.milestones.org][GitLab-Channel.milestones.org]]
   :END:
@@ -117,48 +117,48 @@
 
 ** M2: Per-homeserver install + MXID bindings + room bindings
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Per-homeserver install:
-      - [ ] =POST /api/v1/chat/matrix/install= with body =\{tenant_id, homeserver_url, bot_localpart, bot_password\}=
-      - [ ] AH performs =/login= with the provided credentials; stores the returned access_token + device_id envelope-encrypted
-      - [ ] =DELETE /chat/matrix/install/\{id\}= revokes the install and calls =/logout=
-    - [ ] User-binding flow:
-      - [ ] =POST /chat/start-tokens= with network=matrix returns =\{token, instructions: ["DM @<bot>:<homeserver> with body: /bind <token>"]\}=
-      - [ ] User DMs the bot =/bind <token>=; dispatcher consumes the token, inserts =chat_user_bindings= keyed by =(channel_type="matrix", platform_user_id=<sender_mxid>)=
-      - [ ] Confirmation DM
-      - [ ] Cross-homeserver users supported: the platform_user_id is the full mxid =@alice:matrix.org=
-    - [ ] Room binding (Flow A):
-      - [ ] =POST /chat/project-tokens= with workspace_id + platform_chat_id=<room_id>
-      - [ ] Tenant invites bot to a room; bot accepts; tenant says =@<bot> /connect <token>=; binding inserted
-    - [ ] Room binding (Flow B):
-      - [ ] Bound user says =@<bot> /connect= bare; bot DMs picker; user picks
-    - [ ] Sender allowlist: messages from unbound mxids in bound rooms are silently buffered (matching the SlidingWindow attention model); unbound DMs get the bind hint
+    - [X] Per-homeserver install:
+      - [X] =POST /api/v1/chat/matrix/install= with body =\{tenant_id, homeserver_url, bot_localpart, bot_password\}=
+      - [X] AH performs =/login= with the provided credentials; stores the returned access_token + device_id envelope-encrypted
+      - [X] =DELETE /chat/matrix/install/\{id\}= revokes the install and calls =/logout=
+    - [X] User-binding flow:
+      - [X] =POST /chat/start-tokens= with network=matrix returns =\{token, instructions: ["DM @<bot>:<homeserver> with body: /bind <token>"]\}=
+      - [X] User DMs the bot =/bind <token>=; dispatcher consumes the token, inserts =chat_user_bindings= keyed by =(channel_type="matrix", platform_user_id=<sender_mxid>)=
+      - [X] Confirmation DM
+      - [X] Cross-homeserver users supported: the platform_user_id is the full mxid =@alice:matrix.org=
+    - [X] Room binding (Flow A):
+      - [X] =POST /chat/project-tokens= with workspace_id + platform_chat_id=<room_id>
+      - [X] Tenant invites bot to a room; bot accepts; tenant says =@<bot> /connect <token>=; binding inserted
+    - [X] Room binding (Flow B):
+      - [X] Bound user says =@<bot> /connect= bare; bot DMs picker; user picks
+    - [X] Sender allowlist: messages from unbound mxids in bound rooms are silently buffered (matching the SlidingWindow attention model); unbound DMs get the bind hint
 
 *** Verification
     - test_name: matrix_install_validates_login
       file: crates/ah-rest-server/tests/matrix_m2.rs
       description: dendrite fixture; POST /chat/matrix/install with valid creds inserts the row; with wrong password the install rejects
-      status: pending
+      status: passed
     - test_name: matrix_user_bind_via_dm_token
       file: crates/ah-rest-server/tests/matrix_m2.rs
       description: User DMs "/bind <token>"; chat_user_bindings inserted with mxid as platform_user_id; confirmation DM
-      status: pending
+      status: passed
     - test_name: matrix_room_flow_a_token_bind
       file: crates/ah-rest-server/tests/matrix_m2.rs
       description: Mint project-bind token; invite bot to a room; user says "@bot /connect <token>"; chat_room_bindings inserted with room_id; subsequent messages route to the bound workspace
-      status: pending
+      status: passed
     - test_name: matrix_room_flow_b_workspace_picker
       file: crates/ah-rest-server/tests/matrix_m2.rs
       description: Bound user says "@bot /connect" bare; bot DMs picker; user selects; binding inserted
-      status: pending
+      status: passed
     - test_name: matrix_cross_homeserver_user
       file: crates/ah-rest-server/tests/matrix_m2.rs
       description: With federation disabled in the test (single dendrite), simulate a cross-homeserver mxid by creating a second user with a different "guest" homeserver-like localpart; binding with the full mxid; subsequent messages from that mxid route correctly
-      status: pending
+      status: passed
 
 ** M3: Multi-homeserver supervisor + appservice mode + cutover
    :PROPERTIES:

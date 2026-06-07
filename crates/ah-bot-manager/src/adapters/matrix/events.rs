@@ -82,6 +82,13 @@ pub struct ParsedMatrixEvent {
     pub mention_user_ids: Vec<String>,
     /// Channel-type identifier (`"matrix"`).
     pub channel_type: &'static str,
+    /// M2: true when this event arrived in a room that the bot
+    /// considers a DM — i.e. the joined member count is `<= 2` (the
+    /// bot plus at most one other user).  Computed from the per-room
+    /// `summary.m.joined_member_count` field in the `/sync` response.
+    /// The dispatcher treats DM rooms as implicitly addressed (no
+    /// mention required) so `/bind <token>` works without a mention.
+    pub is_dm: bool,
 }
 
 /// One pending room invitation the bot has received.
@@ -106,6 +113,8 @@ pub fn parse_sync_response(
     // rooms.join.<room_id>.timeline.events[]
     if let Some(join) = rooms.get("join").and_then(Value::as_object) {
         for (room_id, room_obj) in join {
+            let is_dm = detect_dm_room(room_obj);
+
             let Some(timeline_events) = room_obj
                 .get("timeline")
                 .and_then(|t| t.get("events"))
@@ -114,7 +123,8 @@ pub fn parse_sync_response(
                 continue;
             };
             for raw in timeline_events {
-                if let Some(ev) = parse_message_event(room_id, raw) {
+                if let Some(mut ev) = parse_message_event(room_id, raw) {
+                    ev.is_dm = is_dm;
                     events.push(ev);
                 }
             }
@@ -186,7 +196,76 @@ pub fn parse_message_event(room_id: &str, raw: &Value) -> Option<ParsedMatrixEve
         timestamp,
         mention_user_ids,
         channel_type: MATRIX_CHANNEL_TYPE,
+        // `is_dm` is populated by `parse_sync_response` from the
+        // per-room `summary.m.joined_member_count` field; on the
+        // single-event path it defaults to `false` (callers that need
+        // DM semantics use the higher-level entry point).
+        is_dm: false,
     })
+}
+
+/// M2: detect whether the bot considers `room_obj` (a
+/// `rooms.join.<room_id>` entry in the /sync response) to be a DM.
+///
+/// Signals (any one suffices):
+///
+/// 1. `summary.m.joined_member_count <= 2` (canonical; populated by
+///    every modern Matrix server).
+/// 2. `summary.m.heroes.len() <= 1` (heroes is the list of "other"
+///    joined members — when there's only one, the room is effectively
+///    a 1:1).
+/// 3. The room's state shows at most 2 `m.room.member` events with
+///    `membership = "join"` (covers the brief window after a fresh
+///    join where the summary lags the state delta).
+fn detect_dm_room(room_obj: &Value) -> bool {
+    if let Some(n) = room_obj
+        .get("summary")
+        .and_then(|s| s.get("m.joined_member_count"))
+        .and_then(Value::as_u64)
+    {
+        if n <= 2 {
+            return true;
+        }
+    }
+    if let Some(heroes) = room_obj
+        .get("summary")
+        .and_then(|s| s.get("m.heroes"))
+        .and_then(Value::as_array)
+    {
+        if heroes.len() <= 1 {
+            return true;
+        }
+    }
+    let mut joined = 0u32;
+    let mut saw_member_event = false;
+    // Count joined members via the state delta + the timeline state
+    // events.  Either path may carry the membership events on a fresh
+    // join.
+    for path in &["/state/events", "/timeline/events"] {
+        if let Some(events) = room_obj.pointer(path).and_then(Value::as_array) {
+            for ev in events {
+                let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
+                if ty != "m.room.member" {
+                    continue;
+                }
+                saw_member_event = true;
+                let mem = ev
+                    .get("content")
+                    .and_then(|c| c.get("membership"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if mem == "join" {
+                    joined += 1;
+                }
+            }
+        }
+    }
+    if !saw_member_event {
+        // No state info available — fall back to "not a DM" so the
+        // multi-user mention-required path applies.
+        return false;
+    }
+    joined <= 2
 }
 
 /// Walk `rooms.invite.<room_id>.invite_state.events[]` looking for the

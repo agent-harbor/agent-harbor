@@ -40,8 +40,10 @@ use std::collections::HashMap;
 /// minting a token that can never be used.  Slack-Chat M2 added
 /// `"slack"`: the response shape is the same envelope but with an
 /// `authorize_url` (OIDC) instead of a `deep_link` (Telegram-style).
-const SUPPORTED_NETWORKS: &[&str] =
-    &["telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp", "irc", "zulip"];
+const SUPPORTED_NETWORKS: &[&str] = &[
+    "telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp", "irc", "zulip",
+    "matrix",
+];
 
 /// Request body for `POST /api/v1/chat/start-tokens`.
 #[derive(Debug, Clone, Deserialize)]
@@ -196,6 +198,19 @@ pub async fn create_start_token(
     // by the sender's numeric Zulip `user_id`.
     if req.network == "zulip" {
         return create_zulip_start_token(&state, &tenant, &req).await;
+    }
+
+    // Matrix-Channel M2: Matrix user-bind flow returns an instruction
+    // string telling the user to DM the bot at the bot's mxid with
+    // body `/bind <token>`.  No universal Matrix client deep-link
+    // scheme (matrix.to URIs aren't actionable without a registered
+    // client handler), so the response carries an `instructions`
+    // array.  The dispatcher's DM handler consumes the token and
+    // inserts `chat_user_bindings` keyed by the sender's full mxid
+    // (e.g. `@alice:matrix.org` — cross-homeserver identities are
+    // first-class).
+    if req.network == "matrix" {
+        return create_matrix_start_token(&state, &tenant, &req).await;
     }
 
     // M5: when `channel_id` is set, mint a branded-bot-scoped start
@@ -862,6 +877,79 @@ async fn create_zulip_start_token(
     let instructions = vec![
         format!("DM {bot_email} on {base_url} with body: /bind {token}"),
         "Your binding is keyed by your numeric Zulip user id, so it survives display-name changes.".to_string(),
+    ];
+
+    Ok(Json(CreateStartTokenResponse {
+        token,
+        deep_link: None,
+        open_chat_url: None,
+        authorize_url: None,
+        callback_state: None,
+        instructions: Some(instructions),
+        expires_at: claims.exp,
+    }))
+}
+
+/// Matrix-Channel M2: mint a `/bind`-scope token and return DM
+/// instructions ("DM the bot at `<bot_mxid>` on `<homeserver_url>`
+/// with body `/bind <token>`").  Pulls the bot mxid + homeserver URL
+/// from the install_metadata + `platform_base_url` so the WebUI can
+/// surface a stable, copy-pastable hint string.
+async fn create_matrix_start_token(
+    state: &AppState,
+    tenant: &TenantContext,
+    req: &CreateStartTokenRequest,
+) -> Result<Json<CreateStartTokenResponse>, ServerError> {
+    let target_tenant_id =
+        req.tenant_id.clone().unwrap_or_else(|| tenant.tenant_id().as_str().to_string());
+
+    let installs = state
+        .chat_org_installs
+        .list_active_for_tenant("matrix", &target_tenant_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("list_active_for_tenant: {e}")))?;
+    let install = installs.into_iter().next().ok_or_else(|| {
+        ServerError::BadRequest(format!(
+            "no active Matrix install for tenant '{target_tenant_id}'; \
+             complete the install flow via POST /api/v1/chat/matrix/install first"
+        ))
+    })?;
+    let metadata = install.metadata_json();
+    let bot_mxid = metadata
+        .get("bot_mxid")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ServerError::Internal("matrix install missing bot_mxid in install_metadata".to_string())
+        })?;
+    let homeserver_url = install
+        .platform_base_url
+        .clone()
+        .unwrap_or_else(|| install.platform_org_id.clone());
+
+    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
+    let now = chrono::Utc::now().timestamp();
+    let claims = StartTokenClaims {
+        network: "matrix".to_string(),
+        tenant_id: target_tenant_id,
+        ah_user_id,
+        scope: CHAT_USER_BIND_SCOPE.to_string(),
+        exp: now + ttl,
+        iat: now,
+        jti: ah_bot_manager::fresh_jti(),
+        bot_channel_id: None,
+        workspace_id: None,
+    };
+    let token = state
+        .start_token_signer
+        .sign(&claims)
+        .map_err(|e| ServerError::Internal(format!("start-token sign failed: {e}")))?;
+
+    let instructions = vec![
+        format!("DM {bot_mxid} on {homeserver_url} with body: /bind {token}"),
+        "Your binding is keyed by your full Matrix user id (`@user:homeserver`), so federated users from any homeserver get distinct bindings.".to_string(),
     ];
 
     Ok(Json(CreateStartTokenResponse {

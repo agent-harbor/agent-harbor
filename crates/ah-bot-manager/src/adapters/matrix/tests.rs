@@ -129,6 +129,7 @@ fn matrix_mention_detection() {
             timestamp: 0,
             mention_user_ids: mentions.iter().map(|s| (*s).to_string()).collect(),
             channel_type: MATRIX_CHANNEL_TYPE,
+            is_dm: false,
         }
     }
 

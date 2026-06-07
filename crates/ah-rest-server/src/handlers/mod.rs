@@ -32,6 +32,7 @@ pub mod linear_oauth;
 pub mod manager_agent;
 pub mod manager_channels;
 pub mod manager_thinking;
+pub mod matrix_oauth;
 pub mod messages;
 pub mod metrics;
 pub mod milestones;

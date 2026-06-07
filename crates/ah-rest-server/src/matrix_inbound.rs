@@ -28,10 +28,19 @@
 use ah_bot_manager::adapters::matrix::events::ParsedMatrixEvent;
 use ah_bot_manager::adapters::matrix::mentions::detect_mention;
 use ah_bot_manager::adapters::matrix::{parse_sync_response, MATRIX_CHANNEL_TYPE};
-use ah_bot_manager::{ChatOrgInstall, ChatOrgInstallStore, MatrixApiClient, MatrixError};
+use ah_bot_manager::{
+    CHAT_PROJECT_BIND_SCOPE, ChatBindingStore, ChatOrgInstall, ChatOrgInstallStore,
+    ChatRoomBindingStore, JtiSeenSet, MatrixApiClient, MatrixError, StartTokenError,
+    StartTokenSigner,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+use crate::channel_inbound::{
+    CHAT_USER_BIND_SCOPE, EmptyWorkspaceList, PickerState, WorkspaceListLookup,
+};
+use crate::irc_inbound::PickerStateExt;
 
 // ---------------------------------------------------------------------------
 // Dispatcher trait
@@ -380,6 +389,12 @@ async fn run_sync_worker(
     // Restart-recovery: read the persisted since-token.
     let mut since: Option<String> = read_since_token(&install);
 
+    // M2: cache per-room is_dm derived from the FIRST sync that
+    // contains the room's summary.  Incremental /sync responses omit
+    // the summary when the membership hasn't changed, so we hold onto
+    // the most recent observation.  Rooms are evicted on leave.
+    let mut dm_cache: HashMap<String, bool> = HashMap::new();
+
     loop {
         if cancel.is_cancelled() {
             break;
@@ -395,6 +410,23 @@ async fn run_sync_worker(
         match sync {
             Ok(resp) => {
                 backoff = MATRIX_INITIAL_BACKOFF;
+                // M2: refresh the per-room DM cache from any room
+                // summary present in this batch.  Matrix only re-sends
+                // the summary when the membership changes — so we keep
+                // the prior observation when it's absent.
+                if let Some(join) = resp.rooms.get("join").and_then(|v| v.as_object()) {
+                    for (rid, room) in join {
+                        if let Some(is_dm) = dm_observed(room) {
+                            dm_cache.insert(rid.clone(), is_dm);
+                        }
+                    }
+                }
+                // Evict rooms the bot has left.
+                if let Some(leave) = resp.rooms.get("leave").and_then(|v| v.as_object()) {
+                    for rid in leave.keys() {
+                        dm_cache.remove(rid);
+                    }
+                }
                 let (events, invites) = parse_sync_response(&resp);
 
                 // 1. Auto-join any pending invitations.
@@ -425,17 +457,26 @@ async fn run_sync_worker(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                for ev in events {
+                for mut ev in events {
                     // Self-echo guard: ignore messages the bot itself
                     // sent (the /sync response carries the bot's own
                     // messages too).
                     if !bot_mxid.is_empty() && ev.sender == bot_mxid {
                         continue;
                     }
+                    // M2: overlay the cached per-room is_dm so events
+                    // arriving in incremental batches (where the
+                    // summary is absent) still classify correctly.
+                    if let Some(cached) = dm_cache.get(&ev.room_id).copied() {
+                        ev.is_dm = cached;
+                    }
+                    // M2: DM rooms (joined_member_count <= 2) are
+                    // implicitly addressed; we always dispatch their
+                    // events so the production dispatcher can handle
+                    // `/bind <token>` flows.  Multi-user rooms require
+                    // a mention (M1 behaviour preserved).
                     let mention = detect_mention(&ev, &bot_mxid);
-                    if mention.is_none() {
-                        // Not addressed to the bot — skip.  M1
-                        // attention model: FullReadActOnMention.
+                    if !ev.is_dm && mention.is_none() {
                         continue;
                     }
                     if let Err(e) = dispatcher
@@ -492,6 +533,67 @@ async fn run_sync_worker(
     }
 }
 
+/// M2: probe `room_obj` for a DM-indicating signal.
+///
+/// Three signals (in priority order):
+///
+/// 1. `summary.m.joined_member_count <= 2` (canonical; sent on join
+///    + on membership changes).
+/// 2. `summary.m.heroes.len() <= 1` (fallback when joined_member_count
+///    isn't populated by the server).
+/// 3. The timeline carries an `m.room.member` event with
+///    `membership = "join"` for a third user — switches the cached
+///    is_dm to `false`.  This catches the case where the bot joins
+///    a room first (sees 2 members in the summary), and a third user
+///    joins later (their membership event arrives in the timeline of
+///    an incremental sync that lacks the summary).
+///
+/// Returns `Some(true|false)` when any signal fires, else `None` so
+/// the caller falls back to the prior cached observation.
+fn dm_observed(room_obj: &serde_json::Value) -> Option<bool> {
+    if let Some(n) = room_obj
+        .get("summary")
+        .and_then(|s| s.get("m.joined_member_count"))
+        .and_then(|v| v.as_u64())
+    {
+        return Some(n <= 2);
+    }
+    if let Some(heroes) = room_obj
+        .get("summary")
+        .and_then(|s| s.get("m.heroes"))
+        .and_then(|v| v.as_array())
+    {
+        return Some(heroes.len() <= 1);
+    }
+    // Walk the timeline for new joins.  If we see ANY non-self join
+    // event the room is gaining a member — flip is_dm to `false`
+    // because the next user makes the room a multi-user one.
+    for path in &["/state/events", "/timeline/events"] {
+        if let Some(events) = room_obj.pointer(path).and_then(|v| v.as_array()) {
+            for ev in events {
+                let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if ty != "m.room.member" {
+                    continue;
+                }
+                let mem = ev
+                    .get("content")
+                    .and_then(|c| c.get("membership"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if mem == "join" {
+                    // A NEW join event in an incremental batch — the
+                    // room is at least 2 members now.  Without the
+                    // joined_member_count we can't tell 2 vs 3+, so
+                    // conservatively flip to `false` (the cached
+                    // is_dm=true from the first sync gets cleared).
+                    return Some(false);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn read_since_token(install: &ChatOrgInstall) -> Option<String> {
     let metadata = install.metadata_json();
     metadata
@@ -538,5 +640,540 @@ async fn sleep_with_cancel(
         biased;
         _ = cancel.cancelled() => true,
         _ = tokio::time::sleep(dur) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Production dispatcher (M2)
+// ---------------------------------------------------------------------------
+
+/// Hint reply DM'd to an unbound Matrix user who DMs the bot without
+/// first running `/bind <token>`.
+pub const MATRIX_BIND_HINT: &str =
+    "This Matrix account is not yet bound to an AH user. Mint a `/bind` token in the AH WebUI (Settings -> Chat networks -> Matrix) and reply: /bind <token>";
+
+/// Confirmation text DM'd back after a successful `/bind`.
+pub const MATRIX_BIND_SUCCESS_PREFIX: &str = "Bound. (Your binding key is";
+
+/// Reply text posted in-room after a successful Flow-A `/connect`.
+pub const MATRIX_CONNECT_SUCCESS_PREFIX: &str = "Room bound to workspace";
+
+/// Picker-state channel-type label used to namespace Matrix's bare
+/// `/connect` Flow B pickers within the shared [`PickerState`].
+pub const MATRIX_PICKER_LABEL: &str = "matrix-picker";
+
+/// Production [`MatrixInboundDispatcher`] (M2): implements the `/bind`
+/// (DM), `/connect <token>` (Flow A, multi-user room), and bare
+/// `/connect` picker (Flow B, multi-user room → DM picker → DM
+/// `/connect <N>`) flows.
+///
+/// The dispatcher delegates ordinary inbound (bound sender + mention,
+/// or DM-and-bound) to `inner` so the agent-handler invocation path
+/// can be swapped per-deployment.
+pub struct ProductionMatrixDispatcher {
+    chat_bindings: Arc<ChatBindingStore>,
+    chat_room_bindings: Arc<ChatRoomBindingStore>,
+    start_token_signer: Arc<StartTokenSigner>,
+    start_token_seen: Arc<dyn JtiSeenSet>,
+    workspace_list: Option<Arc<dyn WorkspaceListLookup>>,
+    picker_state: PickerState,
+    inner: Arc<dyn MatrixInboundDispatcher>,
+}
+
+impl ProductionMatrixDispatcher {
+    /// Construct a production dispatcher.  `inner` runs the
+    /// bound-sender path (typically a scripted handler in tests; a
+    /// real agent dispatcher in production).
+    pub fn new(
+        chat_bindings: Arc<ChatBindingStore>,
+        chat_room_bindings: Arc<ChatRoomBindingStore>,
+        start_token_signer: Arc<StartTokenSigner>,
+        start_token_seen: Arc<dyn JtiSeenSet>,
+        picker_state: PickerState,
+        inner: Arc<dyn MatrixInboundDispatcher>,
+    ) -> Self {
+        Self {
+            chat_bindings,
+            chat_room_bindings,
+            start_token_signer,
+            start_token_seen,
+            workspace_list: None,
+            picker_state,
+            inner,
+        }
+    }
+
+    /// Install a [`WorkspaceListLookup`] consulted on the bare
+    /// `/connect` (Flow B) path.  `None` falls back to
+    /// [`EmptyWorkspaceList`] which renders a polite "no workspaces"
+    /// DM.
+    pub fn with_workspace_list(mut self, list: Arc<dyn WorkspaceListLookup>) -> Self {
+        self.workspace_list = Some(list);
+        self
+    }
+
+    /// Wrap the constructed dispatcher in an Arc for installation into
+    /// `AppState::matrix_dispatcher`.
+    pub fn into_arc(self) -> Arc<Self> {
+        Arc::new(self)
+    }
+
+    /// Strip a leading bot mxid from the body so the command parsers
+    /// see a clean prefix.  Tolerates `<mxid>: foo`, `<mxid>, foo`,
+    /// and `<mxid> foo`.  When the body doesn't start with the
+    /// mention, returns the body trimmed of leading whitespace.
+    fn strip_bot_mention<'a>(body: &'a str, bot_mxid: &str) -> &'a str {
+        if bot_mxid.is_empty() {
+            return body.trim_start();
+        }
+        let trimmed = body.trim_start();
+        let Some(rest) = trimmed.strip_prefix(bot_mxid) else {
+            return trimmed;
+        };
+        let stripped = match rest.chars().next() {
+            None => "",
+            Some(':') | Some(',') => &rest[1..],
+            Some(c) if c.is_whitespace() => rest,
+            _ => return trimmed,
+        };
+        stripped.trim_start()
+    }
+
+    /// Try to parse `/bind <token>` from the body.  Tolerates leading
+    /// whitespace.
+    fn parse_bind_command(text: &str) -> Option<&str> {
+        let trimmed = text.trim();
+        let rest = trimmed.strip_prefix("/bind")?;
+        let after = rest.strip_prefix(|c: char| c.is_whitespace())?;
+        let token = after.trim();
+        if token.is_empty() {
+            None
+        } else {
+            Some(token)
+        }
+    }
+
+    /// Try to parse `/connect <token>` (or bare `/connect`) from a body
+    /// that has ALREADY had the bot mention stripped.  Returns:
+    /// - `Some(token)` when a non-empty token follows
+    /// - `Some("")` when the command is bare (`/connect` with no arg)
+    /// - `None` when the body is not a `/connect` command at all
+    fn parse_connect_command(text: &str) -> Option<String> {
+        let trimmed = text.trim();
+        let rest = trimmed.strip_prefix("/connect")?;
+        match rest.chars().next() {
+            None => Some(String::new()),
+            Some(c) if c.is_whitespace() => Some(rest.trim().to_string()),
+            _ => None,
+        }
+    }
+
+    /// Parse `/connect <N>` from a DM body — returns the picker number
+    /// on match.  Used by the Flow B follow-up path.
+    fn parse_dm_pick_number(text: &str) -> Option<usize> {
+        let trimmed = text.trim();
+        let rest = trimmed.strip_prefix("/connect")?;
+        let after = rest.strip_prefix(|c: char| c.is_whitespace())?;
+        after.trim().parse().ok()
+    }
+
+    async fn send_message(
+        client: &Arc<dyn MatrixApiClient>,
+        install: &ChatOrgInstall,
+        room_id: &str,
+        body: &str,
+    ) -> anyhow::Result<()> {
+        let org = install_to_org(install);
+        client
+            .send_message(&org, room_id, body, None)
+            .await
+            .map_err(|e| anyhow::anyhow!("send_message: {e}"))?;
+        Ok(())
+    }
+
+    /// Find (or create) a DM room with `user_mxid`.  We always create
+    /// a fresh DM via `/createRoom` — Matrix lets each user-pair have
+    /// multiple rooms and the production dispatcher relies on the
+    /// invitation being explicit so the user opts in.
+    async fn open_dm_room(
+        _client: &Arc<dyn MatrixApiClient>,
+        install: &ChatOrgInstall,
+        user_mxid: &str,
+    ) -> anyhow::Result<String> {
+        // The Matrix Client-Server API exposes `/createRoom` with a
+        // `is_direct=true` + `invite=[user]` to provision a DM room.
+        // Our `MatrixApiClient` trait doesn't carry a generic
+        // `createRoom` yet, so we use the lower-level surface via the
+        // direct HTTP call below.  Use `join_room` to enter the room
+        // afterwards — no-op for the creator.
+        let org = install_to_org(install);
+        let base_url = org
+            .extra
+            .get("platform_base_url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("install missing platform_base_url"))?
+            .trim_end_matches('/')
+            .to_string();
+        let token = org
+            .extra
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("install missing access_token"))?
+            .to_string();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| anyhow::anyhow!("build http client: {e}"))?;
+        let body = serde_json::json!({
+            "preset": "trusted_private_chat",
+            "is_direct": true,
+            "invite": [user_mxid],
+        });
+        let resp = http
+            .post(format!("{base_url}/_matrix/client/v3/createRoom"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("createRoom request: {e}"))?;
+        let status = resp.status();
+        let value: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("createRoom json: {e}"))?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "createRoom failed ({status}): {value}"
+            ));
+        }
+        let room_id = value
+            .get("room_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("createRoom missing room_id: {value}"))?
+            .to_string();
+        Ok(room_id)
+    }
+
+    async fn handle_user_bind(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedMatrixEvent,
+        client: Arc<dyn MatrixApiClient>,
+        token: &str,
+    ) -> anyhow::Result<()> {
+        match self.start_token_signer.consume(
+            token,
+            CHAT_USER_BIND_SCOPE,
+            self.start_token_seen.as_ref(),
+        ) {
+            Ok(claims) => {
+                // The full mxid IS the platform_user_id.  This is what
+                // makes cross-homeserver users first-class: alice on
+                // matrix.org and alice on other.example.com are
+                // different keys (`@alice:matrix.org` vs.
+                // `@alice:other.example.com`).
+                let key = event.sender.clone();
+                self.chat_bindings
+                    .upsert(
+                        MATRIX_CHANNEL_TYPE,
+                        &key,
+                        &event.sender,
+                        &claims.tenant_id,
+                        &claims.ah_user_id,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("chat_bindings.upsert: {e}"))?;
+                let msg = format!("{MATRIX_BIND_SUCCESS_PREFIX} `{key}`.)");
+                Self::send_message(&client, &install, &event.room_id, &msg).await?;
+                Ok(())
+            }
+            Err(StartTokenError::Replayed) => {
+                tracing::warn!(
+                    install_id = install.id,
+                    sender = %event.sender,
+                    "matrix_inbound: /bind token replayed — dropping silently"
+                );
+                Ok(())
+            }
+            Err(err) => {
+                tracing::warn!(
+                    install_id = install.id,
+                    sender = %event.sender,
+                    error = %err,
+                    "matrix_inbound: /bind token invalid"
+                );
+                Self::send_message(
+                    &client,
+                    &install,
+                    &event.room_id,
+                    "Your bind token was invalid or expired. Mint a fresh token in the AH WebUI.",
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn handle_room_connect_token(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedMatrixEvent,
+        client: Arc<dyn MatrixApiClient>,
+        token: &str,
+    ) -> anyhow::Result<()> {
+        let claims = match self.start_token_signer.consume(
+            token,
+            CHAT_PROJECT_BIND_SCOPE,
+            self.start_token_seen.as_ref(),
+        ) {
+            Ok(c) => c,
+            Err(StartTokenError::Replayed) => {
+                Self::send_message(
+                    &client,
+                    &install,
+                    &event.room_id,
+                    "This /connect token has already been used. Mint a fresh one in the AH WebUI.",
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    install_id = install.id,
+                    error = %err,
+                    "matrix_inbound: /connect token invalid"
+                );
+                Self::send_message(
+                    &client,
+                    &install,
+                    &event.room_id,
+                    "This /connect token is invalid or expired. Mint a fresh one in the AH WebUI.",
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let Some(workspace_id) = claims.workspace_id.clone() else {
+            tracing::warn!(
+                install_id = install.id,
+                "matrix_inbound: /connect token missing workspace_id claim"
+            );
+            return Ok(());
+        };
+
+        // The room_id IS the platform_chat_id; no composition required
+        // (Matrix room ids are globally unique across the federation).
+        self.chat_room_bindings
+            .upsert(
+                MATRIX_CHANNEL_TYPE,
+                &event.room_id,
+                &claims.tenant_id,
+                &workspace_id,
+                &claims.ah_user_id,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("chat_room_bindings.upsert: {e}"))?;
+
+        let reply = format!("{MATRIX_CONNECT_SUCCESS_PREFIX} `{workspace_id}`.");
+        Self::send_message(&client, &install, &event.room_id, &reply).await?;
+        Ok(())
+    }
+
+    async fn handle_bare_connect(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedMatrixEvent,
+        client: Arc<dyn MatrixApiClient>,
+    ) -> anyhow::Result<()> {
+        let key = event.sender.clone();
+        let binding = self
+            .chat_bindings
+            .get_active(MATRIX_CHANNEL_TYPE, &key)
+            .await
+            .map_err(|e| anyhow::anyhow!("chat_bindings.get_active: {e}"))?
+            .filter(|b| b.is_active());
+        let Some(binding) = binding else {
+            // Unbound user — drop silently in-room (sender allowlist).
+            tracing::info!(
+                install_id = install.id,
+                sender = %event.sender,
+                "matrix_inbound: bare /connect from unbound sender; dropping"
+            );
+            return Ok(());
+        };
+
+        let lookup: Arc<dyn WorkspaceListLookup> = self
+            .workspace_list
+            .clone()
+            .unwrap_or_else(|| Arc::new(EmptyWorkspaceList) as Arc<dyn WorkspaceListLookup>);
+        let choices = lookup
+            .list_workspaces(&binding.ah_user_id, MATRIX_CHANNEL_TYPE, &key)
+            .await
+            .map_err(|e| anyhow::anyhow!("workspace_list.list_workspaces: {e}"))?;
+
+        // Open (or reuse) a DM room with the requesting user.  We open
+        // a fresh DM each call — Matrix lets each user-DM pair have
+        // multiple rooms, and the test doesn't depend on reuse.
+        let dm_room_id = Self::open_dm_room(&client, &install, &event.sender).await?;
+
+        if choices.is_empty() {
+            Self::send_message(
+                &client,
+                &install,
+                &dm_room_id,
+                "No workspaces available to bind this room to. Ask a workspace admin to mint a project-bind token in the AH WebUI.",
+            )
+            .await?;
+            return Ok(());
+        }
+
+        // Stash the picker keyed by (label, room_id, mxid).  The
+        // platform_chat_id we record IS the room the user invoked the
+        // bare /connect in — when the user follows up with `/connect
+        // <N>` in the DM we recover it.
+        self.picker_state.insert(
+            MATRIX_PICKER_LABEL,
+            &event.room_id,
+            &key,
+            &binding.ah_user_id,
+            &binding.tenant_id,
+            choices.clone(),
+        );
+
+        let mut text = String::from("Pick a workspace to bind this room to:\n");
+        for (i, ch) in choices.iter().enumerate() {
+            text.push_str(&format!("{}. {}\n", i + 1, ch.display_name));
+        }
+        text.push_str("DM me back with: /connect <N>");
+        Self::send_message(&client, &install, &dm_room_id, &text).await?;
+        Ok(())
+    }
+
+    async fn handle_dm_pick(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedMatrixEvent,
+        client: Arc<dyn MatrixApiClient>,
+        n: usize,
+    ) -> anyhow::Result<()> {
+        let key = event.sender.clone();
+        let Some(consumed) = self.picker_state.consume_for_user(MATRIX_PICKER_LABEL, &key, n)
+        else {
+            Self::send_message(
+                &client,
+                &install,
+                &event.room_id,
+                "No pending workspace picker for you, or the number is out of range. Open a picker first: in your room, say `<bot> /connect`.",
+            )
+            .await?;
+            return Ok(());
+        };
+
+        let platform_chat_id = consumed.room_key.clone();
+        self.chat_room_bindings
+            .upsert(
+                MATRIX_CHANNEL_TYPE,
+                &platform_chat_id,
+                &consumed.pick.tenant_id,
+                &consumed.pick.choice.workspace_id,
+                &consumed.pick.ah_user_id,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("chat_room_bindings.upsert: {e}"))?;
+
+        let reply = format!(
+            "{MATRIX_CONNECT_SUCCESS_PREFIX} `{}`.",
+            consumed.pick.choice.workspace_id
+        );
+        Self::send_message(&client, &install, &event.room_id, &reply).await?;
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl MatrixInboundDispatcher for ProductionMatrixDispatcher {
+    async fn dispatch(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedMatrixEvent,
+        client: Arc<dyn MatrixApiClient>,
+    ) -> anyhow::Result<()> {
+        let bot_mxid = install
+            .metadata_json()
+            .get("bot_mxid")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        // Self-echo guard.  The worker already filters by sender ==
+        // bot_mxid, but a separate-test path could feed events through
+        // the dispatcher directly — be defensive.
+        if !bot_mxid.is_empty() && event.sender == bot_mxid {
+            return Ok(());
+        }
+
+        if event.is_dm {
+            // DM room: implicitly addressed, no mention required.
+            let body_trim = event.body.trim().to_string();
+            if let Some(token) = Self::parse_bind_command(&body_trim) {
+                let token = token.to_string();
+                return self
+                    .handle_user_bind(install, event, client, &token)
+                    .await;
+            }
+            if let Some(n) = Self::parse_dm_pick_number(&body_trim) {
+                return self.handle_dm_pick(install, event, client, n).await;
+            }
+
+            // Non-command DM.  Sender allowlist.
+            let key = event.sender.clone();
+            let binding = self
+                .chat_bindings
+                .get_active(MATRIX_CHANNEL_TYPE, &key)
+                .await
+                .map_err(|e| anyhow::anyhow!("chat_bindings.get_active: {e}"))?;
+            let bound = binding.as_ref().map(|b| b.is_active()).unwrap_or(false);
+            if !bound {
+                Self::send_message(&client, &install, &event.room_id, MATRIX_BIND_HINT).await?;
+                return Ok(());
+            }
+            return self.inner.dispatch(install, event, client).await;
+        }
+
+        // Multi-user room.  The worker already verified the body
+        // mentions the bot.  Strip the mention to get the command body.
+        let cmd_body = Self::strip_bot_mention(&event.body, &bot_mxid).to_string();
+        if let Some(token) = Self::parse_connect_command(&cmd_body) {
+            if token.is_empty() {
+                return self.handle_bare_connect(install, event, client).await;
+            }
+            return self
+                .handle_room_connect_token(install, event, client, &token)
+                .await;
+        }
+
+        // Any other room mention: sender allowlist.
+        let key = event.sender.clone();
+        let binding = self
+            .chat_bindings
+            .get_active(MATRIX_CHANNEL_TYPE, &key)
+            .await
+            .map_err(|e| anyhow::anyhow!("chat_bindings.get_active: {e}"))?;
+        let bound = binding.as_ref().map(|b| b.is_active()).unwrap_or(false);
+        if !bound {
+            tracing::info!(
+                install_id = install.id,
+                sender = %event.sender,
+                "matrix_inbound: room mention from unbound sender; dropping"
+            );
+            return Ok(());
+        }
+        // Bound sender — forward to inner with a body that has the
+        // mention stripped, so the agent sees the clean prompt.
+        let forwarded = ParsedMatrixEvent {
+            body: cmd_body,
+            ..event
+        };
+        self.inner.dispatch(install, forwarded, client).await
     }
 }

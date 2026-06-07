@@ -1090,6 +1090,21 @@ impl Server {
                 "/chat/irc/install/:id",
                 delete(handlers::irc_oauth::revoke),
             )
+            // Matrix-Channel M2: per-homeserver install.  Admin POSTs
+            // the homeserver URL + bot localpart + password; AH calls
+            // `/login` to obtain the access token, envelope-encrypts
+            // it under the tenant's DEK, and persists the
+            // `chat_org_installs` row.  Revoke calls `/logout` to
+            // invalidate the access token + signals any running
+            // /sync worker to stop.
+            .route(
+                "/chat/matrix/install",
+                post(handlers::matrix_oauth::install),
+            )
+            .route(
+                "/chat/matrix/install/:id",
+                delete(handlers::matrix_oauth::revoke),
+            )
             // Zulip-Channel M2: per-realm install.  Admin POSTs the
             // realm base URL + bot email + bot API key; the handler
             // validates by calling the realm's `GET /api/v1/users/me`
