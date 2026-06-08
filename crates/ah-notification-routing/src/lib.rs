@@ -3,7 +3,7 @@
 
 //! Notification Routing subsystem for Agent Harbor.
 //!
-//! Through Milestone A.3 of `Notification-Routing.milestones.org`:
+//! Through Milestone A.4 of `Notification-Routing.milestones.org`:
 //! the data model, sqlx-backed persistence for `notification_routes`,
 //! `notifications`, and `notification_deliveries`, the migration that
 //! creates the three tables, the CRUD REST handlers behind
@@ -11,12 +11,12 @@
 //! the [`WebUiInboxSink`] implementation, the
 //! [`BasicNotificationRouter`] backed by the full
 //! DelegatedAgent → User → Tenant → BuiltInDefault [`RouteResolver`], the
-//! shipped [`builtin::builtin_routes`] defaults, and the
+//! shipped [`builtin::builtin_routes`] defaults, the
 //! publish / list / acknowledge REST handlers behind
-//! `/api/v1/notifications`.
+//! `/api/v1/notifications`, and the [`ChatSessionSink`] (A.4) backed by
+//! the pluggable [`ChatSessionDispatch`] trait.
 //!
 //! Out of scope (later milestones):
-//!   * Chat-session sink (A.4).
 //!   * Email sink (A.5).
 //!   * Response state machine + retraction + `publish_and_await` (A.6).
 //!   * Webhook + SMS sinks (A.7).
@@ -54,7 +54,11 @@ pub use router::{
     BasicNotificationRouter, NotificationRouter, ResolvedNotification, RouterError, publish_with,
 };
 pub use sink::{Sink, SinkError, SinkRegistry};
-pub use sinks::{WEBUI_INBOX_SINK_ID, WebUiInboxSink};
+pub use sinks::{
+    ActiveSession, CHAT_SESSION_SINK_ID, ChatSessionDispatch, ChatSessionSink, DispatchError,
+    InjectedMessage, MessageRef, ProductionChatSessionDispatch, TestChatSessionDispatch,
+    WEBUI_INBOX_SINK_ID, WebUiInboxSink,
+};
 pub use store::{
     DEFAULT_LIST_LIMIT, ListNotificationsFilters, ListRoutesFilter, NotificationStore, StoreError,
 };

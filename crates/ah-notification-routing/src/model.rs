@@ -595,6 +595,10 @@ pub enum SinkKind {
     /// would emit `web_ui_inbox`, but the spec calls it `webui_inbox`.
     #[serde(rename = "webui_inbox")]
     WebUiInbox,
+    /// A.4: delivers into the recipient's active manager-agent chat
+    /// session as an injected inbound message.  See
+    /// [`crate::sinks::ChatSessionSink`].
+    ChatSession,
     Webhook,
     Mqtt,
     /// Generic mobile push (APNs/FCM).
@@ -613,6 +617,7 @@ impl SinkKind {
         match self {
             Self::CommunicationChannel(id) => format!("communication_channel:{id}"),
             Self::WebUiInbox => "webui_inbox".to_string(),
+            Self::ChatSession => "chat_session".to_string(),
             Self::Webhook => "webhook".to_string(),
             Self::Mqtt => "mqtt".to_string(),
             Self::Push => "push".to_string(),
@@ -627,6 +632,9 @@ impl SinkKind {
     pub fn from_db_string(s: &str) -> Option<Self> {
         if s == "webui_inbox" {
             return Some(Self::WebUiInbox);
+        }
+        if s == "chat_session" {
+            return Some(Self::ChatSession);
         }
         if s == "webhook" {
             return Some(Self::Webhook);
@@ -907,6 +915,7 @@ mod tests {
     fn sink_kind_db_string_round_trip() {
         let kinds = vec![
             SinkKind::WebUiInbox,
+            SinkKind::ChatSession,
             SinkKind::Webhook,
             SinkKind::Mqtt,
             SinkKind::Push,

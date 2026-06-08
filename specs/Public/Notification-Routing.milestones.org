@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin Phase A.4 — chat_session sink (ChatSessionSink: locates the user's active manager-agent chat session and injects an inbound message with structured metadata; falls back to webui_inbox when no active session).
+  :next_steps: Begin Phase A.5 — email sink (EmailSink: routes notifications through an existing Email-Channel install as outbound emails; threading via correlation_id reuses the same Message-ID/References thread; Mailpit fixture for integration testing).
   :last_updated: 2026-06-08
-  :current_milestone: A.3
+  :current_milestone: A.4
   :executive_summary: Implementation plan for [[file:Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
   :related_specs: [[file:Notification-Routing.md][Notification-Routing.md]], [[file:Communication-Channels.md][Communication-Channels.md]], [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
@@ -231,7 +231,8 @@
 
 ** A.4: chat_session sink (manager-agent chat injection)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on: A.3
    :END:
 
@@ -241,33 +242,58 @@
    most-used sink for draft approvals and human-attention requests.
 
 *** Deliverables
-    - [ ] =src/sinks/chat_session.rs= — ChatSessionSink: finds the
-      user's active manager-agent chat session, injects an inbound
-      message with structured metadata (kind, payload, response
-      affordances)
-    - [ ] Format-aware rendering: TaskCompletion/ProgressUpdate as
-      plain markdown; DraftApproval with structured preview;
-      AutomationTwoFactor with the response affordance hint
-    - [ ] When user has no active session, fall back to next sink
-      in the route chain (or webui_inbox as final fallback)
-    - [ ] Integration test using an in-process manager-agent harness
-      to observe the injected message
+    - [X] =src/sinks/chat_session.rs= — ChatSessionSink: locates the
+      user's active manager-agent chat session via the new
+      [`ChatSessionDispatch`] trait, then injects a structured
+      [`InjectedMessage`] with rendered markdown body, response
+      affordance hint, and stable [`MessageRef`] for later retraction.
+    - [X] =src/sinks/chat_session_dispatch.rs= — pluggable
+      [`ChatSessionDispatch`] trait + [`ProductionChatSessionDispatch`]
+      stub that always reports "no active session" until the
+      rest-server grows an `ActiveManagerSessionResolver` abstraction.
+      See the honesty note on `ProductionChatSessionDispatch` —
+      production wiring lands in a follow-up.
+    - [X] =src/sinks/chat_session_test_dispatch.rs= —
+      [`TestChatSessionDispatch`] test double recording every inject /
+      retract call for integration test assertions.
+    - [X] Format-aware rendering: TaskCompletion / ProgressUpdate /
+      General → plain markdown; DraftApproval → fenced code block for
+      the draft body + target reference + approve/reject/edit hint;
+      AutomationTwoFactor / Captcha / LoginExpired → title + body +
+      visual_handoff_url as a markdown link + kind-specific hint.
+    - [X] When user has no active session, sink returns
+      [`SinkError::Unavailable`] so the router moves to the next sink
+      in the chain (or the last-resort webui_inbox fallback).
+    - [X] New [`SinkKind::ChatSession`] variant + DB-string round-trip
+      coverage in `SinkKind::as_db_string` / `from_db_string`.
+    - [X] Wired into `ah-rest-server::dependencies::DefaultServerDependencies`
+      so routes referencing the kind parse correctly even before the
+      production dispatch resolver lands.
+    - [X] Integration test crate
+      `crates/ah-rest-server/tests/notification_chat_session_sink.rs`
+      using the `TestChatSessionDispatch` test double.
 
 *** Verification
     - test_name: chat_session_sink_injects_message
       description: Publish a notification routed to chat_session; the user's active manager-agent session receives an inbound message containing the notification payload.
-      status: pending
+      status: passing
 
     - test_name: chat_session_sink_fallback_when_no_active_session
       description: User has no active session; chat_session sink returns NotAvailable; router falls through to next sink in chain; delivery state reflects this.
-      status: pending
+      status: passing
 
     - test_name: chat_session_sink_renders_draft_approval
       description: A DraftApproval notification injected via chat_session includes the draft body, target context, and a hint to respond with approve/reject/edit.
-      status: pending
+      status: passing
 
 *** Key Source Files
     - crates/ah-notification-routing/src/sinks/chat_session.rs (new)
+    - crates/ah-notification-routing/src/sinks/chat_session_dispatch.rs (new)
+    - crates/ah-notification-routing/src/sinks/chat_session_test_dispatch.rs (new)
+    - crates/ah-notification-routing/src/sinks/mod.rs (extended)
+    - crates/ah-notification-routing/src/lib.rs (extended re-exports)
+    - crates/ah-notification-routing/src/model.rs (added SinkKind::ChatSession)
+    - crates/ah-rest-server/src/dependencies.rs (registers ChatSessionSink at boot)
     - crates/ah-rest-server/tests/notification_chat_session_sink.rs (new)
 
 ** A.5: email sink (reuses email-channel adapter)

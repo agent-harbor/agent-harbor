@@ -215,11 +215,31 @@ impl DefaultServerDependencies {
         // that ships at A.2).  When the store is None, leave the
         // registry empty — tests may still inject mock sinks via
         // `AppState::notification_sinks.register(...)` after `into_state`.
+        //
+        // A.4 also registers the ChatSessionSink against a stub
+        // `ProductionChatSessionDispatch` so routes referencing
+        // `SinkKind::ChatSession` parse correctly even before the
+        // rest-server grows an "active manager-agent session for user"
+        // resolver.  Until that resolver lands the sink reports every
+        // delivery as `Unavailable`, and the router falls through to
+        // the next sink in the chain (typically `WebUiInbox`).  See
+        // `ah_notification_routing::ProductionChatSessionDispatch` for
+        // the honesty note.
         let notification_sinks = ah_notification_routing::SinkRegistry::new();
         if let Some(store) = &notification_routes {
             let sink =
                 std::sync::Arc::new(ah_notification_routing::WebUiInboxSink::new(store.clone()));
             notification_sinks.register(sink as std::sync::Arc<dyn ah_notification_routing::Sink>);
+            // A.4: register the chat_session sink against the stub
+            // production dispatch.  Tests that exercise the sink
+            // overwrite this registration with a `ChatSessionSink`
+            // backed by a `TestChatSessionDispatch`.
+            let dispatch: std::sync::Arc<dyn ah_notification_routing::ChatSessionDispatch> =
+                std::sync::Arc::new(ah_notification_routing::ProductionChatSessionDispatch::new());
+            let chat_sink =
+                std::sync::Arc::new(ah_notification_routing::ChatSessionSink::new(dispatch));
+            notification_sinks
+                .register(chat_sink as std::sync::Arc<dyn ah_notification_routing::Sink>);
         }
 
         // Notification-Routing A.3: build the route resolver alongside
