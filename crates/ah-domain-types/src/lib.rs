@@ -17,6 +17,7 @@ pub mod desktop_artifacts;
 pub mod desktop_protocol;
 pub mod desktop_requests;
 pub mod desktop_session;
+pub mod executor_features;
 pub mod experimental_features;
 pub mod fs_snapshots;
 pub mod mcp;
@@ -33,6 +34,10 @@ pub mod workspace;
 pub use agent::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentChoice, AgentMetadata,
     AgentSoftware, AgentSoftwareBuild, AgentSoftwareParseError, ModelInfo,
+};
+pub use executor_features::{
+    AttributeConstraint, FeatureDescriptor, FeatureHealth, FeatureName, FeatureNameError,
+    FeatureScope, FeatureSetHash, RequiredFeature, feature_set_hash,
 };
 pub use experimental_features::ExperimentalFeature;
 pub use fs_snapshots::{SnapshotProviderKind, WorkingCopyMode, WorkspacePrepareOutput};

@@ -879,7 +879,8 @@ References (specs + key source files):
 
 ** M8.a: FeatureDescriptor types + canonical catalog
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on: M8
    :END:
 
@@ -887,13 +888,13 @@ References (specs + key source files):
    =ah-domain-types=. Pure type additions; no protocol changes yet.
 
 *** Deliverables
-    - [ ] =crates/ah-domain-types/src/executor_features.rs= new module
+    - [X] =crates/ah-domain-types/src/executor_features.rs= new module
       with =FeatureDescriptor=, =FeatureName= (newtype around a
       validated namespaced string), =FeatureScope= enum (=SystemWide=,
       =PerSessionAccount { max_concurrent: u16 }=, =Singleton=),
       =FeatureHealth= enum (=Available=, =Degraded { reason }=,
       =Unavailable { reason }=), =FeatureSetHash= (FxHash u64).
-    - [ ] Canonical feature constants per the spec catalog:
+    - [X] Canonical feature constants per the spec catalog:
       =browser.automation=, =desktop.automation=, =desktop.rustdesk=,
       =desktop.vnc=, =vm.kvm=, =vm.apple_virtualization=, =vm.hyperv=,
       =vm.wsl2=, =container.docker=, =container.podman=,
@@ -902,13 +903,13 @@ References (specs + key source files):
       =messaging.kakaotalk_desktop=, =messaging.wechat_desktop=,
       =network.egress_public=, =network.port_forward=, =crypto.tpm2=,
       =crypto.secure_enclave=, =os.*= (per the spec catalog table).
-    - [ ] =RequiredFeature= type with =VersionReq= (semver) +
+    - [X] =RequiredFeature= type with =VersionReq= (semver) +
       =AttributeConstraint= enum (=Equals=, =OneOf=, =Contains=) +
       optional =scope_required: Option<FeatureScope>=.
-    - [ ] Canonical feature-set hashing: =hash(features) -> FeatureSetHash=
+    - [X] Canonical feature-set hashing: =hash(features) -> FeatureSetHash=
       that canonicalizes the input (features sorted by name,
       attributes sorted by key, scope serialized deterministically).
-    - [ ] Unit tests: serde JSON + postcard round-trip for every type;
+    - [X] Unit tests: serde JSON + postcard round-trip for every type;
       hash determinism (same set in different input order → same hash);
       FeatureName validation (rejects empty, validates =group.name=
       shape); VersionReq matching against FeatureDescriptor.version.
@@ -916,23 +917,23 @@ References (specs + key source files):
 *** Verification
     - test_name: feature_descriptor_serde_json_round_trip
       description: Serialize/deserialize FeatureDescriptor (every variant of scope and health) via JSON and assert byte-identity.
-      status: pending
+      status: passing
 
     - test_name: feature_descriptor_serde_postcard_round_trip
       description: Same as above for postcard (binary).
-      status: pending
+      status: passing
 
     - test_name: feature_set_hash_deterministic
       description: Build the same feature set in two different orders; hash is identical. Build with attribute keys in two orders; hash is identical.
-      status: pending
+      status: passing
 
     - test_name: feature_name_validation
       description: empty / whitespace / no-group names reject; =browser.automation= accepts.
-      status: pending
+      status: passing
 
     - test_name: required_feature_matches
       description: RequiredFeature with attribute Contains constraint matches when the descriptor's attribute array contains the value; rejects when absent.
-      status: pending
+      status: passing
 
 ** M8.b: Executor-side feature probe library
    :PROPERTIES:

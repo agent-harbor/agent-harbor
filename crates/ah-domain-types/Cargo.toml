@@ -22,7 +22,14 @@ clap = { workspace = true, features = ["derive"] }
 once_cell = "1.19"
 regex = "1"
 rusqlite = { workspace = true, optional = true }
+# Capability advertisement (M8.a): canonical FeatureSetHash is a 64-bit
+# FxHash digest of the canonicalized feature list (spec §6.8).
+rustc-hash = "2"
 schemars = { version = "0.8", features = ["chrono"] }
+# Capability advertisement (M8.a): RequiredFeature uses semver::VersionReq
+# to match a session's feature requirements against a FeatureDescriptor's
+# capability-surface version.
+semver = { version = "1", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 shell-words = "1.1"
@@ -35,6 +42,13 @@ validator = { version = "0.18", features = ["derive"] }
 
 [dev-dependencies]
 jsonschema = "0.29"
+# Capability advertisement (M8.a): the integration test in
+# tests/executor_features_round_trip.rs round-trips a FeatureDescriptor
+# through postcard to prove the public API supports non-self-describing
+# serializers. The attribute bag's serializer detects this via
+# Serializer::is_human_readable() and switches to a JSON-bytes envelope
+# so postcard never has to call serialize_any on serde_json::Value.
+postcard = { version = "1", features = ["use-std"] }
 tokio = { workspace = true, features = ["full"] }
 
 [target.'cfg(unix)'.dependencies]

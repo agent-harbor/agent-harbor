@@ -1,0 +1,855 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Executor capability advertisement (Milestone M8.a).
+//!
+//! These types implement the [Executor Enrollment §6.8 Capability
+//! Advertisement] data model. The scheduler matches sessions against
+//! capability requirements ("does this executor advertise
+//! `browser.automation@>=1.0`?") in addition to the raw resource
+//! capacity check.
+//!
+//! This module is pure data: no protocol, no DB, no probes. Later
+//! milestones (M8.b–M8.g) build on these types to add the probe
+//! library, the manifest reader, the `Hello`/`Heartbeat` extensions,
+//! the placement matcher, and the REST surface.
+//!
+//! [Executor Enrollment §6.8 Capability Advertisement]: ../../../../specs/Public/Executor-Enrollment.md
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::str::FromStr;
+
+use rustc_hash::FxHasher;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+// ---------------------------------------------------------------------
+// FeatureName
+// ---------------------------------------------------------------------
+
+/// Errors that can arise validating a [`FeatureName`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeatureNameError {
+    /// The name was empty.
+    Empty,
+    /// The name contained characters other than `[A-Za-z0-9_]` (per
+    /// segment) or the segment separator `.`.
+    InvalidChars,
+    /// The name had no `.` separator (canonical names always live
+    /// inside a group: `<group>.<name>`).
+    MissingGroup,
+}
+
+impl fmt::Display for FeatureNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FeatureNameError::Empty => write!(f, "feature name is empty"),
+            FeatureNameError::InvalidChars => write!(
+                f,
+                "feature name contains characters outside [A-Za-z0-9_] (group/name segments) or `.`"
+            ),
+            FeatureNameError::MissingGroup => {
+                write!(f, "feature name is missing the `<group>.<name>` separator")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FeatureNameError {}
+
+/// Canonical, namespaced feature name in `<group>.<name>` form.
+///
+/// Examples: `browser.automation`, `vm.kvm`, `messaging.imessage`.
+///
+/// Each segment matches `[A-Za-z0-9_]+`; the two segments are joined
+/// by a single `.`. There is exactly one `.` (no nested groups in v1).
+///
+/// The version of the capability surface is carried separately on
+/// [`FeatureDescriptor::version`] — it is never part of the name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FeatureName(String);
+
+impl FeatureName {
+    /// Validates and constructs a new [`FeatureName`].
+    pub fn new(s: impl Into<String>) -> Result<Self, FeatureNameError> {
+        let value = s.into();
+        if value.is_empty() {
+            return Err(FeatureNameError::Empty);
+        }
+        let dot_count = value.bytes().filter(|b| *b == b'.').count();
+        if dot_count == 0 {
+            return Err(FeatureNameError::MissingGroup);
+        }
+        if dot_count > 1 {
+            return Err(FeatureNameError::InvalidChars);
+        }
+        // Both segments must be non-empty and match [A-Za-z0-9_]+.
+        let mut parts = value.split('.');
+        let group = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("");
+        if group.is_empty() || name.is_empty() {
+            return Err(FeatureNameError::InvalidChars);
+        }
+        if !is_valid_segment(group) || !is_valid_segment(name) {
+            return Err(FeatureNameError::InvalidChars);
+        }
+        Ok(FeatureName(value))
+    }
+
+    /// Returns the full canonical string, including the group prefix.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the group segment (everything before the `.`).
+    pub fn group(&self) -> &str {
+        self.0
+            .split('.')
+            .next()
+            .expect("FeatureName invariants checked at construction")
+    }
+
+    /// Returns the name segment (everything after the `.`).
+    pub fn name(&self) -> &str {
+        let mut parts = self.0.split('.');
+        let _ = parts.next();
+        parts.next().expect("FeatureName invariants checked at construction")
+    }
+}
+
+fn is_valid_segment(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+impl fmt::Display for FeatureName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for FeatureName {
+    type Err = FeatureNameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        FeatureName::new(s)
+    }
+}
+
+impl Serialize for FeatureName {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for FeatureName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        FeatureName::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+// ---------------------------------------------------------------------
+// FeatureScope
+// ---------------------------------------------------------------------
+
+/// Where on this executor a feature can be used.
+///
+/// See [Executor Enrollment §6.8 FeatureScope](../../../../specs/Public/Executor-Enrollment.md).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureScope {
+    /// Usable by any session running on this executor concurrently.
+    SystemWide,
+    /// Capped to `max_concurrent` concurrent sessions (e.g. pre-provisioned
+    /// login accounts; one Wayland compositor per nested session).
+    PerSessionAccount {
+        /// Maximum number of concurrent sessions that may use this feature.
+        max_concurrent: u16,
+    },
+    /// Single-instance lock (e.g. the host's only X server; the only
+    /// phone-tethered iMessage account).
+    Singleton,
+}
+
+// ---------------------------------------------------------------------
+// FeatureHealth
+// ---------------------------------------------------------------------
+
+/// Current operational health of a feature on its executor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureHealth {
+    /// Feature is functioning.
+    Available,
+    /// Feature is partially functioning; `reason` describes the
+    /// degradation (e.g. "browser engine missing headless mode").
+    Degraded {
+        /// Human-readable description of the degradation.
+        reason: String,
+    },
+    /// Feature is not currently usable; `reason` describes why.
+    Unavailable {
+        /// Human-readable description of why the feature is unusable.
+        reason: String,
+    },
+}
+
+// ---------------------------------------------------------------------
+// FeatureDescriptor
+// ---------------------------------------------------------------------
+
+/// A single capability advertised by an executor.
+///
+/// `attributes` is a JSON-shaped attribute bag whose schema depends on
+/// the canonical feature (e.g. `browser.automation` carries
+/// `engines: ["chromium"]`, `headed: true`, …). The map is sorted by
+/// key on serialization so that the [`feature_set_hash`] is stable
+/// regardless of insertion order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureDescriptor {
+    /// Namespaced canonical (or executor-specific) name.
+    pub name: FeatureName,
+    /// Semver of the capability surface; bumped on breaking attribute
+    /// schema changes. Distinct from the `ah-agent` build version.
+    pub version: String,
+    /// Attribute bag with kind-specific facts.
+    ///
+    /// For non-self-describing serializers (postcard/bincode/etc.)
+    /// the bag is encoded as a `Vec<u8>` JSON blob to avoid
+    /// `serialize_any` on the underlying `serde_json::Value`s.
+    #[serde(with = "attribute_bag_serde")]
+    pub attributes: BTreeMap<String, serde_json::Value>,
+    /// Scope of usability across concurrent sessions.
+    pub scope: FeatureScope,
+    /// Current health.
+    pub health: FeatureHealth,
+}
+
+mod attribute_bag_serde {
+    use std::collections::BTreeMap;
+
+    use serde::de::DeserializeOwned;
+    use serde::ser::{SerializeMap, Serializer};
+    use serde::{Deserialize, Deserializer};
+
+    /// Encodes the attribute bag map. For self-describing formats
+    /// (JSON, YAML) the map is serialized as-is; for binary formats
+    /// (postcard, bincode) the entire map is first JSON-encoded into a
+    /// `Vec<u8>` so the binary format never has to call
+    /// `serialize_any` on the nested `serde_json::Value`.
+    pub fn serialize<S: Serializer>(
+        bag: &BTreeMap<String, serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            let mut map = serializer.serialize_map(Some(bag.len()))?;
+            for (k, v) in bag {
+                map.serialize_entry(k, v)?;
+            }
+            map.end()
+        } else {
+            // Determine the canonical JSON bytes deterministically:
+            // BTreeMap iterates in sorted key order, and
+            // serde_json::Value::to_string already sorts inside-map
+            // keys by insertion order (we never insert; we encode
+            // the typed Value tree). The encoding is the canonical
+            // representation we use for the hash too.
+            let bytes = serde_json::to_vec(bag).map_err(serde::ser::Error::custom)?;
+            serializer.serialize_bytes(&bytes)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, serde_json::Value>, D::Error> {
+        if deserializer.is_human_readable() {
+            BTreeMap::<String, serde_json::Value>::deserialize(deserializer)
+        } else {
+            let bytes = <Vec<u8>>::deserialize(deserializer)?;
+            decode_json_bag(&bytes).map_err(serde::de::Error::custom)
+        }
+    }
+
+    fn decode_json_bag<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+        serde_json::from_slice(bytes)
+    }
+}
+
+// ---------------------------------------------------------------------
+// FeatureSetHash + hashing
+// ---------------------------------------------------------------------
+
+/// 64-bit FxHash digest of a canonicalized feature list, used as a
+/// cheap drift detector on heartbeat.
+///
+/// See [Executor Enrollment §6.8 Hello extension](../../../../specs/Public/Executor-Enrollment.md).
+pub type FeatureSetHash = u64;
+
+/// Computes a [`FeatureSetHash`] over `features`.
+///
+/// The hash is *order-independent*: features are sorted by
+/// [`FeatureName`], attribute keys are sorted, and the scope/health
+/// enums are serialized deterministically. The same set of features
+/// in any input order, with attribute keys in any insertion order,
+/// always produces the same hash.
+pub fn feature_set_hash(features: &[FeatureDescriptor]) -> FeatureSetHash {
+    let mut sorted: Vec<&FeatureDescriptor> = features.iter().collect();
+    sorted.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+
+    let mut hasher = FxHasher::default();
+    sorted.len().hash(&mut hasher);
+    for desc in sorted {
+        desc.name.as_str().hash(&mut hasher);
+        desc.version.hash(&mut hasher);
+
+        // Attributes: BTreeMap already iterates in sorted key order;
+        // we hash the JSON canonicalization of each (key, value) pair.
+        desc.attributes.len().hash(&mut hasher);
+        for (k, v) in &desc.attributes {
+            k.hash(&mut hasher);
+            let encoded = canonical_json_bytes(v);
+            encoded.hash(&mut hasher);
+        }
+
+        // Scope/health: serialize via serde_json with sorted maps for
+        // determinism. The enums above use snake_case tags, so the
+        // resulting JSON is deterministic.
+        let scope_bytes = canonical_json_bytes_of(&desc.scope);
+        scope_bytes.hash(&mut hasher);
+
+        let health_bytes = canonical_json_bytes_of(&desc.health);
+        health_bytes.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Serializes a value with serde_json. BTreeMap-derived maps in our
+/// types iterate in sorted order, so this is deterministic.
+fn canonical_json_bytes_of<T: Serialize>(value: &T) -> Vec<u8> {
+    serde_json::to_vec(value).expect("FeatureDescriptor subtypes are JSON-encodable")
+}
+
+/// Serializes a `serde_json::Value` deterministically. `Value::Object`
+/// uses a `serde_json::Map` which, with the default `preserve_order`
+/// disabled, sorts by key. We additionally normalize numbers by
+/// passing through serde_json directly (which already produces a
+/// canonical decimal form for finite numbers).
+fn canonical_json_bytes(value: &serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("serde_json::Value is always JSON-encodable")
+}
+
+// ---------------------------------------------------------------------
+// RequiredFeature + matching
+// ---------------------------------------------------------------------
+
+/// A constraint that a session places on candidate executors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequiredFeature {
+    /// Required feature name.
+    pub name: FeatureName,
+    /// Required semver range for [`FeatureDescriptor::version`].
+    pub version_req: semver::VersionReq,
+    /// Per-attribute constraints; all must be satisfied.
+    pub attribute_constraints: Vec<AttributeConstraint>,
+    /// Optional scope requirement; if `Some`, the candidate's scope
+    /// must match (with `PerSessionAccount` capacity respected by the
+    /// scheduler — not checked here).
+    pub scope_required: Option<FeatureScope>,
+}
+
+/// A single attribute constraint, applied to one key in the
+/// [`FeatureDescriptor::attributes`] bag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributeConstraint {
+    /// `attributes[key] == value`.
+    Equals {
+        /// Attribute key.
+        key: String,
+        /// Required exact value.
+        value: serde_json::Value,
+    },
+    /// `attributes[key]` is one of `values`.
+    OneOf {
+        /// Attribute key.
+        key: String,
+        /// Allowed values; satisfied if the descriptor's value matches any.
+        values: Vec<serde_json::Value>,
+    },
+    /// `attributes[key]` is an array that contains `value`.
+    Contains {
+        /// Attribute key (must be array-valued in the descriptor).
+        key: String,
+        /// Element value that the array must contain.
+        value: serde_json::Value,
+    },
+}
+
+impl AttributeConstraint {
+    fn matches(&self, attributes: &BTreeMap<String, serde_json::Value>) -> bool {
+        match self {
+            AttributeConstraint::Equals { key, value } => {
+                attributes.get(key).map(|v| v == value).unwrap_or(false)
+            }
+            AttributeConstraint::OneOf { key, values } => attributes
+                .get(key)
+                .map(|v| values.iter().any(|allowed| allowed == v))
+                .unwrap_or(false),
+            AttributeConstraint::Contains { key, value } => match attributes.get(key) {
+                Some(serde_json::Value::Array(items)) => items.iter().any(|item| item == value),
+                _ => false,
+            },
+        }
+    }
+}
+
+/// Returns `true` if `scope` is acceptable for `required`.
+///
+/// `Singleton` and `SystemWide` must match exactly; `PerSessionAccount`
+/// is acceptable if the candidate's `max_concurrent` is at least the
+/// requested one. The scheduler is responsible for tracking and
+/// rejecting overflow at placement time — this function only checks
+/// the static scope shape.
+fn scope_compatible(candidate: &FeatureScope, required: &FeatureScope) -> bool {
+    match (candidate, required) {
+        (FeatureScope::SystemWide, FeatureScope::SystemWide) => true,
+        (FeatureScope::Singleton, FeatureScope::Singleton) => true,
+        (
+            FeatureScope::PerSessionAccount {
+                max_concurrent: cand,
+            },
+            FeatureScope::PerSessionAccount {
+                max_concurrent: req,
+            },
+        ) => cand >= req,
+        _ => false,
+    }
+}
+
+impl RequiredFeature {
+    /// Returns `true` if `feature` satisfies every part of this requirement.
+    ///
+    /// The check is purely structural: name, version range, every
+    /// attribute constraint, and (if specified) scope shape. The
+    /// scheduler additionally checks `health == Available` and the
+    /// per-feature concurrency budget before committing a placement.
+    pub fn matches(&self, feature: &FeatureDescriptor) -> bool {
+        if feature.name != self.name {
+            return false;
+        }
+        let parsed_version = match semver::Version::parse(&feature.version) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if !self.version_req.matches(&parsed_version) {
+            return false;
+        }
+        for constraint in &self.attribute_constraints {
+            if !constraint.matches(&feature.attributes) {
+                return false;
+            }
+        }
+        if let Some(required_scope) = &self.scope_required {
+            if !scope_compatible(&feature.scope, required_scope) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------
+// Canonical feature catalog (v1)
+// ---------------------------------------------------------------------
+
+/// Canonical feature names defined by the Executor Enrollment §6.8
+/// catalog. These are the names every executor probe library uses by
+/// default; non-canonical names are accepted by the protocol but
+/// flagged as "non-canonical" in the WebUI.
+///
+/// Each constant is a `LazyLock<FeatureName>` initialized from a
+/// validated string. The [`all`] function exposes the full set for
+/// catalog enumeration.
+pub mod canonical {
+    use super::FeatureName;
+    use std::sync::LazyLock;
+
+    macro_rules! canonical_feature {
+        ($ident:ident, $literal:expr) => {
+            #[doc = concat!("Canonical name `", $literal, "`.")]
+            pub static $ident: LazyLock<FeatureName> = LazyLock::new(|| {
+                FeatureName::new($literal).expect("static canonical name validated at compile time")
+            });
+        };
+    }
+
+    canonical_feature!(BROWSER_AUTOMATION, "browser.automation");
+    canonical_feature!(DESKTOP_AUTOMATION, "desktop.automation");
+    canonical_feature!(DESKTOP_RUSTDESK, "desktop.rustdesk");
+    canonical_feature!(DESKTOP_VNC, "desktop.vnc");
+    canonical_feature!(VM_KVM, "vm.kvm");
+    canonical_feature!(VM_APPLE_VIRTUALIZATION, "vm.apple_virtualization");
+    canonical_feature!(VM_HYPERV, "vm.hyperv");
+    canonical_feature!(VM_WSL2, "vm.wsl2");
+    canonical_feature!(CONTAINER_DOCKER, "container.docker");
+    canonical_feature!(CONTAINER_PODMAN, "container.podman");
+    canonical_feature!(CONTAINER_GVISOR, "container.gvisor");
+    canonical_feature!(GPU_CUDA, "gpu.cuda");
+    canonical_feature!(GPU_ROCM, "gpu.rocm");
+    canonical_feature!(GPU_METAL, "gpu.metal");
+    canonical_feature!(MESSAGING_IMESSAGE, "messaging.imessage");
+    canonical_feature!(MESSAGING_SIGNAL_DESKTOP, "messaging.signal_desktop");
+    canonical_feature!(MESSAGING_KAKAOTALK_DESKTOP, "messaging.kakaotalk_desktop");
+    canonical_feature!(MESSAGING_WECHAT_DESKTOP, "messaging.wechat_desktop");
+    canonical_feature!(NETWORK_EGRESS_PUBLIC, "network.egress_public");
+    canonical_feature!(NETWORK_PORT_FORWARD, "network.port_forward");
+    canonical_feature!(CRYPTO_TPM2, "crypto.tpm2");
+    canonical_feature!(CRYPTO_SECURE_ENCLAVE, "crypto.secure_enclave");
+    canonical_feature!(OS_LINUX, "os.linux");
+    canonical_feature!(OS_MACOS, "os.macos");
+    canonical_feature!(OS_WINDOWS, "os.windows");
+
+    /// All canonical feature names, in the order they appear in the
+    /// Executor Enrollment §6.8 catalog table.
+    pub fn all() -> &'static [&'static LazyLock<FeatureName>] {
+        static ALL: &[&LazyLock<FeatureName>] = &[
+            &BROWSER_AUTOMATION,
+            &DESKTOP_AUTOMATION,
+            &DESKTOP_RUSTDESK,
+            &DESKTOP_VNC,
+            &VM_KVM,
+            &VM_APPLE_VIRTUALIZATION,
+            &VM_HYPERV,
+            &VM_WSL2,
+            &CONTAINER_DOCKER,
+            &CONTAINER_PODMAN,
+            &CONTAINER_GVISOR,
+            &GPU_CUDA,
+            &GPU_ROCM,
+            &GPU_METAL,
+            &MESSAGING_IMESSAGE,
+            &MESSAGING_SIGNAL_DESKTOP,
+            &MESSAGING_KAKAOTALK_DESKTOP,
+            &MESSAGING_WECHAT_DESKTOP,
+            &NETWORK_EGRESS_PUBLIC,
+            &NETWORK_PORT_FORWARD,
+            &CRYPTO_TPM2,
+            &CRYPTO_SECURE_ENCLAVE,
+            &OS_LINUX,
+            &OS_MACOS,
+            &OS_WINDOWS,
+        ];
+        ALL
+    }
+}
+
+// ---------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_descriptor() -> FeatureDescriptor {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("engines".to_string(), json!(["chromium", "firefox"]));
+        attrs.insert("headed".to_string(), json!(true));
+        attrs.insert("cdp_screencast".to_string(), json!(false));
+        FeatureDescriptor {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version: "1.2.0".to_string(),
+            attributes: attrs,
+            scope: FeatureScope::SystemWide,
+            health: FeatureHealth::Available,
+        }
+    }
+
+    #[test]
+    fn feature_name_validation() {
+        assert_eq!(FeatureName::new(""), Err(FeatureNameError::Empty));
+        assert_eq!(
+            FeatureName::new("nogroup"),
+            Err(FeatureNameError::MissingGroup)
+        );
+        assert_eq!(
+            FeatureName::new("invalid spaces"),
+            Err(FeatureNameError::MissingGroup),
+            "names without a `.` separator should report MissingGroup before InvalidChars"
+        );
+        assert_eq!(
+            FeatureName::new("bad.name with spaces"),
+            Err(FeatureNameError::InvalidChars)
+        );
+        assert_eq!(
+            FeatureName::new(".missing"),
+            Err(FeatureNameError::InvalidChars)
+        );
+        assert_eq!(
+            FeatureName::new("missing."),
+            Err(FeatureNameError::InvalidChars)
+        );
+        assert_eq!(
+            FeatureName::new("a.b.c"),
+            Err(FeatureNameError::InvalidChars),
+            "v1 canonical names have exactly one `.`"
+        );
+
+        let ok = FeatureName::new("browser.automation").expect("valid name");
+        assert_eq!(ok.as_str(), "browser.automation");
+        assert_eq!(ok.group(), "browser");
+        assert_eq!(ok.name(), "automation");
+    }
+
+    #[test]
+    fn feature_name_from_str_round_trip() {
+        let parsed: FeatureName = "vm.kvm".parse().unwrap();
+        assert_eq!(parsed.as_str(), "vm.kvm");
+        assert_eq!(parsed.group(), "vm");
+        assert_eq!(parsed.name(), "kvm");
+    }
+
+    #[test]
+    fn canonical_catalog_has_every_documented_name() {
+        // The §6.8 catalog table lists 25 canonical names; verify
+        // all 25 are present and the helper returns them all.
+        let names: Vec<&str> = canonical::all().iter().map(|n| n.as_str()).collect();
+        assert_eq!(names.len(), 25);
+        assert!(names.contains(&"browser.automation"));
+        assert!(names.contains(&"messaging.imessage"));
+        assert!(names.contains(&"os.linux"));
+        assert!(names.contains(&"crypto.secure_enclave"));
+    }
+
+    #[test]
+    fn feature_descriptor_serde_json() {
+        let descriptor = sample_descriptor();
+        let json = serde_json::to_string(&descriptor).expect("encode");
+        let back: FeatureDescriptor = serde_json::from_str(&json).expect("decode");
+        assert_eq!(back, descriptor);
+
+        // Spot-check that the JSON form is the expected snake_case shape.
+        assert!(json.contains("\"scope\":\"system_wide\""));
+        assert!(json.contains("\"health\":\"available\""));
+    }
+
+    #[test]
+    fn feature_descriptor_serde_json_every_scope_and_health_variant() {
+        // Exhaustively round-trip every variant of FeatureScope and
+        // FeatureHealth to satisfy the M8.a "every variant" verifier.
+        let variants: Vec<(FeatureScope, FeatureHealth)> = vec![
+            (FeatureScope::SystemWide, FeatureHealth::Available),
+            (
+                FeatureScope::PerSessionAccount { max_concurrent: 4 },
+                FeatureHealth::Degraded {
+                    reason: "browser headless mode unavailable".to_string(),
+                },
+            ),
+            (
+                FeatureScope::Singleton,
+                FeatureHealth::Unavailable {
+                    reason: "RustDesk service crashed".to_string(),
+                },
+            ),
+        ];
+        for (scope, health) in variants {
+            let mut descriptor = sample_descriptor();
+            descriptor.scope = scope.clone();
+            descriptor.health = health.clone();
+            let encoded = serde_json::to_string(&descriptor).expect("encode");
+            let decoded: FeatureDescriptor = serde_json::from_str(&encoded).expect("decode");
+            assert_eq!(decoded, descriptor);
+            // Byte identity on a second pass (canonical form is stable).
+            let reencoded = serde_json::to_string(&decoded).expect("encode");
+            assert_eq!(reencoded, encoded);
+        }
+    }
+
+    #[test]
+    fn feature_set_hash_deterministic_order_independence() {
+        let a = sample_descriptor();
+        let mut b = sample_descriptor();
+        b.name = FeatureName::new("vm.kvm").unwrap();
+        b.attributes.clear();
+        b.attributes.insert("nested_virt".to_string(), json!(true));
+        b.attributes.insert("kernel_min".to_string(), json!("5.10"));
+
+        let h1 = feature_set_hash(&[a.clone(), b.clone()]);
+        let h2 = feature_set_hash(&[b, a]);
+        assert_eq!(h1, h2, "feature_set_hash must be order-independent");
+    }
+
+    #[test]
+    fn feature_set_hash_attribute_key_order_independence() {
+        // Two descriptors with the same attribute keys/values but
+        // inserted in different order produce the same hash. Because
+        // we store attributes in a BTreeMap, in-memory order is
+        // already canonical; this test guards against future refactors
+        // that swap BTreeMap for a preserve-order map.
+        let mut a = sample_descriptor();
+        a.attributes.clear();
+        a.attributes.insert("engines".to_string(), json!(["chromium"]));
+        a.attributes.insert("headed".to_string(), json!(true));
+        a.attributes.insert("cdp_screencast".to_string(), json!(false));
+
+        let mut b = sample_descriptor();
+        b.attributes.clear();
+        b.attributes.insert("headed".to_string(), json!(true));
+        b.attributes.insert("cdp_screencast".to_string(), json!(false));
+        b.attributes.insert("engines".to_string(), json!(["chromium"]));
+
+        assert_eq!(feature_set_hash(&[a]), feature_set_hash(&[b]));
+    }
+
+    #[test]
+    fn feature_set_hash_changes_when_content_changes() {
+        let a = sample_descriptor();
+        let mut b = a.clone();
+        b.version = "1.3.0".to_string();
+        assert_ne!(feature_set_hash(&[a]), feature_set_hash(&[b]));
+    }
+
+    #[test]
+    fn required_feature_matches_contains() {
+        let descriptor = sample_descriptor();
+
+        let req_ok = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::parse(">=1.0").unwrap(),
+            attribute_constraints: vec![AttributeConstraint::Contains {
+                key: "engines".to_string(),
+                value: json!("chromium"),
+            }],
+            scope_required: None,
+        };
+        assert!(req_ok.matches(&descriptor));
+
+        let req_miss = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::parse(">=1.0").unwrap(),
+            attribute_constraints: vec![AttributeConstraint::Contains {
+                key: "engines".to_string(),
+                value: json!("webkit"),
+            }],
+            scope_required: None,
+        };
+        assert!(!req_miss.matches(&descriptor));
+    }
+
+    #[test]
+    fn required_feature_matches_equals_and_one_of() {
+        let descriptor = sample_descriptor();
+        let eq_ok = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::parse(">=1.0").unwrap(),
+            attribute_constraints: vec![AttributeConstraint::Equals {
+                key: "headed".to_string(),
+                value: json!(true),
+            }],
+            scope_required: None,
+        };
+        assert!(eq_ok.matches(&descriptor));
+
+        let eq_miss = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::parse(">=1.0").unwrap(),
+            attribute_constraints: vec![AttributeConstraint::Equals {
+                key: "headed".to_string(),
+                value: json!(false),
+            }],
+            scope_required: None,
+        };
+        assert!(!eq_miss.matches(&descriptor));
+
+        let one_of_ok = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::parse(">=1.0").unwrap(),
+            attribute_constraints: vec![AttributeConstraint::OneOf {
+                key: "headed".to_string(),
+                values: vec![json!(true), json!(false)],
+            }],
+            scope_required: None,
+        };
+        assert!(one_of_ok.matches(&descriptor));
+
+        let one_of_miss = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::parse(">=1.0").unwrap(),
+            attribute_constraints: vec![AttributeConstraint::OneOf {
+                key: "headed".to_string(),
+                values: vec![json!("yes"), json!("no")],
+            }],
+            scope_required: None,
+        };
+        assert!(!one_of_miss.matches(&descriptor));
+    }
+
+    #[test]
+    fn required_feature_matches_version_req() {
+        let mut descriptor = sample_descriptor();
+        descriptor.version = "1.2.0".to_string();
+
+        let ok = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::parse(">=1.0").unwrap(),
+            attribute_constraints: vec![],
+            scope_required: None,
+        };
+        assert!(ok.matches(&descriptor));
+
+        let too_new = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::parse(">=2.0").unwrap(),
+            attribute_constraints: vec![],
+            scope_required: None,
+        };
+        assert!(!too_new.matches(&descriptor));
+    }
+
+    #[test]
+    fn required_feature_matches_scope() {
+        let mut descriptor = sample_descriptor();
+        descriptor.scope = FeatureScope::PerSessionAccount { max_concurrent: 4 };
+
+        let acceptable = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::STAR,
+            attribute_constraints: vec![],
+            scope_required: Some(FeatureScope::PerSessionAccount { max_concurrent: 2 }),
+        };
+        assert!(
+            acceptable.matches(&descriptor),
+            "candidate with higher capacity should satisfy a smaller-cap requirement"
+        );
+
+        let too_small = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::STAR,
+            attribute_constraints: vec![],
+            scope_required: Some(FeatureScope::PerSessionAccount { max_concurrent: 8 }),
+        };
+        assert!(!too_small.matches(&descriptor));
+
+        let wrong_shape = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::STAR,
+            attribute_constraints: vec![],
+            scope_required: Some(FeatureScope::SystemWide),
+        };
+        assert!(!wrong_shape.matches(&descriptor));
+    }
+
+    #[test]
+    fn required_feature_rejects_wrong_name() {
+        let descriptor = sample_descriptor();
+        let req = RequiredFeature {
+            name: FeatureName::new("vm.kvm").unwrap(),
+            version_req: semver::VersionReq::STAR,
+            attribute_constraints: vec![],
+            scope_required: None,
+        };
+        assert!(!req.matches(&descriptor));
+    }
+}
