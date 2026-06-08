@@ -1453,6 +1453,13 @@ while true; do sleep 1; done
         );
     }
 
+    // Linux-only: the assertion `XDG_RUNTIME_DIR/agentfsd/fuse-runtime`
+    // matches `DaemonPaths::default()`'s Linux branch. On macOS in
+    // production mode (AH_DEV_MODE=0), socket_base is hardcoded to
+    // `/var/run/agent-harbor` (a system-wide LaunchDaemon path), not
+    // XDG_RUNTIME_DIR-based. The macOS equivalent invariant is covered
+    // by the worktree-isolated dev-mode tests above.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn default_runtime_dir_uses_workspace_paths() {
         let _guard = TEST_GUARD.lock().await;
