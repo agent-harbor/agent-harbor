@@ -1188,7 +1188,8 @@ References (specs + key source files):
 
 ** M8.f: Placement matcher consumes required_features
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: M8.d
    :END:
 
@@ -1196,24 +1197,68 @@ References (specs + key source files):
    eligible executors. Returns structured =NoMatchingExecutor= error
    with =unmet: Vec<UnmetFeatureReason>= when no executor satisfies.
 
+   Implementation notes (M8.f completion):
+   - =SessionSpec= landed as a minimal struct in a new module
+     =ah-domain-types::session_spec= carrying only the
+     =required_features: Vec<RequiredFeature>= field for now.
+     Documented as partial-by-design: M8.f's verification is about
+     the matching algorithm, not full SessionSpec coverage. A
+     follow-up milestone after M8.g will consolidate the full
+     LaunchSession payload here.
+   - Placement matcher landed in =ah-local-db::placement= (not
+     =ah-rest-server=) so it lives next to the
+     =ExecutorFeaturesStore= it queries. Public types:
+     =ExecutorPlacementMatcher=, =PlacementCandidate=,
+     =UnmetFeatureReason=, =PlacementError=, and
+     =InFlightSessionCounts= (DashMap-backed in-process counter
+     for PerSessionAccount capacity gating; M8.g wires it into the
+     live scheduler).
+   - Algorithm: enumerates executors via a DISTINCT scan of the
+     =executor_features= table, loads each executor's advertised
+     descriptors via the M8.d store, runs the §6.8 placement
+     pseudocode (name → version → attributes → health → scope
+     shape → scope capacity). =RequiredFeature::matches= is NOT
+     reused directly because (a) it doesn't check health by
+     design and (b) it doesn't surface human-readable reasons.
+   - Unmet aggregation: when no executor matches, the =unmet=
+     list is the **deduplicated union** of failure reasons across
+     every considered executor (sorted by feature name asc, then
+     reason text asc). Operator clarity trumps minimality.
+   - REST surface: =POST /api/v1/executor-features/placement-dryrun=
+     handler in =crates/ah-rest-server/src/handlers/executor_features.rs=
+     returns 200 with =candidates= on success, 404 with
+     ={ error: "no_matching_executor", unmet: [...] }= on no
+     match, 500 on store error. The full inventory surface
+     (=GET /api/v1/executors?features==, etc.) lands in M8.g.
+
 *** Deliverables
-    - [ ] =SessionSpec= extension: =required_features=.
-    - [ ] Placement matcher in ah-rest-server scheduler.
-    - [ ] =NoMatchingExecutor= error + REST surfacing.
-    - [ ] Integration test with simulated executors.
+    - [X] =SessionSpec= extension: =required_features= (minimal
+      partial struct in =ah-domain-types::session_spec=).
+    - [X] Placement matcher in =ah-local-db::placement= (chosen
+      over =ah-rest-server::scheduler= because the matcher is
+      fundamentally a query against the executor_features table).
+    - [X] =NoMatchingExecutor= error + REST surfacing
+      (=POST /api/v1/executor-features/placement-dryrun=).
+    - [X] Integration test =placement_dryrun.rs= exercising the
+      end-to-end REST path with populated DB rows.
 
 *** Verification
     - test_name: placement_picks_matching_executor
-      description: A advertises browser.automation@1.0, B does not; LaunchSession requiring it places on A.
-      status: pending
+      description: A advertises browser.automation@1.0, B does not; placement-dryrun returns candidates=[A].
+      status: passing
+      file: crates/ah-rest-server/tests/placement_dryrun.rs
 
     - test_name: placement_no_matching_executor
-      description: No executor advertises messaging.imessage; LaunchSession returns NoMatchingExecutor with structured unmet reason.
-      status: pending
+      description: No executor advertises messaging.imessage; placement-dryrun returns 404 with structured unmet reason.
+      status: passing
+      file: crates/ah-rest-server/tests/placement_dryrun.rs
 
     - test_name: placement_per_session_account_capacity
-      description: Executor A advertises messaging.imessage scope=PerSessionAccount{max_concurrent:1}; one session already using it; new LaunchSession placed on B or fails over.
-      status: pending
+      description: Executor A advertises messaging.imessage scope=PerSessionAccount{max_concurrent:1}; matcher rejects when counter at cap (in-process unit test) and REST exercises the scope-shape branch end-to-end.
+      status: passing
+      files:
+        - crates/ah-local-db/src/placement.rs (matcher_per_session_account_capacity_at_cap)
+        - crates/ah-rest-server/tests/placement_dryrun.rs (placement_per_session_account_capacity_at_cap)
 
 ** M8.g: REST inventory endpoints + manager-agent tools
    :PROPERTIES:

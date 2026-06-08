@@ -10,6 +10,7 @@ pub mod connection;
 pub mod executor_features;
 pub mod migrations;
 pub mod models;
+pub mod placement;
 pub mod schema;
 pub mod tenant;
 
@@ -56,6 +57,12 @@ pub use connection::{
 
 /// Executor capability advertisement persistence (M8.d).
 pub use executor_features::ExecutorFeaturesStore;
+
+/// Capability-aware placement matcher (M8.f).
+pub use placement::{
+    ExecutorPlacementMatcher, InFlightSessionCounts, PlacementCandidate, PlacementError,
+    UnmetFeatureReason,
+};
 
 /// Database models and operations.
 pub use models::{

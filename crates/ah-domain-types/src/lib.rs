@@ -25,6 +25,7 @@ pub mod multi_os;
 pub mod remote_view;
 pub mod repository;
 pub mod session;
+pub mod session_spec;
 pub mod speech_events;
 pub mod starting_point;
 pub mod task;
@@ -45,6 +46,7 @@ pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransp
 pub use multi_os::*;
 pub use repository::*;
 pub use session::{AgentActivitySink, AgentActivitySource, SessionState};
+pub use session_spec::SessionSpec;
 pub use starting_point::{
     BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StartingPointMode, StorageStats,
 };

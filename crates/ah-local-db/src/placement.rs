@@ -1,0 +1,960 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Capability-aware placement matcher (Milestone M8.f).
+//!
+//! Implements the [Executor Enrollment §6.8 "Placement matching"]
+//! algorithm: given a `Vec<RequiredFeature>` from a session spec,
+//! find every healthy executor whose advertised feature inventory
+//! satisfies all requirements. Returns an ordered candidate list
+//! (higher score first; ties broken by `executor_id` for stability)
+//! or a structured [`PlacementError::NoMatchingExecutor`] with a
+//! `Vec<UnmetFeatureReason>` that the operator-facing error message
+//! consumes.
+//!
+//! ## Where this lives
+//!
+//! The matcher is logically a query against the [`ExecutorFeaturesStore`]
+//! table — that's the only data source it consults, plus the small
+//! in-process [`InFlightSessionCounts`] for `PerSessionAccount`
+//! capacity gating. Hosting it in `ah-local-db` (alongside the store
+//! it queries) keeps the dependency direction one-way: the REST
+//! server depends on this crate, not vice-versa.
+//!
+//! M8.f deliberately stops short of wiring the matcher into the live
+//! scheduler — that's M8.g's job. The REST `placement-dryrun`
+//! endpoint exercises the algorithm end-to-end through the same code
+//! path the scheduler will eventually use.
+//!
+//! ## Algorithm sketch
+//!
+//! 1. Enumerate every executor that appears in the
+//!    `executor_features` table (the set of "currently-connected
+//!    executors with advertised inventory"). Cleared executors
+//!    [`ExecutorFeaturesStore::clear_for_executor`] drop out of this
+//!    set immediately.
+//! 2. For each executor, load its advertised features via
+//!    [`ExecutorFeaturesStore::list_for_executor`].
+//! 3. For each `RequiredFeature`, find a matching descriptor by
+//!    name and run [`RequiredFeature::matches`] (version range +
+//!    attribute constraints + scope shape) plus an explicit
+//!    `health == Available` check (the M8.a [`RequiredFeature::matches`]
+//!    does NOT check health — by design, so the scheduler can apply
+//!    a different policy at placement time). For
+//!    `PerSessionAccount`, additionally consult the
+//!    [`InFlightSessionCounts`] to enforce per-feature capacity.
+//! 4. If every requirement is satisfied, emit a [`PlacementCandidate`]
+//!    with a score of `1.0` (M8.g will refine scoring with resource
+//!    fit + executor load). Sort the candidate list by score desc,
+//!    then `executor_id` asc, for stable iteration.
+//!
+//! ## Unmet reason aggregation
+//!
+//! When no executor matches, the returned `unmet` list is the **union
+//! of all distinct failure reasons across every candidate executor**.
+//! This is the simpler of the two policies discussed in the M8.f plan;
+//! the operator sees every reason any executor failed, deduplicated by
+//! the `(feature_name, reason_text)` pair. The alternative — surfacing
+//! only the "closest" executor's failures — was rejected because
+//! "closeness" is ambiguous when multiple executors are equally close,
+//! and the simpler policy never hides a reason that operators may
+//! need to fix.
+//!
+//! [Executor Enrollment §6.8 "Placement matching"]: ../../../../specs/Public/Executor-Enrollment.md
+
+use std::sync::Arc;
+
+use ah_domain_types::executor_features::{
+    FeatureHealth, FeatureName, FeatureScope, RequiredFeature,
+};
+use dashmap::DashMap;
+use sqlx::Row;
+
+use crate::executor_features::ExecutorFeaturesStore;
+use crate::{Error, Result};
+
+// ---------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------
+
+/// One executor that satisfies every `RequiredFeature` in the spec.
+///
+/// `score` is currently a placeholder constant (1.0) on every match;
+/// M8.g will fold in resource fit, feature locality, and executor
+/// load. The matcher already sorts by score descending then
+/// `executor_id` ascending, so the API contract is in place for M8.g
+/// to start emitting non-trivial scores.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacementCandidate {
+    /// Identifier of the matching executor (the `executor_id` column).
+    pub executor_id: String,
+    /// Higher is better; ties are broken by `executor_id` ascending.
+    pub score: f64,
+}
+
+/// One reason an executor could not satisfy the spec.
+///
+/// Returned inside [`PlacementError::NoMatchingExecutor`] as part of
+/// the deduplicated union of failures across every considered
+/// executor. The `reason` is a human-readable English sentence
+/// suitable for surfacing directly in operator-facing error
+/// messages (see Executor Enrollment §6.8 example).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct UnmetFeatureReason {
+    /// Name of the feature that the requirement targeted.
+    pub name: FeatureName,
+    /// Human-readable explanation. One of:
+    /// * `"no executor advertises this feature"`
+    /// * `"version mismatch (advertised <v>, required <req>)"`
+    /// * `"attribute mismatch on key '<k>'"`
+    /// * `"health not Available (Degraded|Unavailable: <reason>)"`
+    /// * `"scope shape mismatch"`
+    /// * `"scope PerSessionAccount capacity exhausted"`
+    pub reason: String,
+}
+
+/// Errors surfaced by [`ExecutorPlacementMatcher::find_candidates`].
+#[derive(Debug, thiserror::Error)]
+pub enum PlacementError {
+    /// No executor satisfied every requirement. `unmet` is the
+    /// deduplicated union of reasons across every considered
+    /// executor.
+    #[error("no executor satisfies the required features ({} reason(s))", unmet.len())]
+    NoMatchingExecutor {
+        /// Distinct `(feature_name, reason_text)` failures across
+        /// every considered executor. Stable order: sorted by
+        /// `feature_name` ascending, then `reason` ascending.
+        unmet: Vec<UnmetFeatureReason>,
+    },
+    /// Underlying [`ExecutorFeaturesStore`] error (DB row decoding,
+    /// query failure, etc.). Treated as a 5xx by the REST surface.
+    #[error("store error: {0}")]
+    StoreError(String),
+}
+
+impl From<Error> for PlacementError {
+    fn from(value: Error) -> Self {
+        PlacementError::StoreError(value.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------
+// InFlightSessionCounts
+// ---------------------------------------------------------------------
+
+/// Minimal in-process counter of "how many active sessions reference
+/// `(executor_id, feature_name)`" for `PerSessionAccount` capacity.
+///
+/// M8.f ships the counter as a free-standing `DashMap`; M8.g wires
+/// `increment` into the scheduler's session-start path and `decrement`
+/// into the session-end path. The matcher consumes the counter
+/// read-only during candidate evaluation.
+///
+/// The counter is process-local — across-process accounting (e.g. two
+/// access points sharing a single Singleton iMessage account) is out
+/// of scope for M8.f and tracked in the M8.g follow-up notes.
+#[derive(Default, Debug)]
+pub struct InFlightSessionCounts {
+    inner: DashMap<(String, String), u32>,
+}
+
+impl InFlightSessionCounts {
+    /// Construct an empty counter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Increment the count for `(executor_id, feature_name)`.
+    pub fn increment(&self, executor_id: &str, feature_name: &FeatureName) {
+        self.inner
+            .entry((executor_id.to_string(), feature_name.as_str().to_string()))
+            .and_modify(|c| *c = c.saturating_add(1))
+            .or_insert(1);
+    }
+
+    /// Decrement the count for `(executor_id, feature_name)` (saturates at 0).
+    ///
+    /// A decrement on an absent or zero entry is a no-op, so the
+    /// scheduler can be defensive about pairing up
+    /// increment/decrement calls without worrying about underflow.
+    pub fn decrement(&self, executor_id: &str, feature_name: &FeatureName) {
+        let key = (executor_id.to_string(), feature_name.as_str().to_string());
+        if let Some(mut entry) = self.inner.get_mut(&key) {
+            *entry = entry.saturating_sub(1);
+        }
+    }
+
+    /// Read the current count for `(executor_id, feature_name)`.
+    /// Returns 0 when no entry exists.
+    pub fn count(&self, executor_id: &str, feature_name: &FeatureName) -> u32 {
+        self.inner
+            .get(&(executor_id.to_string(), feature_name.as_str().to_string()))
+            .map(|v| *v)
+            .unwrap_or(0)
+    }
+}
+
+// ---------------------------------------------------------------------
+// ExecutorPlacementMatcher
+// ---------------------------------------------------------------------
+
+/// Capability-aware placement matcher (M8.f).
+///
+/// Built on the existing [`ExecutorFeaturesStore`]. The matcher
+/// holds no in-memory cache; every call re-queries the store so a
+/// freshly persisted `Hello` is visible without invalidating
+/// anything. This is acceptable because the per-executor row count
+/// is bounded by the §6.8 canonical catalog (25 entries) plus a
+/// small number of non-canonical entries, and the
+/// `executor_features_name` covering index makes the "find
+/// candidates" path one index scan per executor.
+pub struct ExecutorPlacementMatcher<'pool> {
+    store: ExecutorFeaturesStore<'pool>,
+    pool: &'pool sqlx::AnyPool,
+    in_flight_counts: Option<Arc<InFlightSessionCounts>>,
+}
+
+impl<'pool> ExecutorPlacementMatcher<'pool> {
+    /// Construct a matcher bound to the given pool.
+    ///
+    /// The store is rebuilt from the same pool internally so the
+    /// matcher and the store share the same connection lifecycle.
+    pub fn new(pool: &'pool sqlx::AnyPool) -> Self {
+        Self {
+            store: ExecutorFeaturesStore::new(pool),
+            pool,
+            in_flight_counts: None,
+        }
+    }
+
+    /// Attach an [`InFlightSessionCounts`] for `PerSessionAccount`
+    /// capacity gating.
+    ///
+    /// Without a counter, the matcher treats every advertised
+    /// `PerSessionAccount` feature as having unbounded headroom
+    /// (suitable for tests that don't exercise the capacity path,
+    /// and for the M8.f initial wire-up before the scheduler is
+    /// connected in M8.g).
+    pub fn with_in_flight_counts(mut self, counts: Arc<InFlightSessionCounts>) -> Self {
+        self.in_flight_counts = Some(counts);
+        self
+    }
+
+    /// Find every executor whose advertised feature inventory
+    /// satisfies every entry in `required_features`.
+    ///
+    /// Returns an ordered candidate list (higher score first; ties
+    /// broken by `executor_id` ascending) when at least one executor
+    /// matches, or [`PlacementError::NoMatchingExecutor`] with the
+    /// deduplicated union of failure reasons otherwise.
+    ///
+    /// An empty `required_features` slice is the identity filter:
+    /// every executor that has at least one row in `executor_features`
+    /// is returned as a candidate (since "satisfies all of zero
+    /// requirements" is trivially true).
+    pub async fn find_candidates(
+        &self,
+        required_features: &[RequiredFeature],
+    ) -> std::result::Result<Vec<PlacementCandidate>, PlacementError> {
+        let executor_ids = self.list_executor_ids().await?;
+
+        let mut candidates: Vec<PlacementCandidate> = Vec::new();
+        // Deduplicate failure reasons across every executor.
+        // BTreeSet would do, but a Vec is fine at our scale (≤ a
+        // few hundred reasons) and avoids pulling Ord into
+        // UnmetFeatureReason's API.
+        let mut unmet_seen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut unmet: Vec<UnmetFeatureReason> = Vec::new();
+
+        for executor_id in executor_ids {
+            let advertised = self.store.list_for_executor(&executor_id).await?;
+            let mut rejected = false;
+
+            for required in required_features {
+                if let Some(reason) = evaluate_requirement(
+                    &executor_id,
+                    required,
+                    &advertised,
+                    self.in_flight_counts.as_deref(),
+                ) {
+                    rejected = true;
+                    let key = (reason.name.as_str().to_string(), reason.reason.clone());
+                    if unmet_seen.insert(key) {
+                        unmet.push(reason);
+                    }
+                }
+            }
+
+            if !rejected {
+                candidates.push(PlacementCandidate {
+                    executor_id,
+                    score: 1.0,
+                });
+            }
+        }
+
+        if candidates.is_empty() && !required_features.is_empty() {
+            // Sort the unmet list for a stable error shape: by
+            // feature name ascending, then by reason text ascending.
+            unmet.sort_by(|a, b| {
+                a.name.as_str().cmp(b.name.as_str()).then_with(|| a.reason.cmp(&b.reason))
+            });
+            return Err(PlacementError::NoMatchingExecutor { unmet });
+        }
+
+        // Sort candidates: score desc, then executor_id asc.
+        candidates.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.executor_id.cmp(&b.executor_id))
+        });
+        Ok(candidates)
+    }
+
+    /// Enumerate every executor that currently has at least one row
+    /// in `executor_features`. Returns IDs in ascending order for
+    /// deterministic candidate enumeration.
+    async fn list_executor_ids(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT executor_id
+            FROM executor_features
+            ORDER BY executor_id ASC
+            "#,
+        )
+        .fetch_all(self.pool)
+        .await?;
+        rows.iter().map(|r| Ok(r.try_get::<String, _>("executor_id")?)).collect()
+    }
+}
+
+// ---------------------------------------------------------------------
+// Per-requirement evaluation
+// ---------------------------------------------------------------------
+
+/// Returns `Some(reason)` when `advertised` fails to satisfy
+/// `required`, or `None` when the requirement is met.
+///
+/// The order of checks mirrors the §6.8 placement-function pseudo-code:
+/// name → version → attributes → health → scope shape → scope capacity.
+fn evaluate_requirement(
+    executor_id: &str,
+    required: &RequiredFeature,
+    advertised: &[ah_domain_types::executor_features::FeatureDescriptor],
+    in_flight: Option<&InFlightSessionCounts>,
+) -> Option<UnmetFeatureReason> {
+    let Some(feature) = advertised.iter().find(|f| f.name == required.name) else {
+        return Some(UnmetFeatureReason {
+            name: required.name.clone(),
+            reason: "no advertised feature with this name".to_string(),
+        });
+    };
+
+    // Version check (mirrors RequiredFeature::matches semantics but
+    // produces a human-readable reason).
+    match semver::Version::parse(&feature.version) {
+        Ok(v) => {
+            if !required.version_req.matches(&v) {
+                return Some(UnmetFeatureReason {
+                    name: required.name.clone(),
+                    reason: format!(
+                        "version mismatch (advertised {}, required {})",
+                        feature.version, required.version_req
+                    ),
+                });
+            }
+        }
+        Err(_) => {
+            return Some(UnmetFeatureReason {
+                name: required.name.clone(),
+                reason: format!(
+                    "advertised version is not valid semver: {:?}",
+                    feature.version
+                ),
+            });
+        }
+    }
+
+    // Attribute constraints — first failing constraint wins.
+    for constraint in &required.attribute_constraints {
+        if !constraint_matches(constraint, &feature.attributes) {
+            return Some(UnmetFeatureReason {
+                name: required.name.clone(),
+                reason: format!("attribute mismatch on key '{}'", constraint_key(constraint)),
+            });
+        }
+    }
+
+    // Health: M8.f requires Available. Degraded/Unavailable executors
+    // are rejected with the variant's reason embedded for operator
+    // clarity. Future milestones may make "degraded acceptable" an
+    // opt-in policy.
+    match &feature.health {
+        FeatureHealth::Available => {}
+        FeatureHealth::Degraded { reason } => {
+            return Some(UnmetFeatureReason {
+                name: required.name.clone(),
+                reason: format!("health not Available (Degraded: {})", reason),
+            });
+        }
+        FeatureHealth::Unavailable { reason } => {
+            return Some(UnmetFeatureReason {
+                name: required.name.clone(),
+                reason: format!("health not Available (Unavailable: {})", reason),
+            });
+        }
+    }
+
+    // Scope shape check (static) plus PerSessionAccount capacity
+    // check (dynamic). The shape check goes first so an operator
+    // sees "wrong shape" before "capacity exhausted" when both apply.
+    if let Some(required_scope) = &required.scope_required {
+        if !scope_shape_compatible(&feature.scope, required_scope) {
+            return Some(UnmetFeatureReason {
+                name: required.name.clone(),
+                reason: "scope shape mismatch".to_string(),
+            });
+        }
+    }
+    if let FeatureScope::PerSessionAccount { max_concurrent } = &feature.scope {
+        if let Some(counter) = in_flight {
+            let used = counter.count(executor_id, &feature.name);
+            if used >= u32::from(*max_concurrent) {
+                return Some(UnmetFeatureReason {
+                    name: required.name.clone(),
+                    reason: format!(
+                        "scope PerSessionAccount capacity exhausted ({}/{} sessions)",
+                        used, max_concurrent
+                    ),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Static scope-shape compatibility check.
+///
+/// Mirrors the semantics of the (private) `scope_compatible` helper
+/// in `ah-domain-types::executor_features`. `Singleton` and
+/// `SystemWide` must match exactly; `PerSessionAccount` is acceptable
+/// when the candidate's `max_concurrent` is at least the requested
+/// one (the dynamic capacity check happens separately in
+/// [`evaluate_requirement`]).
+fn scope_shape_compatible(candidate: &FeatureScope, required: &FeatureScope) -> bool {
+    match (candidate, required) {
+        (FeatureScope::SystemWide, FeatureScope::SystemWide) => true,
+        (FeatureScope::Singleton, FeatureScope::Singleton) => true,
+        (
+            FeatureScope::PerSessionAccount {
+                max_concurrent: cand,
+            },
+            FeatureScope::PerSessionAccount {
+                max_concurrent: req,
+            },
+        ) => cand >= req,
+        _ => false,
+    }
+}
+
+/// Returns the attribute key targeted by a constraint, for error reporting.
+fn constraint_key(c: &ah_domain_types::executor_features::AttributeConstraint) -> &str {
+    use ah_domain_types::executor_features::AttributeConstraint::*;
+    match c {
+        Equals { key, .. } => key,
+        OneOf { key, .. } => key,
+        Contains { key, .. } => key,
+    }
+}
+
+/// Local mirror of `AttributeConstraint::matches`, which is private
+/// in `ah-domain-types`.
+fn constraint_matches(
+    c: &ah_domain_types::executor_features::AttributeConstraint,
+    attributes: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> bool {
+    use ah_domain_types::executor_features::AttributeConstraint::*;
+    match c {
+        Equals { key, value } => attributes.get(key).map(|v| v == value).unwrap_or(false),
+        OneOf { key, values } => attributes
+            .get(key)
+            .map(|v| values.iter().any(|allowed| allowed == v))
+            .unwrap_or(false),
+        Contains { key, value } => match attributes.get(key) {
+            Some(serde_json::Value::Array(items)) => items.iter().any(|item| item == value),
+            _ => false,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use ah_domain_types::executor_features::{
+        AttributeConstraint, FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+        RequiredFeature,
+    };
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{Database, PoolConfig};
+
+    /// Open a fresh on-disk SQLite database in a tempdir (per-test
+    /// file pattern, no `:memory:`). The tempdir is returned so it
+    /// outlives the database.
+    async fn fresh_db() -> (Database, TempDir) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("placement.sqlite");
+        let url = format!("sqlite:{}", path.display());
+        let db = Database::open(&url, &PoolConfig::default())
+            .await
+            .expect("open sqlite database");
+        (db, dir)
+    }
+
+    fn descriptor_for(
+        name: &str,
+        version: &str,
+        attrs: Vec<(&str, serde_json::Value)>,
+        scope: FeatureScope,
+        health: FeatureHealth,
+    ) -> FeatureDescriptor {
+        let mut bag = BTreeMap::new();
+        for (k, v) in attrs {
+            bag.insert(k.to_string(), v);
+        }
+        FeatureDescriptor {
+            name: FeatureName::new(name).expect("valid feature name"),
+            version: version.to_string(),
+            attributes: bag,
+            scope,
+            health,
+        }
+    }
+
+    fn required(name: &str, req: &str) -> RequiredFeature {
+        RequiredFeature {
+            name: FeatureName::new(name).expect("valid feature name"),
+            version_req: semver::VersionReq::parse(req).expect("valid version req"),
+            attribute_constraints: vec![],
+            scope_required: None,
+        }
+    }
+
+    /// Two executors; A advertises browser.automation, B advertises
+    /// vm.kvm. Required: browser.automation@>=1.0. Result: only A.
+    #[tokio::test]
+    async fn matcher_picks_matching_executor() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+        store
+            .replace_features(
+                "executor-a",
+                &[descriptor_for(
+                    "browser.automation",
+                    "1.0.0",
+                    vec![],
+                    FeatureScope::SystemWide,
+                    FeatureHealth::Available,
+                )],
+            )
+            .await
+            .unwrap();
+        store
+            .replace_features(
+                "executor-b",
+                &[descriptor_for(
+                    "vm.kvm",
+                    "1.0.0",
+                    vec![],
+                    FeatureScope::SystemWide,
+                    FeatureHealth::Available,
+                )],
+            )
+            .await
+            .unwrap();
+
+        let matcher = ExecutorPlacementMatcher::new(db.pool());
+        let candidates = matcher
+            .find_candidates(&[required("browser.automation", ">=1.0")])
+            .await
+            .expect("at least one candidate");
+        assert_eq!(candidates.len(), 1, "exactly executor-a matches");
+        assert_eq!(candidates[0].executor_id, "executor-a");
+    }
+
+    /// No executor advertises messaging.imessage. Required:
+    /// messaging.imessage@>=1.0. Result: NoMatchingExecutor with a
+    /// "no advertised feature with this name" reason.
+    #[tokio::test]
+    async fn matcher_no_matching_executor_with_unmet_reasons() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+        store
+            .replace_features(
+                "executor-a",
+                &[descriptor_for(
+                    "browser.automation",
+                    "1.0.0",
+                    vec![],
+                    FeatureScope::SystemWide,
+                    FeatureHealth::Available,
+                )],
+            )
+            .await
+            .unwrap();
+
+        let matcher = ExecutorPlacementMatcher::new(db.pool());
+        let err = matcher
+            .find_candidates(&[required("messaging.imessage", ">=1.0")])
+            .await
+            .expect_err("no matching executor");
+
+        match err {
+            PlacementError::NoMatchingExecutor { unmet } => {
+                assert_eq!(unmet.len(), 1);
+                assert_eq!(unmet[0].name.as_str(), "messaging.imessage");
+                assert!(
+                    unmet[0].reason.contains("no advertised feature"),
+                    "reason was {:?}",
+                    unmet[0].reason
+                );
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+    }
+
+    /// Executor advertises browser.automation@0.9. Required:
+    /// >=1.0. Result: NoMatchingExecutor with a version-mismatch reason.
+    #[tokio::test]
+    async fn matcher_version_mismatch_recorded() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+        store
+            .replace_features(
+                "executor-a",
+                &[descriptor_for(
+                    "browser.automation",
+                    "0.9.0",
+                    vec![],
+                    FeatureScope::SystemWide,
+                    FeatureHealth::Available,
+                )],
+            )
+            .await
+            .unwrap();
+
+        let matcher = ExecutorPlacementMatcher::new(db.pool());
+        let err = matcher
+            .find_candidates(&[required("browser.automation", ">=1.0")])
+            .await
+            .expect_err("version mismatch");
+
+        match err {
+            PlacementError::NoMatchingExecutor { unmet } => {
+                assert_eq!(unmet.len(), 1);
+                assert_eq!(unmet[0].name.as_str(), "browser.automation");
+                assert!(
+                    unmet[0].reason.contains("version mismatch"),
+                    "reason was {:?}",
+                    unmet[0].reason
+                );
+                assert!(unmet[0].reason.contains("0.9.0"));
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+    }
+
+    /// Executor advertises engines: ["firefox"]; required Contains "chromium".
+    /// Result: NoMatchingExecutor with an attribute-mismatch reason.
+    #[tokio::test]
+    async fn matcher_attribute_mismatch_recorded() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+        store
+            .replace_features(
+                "executor-a",
+                &[descriptor_for(
+                    "browser.automation",
+                    "1.0.0",
+                    vec![("engines", json!(["firefox"]))],
+                    FeatureScope::SystemWide,
+                    FeatureHealth::Available,
+                )],
+            )
+            .await
+            .unwrap();
+
+        let matcher = ExecutorPlacementMatcher::new(db.pool());
+        let req = RequiredFeature {
+            name: FeatureName::new("browser.automation").unwrap(),
+            version_req: semver::VersionReq::parse(">=1.0").unwrap(),
+            attribute_constraints: vec![AttributeConstraint::Contains {
+                key: "engines".to_string(),
+                value: json!("chromium"),
+            }],
+            scope_required: None,
+        };
+        let err = matcher.find_candidates(&[req]).await.expect_err("attribute mismatch");
+        match err {
+            PlacementError::NoMatchingExecutor { unmet } => {
+                assert_eq!(unmet.len(), 1);
+                assert!(
+                    unmet[0].reason.contains("attribute mismatch")
+                        && unmet[0].reason.contains("engines"),
+                    "reason was {:?}",
+                    unmet[0].reason
+                );
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+    }
+
+    /// Executor advertises browser.automation with health=Degraded.
+    /// Required: browser.automation@>=1.0. Result: unmet with health reason.
+    #[tokio::test]
+    async fn matcher_health_not_available_recorded() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+        store
+            .replace_features(
+                "executor-a",
+                &[descriptor_for(
+                    "browser.automation",
+                    "1.0.0",
+                    vec![],
+                    FeatureScope::SystemWide,
+                    FeatureHealth::Degraded {
+                        reason: "chromium crashed".to_string(),
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+
+        let matcher = ExecutorPlacementMatcher::new(db.pool());
+        let err = matcher
+            .find_candidates(&[required("browser.automation", ">=1.0")])
+            .await
+            .expect_err("health not available");
+        match err {
+            PlacementError::NoMatchingExecutor { unmet } => {
+                assert_eq!(unmet.len(), 1);
+                assert!(
+                    unmet[0].reason.contains("health not Available")
+                        && unmet[0].reason.contains("Degraded")
+                        && unmet[0].reason.contains("chromium crashed"),
+                    "reason was {:?}",
+                    unmet[0].reason
+                );
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+    }
+
+    /// Executor advertises messaging.imessage scope=PerSessionAccount{1}.
+    /// in_flight_counts.increment once → next placement attempt fails
+    /// with capacity-exhausted. After decrement, the placement succeeds.
+    #[tokio::test]
+    async fn matcher_per_session_account_capacity_at_cap() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+        store
+            .replace_features(
+                "executor-a",
+                &[descriptor_for(
+                    "messaging.imessage",
+                    "1.0.0",
+                    vec![],
+                    FeatureScope::PerSessionAccount { max_concurrent: 1 },
+                    FeatureHealth::Available,
+                )],
+            )
+            .await
+            .unwrap();
+
+        let counts = Arc::new(InFlightSessionCounts::new());
+        let matcher =
+            ExecutorPlacementMatcher::new(db.pool()).with_in_flight_counts(Arc::clone(&counts));
+
+        // Before any in-flight session: the matcher returns A.
+        let pre = matcher
+            .find_candidates(&[required("messaging.imessage", ">=1.0")])
+            .await
+            .expect("at capacity-headroom: must match");
+        assert_eq!(pre.len(), 1);
+        assert_eq!(pre[0].executor_id, "executor-a");
+
+        // Increment to 1, hitting the cap → matcher must reject.
+        let feature_name = FeatureName::new("messaging.imessage").unwrap();
+        counts.increment("executor-a", &feature_name);
+        let err = matcher
+            .find_candidates(&[required("messaging.imessage", ">=1.0")])
+            .await
+            .expect_err("at cap: must reject");
+        match err {
+            PlacementError::NoMatchingExecutor { unmet } => {
+                assert_eq!(unmet.len(), 1);
+                assert!(
+                    unmet[0].reason.contains("capacity exhausted"),
+                    "reason was {:?}",
+                    unmet[0].reason
+                );
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+
+        // Decrement → capacity opens up again.
+        counts.decrement("executor-a", &feature_name);
+        let post = matcher
+            .find_candidates(&[required("messaging.imessage", ">=1.0")])
+            .await
+            .expect("after decrement: must match again");
+        assert_eq!(post.len(), 1);
+        assert_eq!(post[0].executor_id, "executor-a");
+    }
+
+    /// Multiple matching executors → ordered by score desc, then
+    /// executor_id asc. With score = 1.0 for every match, the order
+    /// is purely lexicographic on `executor_id`. Stable across calls.
+    #[tokio::test]
+    async fn matcher_score_ordering_stable() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+        for id in ["executor-c", "executor-a", "executor-b"] {
+            store
+                .replace_features(
+                    id,
+                    &[descriptor_for(
+                        "browser.automation",
+                        "1.0.0",
+                        vec![],
+                        FeatureScope::SystemWide,
+                        FeatureHealth::Available,
+                    )],
+                )
+                .await
+                .unwrap();
+        }
+
+        let matcher = ExecutorPlacementMatcher::new(db.pool());
+        let first = matcher
+            .find_candidates(&[required("browser.automation", ">=1.0")])
+            .await
+            .expect("all three match");
+        let ids: Vec<_> = first.iter().map(|c| c.executor_id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "executor-a".to_string(),
+                "executor-b".to_string(),
+                "executor-c".to_string()
+            ],
+            "candidates must be sorted by executor_id asc when scores tie"
+        );
+
+        let second = matcher
+            .find_candidates(&[required("browser.automation", ">=1.0")])
+            .await
+            .expect("re-query returns the same set");
+        assert_eq!(
+            first, second,
+            "the same call returns identical results across invocations"
+        );
+    }
+
+    /// Empty `required_features` is the identity filter: every
+    /// executor that has any advertised row is a candidate. Useful
+    /// for "list every connected executor" callers.
+    #[tokio::test]
+    async fn matcher_empty_requirements_returns_all_executors() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+        for id in ["executor-x", "executor-y"] {
+            store
+                .replace_features(
+                    id,
+                    &[descriptor_for(
+                        "browser.automation",
+                        "1.0.0",
+                        vec![],
+                        FeatureScope::SystemWide,
+                        FeatureHealth::Available,
+                    )],
+                )
+                .await
+                .unwrap();
+        }
+        let matcher = ExecutorPlacementMatcher::new(db.pool());
+        let candidates = matcher.find_candidates(&[]).await.expect("identity filter");
+        let ids: Vec<_> = candidates.iter().map(|c| c.executor_id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec!["executor-x".to_string(), "executor-y".to_string()]
+        );
+    }
+
+    /// Unmet reasons are deduplicated across executors. Two
+    /// executors that BOTH fail "no advertised feature with this
+    /// name" for messaging.imessage yield ONE entry in the unmet
+    /// list, not two.
+    #[tokio::test]
+    async fn matcher_unmet_reasons_deduplicated() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+        for id in ["executor-a", "executor-b"] {
+            store
+                .replace_features(
+                    id,
+                    &[descriptor_for(
+                        "browser.automation",
+                        "1.0.0",
+                        vec![],
+                        FeatureScope::SystemWide,
+                        FeatureHealth::Available,
+                    )],
+                )
+                .await
+                .unwrap();
+        }
+        let matcher = ExecutorPlacementMatcher::new(db.pool());
+        let err = matcher
+            .find_candidates(&[required("messaging.imessage", ">=1.0")])
+            .await
+            .expect_err("nobody advertises messaging.imessage");
+        match err {
+            PlacementError::NoMatchingExecutor { unmet } => {
+                assert_eq!(unmet.len(), 1, "deduplicated across executors");
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn in_flight_counts_basic() {
+        let counts = InFlightSessionCounts::new();
+        let name = FeatureName::new("messaging.imessage").unwrap();
+        assert_eq!(counts.count("e1", &name), 0);
+        counts.increment("e1", &name);
+        counts.increment("e1", &name);
+        assert_eq!(counts.count("e1", &name), 2);
+        counts.decrement("e1", &name);
+        assert_eq!(counts.count("e1", &name), 1);
+        // Decrement on absent (different executor) is a no-op.
+        counts.decrement("e2", &name);
+        assert_eq!(counts.count("e2", &name), 0);
+        // Saturating decrement at 0.
+        counts.decrement("e1", &name);
+        counts.decrement("e1", &name);
+        assert_eq!(counts.count("e1", &name), 0);
+    }
+}

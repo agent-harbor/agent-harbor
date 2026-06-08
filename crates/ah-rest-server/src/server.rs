@@ -838,6 +838,13 @@ impl Server {
                 "/executors/summary",
                 get(handlers::executors::get_executor_summary),
             )
+            // Capability-aware placement dry-run (M8.f).  Runs the
+            // ExecutorPlacementMatcher against the current
+            // `executor_features` table without launching a session.
+            .route(
+                "/executor-features/placement-dryrun",
+                post(handlers::executor_features::placement_dryrun),
+            )
             // Projects and repositories
             .route("/projects", get(handlers::projects::list_projects))
             .route("/repos", get(handlers::projects::list_repositories))
