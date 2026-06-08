@@ -126,6 +126,7 @@
           # spawns it as a subprocess; tests panic with a clear
           # install hint if the binary is missing from PATH.
           pkgs.mailpit
+          ergochatForDevShell
 
           # Matrix-Channel M1: dendrite is a Go-based Matrix homeserver
           # used by the DendriteFixture test helper in
@@ -163,22 +164,31 @@
           pkgs.vault # HashiCorp Vault for PKI secrets engine tests
         ];
 
+      # IRC-Channel M1: ergo is a modern Go-based IRC server used by the
+      # ErgoFixture test helper in
+      # `crates/ah-rest-server/tests/irc_fixtures/`.  Mirrors the Mailpit
+      # pattern: the fixture spawns ergo as a subprocess; tests panic
+      # with a clear install hint if the binary is missing from PATH.
+      #
+      # nixpkgs declares `meta.platforms = [ *-linux ]` for ergochat and
+      # one of its history tests fails when run during the build phase on
+      # darwin, but the resulting binary works fine. Override with
+      # `doCheck = false` so we ship it in the macOS shell too — the IRC
+      # tests need the binary at runtime, not the upstream test suite.
+      ergochatForDevShell =
+        if isDarwin then
+          pkgs.ergochat.overrideAttrs (old: {
+            doCheck = false;
+            meta = old.meta // { platforms = pkgs.lib.platforms.unix; };
+          })
+        else
+          pkgs.ergochat;
+
       # Linux-specific packages
       linuxPackages = pkgs.lib.optionals isLinux (
         containerRuntimes
         ++ vaapiSupport
         ++ [
-          # IRC-Channel M1: ergo is a modern Go-based IRC server used by the
-          # ErgoFixture test helper in
-          # `crates/ah-rest-server/tests/irc_fixtures/`.  Mirrors the Mailpit
-          # pattern: the fixture spawns ergo as a subprocess; tests panic
-          # with a clear install hint if the binary is missing from PATH.
-          #
-          # Linux-only here because nixpkgs declares
-          # `meta.platforms = [ *-linux ]` for ergochat (the package builds
-          # on macOS, but upstream nixpkgs hasn't claimed it).  IRC tests
-          # on macOS gate on `skip_if_binary_unavailable!("ergo", ...)`.
-          pkgs.ergochat
           # Use Chromium on Linux for mermaid-cli's Puppeteer
           pkgs.chromium
           # OCR engine for YAML automation
