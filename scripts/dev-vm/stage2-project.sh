@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words lsregister initialised pluginkit fskit fskitd lsregister
 #
 # Stage 2 — Project layer.
 #
@@ -98,6 +99,34 @@ for i in $(seq 1 15); do
   sleep 2
 done
 
+# ── 2.5b Activate FSKit extension via enabledModules.plist + SIGHUP ──────
+# `just deploy-fskit-extension-dev` ends with `ah system enable-extensions`
+# which does this. We repeat it here as a hook-belt because (a) the just
+# recipe is `|| true`d above and may fail silently in headless SSH, and
+# (b) the smoke test `agentfs_fskit_provider_matrix_runs_successfully`
+# fails with "Module is disabled" if the plist isn't populated even when
+# pluginkit registration succeeded.
+echo ">>> Activating FSKit extension (writing enabledModules.plist + SIGHUP fskit_agent)..." >&2
+vm_ssh "$IP" 'set -e
+PLIST_DIR="$HOME/Library/Group Containers/group.com.apple.fskit.settings"
+PLIST="$PLIST_DIR/enabledModules.plist"
+mkdir -p "$PLIST_DIR"
+if [[ ! -f "$PLIST" ]]; then
+  plutil -create array "$PLIST"
+fi
+if ! plutil -convert json -o - "$PLIST" | grep -q "com.agentharbor.AgentHarbor.AgentHarborFS"; then
+  plutil -insert 0 -string "com.agentharbor.AgentHarbor.AgentHarborFS" "$PLIST"
+  echo "Added AgentHarborFS to enabledModules.plist"
+else
+  echo "AgentHarborFS already in enabledModules.plist"
+fi
+PID=$(pgrep fskit_agent || true)
+if [[ -n "$PID" ]]; then
+  kill -HUP "$PID"
+  echo "Sent SIGHUP to fskit_agent pid=$PID"
+fi
+sleep 1'
+
 # ── 2.6 Test filesystems + agentfs-daemon ───────────────────────────────
 vm_ssh "$IP" 'if ! grep -q "^user_allow_other" /etc/fuse.conf 2>/dev/null; then
     echo "user_allow_other" | sudo tee -a /etc/fuse.conf >/dev/null
@@ -113,7 +142,16 @@ vm_run_resilient "$IP" "stage2-start-snapshots-daemon" \
    source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh && \
    nix develop --command bash -c 'bash scripts/start-ah-fs-snapshots-daemon.sh --no-build || bash scripts/start-ah-fs-snapshots-daemon.sh'"
 
-# ── 2.7 Build helper test binaries ───────────────────────────────────────
+# ── 2.7 yarn install (JS test harnesses) ────────────────────────────────
+# Without this, every `ide-e2e-harness::*` and several `unified-e2e::*`
+# tests fail with "Couldn't find the node_modules state file".
+echo ">>> Running yarn install..." >&2
+vm_run_resilient "$IP" "stage2-yarn-install" \
+  "cd \$HOME/agent-harbor && \
+   source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh && \
+   nix develop --command bash -c 'yarn install --immutable'"
+
+# ── 2.8 Build helper test binaries ───────────────────────────────────────
 echo ">>> Building rust test helper binaries..." >&2
 vm_run_resilient "$IP" "stage2-build-test-bins" \
   "cd \$HOME/agent-harbor && \
@@ -121,7 +159,7 @@ vm_run_resilient "$IP" "stage2-build-test-bins" \
    STUBS=\$(nix build --no-link --print-out-paths nixpkgs#macfuse-stubs) && \
    nix develop --command bash -c 'export PKG_CONFIG_PATH_FOR_TARGET=\$STUBS/lib/pkgconfig:\$PKG_CONFIG_PATH_FOR_TARGET; export CARGO_INCREMENTAL=0; just build-rust-test-binaries'"
 
-# ── 2.8 Verification probe ───────────────────────────────────────────────
+# ── 2.9 Verification probe ───────────────────────────────────────────────
 echo ">>> Stage 2 verification..." >&2
 vm_ssh "$IP" 'set -e
 # 1. Repo is checked out with submodule populated
@@ -130,10 +168,16 @@ test -d ~/agent-harbor/platform/.git || test -f ~/agent-harbor/platform/.git || 
 # 2. FSKit extension shows up in pluginkit
 pluginkit -m -p com.apple.fskit.fsmodule | grep -q "com.agentharbor.AgentHarbor.AgentHarborFS" \
   || { echo "FAIL: FSKit extension not in pluginkit"; exit 1; }
-# 3. Helper binaries built
+# 3. FSKit extension is enabled (not just registered)
+plutil -convert json -o - "$HOME/Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist" \
+  2>/dev/null | grep -q "com.agentharbor.AgentHarbor.AgentHarborFS" \
+  || { echo "FAIL: FSKit extension not in enabledModules.plist"; exit 1; }
+# 4. yarn install populated node_modules
+test -f ~/agent-harbor/node_modules/.yarn-state.yml || { echo "FAIL: yarn install did not populate node_modules"; exit 1; }
+# 5. Helper binaries built
 test -x ~/agent-harbor/target/debug/agentfs-e2e-test-helper || { echo "FAIL: no agentfs-e2e-test-helper"; exit 1; }
 test -x ~/agent-harbor/target/debug/mock-tui-dashboard || { echo "FAIL: no mock-tui-dashboard"; exit 1; }
-# 4. ah-fs-snapshots-daemon is running
+# 6. ah-fs-snapshots-daemon is running
 launchctl list | grep -q ah-fs-snapshots-daemon || { echo "FAIL: snapshots daemon not running"; exit 1; }
 echo "Stage 2 verification PASSED"' ||
   {

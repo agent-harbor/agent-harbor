@@ -3,6 +3,8 @@ name: onboard-project-vm
 description: Author project-specific scripts that prepare a sandboxed VM for development of a particular project (clone, build, test). Use when the user asks to "set up VM-based testing", "onboard project X to Agent Harbor", "prepare a dev VM for project Y", or whenever a project needs reproducible, Docker-like layered VM provisioning on top of an Agent-Harbor base image.
 ---
 
+<!-- cspell:words fooding startingpoint storepath rebundle cirruslabs lsregister initialised dogfooding -->
+
 ## Onboard Project VM — Authoring Guide
 
 This skill helps you produce project-specific scripts that bring a sandboxed VM (Tart on macOS hosts, libvirt/QEMU on Linux, Hyper-V on Windows) from the Agent-Harbor base image to a state where the project's `just test` (or equivalent) succeeds — and structures that work as **cacheable layers** so re-running is cheap.
@@ -17,6 +19,8 @@ It is the operator-facing companion to `specs/Public/Session-Starting-Points.md`
 - A project's tests fail with "binary X not found" / "extension not deployed" / "codesign failed" inside a fresh VM — those failures usually mean the project needs a proper layered prep script.
 
 Do **not** use this skill to author the base image itself — that lives in `metacraft/ah-vm-image-templates/` (Tart Packer) and is shipped per release by Agent Harbor. Your output assumes a working base image exists.
+
+For the broader image-layering model (pristine OS → AH base image → project layer → starting point), see [`metacraft/ah-vm-image-templates/docs/layered-image-architecture.md`](https://github.com/agent-harbor/agent-harbor/blob/main/ah-lib/skills/Onboard-Project-VM.md). The base image is expected to include the Agent Harbor app installed in `/Applications`, the FSKit extension activated, and `systemextensionsctl developer on` already executed — your project layer just overwrites the app bundle when iterating on extension code.
 
 ### Architecture: three cacheable layers
 
@@ -65,6 +69,7 @@ Snapshot creation in Tart: `tart stop <work>` → `tart clone <work> <snapshot-n
 ### Cache-key inputs (what to hash per stage)
 
 **Stage 1 (Toolchain):**
+
 - Pinned Nix installer version (or `nix --version` output if pre-installed)
 - Cachix substituter list (URLs + public keys)
 - Code-signing identity SHA-1 (if the project signs binaries; macOS/iOS only)
@@ -73,12 +78,14 @@ Snapshot creation in Tart: `tart stop <work>` → `tart clone <work> <snapshot-n
 - Shim/wrapper script versions (e.g. `codesign-shim`, `pkg-config-wrapper`)
 
 **Stage 2 (Project):**
+
 - `flake.lock` (if using Nix)
 - Top-level lock files: `Cargo.lock`, `package.json` + `yarn.lock`/`package-lock.json`, `Gemfile.lock`, `go.sum`, etc.
 - Files that drive deployment of system-level extensions: e.g. for AgentFS that's `nix/devshell.nix` + `adapters/macos/xcode/AgentFSKitExtension/**/*.swift` + the relevant `Justfile` lines
 - Test-fixture setup scripts (`scripts/create-test-filesystems.sh`, daemon launchers)
 
 **Stage 3 (Starting Point):**
+
 - `git rev-parse HEAD` for clean mode
 - For dirty mode: `git rev-parse HEAD` + sha256 of `git diff HEAD` + sha256 of untracked-but-not-ignored files
 
@@ -117,7 +124,7 @@ prepare-dev-vm vm-name="<project>-dev" stage="starting-point":
 2. **`security export -t identities -f pkcs12` exports ALL identities.** `rcodesign` then picks the **first** one, which is rarely the one you want. Use openssl `-legacy` to split the bundle, match cert ↔ key by modulus, and rebundle a single-identity .p12. See `cert-export.sh` skeleton below.
 
 3. **macFUSE / FSKit / System Extensions need user approval via System Settings** in the general case. In a fresh test VM you usually don't want to handle that interactively. Two escape hatches:
-   - **macFUSE**: don't install it; generate a stub `/usr/local/lib/libfuse.2.dylib` from the macFUSE-stubs `.tbd` symbol list (sufficient for dyld load; tests that *actually mount* still need a runtime gate — typically an `AH_TEST_FUSE_UNAVAILABLE` env var consulted by the test's `transport_available()`).
+   - **macFUSE**: don't install it; generate a stub `/usr/local/lib/libfuse.2.dylib` from the macFUSE-stubs `.tbd` symbol list (sufficient for dyld load; tests that _actually mount_ still need a runtime gate — typically an `AH_TEST_FUSE_UNAVAILABLE` env var consulted by the test's `transport_available()`).
    - **FSKit/System Extensions**: when SIP is disabled in the VM (it is in cirruslabs base images), the `pluginkit` registration that `LaunchServices.lsregister` performs is enough for `pluginkit -m -p com.apple.fskit.fsmodule` to list the extension. No explicit `systemextensionsctl developer on` (which needs GUI auth) and no `OSSystemExtensionRequest` (also GUI) is required.
 
 4. **Apple WWDR intermediate cert is not in fresh VM keychains** even if SIP is disabled. Cert imports succeed but `security find-identity -v -p codesigning` shows zero matches because the trust chain can't be built. Always fetch `https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer` and `security import` it alongside.
@@ -245,7 +252,7 @@ Quick smoke test: `just prepare-dev-vm --stage starting-point && tart_ssh "$VM_N
 - **Don't `cargo clean` mid-pipeline.** Same reason; see the disk-budget pattern above.
 - **Don't bake credentials into snapshots that you publish.** The Stage 1 snapshot contains the operator's signing identity. Keep it local to the operator; do not push it to `ghcr.io/agent-harbor/<project>-toolchain`.
 - **Don't merge Stage 1 + Stage 2** unless you've audited cert-rotation frequency. Merging means every quarterly cert rotation invalidates the whole project layer (including `nix develop` warmup which can take 30+ minutes).
-- **Don't skip the verification probe.** Snapshotting a half-broken state is the worst failure mode — you've made the bug *fast*.
+- **Don't skip the verification probe.** Snapshotting a half-broken state is the worst failure mode — you've made the bug _fast_.
 
 ### Reading further
 
