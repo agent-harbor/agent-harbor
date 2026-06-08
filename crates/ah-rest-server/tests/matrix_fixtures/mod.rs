@@ -131,7 +131,32 @@ impl DendriteFixture {
         if !config_out.status.success() {
             panic!("generate-config failed with status {}", config_out.status);
         }
-        std::fs::write(&config_path, &config_out.stdout).expect("write dendrite.yaml");
+
+        // Sanitise the generated config: dendrite's `generate-config -ci`
+        // emits `type: std` in the logging block, but the Windows build
+        // of dendrite registers only `file` (and the file-rotating
+        // variants) — `log_windows.go::SetupHookLogging` aborts with
+        //   level=fatal msg="Unrecognised logging hook type: std"
+        // before the HTTP listener binds, and the fixture then trips its
+        // 20 s readiness probe with "dendrite subprocess did not become
+        // ready". Replacing `type: std` with `type: file` is sufficient
+        // — dendrite still writes to the log path the config carries,
+        // it just goes through the cross-platform file hook.
+        let mut config_text = String::from_utf8(config_out.stdout)
+            .expect("generate-config produced non-UTF-8 yaml");
+        if cfg!(windows) {
+            config_text = config_text.replace("- type: std", "- type: file");
+        }
+        std::fs::write(&config_path, &config_text).expect("write dendrite.yaml");
+
+        // generate-config writes `params.path: <dir>/log` for the file
+        // hook but does NOT create the directory itself; dendrite then
+        // spams stderr with `Error writing to logfile: The system cannot
+        // find the path specified` on every log statement. Those errors
+        // are not fatal (the HTTP listener still binds and tests still
+        // pass), but they balloon the test output and would mask real
+        // startup failures. Pre-creating the dir keeps the run quiet.
+        let _ = std::fs::create_dir_all(dir_path.join("log"));
 
         // 3. Spawn the long-running dendrite server.  Run from the
         //    tempdir so the relative `matrix_key.pem` path in the
