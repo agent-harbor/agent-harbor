@@ -396,6 +396,10 @@ impl MockServerDependencies {
             // use `DefaultServerDependencies` against a per-test sqlite
             // file (which builds the registry with the WebUiInboxSink).
             notification_sinks: ah_notification_routing::SinkRegistry::new(),
+            // Notification-Routing A.3: no resolver in mock deps; mirrors
+            // the `None` store above.  Resolver-dependent tests use the
+            // default deps path.
+            notification_resolver: None,
         };
 
         Ok(Self {
@@ -1724,6 +1728,10 @@ impl RealAgentDependencies {
             // use `DefaultServerDependencies` against a per-test sqlite
             // file (which builds the registry with the WebUiInboxSink).
             notification_sinks: ah_notification_routing::SinkRegistry::new(),
+            // Notification-Routing A.3: no resolver in mock deps; mirrors
+            // the `None` store above.  Resolver-dependent tests use the
+            // default deps path.
+            notification_resolver: None,
         };
 
         Ok(Self {

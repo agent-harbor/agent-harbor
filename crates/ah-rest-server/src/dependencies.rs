@@ -222,6 +222,17 @@ impl DefaultServerDependencies {
             notification_sinks.register(sink as std::sync::Arc<dyn ah_notification_routing::Sink>);
         }
 
+        // Notification-Routing A.3: build the route resolver alongside
+        // the store + sink registry so the publish path consults the
+        // full DelegatedAgent → User → Tenant → BuiltInDefault
+        // precedence chain.  The resolver holds the shipped built-in
+        // routes in-memory (see `ah_notification_routing::builtin`); no
+        // DB writes are required at boot.
+        let notification_resolver: Option<Arc<ah_notification_routing::RouteResolver>> =
+            notification_routes
+                .as_ref()
+                .map(|store| Arc::new(ah_notification_routing::RouteResolver::new(store.clone())));
+
         // Create AHR event writer registry if recordings directory is configured
         let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
             Arc::new(AhrEventWriterRegistry::new(
@@ -513,6 +524,9 @@ impl DefaultServerDependencies {
             // Notification-Routing A.2 — registry built above; populated
             // with the WebUI inbox sink when the store is wired.
             notification_sinks,
+            // Notification-Routing A.3 — resolver built alongside the
+            // store; `Some(_)` exactly when the store is `Some(_)`.
+            notification_resolver,
         };
 
         Ok(Self {

@@ -199,6 +199,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         matrix_sync_worker: None,
         notification_routes: None,
         notification_sinks: ah_notification_routing::SinkRegistry::new(),
+        notification_resolver: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

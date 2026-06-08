@@ -2094,6 +2094,14 @@ pub struct AppState {
     /// notification store is `None`, the registry is empty but still
     /// initialized so test code can inject mock sinks.
     pub notification_sinks: ah_notification_routing::SinkRegistry,
+
+    /// Notification-Routing A.3: route resolver carrying the in-memory
+    /// built-in default routes alongside the persistent store handle.
+    /// `Some(_)` exactly when `notification_routes` is `Some(_)`; the
+    /// resolver and the store share the same SqlitePool so the resolver
+    /// sees DB writes made by the routes-CRUD endpoints without an extra
+    /// connection.
+    pub notification_resolver: Option<std::sync::Arc<ah_notification_routing::RouteResolver>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

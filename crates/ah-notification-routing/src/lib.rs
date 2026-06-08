@@ -3,19 +3,19 @@
 
 //! Notification Routing subsystem for Agent Harbor.
 //!
-//! Through Milestone A.2 of `Notification-Routing.milestones.org`:
+//! Through Milestone A.3 of `Notification-Routing.milestones.org`:
 //! the data model, sqlx-backed persistence for `notification_routes`,
 //! `notifications`, and `notification_deliveries`, the migration that
 //! creates the three tables, the CRUD REST handlers behind
 //! `/api/v1/notification-routes`, the [`Sink`] trait + [`SinkRegistry`],
 //! the [`WebUiInboxSink`] implementation, the
-//! [`BasicNotificationRouter`] (default-to-WebUiInbox path), and the
+//! [`BasicNotificationRouter`] backed by the full
+//! DelegatedAgent → User → Tenant → BuiltInDefault [`RouteResolver`], the
+//! shipped [`builtin::builtin_routes`] defaults, and the
 //! publish / list / acknowledge REST handlers behind
 //! `/api/v1/notifications`.
 //!
 //! Out of scope (later milestones):
-//!   * Full DelegatedAgent → User → Tenant → BuiltInDefault route
-//!     evaluation engine (A.3).
 //!   * Chat-session sink (A.4).
 //!   * Email sink (A.5).
 //!   * Response state machine + retraction + `publish_and_await` (A.6).
@@ -25,14 +25,17 @@
 //!
 //! [`Notification-Routing.md`]: https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Notification-Routing.md
 
+pub mod builtin;
 pub mod handlers;
 pub mod model;
+pub mod resolver;
 pub mod router;
 pub mod sink;
 pub mod sinks;
 pub mod state_machine;
 pub mod store;
 
+pub use builtin::{BUILTIN_OWNER_ID, BUILTIN_TENANT_ID, builtin_routes};
 pub use handlers::{
     CallingUser, NotificationApiState, NotificationRoutesState, TenantId, notifications_router,
     router as routes_router,
@@ -46,6 +49,7 @@ pub use model::{
     RecipientMatcher, ResponsePayload, RouteId, SinkCapabilities, SinkKind, SourcePatternMatcher,
     TimeWindow, Urgency,
 };
+pub use resolver::{ResolverError, RouteResolver, match_filter};
 pub use router::{
     BasicNotificationRouter, NotificationRouter, ResolvedNotification, RouterError, publish_with,
 };

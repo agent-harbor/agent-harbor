@@ -224,6 +224,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         matrix_sync_worker: None,
         notification_routes: None,
         notification_sinks: ah_notification_routing::SinkRegistry::new(),
+        notification_resolver: None,
     };
 
     let server = Server::with_state(config, state).await?;

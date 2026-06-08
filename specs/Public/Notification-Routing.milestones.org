@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin Phase A.3 — full route evaluation engine (DelegatedAgent → User → Tenant → BuiltInDefault precedence, match-filter evaluation, FanoutMode::FirstAvailable / AllMatching).
+  :next_steps: Begin Phase A.4 — chat_session sink (ChatSessionSink: locates the user's active manager-agent chat session and injects an inbound message with structured metadata; falls back to webui_inbox when no active session).
   :last_updated: 2026-06-08
-  :current_milestone: A.2
+  :current_milestone: A.3
   :executive_summary: Implementation plan for [[file:Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
   :related_specs: [[file:Notification-Routing.md][Notification-Routing.md]], [[file:Communication-Channels.md][Communication-Channels.md]], [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
@@ -162,7 +162,8 @@
 
 ** A.3: Route evaluation engine (matcher + priority + fanout)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on: A.2
    :END:
 
@@ -173,41 +174,54 @@
    from =builtin_routes()=.
 
 *** Deliverables
-    - [ ] =src/resolver.rs= — route resolution + match filter
+    - [X] =src/resolver.rs= — route resolution + match filter
       evaluation per the spec's §"Route resolution order"
-    - [ ] =src/builtin.rs= — =builtin_routes()= shipping the
+    - [X] =src/builtin.rs= — =builtin_routes()= shipping the
       Critical→fan-out, AutomationTwoFactor/Captcha/LoginExpired
-      defaults, and the catch-all WebUiInbox default
-    - [ ] Match filter evaluation: kind, urgency_min, source pattern,
-      time_of_day, recipient
-    - [ ] FanoutMode::FirstAvailable, AllMatching (NofM deferred)
-    - [ ] Integration of resolver into the publish path
-    - [ ] Integration test for each routing precedence level
+      defaults, and the catch-all WebUiInbox default (PresenceAware
+      sink_kind substituted with WebUiInbox in A.3 — see deviation
+      note in =src/builtin.rs= top docs; the route shape is shipped
+      as-spec, only the sink_kind discriminator differs until the
+      PresenceAware sink lands)
+    - [X] Match filter evaluation: kind, urgency_min, source pattern,
+      time_of_day (UTC-only at A.3; non-UTC timezones treated as
+      UTC + tracing::debug! — chrono-tz isn't a workspace dep yet),
+      recipient.  =presence_state= is deferred (conservatively
+      no-matches so the resolver falls through to lower-precedence
+      routes).
+    - [X] FanoutMode::FirstAvailable, AllMatching (NofM deferred —
+      treated as FirstAvailable for A.3; A.6 lands the response
+      state machine that NofM needs)
+    - [X] Integration of resolver into the publish path
+    - [X] Integration test for each routing precedence level
+    - [X] Last-resort fallback to webui_inbox when no resolved
+      route's sink is registered/available (documented in
+      =BasicNotificationRouter::select_sinks=)
 
 *** Verification
     - test_name: route_precedence_user_overrides_tenant
       description: Tenant route says all DraftApproval → email; user route says all DraftApproval → webui_inbox; user's notifications deliver to webui_inbox only.
-      status: pending
+      status: passing
 
     - test_name: route_precedence_delegated_agent_overrides_user
       description: DelegatedAgent-scoped route for kind=DraftApproval; user-scoped route for kind=DraftApproval; notifications from that delegated agent follow the DA route, not the user route.
-      status: pending
+      status: passing
 
     - test_name: builtin_critical_fans_out
       description: With no user/tenant routes, an urgency=Critical notification fans out to webui_inbox + presence_aware (resolves to webui_inbox when no presence info).
-      status: pending
+      status: passing
 
     - test_name: match_filter_urgency_min
       description: Route with urgency_min=High matches High and Critical notifications; not Low or Medium.
-      status: pending
+      status: passing
 
     - test_name: fanout_all_matching
       description: Multiple matching routes with AllMatching FanoutMode all fire; multiple Deliveries created.
-      status: pending
+      status: passing
 
     - test_name: route_time_of_day_filter
       description: Route with time_of_day=08:00-22:00 only fires within window; outside window, falls through to lower-priority route.
-      status: pending
+      status: passing
 
 *** Key Source Files
     - crates/ah-notification-routing/src/resolver.rs (new)

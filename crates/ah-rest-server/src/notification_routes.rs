@@ -43,7 +43,17 @@ use axum::{
 pub fn build_inner_router(state: &AppState) -> Option<Router> {
     let store = state.notification_routes.clone()?;
     let nr_state = NotificationRoutesState::new(store.clone());
-    let api_state = NotificationApiState::new(store, state.notification_sinks.clone());
+    // Notification-Routing A.3: prefer the resolver wired at boot
+    // (carries the built-in default routes); fall back to a fresh
+    // resolver derived from the store when, for any reason, the deps
+    // builder produced a `None` (shouldn't happen given the store is
+    // `Some(_)` here, but we keep the fallback so the route surface
+    // doesn't 503 on an unrelated dependency-wiring bug).
+    let api_state = if let Some(resolver) = state.notification_resolver.clone() {
+        NotificationApiState::with_resolver(store, state.notification_sinks.clone(), resolver)
+    } else {
+        NotificationApiState::new(store, state.notification_sinks.clone())
+    };
     let routes = routes_router(nr_state);
     let inbox = notifications_router(api_state);
     Some(routes.merge(inbox).layer(axum::middleware::from_fn(inject_tenant_id)))

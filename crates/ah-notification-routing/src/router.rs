@@ -1,29 +1,35 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The [`NotificationRouter`] trait + its A.2 implementation, [`BasicNotificationRouter`].
+//! The [`NotificationRouter`] trait + its A.3 implementation, [`BasicNotificationRouter`].
 //!
 //! See `specs/Public/Notification-Routing.md` §"Rust API for Sources" for
-//! the wire contract.  A.2's implementation is intentionally minimal:
+//! the wire contract.
 //!
 //!   1. Persist the [`Notification`].
-//!   2. Pick sinks via the A.2 "always default to WebUiInbox" shortcut
-//!      (the full route evaluation engine lands in A.3).
-//!   3. Create a [`Delivery`] per selected sink, call
+//!   2. Resolve the matching routes via [`RouteResolver`] (full
+//!      DelegatedAgent → User → Tenant → BuiltInDefault precedence chain).
+//!   3. Map each resolved route's `sink_kind` to the matching
+//!      `Arc<dyn Sink>` in the registry, applying the route's
+//!      [`FanoutMode`].
+//!   4. Create a [`Delivery`] per selected sink, call
 //!      [`Sink::deliver`](crate::sink::Sink::deliver), and update the
 //!      delivery + parent notification state.
 //!
-//! `publish_and_await` is stubbed: A.2 returns [`RouterError::NotYetImplemented`]
+//! `publish_and_await` is stubbed: A.3 returns [`RouterError::NotYetImplemented`]
 //! for that path; A.6 lands the tokio-oneshot resolver.
 
 use crate::model::{
-    DeliveryState, NewNotification, Notification, NotificationState, ResponsePayload,
+    DeliveryState, FanoutMode, NewNotification, Notification, NotificationRoute, NotificationState,
+    ResponsePayload, SinkKind,
 };
+use crate::resolver::{ResolverError, RouteResolver};
 use crate::sink::{Sink, SinkError, SinkRegistry};
 use crate::sinks::WEBUI_INBOX_SINK_ID;
 use crate::store::{NotificationStore, StoreError};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Errors returned by the [`NotificationRouter`] API.
@@ -41,9 +47,20 @@ pub enum RouterError {
     /// `AllSinksFailed` because routing didn't even attempt a delivery.
     #[error("no sink selected for notification {0}")]
     NoSinkSelected(uuid::Uuid),
-    /// A.6 feature — A.2 returns this when `publish_and_await` is called.
+    /// The resolver failed to fetch candidate routes.
+    #[error("route resolver error: {0}")]
+    Resolver(String),
+    /// A.6 feature — A.3 returns this when `publish_and_await` is called.
     #[error("not yet implemented (lands in A.6): {0}")]
     NotYetImplemented(&'static str),
+}
+
+impl From<ResolverError> for RouterError {
+    fn from(err: ResolverError) -> Self {
+        match err {
+            ResolverError::Store(s) => RouterError::Store(s),
+        }
+    }
 }
 
 /// Result of [`NotificationRouter::publish_and_await`].
@@ -80,13 +97,21 @@ pub trait NotificationRouter: Send + Sync {
     ) -> Result<ResolvedNotification, RouterError>;
 }
 
-/// A.2 implementation of [`NotificationRouter`] — minimal happy-path
-/// only, defaults to the WebUI inbox sink.  A.3 replaces the sink
-/// selection with the real resolver; A.6 wires `publish_and_await`.
+/// A.3 implementation of [`NotificationRouter`].
+///
+/// Consults the [`RouteResolver`] for the matching routes, maps each
+/// resolved route's `sink_kind` onto a registered `Arc<dyn Sink>`, then
+/// applies the per-route [`FanoutMode`].  If the resolver returns no
+/// routes (or no matching sink is registered for any of them), the
+/// router falls back to a hard-coded last-resort delivery to
+/// [`WEBUI_INBOX_SINK_ID`] — this guarantees a misconfigured user-scoped
+/// rule (e.g. pointing at an email sink that isn't yet available) never
+/// silently drops the notification.
 #[derive(Clone)]
 pub struct BasicNotificationRouter {
     store: Arc<NotificationStore>,
     registry: SinkRegistry,
+    resolver: Arc<RouteResolver>,
     /// Tenant id under which notifications get persisted.  Carried on
     /// the router so callers (the REST handler) can pass it once at
     /// construction time instead of threading it through every
@@ -96,24 +121,145 @@ pub struct BasicNotificationRouter {
 }
 
 impl BasicNotificationRouter {
+    /// Build a router that uses the standard [`RouteResolver`] (with
+    /// shipped built-in defaults from [`crate::builtin::builtin_routes`]).
     pub fn new(store: Arc<NotificationStore>, registry: SinkRegistry, tenant_id: String) -> Self {
+        let resolver = Arc::new(RouteResolver::new(store.clone()));
         Self {
             store,
             registry,
+            resolver,
             tenant_id,
         }
     }
 
-    /// Resolve the list of sinks to deliver to.  A.2 implementation:
-    /// always pick the WebUI inbox sink when registered; otherwise
-    /// return an empty list so the caller surfaces `NoSinkSelected`.
-    /// The full DelegatedAgent → User → Tenant → BuiltInDefault
-    /// precedence chain lands in A.3.
-    fn select_sinks(&self, _notif: &Notification) -> Vec<Arc<dyn Sink>> {
-        match self.registry.get(WEBUI_INBOX_SINK_ID) {
-            Some(s) => vec![s],
-            None => vec![],
+    /// Build a router with an externally-constructed [`RouteResolver`].
+    /// Lets the dependency wiring share a single resolver across the
+    /// REST handlers + the in-process publish path.
+    pub fn with_resolver(
+        store: Arc<NotificationStore>,
+        registry: SinkRegistry,
+        resolver: Arc<RouteResolver>,
+        tenant_id: String,
+    ) -> Self {
+        Self {
+            store,
+            registry,
+            resolver,
+            tenant_id,
         }
+    }
+
+    /// Resolve the list of (sink, fanout) deliveries for `notif`.  Returns
+    /// a vector of `(sink, fanout_mode)` tuples sorted in route priority
+    /// order; the caller materializes the final list per the
+    /// [`FanoutMode`] semantics.
+    ///
+    /// Falls back to [`WEBUI_INBOX_SINK_ID`] when:
+    ///   * the resolver returns no matching routes (e.g. catch-all
+    ///     built-in is disabled), OR
+    ///   * none of the resolved routes' sinks are registered AND
+    ///     available.
+    ///
+    /// The fallback is documented in the module docs and surfaces via
+    /// the integration tests — it ensures notifications never silently
+    /// drop, even when a misconfigured user rule routes to a sink kind
+    /// that isn't wired (e.g. EmailSink before A.5 lands).
+    async fn select_sinks(&self, notif: &Notification) -> Result<Vec<Arc<dyn Sink>>, RouterError> {
+        let routes = self.resolver.resolve(notif).await?;
+        let mut chosen = self.apply_fanout(&routes).await;
+        if chosen.is_empty() {
+            // Last-resort fallback.  Keep the warning at info level —
+            // operators may legitimately rely on this path when they're
+            // mid-configuration; the spec calls this out as a feature,
+            // not a misconfiguration alarm.
+            tracing::info!(
+                notification_id = %notif.id,
+                "no resolved route had a registered + available sink; \
+                 falling back to webui_inbox last-resort delivery",
+            );
+            if let Some(s) = self.registry.get(WEBUI_INBOX_SINK_ID) {
+                chosen.push(s);
+            }
+        }
+        Ok(chosen)
+    }
+
+    /// Map resolved routes to concrete sinks per their [`FanoutMode`].
+    /// Routes are walked in priority order; the first route's fanout
+    /// drives the selection algorithm.  Same-kind sinks across multiple
+    /// routes are deduplicated.
+    ///
+    /// `NofM` is treated as `FirstAvailable` for A.3 — full N-of-M
+    /// redundancy lands in A.6 alongside the response state machine.
+    async fn apply_fanout(&self, routes: &[NotificationRoute]) -> Vec<Arc<dyn Sink>> {
+        // Group routes by FanoutMode.  The router's behavior is
+        // governed by the **first** (highest-priority) route's fanout —
+        // if it's AllMatching we collect every route; if it's
+        // FirstAvailable we walk in priority order and pick the first
+        // available; if it's NofM we treat it as FirstAvailable.
+        let Some(driver) = routes.first() else {
+            return Vec::new();
+        };
+
+        // Materialize candidate sinks (in priority order) without
+        // duplicates.  BTreeMap keeps the iteration order deterministic
+        // for the AllMatching branch.
+        let mut seen: BTreeMap<String, Arc<dyn Sink>> = BTreeMap::new();
+        let mut ordered: Vec<Arc<dyn Sink>> = Vec::new();
+        for r in routes {
+            if let Some(sink) = self.lookup_sink_for_kind(&r.sink_kind) {
+                let id = sink.sink_id().to_string();
+                if seen.insert(id, sink.clone()).is_none() {
+                    ordered.push(sink);
+                }
+            }
+        }
+
+        match driver.fanout {
+            FanoutMode::AllMatching => {
+                // Filter by availability so a misconfigured sink doesn't
+                // wedge the fanout.  An unavailable sink is dropped
+                // from the All set rather than failing the whole
+                // dispatch.
+                let mut out = Vec::with_capacity(ordered.len());
+                for s in ordered {
+                    if s.is_available().await {
+                        out.push(s);
+                    } else {
+                        tracing::debug!(
+                            sink_id = s.sink_id(),
+                            "skipping unavailable sink in AllMatching fanout",
+                        );
+                    }
+                }
+                out
+            }
+            FanoutMode::FirstAvailable | FanoutMode::NofM { .. } => {
+                // Walk priority order; pick the first available sink.
+                for s in ordered {
+                    if s.is_available().await {
+                        return vec![s];
+                    }
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Look up a sink in the registry by its `SinkKind` discriminator.
+    /// Returns the first registered sink whose `sink_kind()` matches —
+    /// for built-in kinds (WebUiInbox) this is unambiguous; for
+    /// CommunicationChannel(*) variants the route's inner channel id
+    /// would in principle drive the choice, but A.3 doesn't yet wire
+    /// channel-adapter sinks, so the simple kind-match suffices.
+    fn lookup_sink_for_kind(&self, kind: &SinkKind) -> Option<Arc<dyn Sink>> {
+        let sinks = self.registry.list_kind(kind);
+        // Tiebreak: prefer the WebUiInbox singleton when multiple sinks
+        // claim the same kind (shouldn't happen for WebUiInbox at A.3
+        // — there's exactly one — but we want the lookup to be
+        // deterministic if a future test registers a mock alongside).
+        sinks.into_iter().min_by_key(|s| s.sink_id().to_string())
     }
 }
 
@@ -129,9 +275,8 @@ impl NotificationRouter for BasicNotificationRouter {
             .await?;
         notif.state = NotificationState::Routing;
 
-        // 3. Pick sinks.  A.2 always selects WebUiInbox; A.3 plugs the
-        // resolver here.
-        let sinks = self.select_sinks(&notif);
+        // 3. Pick sinks via the A.3 resolver + fanout selection.
+        let sinks = self.select_sinks(&notif).await?;
         if sinks.is_empty() {
             self.store
                 .update_notification_state(&self.tenant_id, notif.id, NotificationState::Failed)

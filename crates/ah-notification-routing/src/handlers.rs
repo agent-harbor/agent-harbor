@@ -18,6 +18,7 @@ use crate::model::{
     NotificationKind, NotificationKindMatcher, NotificationRecipient, NotificationRoute,
     NotificationRoutePatch, NotificationState, OwnerScope, RouteId,
 };
+use crate::resolver::RouteResolver;
 use crate::router::{BasicNotificationRouter, NotificationRouter, RouterError};
 use crate::sink::SinkRegistry;
 use crate::store::{ListNotificationsFilters, ListRoutesFilter, NotificationStore, StoreError};
@@ -316,6 +317,7 @@ impl From<RouterError> for HandlerError {
             RouterError::NoSinkSelected(id) => {
                 HandlerError::Internal(format!("no sink selected for notification {id}"))
             }
+            RouterError::Resolver(msg) => HandlerError::Internal(format!("route resolver: {msg}")),
             RouterError::NotYetImplemented(reason) => {
                 HandlerError::BadRequest(format!("not yet implemented: {reason}"))
             }
@@ -325,19 +327,46 @@ impl From<RouterError> for HandlerError {
 
 /// Application state for the `/api/v1/notifications*` endpoints.
 ///
-/// Bundles the store and the sink registry so handlers can build a
+/// Bundles the store + sink registry + resolver so handlers can build a
 /// `BasicNotificationRouter` per request without threading dependencies
-/// through the function signatures.  Cheap to clone — both fields are
+/// through the function signatures.  Cheap to clone — every field is
 /// `Arc`-shared.
 #[derive(Clone)]
 pub struct NotificationApiState {
     pub store: Arc<NotificationStore>,
     pub registry: SinkRegistry,
+    /// A.3 route resolver.  When `None`, the [`BasicNotificationRouter`]
+    /// constructed per request falls back to its own resolver built from
+    /// the store.  Tests that want to drive the resolver with a custom
+    /// built-in route set can wire a resolver here.
+    pub resolver: Option<Arc<RouteResolver>>,
 }
 
 impl NotificationApiState {
+    /// Build a state with the default resolver (the router will build
+    /// one from the store on each publish).
     pub fn new(store: Arc<NotificationStore>, registry: SinkRegistry) -> Self {
-        Self { store, registry }
+        Self {
+            store,
+            registry,
+            resolver: None,
+        }
+    }
+
+    /// Build a state with an explicit resolver.  Used by the rest-server
+    /// boot path so resolver construction (including built-in route
+    /// vector allocation) happens once at startup rather than per
+    /// request.
+    pub fn with_resolver(
+        store: Arc<NotificationStore>,
+        registry: SinkRegistry,
+        resolver: Arc<RouteResolver>,
+    ) -> Self {
+        Self {
+            store,
+            registry,
+            resolver: Some(resolver),
+        }
     }
 }
 
@@ -412,11 +441,19 @@ async fn create_notification(
     State(state): State<NotificationApiState>,
     Json(body): Json<NewNotification>,
 ) -> Result<(StatusCode, Json<Notification>), HandlerError> {
-    let router = BasicNotificationRouter::new(
-        state.store.clone(),
-        state.registry.clone(),
-        tenant.0.clone(),
-    );
+    let router = match state.resolver.as_ref() {
+        Some(resolver) => BasicNotificationRouter::with_resolver(
+            state.store.clone(),
+            state.registry.clone(),
+            resolver.clone(),
+            tenant.0.clone(),
+        ),
+        None => BasicNotificationRouter::new(
+            state.store.clone(),
+            state.registry.clone(),
+            tenant.0.clone(),
+        ),
+    };
     let notif = router.publish(body).await?;
     Ok((StatusCode::CREATED, Json(notif)))
 }
