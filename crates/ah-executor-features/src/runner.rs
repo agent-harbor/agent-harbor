@@ -32,7 +32,7 @@ impl Default for ProbeRunner {
 }
 
 /// Result of running every probe registered on a [`ProbeRunner`].
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ProbeOutcome {
     /// Every detected feature, sorted by [`FeatureDescriptor::name`].
     pub features: Vec<FeatureDescriptor>,

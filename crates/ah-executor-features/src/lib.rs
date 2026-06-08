@@ -22,8 +22,12 @@
 // (which has fields).
 #![allow(clippy::default_constructed_unit_structs)]
 
+pub mod manifest;
+pub mod manifest_watcher;
 pub mod probes;
 pub mod runner;
 
+pub use manifest::{FeatureManifest, FeatureOverride, MergedFeatures, merge_with_manifest};
+pub use manifest_watcher::{ManifestWatcher, ProbeOutcomeWithManifest};
 pub use probes::Probe;
 pub use runner::{ProbeOutcome, ProbeRunner};

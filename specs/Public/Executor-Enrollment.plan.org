@@ -984,7 +984,8 @@ References (specs + key source files):
 
 ** M8.c: Executor-side YAML manifest reader + merge
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on: M8.b
    :END:
 
@@ -993,26 +994,26 @@ References (specs + key source files):
    per the spec rules: probes → manifest overrides → manifest adds.
 
 *** Deliverables
-    - [ ] YAML parser via =serde_yaml=.
-    - [ ] =FeatureManifest= struct: =features=, =overrides=.
-    - [ ] Merge: probe results first, manifest overrides patch
+    - [X] YAML parser via =serde_yaml=.
+    - [X] =FeatureManifest= struct: =features=, =overrides=.
+    - [X] Merge: probe results first, manifest overrides patch
       matching entries, manifest features append (no duplicate names).
-    - [ ] Hot-reload on SIGHUP (Unix) / file-watch (Windows): re-read
+    - [X] Hot-reload on SIGHUP (Unix) / file-watch (Windows): re-read
       + re-probe + recompute hash.
-    - [ ] Cross-platform paths + env-var override.
+    - [X] Cross-platform paths + env-var override.
 
 *** Verification
     - test_name: manifest_merge_overrides_apply
       description: Probe detects browser.automation Available; manifest override sets Unavailable; merged result Unavailable; probe-only attributes retained.
-      status: pending
+      status: passing
 
     - test_name: manifest_merge_appends_non_canonical
       description: Probe returns canonical features; manifest adds example.internal_doc_signer; merged result contains both sets.
-      status: pending
+      status: passing
 
     - test_name: manifest_hot_reload_on_sighup
       description: Spawn probe-runner; SIGHUP it; manifest file changed; next snapshot reflects change; FeatureSetHash differs.
-      status: pending
+      status: passing
 
 ** M8.d: Hello extension transmits features + DB persistence
    :PROPERTIES:
