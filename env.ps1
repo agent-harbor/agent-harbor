@@ -520,6 +520,8 @@ $tmuxLibeventVersion = $versions["DIY_TMUX_LIBEVENT_VERSION"]
 $tmuxNcursesVersion = $versions["DIY_TMUX_NCURSES_VERSION"]
 $wixVersion = $versions["DIY_WIX_VERSION"]
 $piperVersion = $versions["DIY_PIPER_VERSION"]
+$mailpitVersion = $versions["DIY_MAILPIT_VERSION"]
+$ergoVersion = $versions["DIY_ERGO_VERSION"]
 $mingwGccVersion = $versions["DIY_MINGW_GCC_VERSION"]
 $msvcToolsVersion = $versions["WINDOWS_VCTOOLS_VERSION"]
 $windowsSdkVersion = $versions["WINDOWS_SDK_VERSION"]
@@ -569,6 +571,13 @@ $wixLightExe = Join-Path $wixBinDir "light.exe"
 $piperBinDir = if (-not [string]::IsNullOrWhiteSpace($piperVersion)) { Join-Path $InstallRoot "piper\$piperVersion" } else { $null }
 $piperExe = if ($piperBinDir) { Join-Path $piperBinDir "piper.exe" } else { $null }
 $piperMarker = if ($piperBinDir) { Join-Path $piperBinDir "piper" } else { $null }
+# Mailpit + ergo: Email-Channel and IRC-Channel test fixtures spawn these as
+# subprocesses (see `crates/ah-rest-server/tests/{email,irc}_fixtures/mod.rs`).
+# Mirrors `nix/devshell.nix` `pkgs.mailpit` / `pkgs.ergochat`.
+$mailpitBinDir = if (-not [string]::IsNullOrWhiteSpace($mailpitVersion)) { Join-Path $InstallRoot "mailpit\$mailpitVersion" } else { $null }
+$mailpitExe = if ($mailpitBinDir) { Join-Path $mailpitBinDir "mailpit.exe" } else { $null }
+$ergoBinDir = if (-not [string]::IsNullOrWhiteSpace($ergoVersion)) { Join-Path $InstallRoot "ergo\$ergoVersion" } else { $null }
+$ergoExe = if ($ergoBinDir) { Join-Path $ergoBinDir "ergo.exe" } else { $null }
 # MinGW gcc (bench-nim, llvm-subset, chromium). The DIY shim under
 # $customToolsDir copies just gcc.exe out of mingw64/bin without bringing
 # its libexec siblings, so the shim cannot spawn cc1. Surface the real
@@ -689,6 +698,12 @@ if (-not (Test-Path $wixCandleExe) -or -not (Test-Path $wixLightExe)) {
 if ($piperBinDir -and ((-not (Test-Path $piperExe)) -or (-not (Test-Path $piperMarker)))) {
   throw "Piper TTS runtime $piperVersion not found under $piperBinDir (piper.exe/piper). Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
+if ($mailpitBinDir -and -not (Test-Path $mailpitExe)) {
+  throw "mailpit $mailpitVersion not found at $mailpitExe. Run scripts/windows-devenv/windows-diy-sync.ps1."
+}
+if ($ergoBinDir -and -not (Test-Path $ergoExe)) {
+  throw "ergo $ergoVersion not found at $ergoExe. Run scripts/windows-devenv/windows-diy-sync.ps1."
+}
 if ($mingwGccBinDir -and -not (Test-Path $mingwGccExe)) {
   throw "MinGW gcc $mingwGccVersion not found at $mingwGccExe. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
@@ -738,10 +753,18 @@ $playwrightBrowsersDir = Join-Path $worktreeEnvDir "playwright-browsers"
 # `node_modules/.bin` on PATH the recipe fails with
 # `'tsc' is not recognized as an internal or external command`.
 $repoNodeModulesBin = Join-Path $repoRoot "node_modules\.bin"
+# `dev-bin` holds the cargo intercept shims (cmd + bash); placing it ahead of
+# `$cargoBin` ensures `cargo test` directly invoked from the shell hits the
+# guard instead of bypassing `scripts/run-test-suite.sh`. Native CreateProcess
+# callers (rustup, IDEs, build scripts) keep resolving to `cargo.exe` because
+# PATHEXT consultation is a shell-only feature. See dev-bin/cargo.cmd.
+$devBinDir = Join-Path $repoRoot "dev-bin"
 $pathDirs = @()
 if ($mingwGccBinDir) { $pathDirs += $mingwGccBinDir }
-$pathDirs += @($customToolsDir, $nodeToolsBinDir, $repoNodeModulesBin, $cargoBin, $nodeDir, $pythonToolsBin, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin, $tmuxBinDir, $wixBinDir)
+$pathDirs += @($devBinDir, $customToolsDir, $nodeToolsBinDir, $repoNodeModulesBin, $cargoBin, $nodeDir, $pythonToolsBin, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin, $tmuxBinDir, $wixBinDir)
 if ($piperBinDir) { $pathDirs += $piperBinDir }
+if ($mailpitBinDir) { $pathDirs += $mailpitBinDir }
+if ($ergoBinDir) { $pathDirs += $ergoBinDir }
 if ($winfspBinDir) { $pathDirs += $winfspBinDir }
 $env:PATH = ($pathDirs -join ";") + ";" + $env:PATH
 New-Item -ItemType Directory -Force -Path $playwrightBrowsersDir | Out-Null

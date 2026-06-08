@@ -307,6 +307,8 @@ $taploCliVersion = $versions["DIY_TAPLO_CLI_VERSION"]
 $nixpkgsFmtRnixVersion = $versions["DIY_NIXPKGS_FMT_RNIX_VERSION"]
 $shfmtVersion = $versions["DIY_SHFMT_VERSION"]
 $addlicenseVersion = $versions["DIY_ADDLICENSE_VERSION"]
+$mailpitVersion = $versions["DIY_MAILPIT_VERSION"]
+$ergoVersion = $versions["DIY_ERGO_VERSION"]
 $cspellVersion = $versions["DIY_CSPELL_VERSION"]
 $markdownlintCli2Version = $versions["DIY_MARKDOWNLINT_CLI2_VERSION"]
 $prettierVersion = $versions["DIY_PRETTIER_VERSION"]
@@ -802,6 +804,79 @@ if ($Force -or -not (Test-Path $addlicenseExe)) {
 }
 if (-not (Test-Path $addlicenseExe)) {
   throw "addlicense.exe not found at $addlicenseExe after addlicense sync."
+}
+
+# ── Mailpit (Email-Channel test fixture) ─────────────────────────────────
+# Single Go binary used by `crates/ah-rest-server/tests/email_m{1,2,3}.rs`.
+# The fixture (`tests/email_fixtures/mod.rs:75`) spawns it and panics with
+# an install hint if missing — mirrors `nix/devshell.nix` `pkgs.mailpit`.
+$mailpitDir = Join-Path $installRoot "mailpit/$mailpitVersion"
+Ensure-Dir $mailpitDir
+$mailpitExe = Join-Path $mailpitDir "mailpit.exe"
+if ($Force -or -not (Test-Path $mailpitExe)) {
+  $mailpitArch =
+    if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "arm64" } else { "amd64" }
+  $mailpitAsset = "mailpit-windows-$mailpitArch.zip"
+  $mailpitUrl = "https://github.com/axllent/mailpit/releases/download/v$mailpitVersion/$mailpitAsset"
+  $mailpitZip = Join-Path $tempDir ("mailpit-" + [Guid]::NewGuid().ToString("N") + ".zip")
+  Download-File -Url $mailpitUrl -OutFile $mailpitZip
+  $mailpitShaKey =
+    if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "MAILPIT_SHA256_WINDOWS_ARM64" } else { "MAILPIT_SHA256_WINDOWS_X86_64" }
+  $mailpitSha = Get-RequiredSha256 -Versions $versions -Key $mailpitShaKey
+  Assert-FileSha256 -Path $mailpitZip -Expected $mailpitSha -Label $mailpitAsset
+  $mailpitExtractDir = Join-Path $tempDir ("mailpit-extract-" + [Guid]::NewGuid().ToString("N"))
+  Ensure-Dir $mailpitExtractDir
+  Expand-Archive -Path $mailpitZip -DestinationPath $mailpitExtractDir -Force
+  $nestedMailpitExe = Get-ChildItem -Path $mailpitExtractDir -Filter "mailpit.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $nestedMailpitExe) {
+    throw "mailpit.exe was not found in archive $mailpitAsset"
+  }
+  Copy-Item $nestedMailpitExe.FullName $mailpitExe -Force
+}
+if (-not (Test-Path $mailpitExe)) {
+  throw "mailpit.exe not found at $mailpitExe after mailpit sync."
+}
+
+# ── Ergo (IRC-Channel test fixture) ──────────────────────────────────────
+# Go-based IRC server used by `crates/ah-rest-server/tests/irc_m{1,2,3}.rs`.
+# The fixture (`tests/irc_fixtures/mod.rs:79`) spawns it and panics with an
+# install hint if missing — mirrors `nix/devshell.nix` `pkgs.ergochat`. Note
+# that upstream publishes only x86_64 Windows binaries; ARM64 falls back to
+# the same asset (Windows runs it via x86_64 emulation).
+$ergoDir = Join-Path $installRoot "ergo/$ergoVersion"
+Ensure-Dir $ergoDir
+$ergoExe = Join-Path $ergoDir "ergo.exe"
+if ($Force -or -not (Test-Path $ergoExe)) {
+  $ergoAsset = "ergo-$ergoVersion-windows-x86_64.zip"
+  $ergoUrl = "https://github.com/ergochat/ergo/releases/download/v$ergoVersion/$ergoAsset"
+  $ergoZip = Join-Path $tempDir ("ergo-" + [Guid]::NewGuid().ToString("N") + ".zip")
+  Download-File -Url $ergoUrl -OutFile $ergoZip
+  $ergoSha = Get-RequiredSha256 -Versions $versions -Key "ERGO_SHA256_WINDOWS_X86_64"
+  Assert-FileSha256 -Path $ergoZip -Expected $ergoSha -Label $ergoAsset
+  $ergoExtractDir = Join-Path $tempDir ("ergo-extract-" + [Guid]::NewGuid().ToString("N"))
+  Ensure-Dir $ergoExtractDir
+  Expand-Archive -Path $ergoZip -DestinationPath $ergoExtractDir -Force
+  $nestedErgoExe = Get-ChildItem -Path $ergoExtractDir -Filter "ergo.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $nestedErgoExe) {
+    throw "ergo.exe was not found in archive $ergoAsset"
+  }
+  Copy-Item $nestedErgoExe.FullName $ergoExe -Force
+  # The ergo binary expects `default.yaml` and the language directory
+  # next to it for its default config; copy the whole archive payload so
+  # `ergo run --conf default.yaml` works from the install dir.
+  $nestedErgoRoot = Split-Path -Parent $nestedErgoExe.FullName
+  Get-ChildItem -Path $nestedErgoRoot -File | Where-Object { $_.Name -ne "ergo.exe" } | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $ergoDir $_.Name) -Force
+  }
+  $nestedLanguagesDir = Join-Path $nestedErgoRoot "languages"
+  if (Test-Path $nestedLanguagesDir) {
+    $ergoLanguagesDir = Join-Path $ergoDir "languages"
+    if (Test-Path $ergoLanguagesDir) { Remove-Item -Recurse -Force $ergoLanguagesDir }
+    Copy-Item -Recurse $nestedLanguagesDir $ergoLanguagesDir -Force
+  }
+}
+if (-not (Test-Path $ergoExe)) {
+  throw "ergo.exe not found at $ergoExe after ergo sync."
 }
 
 $prekExe = Join-Path $prekDir "prek.exe"

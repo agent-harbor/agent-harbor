@@ -235,6 +235,14 @@ ensure_synced() {
     piper_exe="$install_root/piper/$DIY_PIPER_VERSION/piper.exe"
     piper_marker="$install_root/piper/$DIY_PIPER_VERSION/piper"
   fi
+  local mailpit_exe=""
+  if [[ -n "${DIY_MAILPIT_VERSION:-}" ]]; then
+    mailpit_exe="$install_root/mailpit/$DIY_MAILPIT_VERSION/mailpit.exe"
+  fi
+  local ergo_exe=""
+  if [[ -n "${DIY_ERGO_VERSION:-}" ]]; then
+    ergo_exe="$install_root/ergo/$DIY_ERGO_VERSION/ergo.exe"
+  fi
   if [[ "$sync" -eq 1 || ! -f "$rustc" ]]; then
     run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
     return
@@ -245,7 +253,7 @@ ensure_synced() {
   local neovim_matches=($neovim_glob)
   local wt_matches=($wt_glob)
   shopt -u globstar nullglob
-  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 || ! -f "$tmux_exe" || ! -f "$wix_candle_exe" || ! -f "$wix_light_exe" || (-n "$piper_exe" && (! -f "$piper_exe" || ! -f "$piper_marker")) ]]; then
+  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 || ! -f "$tmux_exe" || ! -f "$wix_candle_exe" || ! -f "$wix_light_exe" || (-n "$piper_exe" && (! -f "$piper_exe" || ! -f "$piper_marker")) || (-n "$mailpit_exe" && ! -f "$mailpit_exe") || (-n "$ergo_exe" && ! -f "$ergo_exe") ]]; then
     run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
@@ -370,6 +378,27 @@ activate_env() {
       return 1
     fi
   fi
+  # Mailpit and ergo: channel-integration test fixtures spawn these as
+  # subprocesses; the fixtures (`crates/ah-rest-server/tests/email_fixtures/
+  # mod.rs:75` and `irc_fixtures/mod.rs:79`) panic with install hints if the
+  # binaries are missing from PATH. Mirrors `nix/devshell.nix`
+  # `pkgs.mailpit` / `pkgs.ergochat`.
+  local mailpit_bin=""
+  if [[ -n "${DIY_MAILPIT_VERSION:-}" ]]; then
+    mailpit_bin="$install_root/mailpit/$DIY_MAILPIT_VERSION"
+    if [[ ! -f "$mailpit_bin/mailpit.exe" ]]; then
+      echo "mailpit $DIY_MAILPIT_VERSION not found at $mailpit_bin/mailpit.exe" >&2
+      return 1
+    fi
+  fi
+  local ergo_bin=""
+  if [[ -n "${DIY_ERGO_VERSION:-}" ]]; then
+    ergo_bin="$install_root/ergo/$DIY_ERGO_VERSION"
+    if [[ ! -f "$ergo_bin/ergo.exe" ]]; then
+      echo "ergo $DIY_ERGO_VERSION not found at $ergo_bin/ergo.exe" >&2
+      return 1
+    fi
+  fi
   # MinGW gcc (bench-nim, llvm-subset, chromium). The DIY shim under
   # $install_root/bin only copies gcc.exe and not its libexec siblings, so
   # gcc-from-the-shim cannot spawn cc1. Surface the real install dir here
@@ -402,11 +431,18 @@ activate_env() {
   # populated by `yarn install`, and missing is a benign
   # PATH-search miss.
   local repo_node_modules_bin="$repo_root/node_modules/.bin"
+  # `dev-bin` holds the bash + cmd cargo shims that intercept `cargo test`
+  # outside the resource-isolation wrapper (`scripts/run-test-suite.sh`).
+  # Prepending it before `$CARGO_HOME/bin` ensures bash invocations resolve
+  # `cargo` (no extension) to the shim before the real `cargo.exe`. See
+  # `dev-bin/cargo` and `dev-bin/cargo.cmd` for the rationale.
+  local dev_bin_dir="$repo_root/dev-bin"
   local path_entries=()
   if [[ -n "$mingw_gcc_bin" ]]; then
     path_entries+=("$mingw_gcc_bin")
   fi
   path_entries+=(
+    "$dev_bin_dir"
     "$custom_tools_dir"
     "$node_tools_bin"
     "$repo_node_modules_bin"
@@ -425,6 +461,12 @@ activate_env() {
   )
   if [[ -n "$piper_bin" ]]; then
     path_entries+=("$piper_bin")
+  fi
+  if [[ -n "$mailpit_bin" ]]; then
+    path_entries+=("$mailpit_bin")
+  fi
+  if [[ -n "$ergo_bin" ]]; then
+    path_entries+=("$ergo_bin")
   fi
   local path_prefix
   path_prefix="$(
