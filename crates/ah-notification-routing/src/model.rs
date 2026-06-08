@@ -782,11 +782,27 @@ pub struct SinkCapabilities {
 /// Sink-issued receipt acknowledging a successful `deliver` call.  The
 /// router stores `external_ref` on the `Delivery` row so subsequent
 /// `retract` calls can locate the prior message.
+///
+/// ## Inline response (A.7)
+///
+/// Sinks whose transport collects a response synchronously (e.g. the
+/// webhook sink: the HTTP response body MAY carry a JSON-encoded
+/// [`ResponsePayload`]) populate `inline_response` so the router can
+/// transition the Delivery to `Responded` and resolve any in-flight
+/// `publish_and_await` future without waiting for an out-of-band
+/// `/respond` call.  Sinks that don't synchronously collect responses
+/// leave this field as `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeliveryReceipt {
     /// Sink-specific external reference (e.g. Slack `ts`, MQTT `mid`,
     /// WebUI row id).  Round-trips into `notification_deliveries.external_ref`.
     pub external_ref: Option<String>,
+    /// Optional typed response payload the sink received synchronously
+    /// at delivery time (e.g. the webhook sink's 200 + JSON body).
+    /// When `Some`, the router runs the same response state-machine
+    /// path as the `/respond` REST endpoint and resolves any pending
+    /// `publish_and_await` awaiter.
+    pub inline_response: Option<ResponsePayload>,
 }
 
 /// Patch body for `PATCH /api/v1/notification-routes/{id}` — every

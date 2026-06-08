@@ -283,6 +283,7 @@ async fn response_supersedes_sibling_deliveries() {
         ) -> Result<DeliveryReceipt, SinkError> {
             Ok(DeliveryReceipt {
                 external_ref: Some(format!("recording-{}-msg-1", self.id)),
+                ..DeliveryReceipt::default()
             })
         }
         async fn retract(&self, _d: &Delivery) -> Result<(), SinkError> {

@@ -3,17 +3,25 @@
 
 //! Notification Routing subsystem for Agent Harbor.
 //!
-//! Through Milestone A.6 of `Notification-Routing.milestones.org`:
+//! Through Milestone A.7 of `Notification-Routing.milestones.org`:
 //! the data model, sqlx-backed persistence, REST CRUD for routes,
 //! `Sink` trait + registry, all five built-in sinks (WebUI inbox,
-//! chat-session, email — webhook + SMS land in A.7), the full
-//! resolver + fanout selection, the response state machine
-//! (`/respond`, `/reassign`, `publish_and_await` via tokio oneshot),
-//! per-route `sink_config` plumbing through `Sink::deliver`, and the
-//! TTL reaper that expires `expires_at`-bound notifications.
+//! chat-session, email, webhook, SMS), the full resolver + fanout
+//! selection, the response state machine (`/respond`, `/reassign`,
+//! `publish_and_await` via tokio oneshot), per-route `sink_config`
+//! plumbing through `Sink::deliver`, and the TTL reaper that expires
+//! `expires_at`-bound notifications.
 //!
-//! Out of scope (A.7):
-//!   * Webhook + SMS sinks.
+//! A.7 completes the built-in sink set:
+//!   * `WebhookSink` POSTs the JSON-encoded Notification with an
+//!     `X-AH-Signature: <hex hmac_sha256>` header, retries 5xx /
+//!     timeouts per the per-route retry policy, and surfaces a
+//!     synchronous `ResponsePayload` in the response body through
+//!     `DeliveryReceipt::inline_response` so `publish_and_await`
+//!     resolves without an out-of-band `/respond`.
+//!   * `SmsSink` delivers via a pluggable `SmsProvider`; the
+//!     reference `TwilioProvider` talks to Twilio's REST API.  Tests
+//!     use `TestSmsProvider` to avoid hitting real carriers.
 //!
 //! See [`Notification-Routing.md`] for the architecture overview.
 //!
@@ -57,8 +65,10 @@ pub use sinks::{
     ActiveSession, CHAT_SESSION_SINK_ID, ChatSessionDispatch, ChatSessionSink, DispatchError,
     EMAIL_SINK_ID, EmailDispatchError, EmailSendDispatch, EmailSendReceipt, EmailSink,
     InjectedMessage, MessageRef, OutboundEmailMessage, ProductionChatSessionDispatch,
-    ProductionEmailDispatch, TestChatSessionDispatch, TestEmailDispatch, WEBUI_INBOX_SINK_ID,
-    WebUiInboxSink,
+    ProductionEmailDispatch, SIGNATURE_HEADER, SMS_SINK_ID, SmsProvider, SmsProviderError,
+    SmsReceipt, SmsSink, TestChatSessionDispatch, TestEmailDispatch, TestSmsProvider,
+    TwilioProvider, WEBHOOK_SINK_ID, WEBUI_INBOX_SINK_ID, WebUiInboxSink, WebhookBackoff,
+    WebhookRetryPolicy, WebhookSink, WebhookSinkConfig, compose_sms_body, compute_signature,
 };
 pub use state_machine::{
     delivery_transition_allowed, is_terminal_delivery, is_terminal_notification,

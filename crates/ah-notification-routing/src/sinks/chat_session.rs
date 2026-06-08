@@ -177,6 +177,7 @@ impl Sink for ChatSessionSink {
         //    retract can address the same message later.
         Ok(DeliveryReceipt {
             external_ref: Some(encode_external_ref(&message_ref)),
+            ..DeliveryReceipt::default()
         })
     }
 

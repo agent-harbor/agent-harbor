@@ -256,6 +256,33 @@ impl DefaultServerDependencies {
                 std::sync::Arc::new(ah_notification_routing::EmailSink::new(email_dispatch));
             notification_sinks
                 .register(email_sink as std::sync::Arc<dyn ah_notification_routing::Sink>);
+            // A.7: register the webhook sink unconditionally — it has
+            // no external state at the sink-instance level (per-route
+            // URL + secret + retry policy come from the matched
+            // route's `sink_config`).  Tests may override this
+            // registration with one that points at a wiremock
+            // instance, but in practice they just publish through the
+            // default sink with a `sink_config.url` pointing at
+            // wiremock.
+            let webhook_sink = std::sync::Arc::new(ah_notification_routing::WebhookSink::new());
+            notification_sinks
+                .register(webhook_sink as std::sync::Arc<dyn ah_notification_routing::Sink>);
+            // A.7: register the SMS sink when Twilio credentials are
+            // configured via the environment (TWILIO_ACCOUNT_SID +
+            // TWILIO_AUTH_TOKEN + TWILIO_FROM_NUMBER).  When any of
+            // them is missing, we skip registration — the router will
+            // surface a "no sink for kind=sms" warning if a route
+            // references the kind, which is the right behavior for an
+            // unconfigured deployment.  Tests overwrite this
+            // registration with an `SmsSink` backed by a
+            // `TestSmsProvider`.
+            if let Some(twilio) = ah_notification_routing::TwilioProvider::from_env() {
+                let provider: std::sync::Arc<dyn ah_notification_routing::SmsProvider> =
+                    std::sync::Arc::new(twilio);
+                let sms_sink = std::sync::Arc::new(ah_notification_routing::SmsSink::new(provider));
+                notification_sinks
+                    .register(sms_sink as std::sync::Arc<dyn ah_notification_routing::Sink>);
+            }
         }
 
         // Notification-Routing A.3: build the route resolver alongside

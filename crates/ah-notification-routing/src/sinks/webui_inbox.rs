@@ -87,6 +87,7 @@ impl Sink for WebUiInboxSink {
         // inbox has no per-route knobs at this layer.
         Ok(DeliveryReceipt {
             external_ref: Some(delivery.id.to_string()),
+            ..DeliveryReceipt::default()
         })
     }
 

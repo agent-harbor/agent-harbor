@@ -252,6 +252,7 @@ impl Sink for EmailSink {
         //    correlate the delivery row to the email.
         Ok(DeliveryReceipt {
             external_ref: Some(receipt.message_id),
+            ..DeliveryReceipt::default()
         })
     }
 

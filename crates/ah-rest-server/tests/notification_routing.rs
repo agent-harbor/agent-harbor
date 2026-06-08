@@ -106,6 +106,7 @@ impl Sink for CountingSink {
         self.deliveries.fetch_add(1, Ordering::SeqCst);
         Ok(DeliveryReceipt {
             external_ref: Some("counting".to_string()),
+            ..DeliveryReceipt::default()
         })
     }
     async fn retract(&self, _d: &Delivery) -> Result<(), SinkError> {

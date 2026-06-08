@@ -64,6 +64,27 @@ async-trait = { workspace = true }
 # in use elsewhere in the workspace (ah-domain-types, ah-rest-api-contract).
 jsonschema = { version = "0.29", default-features = false }
 
+# A.7 webhook sink — HMAC-SHA256 over the JSON body for the
+# `X-AH-Signature` header.  Matches the version used elsewhere in the
+# workspace (ah-bot-manager pulls hmac 0.12 + sha2 0.10 for the Slack
+# signing-secret check; we use the same algorithm for outbound
+# webhooks).
+hmac = "0.12"
+sha2 = { workspace = true }
+
+# A.7 webhook + sms sinks — HTTP client for the outbound POST (webhook)
+# and Twilio's REST API (sms).  reqwest 0.12 with rustls-tls + json is
+# the canonical workspace config.
+reqwest = { workspace = true }
+
+# A.7 webhook sink — hex-encode the HMAC tag for the X-AH-Signature
+# header.
+hex = { workspace = true }
+
+# A.7 sms sink (Twilio provider) — base64 encoding for HTTP Basic Auth
+# on the Twilio REST API.
+base64 = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

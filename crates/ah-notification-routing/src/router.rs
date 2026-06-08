@@ -381,6 +381,7 @@ impl BasicNotificationRouter {
         notif.state = NotificationState::Delivering;
 
         let mut any_success = false;
+        let mut inline_response: Option<(uuid::Uuid, String, ResponsePayload)> = None;
         let mut errors: Vec<String> = Vec::new();
         for (sink, sink_config) in pairs {
             let delivery = self.store.create_delivery(notif.id, sink.sink_id()).await?;
@@ -398,6 +399,19 @@ impl BasicNotificationRouter {
                         .update_delivery_state(delivery.id, DeliveryState::Delivered, None)
                         .await?;
                     any_success = true;
+                    // A.7: webhook sinks may return a synchronous
+                    // `ResponsePayload` in the receipt's
+                    // `inline_response` field.  We record the FIRST one
+                    // (subsequent successful deliveries in the same
+                    // fanout that also carry an inline_response are
+                    // ignored — the first responder wins, matching the
+                    // /respond endpoint's first-wins semantics).
+                    if inline_response.is_none() {
+                        if let Some(payload) = receipt.inline_response {
+                            inline_response =
+                                Some((delivery.id, sink.sink_id().to_string(), payload));
+                        }
+                    }
                 }
                 Err(err) => {
                     let msg = err.to_string();
@@ -421,7 +435,60 @@ impl BasicNotificationRouter {
             }
         }
 
-        // 5. Resolve parent state.  Success on any delivery ⇒ Completed
+        // 5. If a sink returned an inline response, apply it via the
+        //    standard response state machine so the parent transitions
+        //    to Completed (or stays in the relevant state if it was
+        //    already terminal).  This also fans out to retract siblings
+        //    and resolves any pending `publish_and_await` awaiter.
+        if let Some((delivery_id, sink_id, payload)) = inline_response.take() {
+            // Apply the response.  Errors here are non-fatal: we
+            // already have at least one successful delivery so the
+            // parent state will land in Completed via the standard path
+            // even if this short-circuit fails.
+            match record_response(
+                &self.store,
+                &self.registry,
+                &self.tenant_id,
+                notif.id,
+                payload.clone(),
+                Some(&sink_id),
+            )
+            .await
+            {
+                Ok(Some(resolved)) => {
+                    // Resolve any pending publish_and_await.  Returns
+                    // false when no awaiter is registered — fine, it
+                    // just means the publish was fire-and-forget.
+                    let _ = self.awaiters.resolve(notif.id, resolved);
+                    let _ = delivery_id; // touch for the future logger
+                    // Parent is now Completed via record_response.
+                    if let Some(fresh) =
+                        self.store.get_notification(&self.tenant_id, notif.id).await?
+                    {
+                        return Ok(fresh);
+                    }
+                    notif.state = NotificationState::Completed;
+                    return Ok(notif);
+                }
+                Ok(None) => {
+                    tracing::debug!(
+                        notification_id = %notif.id,
+                        sink_id = %sink_id,
+                        "inline response received but parent is already terminal; ignoring",
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        notification_id = %notif.id,
+                        sink_id = %sink_id,
+                        error = %err,
+                        "inline response failed to apply; falling through to standard state transition",
+                    );
+                }
+            }
+        }
+
+        // 6. Resolve parent state.  Success on any delivery ⇒ Completed
         //    (expect_response=false) or AwaitingResponse
         //    (expect_response=true).  Failure on every delivery ⇒
         //    Failed (and any awaiter is cancelled in publish_and_await).

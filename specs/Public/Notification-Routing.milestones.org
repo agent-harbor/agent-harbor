@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin Phase A.7 — webhook + SMS sinks (HMAC-SHA256-signed POST with retry policy, Twilio-pluggable SMS sink, wiremock-driven integration test, body truncation + URL-suffix logic for SMS).
+  :next_steps: Phase A complete; ready for Notification Routing integration into downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
   :last_updated: 2026-06-08
-  :current_milestone: A.6
+  :current_milestone: A.7
   :executive_summary: Implementation plan for [[file:Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
   :related_specs: [[file:Notification-Routing.md][Notification-Routing.md]], [[file:Communication-Channels.md][Communication-Channels.md]], [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
@@ -442,7 +442,8 @@
 
 ** A.7: webhook + sms sinks
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on: A.3
    :END:
 
@@ -451,39 +452,39 @@
    tests). Completes the built-in sink set.
 
 *** Deliverables
-    - [ ] =src/sinks/webhook.rs= — WebhookSink: POSTs Notification as
+    - [X] =src/sinks/webhook.rs= — WebhookSink: POSTs Notification as
       JSON with =X-AH-Signature= HMAC-SHA256 header; retry policy
       (max 3 attempts, exponential backoff); ack via 200 + JSON
       ResponsePayload in response body OR follow-up
       /api/v1/notifications/{id}/respond
-    - [ ] =src/sinks/sms.rs= — SmsSink: provider-pluggable interface
+    - [X] =src/sinks/sms.rs= — SmsSink: provider-pluggable interface
       with TwilioProvider as the reference impl; truncates body to
       max_body_chars; appends URL pointing at WebUI notification
       detail page
-    - [ ] =SmsProvider= trait so other providers can plug in
-    - [ ] Webhook integration test using wiremock
-    - [ ] SMS integration test using a TestSmsProvider stub
+    - [X] =SmsProvider= trait so other providers can plug in
+    - [X] Webhook integration test using wiremock
+    - [X] SMS integration test using a TestSmsProvider stub
 
 *** Verification
     - test_name: webhook_sink_posts_with_hmac
       description: Publish notification routed to webhook_sink configured against a wiremock server; received request includes JSON Notification body and valid X-AH-Signature header; verification of HMAC succeeds.
-      status: pending
+      status: passing
 
     - test_name: webhook_sink_retries_on_5xx
       description: wiremock returns 503 twice then 200; webhook sink retries with exponential backoff and succeeds on third attempt.
-      status: pending
+      status: passing
 
     - test_name: webhook_sink_response_body_resolves_await
       description: webhook sink's response body contains valid ResponsePayload JSON; expect_response=true publish_and_await resolves with that payload.
-      status: pending
+      status: passing
 
     - test_name: sms_sink_delivers_via_provider
       description: Publish notification routed to sms_sink with TestSmsProvider; provider's send method is called with the truncated body and the URL.
-      status: pending
+      status: passing
 
     - test_name: sms_sink_body_truncation
       description: Notification with a 1000-char body delivered via sms_sink with max_body_chars=320 truncates to 320 chars + URL suffix.
-      status: pending
+      status: passing
 
 *** Key Source Files
     - crates/ah-notification-routing/src/sinks/webhook.rs (new)
