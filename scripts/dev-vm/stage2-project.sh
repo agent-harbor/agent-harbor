@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Stage 2 — Project layer.
+#
+# Per-(flake.lock + Cargo.lock + extension sources + deploy recipes)
+# setup that's stable for weeks:
+#   * Clone agent-harbor from the host share into ~/agent-harbor
+#   * Submodule init with file:// protocol allowed
+#   * Pre-warm `nix develop` (codex builds from source if not cached)
+#   * Build + sign FSKit extension via `just deploy-fskit-extension-dev`
+#     (using the codesign-shim from Stage 1)
+#   * `open /Applications/Agent Harbor.app` to trigger pluginkit
+#     registration of the FSKit extension
+#   * Create test filesystems (Btrfs loop, FUSE mount, etc.)
+#   * Start ah-fs-snapshots-daemon
+#   * `just build-rust-test-binaries` to populate every helper bin the
+#     workspace tests expect on disk
+#
+# Invoked with: WORK_VM, IP.
+
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/vm-exec.sh
+source "$SCRIPT_DIR/lib/vm-exec.sh"
+
+WORK_VM="${1:?usage: stage2-project.sh <vm-name> <ip>}"
+IP="${2:?usage: stage2-project.sh <vm-name> <ip>}"
+
+SHARE_NAME="${TART_SHARE_NAME:-host-ah}"
+PROFILE_NAME="${APPLE_PROVISIONING_PROFILE:-Agent_Harbor_Development}"
+APPLE_TEAM="${APPLE_DEVELOPMENT_TEAM:-22N368X833}"
+
+echo "==> Stage 2 (project) on $WORK_VM @ $IP" >&2
+
+# ── 2.1 Clone repo from host share ───────────────────────────────────────
+vm_ssh "$IP" "if [[ ! -d \$HOME/agent-harbor/.git ]]; then
+    rm -rf \$HOME/agent-harbor
+    git clone '/Volumes/My Shared Files/$SHARE_NAME' \$HOME/agent-harbor
+  else
+    cd \$HOME/agent-harbor && git fetch '/Volumes/My Shared Files/$SHARE_NAME' && git reset --hard FETCH_HEAD
+  fi"
+
+# ── 2.2 Submodule init (file:// protocol must be explicitly allowed) ─────
+vm_ssh "$IP" "cd \$HOME/agent-harbor
+  # Rewrite the platform submodule URL to point at the host share so
+  # the in-VM clone doesn't try to fetch from github.com (private repo;
+  # no credentials in VM).
+  git config submodule.platform.url '/Volumes/My Shared Files/$SHARE_NAME/platform'
+  git -c protocol.file.allow=always submodule update --init --recursive platform 2>&1 | tail -3"
+
+# ── 2.3 Pre-warm `nix develop` ───────────────────────────────────────────
+# First run rebuilds codex (~20-30 min if not cached) and downloads
+# the full dev-shell closure. Subsequent stages benefit from the warm
+# cache.
+echo ">>> Pre-warming nix develop (this may take ~20 min on cold cache)..." >&2
+vm_run_resilient "$IP" "stage2-nix-develop-warmup" \
+  "cd \$HOME/agent-harbor && \
+   source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh && \
+   nix develop --command true"
+
+# ── 2.4 Deploy FSKit extension ───────────────────────────────────────────
+# Uses the codesign-shim from Stage 1 (PATH prepended) and the
+# AH_CODESIGN_P12* env vars the shim consumes.
+echo ">>> Deploying FSKit extension..." >&2
+vm_run_resilient "$IP" "stage2-deploy-fskit" \
+  "cd \$HOME/agent-harbor && \
+   source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh && \
+   nix develop --command bash -c '
+     export PATH=\$HOME/codesign-shim:\$PATH
+     export CODESIGN_IDENTITY=${CODESIGN_IDENTITY:?must be set}
+     export CSC_NAME=\"${CSC_NAME:-Apple Development}\"
+     export APPLE_DEVELOPMENT_TEAM=$APPLE_TEAM
+     export AH_CODESIGN_P12=/tmp/apple-dev.p12
+     export AH_CODESIGN_P12_PASSWORD=\$(cat \$HOME/.ah-codesign-p12-password)
+     # The deploy recipe also runs \`cargo run -- system enable-extensions\`
+     # at the end which needs a GUI session; treat its failure as
+     # non-fatal — pluginkit registration via lsregister + open is what
+     # we actually need for is_fskit_extension_active() to return true.
+     just deploy-fskit-extension-dev || true
+   '"
+
+# ── 2.5 Trigger pluginkit registration ──────────────────────────────────
+# `open` may fail to launch the app GUI in a headless SSH session, but
+# LaunchServices still scans the bundle and registers the .appex as a
+# pluginkit module. Re-running until pluginkit sees it (up to 30s).
+echo ">>> Registering FSKit extension with pluginkit..." >&2
+vm_ssh "$IP" "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+  -f '/Applications/Agent Harbor.app' 2>&1 | tail -3 || true
+open '/Applications/Agent Harbor.app' 2>&1 | tail -3 || true"
+for i in $(seq 1 15); do
+  if vm_ssh "$IP" 'pluginkit -m -p com.apple.fskit.fsmodule 2>/dev/null' |
+    grep -q 'com.agentharbor.AgentHarbor.AgentHarborFS'; then
+    echo ">>> pluginkit registered AgentHarborFS extension" >&2
+    break
+  fi
+  sleep 2
+done
+
+# ── 2.6 Test filesystems + agentfs-daemon ───────────────────────────────
+vm_ssh "$IP" 'if ! grep -q "^user_allow_other" /etc/fuse.conf 2>/dev/null; then
+    echo "user_allow_other" | sudo tee -a /etc/fuse.conf >/dev/null
+  fi' || true
+
+vm_run_resilient "$IP" "stage2-create-test-fs" \
+  "cd \$HOME/agent-harbor && \
+   source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh && \
+   nix develop --command bash -c 'bash scripts/create-test-filesystems.sh' || true"
+
+vm_run_resilient "$IP" "stage2-start-snapshots-daemon" \
+  "cd \$HOME/agent-harbor && \
+   source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh && \
+   nix develop --command bash -c 'bash scripts/start-ah-fs-snapshots-daemon.sh --no-build || bash scripts/start-ah-fs-snapshots-daemon.sh'"
+
+# ── 2.7 Build helper test binaries ───────────────────────────────────────
+echo ">>> Building rust test helper binaries..." >&2
+vm_run_resilient "$IP" "stage2-build-test-bins" \
+  "cd \$HOME/agent-harbor && \
+   source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh && \
+   STUBS=\$(nix build --no-link --print-out-paths nixpkgs#macfuse-stubs) && \
+   nix develop --command bash -c 'export PKG_CONFIG_PATH_FOR_TARGET=\$STUBS/lib/pkgconfig:\$PKG_CONFIG_PATH_FOR_TARGET; export CARGO_INCREMENTAL=0; just build-rust-test-binaries'"
+
+# ── 2.8 Verification probe ───────────────────────────────────────────────
+echo ">>> Stage 2 verification..." >&2
+vm_ssh "$IP" 'set -e
+# 1. Repo is checked out with submodule populated
+test -d ~/agent-harbor/.git || { echo "FAIL: no repo"; exit 1; }
+test -d ~/agent-harbor/platform/.git || test -f ~/agent-harbor/platform/.git || { echo "FAIL: platform submodule not initialised"; exit 1; }
+# 2. FSKit extension shows up in pluginkit
+pluginkit -m -p com.apple.fskit.fsmodule | grep -q "com.agentharbor.AgentHarbor.AgentHarborFS" \
+  || { echo "FAIL: FSKit extension not in pluginkit"; exit 1; }
+# 3. Helper binaries built
+test -x ~/agent-harbor/target/debug/agentfs-e2e-test-helper || { echo "FAIL: no agentfs-e2e-test-helper"; exit 1; }
+test -x ~/agent-harbor/target/debug/mock-tui-dashboard || { echo "FAIL: no mock-tui-dashboard"; exit 1; }
+# 4. ah-fs-snapshots-daemon is running
+launchctl list | grep -q ah-fs-snapshots-daemon || { echo "FAIL: snapshots daemon not running"; exit 1; }
+echo "Stage 2 verification PASSED"' ||
+  {
+    echo "Stage 2 verification FAILED; not snapshotting" >&2
+    exit 1
+  }
+
+echo "==> Stage 2 done." >&2

@@ -656,6 +656,30 @@ test-in-vm-electron-app:
 test-in-vm-tart *args:
     ./scripts/run-test-suite-in-vm.sh {{args}}
 
+# Bring a macOS Tart VM to a state where the workspace's full test
+# suite can run (FSKit deployed, agentfs-daemon up, helper bins built,
+# workspace pre-compiled at HEAD). Implements the 3-stage Docker-style
+# cache model documented in `ah-lib/skills/Onboard-Project-VM.md`:
+#
+#   Stage 1 (toolchain)        per-developer-machine, rarely changes
+#   Stage 2 (project)          per-flake.lock + extension-build recipes
+#   Stage 3 (starting point)   per-commit, frequent
+#
+# Each stage produces a Tart snapshot. Re-runs resume from the deepest
+# cached snapshot; only invalidated stages re-execute.
+#
+# Inputs (from ~/.config/agent-harbor-dev/env):
+#   CODESIGN_IDENTITY            SHA-1 of your Apple Development cert
+#   APPLE_PROVISIONING_PROFILE   name of your .provisionprofile (default Agent_Harbor_Development)
+#
+# Examples:
+#   just prepare-dev-vm                          # full prep, dirty (uncommitted included)
+#   just prepare-dev-vm stage="toolchain"        # only Stage 1
+#   just prepare-dev-vm "--clean"                # Stage 3 from clean HEAD
+#   just prepare-dev-vm "--rebuild-from project" # force re-do of Stages 2-3
+prepare-dev-vm *args:
+    ./scripts/dev-vm/prepare.sh {{args}}
+
 # Validate the test-isolation plan without spawning any backend. Use
 # this to check your --vcpus / --ram-mib / --workspace combinations
 # before kicking off a real run.
