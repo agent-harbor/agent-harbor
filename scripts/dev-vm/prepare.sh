@@ -77,12 +77,27 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Source the operator's per-machine cert config (so cache-key sees it).
+# Read the operator's per-machine cert config. We can't `source` it
+# because `just user-setup` writes the values unquoted (so spaces and
+# parentheses inside values trip bash). Parse line-by-line instead:
+# only extract KEY=value lines and export them, treating everything
+# after the first `=` as the value verbatim.
 if [[ -f "$HOME/.config/agent-harbor-dev/env" ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source "$HOME/.config/agent-harbor-dev/env"
-  set +a
+  while IFS='=' read -r key value; do
+    # Skip blanks and comment lines
+    [[ -z "$key" || "$key" =~ ^[[:space:]]*# ]] && continue
+    # Strip any trailing comment on the value line
+    value="${value%%#*}"
+    # Strip surrounding whitespace
+    key="${key//[[:space:]]/}"
+    value="${value%"${value##*[![:space:]]}"}"
+    # Only export known-needed vars (defensive; the file can hold secrets too)
+    case "$key" in
+    CODESIGN_IDENTITY | CSC_NAME | APPLE_PROVISIONING_PROFILE | APPLE_DEVELOPMENT_TEAM)
+      export "$key=$value"
+      ;;
+    esac
+  done <"$HOME/.config/agent-harbor-dev/env"
 fi
 
 if [[ -z "${CODESIGN_IDENTITY:-}" ]]; then
@@ -184,6 +199,13 @@ PID_FILE=$(mktemp)
 trap '[[ -f "$PID_FILE" ]] && rm -f "$PID_FILE"' EXIT
 tart_run_vm_bg "$WORK_VM" "$PID_FILE"
 IP=$(tart_wait_for_ip "$WORK_VM")
+# When starting from a cached snapshot, the SSH key is already in the
+# image. When starting from the base image, we have to bootstrap the
+# key via tart-guest-agent before SSH-with-key works.
+if [[ -z "$SOURCE_SNAP" ]]; then
+  tart_wait_for_ready "$WORK_VM"
+  tart_install_ssh_key "$WORK_VM" "${VM_SSH_KEY}.pub"
+fi
 tart_wait_for_ssh "$WORK_VM" "$VM_SSH_KEY"
 
 # ── Run remaining stages ────────────────────────────────────────────────

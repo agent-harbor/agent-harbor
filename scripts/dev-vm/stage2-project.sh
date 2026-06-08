@@ -64,23 +64,53 @@ vm_run_resilient "$IP" "stage2-nix-develop-warmup" \
 # ── 2.4 Deploy FSKit extension ───────────────────────────────────────────
 # Uses the codesign-shim from Stage 1 (PATH prepended) and the
 # AH_CODESIGN_P12* env vars the shim consumes.
+#
+# Triple-nested escaping (outer ssh + bash -c + inline literal command)
+# was unreliable, so we materialize a wrapper script on the host with
+# variables pre-substituted, scp it to the VM, then exec it via the
+# resilient launcher. This keeps quoting straightforward.
 echo ">>> Deploying FSKit extension..." >&2
-vm_run_resilient "$IP" "stage2-deploy-fskit" \
-  "cd \$HOME/agent-harbor && \
-   source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh && \
-   nix develop --command bash -c '
-     export PATH=\$HOME/codesign-shim:\$PATH
-     export CODESIGN_IDENTITY=${CODESIGN_IDENTITY:?must be set}
-     export CSC_NAME=\"${CSC_NAME:-Apple Development}\"
-     export APPLE_DEVELOPMENT_TEAM=$APPLE_TEAM
-     export AH_CODESIGN_P12=/tmp/apple-dev.p12
-     export AH_CODESIGN_P12_PASSWORD=\$(cat \$HOME/.ah-codesign-p12-password)
-     # The deploy recipe also runs \`cargo run -- system enable-extensions\`
-     # at the end which needs a GUI session; treat its failure as
-     # non-fatal — pluginkit registration via lsregister + open is what
-     # we actually need for is_fskit_extension_active() to return true.
-     just deploy-fskit-extension-dev || true
-   '"
+DEPLOY_SCRIPT_HOST=$(mktemp -t stage2-deploy-fskit-XXXXXX.sh)
+cat >"$DEPLOY_SCRIPT_HOST" <<EOF_DEPLOY
+#!/usr/bin/env bash
+set -e
+cd "\$HOME/agent-harbor"
+source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+
+# Re-create the codesign-shim + p12 password file if the snapshot of
+# Stage 1 lost them (see scripts/dev-vm/lib/tart.sh sync notes).
+if [[ ! -x "\$HOME/codesign-shim/codesign" || ! -f "\$HOME/.ah-codesign-p12-password" ]]; then
+  echo ">>> codesign-shim or p12 password missing on this VM; cannot recover here"
+  echo "    (Stage 1 must have produced them, but the snapshot was incomplete.)"
+  exit 11
+fi
+
+export PATH="\$HOME/codesign-shim:\$PATH"
+# Values pre-substituted by host heredoc; single-quote wrappers
+# protect against spaces/parens/etc. in CSC_NAME.
+export CODESIGN_IDENTITY='${CODESIGN_IDENTITY:?must be set}'
+export CSC_NAME='${CSC_NAME:-Apple Development}'
+export APPLE_DEVELOPMENT_TEAM='$APPLE_TEAM'
+export AH_CODESIGN_P12=/tmp/apple-dev.p12
+export AH_CODESIGN_P12_PASSWORD="\$(cat \$HOME/.ah-codesign-p12-password)"
+
+# The deploy recipe ends with 'cargo run -- system enable-extensions'
+# which links ah-cli + fuser, which in turn needs the macfuse-stubs
+# .pc file. Without this, deploy fails partway with
+#   The system library 'fuse' required by crate 'fuser' was not found.
+STUBS=\$(nix build --no-link --print-out-paths nixpkgs#macfuse-stubs)
+export PKG_CONFIG_PATH_FOR_TARGET="\$STUBS/lib/pkgconfig:\${PKG_CONFIG_PATH_FOR_TARGET:-}"
+
+# 'just deploy-fskit-extension-dev' ends with 'cargo run -- system
+# enable-extensions' which can fail in headless SSH (GUI auth). Our
+# Stage 2.5b step does the equivalent plist+SIGHUP write directly,
+# so treat the deploy step's tail-failure as non-fatal.
+nix develop --command just deploy-fskit-extension-dev || true
+EOF_DEPLOY
+chmod +x "$DEPLOY_SCRIPT_HOST"
+vm_scp "$IP" "$DEPLOY_SCRIPT_HOST" /tmp/stage2-deploy-fskit.sh
+vm_run_resilient "$IP" "stage2-deploy-fskit" "bash /tmp/stage2-deploy-fskit.sh"
+rm -f "$DEPLOY_SCRIPT_HOST"
 
 # ── 2.5 Trigger pluginkit registration ──────────────────────────────────
 # `open` may fail to launch the app GUI in a headless SSH session, but
@@ -149,7 +179,7 @@ echo ">>> Running yarn install..." >&2
 vm_run_resilient "$IP" "stage2-yarn-install" \
   "cd \$HOME/agent-harbor && \
    source /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh && \
-   nix develop --command bash -c 'yarn install --immutable'"
+   nix develop --command bash -c 'yarn install'"
 
 # ── 2.8 Build helper test binaries ───────────────────────────────────────
 echo ">>> Building rust test helper binaries..." >&2

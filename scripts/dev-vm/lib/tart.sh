@@ -53,19 +53,58 @@ tart_clone_snapshot() {
 }
 
 # Stop the working VM gracefully, retry once with force.
+#
+# IMPORTANT: returns only after `sync` so any subsequent `tart clone`
+# sees the post-stop disk state, not a stale view. Without this, the
+# clone races with macOS's APFS write-back cache and the snapshot
+# ends up missing files that were definitely on disk pre-stop. We've
+# seen this empirically: Stage 1's codesign-shim and libfuse stub
+# both written and verified, then absent from the snapshot. The
+# matching sleep+sync window is empirical (small sleep first to let
+# tart's own teardown finalize, then sync, then a short post-sync
+# sleep to let APFS commit).
 tart_stop_vm() {
   local vm="$1"
-  if ! tart_vm_running "$vm"; then return 0; fi
+  if ! tart_vm_running "$vm"; then
+    sync
+    return 0
+  fi
+  # CRITICAL: sync inside the guest before tart stop. The host's own
+  # sync is not enough because what the host writes via tart is just
+  # the qemu-vfio-managed disk image; the guest's APFS write-back
+  # cache is what holds the not-yet-on-disk file content. Empirically:
+  # without guest-side sync, ~/codesign-shim, /usr/local/lib/libfuse,
+  # and /tmp/apple-dev.p12 all vanish from the snapshot even though
+  # they existed at verification time.
+  local guest_ip
+  guest_ip=$(tart ip "$vm" 2>/dev/null || true)
+  if [[ -n "$guest_ip" && -f "${VM_SSH_KEY:-$HOME/.ssh/ah-test-vm}" ]]; then
+    echo ">>> Flushing guest filesystem cache..." >&2
+    ssh -i "${VM_SSH_KEY:-$HOME/.ssh/ah-test-vm}" \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR \
+      "${VM_SSH_USER:-admin}@${guest_ip}" 'sync; sync; sync' 2>/dev/null || true
+  fi
   echo ">>> Stopping $vm..." >&2
   tart stop "$vm" >/dev/null 2>&1 || true
   for _ in $(seq 1 60); do
-    tart_vm_running "$vm" || return 0
+    if ! tart_vm_running "$vm"; then
+      sleep 2
+      sync
+      sleep 3
+      return 0
+    fi
     sleep 1
   done
   echo ">>> Graceful stop timed out; forcing..." >&2
   tart stop --timeout 5 "$vm" >/dev/null 2>&1 || true
   for _ in $(seq 1 30); do
-    tart_vm_running "$vm" || return 0
+    if ! tart_vm_running "$vm"; then
+      sleep 2
+      sync
+      sleep 3
+      return 0
+    fi
     sleep 1
   done
   echo "tart_stop_vm: $vm still running after force-stop" >&2
@@ -111,10 +150,8 @@ tart_wait_for_ip() {
   return 1
 }
 
-# Block until ssh-as-admin succeeds (up to 120s). Assumes the SSH key
-# has already been installed (which the toolchain stage does via
-# `tart exec`, since admin's password defaults to "admin" in cirruslabs
-# base images).
+# Block until ssh-as-admin succeeds with our key (up to 120s). Assumes
+# the SSH key has already been installed via `tart_install_ssh_key`.
 tart_wait_for_ssh() {
   local vm="$1" key_path="$2"
   local ip
@@ -123,11 +160,48 @@ tart_wait_for_ssh() {
   for _ in $(seq 1 60); do
     if ssh -i "$key_path" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
       -o BatchMode=yes -o ConnectTimeout=5 admin@"$ip" 'true' 2>/dev/null; then
-      echo ">>> SSH up on $vm" >&2
+      echo ">>> SSH up on $vm (key auth)" >&2
       return 0
     fi
     sleep 2
   done
   echo "tart_wait_for_ssh: SSH never came up on $vm" >&2
   return 1
+}
+
+# Pre-Stage-1 readiness probe. Uses `tart exec` which routes through
+# the tart-guest-agent (always installed on cirruslabs base images),
+# so it doesn't require our SSH key to have been deployed yet.
+tart_wait_for_ready() {
+  local vm="$1"
+  echo ">>> Waiting for $vm guest agent (tart exec) to respond..." >&2
+  for _ in $(seq 1 90); do
+    if tart exec "$vm" /usr/bin/true 2>/dev/null; then
+      echo ">>> Guest agent up on $vm" >&2
+      return 0
+    fi
+    sleep 2
+  done
+  echo "tart_wait_for_ready: guest agent never responded on $vm" >&2
+  return 1
+}
+
+# Install our SSH pubkey for the admin user via tart-guest-agent.
+# Idempotent. Called once at the start of Stage 1.
+tart_install_ssh_key() {
+  local vm="$1" pubkey_path="$2"
+  local pubkey
+  pubkey=$(cat "$pubkey_path")
+  echo ">>> Installing SSH pubkey on $vm for admin user..." >&2
+  # Heredoc ensures the pubkey isn't quoted/escaped by the shell layer
+  tart exec "$vm" /bin/sh -c "
+    mkdir -p /Users/admin/.ssh
+    chmod 700 /Users/admin/.ssh
+    touch /Users/admin/.ssh/authorized_keys
+    chmod 600 /Users/admin/.ssh/authorized_keys
+    if ! grep -qxF '$pubkey' /Users/admin/.ssh/authorized_keys; then
+      printf '%s\n' '$pubkey' >> /Users/admin/.ssh/authorized_keys
+    fi
+    chown -R admin:staff /Users/admin/.ssh
+  "
 }
