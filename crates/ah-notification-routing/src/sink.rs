@@ -75,10 +75,21 @@ pub trait Sink: Send + Sync {
     /// (UUIDv7) for idempotency keys; the receipt's `external_ref` is
     /// persisted by the router so subsequent [`Self::retract`] calls
     /// can locate the prior message.
+    ///
+    /// `sink_config` is the matched route's per-route configuration
+    /// blob (`NotificationRoute::sink_config`).  When the router falls
+    /// back to a sink without a matching route (e.g. the last-resort
+    /// `webui_inbox` shortcut), `sink_config` is [`serde_json::Value::Null`].
+    /// Sinks that ignore route-level config (`webui_inbox`, `chat_session`)
+    /// can disregard the parameter; sinks that consume it (`email` for
+    /// `email_install_id`, future `webhook` for the URL + secret) parse
+    /// it inside `deliver`.  Plumbed through in A.6 per the
+    /// "per-route sink_config" honesty note from A.4/A.5.
     async fn deliver(
         &self,
         notif: &Notification,
         delivery: &Delivery,
+        sink_config: &serde_json::Value,
     ) -> Result<DeliveryReceipt, SinkError>;
 
     /// Retract a previously-delivered notification when a sibling sink
@@ -201,6 +212,7 @@ mod tests {
             &self,
             _notif: &Notification,
             _delivery: &Delivery,
+            _sink_config: &serde_json::Value,
         ) -> Result<DeliveryReceipt, SinkError> {
             self.deliver_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(DeliveryReceipt::default())
@@ -285,7 +297,10 @@ mod tests {
             correlation_id: None,
             idempotency_key: None,
         };
-        let _ = sink.deliver(&notif, &delivery).await.expect("deliver");
+        let _ = sink
+            .deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect("deliver");
         sink.retract(&delivery).await.expect("retract");
         assert_eq!(
             sink.deliver_calls.load(std::sync::atomic::Ordering::SeqCst),

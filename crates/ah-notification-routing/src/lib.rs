@@ -3,23 +3,17 @@
 
 //! Notification Routing subsystem for Agent Harbor.
 //!
-//! Through Milestone A.5 of `Notification-Routing.milestones.org`:
-//! the data model, sqlx-backed persistence for `notification_routes`,
-//! `notifications`, and `notification_deliveries`, the migration that
-//! creates the three tables, the CRUD REST handlers behind
-//! `/api/v1/notification-routes`, the [`Sink`] trait + [`SinkRegistry`],
-//! the [`WebUiInboxSink`] implementation, the
-//! [`BasicNotificationRouter`] backed by the full
-//! DelegatedAgent → User → Tenant → BuiltInDefault [`RouteResolver`], the
-//! shipped [`builtin::builtin_routes`] defaults, the
-//! publish / list / acknowledge REST handlers behind
-//! `/api/v1/notifications`, the [`ChatSessionSink`] (A.4) backed by
-//! the pluggable [`ChatSessionDispatch`] trait, and the [`EmailSink`]
-//! (A.5) backed by the pluggable [`EmailSendDispatch`] trait.
+//! Through Milestone A.6 of `Notification-Routing.milestones.org`:
+//! the data model, sqlx-backed persistence, REST CRUD for routes,
+//! `Sink` trait + registry, all five built-in sinks (WebUI inbox,
+//! chat-session, email — webhook + SMS land in A.7), the full
+//! resolver + fanout selection, the response state machine
+//! (`/respond`, `/reassign`, `publish_and_await` via tokio oneshot),
+//! per-route `sink_config` plumbing through `Sink::deliver`, and the
+//! TTL reaper that expires `expires_at`-bound notifications.
 //!
-//! Out of scope (later milestones):
-//!   * Response state machine + retraction + `publish_and_await` (A.6).
-//!   * Webhook + SMS sinks (A.7).
+//! Out of scope (A.7):
+//!   * Webhook + SMS sinks.
 //!
 //! See [`Notification-Routing.md`] for the architecture overview.
 //!
@@ -28,6 +22,8 @@
 pub mod builtin;
 pub mod handlers;
 pub mod model;
+pub mod publish_await;
+pub mod reaper;
 pub mod resolver;
 pub mod router;
 pub mod sink;
@@ -38,7 +34,7 @@ pub mod store;
 pub use builtin::{BUILTIN_OWNER_ID, BUILTIN_TENANT_ID, builtin_routes};
 pub use handlers::{
     CallingUser, NotificationApiState, NotificationRoutesState, TenantId, notifications_router,
-    router as routes_router,
+    router as routes_router, validate_response_payload,
 };
 pub use model::{
     Attachment, AttachmentSource, ContentFormat, Delivery, DeliveryId, DeliveryReceipt,
@@ -49,9 +45,12 @@ pub use model::{
     RecipientMatcher, ResponsePayload, RouteId, SinkCapabilities, SinkKind, SourcePatternMatcher,
     TimeWindow, Urgency,
 };
+pub use publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
+pub use reaper::{DEFAULT_REAPER_INTERVAL, TtlReaper};
 pub use resolver::{ResolverError, RouteResolver, match_filter};
 pub use router::{
-    BasicNotificationRouter, NotificationRouter, ResolvedNotification, RouterError, publish_with,
+    BasicNotificationRouter, DEFAULT_AWAIT_TIMEOUT, NotificationRouter, ResolvedNotification,
+    RouterError, publish_with, record_response, retract_siblings,
 };
 pub use sink::{Sink, SinkError, SinkRegistry};
 pub use sinks::{
@@ -60,6 +59,10 @@ pub use sinks::{
     InjectedMessage, MessageRef, OutboundEmailMessage, ProductionChatSessionDispatch,
     ProductionEmailDispatch, TestChatSessionDispatch, TestEmailDispatch, WEBUI_INBOX_SINK_ID,
     WebUiInboxSink,
+};
+pub use state_machine::{
+    delivery_transition_allowed, is_terminal_delivery, is_terminal_notification,
+    notification_transition_allowed,
 };
 pub use store::{
     DEFAULT_LIST_LIMIT, ListNotificationsFilters, ListRoutesFilter, NotificationStore, StoreError,

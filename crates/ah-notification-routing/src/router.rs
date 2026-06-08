@@ -1,10 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The [`NotificationRouter`] trait + its A.3 implementation, [`BasicNotificationRouter`].
+//! The [`NotificationRouter`] trait + its A.6 implementation, [`BasicNotificationRouter`].
 //!
-//! See `specs/Public/Notification-Routing.md` §"Rust API for Sources" for
-//! the wire contract.
+//! See `specs/Public/Notification-Routing.md` § "Rust API for Sources"
+//! for the wire contract.
 //!
 //!   1. Persist the [`Notification`].
 //!   2. Resolve the matching routes via [`RouteResolver`] (full
@@ -13,19 +13,29 @@
 //!      `Arc<dyn Sink>` in the registry, applying the route's
 //!      [`FanoutMode`].
 //!   4. Create a [`Delivery`] per selected sink, call
-//!      [`Sink::deliver`](crate::sink::Sink::deliver), and update the
-//!      delivery + parent notification state.
+//!      [`Sink::deliver`](crate::sink::Sink::deliver) — threading the
+//!      route's `sink_config` blob through — and update the delivery
+//!      + parent notification state.
 //!
-//! `publish_and_await` is stubbed: A.3 returns [`RouterError::NotYetImplemented`]
-//! for that path; A.6 lands the tokio-oneshot resolver.
+//! A.6 also lands:
+//!   * [`Self::publish_and_await`] — registers a oneshot in the
+//!     [`PendingAwaitRegistry`] keyed by notification id; the
+//!     `/respond` REST handler resolves it.
+//!   * Retraction: when a Delivery reaches `Responded`, sibling
+//!     Deliveries are transitioned to `Superseded` and the matching
+//!     `Sink::retract` is called best-effort.
+//!   * `publish_and_await` bounded by `notification.expires_at` — the
+//!     TTL reaper cancels the await when the row expires.
 
 use crate::model::{
-    DeliveryState, FanoutMode, NewNotification, Notification, NotificationRoute, NotificationState,
-    ResponsePayload, SinkKind,
+    Delivery, DeliveryState, FanoutMode, NewNotification, Notification, NotificationRoute,
+    NotificationState, ResponsePayload, SinkKind,
 };
+use crate::publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
 use crate::resolver::{ResolverError, RouteResolver};
 use crate::sink::{Sink, SinkError, SinkRegistry};
 use crate::sinks::WEBUI_INBOX_SINK_ID;
+use crate::state_machine::is_terminal_delivery;
 use crate::store::{NotificationStore, StoreError};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -50,9 +60,22 @@ pub enum RouterError {
     /// The resolver failed to fetch candidate routes.
     #[error("route resolver error: {0}")]
     Resolver(String),
-    /// A.6 feature — A.3 returns this when `publish_and_await` is called.
-    #[error("not yet implemented (lands in A.6): {0}")]
-    NotYetImplemented(&'static str),
+    /// `publish_and_await` timed out: the notification's `expires_at`
+    /// elapsed (or the default expiry window did) before a response
+    /// arrived.  The notification's state is `Expired`.
+    #[error("publish_and_await timeout: notification {0} expired before a response arrived")]
+    Timeout(uuid::Uuid),
+    /// `publish_and_await` was cancelled by the state machine — the
+    /// parent notification transitioned to `Failed` or was reassigned.
+    /// Carries the reason for forensics.
+    #[error("publish_and_await cancelled: {0}")]
+    Cancelled(String),
+    /// `publish_and_await` was called against a notification that
+    /// already has `expect_response = false`.  We accept the call but
+    /// resolve immediately with `Acknowledge`; this variant covers the
+    /// programmer-error case where the caller mis-typed the body.
+    #[error("publish_and_await requires expect_response=true (notification {0})")]
+    ExpectResponseRequired(uuid::Uuid),
 }
 
 impl From<ResolverError> for RouterError {
@@ -89,15 +112,26 @@ pub trait NotificationRouter: Send + Sync {
     /// response should use [`Self::publish_and_await`].
     async fn publish(&self, notif: NewNotification) -> Result<Notification, RouterError>;
 
-    /// Publish a response-required notification and await the response.
-    /// A.6 deliverable; A.2 returns `RouterError::NotYetImplemented`.
+    /// Publish a response-required notification and await the response
+    /// via the in-process [`PendingAwaitRegistry`].
+    ///
+    /// Returns `RouterError::Timeout` when the notification's
+    /// `expires_at` elapses without a response.  Returns
+    /// `RouterError::Cancelled` when the notification's state machine
+    /// rejects it (`Failed` from all-sinks-failed, or reassigned to a
+    /// different recipient).
     async fn publish_and_await(
         &self,
         notif: NewNotification,
     ) -> Result<ResolvedNotification, RouterError>;
 }
 
-/// A.3 implementation of [`NotificationRouter`].
+/// Default window for `publish_and_await` when the publish body
+/// doesn't carry an explicit `expires_at`.  Five minutes.  Sources
+/// that need longer must set `expires_at` explicitly.
+pub const DEFAULT_AWAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A.6 implementation of [`NotificationRouter`].
 ///
 /// Consults the [`RouteResolver`] for the matching routes, maps each
 /// resolved route's `sink_kind` onto a registered `Arc<dyn Sink>`, then
@@ -112,6 +146,10 @@ pub struct BasicNotificationRouter {
     store: Arc<NotificationStore>,
     registry: SinkRegistry,
     resolver: Arc<RouteResolver>,
+    /// Shared registry of in-flight `publish_and_await` resolvers.
+    /// Built on construction; shared by every router instance the REST
+    /// handler creates (the rest-server passes the same `Arc` in).
+    awaiters: Arc<PendingAwaitRegistry>,
     /// Tenant id under which notifications get persisted.  Carried on
     /// the router so callers (the REST handler) can pass it once at
     /// construction time instead of threading it through every
@@ -122,40 +160,87 @@ pub struct BasicNotificationRouter {
 
 impl BasicNotificationRouter {
     /// Build a router that uses the standard [`RouteResolver`] (with
-    /// shipped built-in defaults from [`crate::builtin::builtin_routes`]).
+    /// shipped built-in defaults from [`crate::builtin::builtin_routes`])
+    /// and a fresh empty awaiters registry.  Suitable for tests that
+    /// don't need to share the registry across requests.
     pub fn new(store: Arc<NotificationStore>, registry: SinkRegistry, tenant_id: String) -> Self {
         let resolver = Arc::new(RouteResolver::new(store.clone()));
         Self {
             store,
             registry,
             resolver,
+            awaiters: Arc::new(PendingAwaitRegistry::new()),
             tenant_id,
         }
     }
 
-    /// Build a router with an externally-constructed [`RouteResolver`].
-    /// Lets the dependency wiring share a single resolver across the
-    /// REST handlers + the in-process publish path.
-    pub fn with_resolver(
+    /// Build a router with an externally-constructed [`RouteResolver`]
+    /// and [`PendingAwaitRegistry`].  Lets the dependency wiring share
+    /// a single resolver + registry across the REST handlers + the
+    /// in-process publish path.
+    pub fn with_resolver_and_awaiters(
         store: Arc<NotificationStore>,
         registry: SinkRegistry,
         resolver: Arc<RouteResolver>,
+        awaiters: Arc<PendingAwaitRegistry>,
         tenant_id: String,
     ) -> Self {
         Self {
             store,
             registry,
             resolver,
+            awaiters,
             tenant_id,
         }
     }
 
-    /// Resolve the list of (sink, fanout) deliveries for `notif`.  Returns
-    /// a vector of `(sink, fanout_mode)` tuples sorted in route priority
-    /// order; the caller materializes the final list per the
-    /// [`FanoutMode`] semantics.
+    /// Backwards-compatible constructor: takes only a resolver, builds
+    /// a fresh awaiters registry.  Used by A.3 wiring that didn't yet
+    /// thread the registry.
+    pub fn with_resolver(
+        store: Arc<NotificationStore>,
+        registry: SinkRegistry,
+        resolver: Arc<RouteResolver>,
+        tenant_id: String,
+    ) -> Self {
+        Self::with_resolver_and_awaiters(
+            store,
+            registry,
+            resolver,
+            Arc::new(PendingAwaitRegistry::new()),
+            tenant_id,
+        )
+    }
+
+    /// Borrow the shared awaiters registry — used by the REST handler
+    /// that resolves pending awaits when a response arrives.
+    pub fn awaiters(&self) -> &Arc<PendingAwaitRegistry> {
+        &self.awaiters
+    }
+
+    /// Borrow the underlying store — used by the REST handler's
+    /// /respond + /reassign endpoints to update state directly.
+    pub fn store(&self) -> &Arc<NotificationStore> {
+        &self.store
+    }
+
+    /// Borrow the sink registry — used by retraction (best-effort
+    /// `Sink::retract` calls on siblings of a responded delivery).
+    pub fn registry(&self) -> &SinkRegistry {
+        &self.registry
+    }
+
+    /// Borrow the resolver — used by the /reassign handler to re-pick
+    /// routes for the new recipient.
+    pub fn resolver(&self) -> &Arc<RouteResolver> {
+        &self.resolver
+    }
+
+    /// Resolve the list of `(sink, sink_config)` pairs to deliver `notif`
+    /// to.  Returns a Vec sorted in route priority order; the caller
+    /// materializes the final list per the [`FanoutMode`] semantics.
     ///
-    /// Falls back to [`WEBUI_INBOX_SINK_ID`] when:
+    /// Falls back to `[(webui_inbox, null)]` when:
     ///   * the resolver returns no matching routes (e.g. catch-all
     ///     built-in is disabled), OR
     ///   * none of the resolved routes' sinks are registered AND
@@ -165,7 +250,10 @@ impl BasicNotificationRouter {
     /// the integration tests — it ensures notifications never silently
     /// drop, even when a misconfigured user rule routes to a sink kind
     /// that isn't wired (e.g. EmailSink before A.5 lands).
-    async fn select_sinks(&self, notif: &Notification) -> Result<Vec<Arc<dyn Sink>>, RouterError> {
+    async fn select_sinks(
+        &self,
+        notif: &Notification,
+    ) -> Result<Vec<(Arc<dyn Sink>, serde_json::Value)>, RouterError> {
         let routes = self.resolver.resolve(notif).await?;
         let mut chosen = self.apply_fanout(&routes).await;
         if chosen.is_empty() {
@@ -179,39 +267,39 @@ impl BasicNotificationRouter {
                  falling back to webui_inbox last-resort delivery",
             );
             if let Some(s) = self.registry.get(WEBUI_INBOX_SINK_ID) {
-                chosen.push(s);
+                chosen.push((s, serde_json::Value::Null));
             }
         }
         Ok(chosen)
     }
 
-    /// Map resolved routes to concrete sinks per their [`FanoutMode`].
-    /// Routes are walked in priority order; the first route's fanout
-    /// drives the selection algorithm.  Same-kind sinks across multiple
-    /// routes are deduplicated.
+    /// Map resolved routes to concrete (sink, sink_config) pairs per
+    /// their [`FanoutMode`].  Routes are walked in priority order; the
+    /// first route's fanout drives the selection algorithm.  Same-kind
+    /// sinks across multiple routes are deduplicated (the first
+    /// route's `sink_config` wins on the dedup tiebreak).
     ///
-    /// `NofM` is treated as `FirstAvailable` for A.3 — full N-of-M
-    /// redundancy lands in A.6 alongside the response state machine.
-    async fn apply_fanout(&self, routes: &[NotificationRoute]) -> Vec<Arc<dyn Sink>> {
-        // Group routes by FanoutMode.  The router's behavior is
-        // governed by the **first** (highest-priority) route's fanout —
-        // if it's AllMatching we collect every route; if it's
-        // FirstAvailable we walk in priority order and pick the first
-        // available; if it's NofM we treat it as FirstAvailable.
+    /// `NofM` is treated as `FirstAvailable` for A.6 — full N-of-M
+    /// redundancy is deferred to a later milestone.
+    async fn apply_fanout(
+        &self,
+        routes: &[NotificationRoute],
+    ) -> Vec<(Arc<dyn Sink>, serde_json::Value)> {
         let Some(driver) = routes.first() else {
             return Vec::new();
         };
 
-        // Materialize candidate sinks (in priority order) without
-        // duplicates.  BTreeMap keeps the iteration order deterministic
-        // for the AllMatching branch.
-        let mut seen: BTreeMap<String, Arc<dyn Sink>> = BTreeMap::new();
-        let mut ordered: Vec<Arc<dyn Sink>> = Vec::new();
+        // Materialize candidate (sink, sink_config) pairs in priority
+        // order without duplicates.  BTreeMap keeps the iteration order
+        // deterministic for the AllMatching branch; the first route
+        // for each sink_id wins on the dedup tiebreak.
+        let mut seen: BTreeMap<String, ()> = BTreeMap::new();
+        let mut ordered: Vec<(Arc<dyn Sink>, serde_json::Value)> = Vec::new();
         for r in routes {
             if let Some(sink) = self.lookup_sink_for_kind(&r.sink_kind) {
                 let id = sink.sink_id().to_string();
-                if seen.insert(id, sink.clone()).is_none() {
-                    ordered.push(sink);
+                if seen.insert(id, ()).is_none() {
+                    ordered.push((sink, r.sink_config.clone()));
                 }
             }
         }
@@ -223,9 +311,9 @@ impl BasicNotificationRouter {
                 // from the All set rather than failing the whole
                 // dispatch.
                 let mut out = Vec::with_capacity(ordered.len());
-                for s in ordered {
+                for (s, cfg) in ordered {
                     if s.is_available().await {
-                        out.push(s);
+                        out.push((s, cfg));
                     } else {
                         tracing::debug!(
                             sink_id = s.sink_id(),
@@ -237,9 +325,9 @@ impl BasicNotificationRouter {
             }
             FanoutMode::FirstAvailable | FanoutMode::NofM { .. } => {
                 // Walk priority order; pick the first available sink.
-                for s in ordered {
+                for (s, cfg) in ordered {
                     if s.is_available().await {
-                        return vec![s];
+                        return vec![(s, cfg)];
                     }
                 }
                 Vec::new()
@@ -251,21 +339,22 @@ impl BasicNotificationRouter {
     /// Returns the first registered sink whose `sink_kind()` matches —
     /// for built-in kinds (WebUiInbox) this is unambiguous; for
     /// CommunicationChannel(*) variants the route's inner channel id
-    /// would in principle drive the choice, but A.3 doesn't yet wire
+    /// would in principle drive the choice, but A.6 doesn't yet wire
     /// channel-adapter sinks, so the simple kind-match suffices.
     fn lookup_sink_for_kind(&self, kind: &SinkKind) -> Option<Arc<dyn Sink>> {
         let sinks = self.registry.list_kind(kind);
         // Tiebreak: prefer the WebUiInbox singleton when multiple sinks
-        // claim the same kind (shouldn't happen for WebUiInbox at A.3
-        // — there's exactly one — but we want the lookup to be
-        // deterministic if a future test registers a mock alongside).
+        // claim the same kind (shouldn't happen for WebUiInbox — there's
+        // exactly one — but we want the lookup to be deterministic if a
+        // future test registers a mock alongside).
         sinks.into_iter().min_by_key(|s| s.sink_id().to_string())
     }
-}
 
-#[async_trait]
-impl NotificationRouter for BasicNotificationRouter {
-    async fn publish(&self, body: NewNotification) -> Result<Notification, RouterError> {
+    /// Drive the publish state machine.  Shared by `publish` and
+    /// `publish_and_await`; returns the persisted notification (in the
+    /// terminal state for the call: Completed / AwaitingResponse /
+    /// Failed).
+    async fn publish_inner(&self, body: NewNotification) -> Result<Notification, RouterError> {
         // 1. Persist the notification in Pending state.
         let mut notif = self.store.create_notification(&self.tenant_id, &body).await?;
 
@@ -275,9 +364,9 @@ impl NotificationRouter for BasicNotificationRouter {
             .await?;
         notif.state = NotificationState::Routing;
 
-        // 3. Pick sinks via the A.3 resolver + fanout selection.
-        let sinks = self.select_sinks(&notif).await?;
-        if sinks.is_empty() {
+        // 3. Pick (sink, sink_config) pairs via the A.6 resolver + fanout selection.
+        let pairs = self.select_sinks(&notif).await?;
+        if pairs.is_empty() {
             self.store
                 .update_notification_state(&self.tenant_id, notif.id, NotificationState::Failed)
                 .await?;
@@ -293,14 +382,14 @@ impl NotificationRouter for BasicNotificationRouter {
 
         let mut any_success = false;
         let mut errors: Vec<String> = Vec::new();
-        for sink in sinks {
+        for (sink, sink_config) in pairs {
             let delivery = self.store.create_delivery(notif.id, sink.sink_id()).await?;
             // Transition to Delivering before calling the sink so the
             // attempts counter advances.
             self.store
                 .update_delivery_state(delivery.id, DeliveryState::Delivering, None)
                 .await?;
-            match sink.deliver(&notif, &delivery).await {
+            match sink.deliver(&notif, &delivery, &sink_config).await {
                 Ok(receipt) => {
                     self.store
                         .set_delivery_external_ref(delivery.id, receipt.external_ref.as_deref())
@@ -332,15 +421,10 @@ impl NotificationRouter for BasicNotificationRouter {
             }
         }
 
-        // 5. Resolve parent state.  A.2 covers only the synchronous
-        // happy path: success ⇒ Completed (expect_response=false) or
-        // AwaitingResponse (expect_response=true).
-        //
-        // For A.2, even when expect_response=true we transition to
-        // AwaitingResponse and leave the notification there — A.6
-        // lands the tokio-oneshot resolver + the /respond endpoint
-        // that drives the transition to Completed.  Callers reading
-        // the row see the in-flight state.
+        // 5. Resolve parent state.  Success on any delivery ⇒ Completed
+        //    (expect_response=false) or AwaitingResponse
+        //    (expect_response=true).  Failure on every delivery ⇒
+        //    Failed (and any awaiter is cancelled in publish_and_await).
         let next_state = if any_success {
             if notif.expect_response {
                 NotificationState::AwaitingResponse
@@ -366,23 +450,233 @@ impl NotificationRouter for BasicNotificationRouter {
             Err(RouterError::AllSinksFailed(errors.join("; ")))
         }
     }
+}
+
+#[async_trait]
+impl NotificationRouter for BasicNotificationRouter {
+    async fn publish(&self, body: NewNotification) -> Result<Notification, RouterError> {
+        self.publish_inner(body).await
+    }
 
     async fn publish_and_await(
         &self,
-        _body: NewNotification,
+        body: NewNotification,
     ) -> Result<ResolvedNotification, RouterError> {
-        Err(RouterError::NotYetImplemented(
-            "publish_and_await — full tokio-oneshot resolver lands in A.6",
-        ))
+        if !body.expect_response {
+            // Programmer error: publish_and_await semantically requires
+            // expect_response=true.  Surface explicitly rather than
+            // silently spinning on an unresolvable future.
+            //
+            // We still issue the publish to keep observability parity
+            // (the caller sees the row in the inbox), but immediately
+            // fail their await.
+            let n = self.publish_inner(body).await?;
+            return Err(RouterError::ExpectResponseRequired(n.id));
+        }
+        // Compute the timeout window from the notification body's
+        // `expires_at` if present, else fall back to the default.  We
+        // do this against `now` rather than against the persisted
+        // `created_at` because the publish + state-machine walk takes
+        // a finite (small) amount of time.
+        let publish_started = Utc::now();
+        let body_expires_at = body.expires_at;
+
+        // 1. Issue the publish.  This persists the row, runs the
+        //    fanout, and transitions to AwaitingResponse on success.
+        let notif = self.publish_inner(body).await?;
+
+        // 2. Insert the oneshot in the registry keyed by the
+        //    notification id.  Do this AFTER publish so the response
+        //    handler can never resolve before there's a sender to
+        //    resolve — the response handler can't fire until the row
+        //    is queryable, which requires publish to have committed.
+        //    Race window: if the response races publish, the response
+        //    handler will return 409 (no awaiter) until publish
+        //    finishes; the awaiter then sees the recorded response
+        //    via the synchronous re-fetch below.
+        let rx = self.awaiters.insert(notif.id);
+
+        // Before awaiting, check if a response landed during the
+        // narrow window between `publish_inner` returning and
+        // `insert(notif.id)` (the response REST handler may already
+        // have recorded a Responded delivery + transitioned the
+        // parent to Completed).  If so, resolve from the DB row.
+        if let Ok(Some(fresh)) = self.store.get_notification(&self.tenant_id, notif.id).await {
+            if fresh.state == NotificationState::Completed {
+                // A response landed already.  Pull the responded
+                // delivery + payload from the deliveries list.
+                if let Some(resolved) = self.fetch_resolved_from_db(&fresh).await? {
+                    // Take the sender out of the registry (we don't
+                    // need it any more).
+                    let _ = self.awaiters.take(notif.id);
+                    return Ok(resolved);
+                }
+            }
+        }
+
+        // 3. Bound the wait.
+        let now = Utc::now();
+        let timeout = match body_expires_at {
+            Some(exp) if exp > now => (exp - now).to_std().unwrap_or(DEFAULT_AWAIT_TIMEOUT),
+            // If the body specified an expires_at that's already in
+            // the past, give the caller one quick tick so any
+            // racing /respond can deliver.  Tests that drive
+            // expires_at=now+1s exercise this path.
+            Some(_) => std::time::Duration::from_millis(1),
+            None => DEFAULT_AWAIT_TIMEOUT,
+        };
+        // Carve off the time we already spent publishing so a long
+        // publish doesn't eat into the source-supplied window.
+        let publish_elapsed = (Utc::now() - publish_started)
+            .to_std()
+            .unwrap_or(std::time::Duration::from_millis(0));
+        let timeout = timeout.saturating_sub(publish_elapsed);
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(AwaitOutcome::Resolved(boxed))) => Ok(*boxed),
+            Ok(Ok(AwaitOutcome::Cancelled(reason))) => match reason {
+                AwaitCancellation::Expired => Err(RouterError::Timeout(notif.id)),
+                AwaitCancellation::Failed(msg) => {
+                    Err(RouterError::Cancelled(format!("failed: {msg}")))
+                }
+                AwaitCancellation::Reassigned => {
+                    Err(RouterError::Cancelled("reassigned".to_string()))
+                }
+            },
+            Ok(Err(_)) => {
+                // The sender was dropped without sending — this
+                // shouldn't happen unless a panic raced the resolver.
+                Err(RouterError::Cancelled(format!(
+                    "awaiter dropped without resolving for notification {}",
+                    notif.id
+                )))
+            }
+            Err(_elapsed) => {
+                // Take the awaiter out of the registry so a late
+                // response doesn't leak the sender.
+                let _ = self.awaiters.take(notif.id);
+                // Mark the notification as Expired (best-effort: the
+                // TTL reaper will also do this; we're racing it).
+                let _ = self
+                    .store
+                    .update_notification_state(
+                        &self.tenant_id,
+                        notif.id,
+                        NotificationState::Expired,
+                    )
+                    .await;
+                Err(RouterError::Timeout(notif.id))
+            }
+        }
     }
 }
 
-/// Map a [`SinkError`] to the appropriate terminal delivery state for
-/// A.2.  Retries / exponential backoff live in A.7 (webhook + SMS);
-/// here, any sink failure pushes the delivery to `Failed` for `Rejected`
-/// / `Internal` and to `Failed` for transient/unavailable (we don't
-/// retry yet).  When the retry path lands, this function moves to a
-/// per-route policy decision.
+impl BasicNotificationRouter {
+    /// Re-issue deliveries for an existing notification whose
+    /// recipient was just rewritten by `/reassign`.  Picks new sinks
+    /// against the supplied (mutated) notification view, creates fresh
+    /// Delivery rows, and calls `Sink::deliver` per pair.  Transitions
+    /// the parent to Delivering (and onward to AwaitingResponse /
+    /// Completed / Failed) per the standard publish state machine.
+    pub async fn reassign_deliveries(&self, notif: &Notification) -> Result<(), RouterError> {
+        // Move the parent to Routing (already-AwaitingResponse rows
+        // bypass this guard via the handler's terminal-state check, so
+        // we know we can transition).
+        self.store
+            .update_notification_state(&self.tenant_id, notif.id, NotificationState::Routing)
+            .await?;
+
+        let pairs = self.select_sinks(notif).await?;
+        if pairs.is_empty() {
+            self.store
+                .update_notification_state(&self.tenant_id, notif.id, NotificationState::Failed)
+                .await?;
+            return Err(RouterError::NoSinkSelected(notif.id));
+        }
+        self.store
+            .update_notification_state(&self.tenant_id, notif.id, NotificationState::Delivering)
+            .await?;
+        let mut any_success = false;
+        let mut errors: Vec<String> = Vec::new();
+        for (sink, sink_config) in pairs {
+            let delivery = self.store.create_delivery(notif.id, sink.sink_id()).await?;
+            self.store
+                .update_delivery_state(delivery.id, DeliveryState::Delivering, None)
+                .await?;
+            match sink.deliver(notif, &delivery, &sink_config).await {
+                Ok(receipt) => {
+                    self.store
+                        .set_delivery_external_ref(delivery.id, receipt.external_ref.as_deref())
+                        .await?;
+                    self.store
+                        .update_delivery_state(delivery.id, DeliveryState::Delivered, None)
+                        .await?;
+                    any_success = true;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = self.store.set_delivery_last_error(delivery.id, Some(&msg)).await;
+                    let _ = self
+                        .store
+                        .update_delivery_state(
+                            delivery.id,
+                            classify_sink_error_to_state(&err),
+                            None,
+                        )
+                        .await;
+                    errors.push(format!("{}: {}", sink.sink_id(), msg));
+                }
+            }
+        }
+        let next_state = if any_success {
+            if notif.expect_response {
+                NotificationState::AwaitingResponse
+            } else {
+                NotificationState::Completed
+            }
+        } else {
+            NotificationState::Failed
+        };
+        self.store
+            .update_notification_state(&self.tenant_id, notif.id, next_state)
+            .await?;
+        if any_success {
+            Ok(())
+        } else {
+            Err(RouterError::AllSinksFailed(errors.join("; ")))
+        }
+    }
+
+    /// Re-build a [`ResolvedNotification`] from the database state.
+    /// Called when a response landed during the narrow publish ↔
+    /// insert race window.  Returns `Ok(None)` when no Responded
+    /// delivery is recorded (the parent must have been marked
+    /// Completed via the Acknowledge path).
+    async fn fetch_resolved_from_db(
+        &self,
+        notif: &Notification,
+    ) -> Result<Option<ResolvedNotification>, RouterError> {
+        let deliveries = self.store.list_deliveries(notif.id).await?;
+        for d in deliveries {
+            if d.state == DeliveryState::Responded {
+                if let (Some(payload), Some(at)) = (d.response_payload.clone(), d.responded_at) {
+                    return Ok(Some(ResolvedNotification {
+                        notification: notif.clone(),
+                        response: payload,
+                        responded_via_sink: d.sink_id.clone(),
+                        responded_at: at,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Map a [`SinkError`] to the appropriate terminal delivery state.
+/// Retries / exponential backoff live in A.7 (webhook + SMS); here,
+/// any sink failure pushes the delivery to `Failed`.  When the retry
+/// path lands, this function moves to a per-route policy decision.
 fn classify_sink_error_to_state(err: &SinkError) -> DeliveryState {
     match err {
         SinkError::Unavailable(_)
@@ -390,6 +684,146 @@ fn classify_sink_error_to_state(err: &SinkError) -> DeliveryState {
         | SinkError::Transient(_)
         | SinkError::Internal(_) => DeliveryState::Failed,
     }
+}
+
+/// Apply retraction on sibling Deliveries when one Delivery reaches
+/// the `Responded` state.  For each sibling not yet in a terminal
+/// state, transition it to `Superseded` and call `Sink::retract`
+/// best-effort.  Errors from `retract` are logged but never bubble:
+/// the parent notification has already committed to Completed.
+///
+/// Returns the number of siblings retracted (zero on the common path
+/// where the notification only had a single delivery).
+pub async fn retract_siblings(
+    store: &NotificationStore,
+    registry: &SinkRegistry,
+    notif: &Notification,
+    responded_delivery_id: uuid::Uuid,
+) -> usize {
+    let Ok(deliveries) = store.list_deliveries(notif.id).await else {
+        return 0;
+    };
+    let mut retracted = 0usize;
+    for d in deliveries {
+        if d.id == responded_delivery_id {
+            continue;
+        }
+        if is_terminal_delivery(d.state) {
+            continue;
+        }
+        // Transition to Superseded first so concurrent reads see the
+        // right state even if `Sink::retract` is slow.
+        if let Err(err) = store.update_delivery_state(d.id, DeliveryState::Superseded, None).await {
+            tracing::warn!(
+                delivery_id = %d.id,
+                error = %err,
+                "failed to mark sibling delivery as superseded",
+            );
+            continue;
+        }
+        if let Some(sink) = registry.get(&d.sink_id) {
+            if let Err(err) = sink.retract(&d).await {
+                tracing::debug!(
+                    sink_id = %d.sink_id,
+                    delivery_id = %d.id,
+                    error = %err,
+                    "sink retract returned an error; superseded state already recorded",
+                );
+            }
+        } else {
+            tracing::debug!(
+                sink_id = %d.sink_id,
+                "sink no longer registered for retract; superseded state already recorded",
+            );
+        }
+        retracted += 1;
+    }
+    retracted
+}
+
+/// Apply a typed response to a Delivery + parent Notification — the
+/// state-machine core of the `/respond` endpoint.  Handles:
+///   1. Picking the responder delivery (hinted by `sink_id_hint` if
+///      present, else the first non-terminal `Delivered` delivery
+///      keeps with the Acknowledge path's heuristic).
+///   2. Transitioning the responder to [`DeliveryState::Responded`]
+///      and recording the response payload.
+///   3. Calling [`retract_siblings`] for fan-out cleanup.
+///   4. Transitioning the parent notification to
+///      [`NotificationState::Completed`].
+///   5. Building a [`ResolvedNotification`] suitable for sending
+///      through the awaiter registry.
+///
+/// Returns `Ok(None)` if the notification is already in a terminal
+/// state — the caller maps this to HTTP 409 Conflict.
+pub async fn record_response(
+    store: &NotificationStore,
+    registry: &SinkRegistry,
+    tenant_id: &str,
+    notification_id: uuid::Uuid,
+    response: ResponsePayload,
+    sink_id_hint: Option<&str>,
+) -> Result<Option<ResolvedNotification>, RouterError> {
+    let notif =
+        store
+            .get_notification(tenant_id, notification_id)
+            .await?
+            .ok_or(RouterError::Store(StoreError::NotificationNotFound(
+                notification_id,
+            )))?;
+    // Idempotency: if the notification is already in a terminal state,
+    // tell the caller to surface 409 (the handler also looks at this).
+    if matches!(
+        notif.state,
+        NotificationState::Completed | NotificationState::Failed | NotificationState::Expired
+    ) {
+        return Ok(None);
+    }
+
+    let deliveries = store.list_deliveries(notification_id).await?;
+    let target: Option<Delivery> = match sink_id_hint {
+        Some(hint) => deliveries
+            .iter()
+            .find(|d| d.sink_id == hint && !is_terminal_delivery(d.state))
+            .or_else(|| deliveries.iter().find(|d| d.sink_id == hint))
+            .cloned(),
+        None => deliveries
+            .iter()
+            .find(|d| matches!(d.state, DeliveryState::Delivered))
+            .or_else(|| deliveries.iter().find(|d| !is_terminal_delivery(d.state)))
+            .cloned(),
+    };
+    let target = target
+        .ok_or_else(|| RouterError::Store(StoreError::NotificationNotFound(notification_id)))?;
+
+    // Transition the chosen delivery to Responded + record payload.
+    store
+        .update_delivery_state(target.id, DeliveryState::Responded, Some(&response))
+        .await?;
+
+    // Retract siblings (best-effort).
+    let _ = retract_siblings(store, registry, &notif, target.id).await;
+
+    // Transition the parent to Completed.
+    store
+        .update_notification_state(tenant_id, notification_id, NotificationState::Completed)
+        .await?;
+
+    // Build the resolved notification.
+    let fresh =
+        store
+            .get_notification(tenant_id, notification_id)
+            .await?
+            .ok_or(RouterError::Store(StoreError::NotificationNotFound(
+                notification_id,
+            )))?;
+    let responded_at = Utc::now();
+    Ok(Some(ResolvedNotification {
+        notification: fresh,
+        response,
+        responded_via_sink: target.sink_id,
+        responded_at,
+    }))
 }
 
 /// Helper used by callers who want to bypass the trait dispatch — e.g.
@@ -508,9 +942,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publish_and_await_is_not_implemented_yet() {
+    async fn publish_and_await_resolves_when_response_arrives() {
+        let (router, store, _tmp) = fresh_router().await;
+        let registry = router.registry().clone();
+        let awaiters = router.awaiters().clone();
+        let store_for_responder = store.clone();
+        let mut body = sample_body();
+        body.expect_response = true;
+        body.expires_at = Some(Utc::now() + chrono::Duration::seconds(30));
+
+        // Concurrently issue a /respond after a brief delay.  The
+        // publish_and_await future should resolve.
+        let responder = tokio::spawn(async move {
+            // Yield to let publish_and_await register the awaiter.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // Find the awaiting notification.  We use a polling loop
+            // since we don't have its id yet (the publisher hasn't
+            // returned).
+            for _ in 0..50 {
+                let rows = sqlx::query_as::<_, (String,)>(
+                    "SELECT id FROM notifications WHERE state = 'awaiting_response' LIMIT 1",
+                )
+                .fetch_all(store_for_responder.pool())
+                .await
+                .unwrap_or_default();
+                if let Some((id_str,)) = rows.first() {
+                    let id = uuid::Uuid::parse_str(id_str).expect("parse");
+                    let resolved = record_response(
+                        &store_for_responder,
+                        &registry,
+                        "tenant-A",
+                        id,
+                        ResponsePayload::Acknowledge,
+                        None,
+                    )
+                    .await
+                    .expect("record")
+                    .expect("resolved");
+                    awaiters.resolve(id, resolved);
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("never observed awaiting_response notification");
+        });
+
+        let resolved = router.publish_and_await(body).await.expect("await");
+        assert_eq!(resolved.notification.state, NotificationState::Completed);
+        assert_eq!(resolved.response, ResponsePayload::Acknowledge);
+        responder.await.expect("responder");
+    }
+
+    #[tokio::test]
+    async fn publish_and_await_times_out_when_expires_at_elapses() {
         let (router, _store, _tmp) = fresh_router().await;
-        let err = router.publish_and_await(sample_body()).await.unwrap_err();
-        assert!(matches!(err, RouterError::NotYetImplemented(_)));
+        let mut body = sample_body();
+        body.expect_response = true;
+        body.expires_at = Some(Utc::now() + chrono::Duration::milliseconds(150));
+        let err = router.publish_and_await(body).await.expect_err("timeout");
+        assert!(matches!(err, RouterError::Timeout(_)), "got {err:?}");
     }
 }

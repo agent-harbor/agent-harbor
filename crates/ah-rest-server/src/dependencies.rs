@@ -269,6 +269,28 @@ impl DefaultServerDependencies {
                 .as_ref()
                 .map(|store| Arc::new(ah_notification_routing::RouteResolver::new(store.clone())));
 
+        // Notification-Routing A.6: shared awaiters registry threaded
+        // through every per-request router.  Always present so
+        // in-process source code can register awaiters even when the
+        // store is `None`.
+        let notification_awaiters = Arc::new(ah_notification_routing::PendingAwaitRegistry::new());
+
+        // Notification-Routing A.6: spawn the TTL reaper when the store
+        // is wired.  The reaper sweeps notifications past `expires_at`
+        // on a 30-second cadence, transitioning them to Expired and
+        // cancelling any in-flight `publish_and_await` futures.  The
+        // JoinHandle is intentionally dropped — the reaper runs for
+        // the lifetime of the process.  Tests that need deterministic
+        // expiry call `TtlReaper::run_once` directly via the typed
+        // API.
+        if let Some(store) = notification_routes.as_ref() {
+            let reaper = ah_notification_routing::TtlReaper::new(
+                store.clone(),
+                notification_awaiters.clone(),
+            );
+            let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
+        }
+
         // Create AHR event writer registry if recordings directory is configured
         let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
             Arc::new(AhrEventWriterRegistry::new(
@@ -563,6 +585,9 @@ impl DefaultServerDependencies {
             // Notification-Routing A.3 — resolver built alongside the
             // store; `Some(_)` exactly when the store is `Some(_)`.
             notification_resolver,
+            // Notification-Routing A.6 — shared awaiters registry
+            // threaded through every per-request router.
+            notification_awaiters,
         };
 
         Ok(Self {

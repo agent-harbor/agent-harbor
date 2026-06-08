@@ -2102,6 +2102,15 @@ pub struct AppState {
     /// sees DB writes made by the routes-CRUD endpoints without an extra
     /// connection.
     pub notification_resolver: Option<std::sync::Arc<ah_notification_routing::RouteResolver>>,
+
+    /// Notification-Routing A.6: shared in-flight `publish_and_await`
+    /// registry.  Threaded through every per-request `BasicNotificationRouter`
+    /// so a response arriving on one request can resolve a
+    /// `publish_and_await` future started on another.  Always present
+    /// (even when the store is `None`) so in-process source code can
+    /// still register awaiters; the REST `/respond` handler would surface
+    /// 503 in that case anyway because the store lookup fails first.
+    pub notification_awaiters: std::sync::Arc<ah_notification_routing::PendingAwaitRegistry>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

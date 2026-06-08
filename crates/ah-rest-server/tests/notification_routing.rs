@@ -101,6 +101,7 @@ impl Sink for CountingSink {
         &self,
         _n: &Notification,
         _d: &Delivery,
+        _cfg: &serde_json::Value,
     ) -> Result<DeliveryReceipt, SinkError> {
         self.deliveries.fetch_add(1, Ordering::SeqCst);
         Ok(DeliveryReceipt {

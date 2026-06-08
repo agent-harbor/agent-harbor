@@ -400,6 +400,9 @@ impl MockServerDependencies {
             // the `None` store above.  Resolver-dependent tests use the
             // default deps path.
             notification_resolver: None,
+            notification_awaiters: std::sync::Arc::new(
+                ah_notification_routing::PendingAwaitRegistry::new(),
+            ),
         };
 
         Ok(Self {
@@ -1732,6 +1735,9 @@ impl RealAgentDependencies {
             // the `None` store above.  Resolver-dependent tests use the
             // default deps path.
             notification_resolver: None,
+            notification_awaiters: std::sync::Arc::new(
+                ah_notification_routing::PendingAwaitRegistry::new(),
+            ),
         };
 
         Ok(Self {

@@ -78,11 +78,13 @@ impl Sink for WebUiInboxSink {
         &self,
         _notif: &Notification,
         delivery: &Delivery,
+        _sink_config: &serde_json::Value,
     ) -> Result<DeliveryReceipt, SinkError> {
         // The notification + delivery rows are already persisted by the
         // router; this sink only needs to assert that they exist and
         // return a receipt with the delivery id so the WebUI has a
-        // stable deep-link target.
+        // stable deep-link target.  `sink_config` is ignored — the WebUI
+        // inbox has no per-route knobs at this layer.
         Ok(DeliveryReceipt {
             external_ref: Some(delivery.id.to_string()),
         })
@@ -181,7 +183,10 @@ mod tests {
             responded_at: None,
             response_payload: None,
         };
-        let receipt = sink.deliver(&notif, &delivery).await.expect("deliver");
+        let receipt = sink
+            .deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect("deliver");
         assert_eq!(
             receipt.external_ref.as_deref(),
             Some(delivery.id.to_string()).as_deref()

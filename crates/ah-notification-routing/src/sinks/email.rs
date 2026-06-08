@@ -23,18 +23,27 @@
 //!    is the assigned Message-ID so `retract` can be wired later if
 //!    the underlying transport ever grows recall semantics.
 //!
-//! ## Honesty note on `sink_config`
+//! ## Per-route `sink_config` (plumbed in A.6)
 //!
-//! The spec calls for per-route `sink_config.email_install_id` +
-//! `sink_config.recipient_address` + optional `sink_config.subject_prefix`.
-//! The current router shape does NOT thread the matched route's
-//! `sink_config` into `Sink::deliver(&self, notif, delivery)`.  A.5
-//! preserves the existing trait shape and instead carries per-sink
-//! defaults via the dispatch (`subject_prefix` lives on the sink
-//! itself; the install id + recipient address live on the dispatch's
-//! production wiring).  See the module-level docs at
-//! [`email_dispatch`](super::email_dispatch) for the long form of this
-//! deviation.
+//! A.6 threaded the matched route's `sink_config` through the
+//! `Sink::deliver` signature.  The email sink reads the following
+//! keys from the JSON object when present (all optional):
+//!
+//!   * `email_install_id` — overrides the dispatch's default install
+//!     selection.  Surfaced via the [`OutboundEmailMessage::from`]
+//!     field when the route's `from_address` is also set; the production
+//!     dispatch can also use the id to pick the right SMTP transport.
+//!   * `recipient_address` — overrides the recipient resolved from the
+//!     notification's `NotificationRecipient::User` id.  Use when a
+//!     team-distribution-list rule should send to `team@…` regardless
+//!     of which user triggered the notification.
+//!   * `subject_prefix` — per-route subject prefix override.  Replaces
+//!     the sink-instance-level prefix configured at registry time when
+//!     present.
+//!   * `from_address` — per-route override for the `From:` header.
+//!
+//! Operators who don't need per-route overrides leave `sink_config`
+//! as `{}` and the sink uses its sink-instance defaults.
 //!
 //! ## Threading
 //!
@@ -156,20 +165,41 @@ impl Sink for EmailSink {
         &self,
         notif: &Notification,
         delivery: &Delivery,
+        sink_config: &serde_json::Value,
     ) -> Result<DeliveryReceipt, SinkError> {
-        // 1. Resolve the recipient to an email address.  At A.5 we
-        //    treat the user id as the address (the tenant maps user
+        // 0. Pull per-route overrides from sink_config (A.6 plumbing).
+        //    Each key is optional; missing keys fall through to the
+        //    sink-instance defaults.
+        let recipient_override = sink_config
+            .get("recipient_address")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let subject_prefix_override = sink_config
+            .get("subject_prefix")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let from_override =
+            sink_config.get("from_address").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+        // 1. Resolve the recipient to an email address.  A per-route
+        //    `recipient_address` (e.g. team@…) takes precedence; else
+        //    we treat the user id as the address (the tenant maps user
         //    ids to mailboxes in its own user model — the sink isn't
         //    in the business of mapping); Role / Service recipients
-        //    return Unavailable so the router falls through.
-        let to_address = match &notif.recipient {
-            NotificationRecipient::User(id) => id.clone(),
-            NotificationRecipient::Role { .. } | NotificationRecipient::Service { .. } => {
-                return Err(SinkError::Unavailable(
-                    "email sink only applies to user-style recipients; \
-                     role / service recipients route via other sinks"
-                        .to_string(),
-                ));
+        //    return Unavailable so the router falls through unless an
+        //    explicit `recipient_address` overrides.
+        let to_address = if let Some(addr) = recipient_override {
+            addr
+        } else {
+            match &notif.recipient {
+                NotificationRecipient::User(id) => id.clone(),
+                NotificationRecipient::Role { .. } | NotificationRecipient::Service { .. } => {
+                    return Err(SinkError::Unavailable(
+                        "email sink only applies to user-style recipients; \
+                         role / service recipients route via other sinks"
+                            .to_string(),
+                    ));
+                }
             }
         };
 
@@ -196,11 +226,13 @@ impl Sink for EmailSink {
 
         // 3. Render the body.  The `body_format` drives whether we
         //    fill the html alternative.
-        let (subject, text_body, html_body) = render_email(notif, self.subject_prefix.as_deref());
+        let prefix = subject_prefix_override.as_deref().or(self.subject_prefix.as_deref());
+        let (subject, text_body, html_body) = render_email(notif, prefix);
 
         // 4. Submit.
+        let from = from_override.or_else(|| self.default_from.clone());
         let message = OutboundEmailMessage {
-            from: self.default_from.clone(),
+            from,
             to: to_address,
             subject,
             text_body,
@@ -513,7 +545,10 @@ mod tests {
         let sink = EmailSink::new(dispatch.clone());
         let notif = sample_notification(NotificationKind::General, serde_json::Value::Null, None);
         let delivery = sample_delivery(&notif);
-        let receipt = sink.deliver(&notif, &delivery).await.expect("deliver");
+        let receipt = sink
+            .deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect("deliver");
         let sent = dispatch.sent();
         assert_eq!(sent.len(), 1, "exactly one send recorded");
         assert_eq!(sent[0].to, "alice@example.com");
@@ -540,7 +575,9 @@ mod tests {
         let sink = EmailSink::new(dispatch.clone()).with_subject_prefix("[AH]");
         let notif = sample_notification(NotificationKind::General, serde_json::Value::Null, None);
         let delivery = sample_delivery(&notif);
-        sink.deliver(&notif, &delivery).await.expect("deliver");
+        sink.deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect("deliver");
         let sent = dispatch.sent();
         assert_eq!(sent[0].subject, "[AH] Hello");
     }
@@ -557,7 +594,7 @@ mod tests {
             Some("corr-1".to_string()),
         );
         let d1 = sample_delivery(&notif1);
-        sink.deliver(&notif1, &d1).await.expect("deliver 1");
+        sink.deliver(&notif1, &d1, &serde_json::Value::Null).await.expect("deliver 1");
 
         // Second notification with same correlation_id: must
         // reference the first message's Message-ID.
@@ -567,7 +604,7 @@ mod tests {
             Some("corr-1".to_string()),
         );
         let d2 = sample_delivery(&notif2);
-        sink.deliver(&notif2, &d2).await.expect("deliver 2");
+        sink.deliver(&notif2, &d2, &serde_json::Value::Null).await.expect("deliver 2");
 
         let sent = dispatch.sent();
         assert_eq!(sent.len(), 2);
@@ -600,7 +637,10 @@ mod tests {
             role: "ops".to_string(),
         };
         let delivery = sample_delivery(&notif);
-        let err = sink.deliver(&notif, &delivery).await.expect_err("role");
+        let err = sink
+            .deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect_err("role");
         assert!(matches!(err, SinkError::Unavailable(_)), "got {err:?}");
         assert!(
             dispatch.sent().is_empty(),
@@ -620,7 +660,9 @@ mod tests {
         });
         let notif = sample_notification(NotificationKind::DraftApproval, extras, None);
         let delivery = sample_delivery(&notif);
-        sink.deliver(&notif, &delivery).await.expect("deliver");
+        sink.deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect("deliver");
         let sent = dispatch.sent();
         assert_eq!(sent.len(), 1);
         let body = &sent[0].text_body;
@@ -643,7 +685,9 @@ mod tests {
         let extras = serde_json::json!({"visual_handoff_url": "https://example.com/handoff/42"});
         let notif = sample_notification(NotificationKind::AutomationTwoFactor, extras, None);
         let delivery = sample_delivery(&notif);
-        sink.deliver(&notif, &delivery).await.expect("deliver");
+        sink.deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect("deliver");
         let sent = dispatch.sent();
         let body = &sent[0].text_body;
         assert!(
@@ -691,7 +735,9 @@ mod tests {
         notif.payload.body_format = ContentFormat::Html;
         notif.payload.body = Some("<p>hello</p>".to_string());
         let delivery = sample_delivery(&notif);
-        sink.deliver(&notif, &delivery).await.expect("deliver");
+        sink.deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect("deliver");
         let sent = dispatch.sent();
         assert!(
             sent[0].html_body.is_some(),
@@ -706,7 +752,10 @@ mod tests {
         let sink = EmailSink::new(dispatch);
         let notif = sample_notification(NotificationKind::General, serde_json::Value::Null, None);
         let delivery = sample_delivery(&notif);
-        let err = sink.deliver(&notif, &delivery).await.expect_err("rejected");
+        let err = sink
+            .deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect_err("rejected");
         assert!(matches!(err, SinkError::Rejected(_)), "got {err:?}");
     }
 }

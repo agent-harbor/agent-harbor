@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin Phase A.6 — response/ack APIs + state machine + retraction (publish_and_await via tokio oneshot, ResponsePayload schema validation, retraction of sibling deliveries on first response, TTL reaper for expires_at).
+  :next_steps: Begin Phase A.7 — webhook + SMS sinks (HMAC-SHA256-signed POST with retry policy, Twilio-pluggable SMS sink, wiremock-driven integration test, body truncation + URL-suffix logic for SMS).
   :last_updated: 2026-06-08
-  :current_milestone: A.5
+  :current_milestone: A.6
   :executive_summary: Implementation plan for [[file:Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
   :related_specs: [[file:Notification-Routing.md][Notification-Routing.md]], [[file:Communication-Channels.md][Communication-Channels.md]], [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
@@ -376,7 +376,8 @@
 
 ** A.6: Response/ack APIs + state machine + retraction
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on: A.2
    :END:
 
@@ -387,43 +388,50 @@
    notifications), and =publish_and_await= via tokio oneshot.
 
 *** Deliverables
-    - [ ] =src/state_machine.rs= — explicit state transitions for
+    - [X] =src/state_machine.rs= — explicit state transitions for
       Notification and Delivery; enforce invariants
-    - [ ] =POST /api/v1/notifications/{id}/respond= — accepts a
+    - [X] =POST /api/v1/notifications/{id}/respond= — accepts a
       ResponsePayload; validates against the notification's
       response_schema; transitions delivery to Responded; retracts
       siblings
-    - [ ] =POST /api/v1/notifications/{id}/reassign= — moves
+    - [X] =POST /api/v1/notifications/{id}/reassign= — moves
       recipient; re-routes
-    - [ ] =publish_and_await= proper implementation: tokio oneshot
+    - [X] =publish_and_await= proper implementation: tokio oneshot
       registered by Notification.id; resolved by the response REST
       handler; rejected on timeout (expires_at)
-    - [ ] Sink::retract on superseded deliveries (best-effort; sinks
+    - [X] Sink::retract on superseded deliveries (best-effort; sinks
       that don't support retraction return Ok and rely on TTL)
-    - [ ] TTL reaper: background task that expires notifications past
+    - [X] TTL reaper: background task that expires notifications past
       expires_at; transitions to Expired; cancels outstanding awaits
-    - [ ] Integration tests
+    - [X] Integration tests
+    - [X] Per-route =sink_config= plumbing through =Sink::deliver= —
+      previously deferred from A.4/A.5, landed in A.6 since the
+      response-state-machine refactor touched the deliver path
+      anyway.  =EmailSink= now consumes =recipient_address=,
+      =subject_prefix=, =from_address= overrides from the route's
+      =sink_config= (existing tests pin the prior behaviour when
+      =sink_config= is empty).
 
 *** Verification
     - test_name: publish_and_await_resolves_on_respond
       description: Source publishes with expect_response=true via publish_and_await; another caller POSTs /respond with the typed payload; the awaiter receives the response.
-      status: pending
+      status: passing
 
     - test_name: response_supersedes_sibling_deliveries
       description: Notification fanned out to two sinks; first responds; sibling delivery transitions to Superseded; Sink::retract is called on the sibling.
-      status: pending
+      status: passing
 
     - test_name: ttl_expiry_cancels_await
       description: Publish a notification with expires_in_secs=2; no response arrives; after 2s the await rejects with TimeoutError and notification state is Expired.
-      status: pending
+      status: passing
 
     - test_name: response_payload_schema_validation
       description: A notification with response_schema requiring {code: string}; POST /respond with missing 'code' returns 400; valid payload accepted.
-      status: pending
+      status: passing
 
     - test_name: reassign_routes_to_new_recipient
       description: Notification reassigned to a different user re-evaluates routes; new deliveries land per the new recipient's routes.
-      status: pending
+      status: passing
 
 *** Key Source Files
     - crates/ah-notification-routing/src/state_machine.rs (new)

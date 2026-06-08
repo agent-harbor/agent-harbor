@@ -50,9 +50,27 @@ pub fn build_inner_router(state: &AppState) -> Option<Router> {
     // `Some(_)` here, but we keep the fallback so the route surface
     // doesn't 503 on an unrelated dependency-wiring bug).
     let api_state = if let Some(resolver) = state.notification_resolver.clone() {
-        NotificationApiState::with_resolver(store, state.notification_sinks.clone(), resolver)
+        NotificationApiState::with_resolver_and_awaiters(
+            store,
+            state.notification_sinks.clone(),
+            resolver,
+            state.notification_awaiters.clone(),
+        )
     } else {
-        NotificationApiState::new(store, state.notification_sinks.clone())
+        // Without a resolver, threading the awaiters through still
+        // matters — the `publish_and_await` REST path uses the same
+        // registry whether or not the resolver was wired.  We build
+        // a fresh resolver from the store so callers don't see a
+        // mismatch.
+        let resolver = std::sync::Arc::new(ah_notification_routing::RouteResolver::new(
+            state.notification_routes.clone().expect("store present"),
+        ));
+        NotificationApiState::with_resolver_and_awaiters(
+            store,
+            state.notification_sinks.clone(),
+            resolver,
+            state.notification_awaiters.clone(),
+        )
     };
     let routes = routes_router(nr_state);
     let inbox = notifications_router(api_state);

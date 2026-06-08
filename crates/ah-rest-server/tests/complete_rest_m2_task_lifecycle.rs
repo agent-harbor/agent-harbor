@@ -340,6 +340,9 @@ async fn spawn_m2_server() -> anyhow::Result<M2Server> {
         notification_routes: None,
         notification_sinks: ah_notification_routing::SinkRegistry::new(),
         notification_resolver: None,
+        notification_awaiters: std::sync::Arc::new(
+            ah_notification_routing::PendingAwaitRegistry::new(),
+        ),
     };
 
     let server = Server::with_state(config, state).await?;

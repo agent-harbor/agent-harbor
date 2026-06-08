@@ -5,34 +5,32 @@
 //!
 //! See `specs/Public/Notification-Routing.md` §"Inbox State Machine".
 //!
-//! ## A.2 scope
+//! ## A.6 scope
 //!
-//! A.2 implements the **synchronous happy path** end-to-end:
+//! The full state machine is in flight as of A.6:
 //!
-//! Notification: `Pending → Routing → Delivering → Completed` (when
-//! `expect_response = false`) or `… → AwaitingResponse` (when
-//! `expect_response = true` — the notification stays in
-//! `AwaitingResponse` indefinitely until A.6 lands the `/respond`
-//! endpoint that wires the tokio-oneshot resolver).
+//! Notification: `Pending → Routing → Delivering → (AwaitingResponse |
+//!                Completed) → (Completed | Failed | Expired |
+//!                Superseded)`.
 //!
-//! Delivery:     `Pending → Delivering → Delivered → Acknowledged`
-//!                via the `/acknowledge` endpoint (transition lives in
-//!                `NotificationStore::acknowledge_notification`).
+//! Delivery:     `Pending → Delivering → Delivered → (Acknowledged |
+//!                Responded | Failed | Superseded | Expired)`.
 //!
-//! Failure path: any unsuccessful `Sink::deliver` call drives the
-//! Delivery to `Failed`; if every Delivery fails the parent transitions
-//! to `Failed` (see `BasicNotificationRouter::publish`).
+//! Invariants enforced here:
+//!   * A `Notification` is `Completed` once any Delivery reaches a
+//!     terminal-success state (`Acknowledged` or `Responded` for
+//!     `expect_response=true`; `Delivered` for `expect_response=false`).
+//!   * A `Notification` is `Failed` only if all Deliveries fail/expire.
+//!   * On a `Responded` Delivery for an `expect_response=true` parent,
+//!     all sibling Deliveries transition to `Superseded` and
+//!     `Sink::retract` is called best-effort.
+//!   * `Notification.expires_at` reached without resolution →
+//!     `Notification.state = Expired`, all non-terminal Deliveries →
+//!     `Expired`, awaiting promises rejected with timeout.
 //!
-//! Out of scope for A.2 (covered by A.6 in detail):
-//!   * `Responded` transition — needs `POST /notifications/{id}/respond`.
-//!   * `Superseded` transition — driven by `Sink::retract` calls on
-//!     siblings once the first responder lands.
-//!   * `Expired` transition — needs the TTL reaper.
-//!
-//! This module exposes the validity predicates so the router (and the
-//! integration tests) can sanity-check transitions in one place.  The
-//! transitions themselves live on `NotificationStore` to keep the SQL
-//! writes co-located with the row updates.
+//! The transition predicates here are the gatekeeper: every code path
+//! that writes a new state SHOULD assert against them.  The actual SQL
+//! writes live on `NotificationStore`.
 
 use crate::model::{DeliveryState, NotificationState};
 
@@ -69,13 +67,35 @@ pub fn delivery_transition_allowed(from: DeliveryState, to: DeliveryState) -> bo
         return true;
     }
     match (from, to) {
-        (Pending, Delivering | Failed | Expired) => true,
-        (Delivering, Delivered | Failed | Expired) => true,
+        (Pending, Delivering | Failed | Superseded | Expired) => true,
+        (Delivering, Delivered | Failed | Superseded | Expired) => true,
         (Delivered, Acknowledged | Responded | Superseded | Expired) => true,
         // Terminal states.
         (Acknowledged | Responded | Failed | Superseded | Expired, _) => false,
         _ => false,
     }
+}
+
+/// True when `state` is a terminal Notification state.
+#[must_use]
+pub fn is_terminal_notification(state: NotificationState) -> bool {
+    matches!(
+        state,
+        NotificationState::Completed | NotificationState::Failed | NotificationState::Expired,
+    )
+}
+
+/// True when `state` is a terminal Delivery state.
+#[must_use]
+pub fn is_terminal_delivery(state: DeliveryState) -> bool {
+    matches!(
+        state,
+        DeliveryState::Acknowledged
+            | DeliveryState::Responded
+            | DeliveryState::Failed
+            | DeliveryState::Superseded
+            | DeliveryState::Expired,
+    )
 }
 
 #[cfg(test)]

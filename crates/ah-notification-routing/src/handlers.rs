@@ -16,10 +16,11 @@
 use crate::model::{
     Delivery, NewNotification, NewNotificationRoute, Notification, NotificationId,
     NotificationKind, NotificationKindMatcher, NotificationRecipient, NotificationRoute,
-    NotificationRoutePatch, NotificationState, OwnerScope, RouteId,
+    NotificationRoutePatch, NotificationState, OwnerScope, ResponsePayload, RouteId,
 };
+use crate::publish_await::PendingAwaitRegistry;
 use crate::resolver::RouteResolver;
-use crate::router::{BasicNotificationRouter, NotificationRouter, RouterError};
+use crate::router::{BasicNotificationRouter, NotificationRouter, RouterError, record_response};
 use crate::sink::SinkRegistry;
 use crate::store::{ListNotificationsFilters, ListRoutesFilter, NotificationStore, StoreError};
 use axum::Json;
@@ -318,19 +319,25 @@ impl From<RouterError> for HandlerError {
                 HandlerError::Internal(format!("no sink selected for notification {id}"))
             }
             RouterError::Resolver(msg) => HandlerError::Internal(format!("route resolver: {msg}")),
-            RouterError::NotYetImplemented(reason) => {
-                HandlerError::BadRequest(format!("not yet implemented: {reason}"))
+            RouterError::Timeout(id) => {
+                HandlerError::BadRequest(format!("publish_and_await timeout for notification {id}"))
             }
+            RouterError::Cancelled(msg) => {
+                HandlerError::BadRequest(format!("publish_and_await cancelled: {msg}"))
+            }
+            RouterError::ExpectResponseRequired(id) => HandlerError::BadRequest(format!(
+                "publish_and_await requires expect_response=true (notification {id})"
+            )),
         }
     }
 }
 
 /// Application state for the `/api/v1/notifications*` endpoints.
 ///
-/// Bundles the store + sink registry + resolver so handlers can build a
-/// `BasicNotificationRouter` per request without threading dependencies
-/// through the function signatures.  Cheap to clone — every field is
-/// `Arc`-shared.
+/// Bundles the store + sink registry + resolver + awaiters registry so
+/// handlers can build a `BasicNotificationRouter` per request without
+/// threading dependencies through the function signatures.  Cheap to
+/// clone — every field is `Arc`-shared.
 #[derive(Clone)]
 pub struct NotificationApiState {
     pub store: Arc<NotificationStore>,
@@ -340,16 +347,25 @@ pub struct NotificationApiState {
     /// the store.  Tests that want to drive the resolver with a custom
     /// built-in route set can wire a resolver here.
     pub resolver: Option<Arc<RouteResolver>>,
+    /// A.6 in-flight `publish_and_await` registry.  Shared between every
+    /// `BasicNotificationRouter` instance the handlers construct, so a
+    /// `/respond` arriving on one request can resolve a
+    /// `publish_and_await` future started on another.  When `None`, the
+    /// REST surface still works for fire-and-forget publishes; only
+    /// `publish_and_await` callers see awareness of awaiter resolution.
+    pub awaiters: Arc<PendingAwaitRegistry>,
 }
 
 impl NotificationApiState {
     /// Build a state with the default resolver (the router will build
-    /// one from the store on each publish).
+    /// one from the store on each publish) and a fresh awaiters
+    /// registry.
     pub fn new(store: Arc<NotificationStore>, registry: SinkRegistry) -> Self {
         Self {
             store,
             registry,
             resolver: None,
+            awaiters: Arc::new(PendingAwaitRegistry::new()),
         }
     }
 
@@ -366,6 +382,25 @@ impl NotificationApiState {
             store,
             registry,
             resolver: Some(resolver),
+            awaiters: Arc::new(PendingAwaitRegistry::new()),
+        }
+    }
+
+    /// Build a state with an explicit resolver + awaiters registry —
+    /// used by the rest-server boot path so the registry shared between
+    /// in-process `publish_and_await` callers and the REST `/respond`
+    /// handler is the same `Arc`.
+    pub fn with_resolver_and_awaiters(
+        store: Arc<NotificationStore>,
+        registry: SinkRegistry,
+        resolver: Arc<RouteResolver>,
+        awaiters: Arc<PendingAwaitRegistry>,
+    ) -> Self {
+        Self {
+            store,
+            registry,
+            resolver: Some(resolver),
+            awaiters,
         }
     }
 }
@@ -385,6 +420,9 @@ pub fn notifications_router(state: NotificationApiState) -> Router {
             "/notifications/:id/acknowledge",
             post(acknowledge_notification),
         )
+        // A.6: typed response + reassign endpoints.
+        .route("/notifications/:id/respond", post(respond_notification))
+        .route("/notifications/:id/reassign", post(reassign_notification))
         .with_state(state)
 }
 
@@ -441,21 +479,38 @@ async fn create_notification(
     State(state): State<NotificationApiState>,
     Json(body): Json<NewNotification>,
 ) -> Result<(StatusCode, Json<Notification>), HandlerError> {
-    let router = match state.resolver.as_ref() {
-        Some(resolver) => BasicNotificationRouter::with_resolver(
+    let router = build_router(&state, &tenant.0);
+    let notif = router.publish(body).await?;
+    Ok((StatusCode::CREATED, Json(notif)))
+}
+
+/// Build a per-request [`BasicNotificationRouter`] from the shared
+/// [`NotificationApiState`].  Threads the awaiters registry through so
+/// in-process `publish_and_await` callers + the REST `/respond` handler
+/// hit the same `Arc`.
+pub(crate) fn build_router(
+    state: &NotificationApiState,
+    tenant_id: &str,
+) -> BasicNotificationRouter {
+    match state.resolver.as_ref() {
+        Some(resolver) => BasicNotificationRouter::with_resolver_and_awaiters(
             state.store.clone(),
             state.registry.clone(),
             resolver.clone(),
-            tenant.0.clone(),
+            state.awaiters.clone(),
+            tenant_id.to_string(),
         ),
-        None => BasicNotificationRouter::new(
-            state.store.clone(),
-            state.registry.clone(),
-            tenant.0.clone(),
-        ),
-    };
-    let notif = router.publish(body).await?;
-    Ok((StatusCode::CREATED, Json(notif)))
+        None => {
+            let resolver = Arc::new(RouteResolver::new(state.store.clone()));
+            BasicNotificationRouter::with_resolver_and_awaiters(
+                state.store.clone(),
+                state.registry.clone(),
+                resolver,
+                state.awaiters.clone(),
+                tenant_id.to_string(),
+            )
+        }
+    }
 }
 
 async fn list_notifications(
@@ -566,4 +621,226 @@ async fn acknowledge_notification(
 fn parse_kind(s: &str) -> Result<NotificationKind, HandlerError> {
     serde_json::from_value::<NotificationKind>(serde_json::Value::String(s.to_string()))
         .map_err(|_| HandlerError::BadRequest(format!("unknown notification kind: {s}")))
+}
+
+// ============================================================================
+// A.6 — typed response + reassignment endpoints
+// ============================================================================
+
+/// Body for `POST /api/v1/notifications/{id}/reassign`.
+#[derive(Debug, Deserialize)]
+pub struct ReassignBody {
+    pub recipient: NotificationRecipient,
+}
+
+/// `POST /api/v1/notifications/{id}/respond` — typed response handler.
+///
+/// 1. Validates the body against the notification's `response_schema`
+///    (when present) via [`crate::handlers::validate_response_payload`].
+/// 2. Calls [`record_response`] to transition the responder delivery
+///    to Responded, retract siblings, and transition the parent to
+///    Completed.
+/// 3. Resolves any pending `publish_and_await` future for this
+///    notification id.
+///
+/// Returns 200 with the resolved notification + response; 400 when
+/// schema validation fails; 409 when the notification is already
+/// terminal.
+async fn respond_notification(
+    Extension(tenant): Extension<TenantId>,
+    State(state): State<NotificationApiState>,
+    Path(id_str): Path<String>,
+    Json(body): Json<ResponsePayload>,
+) -> Result<Response, HandlerError> {
+    let id = parse_notification_id(&id_str)?;
+
+    // Existence check.
+    let notif = state
+        .store
+        .get_notification(&tenant.0, id)
+        .await?
+        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+
+    // Schema validation when the notification carries a response_schema.
+    if let Some(schema) = notif.response_schema.as_ref() {
+        validate_response_payload(schema, &body)
+            .map_err(|msg| HandlerError::BadRequest(format!("response schema mismatch: {msg}")))?;
+    }
+
+    // Run the state machine transition.
+    let resolved = record_response(
+        state.store.as_ref(),
+        &state.registry,
+        &tenant.0,
+        id,
+        body,
+        None,
+    )
+    .await?;
+    let Some(resolved) = resolved else {
+        // Notification already in terminal state.
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(ErrorBody {
+                error: "conflict",
+                detail: format!(
+                    "notification {id} is already in a terminal state and cannot accept a response"
+                ),
+            }),
+        )
+            .into_response());
+    };
+
+    // Wake the in-flight publish_and_await awaiter (no-op when no
+    // awaiter is registered for this id).
+    state.awaiters.resolve(id, resolved.clone());
+
+    // Body: include the resolved notification + response for
+    // observability.  The notification subset already carries `state =
+    // completed`; the response field round-trips the caller's body
+    // (handy when the caller wants to confirm what was recorded).
+    let body = serde_json::json!({
+        "notification": resolved.notification,
+        "response": resolved.response,
+        "responded_via_sink": resolved.responded_via_sink,
+        "responded_at": resolved.responded_at,
+    });
+    Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+/// `POST /api/v1/notifications/{id}/reassign` — recipient transfer.
+///
+/// 1. Loads the notification.  Errors with 409 when it's already
+///    terminal.
+/// 2. Updates the notification's recipient via the store.
+/// 3. Marks every non-terminal Delivery as Superseded.
+/// 4. Re-runs the resolver against the new recipient, creates fresh
+///    Delivery rows for each picked sink, and calls `Sink::deliver`.
+/// 5. Returns the refreshed notification (with the new recipient) so
+///    the WebUI can deep-link to the new deliveries list.
+async fn reassign_notification(
+    Extension(tenant): Extension<TenantId>,
+    State(state): State<NotificationApiState>,
+    Path(id_str): Path<String>,
+    Json(body): Json<ReassignBody>,
+) -> Result<Response, HandlerError> {
+    let id = parse_notification_id(&id_str)?;
+    let notif = state
+        .store
+        .get_notification(&tenant.0, id)
+        .await?
+        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    if matches!(
+        notif.state,
+        NotificationState::Completed | NotificationState::Failed | NotificationState::Expired
+    ) {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(ErrorBody {
+                error: "conflict",
+                detail: format!(
+                    "notification {id} is already in a terminal state and cannot be reassigned"
+                ),
+            }),
+        )
+            .into_response());
+    }
+
+    // Update the recipient.  The store helper writes both the
+    // discriminator + id columns in one statement.
+    state.store.set_recipient(&tenant.0, id, &body.recipient).await?;
+
+    // Supersede every non-terminal delivery so the inbox view fades
+    // them out.  This is a separate concern from sink retraction; the
+    // reassign action doesn't call `Sink::retract` (the original
+    // delivery is best-effort, but the typical use is a manual
+    // hand-off where the original delivery's sink has already done
+    // its job).
+    let deliveries = state.store.list_deliveries(id).await?;
+    for d in deliveries {
+        if !crate::state_machine::is_terminal_delivery(d.state) {
+            let _ = state
+                .store
+                .update_delivery_state(d.id, crate::model::DeliveryState::Superseded, None)
+                .await;
+        }
+    }
+
+    // Re-run the resolver + fanout for the new recipient.  Build a
+    // notification view with the new recipient so the resolver picks
+    // routes against the right user.
+    let mut refreshed = state
+        .store
+        .get_notification(&tenant.0, id)
+        .await?
+        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    refreshed.recipient = body.recipient.clone();
+
+    let router = build_router(&state, &tenant.0);
+    // Re-issue the deliveries.  We deliberately go through the same
+    // `select_sinks → apply_fanout → Sink::deliver` path as `publish`
+    // by issuing a synthetic re-publish step against the existing
+    // notification id.  The cleanest entry point is the public
+    // helper.
+    router.reassign_deliveries(&refreshed).await?;
+
+    // Cancel any pending publish_and_await awaiter so the source
+    // caller can re-issue against the new recipient.
+    state.awaiters.cancel(id, crate::publish_await::AwaitCancellation::Reassigned);
+
+    // Reload to surface the latest state to the caller.
+    let final_view = state
+        .store
+        .get_notification(&tenant.0, id)
+        .await?
+        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    let deliveries = state.store.list_deliveries(id).await?;
+    let body = serde_json::json!({
+        "notification": final_view,
+        "deliveries": deliveries,
+    });
+    Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+/// Validate a [`ResponsePayload`] against a JSON Schema.  Returns
+/// `Ok(())` on success and `Err(msg)` on failure.  The schema is the
+/// `response_schema` JSON value persisted on the parent notification;
+/// the payload is the body the caller POSTed to `/respond`.
+///
+/// We serialize the typed payload into a flat JSON shape that's most
+/// schema-friendly: for `Structured { value }` we validate `value`
+/// directly; for `Acknowledge` an empty object; for the simple wraps
+/// (Boolean, Text, Selection, DraftDecision) we serialize the
+/// adjacently-tagged form.  Sources that ship a schema typically use
+/// `Structured` and ship a real JSON Schema for the inner value; we
+/// honour that path explicitly so the schema author doesn't have to
+/// encode the discriminator wrapper.
+pub fn validate_response_payload(
+    schema: &serde_json::Value,
+    payload: &ResponsePayload,
+) -> Result<(), String> {
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|e| format!("invalid response_schema on notification: {e}"))?;
+    // For Structured payloads, validate the inner value directly —
+    // that's what the schema author actually ships.  For other
+    // variants, validate the serde-serialized form (the
+    // discriminator+content shape).
+    let target: serde_json::Value = match payload {
+        ResponsePayload::Structured { value } => value.clone(),
+        other => {
+            serde_json::to_value(other).map_err(|e| format!("internal serialization error: {e}"))?
+        }
+    };
+    let mut errors: Vec<String> = Vec::new();
+    for err in validator.iter_errors(&target) {
+        errors.push(err.to_string());
+        if errors.len() >= 5 {
+            break;
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }

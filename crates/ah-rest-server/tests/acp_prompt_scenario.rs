@@ -287,6 +287,9 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         notification_routes: None,
         notification_sinks: ah_notification_routing::SinkRegistry::new(),
         notification_resolver: None,
+        notification_awaiters: std::sync::Arc::new(
+            ah_notification_routing::PendingAwaitRegistry::new(),
+        ),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

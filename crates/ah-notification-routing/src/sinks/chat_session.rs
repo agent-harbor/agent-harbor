@@ -111,7 +111,12 @@ impl Sink for ChatSessionSink {
         &self,
         notif: &Notification,
         delivery: &Delivery,
+        _sink_config: &serde_json::Value,
     ) -> Result<DeliveryReceipt, SinkError> {
+        // `sink_config` is ignored — the chat-session sink resolves the
+        // active session via the dispatch (no per-route knobs at the
+        // sink layer for A.6).
+        //
         // 1. Resolve the recipient to (tenant_id, user_id).  The chat-
         //    session sink only supports User-style recipients — Role
         //    and Service recipients have no natural "active session"
@@ -424,7 +429,10 @@ mod tests {
         let sink = ChatSessionSink::new(dispatch.clone());
         let notif = sample_notification(NotificationKind::General, serde_json::Value::Null);
         let delivery = sample_delivery(&notif);
-        let err = sink.deliver(&notif, &delivery).await.expect_err("should be Unavailable");
+        let err = sink
+            .deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect_err("should be Unavailable");
         assert!(
             matches!(err, SinkError::Unavailable(_)),
             "got {err:?}, expected Unavailable"
@@ -450,7 +458,10 @@ mod tests {
         let sink = ChatSessionSink::new(dispatch.clone());
         let notif = sample_notification(NotificationKind::General, serde_json::Value::Null);
         let delivery = sample_delivery(&notif);
-        let receipt = sink.deliver(&notif, &delivery).await.expect("deliver");
+        let receipt = sink
+            .deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect("deliver");
         let recorded = dispatch.injected();
         assert_eq!(recorded.len(), 1, "exactly one inject call");
         assert_eq!(recorded[0].notification_id, notif.id.to_string());
@@ -492,7 +503,9 @@ mod tests {
         let sink = ChatSessionSink::new(dispatch.clone());
         let notif = sample_notification(NotificationKind::DraftApproval, extras);
         let delivery = sample_delivery(&notif);
-        sink.deliver(&notif, &delivery).await.expect("deliver");
+        sink.deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect("deliver");
         let recorded = dispatch.injected();
         assert_eq!(recorded.len(), 1);
         let body = &recorded[0].rendered_body;
@@ -528,7 +541,9 @@ mod tests {
         let sink = ChatSessionSink::new(dispatch.clone());
         let notif = sample_notification(NotificationKind::AutomationTwoFactor, extras);
         let delivery = sample_delivery(&notif);
-        sink.deliver(&notif, &delivery).await.expect("deliver");
+        sink.deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect("deliver");
         let recorded = dispatch.injected();
         let body = &recorded[0].rendered_body;
         assert!(
@@ -579,7 +594,10 @@ mod tests {
             role: "ops".to_string(),
         };
         let delivery = sample_delivery(&notif);
-        let err = sink.deliver(&notif, &delivery).await.expect_err("role recipient");
+        let err = sink
+            .deliver(&notif, &delivery, &serde_json::Value::Null)
+            .await
+            .expect_err("role recipient");
         assert!(matches!(err, SinkError::Unavailable(_)), "got {err:?}");
     }
 

@@ -753,6 +753,35 @@ impl NotificationStore {
         Ok(())
     }
 
+    /// Overwrite the notification's recipient (used by the
+    /// `/reassign` REST endpoint).  Writes both the discriminator and
+    /// the id column so subsequent inbox listings see the new
+    /// recipient immediately.  Caller is responsible for not calling
+    /// this on terminal notifications — the handler returns 409 in
+    /// that case.
+    pub async fn set_recipient(
+        &self,
+        tenant_id: &str,
+        id: NotificationId,
+        recipient: &NotificationRecipient,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            r#"
+            UPDATE notifications
+            SET recipient_kind = ?,
+                recipient_id = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(recipient.kind_str())
+        .bind(recipient.id_str())
+        .bind(id.to_string())
+        .bind(tenant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Apply a state-machine transition to the parent notification.
     /// Records `completed_at` when entering a terminal state.
     pub async fn update_notification_state(
