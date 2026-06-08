@@ -37,3 +37,14 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+# M8.d simulated-executor integration test: builds the same `Hello`
+# message the executor sends on enrollment and feeds its `features` vec
+# through `ExecutorFeaturesStore::replace_features` to prove end-to-end
+# round-trip including the canonical `feature_set_hash`.
+ah-connectivity = { workspace = true }
+# M8.d integration tests open a per-test on-disk SQLite database so each
+# test gets a fresh schema (avoids :memory: shared-cache cross-talk and
+# matches the wider workspace test pattern).
+tempfile = { workspace = true }

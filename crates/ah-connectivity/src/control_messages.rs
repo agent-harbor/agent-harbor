@@ -13,6 +13,7 @@
 //! SPIFFE certificate or enrollment token. The access point validates this binding
 //! before accepting any control messages.
 
+use ah_domain_types::executor_features::{FeatureDescriptor, FeatureSetHash, feature_set_hash};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -128,6 +129,33 @@ pub struct Hello {
 
     /// Timestamp when this connection was initiated.
     pub connected_at: DateTime<Utc>,
+
+    /// Feature inventory advertised by this executor (M8.d).
+    ///
+    /// Each entry is a [`FeatureDescriptor`] produced by the executor's probe
+    /// runner and YAML manifest merge (M8.b / M8.c). The server persists this
+    /// list to the `executor_features` table on receipt and uses it for
+    /// capability-aware session placement (see
+    /// [Executor Enrollment §6.8 Hello extension]).
+    ///
+    /// Backward compatible: peers (older executors or servers without M8.d
+    /// support) that omit this field receive an empty `Vec` via
+    /// `#[serde(default)]`.
+    ///
+    /// [Executor Enrollment §6.8 Hello extension]: ../../../../specs/Public/Executor-Enrollment.md
+    #[serde(default)]
+    pub features: Vec<FeatureDescriptor>,
+
+    /// Canonical hash of the advertised feature set (M8.d).
+    ///
+    /// Computed by the executor via
+    /// [`ah_domain_types::executor_features::feature_set_hash`]. The server
+    /// stores it alongside the feature rows and compares it against the value
+    /// reported on subsequent heartbeats (M8.e) to detect drift cheaply.
+    ///
+    /// Backward compatible: defaults to `0` when missing from the wire form.
+    #[serde(default)]
+    pub feature_set_hash: FeatureSetHash,
 }
 
 impl Hello {
@@ -150,6 +178,8 @@ impl Hello {
             resources: HashMap::new(),
             labels: HashMap::new(),
             connected_at: Utc::now(),
+            features: Vec::new(),
+            feature_set_hash: 0,
         }
     }
 
@@ -162,6 +192,20 @@ impl Hello {
     /// Add a label for task placement.
     pub fn with_label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.labels.insert(key.into(), value.into());
+        self
+    }
+
+    /// Attach the executor's advertised feature inventory (M8.d).
+    ///
+    /// Sets [`Hello::features`] to `features` and automatically recomputes
+    /// [`Hello::feature_set_hash`] using
+    /// [`ah_domain_types::executor_features::feature_set_hash`]. The hash is
+    /// order-independent (see the M8.a hash determinism contract), so calling
+    /// `with_features` with the same logical set in different orders yields
+    /// the same `feature_set_hash`.
+    pub fn with_features(mut self, features: Vec<FeatureDescriptor>) -> Self {
+        self.feature_set_hash = feature_set_hash(&features);
+        self.features = features;
         self
     }
 
@@ -737,5 +781,159 @@ mod tests {
 
         let error = ControlMessage::TunnelError(TunnelError::new("error"));
         assert!(error.validate_tenant("any-tenant").is_ok());
+    }
+
+    // =========================================================================
+    // M8.d: Hello extension — features + feature_set_hash
+    // =========================================================================
+
+    fn sample_features() -> Vec<ah_domain_types::executor_features::FeatureDescriptor> {
+        use ah_domain_types::executor_features::{
+            FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+        };
+        use std::collections::BTreeMap;
+
+        let mut browser_attrs = BTreeMap::new();
+        browser_attrs.insert(
+            "engines".to_string(),
+            serde_json::json!(["chromium", "firefox"]),
+        );
+        browser_attrs.insert("headed".to_string(), serde_json::json!(true));
+
+        let mut kvm_attrs = BTreeMap::new();
+        kvm_attrs.insert("nested_virt".to_string(), serde_json::json!(true));
+        kvm_attrs.insert("kernel_min".to_string(), serde_json::json!("5.10"));
+
+        vec![
+            FeatureDescriptor {
+                name: FeatureName::new("browser.automation").unwrap(),
+                version: "1.2.0".to_string(),
+                attributes: browser_attrs,
+                scope: FeatureScope::PerSessionAccount { max_concurrent: 4 },
+                health: FeatureHealth::Available,
+            },
+            FeatureDescriptor {
+                name: FeatureName::new("vm.kvm").unwrap(),
+                version: "1.0.0".to_string(),
+                attributes: kvm_attrs,
+                scope: FeatureScope::SystemWide,
+                health: FeatureHealth::Degraded {
+                    reason: "nested-virt disabled in BIOS".to_string(),
+                },
+            },
+        ]
+    }
+
+    /// Regression: existing Hello messages produced before M8.d (i.e. without
+    /// `features` or `feature_set_hash` on the wire) must still deserialize
+    /// into the new struct shape, with `features = []` and
+    /// `feature_set_hash = 0`. This protects rolling upgrades where one side
+    /// of the QUIC control connection is older than the other.
+    #[test]
+    fn hello_pre_m8d_json_still_deserializes() {
+        let legacy_json = r#"{
+            "executor_id": "executor-legacy",
+            "version": "1.0.0",
+            "authz_context": {
+                "tenant_id": "tenant-123",
+                "project_id": null,
+                "role": null
+            },
+            "resources": {"cpu": "4"},
+            "labels": {"os": "linux"},
+            "connected_at": "2026-06-08T12:00:00Z"
+        }"#;
+
+        let hello: Hello = serde_json::from_str(legacy_json)
+            .expect("legacy Hello (no features / no feature_set_hash) must still deserialize");
+        assert_eq!(hello.executor_id, "executor-legacy");
+        assert_eq!(hello.authz_context.tenant_id, "tenant-123");
+        assert!(
+            hello.features.is_empty(),
+            "missing `features` must default to an empty Vec"
+        );
+        assert_eq!(
+            hello.feature_set_hash, 0,
+            "missing `feature_set_hash` must default to 0"
+        );
+
+        // Same property must hold inside the ControlMessage envelope.
+        let envelope_json = r#"{
+            "type": "hello",
+            "executor_id": "executor-legacy",
+            "version": "1.0.0",
+            "authz_context": {"tenant_id": "tenant-123", "project_id": null, "role": null},
+            "resources": {},
+            "labels": {},
+            "connected_at": "2026-06-08T12:00:00Z"
+        }"#;
+        let envelope: ControlMessage = serde_json::from_str(envelope_json)
+            .expect("legacy ControlMessage::Hello must still deserialize");
+        match envelope {
+            ControlMessage::Hello(h) => {
+                assert!(h.features.is_empty());
+                assert_eq!(h.feature_set_hash, 0);
+            }
+            other => panic!("expected Hello variant, got {other:?}"),
+        }
+    }
+
+    /// A Hello populated via `with_features` must JSON-round-trip without
+    /// loss: deserialized form equals the source, and re-encoding it yields
+    /// byte-identical JSON (the canonical form is stable, so the same
+    /// in-memory value always produces the same bytes).
+    #[test]
+    fn hello_with_features_round_trips_json() {
+        use ah_domain_types::executor_features::feature_set_hash;
+
+        let features = sample_features();
+        let expected_hash = feature_set_hash(&features);
+
+        let hello = Hello::new("executor-1", AuthzContext::new("tenant-123"))
+            .with_resource("cpu", "8")
+            .with_label("os", "linux")
+            .with_features(features.clone());
+
+        assert_eq!(
+            hello.feature_set_hash, expected_hash,
+            "with_features must auto-populate feature_set_hash from feature_set_hash()"
+        );
+
+        let encoded = serde_json::to_string(&hello).expect("encode JSON");
+        let decoded: Hello = serde_json::from_str(&encoded).expect("decode JSON");
+        assert_eq!(decoded, hello);
+
+        let reencoded = serde_json::to_string(&decoded).expect("re-encode JSON");
+        assert_eq!(
+            reencoded, encoded,
+            "JSON round-trip must be byte-identical (canonical form stable)"
+        );
+
+        // Tag-discriminated envelope round-trips too.
+        let envelope = ControlMessage::Hello(hello.clone());
+        let env_json = serde_json::to_string(&envelope).expect("encode envelope JSON");
+        let env_back: ControlMessage =
+            serde_json::from_str(&env_json).expect("decode envelope JSON");
+        assert_eq!(env_back, envelope);
+    }
+
+    /// Postcard (a non-self-describing binary serializer) must also round-trip
+    /// the extended Hello. This proves the new fields don't depend on
+    /// `serialize_any` — important because the attribute bag inside
+    /// `FeatureDescriptor` switches to a JSON-bytes envelope for binary
+    /// formats (M8.a contract). Byte identity holds: re-encoding the decoded
+    /// value yields exactly the same bytes.
+    #[test]
+    fn hello_with_features_round_trips_postcard() {
+        let features = sample_features();
+        let hello = Hello::new("executor-binary", AuthzContext::new("tenant-binary"))
+            .with_features(features);
+
+        let bytes = postcard::to_allocvec(&hello).expect("encode postcard");
+        let decoded: Hello = postcard::from_bytes(&bytes).expect("decode postcard");
+        assert_eq!(decoded, hello);
+
+        let rebytes = postcard::to_allocvec(&decoded).expect("re-encode postcard");
+        assert_eq!(rebytes, bytes, "postcard round-trip must be byte-identical");
     }
 }

@@ -7,6 +7,7 @@
 //! and other local state using SQLite as the backing database.
 
 pub mod connection;
+pub mod executor_features;
 pub mod migrations;
 pub mod models;
 pub mod schema;
@@ -52,6 +53,9 @@ impl Error {
 pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig, SslMode,
 };
+
+/// Executor capability advertisement persistence (M8.d).
+pub use executor_features::ExecutorFeaturesStore;
 
 /// Database models and operations.
 pub use models::{

@@ -39,6 +39,12 @@ tracing = { workspace = true }
 [dev-dependencies]
 assert_cmd = { workspace = true }
 futures = "0.3"
+# M8.d: the Hello round-trip regression in control_messages.rs serializes
+# the extended Hello through postcard to prove the binary form survives
+# the additive `features` / `feature_set_hash` fields. The attribute bag
+# inside FeatureDescriptor switches to a JSON-bytes envelope under
+# non-self-describing serializers (see M8.a).
+postcard = { version = "1", features = ["use-std"] }
 predicates = { workspace = true }
 rcgen = "0.13"
 tempfile = { workspace = true }

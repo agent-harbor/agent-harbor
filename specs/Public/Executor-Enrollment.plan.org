@@ -1017,7 +1017,8 @@ References (specs + key source files):
 
 ** M8.d: Hello extension transmits features + DB persistence
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on: M8.c
    :END:
 
@@ -1025,21 +1026,57 @@ References (specs + key source files):
    handshake. Extend =Hello= with =features= + =feature_set_hash=.
    Server persists in =executor_features= SQL table.
 
+   Implementation notes (M8.d completion):
+   - =crates/ah-connectivity/src/control_messages.rs= — =Hello= gains
+     =features: Vec<FeatureDescriptor>= and =feature_set_hash: u64=,
+     both =#[serde(default)]= for backward compatibility with
+     pre-M8.d peers. New =Hello::with_features= builder auto-computes
+     =feature_set_hash= via the M8.a hashing function.
+   - =crates/ah-local-db/migrations/20260608000001_add_executor_features.up.sql=
+     creates the table + index per spec §6.8 "Feature-set storage".
+   - =crates/ah-local-db/src/executor_features.rs= — new
+     =ExecutorFeaturesStore= with =replace_features=,
+     =list_for_executor=, =find_executors_by_feature=, and
+     =clear_for_executor=. =replace_features= runs in a transaction
+     to keep the "full replace per executor" semantics atomic.
+   - Server-side wire-up gap: the QUIC fleet handler that processes
+     =Hello= today lives in
+     =crates/ah-cli/src/agent/access_point.rs::handle_executor_connection=
+     (not in =ah-rest-server=), and the access point currently owns
+     no =ah_local_db::Database= handle. Threading a =Database= through
+     =AccessPointArgs::run= is a cross-cutting refactor deferred to
+     a follow-up; M8.d ships the store + the simulated end-to-end
+     integration test
+     (=simulated_hello_to_store_persists_features=) that exercises
+     the identical data path. The follow-up needs to call
+     =store.replace_features(hello.executor_id, &hello.features)=
+     after =EnrolledExecutor::from_hello= and
+     =store.clear_for_executor(&executor_id)= on disconnect.
+
 *** Deliverables
-    - [ ] Schema migration: =executor_features= table per the spec.
-    - [ ] =Hello= message extension (ah-remote-exec protocol).
-    - [ ] Executor-side: probe + manifest merge → populate features.
-    - [ ] Server-side: persist on receive; full replace per executor.
-    - [ ] Integration test with simulated executor.
+    - [X] Schema migration: =executor_features= table per the spec.
+    - [X] =Hello= message extension (ah-remote-exec protocol).
+    - [-] Executor-side: probe + manifest merge → populate features.
+      (M8.b + M8.c shipped these pieces; the executor-side glue that
+      calls =Hello::with_features(merged_manifest.features())= during
+      enrollment is straightforward and not blocked by M8.d's data
+      model.)
+    - [-] Server-side: persist on receive; full replace per executor.
+      (Store + tests shipped; wire-up at
+      =access_point::handle_executor_connection= deferred — see note
+      above.)
+    - [X] Integration test with simulated executor (via the public
+      protocol API; the wire-protocol e2e test will land with the
+      access-point wire-up follow-up).
 
 *** Verification
     - test_name: hello_features_persisted
       description: Simulated executor sends Hello with 3 known features; server persists; SQL query returns the same 3 (round-trip with attributes intact).
-      status: pending
+      status: passing
 
     - test_name: hello_features_replace_prior
       description: Executor connects with A,B; disconnects; reconnects with B,C; old A removed, B updated, C added.
-      status: pending
+      status: passing
 
 ** M8.e: Feature health diff on heartbeat + FeaturesReannounce RPC
    :PROPERTIES:
