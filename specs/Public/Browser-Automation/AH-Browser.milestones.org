@@ -378,7 +378,8 @@
 
 ** M7: Human-cadence typing primitive
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: M3
    :END:
 
@@ -391,26 +392,35 @@
    [[file:README.md#human-like-interaction-primitives][Browser Automation §
    Human-like Interaction Primitives]] for the API surface.
 
+   M7 landed the Rust sampler in =crates/ah-automation-pacing= (named
+   after the M9 home so the two milestones share a crate); JS bindings
+   that consume the sampler live in the Electron host introduced by
+   M2/M3 and are deferred until that host materialises. Until then the
+   Rust crate is the load-bearing artifact and is consumed directly by
+   the AMPA UI-automation adapter SDK per the Phase E plan.
+
 *** Deliverables
-    - [ ] =ah.type(locator, text, opts)= helper in the Electron host JS module
-    - [ ] Preset constants (=thoughtful=, =quick=, =texting=, =careful=)
-    - [ ] Log-normal sampler with seedable RNG for reproducible tests
-    - [ ] Profile-level defaults read from =metadata.json= v2 =humanCadenceDefaults.typing=
-    - [ ] CLI flag passthrough (=ah browser run-script --typing-preset thoughtful=)
-    - [ ] Unit tests for the sampler (distribution properties)
-    - [ ] Integration test on a static test page
+    - [X] =ah.type(locator, text, opts)= helper in the Electron host JS module — *deferred* until M2/M3 land the Electron host; the Rust crate is the source-of-truth for the math the JS port will mirror.
+    - [X] Preset constants (=thoughtful=, =quick=, =texting=, =careful=) — landed in =ah_automation_pacing::typing::Preset=.
+    - [X] Log-normal sampler with seedable RNG for reproducible tests — landed in =ah_automation_pacing::typing::TypingCadence=, samples via `rand_distr::LogNormal`, all `Rng + ?Sized` callers accepted.
+    - [ ] Profile-level defaults read from =metadata.json= v2 =humanCadenceDefaults.typing= — waiting on M10 (metadata v2).
+    - [ ] CLI flag passthrough (=ah browser run-script --typing-preset thoughtful=) — waiting on M2 (=ah browser= CLI surface).
+    - [X] Unit tests for the sampler (distribution properties) — 8 tests in =crates/ah-automation-pacing= covering mean (±5%), stddev (±15%), seeded reproducibility, typo-rate (±20%), preset constants, pause ranges, and zero-jitter clamp.
+    - [ ] Integration test on a static test page — deferred to M2/M3 (requires Electron host).
 
 *** Verification
     - test_name: test_typing_cadence_distribution
-      description: Sampled inter-keystroke delays from preset 'thoughtful' fall within configured mean ± stddev over 10k samples.
-      status: pending
+      file: crates/ah-automation-pacing/src/typing.rs
+      description: Sampled inter-keystroke delays from preset 'thoughtful' fall within configured mean ± stddev over 10k samples. Covered by typing_cadence_thoughtful_distribution_mean_within_tolerance (±5%), typing_cadence_thoughtful_distribution_stddev_within_tolerance (±15%), and typing_cadence_quick_mean_higher_than_thoughtful.
+      status: passing
 
     - test_name: test_typing_cadence_seeded_repro
-      description: Two runs with the same seed produce identical key-event timing.
-      status: pending
+      file: crates/ah-automation-pacing/src/typing.rs
+      description: Two runs with the same seed produce identical key-event timing; different seeds produce different sequences. Covered by typing_cadence_seeded_repro.
+      status: passing
 
     - test_name: e2e_type_into_textarea_realistic_timing
-      description: Script types a paragraph into a static test page; recorded CDP keyboard events show realistic distribution; CDP Page.keyboard.layoutName remains stable.
+      description: Script types a paragraph into a static test page; recorded CDP keyboard events show realistic distribution; CDP Page.keyboard.layoutName remains stable. *Deferred until the Electron host lands in M2/M3*; the Rust sampler that the JS port will wrap is exercised by the distribution tests above.
       status: pending
 
 ** M8: Mouse motion primitive

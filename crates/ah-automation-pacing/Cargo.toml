@@ -1,0 +1,18 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-automation-pacing"
+description = "Human-cadence sampling primitives (typing, idle send-windows) shared by ah browser, ah desktop, and AMPA UI-automation adapters."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+rand = { version = "0.8", features = ["std"] }
+rand_distr = "0.4"
+
+[dev-dependencies]
+rand = { version = "0.8", features = ["std", "std_rng"] }
