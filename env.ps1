@@ -522,6 +522,7 @@ $wixVersion = $versions["DIY_WIX_VERSION"]
 $piperVersion = $versions["DIY_PIPER_VERSION"]
 $mailpitVersion = $versions["DIY_MAILPIT_VERSION"]
 $ergoVersion = $versions["DIY_ERGO_VERSION"]
+$dendriteVersion = $versions["DIY_DENDRITE_VERSION"]
 $mingwGccVersion = $versions["DIY_MINGW_GCC_VERSION"]
 $msvcToolsVersion = $versions["WINDOWS_VCTOOLS_VERSION"]
 $windowsSdkVersion = $versions["WINDOWS_SDK_VERSION"]
@@ -578,6 +579,10 @@ $mailpitBinDir = if (-not [string]::IsNullOrWhiteSpace($mailpitVersion)) { Join-
 $mailpitExe = if ($mailpitBinDir) { Join-Path $mailpitBinDir "mailpit.exe" } else { $null }
 $ergoBinDir = if (-not [string]::IsNullOrWhiteSpace($ergoVersion)) { Join-Path $InstallRoot "ergo\$ergoVersion" } else { $null }
 $ergoExe = if ($ergoBinDir) { Join-Path $ergoBinDir "ergo.exe" } else { $null }
+$dendriteBinDir = if (-not [string]::IsNullOrWhiteSpace($dendriteVersion)) { Join-Path $InstallRoot "dendrite\$dendriteVersion" } else { $null }
+$dendriteExe = if ($dendriteBinDir) { Join-Path $dendriteBinDir "dendrite.exe" } else { $null }
+$dendriteGenerateKeysExe = if ($dendriteBinDir) { Join-Path $dendriteBinDir "generate-keys.exe" } else { $null }
+$dendriteGenerateConfigExe = if ($dendriteBinDir) { Join-Path $dendriteBinDir "generate-config.exe" } else { $null }
 # MinGW gcc (bench-nim, llvm-subset, chromium). The DIY shim under
 # $customToolsDir copies just gcc.exe out of mingw64/bin without bringing
 # its libexec siblings, so the shim cannot spawn cc1. Surface the real
@@ -704,6 +709,13 @@ if ($mailpitBinDir -and -not (Test-Path $mailpitExe)) {
 if ($ergoBinDir -and -not (Test-Path $ergoExe)) {
   throw "ergo $ergoVersion not found at $ergoExe. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
+if ($dendriteBinDir) {
+  foreach ($exe in @($dendriteExe, $dendriteGenerateKeysExe, $dendriteGenerateConfigExe)) {
+    if (-not (Test-Path $exe)) {
+      throw "dendrite $dendriteVersion missing $exe. Run scripts/windows-devenv/windows-diy-sync.ps1."
+    }
+  }
+}
 if ($mingwGccBinDir -and -not (Test-Path $mingwGccExe)) {
   throw "MinGW gcc $mingwGccVersion not found at $mingwGccExe. Run scripts/windows-devenv/windows-diy-sync.ps1."
 }
@@ -765,6 +777,7 @@ $pathDirs += @($devBinDir, $customToolsDir, $nodeToolsBinDir, $repoNodeModulesBi
 if ($piperBinDir) { $pathDirs += $piperBinDir }
 if ($mailpitBinDir) { $pathDirs += $mailpitBinDir }
 if ($ergoBinDir) { $pathDirs += $ergoBinDir }
+if ($dendriteBinDir) { $pathDirs += $dendriteBinDir }
 if ($winfspBinDir) { $pathDirs += $winfspBinDir }
 $env:PATH = ($pathDirs -join ";") + ";" + $env:PATH
 New-Item -ItemType Directory -Force -Path $playwrightBrowsersDir | Out-Null

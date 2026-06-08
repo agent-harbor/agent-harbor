@@ -309,6 +309,8 @@ $shfmtVersion = $versions["DIY_SHFMT_VERSION"]
 $addlicenseVersion = $versions["DIY_ADDLICENSE_VERSION"]
 $mailpitVersion = $versions["DIY_MAILPIT_VERSION"]
 $ergoVersion = $versions["DIY_ERGO_VERSION"]
+$goVersion = $versions["DIY_GO_VERSION"]
+$dendriteVersion = $versions["DIY_DENDRITE_VERSION"]
 $cspellVersion = $versions["DIY_CSPELL_VERSION"]
 $markdownlintCli2Version = $versions["DIY_MARKDOWNLINT_CLI2_VERSION"]
 $prettierVersion = $versions["DIY_PRETTIER_VERSION"]
@@ -877,6 +879,113 @@ if ($Force -or -not (Test-Path $ergoExe)) {
 }
 if (-not (Test-Path $ergoExe)) {
   throw "ergo.exe not found at $ergoExe after ergo sync."
+}
+
+# ── Go toolchain (for dendrite build below) ──────────────────────────────
+# element-hq/dendrite does not publish Windows release binaries, so we
+# build dendrite + generate-keys + generate-config from source via
+# `go install` at sync time. The Go toolchain is installed to a versioned
+# directory under <install_root>/go so multiple worktrees can pin
+# different versions, and downstream installs (dendrite) cache into
+# their own GOPATH outside the worktree to avoid cross-worktree
+# contamination.
+$goDir = Join-Path $installRoot "go/$goVersion"
+$goRoot = Join-Path $goDir "go"
+$goBin = Join-Path $goRoot "bin"
+$goExe = Join-Path $goBin "go.exe"
+if ($Force -or -not (Test-Path $goExe)) {
+  $goAsset = "go$goVersion.windows-amd64.zip"
+  $goUrl = "https://go.dev/dl/$goAsset"
+  $goZip = Join-Path $tempDir ("go-" + [Guid]::NewGuid().ToString("N") + ".zip")
+  Download-File -Url $goUrl -OutFile $goZip
+  $goSha = Get-RequiredSha256 -Versions $versions -Key "GO_SHA256_WINDOWS_AMD64"
+  Assert-FileSha256 -Path $goZip -Expected $goSha -Label $goAsset
+  Ensure-Dir $goDir
+  Expand-Archive -Path $goZip -DestinationPath $goDir -Force
+}
+if (-not (Test-Path $goExe)) {
+  throw "go.exe not found at $goExe after Go toolchain sync."
+}
+
+# ── Dendrite (Matrix-Channel test fixture) ───────────────────────────────
+# Builds three binaries from github.com/element-hq/dendrite/cmd/* via
+# `go install` because no Windows release binaries are published upstream.
+# The fixture (`crates/ah-rest-server/tests/matrix_fixtures/mod.rs`) calls
+# all three; if any is missing from PATH the matrix_m* tests panic with
+# an install hint. Mirrors `nix/devshell.nix` `pkgs.dendrite`.
+#
+# CGO is required (dendrite vendors a sqlite driver that pulls in
+# `runtime/cgo`). Pointing `CC=gcc` makes Go's cgo driver use the DIY
+# mingw-gcc instead of the MSVC `cl.exe` that would otherwise be picked
+# up from the active MSVC environment — `cl` rejects gcc-style flags
+# like `-Werror` with `Command line error D8021 : invalid numeric
+# argument '/Werror'` and the build aborts before linking.
+$dendriteDir = Join-Path $installRoot "dendrite/$dendriteVersion"
+Ensure-Dir $dendriteDir
+$dendriteExe = Join-Path $dendriteDir "dendrite.exe"
+$generateKeysExe = Join-Path $dendriteDir "generate-keys.exe"
+$generateConfigExe = Join-Path $dendriteDir "generate-config.exe"
+$dendriteNeedsBuild =
+  $Force -or
+  -not (Test-Path $dendriteExe) -or
+  -not (Test-Path $generateKeysExe) -or
+  -not (Test-Path $generateConfigExe)
+if ($dendriteNeedsBuild) {
+  $mingwBin = $null
+  if (-not [string]::IsNullOrWhiteSpace($mingwGccVersion)) {
+    $candidate = Join-Path $installRoot "mingw-gcc/$mingwGccVersion/mingw64/bin"
+    if (Test-Path (Join-Path $candidate "gcc.exe")) {
+      $mingwBin = $candidate
+    }
+  }
+  if (-not $mingwBin) {
+    throw "MinGW gcc is required to build dendrite (CGO) but was not found under <install_root>/mingw-gcc/$mingwGccVersion/mingw64/bin. Set DIY_MINGW_GCC_VERSION in toolchain-versions.env and re-sync."
+  }
+  $goPath = Join-Path $dendriteDir "_gopath"
+  Ensure-Dir $goPath
+  $goBinOut = Join-Path $goPath "bin"
+  Ensure-Dir $goBinOut
+  $env:GOROOT = $goRoot
+  $env:GOPATH = $goPath
+  $env:GOBIN = $goBinOut
+  # `-buildvcs=false` because go install fetches from a module proxy and
+  # the resulting build tree has no .git repo — without the flag Go on
+  # Windows emits "error obtaining VCS status" before even compiling.
+  $env:GOFLAGS = "-buildvcs=false"
+  $env:CGO_ENABLED = "1"
+  $env:CC = "gcc"
+  # Prepend gcc + Go on PATH for the duration of the build. Both come
+  # from the worktree-pinned DIY tree, not the host's PATH.
+  $savedPath = $env:PATH
+  try {
+    $env:PATH = "$goBin;$mingwBin;$env:PATH"
+    foreach ($pkg in @("dendrite", "generate-keys", "generate-config")) {
+      $modulePath = "github.com/element-hq/dendrite/cmd/$pkg@v$dendriteVersion"
+      Write-Host "go install $modulePath ..."
+      & $goExe install $modulePath
+      if ($LASTEXITCODE -ne 0) {
+        throw "go install $modulePath failed with exit code $LASTEXITCODE"
+      }
+    }
+  } finally {
+    $env:PATH = $savedPath
+  }
+  foreach ($name in @("dendrite.exe", "generate-keys.exe", "generate-config.exe")) {
+    $src = Join-Path $goBinOut $name
+    if (-not (Test-Path $src)) {
+      throw "go install left no $name under $goBinOut"
+    }
+    Copy-Item $src (Join-Path $dendriteDir $name) -Force
+  }
+}
+if (-not (Test-Path $dendriteExe)) {
+  throw "dendrite.exe not found at $dendriteExe after dendrite sync."
+}
+if (-not (Test-Path $generateKeysExe)) {
+  throw "generate-keys.exe not found at $generateKeysExe after dendrite sync."
+}
+if (-not (Test-Path $generateConfigExe)) {
+  throw "generate-config.exe not found at $generateConfigExe after dendrite sync."
 }
 
 $prekExe = Join-Path $prekDir "prek.exe"

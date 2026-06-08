@@ -243,6 +243,14 @@ ensure_synced() {
   if [[ -n "${DIY_ERGO_VERSION:-}" ]]; then
     ergo_exe="$install_root/ergo/$DIY_ERGO_VERSION/ergo.exe"
   fi
+  local dendrite_exe=""
+  local generate_keys_exe=""
+  local generate_config_exe=""
+  if [[ -n "${DIY_DENDRITE_VERSION:-}" ]]; then
+    dendrite_exe="$install_root/dendrite/$DIY_DENDRITE_VERSION/dendrite.exe"
+    generate_keys_exe="$install_root/dendrite/$DIY_DENDRITE_VERSION/generate-keys.exe"
+    generate_config_exe="$install_root/dendrite/$DIY_DENDRITE_VERSION/generate-config.exe"
+  fi
   if [[ "$sync" -eq 1 || ! -f "$rustc" ]]; then
     run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
     return
@@ -253,7 +261,7 @@ ensure_synced() {
   local neovim_matches=($neovim_glob)
   local wt_matches=($wt_glob)
   shopt -u globstar nullglob
-  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 || ! -f "$tmux_exe" || ! -f "$wix_candle_exe" || ! -f "$wix_light_exe" || (-n "$piper_exe" && (! -f "$piper_exe" || ! -f "$piper_marker")) || (-n "$mailpit_exe" && ! -f "$mailpit_exe") || (-n "$ergo_exe" && ! -f "$ergo_exe") ]]; then
+  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 || ! -f "$tmux_exe" || ! -f "$wix_candle_exe" || ! -f "$wix_light_exe" || (-n "$piper_exe" && (! -f "$piper_exe" || ! -f "$piper_marker")) || (-n "$mailpit_exe" && ! -f "$mailpit_exe") || (-n "$ergo_exe" && ! -f "$ergo_exe") || (-n "$dendrite_exe" && (! -f "$dendrite_exe" || ! -f "$generate_keys_exe" || ! -f "$generate_config_exe")) ]]; then
     run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
@@ -399,6 +407,16 @@ activate_env() {
       return 1
     fi
   fi
+  local dendrite_bin=""
+  if [[ -n "${DIY_DENDRITE_VERSION:-}" ]]; then
+    dendrite_bin="$install_root/dendrite/$DIY_DENDRITE_VERSION"
+    for exe in dendrite.exe generate-keys.exe generate-config.exe; do
+      if [[ ! -f "$dendrite_bin/$exe" ]]; then
+        echo "dendrite $DIY_DENDRITE_VERSION missing $exe at $dendrite_bin/$exe" >&2
+        return 1
+      fi
+    done
+  fi
   # MinGW gcc (bench-nim, llvm-subset, chromium). The DIY shim under
   # $install_root/bin only copies gcc.exe and not its libexec siblings, so
   # gcc-from-the-shim cannot spawn cc1. Surface the real install dir here
@@ -467,6 +485,9 @@ activate_env() {
   fi
   if [[ -n "$ergo_bin" ]]; then
     path_entries+=("$ergo_bin")
+  fi
+  if [[ -n "$dendrite_bin" ]]; then
+    path_entries+=("$dendrite_bin")
   fi
   local path_prefix
   path_prefix="$(
