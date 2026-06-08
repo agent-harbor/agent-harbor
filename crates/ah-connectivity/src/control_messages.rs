@@ -13,7 +13,9 @@
 //! SPIFFE certificate or enrollment token. The access point validates this binding
 //! before accepting any control messages.
 
-use ah_domain_types::executor_features::{FeatureDescriptor, FeatureSetHash, feature_set_hash};
+use ah_domain_types::executor_features::{
+    FeatureDescriptor, FeatureHealthDiff, FeatureSetHash, feature_set_hash,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -279,6 +281,39 @@ pub struct Heartbeat {
 
     /// Timestamp of this heartbeat.
     pub timestamp: DateTime<Utc>,
+
+    /// Current canonical hash of the executor's feature set (M8.e).
+    ///
+    /// Computed by the executor via
+    /// [`ah_domain_types::executor_features::feature_set_hash`] over its
+    /// up-to-date inventory. The server compares this against the hash
+    /// recomputed over the rows it has stored for this executor; a
+    /// mismatch (and both values non-zero) triggers the
+    /// [`FeaturesReannounceRequest`] server→executor RPC. See
+    /// [Executor Enrollment §6.8 "Heartbeat extension"].
+    ///
+    /// Backward compatible: defaults to `0` when missing from the wire
+    /// form (a pre-M8.e executor's heartbeats), and `0` on either side
+    /// is treated as "no drift information; skip the comparison".
+    ///
+    /// [Executor Enrollment §6.8 "Heartbeat extension"]: ../../../../specs/Public/Executor-Enrollment.md
+    #[serde(default)]
+    pub feature_set_hash: FeatureSetHash,
+
+    /// In-place feature health updates (M8.e).
+    ///
+    /// `None` means this heartbeat carries no health updates (the
+    /// common case). `Some(diff)` means the server should apply the
+    /// listed `(feature_name, health)` changes to the executor's
+    /// stored rows without triggering a full re-announce. See
+    /// [Executor Enrollment §6.8 "Feature health updates"].
+    ///
+    /// Backward compatible: defaults to `None` when missing from the
+    /// wire form.
+    ///
+    /// [Executor Enrollment §6.8 "Feature health updates"]: ../../../../specs/Public/Executor-Enrollment.md
+    #[serde(default)]
+    pub feature_health_diff: Option<FeatureHealthDiff>,
 }
 
 impl Heartbeat {
@@ -296,12 +331,34 @@ impl Heartbeat {
             load: None,
             free_slots,
             timestamp: Utc::now(),
+            feature_set_hash: 0,
+            feature_health_diff: None,
         }
     }
 
     /// Add load information to the heartbeat.
     pub fn with_load(mut self, load: f64) -> Self {
         self.load = Some(load);
+        self
+    }
+
+    /// Attach the executor's current canonical feature-set hash (M8.e).
+    ///
+    /// Set this on every heartbeat once an executor has called
+    /// [`Hello::with_features`] at connect time. The server uses the
+    /// value as a cheap drift detector — see [`Heartbeat::feature_set_hash`].
+    pub fn with_feature_set_hash(mut self, hash: FeatureSetHash) -> Self {
+        self.feature_set_hash = hash;
+        self
+    }
+
+    /// Attach an in-place feature health diff (M8.e).
+    ///
+    /// Pass `None` to drop a previously-set diff; pass `Some(diff)` to
+    /// have the server apply per-feature health updates without
+    /// triggering a full re-announce. See [`FeatureHealthDiff`].
+    pub fn with_health_diff(mut self, diff: FeatureHealthDiff) -> Self {
+        self.feature_health_diff = Some(diff);
         self
     }
 
@@ -314,6 +371,83 @@ impl Heartbeat {
             });
         }
         Ok(())
+    }
+}
+
+/// Server→executor request asking the executor to re-announce its full
+/// feature inventory (M8.e).
+///
+/// Issued when the server detects drift between the
+/// [`Heartbeat::feature_set_hash`] reported by the executor and the
+/// canonical hash recomputed from the rows the server has stored, or on
+/// admin trigger. The executor's reply ([`FeaturesReannounceResponse`])
+/// carries its current full `Vec<FeatureDescriptor>` and the
+/// authoritative hash. See [Executor Enrollment §6.8].
+///
+/// [Executor Enrollment §6.8]: ../../../../specs/Public/Executor-Enrollment.md
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeaturesReannounceRequest {
+    /// The executor whose inventory the server wants refreshed. Always
+    /// the same as the connection's bound `executor_id`; included
+    /// explicitly for log/audit clarity at the RPC site.
+    pub executor_id: String,
+
+    /// Short machine-readable cause string. Stable tags surfaced by
+    /// the server today are `"hash_mismatch"` (the §6.8 hot path) and
+    /// `"admin_triggered"` (manual REST trigger; M8.g). Future tags
+    /// may be added; consumers must tolerate unknown values.
+    pub reason: String,
+}
+
+impl FeaturesReannounceRequest {
+    /// Create a new request with the given executor id and reason tag.
+    pub fn new(executor_id: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            executor_id: executor_id.into(),
+            reason: reason.into(),
+        }
+    }
+
+    /// Convenience constructor for the §6.8 hot path
+    /// ("`heartbeat.feature_set_hash` differs from the server's stored hash").
+    pub fn hash_mismatch(executor_id: impl Into<String>) -> Self {
+        Self::new(executor_id, "hash_mismatch")
+    }
+
+    /// Convenience constructor for the admin REST trigger (M8.g).
+    pub fn admin_triggered(executor_id: impl Into<String>) -> Self {
+        Self::new(executor_id, "admin_triggered")
+    }
+}
+
+/// Executor→server reply to [`FeaturesReannounceRequest`] (M8.e).
+///
+/// The reply carries the executor's authoritative current inventory —
+/// the server replaces every stored row for the executor with the
+/// contents of `features` and stores the accompanying
+/// `feature_set_hash`. Mirrors the `Hello.features` /
+/// `Hello.feature_set_hash` payload but at re-announce time rather than
+/// at connect time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeaturesReannounceResponse {
+    /// Full current advertised feature set.
+    pub features: Vec<FeatureDescriptor>,
+
+    /// Canonical hash computed over `features` by the executor; the
+    /// server should verify this matches its own recompute (
+    /// [`feature_set_hash`]) before persisting.
+    pub feature_set_hash: FeatureSetHash,
+}
+
+impl FeaturesReannounceResponse {
+    /// Build a response by computing the hash from the supplied feature
+    /// list — the typical executor-side construction.
+    pub fn from_features(features: Vec<FeatureDescriptor>) -> Self {
+        let feature_set_hash = feature_set_hash(&features);
+        Self {
+            features,
+            feature_set_hash,
+        }
     }
 }
 
@@ -508,6 +642,15 @@ pub enum ControlMessage {
 
     /// Tunnel establishment failed (executor -> access point).
     TunnelError(TunnelError),
+
+    /// Server→executor request to re-announce the full feature inventory
+    /// (M8.e). Issued on hash mismatch (heartbeat-vs-stored) or admin
+    /// trigger. See [`FeaturesReannounceRequest`].
+    FeaturesReannounceRequest(FeaturesReannounceRequest),
+
+    /// Executor→server reply to a [`FeaturesReannounceRequest`] (M8.e).
+    /// See [`FeaturesReannounceResponse`].
+    FeaturesReannounceResponse(FeaturesReannounceResponse),
 }
 
 impl ControlMessage {
@@ -528,6 +671,10 @@ impl ControlMessage {
             ControlMessage::OpenTunnel(_) => None,
             ControlMessage::TunnelReady(_) => None,
             ControlMessage::TunnelError(_) => None,
+            // FeaturesReannounce messages ride the already-authenticated
+            // control stream and don't carry tenant_id (M8.e).
+            ControlMessage::FeaturesReannounceRequest(_) => None,
+            ControlMessage::FeaturesReannounceResponse(_) => None,
         }
     }
 
@@ -566,6 +713,10 @@ impl ControlMessage {
             ControlMessage::OpenTunnel(_) => Ok(()),
             ControlMessage::TunnelReady(_) => Ok(()),
             ControlMessage::TunnelError(_) => Ok(()),
+            // FeaturesReannounce messages similarly ride an
+            // already-authenticated connection (M8.e).
+            ControlMessage::FeaturesReannounceRequest(_) => Ok(()),
+            ControlMessage::FeaturesReannounceResponse(_) => Ok(()),
         }
     }
 }
@@ -935,5 +1086,195 @@ mod tests {
 
         let rebytes = postcard::to_allocvec(&decoded).expect("re-encode postcard");
         assert_eq!(rebytes, bytes, "postcard round-trip must be byte-identical");
+    }
+
+    // =========================================================================
+    // M8.e: Heartbeat extension + FeaturesReannounce RPC
+    // =========================================================================
+
+    /// Build a sample FeatureHealthDiff for tests. Two changes — one to
+    /// Degraded, one back to Available — exercise both the
+    /// reason-carrying and reason-less health shapes.
+    fn sample_health_diff() -> FeatureHealthDiff {
+        use ah_domain_types::executor_features::{FeatureHealth, FeatureName};
+        FeatureHealthDiff::new()
+            .with_change(
+                FeatureName::new("browser.automation").unwrap(),
+                FeatureHealth::Degraded {
+                    reason: "chromium binary missing".to_string(),
+                },
+            )
+            .with_change(
+                FeatureName::new("vm.kvm").unwrap(),
+                FeatureHealth::Available,
+            )
+    }
+
+    /// Regression: existing Heartbeat messages produced before M8.e
+    /// (i.e. without `feature_set_hash` or `feature_health_diff` on the
+    /// wire) must still deserialize into the new struct shape, with
+    /// both new fields at their defaults. Protects rolling upgrades
+    /// where the executor side is older than the access point.
+    #[test]
+    fn heartbeat_pre_m8e_json_still_deserializes() {
+        let legacy_json = r#"{
+            "authz_context": {
+                "tenant_id": "tenant-123",
+                "project_id": null,
+                "role": null
+            },
+            "running_tasks": 2,
+            "load": 0.5,
+            "free_slots": 8,
+            "timestamp": "2026-06-08T12:00:00Z"
+        }"#;
+
+        let hb: Heartbeat = serde_json::from_str(legacy_json).expect(
+            "legacy Heartbeat (no feature_set_hash / no feature_health_diff) must still deserialize",
+        );
+        assert_eq!(hb.running_tasks, 2);
+        assert_eq!(hb.free_slots, 8);
+        assert_eq!(hb.load, Some(0.5));
+        assert_eq!(
+            hb.feature_set_hash, 0,
+            "missing `feature_set_hash` must default to 0"
+        );
+        assert!(
+            hb.feature_health_diff.is_none(),
+            "missing `feature_health_diff` must default to None"
+        );
+
+        // Same property must hold inside the ControlMessage envelope.
+        let envelope_json = r#"{
+            "type": "heartbeat",
+            "authz_context": {"tenant_id": "tenant-123", "project_id": null, "role": null},
+            "running_tasks": 0,
+            "load": null,
+            "free_slots": 4,
+            "timestamp": "2026-06-08T12:00:00Z"
+        }"#;
+        let envelope: ControlMessage = serde_json::from_str(envelope_json)
+            .expect("legacy ControlMessage::Heartbeat must still deserialize");
+        match envelope {
+            ControlMessage::Heartbeat(hb) => {
+                assert_eq!(hb.feature_set_hash, 0);
+                assert!(hb.feature_health_diff.is_none());
+            }
+            other => panic!("expected Heartbeat variant, got {other:?}"),
+        }
+    }
+
+    /// JSON round-trip for a Heartbeat carrying both a non-zero
+    /// `feature_set_hash` and a populated `feature_health_diff`.
+    /// Verifies the new fields survive encode/decode through the
+    /// canonical wire form and that re-encoding the decoded value
+    /// yields byte-identical JSON.
+    #[test]
+    fn heartbeat_with_health_diff_round_trips_json() {
+        let hb = Heartbeat::new(AuthzContext::new("tenant-123"), 1, 7)
+            .with_load(0.25)
+            .with_feature_set_hash(0xdead_beef_cafe_babe)
+            .with_health_diff(sample_health_diff());
+
+        let encoded = serde_json::to_string(&hb).expect("encode Heartbeat JSON");
+        let decoded: Heartbeat = serde_json::from_str(&encoded).expect("decode Heartbeat JSON");
+        assert_eq!(decoded, hb);
+        let reencoded = serde_json::to_string(&decoded).expect("re-encode JSON");
+        assert_eq!(
+            reencoded, encoded,
+            "JSON round-trip must be byte-identical (canonical form stable)"
+        );
+
+        // Round-trip via the envelope too.
+        let envelope = ControlMessage::Heartbeat(hb.clone());
+        let env_json = serde_json::to_string(&envelope).expect("encode envelope JSON");
+        let env_back: ControlMessage =
+            serde_json::from_str(&env_json).expect("decode envelope JSON");
+        assert_eq!(env_back, envelope);
+    }
+
+    /// Postcard round-trip for an extended Heartbeat. Mirrors the
+    /// `hello_with_features_round_trips_postcard` contract — the new
+    /// fields must not depend on `serialize_any` so that binary formats
+    /// can transport heartbeats.
+    #[test]
+    fn heartbeat_with_health_diff_round_trips_postcard() {
+        let hb = Heartbeat::new(AuthzContext::new("tenant-bin"), 0, 4)
+            .with_feature_set_hash(0x0123_4567_89ab_cdef)
+            .with_health_diff(sample_health_diff());
+
+        let bytes = postcard::to_allocvec(&hb).expect("encode postcard");
+        let decoded: Heartbeat = postcard::from_bytes(&bytes).expect("decode postcard");
+        assert_eq!(decoded, hb);
+        let rebytes = postcard::to_allocvec(&decoded).expect("re-encode postcard");
+        assert_eq!(rebytes, bytes, "postcard round-trip must be byte-identical");
+    }
+
+    /// FeaturesReannounce request + response round-trip via JSON, both
+    /// bare and through the ControlMessage envelope. Verifies the
+    /// envelope tag rename + the field shape match the spec.
+    #[test]
+    fn features_reannounce_round_trips_json() {
+        // Request side: bare round-trip.
+        let req = FeaturesReannounceRequest::hash_mismatch("executor-1");
+        let req_json = serde_json::to_string(&req).expect("encode request");
+        let req_back: FeaturesReannounceRequest =
+            serde_json::from_str(&req_json).expect("decode request");
+        assert_eq!(req_back, req);
+
+        // Round-trip through the envelope; the kebab-case tag must be
+        // stable and match the spec wording.
+        let env_req = ControlMessage::FeaturesReannounceRequest(req.clone());
+        let env_req_json = serde_json::to_string(&env_req).expect("encode envelope request");
+        assert!(
+            env_req_json.contains("features-reannounce-request"),
+            "envelope tag must be kebab-case `features-reannounce-request`, got: {env_req_json}"
+        );
+        let env_req_back: ControlMessage =
+            serde_json::from_str(&env_req_json).expect("decode envelope request");
+        assert_eq!(env_req_back, env_req);
+
+        // Response side: build from a feature set; the hash should
+        // match what feature_set_hash computes over the same input.
+        let features = sample_features();
+        let resp = FeaturesReannounceResponse::from_features(features.clone());
+        assert_eq!(
+            resp.feature_set_hash,
+            ah_domain_types::executor_features::feature_set_hash(&features)
+        );
+
+        let resp_json = serde_json::to_string(&resp).expect("encode response");
+        let resp_back: FeaturesReannounceResponse =
+            serde_json::from_str(&resp_json).expect("decode response");
+        assert_eq!(resp_back, resp);
+
+        let env_resp = ControlMessage::FeaturesReannounceResponse(resp.clone());
+        let env_resp_json = serde_json::to_string(&env_resp).expect("encode envelope response");
+        assert!(
+            env_resp_json.contains("features-reannounce-response"),
+            "envelope tag must be kebab-case `features-reannounce-response`, got: {env_resp_json}"
+        );
+        let env_resp_back: ControlMessage =
+            serde_json::from_str(&env_resp_json).expect("decode envelope response");
+        assert_eq!(env_resp_back, env_resp);
+    }
+
+    /// FeaturesReannounce messages do not carry a tenant_id (they ride
+    /// on the already-authenticated control connection). `tenant_id()`
+    /// returns `None`, and `validate_tenant` always succeeds —
+    /// mirroring the OpenTunnel/TunnelReady/TunnelError contract.
+    #[test]
+    fn features_reannounce_envelope_has_no_tenant_id() {
+        let req = ControlMessage::FeaturesReannounceRequest(
+            FeaturesReannounceRequest::hash_mismatch("executor-1"),
+        );
+        assert_eq!(req.tenant_id(), None);
+        assert!(req.validate_tenant("any-tenant").is_ok());
+
+        let resp = ControlMessage::FeaturesReannounceResponse(
+            FeaturesReannounceResponse::from_features(sample_features()),
+        );
+        assert_eq!(resp.tenant_id(), None);
+        assert!(resp.validate_tenant("any-tenant").is_ok());
     }
 }

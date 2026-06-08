@@ -196,6 +196,63 @@ pub enum FeatureHealth {
 }
 
 // ---------------------------------------------------------------------
+// FeatureHealthDiff (M8.e)
+// ---------------------------------------------------------------------
+
+/// In-place per-feature health updates carried on a heartbeat (M8.e).
+///
+/// Per [Executor Enrollment §6.8 "Feature health updates"], executors
+/// surface transient per-feature health changes (e.g. a browser engine
+/// crash, a daemon socket becoming unreachable) without forcing a full
+/// `FeaturesReannounce`. The server applies the diff in place to the
+/// `executor_features` rows that match the named features; rows that
+/// are not in the diff are left untouched.
+///
+/// Idempotency: applying the same diff twice produces no further
+/// changes after the first apply — the persistence layer's UPDATE is a
+/// no-op when the stored row already holds the target health.
+///
+/// This type lives in `ah-domain-types` (rather than in the protocol
+/// crate `ah-connectivity`) so both the wire-format envelope
+/// (`ControlMessage::Heartbeat.feature_health_diff`) and the
+/// persistence layer (`ExecutorFeaturesStore::apply_health_diff`) can
+/// reference it without a dependency cycle.
+///
+/// [Executor Enrollment §6.8 "Feature health updates"]: ../../../../specs/Public/Executor-Enrollment.md
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct FeatureHealthDiff {
+    /// Per-feature health updates. Order is preserved on the wire but
+    /// does not affect the applied result — the store applies each
+    /// `(name, health)` pair as an independent UPDATE keyed on
+    /// `(executor_id, feature_name)`.
+    pub changes: Vec<(FeatureName, FeatureHealth)>,
+}
+
+impl FeatureHealthDiff {
+    /// Create an empty diff. Equivalent to `Default::default()`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append a `(feature_name, health)` change to the diff.
+    pub fn with_change(mut self, name: FeatureName, health: FeatureHealth) -> Self {
+        self.changes.push((name, health));
+        self
+    }
+
+    /// True if the diff carries no changes — the executor surfaces an
+    /// empty heartbeat health update, semantically a no-op.
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    /// Number of `(name, health)` pairs in the diff.
+    pub fn len(&self) -> usize {
+        self.changes.len()
+    }
+}
+
+// ---------------------------------------------------------------------
 // FeatureDescriptor
 // ---------------------------------------------------------------------
 

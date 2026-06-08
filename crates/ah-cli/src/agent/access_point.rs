@@ -20,12 +20,16 @@ use ah_agents::session_entry::UnifiedSessionEntry;
 use ah_agents::shared_process::SharedAgentProcess;
 use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
 use ah_config_types::fleetctl::FleetFollowers;
-use ah_connectivity::control_messages::{ControlMessage, Hello, HelloAck, OpenTunnel};
+use ah_connectivity::control_messages::{
+    ControlMessage, FeaturesReannounceRequest, FeaturesReannounceResponse, Hello, HelloAck,
+    OpenTunnel,
+};
 use ah_connectivity::install_default_crypto_provider;
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware, SessionState};
 use ah_identity_provider::spiffe_provider::SpiffeIdentityProvider;
 use ah_identity_provider::{FilesIdentityProvider, IdentityProvider, PeerPolicy, TlsMaterials};
+use ah_local_db::{Database, ExecutorFeaturesStore, PoolConfig};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -834,18 +838,16 @@ impl EnrolledExecutor {
 ///
 /// All operations that access executors should verify tenant_id to prevent
 /// cross-tenant data leakage.
-#[derive(Clone)]
-struct ExecutorRegistry {
+#[derive(Clone, Default)]
+pub struct ExecutorRegistry {
     /// Map of executor_id to enrolled executor entry
     executors: Arc<RwLock<HashMap<String, Arc<RwLock<EnrolledExecutor>>>>>,
 }
 
 impl ExecutorRegistry {
     /// Create a new empty executor registry.
-    fn new() -> Self {
-        Self {
-            executors: Arc::new(RwLock::new(HashMap::new())),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Add a new executor to the registry.
@@ -1246,6 +1248,19 @@ pub struct AccessPointArgs {
     #[arg(long = "fleet-config")]
     pub fleet_config: Option<PathBuf>,
 
+    /// Path to the SQLite database file used to persist fleet state
+    /// (M8.d: executor feature inventory; M8.e: feature-set hashes and
+    /// per-feature health updates).
+    ///
+    /// When omitted, the access point runs without a persistence
+    /// backend: enrolled executors' advertised features are still
+    /// validated in-memory for the lifetime of the connection but are
+    /// not stored in the `executor_features` table, and the
+    /// hash-mismatch / re-announce code paths are skipped. This keeps
+    /// existing ACP-only deployments unaffected by M8.e.
+    #[arg(long = "db-path")]
+    pub db_path: Option<PathBuf>,
+
     // --- HTTP CONNECT tunnel flags ---
     /// Address to listen for HTTP CONNECT requests (e.g., "0.0.0.0:8443").
     /// Enables SSH tunneling to enrolled executors via HTTP CONNECT proxy.
@@ -1383,11 +1398,38 @@ impl AccessPointArgs {
             // Run ACP and fleet services concurrently
             let acp_future = self.run_acp_loop(listener, agents, idx, registry, agent_pool);
             let server_tls = self.build_server_tls().await?;
+
+            // Open the persistence DB if a path was provided (M8.d /
+            // M8.e: feature inventory + hash mismatch / health diff).
+            // When `db_path` is None we run without persistence, see
+            // the field doc on `AccessPointArgs::db_path`.
+            let database = match &self.db_path {
+                Some(path) => {
+                    let url = format!("sqlite:{}", path.display());
+                    let db =
+                        Database::open(&url, &PoolConfig::default()).await.with_context(|| {
+                            format!("open access-point database at {}", path.display())
+                        })?;
+                    info!(
+                        db_path = %path.display(),
+                        "Access-point database opened (executor features persisted)"
+                    );
+                    Some(Arc::new(db))
+                }
+                None => {
+                    info!(
+                        "No --db-path supplied; access point will not persist executor features (M8.d/M8.e off)"
+                    );
+                    None
+                }
+            };
+
             let fleet_future = self.run_fleet_service(
                 fleet_listen_addr.clone(),
                 fleet_inventory.clone(),
                 executor_registry.clone(),
                 server_tls,
+                database.clone(),
             );
 
             // Optionally start HTTP CONNECT service for SSH tunneling
@@ -1513,6 +1555,7 @@ impl AccessPointArgs {
         fleet_inventory: Arc<RwLock<FleetInventory>>,
         executor_registry: ExecutorRegistry,
         server_tls: FleetServerTls,
+        database: Option<Arc<Database>>,
     ) -> Result<()> {
         // Log the fleet inventory on startup
         let tenant_id = {
@@ -1555,6 +1598,7 @@ impl AccessPointArgs {
             let registry = executor_registry.clone();
             let inventory = fleet_inventory.clone();
             let expected_tenant_id = tenant_id.clone();
+            let db_for_conn = database.clone();
 
             tokio::spawn(async move {
                 match connecting.await {
@@ -1570,6 +1614,7 @@ impl AccessPointArgs {
                             registry,
                             inventory,
                             &expected_tenant_id,
+                            db_for_conn,
                         )
                         .await
                         {
@@ -2188,11 +2233,12 @@ async fn bridge_streams(
 ///
 /// The Hello message's tenant_id is validated against the expected tenant.
 /// In production, this should also validate against SPIFFE certificates.
-async fn handle_executor_connection(
+pub async fn handle_executor_connection(
     connection: quinn::Connection,
     registry: ExecutorRegistry,
     _inventory: Arc<RwLock<FleetInventory>>,
     expected_tenant_id: &str,
+    database: Option<Arc<Database>>,
 ) -> Result<()> {
     let remote_addr = connection.remote_address();
 
@@ -2241,8 +2287,36 @@ async fn handle_executor_connection(
         tenant_id = %hello_data.authz_context.tenant_id,
         version = %hello_data.version,
         labels = ?hello_data.labels,
+        feature_count = hello_data.features.len(),
+        feature_set_hash = hello_data.feature_set_hash,
         "Executor enrolled successfully"
     );
+
+    // M8.d wire-up: persist the executor's advertised feature set on
+    // Hello receipt. Non-fatal on persistence errors — the executor is
+    // still operational; we just lose capability-aware placement for
+    // it until the next successful write.
+    if let Some(db) = database.as_deref() {
+        if !hello_data.features.is_empty() {
+            let store = ExecutorFeaturesStore::new(db.pool());
+            match store.replace_features(&hello_data.executor_id, &hello_data.features).await {
+                Ok(()) => {
+                    info!(
+                        executor_id = %executor_id,
+                        feature_count = hello_data.features.len(),
+                        "Persisted executor features on Hello"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        executor_id = %executor_id,
+                        error = %err,
+                        "Failed to persist executor features on Hello (continuing without persistence)"
+                    );
+                }
+            }
+        }
+    }
 
     // Send HelloAck
     let ack = HelloAck {
@@ -2292,8 +2366,89 @@ async fn handle_executor_connection(
                             running_tasks = hb.running_tasks,
                             free_slots = hb.free_slots,
                             load = ?hb.load,
+                            feature_set_hash = hb.feature_set_hash,
+                            health_diff_changes = hb.feature_health_diff.as_ref().map(|d| d.changes.len()).unwrap_or(0),
                             "Heartbeat received"
                         );
+
+                        // M8.e: apply per-feature health diff in place
+                        // (if any) before checking for hash drift, so
+                        // the subsequent get_feature_set_hash sees the
+                        // post-diff state.
+                        if let Some(db) = database.as_deref() {
+                            if let Some(diff) = hb.feature_health_diff.as_ref() {
+                                let store = ExecutorFeaturesStore::new(db.pool());
+                                match store.apply_health_diff(&executor_id, diff).await {
+                                    Ok(rows_updated) => {
+                                        if rows_updated < diff.changes.len() {
+                                            warn!(
+                                                executor_id = %executor_id,
+                                                rows_updated,
+                                                diff_changes = diff.changes.len(),
+                                                "Health diff referenced features not present in stored set (or already at target health)"
+                                            );
+                                        } else {
+                                            debug!(
+                                                executor_id = %executor_id,
+                                                rows_updated,
+                                                "Applied feature health diff"
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            executor_id = %executor_id,
+                                            error = %err,
+                                            "Failed to apply feature health diff (continuing)"
+                                        );
+                                    }
+                                }
+                            }
+
+                            // M8.e: feature_set_hash drift detection.
+                            // Both sides must be non-zero — a zero on
+                            // either side means "no drift info" and we
+                            // skip the comparison.
+                            if hb.feature_set_hash != 0 {
+                                let store = ExecutorFeaturesStore::new(db.pool());
+                                match store.get_feature_set_hash(&executor_id).await {
+                                    Ok(Some(stored_hash)) if stored_hash != hb.feature_set_hash => {
+                                        info!(
+                                            executor_id = %executor_id,
+                                            stored_hash,
+                                            heartbeat_hash = hb.feature_set_hash,
+                                            "Feature-set hash mismatch; requesting FeaturesReannounce"
+                                        );
+                                        if let Err(err) = issue_features_reannounce(
+                                            &mut send,
+                                            &mut recv,
+                                            &executor_id,
+                                            "hash_mismatch",
+                                            db,
+                                        )
+                                        .await
+                                        {
+                                            warn!(
+                                                executor_id = %executor_id,
+                                                error = %err,
+                                                "FeaturesReannounce failed (continuing connection)"
+                                            );
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        // Either no stored set yet or
+                                        // hashes match — nothing to do.
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            executor_id = %executor_id,
+                                            error = %err,
+                                            "Failed to read stored feature_set_hash"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     ControlMessage::Goodbye(goodbye) => {
                         info!(
@@ -2326,12 +2481,100 @@ async fn handle_executor_connection(
 
     // Remove executor from registry on disconnect
     registry.remove(&executor_id).await;
+
+    // M8.d wire-up: clear the executor's persisted feature inventory
+    // on disconnect so capability-aware placement immediately stops
+    // returning this executor. Non-fatal on persistence errors.
+    if let Some(db) = database.as_deref() {
+        let store = ExecutorFeaturesStore::new(db.pool());
+        if let Err(err) = store.clear_for_executor(&executor_id).await {
+            warn!(
+                executor_id = %executor_id,
+                error = %err,
+                "Failed to clear executor features on disconnect"
+            );
+        } else {
+            debug!(
+                executor_id = %executor_id,
+                "Cleared executor features on disconnect"
+            );
+        }
+    }
+
     info!(
         executor_id = %executor_id,
         remote = %remote_addr,
         "Executor disconnected and removed from registry"
     );
 
+    Ok(())
+}
+
+/// Issue a `FeaturesReannounceRequest` to the executor and wait for
+/// the matching response on the same control stream; persist the
+/// re-announced inventory (M8.e).
+///
+/// On any error (RPC failure, malformed response, persistence error)
+/// the caller logs a warn and continues the connection — a re-announce
+/// failure should not tear down the executor connection.
+async fn issue_features_reannounce(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    executor_id: &str,
+    reason: &str,
+    database: &Database,
+) -> Result<()> {
+    let req = FeaturesReannounceRequest::new(executor_id.to_string(), reason.to_string());
+    send_control_message(send, &ControlMessage::FeaturesReannounceRequest(req)).await?;
+
+    // The executor replies on the same control stream — read until
+    // we see a FeaturesReannounceResponse. Tolerate intervening
+    // heartbeats (the executor may have queued one before our
+    // request) by skipping them; bail on any other unexpected message
+    // type to avoid spinning forever.
+    let response: FeaturesReannounceResponse = loop {
+        match read_control_message(recv).await? {
+            ControlMessage::FeaturesReannounceResponse(resp) => break resp,
+            ControlMessage::Heartbeat(_) => {
+                debug!(
+                    executor_id = %executor_id,
+                    "Skipping heartbeat while awaiting FeaturesReannounceResponse"
+                );
+                continue;
+            }
+            other => {
+                bail!(
+                    "expected FeaturesReannounceResponse, got {:?}",
+                    std::mem::discriminant(&other)
+                );
+            }
+        }
+    };
+
+    // Verify the executor's self-computed hash matches what we'd
+    // compute over the same set. A mismatch here means the executor's
+    // canonical-hash impl has drifted from ours, which is a critical
+    // protocol bug we surface but don't recover from automatically.
+    let recomputed = ah_domain_types::executor_features::feature_set_hash(&response.features);
+    if recomputed != response.feature_set_hash {
+        warn!(
+            executor_id = %executor_id,
+            advertised_hash = response.feature_set_hash,
+            recomputed_hash = recomputed,
+            "FeaturesReannounceResponse hash does not match recompute; persisting anyway"
+        );
+    }
+
+    let store = ExecutorFeaturesStore::new(database.pool());
+    store
+        .replace_features(executor_id, &response.features)
+        .await
+        .context("persist FeaturesReannounceResponse features")?;
+    info!(
+        executor_id = %executor_id,
+        feature_count = response.features.len(),
+        "Persisted re-announced feature inventory"
+    );
     Ok(())
 }
 
@@ -3339,6 +3582,7 @@ mod tests {
             fleet_listen: None,
             fleet_name: None,
             fleet_config: None,
+            db_path: None,
             fleet_connect_listen: None,
             fleet_identity: FleetServerIdentityArgs {
                 mode: FleetServerIdentityMode::Dev,
@@ -3369,6 +3613,7 @@ mod tests {
             fleet_listen: None,
             fleet_name: None,
             fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),
+            db_path: None,
             fleet_connect_listen: None,
             fleet_identity: FleetServerIdentityArgs {
                 mode: FleetServerIdentityMode::Dev,

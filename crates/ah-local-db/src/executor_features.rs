@@ -40,7 +40,8 @@
 use std::collections::BTreeMap;
 
 use ah_domain_types::executor_features::{
-    FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+    FeatureDescriptor, FeatureHealth, FeatureHealthDiff, FeatureName, FeatureScope, FeatureSetHash,
+    feature_set_hash,
 };
 use sqlx::{AnyPool, Row};
 
@@ -187,6 +188,126 @@ impl<'a> ExecutorFeaturesStore<'a> {
         Ok(())
     }
 
+    /// Read the stored canonical feature-set hash for `executor_id` (M8.e).
+    ///
+    /// Returns `Some(hash)` if the executor has at least one feature row,
+    /// or `None` if the executor has no advertised features at all
+    /// (either it was never seen, or its rows were cleared via
+    /// [`Self::clear_for_executor`]).
+    ///
+    /// **Storage strategy**: this implementation **recomputes** the
+    /// hash from the stored rows on every call (loads the executor's
+    /// rows via [`Self::list_for_executor`] and runs
+    /// [`feature_set_hash`] over them). Pros: zero extra schema, no
+    /// risk of the hash column drifting from the row contents. Cons:
+    /// O(rows-per-executor) work per call. This is fine for the
+    /// heartbeat-time mismatch check (one query per heartbeat per
+    /// executor, and the row count is bounded by the canonical feature
+    /// catalog plus a small number of non-canonical entries — well
+    /// under 100 rows in practice). If profiling later shows this on
+    /// the hot path, the migration step is straightforward: add a
+    /// `feature_set_hash` column on a per-executor metadata row and
+    /// update it at the end of [`Self::replace_features`] /
+    /// [`Self::apply_health_diff`].
+    pub async fn get_feature_set_hash(&self, executor_id: &str) -> Result<Option<FeatureSetHash>> {
+        let features = self.list_for_executor(executor_id).await?;
+        if features.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(feature_set_hash(&features)))
+        }
+    }
+
+    /// Apply a feature-health diff in place for `executor_id` (M8.e).
+    ///
+    /// For each `(name, health)` pair in `diff.changes`, updates the
+    /// matching row's `health` + `health_detail` columns. Rows whose
+    /// `feature_name` is **not** in the diff are left untouched. Pairs
+    /// whose `feature_name` does not exist in the executor's stored
+    /// set are silently ignored (the per-pair UPDATE matches zero
+    /// rows). The whole batch runs inside a single transaction so a
+    /// concurrent reader sees either the prior state or the new state
+    /// — never a mid-apply mix.
+    ///
+    /// Returns the **total** number of rows updated across all pairs.
+    /// This may be less than `diff.changes.len()` for two reasons:
+    /// * Idempotency: a row already at the requested health updates
+    ///   nothing (sqlite reports `0` `rows_affected` for a no-op
+    ///   UPDATE). Applying the same diff twice produces `> 0` rows on
+    ///   the first call and `0` on the second call.
+    /// * Unknown feature names: a diff entry whose `name` is not in
+    ///   the executor's stored advertisements is a no-op.
+    ///
+    /// The caller (server-side heartbeat handler) compares the returned
+    /// count with `diff.changes.len()` to decide whether to log a warn
+    /// about divergence between the executor's advertised set and what
+    /// the server thinks it knows.
+    pub async fn apply_health_diff(
+        &self,
+        executor_id: &str,
+        diff: &FeatureHealthDiff,
+    ) -> Result<usize> {
+        if diff.is_empty() {
+            return Ok(0);
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let mut rows_updated: usize = 0;
+        let updated_at = chrono::Utc::now().to_rfc3339();
+        for (name, health) in &diff.changes {
+            let (health_tag, health_detail) = encode_health(health);
+            // The UPDATE keys on (executor_id, feature_name) and only
+            // touches the health columns; we deliberately leave the
+            // attribute bag and scope untouched (those only mutate on
+            // a full replace_features / FeaturesReannounce reply).
+            //
+            // Idempotency: the WHERE clause also excludes rows whose
+            // current health already matches the requested target, so
+            // sqlite reports rows_affected = 0 on the second apply.
+            // We compare both the tag and the detail; for `Available`
+            // the detail is NULL on the row, so we use IS NULL to
+            // match (sqlite's three-valued logic rejects `= NULL`).
+            let result = if let Some(detail) = health_detail.as_deref() {
+                sqlx::query(
+                    r#"
+                    UPDATE executor_features
+                    SET health = ?, health_detail = ?, updated_at = ?
+                    WHERE executor_id = ? AND feature_name = ?
+                      AND NOT (health = ? AND health_detail IS NOT NULL AND health_detail = ?)
+                    "#,
+                )
+                .bind(health_tag)
+                .bind(detail)
+                .bind(&updated_at)
+                .bind(executor_id)
+                .bind(name.as_str())
+                .bind(health_tag)
+                .bind(detail)
+                .execute(&mut *tx)
+                .await?
+            } else {
+                sqlx::query(
+                    r#"
+                    UPDATE executor_features
+                    SET health = ?, health_detail = NULL, updated_at = ?
+                    WHERE executor_id = ? AND feature_name = ?
+                      AND NOT (health = ? AND health_detail IS NULL)
+                    "#,
+                )
+                .bind(health_tag)
+                .bind(&updated_at)
+                .bind(executor_id)
+                .bind(name.as_str())
+                .bind(health_tag)
+                .execute(&mut *tx)
+                .await?
+            };
+            rows_updated = rows_updated.saturating_add(result.rows_affected() as usize);
+        }
+        tx.commit().await?;
+        Ok(rows_updated)
+    }
+
     fn map_row(row: &sqlx::any::AnyRow) -> Result<FeatureDescriptor> {
         let name_str: String = row.try_get("feature_name")?;
         let version: String = row.try_get("feature_version")?;
@@ -327,5 +448,258 @@ mod tests {
                 "health must round-trip via on-disk encoding"
             );
         }
+    }
+
+    // =========================================================================
+    // M8.e: get_feature_set_hash + apply_health_diff
+    // =========================================================================
+
+    use crate::{Database, PoolConfig};
+
+    /// Open a brand-new on-disk SQLite database in a tempdir. Mirrors
+    /// the per-test-file pattern used in
+    /// `tests/executor_features_persistence.rs` (we deliberately do
+    /// not use `:memory:` so each test starts with a fresh on-disk
+    /// migration state).
+    async fn fresh_db() -> (Database, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("executor_features.sqlite");
+        let url = format!("sqlite:{}", path.display());
+        let db = Database::open(&url, &PoolConfig::default())
+            .await
+            .expect("open sqlite database");
+        (db, dir)
+    }
+
+    fn make_descriptor(name: &str, version: &str, health: FeatureHealth) -> FeatureDescriptor {
+        FeatureDescriptor {
+            name: FeatureName::new(name).expect("valid feature name"),
+            version: version.to_string(),
+            attributes: BTreeMap::new(),
+            scope: FeatureScope::SystemWide,
+            health,
+        }
+    }
+
+    /// `get_feature_set_hash` returns `Some(hash)` matching
+    /// `feature_set_hash(&stored)` after `replace_features` writes a
+    /// three-feature set.
+    #[tokio::test]
+    async fn get_feature_set_hash_after_replace() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+
+        let features = vec![
+            make_descriptor("browser.automation", "1.0.0", FeatureHealth::Available),
+            make_descriptor("vm.kvm", "1.0.0", FeatureHealth::Available),
+            make_descriptor("container.docker", "1.0.0", FeatureHealth::Available),
+        ];
+        store.replace_features("executor-1", &features).await.expect("replace_features");
+
+        let stored = store.list_for_executor("executor-1").await.expect("list");
+        let expected_hash = feature_set_hash(&stored);
+
+        let got = store.get_feature_set_hash("executor-1").await.expect("get_feature_set_hash");
+        assert_eq!(
+            got,
+            Some(expected_hash),
+            "stored hash must equal feature_set_hash(stored)"
+        );
+    }
+
+    /// `get_feature_set_hash` returns `None` for an executor that has
+    /// no rows (either never seen or cleared).
+    #[tokio::test]
+    async fn get_feature_set_hash_unknown_executor() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+
+        assert_eq!(
+            store
+                .get_feature_set_hash("executor-never-seen")
+                .await
+                .expect("get_feature_set_hash on unknown executor"),
+            None,
+            "unknown executor must produce None (not an empty-set zero)"
+        );
+
+        // Same property after a clear: write features, clear them,
+        // and verify None.
+        let features = vec![make_descriptor(
+            "browser.automation",
+            "1.0.0",
+            FeatureHealth::Available,
+        )];
+        store.replace_features("executor-2", &features).await.unwrap();
+        assert!(
+            store.get_feature_set_hash("executor-2").await.unwrap().is_some(),
+            "sanity: replacing then reading hash must succeed"
+        );
+        store.clear_for_executor("executor-2").await.unwrap();
+        assert_eq!(
+            store.get_feature_set_hash("executor-2").await.unwrap(),
+            None,
+            "cleared executor must report None"
+        );
+    }
+
+    /// `apply_health_diff` updates only the named features; rows not
+    /// in the diff are untouched.
+    #[tokio::test]
+    async fn apply_health_diff_updates_named_features() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+
+        // Three features, all initially Available.
+        let features = vec![
+            make_descriptor("browser.automation", "1.0.0", FeatureHealth::Available),
+            make_descriptor("vm.kvm", "1.0.0", FeatureHealth::Available),
+            make_descriptor("container.docker", "1.0.0", FeatureHealth::Available),
+        ];
+        store.replace_features("executor-1", &features).await.unwrap();
+
+        // Diff flips browser.automation to Degraded and vm.kvm to
+        // Unavailable; container.docker is left alone.
+        let diff = FeatureHealthDiff::new()
+            .with_change(
+                FeatureName::new("browser.automation").unwrap(),
+                FeatureHealth::Degraded {
+                    reason: "chromium crashed".to_string(),
+                },
+            )
+            .with_change(
+                FeatureName::new("vm.kvm").unwrap(),
+                FeatureHealth::Unavailable {
+                    reason: "/dev/kvm permission denied".to_string(),
+                },
+            );
+
+        let rows = store.apply_health_diff("executor-1", &diff).await.expect("apply");
+        assert_eq!(rows, 2, "exactly two rows must be updated");
+
+        let listed = store.list_for_executor("executor-1").await.unwrap();
+        let browser = listed
+            .iter()
+            .find(|f| f.name.as_str() == "browser.automation")
+            .expect("browser row present");
+        assert!(
+            matches!(browser.health, FeatureHealth::Degraded { ref reason } if reason == "chromium crashed"),
+            "browser health must be Degraded with the diff's reason"
+        );
+        let kvm = listed.iter().find(|f| f.name.as_str() == "vm.kvm").expect("kvm row present");
+        assert!(
+            matches!(kvm.health, FeatureHealth::Unavailable { ref reason } if reason == "/dev/kvm permission denied"),
+            "kvm health must be Unavailable with the diff's reason"
+        );
+        let docker = listed
+            .iter()
+            .find(|f| f.name.as_str() == "container.docker")
+            .expect("docker row present");
+        assert_eq!(
+            docker.health,
+            FeatureHealth::Available,
+            "container.docker (not in the diff) must remain Available"
+        );
+    }
+
+    /// Applying the same diff twice changes 0 rows on the second
+    /// apply. The store's UPDATE WHERE clause excludes rows already at
+    /// the requested health, so a repeat is a true no-op.
+    #[tokio::test]
+    async fn apply_health_diff_idempotent() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+
+        let features = vec![
+            make_descriptor("browser.automation", "1.0.0", FeatureHealth::Available),
+            make_descriptor("vm.kvm", "1.0.0", FeatureHealth::Available),
+        ];
+        store.replace_features("executor-1", &features).await.unwrap();
+
+        let diff = FeatureHealthDiff::new().with_change(
+            FeatureName::new("browser.automation").unwrap(),
+            FeatureHealth::Degraded {
+                reason: "x".to_string(),
+            },
+        );
+
+        let first = store.apply_health_diff("executor-1", &diff).await.unwrap();
+        assert_eq!(first, 1, "first apply must update one row");
+
+        let second = store.apply_health_diff("executor-1", &diff).await.unwrap();
+        assert_eq!(
+            second, 0,
+            "second apply must be a no-op: row already at target health"
+        );
+    }
+
+    /// A diff that references a feature name not in the executor's
+    /// stored set is silently ignored. The method returns Ok with
+    /// `rows_updated` reflecting only the pairs that actually matched
+    /// a row.
+    #[tokio::test]
+    async fn apply_health_diff_unknown_feature_logged_but_ok() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+
+        let features = vec![make_descriptor(
+            "browser.automation",
+            "1.0.0",
+            FeatureHealth::Available,
+        )];
+        store.replace_features("executor-1", &features).await.unwrap();
+
+        // Diff: one known feature + one feature the executor never
+        // advertised. The known one updates; the unknown one is a no-op.
+        let diff = FeatureHealthDiff::new()
+            .with_change(
+                FeatureName::new("browser.automation").unwrap(),
+                FeatureHealth::Degraded {
+                    reason: "test".to_string(),
+                },
+            )
+            .with_change(
+                FeatureName::new("messaging.imessage").unwrap(),
+                FeatureHealth::Unavailable {
+                    reason: "never registered".to_string(),
+                },
+            );
+
+        let rows = store.apply_health_diff("executor-1", &diff).await.expect("apply");
+        assert_eq!(
+            rows, 1,
+            "only the matching pair counts; the unknown name is silently ignored"
+        );
+
+        // browser.automation's health was actually applied.
+        let listed = store.list_for_executor("executor-1").await.unwrap();
+        let browser = listed.iter().find(|f| f.name.as_str() == "browser.automation").unwrap();
+        assert!(
+            matches!(browser.health, FeatureHealth::Degraded { ref reason } if reason == "test")
+        );
+
+        // The unknown feature still isn't in the executor's set.
+        assert!(
+            !listed.iter().any(|f| f.name.as_str() == "messaging.imessage"),
+            "apply_health_diff must NOT insert rows for unknown features"
+        );
+    }
+
+    /// An empty diff is a no-op (returns 0, no transaction overhead).
+    #[tokio::test]
+    async fn apply_health_diff_empty() {
+        let (db, _dir) = fresh_db().await;
+        let store = ExecutorFeaturesStore::new(db.pool());
+
+        let features = vec![make_descriptor(
+            "browser.automation",
+            "1.0.0",
+            FeatureHealth::Available,
+        )];
+        store.replace_features("executor-1", &features).await.unwrap();
+
+        let empty = FeatureHealthDiff::new();
+        let rows = store.apply_health_diff("executor-1", &empty).await.unwrap();
+        assert_eq!(rows, 0, "empty diff updates zero rows");
     }
 }

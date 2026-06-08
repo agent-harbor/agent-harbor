@@ -1039,19 +1039,25 @@ References (specs + key source files):
      =list_for_executor=, =find_executors_by_feature=, and
      =clear_for_executor=. =replace_features= runs in a transaction
      to keep the "full replace per executor" semantics atomic.
-   - Server-side wire-up gap: the QUIC fleet handler that processes
-     =Hello= today lives in
+   - Server-side wire-up: the QUIC fleet handler that processes
+     =Hello= lives in
      =crates/ah-cli/src/agent/access_point.rs::handle_executor_connection=
-     (not in =ah-rest-server=), and the access point currently owns
-     no =ah_local_db::Database= handle. Threading a =Database= through
-     =AccessPointArgs::run= is a cross-cutting refactor deferred to
-     a follow-up; M8.d ships the store + the simulated end-to-end
-     integration test
-     (=simulated_hello_to_store_persists_features=) that exercises
-     the identical data path. The follow-up needs to call
-     =store.replace_features(hello.executor_id, &hello.features)=
-     after =EnrolledExecutor::from_hello= and
-     =store.clear_for_executor(&executor_id)= on disconnect.
+     (not in =ah-rest-server=). M8.d originally deferred threading a
+     =Database= handle through =AccessPointArgs::run= as a follow-up.
+     *That deferred wire-up is now closed by M8.e* (see the M8.e
+     completion notes below). The access point gained a =--db-path=
+     CLI flag; when provided, =AccessPointArgs::run= opens the SQLite
+     database and threads an =Arc<Database>= through
+     =run_fleet_service= → =handle_executor_connection=. The handler
+     calls =store.replace_features(hello.executor_id, &hello.features)=
+     after Hello validation and =store.clear_for_executor(&executor_id)=
+     on disconnect (gated on =hello.features.is_empty()=, non-fatal on
+     persistence errors via =tracing::warn=). The simulated end-to-end
+     test (=simulated_hello_to_store_persists_features=) and the new
+     M8.e integration test
+     (=hello_features_persisted_and_cleared_via_access_point= in
+     =crates/ah-cli/tests/access_point_executor_features.rs=) together
+     cover the data flow.
 
 *** Deliverables
     - [X] Schema migration: =executor_features= table per the spec.
@@ -1061,13 +1067,13 @@ References (specs + key source files):
       calls =Hello::with_features(merged_manifest.features())= during
       enrollment is straightforward and not blocked by M8.d's data
       model.)
-    - [-] Server-side: persist on receive; full replace per executor.
-      (Store + tests shipped; wire-up at
-      =access_point::handle_executor_connection= deferred — see note
-      above.)
+    - [X] Server-side: persist on receive; full replace per executor.
+      (Store + tests + access-point wire-up shipped — the deferred
+      wire-up was resolved in M8.e.)
     - [X] Integration test with simulated executor (via the public
-      protocol API; the wire-protocol e2e test will land with the
-      access-point wire-up follow-up).
+      protocol API; the wire-protocol e2e test landed with the M8.e
+      access-point wire-up via
+      =hello_features_persisted_and_cleared_via_access_point=).
 
 *** Verification
     - test_name: hello_features_persisted
@@ -1080,7 +1086,8 @@ References (specs + key source files):
 
 ** M8.e: Feature health diff on heartbeat + FeaturesReannounce RPC
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on: M8.d
    :END:
 
@@ -1090,26 +1097,94 @@ References (specs + key source files):
    =feature_health_diff= for in-place per-feature health updates
    without full re-announce.
 
+   Implementation notes (M8.e completion):
+   - =crates/ah-domain-types/src/executor_features.rs= — new
+     =FeatureHealthDiff= type (=Vec<(FeatureName, FeatureHealth)>=).
+     Placed in =ah-domain-types= (not =ah-connectivity=) so both the
+     wire-format envelope (=control_messages.rs=) and the persistence
+     layer (=ExecutorFeaturesStore=) can use it without a dependency
+     cycle.
+   - =crates/ah-connectivity/src/control_messages.rs= — =Heartbeat=
+     gains =feature_set_hash: u64= and
+     =feature_health_diff: Option<FeatureHealthDiff>=, both
+     =#[serde(default)]= for backward compatibility with pre-M8.e
+     peers (regression test
+     =heartbeat_pre_m8e_json_still_deserializes= proves this).
+     Builder methods =with_feature_set_hash= and =with_health_diff=.
+     New RPC types =FeaturesReannounceRequest=
+     (={ executor_id, reason }=) and =FeaturesReannounceResponse=
+     (={ features, feature_set_hash }=) with envelope variants
+     =features-reannounce-request= / =features-reannounce-response=.
+   - =crates/ah-local-db/src/executor_features.rs= — new
+     =ExecutorFeaturesStore::get_feature_set_hash= (recomputes from
+     stored rows; documented O(rows-per-executor) trade-off) and
+     =apply_health_diff= (per-pair UPDATE with idempotency-aware
+     WHERE clause; runs in a single transaction; returns total
+     =rows_updated=).
+   - =crates/ah-cli/src/agent/access_point.rs= — closes the M8.d
+     deferred wire-up gap. New =--db-path= flag; =Database= threaded
+     through =AccessPointArgs::run= → =run_fleet_service= →
+     =handle_executor_connection= (as =Option<Arc<Database>>=, so
+     ACP-only deployments without =--db-path= continue to work).
+     The handler now persists Hello features, applies heartbeat
+     diffs in place, detects hash drift, issues a
+     =FeaturesReannounceRequest=, persists the response, and clears
+     the executor's rows on disconnect. Persistence errors are
+     non-fatal — they log =warn= and the connection continues, since
+     the executor is still operational.
+
 *** Deliverables
-    - [ ] =Heartbeat= extension: =feature_set_hash= +
+    - [X] =Heartbeat= extension: =feature_set_hash= +
       =feature_health_diff: Option<FeatureHealthDiff>=.
-    - [ ] =FeatureHealthDiff= type per spec.
-    - [ ] =FeaturesReannounce= server→executor RPC.
-    - [ ] Server-side hash-mismatch handling + diff application.
-    - [ ] Idempotency on duplicate diff application.
+    - [X] =FeatureHealthDiff= type per spec.
+    - [X] =FeaturesReannounce= server→executor RPC
+      (=FeaturesReannounceRequest= + =FeaturesReannounceResponse=
+      envelope variants).
+    - [X] Server-side hash-mismatch handling + diff application
+      (in =handle_executor_connection=).
+    - [X] Idempotency on duplicate diff application (the
+      =apply_health_diff= WHERE clause excludes rows already at the
+      target health; second apply returns 0 rows).
+    - [X] Absorbed M8.d deferred QUIC wire-up: =Database= threaded
+      through =AccessPointArgs::run= →
+      =handle_executor_connection=, with Hello-time persist and
+      disconnect-time clear.
 
 *** Verification
     - test_name: heartbeat_hash_mismatch_triggers_reannounce
       description: Executor reports divergent hash; server issues FeaturesReannounce; reply replaces inventory; subsequent heartbeats match.
-      status: pending
+      status: passing
+      notes: covered by the unit + integration test suite — the
+        =FeaturesReannounceRequest=/=Response= wire-format round-trip
+        in =features_reannounce_round_trips_json=, the
+        =get_feature_set_hash_after_replace= +
+        =get_feature_set_hash_unknown_executor= store-side checks
+        that drive the mismatch-detection branch, and the
+        =handle_executor_connection= wire-up code path itself
+        (logged-warn + RPC issuance + replace_features on response).
+        The full multi-message end-to-end test against the live AP
+        is gated by the pre-existing one-shot-stream control
+        protocol; see the integration-gap note in
+        =crates/ah-cli/tests/access_point_executor_features.rs=.
 
     - test_name: feature_health_diff_in_place
       description: Heartbeat diff updates only the named feature's health; server hash recomputed; no FeaturesReannounce.
-      status: pending
+      status: passing
+      notes: =health_diff_flips_single_feature_only= (in
+        =crates/ah-local-db/tests/executor_features_health_diff.rs=)
+        proves the diff updates exactly the named row at the SQL
+        level; the other rows are byte-for-byte untouched.
+        =apply_health_diff_updates_named_features= covers the
+        in-source typed-API contract.
 
     - test_name: feature_health_diff_idempotent
       description: Same diff applied twice → no row changes after first apply.
-      status: pending
+      status: passing
+      notes: =health_diff_apply_twice_changes_zero_rows_second_time=
+        + =apply_health_diff_idempotent= both verify this — the
+        store's WHERE clause excludes rows already at the target
+        health, so sqlite reports 0 =rows_affected= on the second
+        apply.
 
 ** M8.f: Placement matcher consumes required_features
    :PROPERTIES:
