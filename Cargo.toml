@@ -60,6 +60,7 @@ members = [
   "crates/ah-daemon",
   "crates/ah-devcontainer",
   "crates/ah-domain-types",
+  "crates/ah-executor-features",
   "crates/ah-fleet-orchestrator",
   "crates/ah-fleetctl",
   "crates/ah-followerd",
@@ -265,6 +266,7 @@ ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
 ah-daemon = { path = "./crates/ah-daemon" }
 ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
+ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
 ah-followerd = { path = "./crates/ah-followerd" }

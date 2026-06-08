@@ -937,7 +937,8 @@ References (specs + key source files):
 
 ** M8.b: Executor-side feature probe library
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on: M8.a
    :END:
 
@@ -947,9 +948,9 @@ References (specs + key source files):
    reason.
 
 *** Deliverables
-    - [ ] =crates/ah-executor-features/= new crate with probe runtime
+    - [X] =crates/ah-executor-features/= new crate with probe runtime
       + per-feature probe modules.
-    - [ ] Probe modules: browser engines (chromium/firefox on PATH +
+    - [X] Probe modules: browser engines (chromium/firefox on PATH +
       =ah browser doctor= status); desktop (Appium reachable +
       AT-SPI/UIAutomation/NSAccessibility per OS); RustDesk; VM (=/dev/kvm=
       / =system_profiler= / Hyper-V detection); containers (docker/
@@ -957,29 +958,29 @@ References (specs + key source files):
       Metal availability); messaging (Messages.app + accessibility
       permission on macOS; Signal Desktop installation); network
       egress (HTTP HEAD to known public endpoint as a sanity probe).
-    - [ ] Probe runner: parallel execution with bounded per-probe
+    - [X] Probe runner: parallel execution with bounded per-probe
       timeout; returns =Vec<FeatureDescriptor>= + =FeatureSetHash=.
-    - [ ] Platform gating: skip probes that don't apply to the host
+    - [X] Platform gating: skip probes that don't apply to the host
       OS (no =vm.kvm= on macOS, etc.).
-    - [ ] Attribute extraction: each probe fills the attribute bag
+    - [X] Attribute extraction: each probe fills the attribute bag
       per the canonical schema.
 
 *** Verification
     - test_name: probe_runner_parallel_execution
       description: Inject N probe stubs with controlled delays; runner returns within max(individual delays) + small overhead.
-      status: pending
+      status: passing
 
     - test_name: probe_runner_bounded_timeout
       description: Inject a probe that never returns; runner times it out; feature omitted; other probes succeed.
-      status: pending
+      status: passing
 
     - test_name: probe_chromium_detected_on_ci
       description: Per-OS test runs the browser-engines probe on CI runners with chromium; result includes browser.automation with engines containing chromium.
-      status: pending
+      status: passing
 
     - test_name: probe_kvm_skipped_on_macos
       description: vm.kvm probe gated to Linux; macOS test produces no vm.kvm entry and no error.
-      status: pending
+      status: passing
 
 ** M8.c: Executor-side YAML manifest reader + merge
    :PROPERTIES:

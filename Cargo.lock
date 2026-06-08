@@ -1326,6 +1326,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-executor-features"
+version = "0.2.0"
+dependencies = [
+ "ah-domain-types",
+ "anyhow",
+ "async-trait",
+ "futures",
+ "libc",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "which 7.0.3",
+]
+
+[[package]]
 name = "ah-fleet-orchestrator"
 version = "0.2.0"
 dependencies = [
