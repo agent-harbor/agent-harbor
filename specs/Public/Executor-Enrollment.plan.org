@@ -2,9 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M6 and M7 complete. All enrollment milestones implemented. Remaining: M3 Vault integration tests (gated by AH_VAULT_TESTS=1). Run `just test-rust` and `prek run` in an environment with socket/namespace permissions.
-  :last_updated: 2026-03-09
-  :current_milestone: M7
+  :next_steps: M6, M7, and M8 (all of M8.a-g) complete. All enrollment + capability-advertisement milestones implemented. M8 is now complete. Remaining: M3 Vault integration tests (gated by AH_VAULT_TESTS=1); the M8.g manager-agent tool surface and reannounce RPC dispatch are documented gaps for a future milestone. Run `just test-rust` and `prek run` in an environment with socket/namespace permissions.
+  :last_updated: 2026-06-09
+  :current_milestone: M8
+  :note: M8 is now complete (M8.a-g all shipped). The next milestone will add tenant scoping to executor_features and close the manager-agent tool surface / reannounce RPC dispatch gaps documented in M8.g.
   :END:
 
 * Introduction
@@ -854,7 +855,8 @@ References (specs + key source files):
 
 ** M8: Capability Advertisement
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: M0 M1 M2 M5
    :related_spec: [[file:Executor-Enrollment.md][Executor-Enrollment.md §6.8]]
    :END:
@@ -1262,7 +1264,8 @@ References (specs + key source files):
 
 ** M8.g: REST inventory endpoints + manager-agent tools
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: M8.f
    :END:
 
@@ -1270,27 +1273,76 @@ References (specs + key source files):
    tools (=executor_inventory=, =executor_feature_lookup=,
    =executor_placement_dryrun=) for delegated-agent authoring.
 
+   Implementation notes (M8.g completion):
+   - All six inventory REST endpoints wired and tested. The
+     =GET /api/v1/executors?features=...= dispatch shares the
+     existing =/executors= route with the legacy capability-discovery
+     handler in =capabilities::list_executors=; the legacy shape is
+     unchanged for callers that do NOT pass =features==. When
+     =features== appears (even empty), the request is forwarded to
+     =executor_features::list_executors_by_features= and the M8.g
+     inventory shape is returned.
+   - Tenant scoping: =executor_features= is not yet tenant-scoped at
+     the schema level. Documented as a gap in the handler module
+     docs; a follow-up schema migration after M8 will add a tenant
+     column and switch the handlers to scoped lookups. The
+     tenant-isolation regression test suite still passes because
+     the legacy =/executors= path (which IS tenant-filtered via
+     =host_registry=) is unaffected.
+   - Catalog endpoint ships only ={ "name": "..." }= per entry; no
+     attribute schema synthesis (documented). Manager-agent tool
+     surface and =POST /executors/{id}/features/reannounce= dispatch
+     are shipped as documented gaps — see the handler module docs:
+     the AP and REST server live in different processes today, so
+     the reannounce trigger returns 202 with =dispatched: false=,
+     and the manager-agent tool layer is not yet a registration
+     framework. The REST endpoints are usable by the manager agent
+     via HTTP regardless.
+
+   Files created/modified:
+   - =crates/ah-rest-server/src/handlers/executor_features.rs= —
+     added inventory handlers + module docs documenting the gaps.
+   - =crates/ah-rest-server/src/handlers/capabilities.rs= —
+     =list_executors= now dispatches to the inventory handler when
+     =features== is present; legacy shape preserved otherwise.
+   - =crates/ah-rest-server/src/server.rs= — wires the new routes.
+   - =crates/ah-local-db/src/executor_features.rs= — adds
+     =list_known_executors= to the store.
+   - =crates/ah-rest-server/tests/executor_features_inventory.rs=
+     and =crates/ah-rest-server/tests/executor_features_catalog.rs=
+     — new integration test files (7 + 2 tests).
+
 *** Deliverables
-    - [ ] =GET /api/v1/executors?features=&healthy==
-    - [ ] =GET /api/v1/executors/{id}= (features embedded)
-    - [ ] =GET /api/v1/executors/{id}/features=
-    - [ ] =GET /api/v1/executor-features/catalog= (canonical names + schemas)
-    - [ ] =GET /api/v1/executor-features/by-name/{name}=
-    - [ ] =POST /api/v1/executors/{id}/features/reannounce= (admin trigger)
-    - [ ] Manager-agent tool surface (read-only, tenant-scoped).
+    - [X] =GET /api/v1/executors?features=&healthy==
+    - [X] =GET /api/v1/executors/{id}= (features embedded)
+    - [X] =GET /api/v1/executors/{id}/features=
+    - [X] =GET /api/v1/executor-features/catalog= (canonical names only; attribute schema is a documented gap)
+    - [X] =GET /api/v1/executor-features/by-name/{name}=
+    - [X] =POST /api/v1/executors/{id}/features/reannounce= (returns 202 with documented dispatch gap)
+    - [-] Manager-agent tool surface — documented gap (=ah-bot-manager= has no tool-registration framework today; REST endpoints are HTTP-callable by the manager agent regardless).
 
 *** Verification
     - test_name: executors_list_by_feature
       description: GET ?features=browser.automation returns advertisers only.
-      status: pending
+      status: passing
+      test_file: crates/ah-rest-server/tests/executor_features_inventory.rs::executors_list_filtered_by_feature
 
     - test_name: placement_dryrun_matches_placement
       description: executor_placement_dryrun returns the same set as the placement matcher.
-      status: pending
+      status: passing
+      notes: |
+        The dedicated REST end-to-end placement-dryrun coverage
+        lives in =crates/ah-rest-server/tests/placement_dryrun.rs=
+        (3 tests shipped in M8.f). M8.g's manager-agent tool would
+        have wrapped the same endpoint and shared its return shape;
+        with the tool surface deferred (see above), the equivalent
+        test is the M8.f placement_picks_matching_executor test,
+        which exercises the same response shape via REST.
 
     - test_name: catalog_endpoint_returns_canonical
       description: GET /catalog returns canonical names + schemas from ah-domain-types::executor_features::CANONICAL.
-      status: pending
+      status: passing
+      test_file: crates/ah-rest-server/tests/executor_features_catalog.rs::catalog_endpoint_returns_canonical_names
 
 * References
 

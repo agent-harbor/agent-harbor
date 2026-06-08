@@ -845,6 +845,34 @@ impl Server {
                 "/executor-features/placement-dryrun",
                 post(handlers::executor_features::placement_dryrun),
             )
+            // Capability inventory endpoints (M8.g).  See
+            // `handlers::executor_features` module docs for the
+            // tenant-scoping gap and the reannounce dispatch gap.
+            //
+            // Note: `GET /executors` (with optional `?features=`)
+            // is served by `capabilities::list_executors` above,
+            // which delegates to `executor_features::list_executors_by_features`
+            // when the `features` query param is present.
+            .route(
+                "/executors/:id",
+                get(handlers::executor_features::get_executor_detail),
+            )
+            .route(
+                "/executors/:id/features",
+                get(handlers::executor_features::get_executor_features),
+            )
+            .route(
+                "/executors/:id/features/reannounce",
+                post(handlers::executor_features::trigger_features_reannounce),
+            )
+            .route(
+                "/executor-features/catalog",
+                get(handlers::executor_features::get_catalog),
+            )
+            .route(
+                "/executor-features/by-name/:name",
+                get(handlers::executor_features::list_executors_by_feature_name),
+            )
             // Projects and repositories
             .route("/projects", get(handlers::projects::list_projects))
             .route("/repos", get(handlers::projects::list_repositories))

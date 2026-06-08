@@ -13,7 +13,9 @@ use ah_rest_api_contract::{
 };
 use axum::Json;
 use axum::extract::{Extension, Query, State};
-use serde::Serialize;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use serde::{Deserialize, Serialize};
 
 /// Response wrapper for list endpoints to match client expectations.
 /// The TypeScript client expects all list endpoints to return `{ items: [...] }` structure.
@@ -77,26 +79,88 @@ pub async fn list_runtimes() -> ServerResult<Json<RuntimesListResponse>> {
     Ok(Json(RuntimesListResponse { items: runtimes }))
 }
 
-/// List available executors
+/// Query parameters carried by the M8.g
+/// `GET /api/v1/executors?features=<name>&healthy=true` view of this
+/// endpoint.
 ///
-/// Returns executors from the dynamic host registry. The registry is
-/// pre-populated with standard multi-OS hosts and can be updated at runtime
-/// (e.g., by QUIC executor enrollment or E2E test setup).
+/// Parsed loosely (every field optional) so the legacy pagination view
+/// is unaffected.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ExecutorsListQuery {
+    /// Comma-separated feature names. When non-empty, dispatch to
+    /// the M8.g feature-filtered handler in
+    /// `handlers::executor_features::list_executors_by_features` and
+    /// return the inventory shape `{ "executors": [...] }` instead
+    /// of the legacy `ExecutorsListResponse` shape.
+    #[serde(default)]
+    pub features: Option<String>,
+    /// M8.g: only Available rows when set.
+    #[serde(default)]
+    pub healthy: Option<bool>,
+    /// Legacy pagination — only honoured on the legacy code path.
+    #[serde(default)]
+    pub page: Option<u32>,
+    /// Legacy pagination — only honoured on the legacy code path.
+    #[serde(default, rename = "perPage")]
+    pub per_page: Option<u32>,
+}
+
+/// List available executors.
 ///
-/// In multi-tenant mode, this endpoint returns executors scoped to the
-/// requesting tenant. Each executor includes its bound tenant_id.
+/// Returns executors from the dynamic host registry by default. When
+/// the M8.g `features=` query parameter is supplied, dispatches to
+/// the capability inventory handler and returns the M8.g shape
+/// `{ "executors": [ids] }` instead.
 ///
-/// # Tenant Isolation
-///
-/// Executors are bound to tenants during enrollment. The `tenant_id` field
-/// is used to:
-/// 1. Filter which executors a tenant can see
-/// 2. Validate task assignments match executor tenant binding
-/// 3. Ensure fleet homogeneity (all fleet members same tenant)
+/// In multi-tenant mode, the legacy view filters by the calling
+/// tenant via the host registry. The M8.g inventory view does **not**
+/// filter by tenant (see
+/// `handlers::executor_features` module docs for the schema-level
+/// gap).
 pub async fn list_executors(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
-    Query(pagination): Query<PaginationQuery>,
+    Query(query): Query<ExecutorsListQuery>,
+) -> axum::response::Response {
+    // M8.g dispatch: when the caller passes the `features=` query
+    // parameter at all (even empty), they are asking the
+    // capability-inventory question and expect the M8.g response
+    // shape (`{ "executors": [ids] }`). With no `features=` we fall
+    // through to the legacy host-registry view that returns
+    // `{ items: Executor[] }` with pagination metadata.
+    //
+    // The "empty features" case is meaningful: callers use it to
+    // ask "which executors have anything advertised at all?", and
+    // the M8.g handler's `list_known_executors` path answers that.
+    let dispatch_to_features = query.features.is_some();
+
+    if dispatch_to_features {
+        return crate::handlers::executor_features::list_executors_by_features(
+            Extension(tenant_ctx),
+            State(state),
+            Query(crate::handlers::executor_features::ListExecutorsQuery {
+                features: query.features,
+                healthy: query.healthy,
+            }),
+        )
+        .await
+        .into_response();
+    }
+
+    let pagination = PaginationQuery {
+        page: query.page,
+        per_page: query.per_page,
+    };
+    match list_executors_legacy(tenant_ctx, state, pagination).await {
+        Ok(json) => json.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn list_executors_legacy(
+    tenant_ctx: TenantContext,
+    state: AppState,
+    pagination: PaginationQuery,
 ) -> ServerResult<Json<ExecutorsListResponse>> {
     let tenant_id = tenant_ctx.tenant_id().as_str();
     let hosts = state.host_registry.get_available_hosts();

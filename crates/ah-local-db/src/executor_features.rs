@@ -138,6 +138,21 @@ impl<'a> ExecutorFeaturesStore<'a> {
         rows.iter().map(Self::map_row).collect()
     }
 
+    /// List every executor that has at least one advertised feature row.
+    ///
+    /// Returns the executor IDs in lexicographic order. This is the
+    /// backing query for the M8.g `GET /api/v1/executors` inventory
+    /// endpoint when no `features=` filter is supplied — "show me
+    /// everyone you know about".
+    pub async fn list_known_executors(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT executor_id FROM executor_features ORDER BY executor_id ASC",
+        )
+        .fetch_all(self.pool)
+        .await?;
+        rows.iter().map(|r| Ok(r.try_get::<String, _>("executor_id")?)).collect()
+    }
+
     /// Find executors advertising a specific feature.
     ///
     /// Returns the `executor_id`s in lexicographic order. When
