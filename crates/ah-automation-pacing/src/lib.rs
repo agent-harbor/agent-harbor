@@ -23,8 +23,15 @@
 //!   land; until then this crate's Rust sampler is the load-bearing
 //!   deliverable and is exercised by the unit tests in
 //!   `tests/typing_distribution.rs`.
+//! - **M8 (Mouse motion primitive)** — `mouse::MouseMotion` and the
+//!   three [`mouse::Preset`] variants live here. Cubic-bezier path
+//!   generation with control-point jitter, overshoot-and-correct, and
+//!   strictly-monotonic timestamps. Same deferred-JS-binding shape as
+//!   M7: the Rust sampler is the load-bearing deliverable; the JS
+//!   port consumed by the Electron host lands with M2/M3.
 //! - **M9 (Idle pacing helper)** — `pacing::*` types will land in a
 //!   follow-up commit; the module is reserved here so dependent crates
 //!   can refer to the path without churning their `Cargo.toml`.
 
+pub mod mouse;
 pub mod typing;

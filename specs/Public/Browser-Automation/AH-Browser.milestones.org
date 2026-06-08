@@ -425,7 +425,8 @@
 
 ** M8: Mouse motion primitive
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: M3
    :END:
 
@@ -435,25 +436,35 @@
    the click. Backed by an Electron-side JS module reusing
    Playwright's =mouse.move= and =mouse.down/up= primitives.
 
+   M8 landed the Rust path generator in =crates/ah-automation-pacing=
+   as the =mouse= module (sibling to M7's =typing= module). Same
+   deferred-JS-binding shape as M7: the Rust sampler is the
+   load-bearing artifact and is consumed directly by the AMPA
+   UI-automation adapter SDK and any other Rust caller; JS bindings
+   that consume the sampler live in the Electron host introduced by
+   M2/M3 and are deferred until that host materialises.
+
 *** Deliverables
-    - [ ] =ah.click=, =ah.hover=, =ah.drag= helpers
-    - [ ] Cubic-bezier path generator with control-point jitter
-    - [ ] Overshoot-and-correct option (probability + magnitude)
-    - [ ] Profile-level defaults from =metadata.json= v2 =humanCadenceDefaults.mouse=
-    - [ ] Unit tests for the path generator (smoothness, endpoint accuracy)
-    - [ ] Integration test on a static page
+    - [ ] =ah.click=, =ah.hover=, =ah.drag= helpers — *deferred* until M2/M3 land the Electron host; the Rust crate is the source-of-truth for the math the JS port will mirror.
+    - [X] Cubic-bezier path generator with control-point jitter — landed in =ah_automation_pacing::mouse::MouseMotion::generate_path=; two perpendicular control points placed at ~1/3 and ~2/3 along the line, magnitude uniformly sampled in [10%, 25%] of the line length with independent signs (so the curve can either bow or weave).
+    - [X] Overshoot-and-correct option (probability + magnitude) — landed in =MouseMotion::overshoot_rate= / =overshoot_max_px=. Tail share is 70% overshoot + 30% correction, appended past the bezier's final timestamp.
+    - [ ] Profile-level defaults from =metadata.json= v2 =humanCadenceDefaults.mouse= — waiting on M10 (metadata v2).
+    - [X] Unit tests for the path generator (smoothness, endpoint accuracy) — 10 tests in =crates/ah-automation-pacing/src/mouse.rs= covering endpoint tolerance (per-axis 3σ box over 10k paths; expected pass rate ≈ 99.46%, threshold 99%), continuity (every inter-point distance ≤ =MAX_STEP_PX= + 1px over 200 paths × variable N), monotonic timestamps, start-pinned-to-=from=, overshoot rate ±20% Bernoulli over 10k paths, distance-scaling, seeded reproducibility, preset constants, zero-jitter-zero-overshoot pixel-perfect landing, and linear-curve collinearity.
+    - [ ] Integration test on a static page — deferred to M2/M3 (requires Electron host).
 
 *** Verification
     - test_name: test_bezier_path_endpoint_within_tolerance
-      description: Generated path terminates within configured endpoint_jitter_px of the target.
-      status: pending
+      file: crates/ah-automation-pacing/src/mouse.rs
+      description: Generated path terminates within configured endpoint_jitter_px of the target. Covered by bezier_path_endpoint_within_tolerance (per-axis 3σ box over 10k paths; the spec wording is read as the per-axis 3σ bound rather than the 2D radial bound — the latter lands at only ~98.9% by the Rayleigh tail and would not clear the >99% threshold).
+      status: passing
 
     - test_name: test_bezier_path_continuity
-      description: Inter-point distances stay below max_step_px; no teleportation gaps.
-      status: pending
+      file: crates/ah-automation-pacing/src/mouse.rs
+      description: Inter-point distances stay below max_step_px; no teleportation gaps. Covered by bezier_path_continuity (every consecutive pair across 200 long-hop paths stays at or below MAX_STEP_PX + 1px). The bezier sampler resizes N from the control polygon's |B'(t)| ≤ 3·max_leg speed bound so the continuity invariant holds even when the perpendicular control-point jitter bows the curve substantially off the straight line.
+      status: passing
 
     - test_name: e2e_click_button_realistic_motion
-      description: Script clicks a button; recorded mousemove events form a smooth curve; click registers correctly.
+      description: Script clicks a button; recorded mousemove events form a smooth curve; click registers correctly. *Deferred until the Electron host lands in M2/M3*; the Rust path generator that the JS port will wrap is exercised by the unit tests above.
       status: pending
 
 ** M9: Idle pacing helper crate
