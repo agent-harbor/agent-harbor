@@ -852,6 +852,286 @@ References (specs + key source files):
     - [x] Gather feedback on documentation structure from early users
     - [x] Create architecture diagrams using Mermaid or similar (ASCII art used)
 
+** M8: Capability Advertisement
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0 M1 M2 M5
+   :related_spec: [[file:Executor-Enrollment.md][Executor-Enrollment.md §6.8]]
+   :END:
+
+   Implements [[file:Executor-Enrollment.md][Executor-Enrollment.md §6.8
+   Capability Advertisement]]. Extends the executor enrollment
+   protocol with a typed feature inventory so the scheduler can place
+   sessions against capability requirements (e.g. a browser-automation
+   AMPA install requires =browser.automation@>=1.0=; an iMessage
+   adapter requires =messaging.imessage@>=1.0= on a macOS executor).
+
+   Each sub-milestone ships an end-to-end testable slice with at
+   least one integration test that exercises the public REST or
+   QUIC-control-plane surface. The canonical feature catalog lives in
+   =ah-domain-types::executor_features::CANONICAL=; per-host YAML
+   overrides live at =/etc/agent-harbor/executor-features.yaml= (or
+   the Windows ProgramData equivalent); the host-side resource graph
+   is extended with an =executor_features= table.
+
+   Tests run via =scripts/run-test-suite.sh cargo nextest run=. The
+   sqlite per-test-file pattern is the convention (NOT =:memory:=).
+
+** M8.a: FeatureDescriptor types + canonical catalog
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+   Stand up the typed data model + canonical feature-name catalog in
+   =ah-domain-types=. Pure type additions; no protocol changes yet.
+
+*** Deliverables
+    - [ ] =crates/ah-domain-types/src/executor_features.rs= new module
+      with =FeatureDescriptor=, =FeatureName= (newtype around a
+      validated namespaced string), =FeatureScope= enum (=SystemWide=,
+      =PerSessionAccount { max_concurrent: u16 }=, =Singleton=),
+      =FeatureHealth= enum (=Available=, =Degraded { reason }=,
+      =Unavailable { reason }=), =FeatureSetHash= (FxHash u64).
+    - [ ] Canonical feature constants per the spec catalog:
+      =browser.automation=, =desktop.automation=, =desktop.rustdesk=,
+      =desktop.vnc=, =vm.kvm=, =vm.apple_virtualization=, =vm.hyperv=,
+      =vm.wsl2=, =container.docker=, =container.podman=,
+      =container.gvisor=, =gpu.cuda=, =gpu.rocm=, =gpu.metal=,
+      =messaging.imessage=, =messaging.signal_desktop=,
+      =messaging.kakaotalk_desktop=, =messaging.wechat_desktop=,
+      =network.egress_public=, =network.port_forward=, =crypto.tpm2=,
+      =crypto.secure_enclave=, =os.*= (per the spec catalog table).
+    - [ ] =RequiredFeature= type with =VersionReq= (semver) +
+      =AttributeConstraint= enum (=Equals=, =OneOf=, =Contains=) +
+      optional =scope_required: Option<FeatureScope>=.
+    - [ ] Canonical feature-set hashing: =hash(features) -> FeatureSetHash=
+      that canonicalizes the input (features sorted by name,
+      attributes sorted by key, scope serialized deterministically).
+    - [ ] Unit tests: serde JSON + postcard round-trip for every type;
+      hash determinism (same set in different input order → same hash);
+      FeatureName validation (rejects empty, validates =group.name=
+      shape); VersionReq matching against FeatureDescriptor.version.
+
+*** Verification
+    - test_name: feature_descriptor_serde_json_round_trip
+      description: Serialize/deserialize FeatureDescriptor (every variant of scope and health) via JSON and assert byte-identity.
+      status: pending
+
+    - test_name: feature_descriptor_serde_postcard_round_trip
+      description: Same as above for postcard (binary).
+      status: pending
+
+    - test_name: feature_set_hash_deterministic
+      description: Build the same feature set in two different orders; hash is identical. Build with attribute keys in two orders; hash is identical.
+      status: pending
+
+    - test_name: feature_name_validation
+      description: empty / whitespace / no-group names reject; =browser.automation= accepts.
+      status: pending
+
+    - test_name: required_feature_matches
+      description: RequiredFeature with attribute Contains constraint matches when the descriptor's attribute array contains the value; rejects when absent.
+      status: pending
+
+** M8.b: Executor-side feature probe library
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8.a
+   :END:
+
+   Per-host probes that detect installed features at executor boot
+   and on demand. Probes are best-effort; missing features → not
+   advertised; degraded features → =FeatureHealth::Degraded= with a
+   reason.
+
+*** Deliverables
+    - [ ] =crates/ah-executor-features/= new crate with probe runtime
+      + per-feature probe modules.
+    - [ ] Probe modules: browser engines (chromium/firefox on PATH +
+      =ah browser doctor= status); desktop (Appium reachable +
+      AT-SPI/UIAutomation/NSAccessibility per OS); RustDesk; VM (=/dev/kvm=
+      / =system_profiler= / Hyper-V detection); containers (docker/
+      podman socket reachable); GPU (=nvidia-smi= / =rocm-smi= /
+      Metal availability); messaging (Messages.app + accessibility
+      permission on macOS; Signal Desktop installation); network
+      egress (HTTP HEAD to known public endpoint as a sanity probe).
+    - [ ] Probe runner: parallel execution with bounded per-probe
+      timeout; returns =Vec<FeatureDescriptor>= + =FeatureSetHash=.
+    - [ ] Platform gating: skip probes that don't apply to the host
+      OS (no =vm.kvm= on macOS, etc.).
+    - [ ] Attribute extraction: each probe fills the attribute bag
+      per the canonical schema.
+
+*** Verification
+    - test_name: probe_runner_parallel_execution
+      description: Inject N probe stubs with controlled delays; runner returns within max(individual delays) + small overhead.
+      status: pending
+
+    - test_name: probe_runner_bounded_timeout
+      description: Inject a probe that never returns; runner times it out; feature omitted; other probes succeed.
+      status: pending
+
+    - test_name: probe_chromium_detected_on_ci
+      description: Per-OS test runs the browser-engines probe on CI runners with chromium; result includes browser.automation with engines containing chromium.
+      status: pending
+
+    - test_name: probe_kvm_skipped_on_macos
+      description: vm.kvm probe gated to Linux; macOS test produces no vm.kvm entry and no error.
+      status: pending
+
+** M8.c: Executor-side YAML manifest reader + merge
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8.b
+   :END:
+
+   Reads =/etc/agent-harbor/executor-features.yaml= (or Windows
+   ProgramData equivalent) and merges with probe-discovered features
+   per the spec rules: probes → manifest overrides → manifest adds.
+
+*** Deliverables
+    - [ ] YAML parser via =serde_yaml=.
+    - [ ] =FeatureManifest= struct: =features=, =overrides=.
+    - [ ] Merge: probe results first, manifest overrides patch
+      matching entries, manifest features append (no duplicate names).
+    - [ ] Hot-reload on SIGHUP (Unix) / file-watch (Windows): re-read
+      + re-probe + recompute hash.
+    - [ ] Cross-platform paths + env-var override.
+
+*** Verification
+    - test_name: manifest_merge_overrides_apply
+      description: Probe detects browser.automation Available; manifest override sets Unavailable; merged result Unavailable; probe-only attributes retained.
+      status: pending
+
+    - test_name: manifest_merge_appends_non_canonical
+      description: Probe returns canonical features; manifest adds example.internal_doc_signer; merged result contains both sets.
+      status: pending
+
+    - test_name: manifest_hot_reload_on_sighup
+      description: Spawn probe-runner; SIGHUP it; manifest file changed; next snapshot reflects change; FeatureSetHash differs.
+      status: pending
+
+** M8.d: Hello extension transmits features + DB persistence
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8.c
+   :END:
+
+   Wire the feature inventory into the executor↔server enrollment
+   handshake. Extend =Hello= with =features= + =feature_set_hash=.
+   Server persists in =executor_features= SQL table.
+
+*** Deliverables
+    - [ ] Schema migration: =executor_features= table per the spec.
+    - [ ] =Hello= message extension (ah-remote-exec protocol).
+    - [ ] Executor-side: probe + manifest merge → populate features.
+    - [ ] Server-side: persist on receive; full replace per executor.
+    - [ ] Integration test with simulated executor.
+
+*** Verification
+    - test_name: hello_features_persisted
+      description: Simulated executor sends Hello with 3 known features; server persists; SQL query returns the same 3 (round-trip with attributes intact).
+      status: pending
+
+    - test_name: hello_features_replace_prior
+      description: Executor connects with A,B; disconnects; reconnects with B,C; old A removed, B updated, C added.
+      status: pending
+
+** M8.e: Feature health diff on heartbeat + FeaturesReannounce RPC
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8.d
+   :END:
+
+   Heartbeat carries =feature_set_hash= so the server detects drift
+   cheaply. Hash mismatch → =FeaturesReannounce= RPC; executor
+   replies with full fresh list. Heartbeats also carry
+   =feature_health_diff= for in-place per-feature health updates
+   without full re-announce.
+
+*** Deliverables
+    - [ ] =Heartbeat= extension: =feature_set_hash= +
+      =feature_health_diff: Option<FeatureHealthDiff>=.
+    - [ ] =FeatureHealthDiff= type per spec.
+    - [ ] =FeaturesReannounce= server→executor RPC.
+    - [ ] Server-side hash-mismatch handling + diff application.
+    - [ ] Idempotency on duplicate diff application.
+
+*** Verification
+    - test_name: heartbeat_hash_mismatch_triggers_reannounce
+      description: Executor reports divergent hash; server issues FeaturesReannounce; reply replaces inventory; subsequent heartbeats match.
+      status: pending
+
+    - test_name: feature_health_diff_in_place
+      description: Heartbeat diff updates only the named feature's health; server hash recomputed; no FeaturesReannounce.
+      status: pending
+
+    - test_name: feature_health_diff_idempotent
+      description: Same diff applied twice → no row changes after first apply.
+      status: pending
+
+** M8.f: Placement matcher consumes required_features
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8.d
+   :END:
+
+   Scheduler placement uses =SessionSpec.required_features= to filter
+   eligible executors. Returns structured =NoMatchingExecutor= error
+   with =unmet: Vec<UnmetFeatureReason>= when no executor satisfies.
+
+*** Deliverables
+    - [ ] =SessionSpec= extension: =required_features=.
+    - [ ] Placement matcher in ah-rest-server scheduler.
+    - [ ] =NoMatchingExecutor= error + REST surfacing.
+    - [ ] Integration test with simulated executors.
+
+*** Verification
+    - test_name: placement_picks_matching_executor
+      description: A advertises browser.automation@1.0, B does not; LaunchSession requiring it places on A.
+      status: pending
+
+    - test_name: placement_no_matching_executor
+      description: No executor advertises messaging.imessage; LaunchSession returns NoMatchingExecutor with structured unmet reason.
+      status: pending
+
+    - test_name: placement_per_session_account_capacity
+      description: Executor A advertises messaging.imessage scope=PerSessionAccount{max_concurrent:1}; one session already using it; new LaunchSession placed on B or fails over.
+      status: pending
+
+** M8.g: REST inventory endpoints + manager-agent tools
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8.f
+   :END:
+
+   Expose the executor feature inventory through REST. Manager-agent
+   tools (=executor_inventory=, =executor_feature_lookup=,
+   =executor_placement_dryrun=) for delegated-agent authoring.
+
+*** Deliverables
+    - [ ] =GET /api/v1/executors?features=&healthy==
+    - [ ] =GET /api/v1/executors/{id}= (features embedded)
+    - [ ] =GET /api/v1/executors/{id}/features=
+    - [ ] =GET /api/v1/executor-features/catalog= (canonical names + schemas)
+    - [ ] =GET /api/v1/executor-features/by-name/{name}=
+    - [ ] =POST /api/v1/executors/{id}/features/reannounce= (admin trigger)
+    - [ ] Manager-agent tool surface (read-only, tenant-scoped).
+
+*** Verification
+    - test_name: executors_list_by_feature
+      description: GET ?features=browser.automation returns advertisers only.
+      status: pending
+
+    - test_name: placement_dryrun_matches_placement
+      description: executor_placement_dryrun returns the same set as the placement matcher.
+      status: pending
+
+    - test_name: catalog_endpoint_returns_canonical
+      description: GET /catalog returns canonical names + schemas from ah-domain-types::executor_features::CANONICAL.
+      status: pending
+
 * References
 
   - [[file:Executor-Enrollment.md][Executor-Enrollment.md]] - Main specification
