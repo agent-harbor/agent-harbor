@@ -469,7 +469,8 @@
 
 ** M9: Idle pacing helper crate
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: M3
    :END:
 
@@ -479,25 +480,38 @@
    beyond browser automation (e.g. =ah desktop=, AMPA UI-automation
    adapters, scheduled-posting workflows).
 
+   M9 landed the Rust scheduler in =crates/ah-automation-pacing::pacing=
+   (the crate was named after this milestone in M7). Timezone math
+   uses =chrono-tz=; the cool-down sampler draws from an exponential
+   distribution so the inter-send pattern matches a Poisson-process
+   rhythm. The JS binding =ah.pacing.wait_for_natural_send_window=
+   that consumes the scheduler lives in the Electron host introduced
+   by M2/M3 and is deferred until that host materialises; the AMPA
+   UI-automation adapter SDK consumes the Rust crate directly per the
+   Phase E plan.
+
 *** Deliverables
-    - [ ] =crates/ah-automation-pacing= with =ActiveWindow=, =Density=, =SendWindowScheduler= types
-    - [ ] =wait_for_natural_send_window(active_window, recent_outbound_ts, min_gap_secs)= API
-    - [ ] JS binding =ah.pacing.wait_for_natural_send_window(opts)=
-    - [ ] Timezone-aware active-hours evaluation
-    - [ ] Unit tests for the scheduler (window correctness, density distribution)
+    - [X] =crates/ah-automation-pacing= with =ActiveWindow=, =Density=, =SendWindowScheduler= types — landed in =ah_automation_pacing::pacing=.
+    - [X] =wait_for_natural_send_window(active_window, recent_outbound_ts, min_gap_secs)= API — landed as =pacing::wait_for_natural_send_window= taking a =&SendWindowScheduler= (which owns the active window + density + min-gap + recent-outbound history) and an =&mut (impl Rng + Send)=.
+    - [ ] JS binding =ah.pacing.wait_for_natural_send_window(opts)= — *deferred* until M2/M3 land the Electron host; the Rust crate is the source-of-truth for the math the JS port will mirror.
+    - [X] Timezone-aware active-hours evaluation — =ActiveWindow::is_within=, =secs_until_in_window=, =next_in_window= project =now= through a =chrono_tz::Tz=; wrap-around windows (e.g. 22:00..06:00) handled by the same code path.
+    - [X] Unit tests for the scheduler (window correctness, density distribution) — 12 tests in =crates/ah-automation-pacing/src/pacing.rs= covering timezone projection, wrap-around, low-density spread (>= 50% of window), high-density concentration (< 30% of window), 1000-step =min_gap_secs= enforcement, next-window advance when outside, immediate-return async path under =tokio::time= pause, recent-outbound effect on cool-down, sort-invariant maintenance, sends-per-window constants, and the two =secs_until_in_window= branches.
 
 *** Verification
     - test_name: test_active_window_respects_timezone
-      description: Schedule with timezone=Europe/Berlin returns "wait" outside 08-22 Berlin local time and "go" inside.
-      status: pending
+      file: crates/ah-automation-pacing/src/pacing.rs
+      description: Schedule with timezone=Europe/Berlin returns "wait" outside 08-22 Berlin local time and "go" inside. Covered by active_window_respects_timezone (2026-06-09 03:00 UTC == 05:00 Berlin is_within == false; 2026-06-09 10:00 UTC == 12:00 Berlin is_within == true) and active_window_wraparound_handles_midnight_correctly (22:00..06:00 UTC window: 23:00 in, 10:00 out, 05:00 in).
+      status: passing
 
     - test_name: test_density_low_spreads_sends
-      description: 10 send slots with density=low spread across at least 50% of the active window; density=high concentrates them more tightly.
-      status: pending
+      file: crates/ah-automation-pacing/src/pacing.rs
+      description: 10 send slots with density=low spread across at least 50% of the active window; density=high concentrates them more tightly. Covered by density_low_spreads_sends (locked MIN_SPREAD_FRACTION = 0.50, seeded StdRng) and density_high_concentrates_sends (locked MAX_SPREAD_FRACTION = 0.30, seeded StdRng).
+      status: passing
 
     - test_name: test_min_gap_secs_enforced
-      description: Two consecutive sends never come closer than min_gap_secs across 1000 simulations.
-      status: pending
+      file: crates/ah-automation-pacing/src/pacing.rs
+      description: Two consecutive sends never come closer than min_gap_secs across 1000 simulations. Covered by min_gap_secs_enforced (1000 consecutive sends, MIN_GAP_SECS = 60, seeded StdRng, asserts every adjacent gap is >= 60s). The cool-down sampler rejection-resamples below the floor with a bounded 64-try budget; on exhaustion (only possible with a pathological window/density combo) the floor itself is returned so the invariant still holds.
+      status: passing
 
 ** M10: Profile metadata v2 + migration
    :PROPERTIES:

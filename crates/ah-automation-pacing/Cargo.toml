@@ -11,8 +11,12 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
 rand = { version = "0.8", features = ["std"] }
 rand_distr = "0.4"
+tokio = { workspace = true }
 
 [dev-dependencies]
 rand = { version = "0.8", features = ["std", "std_rng"] }
+tokio = { workspace = true, features = ["test-util"] }

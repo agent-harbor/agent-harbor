@@ -29,9 +29,15 @@
 //!   strictly-monotonic timestamps. Same deferred-JS-binding shape as
 //!   M7: the Rust sampler is the load-bearing deliverable; the JS
 //!   port consumed by the Electron host lands with M2/M3.
-//! - **M9 (Idle pacing helper)** — `pacing::*` types will land in a
-//!   follow-up commit; the module is reserved here so dependent crates
-//!   can refer to the path without churning their `Cargo.toml`.
+//! - **M9 (Idle pacing helper)** — `pacing::ActiveWindow`,
+//!   `pacing::Density`, `pacing::SendWindowScheduler`, and the
+//!   `pacing::wait_for_natural_send_window` async helper live here.
+//!   Timezone-aware via `chrono-tz`; cool-down sampling is exponential
+//!   so the inter-send pattern matches a Poisson-process-like rhythm.
+//!   Same deferred-JS-binding shape as M7/M8: the Rust API is the
+//!   load-bearing deliverable; the JS port consumed by the Electron
+//!   host (`ah.pacing.wait_for_natural_send_window`) lands with M2/M3.
 
 pub mod mouse;
+pub mod pacing;
 pub mod typing;
