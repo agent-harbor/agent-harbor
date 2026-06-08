@@ -14,15 +14,20 @@
 //! glue that converts `TenantContext` → `TenantId`.
 
 use crate::model::{
-    NewNotificationRoute, NotificationRoute, NotificationRoutePatch, OwnerScope, RouteId,
+    Delivery, NewNotification, NewNotificationRoute, Notification, NotificationId,
+    NotificationKind, NotificationKindMatcher, NotificationRecipient, NotificationRoute,
+    NotificationRoutePatch, NotificationState, OwnerScope, RouteId,
 };
-use crate::store::{ListRoutesFilter, NotificationStore, StoreError};
+use crate::router::{BasicNotificationRouter, NotificationRouter, RouterError};
+use crate::sink::SinkRegistry;
+use crate::store::{ListNotificationsFilters, ListRoutesFilter, NotificationStore, StoreError};
 use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -125,6 +130,13 @@ impl From<StoreError> for HandlerError {
                 Self::BadRequest(format!("unknown owner_scope: {s}"))
             }
             StoreError::Blob(msg) => Self::Internal(format!("blob (de)serialization: {msg}")),
+            StoreError::NotificationNotFound(id) => {
+                Self::NotFound(format!("notification {id} not found"))
+            }
+            StoreError::DeliveryNotFound(id) => Self::NotFound(format!("delivery {id} not found")),
+            StoreError::UnknownEnum { column, value } => {
+                Self::Internal(format!("unknown enum value in {column}: {value}"))
+            }
             StoreError::Db(e) => Self::Internal(format!("database: {e}")),
         }
     }
@@ -285,4 +297,236 @@ async fn delete_route(
 
 fn parse_route_id(s: &str) -> Result<RouteId, HandlerError> {
     Uuid::parse_str(s).map_err(|_| HandlerError::BadRequest(format!("invalid route id: {s}")))
+}
+
+fn parse_notification_id(s: &str) -> Result<NotificationId, HandlerError> {
+    Uuid::parse_str(s)
+        .map_err(|_| HandlerError::BadRequest(format!("invalid notification id: {s}")))
+}
+
+// ============================================================================
+// A.2 — /api/v1/notifications surface
+// ============================================================================
+
+impl From<RouterError> for HandlerError {
+    fn from(err: RouterError) -> Self {
+        match err {
+            RouterError::Store(s) => HandlerError::from(s),
+            RouterError::AllSinksFailed(msg) => HandlerError::Internal(msg),
+            RouterError::NoSinkSelected(id) => {
+                HandlerError::Internal(format!("no sink selected for notification {id}"))
+            }
+            RouterError::NotYetImplemented(reason) => {
+                HandlerError::BadRequest(format!("not yet implemented: {reason}"))
+            }
+        }
+    }
+}
+
+/// Application state for the `/api/v1/notifications*` endpoints.
+///
+/// Bundles the store and the sink registry so handlers can build a
+/// `BasicNotificationRouter` per request without threading dependencies
+/// through the function signatures.  Cheap to clone — both fields are
+/// `Arc`-shared.
+#[derive(Clone)]
+pub struct NotificationApiState {
+    pub store: Arc<NotificationStore>,
+    pub registry: SinkRegistry,
+}
+
+impl NotificationApiState {
+    pub fn new(store: Arc<NotificationStore>, registry: SinkRegistry) -> Self {
+        Self { store, registry }
+    }
+}
+
+/// Build the axum router for `/api/v1/notifications*`.  Mount with the
+/// same prefix the route-config router uses.
+pub fn notifications_router(state: NotificationApiState) -> Router {
+    Router::new()
+        .route("/notifications", post(create_notification))
+        .route("/notifications", get(list_notifications))
+        .route("/notifications/:id", get(get_notification))
+        .route(
+            "/notifications/:id/deliveries",
+            get(get_notification_deliveries),
+        )
+        .route(
+            "/notifications/:id/acknowledge",
+            post(acknowledge_notification),
+        )
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Response envelope shapes
+// ---------------------------------------------------------------------------
+
+/// Single-notification GET envelope: notification + embedded deliveries.
+#[derive(Debug, Serialize)]
+struct NotificationWithDeliveries {
+    #[serde(flatten)]
+    notification: Notification,
+    deliveries: Vec<Delivery>,
+}
+
+/// Query parameters for `GET /api/v1/notifications`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListNotificationsQuery {
+    /// RFC3339 timestamp (inclusive lower bound on `created_at`).
+    pub since: Option<DateTime<Utc>>,
+    /// RFC3339 timestamp (exclusive upper bound on `created_at`).
+    pub until: Option<DateTime<Utc>>,
+    /// One of: `pending|routing|delivering|awaiting_response|completed|failed|expired`.
+    pub state: Option<String>,
+    /// One of the NotificationKind variant names (PascalCase, matches
+    /// the JSON wire format) — single-kind filter.  For multi-kind
+    /// filtering use the API at the Rust layer.
+    pub kind: Option<String>,
+    /// Override the default page size ([`crate::DEFAULT_LIST_LIMIT`]).
+    pub limit: Option<u32>,
+    /// Recipient user id override.  Defaults to the calling user.  In
+    /// A.2's single-user mode we accept the explicit query parameter so
+    /// integration tests can list a different user's inbox without an
+    /// auth handshake.
+    pub recipient_user: Option<String>,
+}
+
+/// Optional body for `POST /api/v1/notifications/{id}/acknowledge`.
+#[derive(Debug, Default, Deserialize)]
+pub struct AcknowledgeBody {
+    /// Hint identifying which delivery to acknowledge when a
+    /// notification was fanned out across multiple sinks.  When
+    /// omitted, the store picks the first non-terminal `Delivered`
+    /// row.
+    pub sink_id_hint: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+async fn create_notification(
+    Extension(tenant): Extension<TenantId>,
+    State(state): State<NotificationApiState>,
+    Json(body): Json<NewNotification>,
+) -> Result<(StatusCode, Json<Notification>), HandlerError> {
+    let router = BasicNotificationRouter::new(
+        state.store.clone(),
+        state.registry.clone(),
+        tenant.0.clone(),
+    );
+    let notif = router.publish(body).await?;
+    Ok((StatusCode::CREATED, Json(notif)))
+}
+
+async fn list_notifications(
+    Extension(tenant): Extension<TenantId>,
+    caller: Option<Extension<CallingUser>>,
+    State(state): State<NotificationApiState>,
+    Query(q): Query<ListNotificationsQuery>,
+) -> Result<Json<Vec<Notification>>, HandlerError> {
+    let caller = caller.map(|Extension(c)| c).unwrap_or_default();
+
+    // Resolve recipient: prefer explicit ?recipient_user= query param;
+    // else fall back to the calling user; else fail with 400 (we don't
+    // surface a tenant-wide inbox at A.2's scope — would leak rows).
+    let recipient_id =
+        q.recipient_user.clone().or_else(|| caller.user_id.clone()).ok_or_else(|| {
+            HandlerError::BadRequest(
+                "no recipient: supply ?recipient_user=<id> or authenticate as a user".to_string(),
+            )
+        })?;
+    let recipient = NotificationRecipient::User(recipient_id);
+
+    let state_filter = match q.state.as_deref() {
+        None => None,
+        Some(s) => Some(
+            NotificationState::from_str_db(s)
+                .ok_or_else(|| HandlerError::BadRequest(format!("unknown state: {s}")))?,
+        ),
+    };
+    let kind_filter = match q.kind.as_deref() {
+        None => None,
+        Some(s) => {
+            let k = parse_kind(s)?;
+            Some(NotificationKindMatcher::AnyOf(vec![k]))
+        }
+    };
+
+    let filters = ListNotificationsFilters {
+        since: q.since,
+        until: q.until,
+        state: state_filter,
+        kind: kind_filter,
+        limit: q.limit,
+    };
+    let rows = state.store.list_notifications(&tenant.0, &recipient, &filters).await?;
+    Ok(Json(rows))
+}
+
+async fn get_notification(
+    Extension(tenant): Extension<TenantId>,
+    State(state): State<NotificationApiState>,
+    Path(id_str): Path<String>,
+) -> Result<Json<NotificationWithDeliveries>, HandlerError> {
+    let id = parse_notification_id(&id_str)?;
+    let notif = state
+        .store
+        .get_notification(&tenant.0, id)
+        .await?
+        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    let deliveries = state.store.list_deliveries(id).await?;
+    Ok(Json(NotificationWithDeliveries {
+        notification: notif,
+        deliveries,
+    }))
+}
+
+async fn get_notification_deliveries(
+    Extension(tenant): Extension<TenantId>,
+    State(state): State<NotificationApiState>,
+    Path(id_str): Path<String>,
+) -> Result<Json<Vec<Delivery>>, HandlerError> {
+    let id = parse_notification_id(&id_str)?;
+    // Existence check (also enforces tenant scoping).
+    state
+        .store
+        .get_notification(&tenant.0, id)
+        .await?
+        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    let deliveries = state.store.list_deliveries(id).await?;
+    Ok(Json(deliveries))
+}
+
+async fn acknowledge_notification(
+    Extension(tenant): Extension<TenantId>,
+    caller: Option<Extension<CallingUser>>,
+    State(state): State<NotificationApiState>,
+    Path(id_str): Path<String>,
+    body: Option<Json<AcknowledgeBody>>,
+) -> Result<StatusCode, HandlerError> {
+    let id = parse_notification_id(&id_str)?;
+    let caller = caller.map(|Extension(c)| c).unwrap_or_default();
+    // Existence check first so we don't ack a missing row silently.
+    state
+        .store
+        .get_notification(&tenant.0, id)
+        .await?
+        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    let hint = body.and_then(|Json(b)| b.sink_id_hint);
+    state
+        .store
+        .acknowledge_notification(&tenant.0, id, caller.user_id.as_deref(), hint.as_deref())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Parse a NotificationKind from the PascalCase wire form (matches the
+/// derive(Serialize) output).  Lives in handlers because the store
+/// layer doesn't deal in user-supplied strings.
+fn parse_kind(s: &str) -> Result<NotificationKind, HandlerError> {
+    serde_json::from_value::<NotificationKind>(serde_json::Value::String(s.to_string()))
+        .map_err(|_| HandlerError::BadRequest(format!("unknown notification kind: {s}")))
 }

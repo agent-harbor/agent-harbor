@@ -21,22 +21,32 @@ use crate::config::ServerConfig;
 use crate::middleware::tenant::{TenantMiddlewareConfig, create_tenant_layer, tenant_middleware};
 use crate::state::AppState;
 use ah_local_db::TenantContext;
-use ah_notification_routing::{CallingUser, NotificationRoutesState, TenantId, routes_router};
+use ah_notification_routing::{
+    CallingUser, NotificationApiState, NotificationRoutesState, TenantId, notifications_router,
+    routes_router,
+};
 use axum::{
     Router, body::Body, extract::Request, http::StatusCode, middleware::Next,
     response::IntoResponse,
 };
 
-/// Build the inner notification-routes router (fully-stated,
-/// `Router<()>`) with no path prefix.  Returns `None` when the
-/// notification store wasn't initialized (e.g. Postgres deployment).
+/// Build the inner notification router (fully-stated, `Router<()>`)
+/// with no path prefix.  Merges both:
+///   * The CRUD `/notification-routes*` surface (A.1).
+///   * The publish/list/acknowledge `/notifications*` surface (A.2).
+///
+/// Returns `None` when the notification store wasn't initialized (e.g.
+/// Postgres deployment).
 ///
 /// `server.rs` calls [`build_nested_router`] instead, which wraps this
 /// with the `/api/v1` prefix.
 pub fn build_inner_router(state: &AppState) -> Option<Router> {
     let store = state.notification_routes.clone()?;
-    let nr_state = NotificationRoutesState::new(store);
-    Some(routes_router(nr_state).layer(axum::middleware::from_fn(inject_tenant_id)))
+    let nr_state = NotificationRoutesState::new(store.clone());
+    let api_state = NotificationApiState::new(store, state.notification_sinks.clone());
+    let routes = routes_router(nr_state);
+    let inbox = notifications_router(api_state);
+    Some(routes.merge(inbox).layer(axum::middleware::from_fn(inject_tenant_id)))
 }
 
 /// Build the notification-routes router pre-nested under `/api/v1`,
@@ -82,12 +92,13 @@ pub fn build_nested_router(state: &AppState, config: &ServerConfig) -> Option<Ro
 /// [`TenantId`] so the notification-routing handlers can extract it
 /// without taking a build-time dep on `ah-local-db`.
 ///
-/// Also injects an empty [`CallingUser`] — A.1 doesn't need a user id
-/// for the basic per-tenant authorization model, and the
-/// `Option<Extension<CallingUser>>` extractor on the handler side
-/// tolerates its absence.  When the rest-server gains an explicit user
-/// identity extension, this middleware should be extended to forward
-/// it.
+/// Also injects a best-effort [`CallingUser`].  In single-user mode the
+/// rest-server doesn't yet carry an explicit user-id extension separate
+/// from the tenant context, so A.2's inbox endpoints accept an
+/// explicit `?recipient_user=` query parameter as the recipient id.
+/// When the rest-server gains an explicit user-id extension this
+/// middleware should be extended to forward it via
+/// [`CallingUser::user_id`].
 async fn inject_tenant_id(mut req: Request<Body>, next: Next) -> axum::response::Response {
     let Some(ctx) = req.extensions().get::<TenantContext>().cloned() else {
         // No tenant context means the request bypassed our middleware

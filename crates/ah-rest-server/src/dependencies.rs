@@ -210,6 +210,18 @@ impl DefaultServerDependencies {
                 }
             };
 
+        // Notification-Routing A.2: build the sink registry.  When the
+        // store is wired, register the WebUI inbox sink (the only sink
+        // that ships at A.2).  When the store is None, leave the
+        // registry empty — tests may still inject mock sinks via
+        // `AppState::notification_sinks.register(...)` after `into_state`.
+        let notification_sinks = ah_notification_routing::SinkRegistry::new();
+        if let Some(store) = &notification_routes {
+            let sink =
+                std::sync::Arc::new(ah_notification_routing::WebUiInboxSink::new(store.clone()));
+            notification_sinks.register(sink as std::sync::Arc<dyn ah_notification_routing::Sink>);
+        }
+
         // Create AHR event writer registry if recordings directory is configured
         let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
             Arc::new(AhrEventWriterRegistry::new(
@@ -498,6 +510,9 @@ impl DefaultServerDependencies {
             matrix_sync_worker: None,
             // Notification-Routing A.1 — see top of `build` for the wiring.
             notification_routes,
+            // Notification-Routing A.2 — registry built above; populated
+            // with the WebUI inbox sink when the store is wired.
+            notification_sinks,
         };
 
         Ok(Self {

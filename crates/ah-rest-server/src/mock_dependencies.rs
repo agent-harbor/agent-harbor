@@ -391,6 +391,11 @@ impl MockServerDependencies {
             // surface use `DefaultServerDependencies` against a
             // per-test sqlite file.
             notification_routes: None,
+            // Notification-Routing A.2: mock deps run without sinks;
+            // tests that exercise inbox publish/list/ack flows should
+            // use `DefaultServerDependencies` against a per-test sqlite
+            // file (which builds the registry with the WebUiInboxSink).
+            notification_sinks: ah_notification_routing::SinkRegistry::new(),
         };
 
         Ok(Self {
@@ -1714,6 +1719,11 @@ impl RealAgentDependencies {
             // surface use `DefaultServerDependencies` against a
             // per-test sqlite file.
             notification_routes: None,
+            // Notification-Routing A.2: mock deps run without sinks;
+            // tests that exercise inbox publish/list/ack flows should
+            // use `DefaultServerDependencies` against a per-test sqlite
+            // file (which builds the registry with the WebUiInboxSink).
+            notification_sinks: ah_notification_routing::SinkRegistry::new(),
         };
 
         Ok(Self {

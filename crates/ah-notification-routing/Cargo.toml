@@ -3,7 +3,7 @@
 
 [package]
 name = "ah-notification-routing"
-description = "Notification Routing subsystem for Agent Harbor: persistent inbox, typed response state machine, pluggable Sink trait, and DB-backed routing configuration (Milestone A.1: schema + CRUD REST for notification_routes)"
+description = "Notification Routing subsystem for Agent Harbor: persistent inbox, typed response state machine, pluggable Sink trait, and DB-backed routing configuration (Milestone A.2: WebUI inbox sink + publish / list / acknowledge REST)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -55,6 +55,9 @@ thiserror = { workspace = true }
 
 # Structured logging.
 tracing = { workspace = true }
+
+# Async trait for the `Sink` trait and `NotificationRouter` trait.
+async-trait = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

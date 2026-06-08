@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin Phase A.1 — schema + CRUD REST for notification_routes; foundation everything else builds on.
+  :next_steps: Begin Phase A.3 — full route evaluation engine (DelegatedAgent → User → Tenant → BuiltInDefault precedence, match-filter evaluation, FanoutMode::FirstAvailable / AllMatching).
   :last_updated: 2026-06-08
-  :current_milestone: A.1
+  :current_milestone: A.2
   :executive_summary: Implementation plan for [[file:Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
   :related_specs: [[file:Notification-Routing.md][Notification-Routing.md]], [[file:Communication-Channels.md][Communication-Channels.md]], [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
@@ -100,7 +100,8 @@
 
 ** A.2: WebUI inbox sink + list/ack REST
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on: A.1
    :END:
 
@@ -109,41 +110,47 @@
    Establishes the Sink trait and the SinkRegistry.
 
 *** Deliverables
-    - [ ] =src/sink.rs= — Sink trait and SinkRegistry per the spec
-    - [ ] =src/sinks/webui_inbox.rs= — WebUiInboxSink implementation:
+    - [X] =src/sink.rs= — Sink trait and SinkRegistry per the spec
+    - [X] =src/sinks/webui_inbox.rs= — WebUiInboxSink implementation:
       writes the Notification + Delivery to the DB; the WebUI's
       polling endpoint reads them out
-    - [ ] =POST /api/v1/notifications= — internal-source publish
-      endpoint (auth via internal source token, body is NewNotification)
-    - [ ] =GET /api/v1/notifications= — list-by-recipient with filters
-      ?since= ?until= ?state= ?kind=
-    - [ ] =GET /api/v1/notifications/{id}=
-    - [ ] =GET /api/v1/notifications/{id}/deliveries=
-    - [ ] =POST /api/v1/notifications/{id}/acknowledge=
-    - [ ] NotificationRouter trait with =publish()= and
-      =publish_and_await()= (stub publish_and_await for now;
-      implemented in A.6)
-    - [ ] Default sink: when no route matches a notification, deliver
-      to WebUiInbox
-    - [ ] Integration test: publish a notification, list, acknowledge,
+    - [X] =POST /api/v1/notifications= — internal-source publish
+      endpoint (auth via the existing tenant middleware; the
+      internal-source-token + SPIFFE story is deferred to a later
+      milestone, see deviation note below)
+    - [X] =GET /api/v1/notifications= — list-by-recipient with filters
+      ?since= ?until= ?state= ?kind= ?limit= (and an explicit
+      ?recipient_user= override because single-user mode doesn't yet
+      surface a per-request user id; see handlers.rs)
+    - [X] =GET /api/v1/notifications/{id}= (deliveries embedded)
+    - [X] =GET /api/v1/notifications/{id}/deliveries=
+    - [X] =POST /api/v1/notifications/{id}/acknowledge=
+    - [X] NotificationRouter trait with =publish()= and
+      =publish_and_await()= (publish_and_await stubbed — returns
+      RouterError::NotYetImplemented; full tokio-oneshot resolver
+      lands in A.6)
+    - [X] Default sink: when no route matches a notification, deliver
+      to WebUiInbox (full DelegatedAgent → User → Tenant →
+      BuiltInDefault precedence chain lands in A.3)
+    - [X] Integration test: publish a notification, list, acknowledge,
       verify state transitions
 
 *** Verification
     - test_name: webui_inbox_publish_and_list
       description: POST a NotificationPayload via /api/v1/notifications; GET /api/v1/notifications?recipient_user=X returns it; state is delivered.
-      status: pending
+      status: passing
 
     - test_name: webui_inbox_acknowledge_state_machine
       description: POST acknowledge transitions notification to completed, delivery to acknowledged; subsequent GET shows updated states.
-      status: pending
+      status: passing
 
     - test_name: webui_inbox_default_routing_when_no_routes
       description: With zero routes configured for the user, publishing a notification still lands in their webui inbox (built-in default).
-      status: pending
+      status: passing
 
     - test_name: notification_listing_filters
       description: Notifications created across multiple kinds + states; filtered queries return only the matching subset.
-      status: pending
+      status: passing
 
 *** Key Source Files
     - crates/ah-notification-routing/src/sink.rs (new)

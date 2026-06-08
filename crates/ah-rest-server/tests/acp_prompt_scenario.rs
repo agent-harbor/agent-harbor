@@ -285,6 +285,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         matrix_api_per_row: None,
         matrix_sync_worker: None,
         notification_routes: None,
+        notification_sinks: ah_notification_routing::SinkRegistry::new(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

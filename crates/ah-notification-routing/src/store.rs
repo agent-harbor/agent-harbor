@@ -35,9 +35,10 @@
 //! compact format if it becomes a bottleneck.
 
 use crate::model::{
-    Delivery, DeliveryId, FailoverChain, FanoutMode, MatchFilter, NewNotificationRoute,
-    Notification, NotificationId, NotificationRoute, NotificationRoutePatch, OwnerScope, RouteId,
-    SinkKind,
+    Delivery, DeliveryId, DeliveryState, FailoverChain, FanoutMode, MatchFilter, NewNotification,
+    NewNotificationRoute, Notification, NotificationId, NotificationKind, NotificationKindMatcher,
+    NotificationPayload, NotificationRecipient, NotificationRoute, NotificationRoutePatch,
+    NotificationSource, NotificationState, OwnerScope, ResponsePayload, RouteId, SinkKind, Urgency,
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -73,6 +74,17 @@ pub enum StoreError {
     /// The `owner_scope` stored on disk is not a known variant.
     #[error("unknown owner_scope in DB: {0}")]
     UnknownOwnerScope(String),
+    /// The requested notification was not found.  Surfaced as 404 by
+    /// the handler.
+    #[error("notification {0} not found")]
+    NotificationNotFound(NotificationId),
+    /// The requested delivery was not found.
+    #[error("delivery {0} not found")]
+    DeliveryNotFound(DeliveryId),
+    /// A column held an unknown enum discriminator (state, kind,
+    /// urgency, source_kind, recipient_kind).
+    #[error("unknown enum discriminator in column {column}: {value}")]
+    UnknownEnum { column: &'static str, value: String },
     /// Bubbled up from sqlx.
     #[error(transparent)]
     Db(#[from] sqlx::Error),
@@ -90,6 +102,32 @@ pub struct ListRoutesFilter {
     /// returns both.
     pub enabled: Option<bool>,
 }
+
+/// Filters for [`NotificationStore::list_notifications`].  All fields
+/// are optional; `None` means "don't restrict on this column".
+///
+/// Mirrors the query params on `GET /api/v1/notifications`:
+///   `since`, `until`, `state`, `kind`, `limit`.
+#[derive(Debug, Clone, Default)]
+pub struct ListNotificationsFilters {
+    /// Inclusive lower bound on `created_at`.
+    pub since: Option<DateTime<Utc>>,
+    /// Exclusive upper bound on `created_at`.
+    pub until: Option<DateTime<Utc>>,
+    /// Restrict to one [`NotificationState`].
+    pub state: Option<NotificationState>,
+    /// Restrict to a set of [`NotificationKind`] discriminators.  The
+    /// matcher's `NoneOf` variant inverts the selection.
+    pub kind: Option<NotificationKindMatcher>,
+    /// Maximum number of rows to return.  When `None`, the store
+    /// returns up to [`DEFAULT_LIST_LIMIT`] rows (so unbounded listings
+    /// don't blow up the inbox UI).
+    pub limit: Option<u32>,
+}
+
+/// Default upper bound on `list_notifications` row count when the
+/// caller didn't supply an explicit limit.
+pub const DEFAULT_LIST_LIMIT: u32 = 200;
 
 /// Embedded migration SQL.  Applied by [`NotificationStore::run_migrations`]
 /// on every fresh database (idempotent via `CREATE TABLE IF NOT EXISTS`
@@ -399,67 +437,732 @@ impl NotificationStore {
     }
 
     // ====================================================================
-    // notifications + deliveries — STUBBED (A.2+ scope)
+    // notifications + deliveries — full implementations (A.2 scope)
     //
-    // A.1 ships the tables so future milestones don't need a follow-up
-    // migration, but the publish + ack flows aren't wired yet.  These
-    // stubs return `NotImplemented` so any accidental caller fails
-    // loudly.
+    // The state machine for the synchronous happy path lives in
+    // [`crate::state_machine`].  This layer is just the persistence
+    // surface — the router decides which transitions to apply.
     // ====================================================================
 
-    /// STUB (A.2).  Persist a fresh notification.
+    /// Persist a fresh notification.  Server-assigned fields (`id`,
+    /// `state`, `created_at`) are populated here from `tenant_id` + the
+    /// supplied [`NewNotification`].  Initial state is
+    /// [`NotificationState::Pending`] — the caller (the router) then
+    /// advances it through Routing / Delivering / Completed.
     pub async fn create_notification(
         &self,
-        _notification: &Notification,
-    ) -> Result<(), StoreError> {
-        Err(not_implemented("create_notification (lands in A.2)"))
+        tenant_id: &str,
+        body: &NewNotification,
+    ) -> Result<Notification, StoreError> {
+        let id = Uuid::now_v7();
+        let now = Utc::now();
+        let notif = Notification {
+            id,
+            tenant_id: tenant_id.to_string(),
+            recipient: body.recipient.clone(),
+            kind: body.kind,
+            urgency: body.urgency,
+            source: body.source.clone(),
+            payload: body.payload.clone(),
+            expect_response: body.expect_response,
+            response_schema: body.response_schema.clone(),
+            state: NotificationState::Pending,
+            created_at: now,
+            expires_at: body.expires_at,
+            completed_at: None,
+            correlation_id: body.correlation_id.clone(),
+            idempotency_key: body.idempotency_key.clone(),
+        };
+        self.insert_notification(&notif).await?;
+        Ok(notif)
     }
 
-    /// STUB (A.2).  Fetch a notification by id, tenant-scoped.
+    async fn insert_notification(&self, notif: &Notification) -> Result<(), StoreError> {
+        let payload_blob = serde_json::to_vec(&notif.payload)
+            .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
+        let response_schema_blob = match &notif.response_schema {
+            Some(s) => {
+                Some(serde_json::to_vec(s).map_err(|e| StoreError::Blob(format!("schema: {e}")))?)
+            }
+            None => None,
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO notifications (
+                id, tenant_id, recipient_kind, recipient_id,
+                kind, urgency, source_kind, source_ref,
+                payload, expect_response, response_schema,
+                state, correlation_id, idempotency_key,
+                created_at, expires_at, completed_at
+            ) VALUES (
+                ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?
+            )
+            "#,
+        )
+        .bind(notif.id.to_string())
+        .bind(&notif.tenant_id)
+        .bind(notif.recipient.kind_str())
+        .bind(notif.recipient.id_str())
+        .bind(notification_kind_as_str(notif.kind))
+        .bind(urgency_as_str(notif.urgency))
+        .bind(notif.source.kind_str())
+        .bind(notif.source.ref_str())
+        .bind(&payload_blob)
+        .bind(i64::from(notif.expect_response))
+        .bind(response_schema_blob.as_deref())
+        .bind(notif.state.as_str())
+        .bind(&notif.correlation_id)
+        .bind(&notif.idempotency_key)
+        .bind(notif.created_at.to_rfc3339())
+        .bind(notif.expires_at.map(|t| t.to_rfc3339()))
+        .bind(notif.completed_at.map(|t| t.to_rfc3339()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Fetch a notification by id, tenant-scoped.
     pub async fn get_notification(
         &self,
-        _tenant_id: &str,
-        _id: NotificationId,
+        tenant_id: &str,
+        id: NotificationId,
     ) -> Result<Option<Notification>, StoreError> {
-        Err(not_implemented("get_notification (lands in A.2)"))
+        let row = sqlx::query("SELECT * FROM notifications WHERE id = ? AND tenant_id = ?")
+            .bind(id.to_string())
+            .bind(tenant_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(r) => Ok(Some(row_to_notification(&r)?)),
+            None => Ok(None),
+        }
     }
 
-    /// STUB (A.2).  List notifications for a recipient.
+    /// List notifications for the (tenant, recipient) pair with optional
+    /// filters.  Ordered by `created_at DESC` (newest first) so the
+    /// inbox UI doesn't paginate the wrong direction.
     pub async fn list_notifications(
         &self,
-        _tenant_id: &str,
+        tenant_id: &str,
+        recipient: &NotificationRecipient,
+        filters: &ListNotificationsFilters,
     ) -> Result<Vec<Notification>, StoreError> {
-        Err(not_implemented("list_notifications (lands in A.2)"))
+        let mut sql = String::from(
+            "SELECT * FROM notifications \
+             WHERE tenant_id = ? AND recipient_kind = ? AND recipient_id = ?",
+        );
+        if filters.since.is_some() {
+            sql.push_str(" AND created_at >= ?");
+        }
+        if filters.until.is_some() {
+            sql.push_str(" AND created_at < ?");
+        }
+        if filters.state.is_some() {
+            sql.push_str(" AND state = ?");
+        }
+        // The kind matcher needs IN / NOT IN — easier to apply in Rust
+        // after the query than to splat parameter binds.
+        sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+
+        let recipient_kind = recipient.kind_str().to_string();
+        let recipient_id = recipient.id_str();
+        let mut q = sqlx::query(&sql).bind(tenant_id).bind(&recipient_kind).bind(&recipient_id);
+        if let Some(s) = filters.since {
+            q = q.bind(s.to_rfc3339());
+        }
+        if let Some(u) = filters.until {
+            q = q.bind(u.to_rfc3339());
+        }
+        if let Some(st) = filters.state {
+            q = q.bind(st.as_str());
+        }
+        let limit = filters.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+        q = q.bind(i64::from(limit));
+        let rows = q.fetch_all(&self.pool).await?;
+        let mut out: Vec<Notification> =
+            rows.iter().map(row_to_notification).collect::<Result<_, _>>()?;
+        if let Some(matcher) = &filters.kind {
+            out.retain(|n| kind_matcher_matches(matcher, n.kind));
+        }
+        Ok(out)
     }
 
-    /// STUB (A.2).
-    pub async fn create_delivery(&self, _delivery: &Delivery) -> Result<(), StoreError> {
-        Err(not_implemented("create_delivery (lands in A.2)"))
-    }
-
-    /// STUB (A.2).
-    pub async fn update_delivery(&self, _delivery: &Delivery) -> Result<(), StoreError> {
-        Err(not_implemented("update_delivery (lands in A.2)"))
-    }
-
-    /// STUB (A.2).
-    pub async fn get_delivery(
+    /// Create a delivery row in [`DeliveryState::Pending`].  Returns the
+    /// persisted [`Delivery`].
+    pub async fn create_delivery(
         &self,
-        _tenant_id: &str,
-        _id: DeliveryId,
-    ) -> Result<Option<Delivery>, StoreError> {
-        Err(not_implemented("get_delivery (lands in A.2)"))
+        notification_id: NotificationId,
+        sink_id: &str,
+    ) -> Result<Delivery, StoreError> {
+        let delivery = Delivery {
+            id: Uuid::now_v7(),
+            notification_id,
+            sink_id: sink_id.to_string(),
+            state: DeliveryState::Pending,
+            attempts: 0,
+            last_attempt_at: None,
+            last_error: None,
+            external_ref: None,
+            delivered_at: None,
+            responded_at: None,
+            response_payload: None,
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO notification_deliveries (
+                id, notification_id, sink_id, state,
+                attempts, last_attempt_at, last_error, external_ref,
+                delivered_at, responded_at, response_payload
+            ) VALUES (
+                ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?
+            )
+            "#,
+        )
+        .bind(delivery.id.to_string())
+        .bind(delivery.notification_id.to_string())
+        .bind(&delivery.sink_id)
+        .bind(delivery.state.as_str())
+        .bind(i64::from(delivery.attempts))
+        .bind::<Option<String>>(None)
+        .bind::<Option<String>>(None)
+        .bind::<Option<String>>(None)
+        .bind::<Option<String>>(None)
+        .bind::<Option<String>>(None)
+        .bind::<Option<Vec<u8>>>(None)
+        .execute(&self.pool)
+        .await?;
+        Ok(delivery)
     }
+
+    /// Apply a state-machine transition to a delivery row.  The new
+    /// state is recorded together with a fresh `last_attempt_at` and
+    /// (when terminal-positive) `delivered_at` / `responded_at`.  The
+    /// `attempts` counter is incremented when the transition crosses
+    /// into Delivering or moves out of it.
+    ///
+    /// `response` is only honoured when the new state is
+    /// [`DeliveryState::Responded`] (in A.2 we never enter this state;
+    /// included for forward-compat with A.6's `respond` endpoint).
+    pub async fn update_delivery_state(
+        &self,
+        delivery_id: DeliveryId,
+        new_state: DeliveryState,
+        response: Option<&ResponsePayload>,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now();
+        // First fetch the current row so we can derive `attempts`.
+        let row = sqlx::query("SELECT * FROM notification_deliveries WHERE id = ?")
+            .bind(delivery_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        let row = row.ok_or(StoreError::DeliveryNotFound(delivery_id))?;
+        let attempts: i64 = row.get("attempts");
+        let prev_state_str: String = row.get("state");
+        let prev_state =
+            DeliveryState::from_str_db(&prev_state_str).ok_or_else(|| StoreError::UnknownEnum {
+                column: "notification_deliveries.state",
+                value: prev_state_str.clone(),
+            })?;
+        let bump_attempts = matches!(new_state, DeliveryState::Delivering)
+            && !matches!(prev_state, DeliveryState::Delivering);
+        let new_attempts = if bump_attempts {
+            attempts + 1
+        } else {
+            attempts
+        };
+
+        let delivered_at = match new_state {
+            DeliveryState::Delivered | DeliveryState::Acknowledged | DeliveryState::Responded => {
+                let prev: Option<String> = row.get("delivered_at");
+                Some(prev.unwrap_or_else(|| now.to_rfc3339()))
+            }
+            _ => row.get("delivered_at"),
+        };
+        let responded_at = match new_state {
+            DeliveryState::Responded | DeliveryState::Acknowledged => Some(now.to_rfc3339()),
+            _ => row.get("responded_at"),
+        };
+        let response_blob: Option<Vec<u8>> = match (new_state, response) {
+            (DeliveryState::Responded, Some(payload)) => Some(
+                serde_json::to_vec(payload)
+                    .map_err(|e| StoreError::Blob(format!("response: {e}")))?,
+            ),
+            _ => row.get("response_payload"),
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE notification_deliveries
+            SET state = ?,
+                attempts = ?,
+                last_attempt_at = ?,
+                delivered_at = ?,
+                responded_at = ?,
+                response_payload = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(new_state.as_str())
+        .bind(new_attempts)
+        .bind(now.to_rfc3339())
+        .bind(delivered_at)
+        .bind(responded_at)
+        .bind(response_blob)
+        .bind(delivery_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Record `external_ref` from a `DeliveryReceipt` so subsequent
+    /// `Sink::retract` calls can locate the prior message.  Called
+    /// after a successful `deliver()` but before the state transition
+    /// to `Delivered` so the row is fully populated when the state
+    /// change becomes observable.
+    pub async fn set_delivery_external_ref(
+        &self,
+        delivery_id: DeliveryId,
+        external_ref: Option<&str>,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE notification_deliveries SET external_ref = ? WHERE id = ?")
+            .bind(external_ref)
+            .bind(delivery_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Record the last error string on a delivery row (used when a sink
+    /// reports `SinkError::Unavailable` / `Rejected` / `Transient`).
+    pub async fn set_delivery_last_error(
+        &self,
+        delivery_id: DeliveryId,
+        error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE notification_deliveries SET last_error = ? WHERE id = ?")
+            .bind(error)
+            .bind(delivery_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Apply a state-machine transition to the parent notification.
+    /// Records `completed_at` when entering a terminal state.
+    pub async fn update_notification_state(
+        &self,
+        tenant_id: &str,
+        id: NotificationId,
+        new_state: NotificationState,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now();
+        let completed_at = match new_state {
+            NotificationState::Completed
+            | NotificationState::Failed
+            | NotificationState::Expired => Some(now.to_rfc3339()),
+            _ => None,
+        };
+        sqlx::query(
+            r#"
+            UPDATE notifications
+            SET state = ?,
+                completed_at = COALESCE(completed_at, ?)
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(new_state.as_str())
+        .bind(completed_at)
+        .bind(id.to_string())
+        .bind(tenant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// List every [`Delivery`] row for the supplied notification.
+    pub async fn list_deliveries(
+        &self,
+        notification_id: NotificationId,
+    ) -> Result<Vec<Delivery>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT * FROM notification_deliveries WHERE notification_id = ? \
+             ORDER BY id ASC",
+        )
+        .bind(notification_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_delivery).collect()
+    }
+
+    /// Fetch a single delivery by id.  Returns
+    /// [`StoreError::DeliveryNotFound`] when missing.
+    pub async fn get_delivery(&self, id: DeliveryId) -> Result<Delivery, StoreError> {
+        let row = sqlx::query("SELECT * FROM notification_deliveries WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        let row = row.ok_or(StoreError::DeliveryNotFound(id))?;
+        row_to_delivery(&row)
+    }
+
+    /// Acknowledge a notification on behalf of the recipient.
+    ///
+    /// Per the spec § "Inbox State Machine":
+    ///   * The delivery matching `sink_id_hint` (or the first non-terminal
+    ///     delivery when no hint is supplied) transitions to
+    ///     [`DeliveryState::Acknowledged`].
+    ///   * For a notification with `expect_response = false`, the parent
+    ///     transitions to [`NotificationState::Completed`].
+    ///   * For `expect_response = true`, the parent stays in
+    ///     [`NotificationState::AwaitingResponse`] until A.6 wires the
+    ///     `/respond` endpoint (Acknowledge in that state is a no-op on
+    ///     the parent).
+    ///
+    /// `recipient_user_id` is recorded only via the delivery's
+    /// `last_attempt_at` (the spec doesn't yet have a per-actor audit
+    /// column; the WebUI carries that signal out-of-band via the
+    /// session).  Reserved for future use; currently unused by the
+    /// store.
+    pub async fn acknowledge_notification(
+        &self,
+        tenant_id: &str,
+        id: NotificationId,
+        _recipient_user_id: Option<&str>,
+        sink_id_hint: Option<&str>,
+    ) -> Result<(), StoreError> {
+        // Look up the parent notification so we can choose between
+        // Completed and AwaitingResponse for the post-ack state.
+        let notif = self
+            .get_notification(tenant_id, id)
+            .await?
+            .ok_or(StoreError::NotificationNotFound(id))?;
+
+        // Pick the delivery to acknowledge: prefer the hinted sink; else
+        // pick the first non-terminal Delivered row.
+        let deliveries = self.list_deliveries(id).await?;
+        let target = match sink_id_hint {
+            Some(hint) => deliveries
+                .iter()
+                .find(|d| d.sink_id == hint && !is_terminal_delivery_state(d.state))
+                .or_else(|| deliveries.iter().find(|d| d.sink_id == hint))
+                .cloned(),
+            None => deliveries
+                .iter()
+                .find(|d| matches!(d.state, DeliveryState::Delivered))
+                .or_else(|| deliveries.iter().find(|d| !is_terminal_delivery_state(d.state)))
+                .cloned(),
+        };
+
+        if let Some(d) = target {
+            self.update_delivery_state(d.id, DeliveryState::Acknowledged, None).await?;
+        }
+
+        if !notif.expect_response {
+            // Synchronous happy path: ack completes the notification.
+            self.update_notification_state(tenant_id, id, NotificationState::Completed)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether `state` is a terminal delivery state — see the spec's
+/// "Per-Delivery states" table.  Pulled out so the acknowledge logic
+/// can pick a non-terminal target deterministically.
+fn is_terminal_delivery_state(state: DeliveryState) -> bool {
+    matches!(
+        state,
+        DeliveryState::Acknowledged
+            | DeliveryState::Responded
+            | DeliveryState::Failed
+            | DeliveryState::Superseded
+            | DeliveryState::Expired
+    )
 }
 
 // ============================================================================
 // Helpers
 // ============================================================================
 
-fn not_implemented(msg: &str) -> StoreError {
-    StoreError::Db(sqlx::Error::Protocol(format!(
-        "ah-notification-routing: {msg} is not implemented yet"
-    )))
+/// Stable lower-camel-ish string used as the DB column value for
+/// `notifications.kind`.  We use the same wire name as the JSON
+/// representation so it's easy to hand-read in `sqlite3` shells.
+fn notification_kind_as_str(k: NotificationKind) -> &'static str {
+    match k {
+        NotificationKind::TaskCompletion => "TaskCompletion",
+        NotificationKind::TaskFailure => "TaskFailure",
+        NotificationKind::FeedbackRequest => "FeedbackRequest",
+        NotificationKind::ProgressUpdate => "ProgressUpdate",
+        NotificationKind::ErrorEscalation => "ErrorEscalation",
+        NotificationKind::HeartbeatReport => "HeartbeatReport",
+        NotificationKind::General => "General",
+        NotificationKind::AutomationTwoFactor => "AutomationTwoFactor",
+        NotificationKind::AutomationCaptcha => "AutomationCaptcha",
+        NotificationKind::AutomationLoginExpired => "AutomationLoginExpired",
+        NotificationKind::AutomationAttention => "AutomationAttention",
+        NotificationKind::DraftApproval => "DraftApproval",
+        NotificationKind::PolicyViolationAlert => "PolicyViolationAlert",
+        NotificationKind::DelegatedAgentStuck => "DelegatedAgentStuck",
+        NotificationKind::AmpaAttention => "AmpaAttention",
+        NotificationKind::AmpaAccountFlagged => "AmpaAccountFlagged",
+        NotificationKind::AmpaRateLimit => "AmpaRateLimit",
+        NotificationKind::BuildComplete => "BuildComplete",
+        NotificationKind::PrReviewRequested => "PrReviewRequested",
+        NotificationKind::PrMerged => "PrMerged",
+        NotificationKind::ExecutorUnhealthy => "ExecutorUnhealthy",
+        NotificationKind::QuotaExceeded => "QuotaExceeded",
+    }
+}
+
+/// Reverse of [`notification_kind_as_str`].  Returns `None` for unknown
+/// strings — the caller surfaces it via [`StoreError::UnknownEnum`].
+fn notification_kind_from_str(s: &str) -> Option<NotificationKind> {
+    Some(match s {
+        "TaskCompletion" => NotificationKind::TaskCompletion,
+        "TaskFailure" => NotificationKind::TaskFailure,
+        "FeedbackRequest" => NotificationKind::FeedbackRequest,
+        "ProgressUpdate" => NotificationKind::ProgressUpdate,
+        "ErrorEscalation" => NotificationKind::ErrorEscalation,
+        "HeartbeatReport" => NotificationKind::HeartbeatReport,
+        "General" => NotificationKind::General,
+        "AutomationTwoFactor" => NotificationKind::AutomationTwoFactor,
+        "AutomationCaptcha" => NotificationKind::AutomationCaptcha,
+        "AutomationLoginExpired" => NotificationKind::AutomationLoginExpired,
+        "AutomationAttention" => NotificationKind::AutomationAttention,
+        "DraftApproval" => NotificationKind::DraftApproval,
+        "PolicyViolationAlert" => NotificationKind::PolicyViolationAlert,
+        "DelegatedAgentStuck" => NotificationKind::DelegatedAgentStuck,
+        "AmpaAttention" => NotificationKind::AmpaAttention,
+        "AmpaAccountFlagged" => NotificationKind::AmpaAccountFlagged,
+        "AmpaRateLimit" => NotificationKind::AmpaRateLimit,
+        "BuildComplete" => NotificationKind::BuildComplete,
+        "PrReviewRequested" => NotificationKind::PrReviewRequested,
+        "PrMerged" => NotificationKind::PrMerged,
+        "ExecutorUnhealthy" => NotificationKind::ExecutorUnhealthy,
+        "QuotaExceeded" => NotificationKind::QuotaExceeded,
+        _ => return None,
+    })
+}
+
+fn urgency_as_str(u: Urgency) -> &'static str {
+    match u {
+        Urgency::Low => "Low",
+        Urgency::Medium => "Medium",
+        Urgency::High => "High",
+        Urgency::Critical => "Critical",
+    }
+}
+
+fn urgency_from_str(s: &str) -> Option<Urgency> {
+    Some(match s {
+        "Low" => Urgency::Low,
+        "Medium" => Urgency::Medium,
+        "High" => Urgency::High,
+        "Critical" => Urgency::Critical,
+        _ => return None,
+    })
+}
+
+/// Check whether a [`NotificationKindMatcher`] accepts `kind`.  Lives in
+/// the store so `list_notifications` can apply it without importing the
+/// resolver crate (A.3 spawns one).
+fn kind_matcher_matches(matcher: &NotificationKindMatcher, kind: NotificationKind) -> bool {
+    match matcher {
+        NotificationKindMatcher::AnyOf(kinds) => kinds.contains(&kind),
+        NotificationKindMatcher::NoneOf(kinds) => !kinds.contains(&kind),
+    }
+}
+
+/// Build a [`NotificationRecipient`] from the (kind, id) pair persisted
+/// across `notifications.recipient_kind` + `recipient_id`.  Inverse of
+/// [`NotificationRecipient::kind_str`] / `id_str`.
+fn recipient_from_db(kind: &str, id: &str) -> Result<NotificationRecipient, StoreError> {
+    match kind {
+        "user" => Ok(NotificationRecipient::User(id.to_string())),
+        "role" => {
+            // `id_str` for Role is `{tenant_id}/{role}`.
+            let (tenant_id, role) = id.split_once('/').ok_or_else(|| StoreError::UnknownEnum {
+                column: "notifications.recipient_id (role format)",
+                value: id.to_string(),
+            })?;
+            Ok(NotificationRecipient::Role {
+                tenant_id: tenant_id.to_string(),
+                role: role.to_string(),
+            })
+        }
+        "service" => Ok(NotificationRecipient::Service {
+            service_id: id.to_string(),
+        }),
+        other => Err(StoreError::UnknownEnum {
+            column: "notifications.recipient_kind",
+            value: other.to_string(),
+        }),
+    }
+}
+
+fn source_from_db(kind: &str, ref_value: Option<&str>) -> Result<NotificationSource, StoreError> {
+    // The DB stores `source_kind` + an optional `source_ref`.  We don't
+    // round-trip every per-variant field (the spec's source struct has
+    // some fields like `script` / `adapter` that aren't part of the
+    // routing key); the loss is acceptable for A.2's scope — the
+    // `Notification` returned from `list_notifications` carries the
+    // discriminator + `source_ref` faithfully, which is what the
+    // inbox UI needs.  Future milestones can persist the full variant
+    // by stashing it in the `payload.extras` blob if needed.
+    let r = ref_value.unwrap_or("").to_string();
+    Ok(match kind {
+        "manager_agent" => NotificationSource::ManagerAgent { session_id: r },
+        "automation" => NotificationSource::Automation {
+            session_id: r,
+            script: String::new(),
+        },
+        "delegated_agent" => NotificationSource::DelegatedAgent {
+            delegated_agent_id: r,
+            session_id: None,
+        },
+        "ampa_adapter" => NotificationSource::AmpaAdapter {
+            install_id: r,
+            adapter: String::new(),
+        },
+        "infrastructure" => NotificationSource::Infrastructure { component: r },
+        other => {
+            return Err(StoreError::UnknownEnum {
+                column: "notifications.source_kind",
+                value: other.to_string(),
+            });
+        }
+    })
+}
+
+fn row_to_notification(row: &sqlx::sqlite::SqliteRow) -> Result<Notification, StoreError> {
+    let id_str: String = row.get("id");
+    let id = Uuid::parse_str(&id_str)
+        .map_err(|e| StoreError::Blob(format!("invalid notification id in DB: {e}")))?;
+    let tenant_id: String = row.get("tenant_id");
+    let recipient_kind: String = row.get("recipient_kind");
+    let recipient_id: String = row.get("recipient_id");
+    let recipient = recipient_from_db(&recipient_kind, &recipient_id)?;
+    let kind_str: String = row.get("kind");
+    let kind = notification_kind_from_str(&kind_str).ok_or_else(|| StoreError::UnknownEnum {
+        column: "notifications.kind",
+        value: kind_str.clone(),
+    })?;
+    let urgency_str: String = row.get("urgency");
+    let urgency = urgency_from_str(&urgency_str).ok_or_else(|| StoreError::UnknownEnum {
+        column: "notifications.urgency",
+        value: urgency_str.clone(),
+    })?;
+    let source_kind: String = row.get("source_kind");
+    let source_ref: Option<String> = row.get("source_ref");
+    let source = source_from_db(&source_kind, source_ref.as_deref())?;
+    let payload_blob: Vec<u8> = row.get("payload");
+    let payload: NotificationPayload = serde_json::from_slice(&payload_blob)
+        .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
+    let expect_response_i: i64 = row.get("expect_response");
+    let response_schema_blob: Option<Vec<u8>> = row.get("response_schema");
+    let response_schema = match response_schema_blob {
+        Some(b) => Some(
+            serde_json::from_slice::<serde_json::Value>(&b)
+                .map_err(|e| StoreError::Blob(format!("response_schema: {e}")))?,
+        ),
+        None => None,
+    };
+    let state_str: String = row.get("state");
+    let state =
+        NotificationState::from_str_db(&state_str).ok_or_else(|| StoreError::UnknownEnum {
+            column: "notifications.state",
+            value: state_str.clone(),
+        })?;
+    let correlation_id: Option<String> = row.get("correlation_id");
+    let idempotency_key: Option<String> = row.get("idempotency_key");
+    let created_at_str: String = row.get("created_at");
+    let created_at = parse_rfc3339(&created_at_str, "created_at")?;
+    let expires_at_str: Option<String> = row.get("expires_at");
+    let expires_at =
+        expires_at_str.as_deref().map(|s| parse_rfc3339(s, "expires_at")).transpose()?;
+    let completed_at_str: Option<String> = row.get("completed_at");
+    let completed_at = completed_at_str
+        .as_deref()
+        .map(|s| parse_rfc3339(s, "completed_at"))
+        .transpose()?;
+
+    Ok(Notification {
+        id,
+        tenant_id,
+        recipient,
+        kind,
+        urgency,
+        source,
+        payload,
+        expect_response: expect_response_i != 0,
+        response_schema,
+        state,
+        created_at,
+        expires_at,
+        completed_at,
+        correlation_id,
+        idempotency_key,
+    })
+}
+
+fn row_to_delivery(row: &sqlx::sqlite::SqliteRow) -> Result<Delivery, StoreError> {
+    let id_str: String = row.get("id");
+    let id = Uuid::parse_str(&id_str)
+        .map_err(|e| StoreError::Blob(format!("invalid delivery id in DB: {e}")))?;
+    let notif_id_str: String = row.get("notification_id");
+    let notification_id = Uuid::parse_str(&notif_id_str)
+        .map_err(|e| StoreError::Blob(format!("invalid notification_id in DB: {e}")))?;
+    let sink_id: String = row.get("sink_id");
+    let state_str: String = row.get("state");
+    let state = DeliveryState::from_str_db(&state_str).ok_or_else(|| StoreError::UnknownEnum {
+        column: "notification_deliveries.state",
+        value: state_str.clone(),
+    })?;
+    let attempts: i64 = row.get("attempts");
+    let last_attempt_at_str: Option<String> = row.get("last_attempt_at");
+    let last_attempt_at = last_attempt_at_str
+        .as_deref()
+        .map(|s| parse_rfc3339(s, "last_attempt_at"))
+        .transpose()?;
+    let last_error: Option<String> = row.get("last_error");
+    let external_ref: Option<String> = row.get("external_ref");
+    let delivered_at_str: Option<String> = row.get("delivered_at");
+    let delivered_at = delivered_at_str
+        .as_deref()
+        .map(|s| parse_rfc3339(s, "delivered_at"))
+        .transpose()?;
+    let responded_at_str: Option<String> = row.get("responded_at");
+    let responded_at = responded_at_str
+        .as_deref()
+        .map(|s| parse_rfc3339(s, "responded_at"))
+        .transpose()?;
+    let response_blob: Option<Vec<u8>> = row.get("response_payload");
+    let response_payload = match response_blob {
+        Some(b) => Some(
+            serde_json::from_slice::<ResponsePayload>(&b)
+                .map_err(|e| StoreError::Blob(format!("response_payload: {e}")))?,
+        ),
+        None => None,
+    };
+    Ok(Delivery {
+        id,
+        notification_id,
+        sink_id,
+        state,
+        attempts: attempts as u32,
+        last_attempt_at,
+        last_error,
+        external_ref,
+        delivered_at,
+        responded_at,
+        response_payload,
+    })
 }
 
 fn row_to_route(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationRoute, StoreError> {

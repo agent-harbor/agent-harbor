@@ -2076,16 +2076,24 @@ pub struct AppState {
     pub matrix_sync_worker: Option<std::sync::Arc<crate::matrix_inbound::MatrixSyncSupervisor>>,
 
     /// Notification-Routing A.1: store for `notification_routes` (plus
-    /// the empty `notifications` / `notification_deliveries` tables that
-    /// land alongside in migration `0001_notifications.sql`).  The
-    /// CRUD REST surface at `/api/v1/notification-routes` reads + writes
-    /// through this store.
+    /// the `notifications` / `notification_deliveries` tables that land
+    /// alongside in migration `0001_notifications.sql`).  The CRUD REST
+    /// surface at `/api/v1/notification-routes` and (A.2) the inbox REST
+    /// surface at `/api/v1/notifications` read + write through this store.
     ///
     /// `None` when the deps builder couldn't open the dedicated
     /// notification SQLite pool — for example, in non-SQLite
     /// deployments (PostgreSQL support lands in a follow-up).  When
     /// `None`, the notification-routes endpoints return 503.
     pub notification_routes: Option<std::sync::Arc<ah_notification_routing::NotificationStore>>,
+
+    /// Notification-Routing A.2: in-memory registry of sinks.  At A.2 it
+    /// contains only the [`WebUiInboxSink`]; subsequent milestones
+    /// register `ChatSessionSink`, `EmailSink`, etc.  Cloned cheaply
+    /// (the inner state is `Arc`-shared).  Always present — when the
+    /// notification store is `None`, the registry is empty but still
+    /// initialized so test code can inject mock sinks.
+    pub notification_sinks: ah_notification_routing::SinkRegistry,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

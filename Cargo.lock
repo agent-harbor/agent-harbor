@@ -1745,6 +1745,7 @@ name = "ah-notification-routing"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum 0.7.9",
  "chrono",
  "serde",

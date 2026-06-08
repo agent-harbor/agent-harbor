@@ -714,6 +714,66 @@ const fn default_true() -> bool {
     true
 }
 
+/// Request body for `POST /api/v1/notifications` (the publish endpoint)
+/// and for the Rust `NotificationRouter::publish` API.
+///
+/// Server-assigned fields (`id`, `state`, `created_at`, `completed_at`)
+/// are filled in by the router; `tenant_id` comes from the auth context
+/// rather than the body so untrusted callers can't cross-tenant publish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewNotification {
+    pub recipient: NotificationRecipient,
+    pub kind: NotificationKind,
+    pub urgency: Urgency,
+    pub source: NotificationSource,
+    pub payload: NotificationPayload,
+    #[serde(default)]
+    pub expect_response: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub response_schema: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub correlation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// Capabilities a [`Sink`](crate::sink::Sink) advertises to the router so
+/// it can pick an appropriate sink for a given notification.  Mirrors the
+/// spec's `SinkCapabilities` struct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkCapabilities {
+    pub supports_rich_content: bool,
+    pub supports_attachments: bool,
+    /// True when the sink can collect a response in-place (Slack buttons,
+    /// chat reply); false for fire-and-forget sinks like SMS / email.
+    pub supports_interactive_response: bool,
+    /// True when the sink can edit / delete a prior delivery (Slack edit
+    /// API, WebUI inbox row update); false when retraction is impossible
+    /// and the inbox state machine just marks siblings `Superseded`.
+    pub supports_retraction: bool,
+    /// Optional upper bound on the rendered payload size; `None` means
+    /// "no explicit cap".  The router uses this to skip sinks that can't
+    /// fit the rendered notification body.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub max_payload_bytes: Option<usize>,
+    /// Body content types the sink can render natively.  When the
+    /// notification's `body_format` isn't in this list, the router (or
+    /// the sink itself) downgrades to `Text`.
+    pub content_formats: Vec<ContentFormat>,
+}
+
+/// Sink-issued receipt acknowledging a successful `deliver` call.  The
+/// router stores `external_ref` on the `Delivery` row so subsequent
+/// `retract` calls can locate the prior message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeliveryReceipt {
+    /// Sink-specific external reference (e.g. Slack `ts`, MQTT `mid`,
+    /// WebUI row id).  Round-trips into `notification_deliveries.external_ref`.
+    pub external_ref: Option<String>,
+}
+
 /// Patch body for `PATCH /api/v1/notification-routes/{id}` — every
 /// field is optional; omitted fields are left unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
