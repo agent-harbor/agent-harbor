@@ -90,11 +90,21 @@ impl ErgoFixture {
         let lock_path = tempdir.path().join("ircd.lock");
         let db_path = tempdir.path().join("ircd.db");
 
-        let config = build_ergo_config(
-            port,
-            lock_path.to_str().expect("lock path"),
-            db_path.to_str().expect("db path"),
-        );
+        // The ergo config is a YAML document and the paths land in
+        // double-quoted strings. On Windows `tempdir.path()` resolves to
+        // something like `C:\Users\…\Temp\xyz` and YAML treats `\` as
+        // an escape introducer inside `"..."` — `\U` is the start of a
+        // 32-bit unicode escape `\Uxxxxxxxx`, so `\Users` errors with
+        // `did not find expected hexdecimal number` and `ergo initdb`
+        // exits 1 before it even touches disk. Replacing backslashes
+        // with forward slashes side-steps the YAML escape rules; the
+        // Windows file APIs accept `/` as a separator so ergo opens
+        // the lock file and SQLite database the same way it would
+        // with native separators.
+        let lock_str = lock_path.to_string_lossy().replace('\\', "/");
+        let db_str = db_path.to_string_lossy().replace('\\', "/");
+
+        let config = build_ergo_config(port, &lock_str, &db_str);
         std::fs::write(&config_path, config).expect("write ergo.yaml");
 
         // 1. Init the datastore (creates ircd.db at the configured path).

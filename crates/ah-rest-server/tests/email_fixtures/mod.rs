@@ -47,6 +47,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use tempfile::TempDir;
 
 /// Allocate an OS-assigned free port on 127.0.0.1.  The port is
 /// returned immediately after the listener is dropped, so there's a
@@ -65,6 +66,10 @@ pub struct MailpitFixture {
     pub smtp_port: u16,
     pub http_api: String,
     child: Option<Child>,
+    /// Per-fixture scratch directory holding Mailpit's SQLite store.
+    /// Kept alive for the lifetime of the fixture so the database file
+    /// is removed only after `Drop` kills the subprocess.
+    _database_dir: TempDir,
 }
 
 impl MailpitFixture {
@@ -89,17 +94,42 @@ impl MailpitFixture {
         let http_bind = format!("127.0.0.1:{http_port}");
         let http_api = format!("http://127.0.0.1:{http_port}");
 
+        // Per-fixture SQLite database under a TempDir. Two reasons we
+        // can't use Mailpit's default (a file next to the binary):
+        //
+        //   1. In the Nix dev-shell the binary lives in a read-only
+        //      store path; the default would error out at startup.
+        //   2. Parallel tests would cross-contaminate each other's
+        //      outbox.
+        //
+        // We previously passed `--database :memory:` to dodge both,
+        // but mailpit's Windows builds (1.29.7 and 1.30.1 confirmed,
+        // probably all current Go builds on Windows) crash with
+        // `panic: invalid memory address or nil pointer dereference`
+        // inside `internal/storage.isFile` when the SQLite path is
+        // `:memory:` — `isFile()` calls a Win32 stat helper that
+        // can't handle the sentinel string and dereferences a nil
+        // FileInfo. Linux escapes the bug because `isFile()` goes
+        // through a different code path.
+        //
+        // Pointing `--database` at a real file inside a per-fixture
+        // TempDir gives the same isolation as `:memory:` (each
+        // fixture has its own dir, dropped when the test ends),
+        // avoids the read-only-binary-dir issue, and stays on
+        // mailpit's tested code path on every platform.
+        let database_dir = tempfile::Builder::new()
+            .prefix("mailpit-fixture-")
+            .tempdir()
+            .expect("create mailpit fixture tempdir");
+        let database_path = database_dir.path().join("mailpit.db");
+
         let child = Command::new(&bin)
             .arg("--smtp")
             .arg(&smtp_bind)
             .arg("--listen")
             .arg(&http_bind)
-            // In-memory DB — Mailpit's default behavior tries to
-            // write the SQLite DB next to the binary, which fails in
-            // the read-only Nix store (and would cross-contaminate
-            // parallel tests anyway).
             .arg("--database")
-            .arg(":memory:")
+            .arg(&database_path)
             // Disable upgrade-check chatter on stderr.
             .arg("--disable-version-check")
             // Mailpit's SMTP listener accepts unauthenticated SMTP by
@@ -117,6 +147,7 @@ impl MailpitFixture {
             smtp_port,
             http_api,
             child: Some(child),
+            _database_dir: database_dir,
         };
 
         // Poll until the HTTP API responds; cap at 10 s.
