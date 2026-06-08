@@ -355,10 +355,6 @@ impl IrcInboundDispatcher for BurstScriptedDispatcher {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn irc_reconnect_with_backoff() {
-    ci_skip_tracker::skip_void_if_binary_unavailable!(
-        "ergo",
-        "IRC integration tests require the ergochat IRC daemon"
-    );
     let _ = tracing_subscriber::fmt::try_init();
 
     // Step 1 — start ergo #1 and wire the supervisor against it.
@@ -526,10 +522,6 @@ async fn irc_reconnect_with_backoff() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn irc_flood_protection_token_bucket() {
-    ci_skip_tracker::skip_void_if_binary_unavailable!(
-        "ergo",
-        "IRC integration tests require the ergochat IRC daemon"
-    );
     let _ = tracing_subscriber::fmt::try_init();
 
     let ergo = ErgoFixture::start().await;
@@ -643,10 +635,6 @@ async fn irc_flood_protection_token_bucket() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn irc_concurrent_install_supervisor() {
-    ci_skip_tracker::skip_void_if_binary_unavailable!(
-        "ergo",
-        "IRC integration tests require the ergochat IRC daemon"
-    );
     let _ = tracing_subscriber::fmt::try_init();
 
     // Three independent ergo subprocesses ≡ three IRC networks.  Each

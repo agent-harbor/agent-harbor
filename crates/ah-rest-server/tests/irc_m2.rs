@@ -296,10 +296,6 @@ impl WorkspaceListLookup for FixedWorkspaceList {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn irc_install_validates_sasl() {
-    ci_skip_tracker::skip_void_if_binary_unavailable!(
-        "ergo",
-        "IRC integration tests require the ergochat IRC daemon"
-    );
     let _ = tracing_subscriber::fmt::try_init();
 
     let ergo = ErgoFixture::start().await;
@@ -445,10 +441,6 @@ fn build_dispatcher(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn irc_user_bind_via_pm_token() {
-    ci_skip_tracker::skip_void_if_binary_unavailable!(
-        "ergo",
-        "IRC integration tests require the ergochat IRC daemon"
-    );
     let _ = tracing_subscriber::fmt::try_init();
 
     let ergo = ErgoFixture::start().await;
@@ -574,10 +566,6 @@ async fn irc_user_bind_via_pm_token() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn irc_channel_flow_a_token_bind() {
-    ci_skip_tracker::skip_void_if_binary_unavailable!(
-        "ergo",
-        "IRC integration tests require the ergochat IRC daemon"
-    );
     let _ = tracing_subscriber::fmt::try_init();
 
     let ergo = ErgoFixture::start().await;
@@ -690,10 +678,6 @@ async fn irc_channel_flow_a_token_bind() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn irc_channel_flow_b_workspace_picker() {
-    ci_skip_tracker::skip_void_if_binary_unavailable!(
-        "ergo",
-        "IRC integration tests require the ergochat IRC daemon"
-    );
     let _ = tracing_subscriber::fmt::try_init();
 
     let ergo = ErgoFixture::start().await;
@@ -839,10 +823,6 @@ async fn irc_channel_flow_b_workspace_picker() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn irc_unbound_sender_dropped_in_channel() {
-    ci_skip_tracker::skip_void_if_binary_unavailable!(
-        "ergo",
-        "IRC integration tests require the ergochat IRC daemon"
-    );
     let _ = tracing_subscriber::fmt::try_init();
 
     let ergo = ErgoFixture::start().await;
