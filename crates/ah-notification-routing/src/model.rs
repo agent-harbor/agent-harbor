@@ -599,6 +599,9 @@ pub enum SinkKind {
     /// session as an injected inbound message.  See
     /// [`crate::sinks::ChatSessionSink`].
     ChatSession,
+    /// A.5: delivers as an outbound email through the in-tree
+    /// Email-Channel adapter.  See [`crate::sinks::EmailSink`].
+    Email,
     Webhook,
     Mqtt,
     /// Generic mobile push (APNs/FCM).
@@ -618,6 +621,7 @@ impl SinkKind {
             Self::CommunicationChannel(id) => format!("communication_channel:{id}"),
             Self::WebUiInbox => "webui_inbox".to_string(),
             Self::ChatSession => "chat_session".to_string(),
+            Self::Email => "email".to_string(),
             Self::Webhook => "webhook".to_string(),
             Self::Mqtt => "mqtt".to_string(),
             Self::Push => "push".to_string(),
@@ -635,6 +639,9 @@ impl SinkKind {
         }
         if s == "chat_session" {
             return Some(Self::ChatSession);
+        }
+        if s == "email" {
+            return Some(Self::Email);
         }
         if s == "webhook" {
             return Some(Self::Webhook);
@@ -916,6 +923,7 @@ mod tests {
         let kinds = vec![
             SinkKind::WebUiInbox,
             SinkKind::ChatSession,
+            SinkKind::Email,
             SinkKind::Webhook,
             SinkKind::Mqtt,
             SinkKind::Push,

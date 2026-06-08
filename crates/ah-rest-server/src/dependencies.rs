@@ -240,6 +240,22 @@ impl DefaultServerDependencies {
                 std::sync::Arc::new(ah_notification_routing::ChatSessionSink::new(dispatch));
             notification_sinks
                 .register(chat_sink as std::sync::Arc<dyn ah_notification_routing::Sink>);
+            // A.5: register the email sink against the stub production
+            // dispatch.  The stub reports every send as `Unavailable`
+            // ("no email install configured") so the router falls
+            // through to the next sink in the chain (typically
+            // `WebUiInbox`).  Tests overwrite this registration with
+            // an `EmailSink` backed by a `TestEmailDispatch`.  A real
+            // production dispatch (talking to `ChatOrgInstallStore` +
+            // `EmailApiClient`) is the natural follow-up; see
+            // `ah_notification_routing::ProductionEmailDispatch` for
+            // the honesty note.
+            let email_dispatch: std::sync::Arc<dyn ah_notification_routing::EmailSendDispatch> =
+                std::sync::Arc::new(ah_notification_routing::ProductionEmailDispatch::new());
+            let email_sink =
+                std::sync::Arc::new(ah_notification_routing::EmailSink::new(email_dispatch));
+            notification_sinks
+                .register(email_sink as std::sync::Arc<dyn ah_notification_routing::Sink>);
         }
 
         // Notification-Routing A.3: build the route resolver alongside

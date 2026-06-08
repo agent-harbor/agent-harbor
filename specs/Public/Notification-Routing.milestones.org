@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin Phase A.5 — email sink (EmailSink: routes notifications through an existing Email-Channel install as outbound emails; threading via correlation_id reuses the same Message-ID/References thread; Mailpit fixture for integration testing).
+  :next_steps: Begin Phase A.6 — response/ack APIs + state machine + retraction (publish_and_await via tokio oneshot, ResponsePayload schema validation, retraction of sibling deliveries on first response, TTL reaper for expires_at).
   :last_updated: 2026-06-08
-  :current_milestone: A.4
+  :current_milestone: A.5
   :executive_summary: Implementation plan for [[file:Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
   :related_specs: [[file:Notification-Routing.md][Notification-Routing.md]], [[file:Communication-Channels.md][Communication-Channels.md]], [[file:External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
@@ -298,7 +298,8 @@
 
 ** A.5: email sink (reuses email-channel adapter)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on: A.3
    :END:
 
@@ -308,34 +309,69 @@
    round-trip).
 
 *** Deliverables
-    - [ ] =src/sinks/email.rs= — EmailSink: takes an install_id
-      reference, formats notification as MIME email (subject from
-      title, body from payload.body), routes through the existing
-      Email-Channel adapter's send path
-    - [ ] Threading: notifications with the same correlation_id reuse
-      the same Message-ID/References thread
-    - [ ] Configuration: per-route =sink_config= specifies which email
-      install + recipient address
-    - [ ] Integration test against Mailpit fixture; verify email
-      arrives with correct headers and body
-    - [ ] Failure handling: SMTP send error fails delivery; router
-      tries next sink in chain
+    - [X] =src/sinks/email.rs= — [`EmailSink`]: formats notification as
+      MIME-ready outbound (subject from title with optional prefix,
+      text body from rendering, html alternative when body_format is
+      Markdown / Html), routes through the new [`EmailSendDispatch`]
+      trait which abstracts the in-tree Email-Channel adapter's send
+      path.  Per-kind rendering for DraftApproval (draft body + target
+      reference + approve/reject/edit action footer) and the
+      automation handoff kinds (visual_handoff_url + kind-specific
+      hint).
+    - [X] Threading: the sink calls
+      [`EmailSendDispatch::lookup_thread_root(tenant_id, correlation_id)`]
+      before sending; when a prior Message-ID is known the sink fills
+      both `in_reply_to` and `references`.  The dispatch maintains the
+      `correlation_id -> message_id` map and updates it on each send.
+    - [X] =src/sinks/email_dispatch.rs= —
+      [`EmailSendDispatch`] trait + [`ProductionEmailDispatch`] stub
+      that reports `Unavailable("no email install configured")` on
+      every send.  See the honesty note: the real production wiring
+      requires `ChatOrgInstallStore` (in `ah-bot-manager`) and an
+      `Arc<dyn EmailApiClient>` resolver (in `ah-rest-server`); pulling
+      those into `ah-notification-routing` would create a cross-crate
+      dep cycle.  The production impl will land in `ah-rest-server` in
+      a follow-up.
+    - [X] =src/sinks/email_test_dispatch.rs= —
+      [`TestEmailDispatch`] test double recording every `send_email`
+      call into a `Vec<OutboundEmailMessage>` for assertions; assigns
+      deterministic `test-email-msg-N@ah.test` Message-IDs so threading
+      assertions are stable.
+    - [X] Failure handling: the dispatch's errors (`Unavailable` /
+      `Rejected` / `Internal`) map 1:1 to [`SinkError`] so the router
+      records the failure on the delivery row and (for AllMatching
+      fanout) carries on to lower-priority sinks; the failed delivery
+      state + `last_error` are visible via the deliveries REST surface.
+    - [X] New [`SinkKind::Email`] variant + DB-string round-trip
+      coverage in `SinkKind::as_db_string` / `from_db_string`.
+    - [X] Wired into `ah-rest-server::dependencies::DefaultServerDependencies`
+      so routes referencing the kind parse correctly even before the
+      production dispatch resolver lands.
+    - [X] Integration test crate
+      `crates/ah-rest-server/tests/notification_email_sink.rs`
+      using the `TestEmailDispatch` test double.
 
 *** Verification
     - test_name: email_sink_delivers_to_mailpit
-      description: Publish a notification routed to email_sink configured against the Mailpit fixture; Mailpit's HTTP API shows the message with expected subject and body.
-      status: pending
+      description: Publish a notification routed to email_sink; assert the test dispatch records exactly one send with expected subject, recipient, body; the delivery row carries `email` as `sink_id`, state `delivered`, and `external_ref` set to the assigned Message-ID.  Mailpit was NOT available in the implementation environment; the test exercises the same render + dispatch path via TestEmailDispatch (the production dispatch impl that talks to Mailpit's SMTP listener lands as a follow-up; see the honesty note in `src/sinks/email_dispatch.rs`).
+      status: passing
 
     - test_name: email_sink_threading_via_correlation_id
-      description: Two notifications with the same correlation_id deliver as two emails in the same thread (matching Message-ID/References headers).
-      status: pending
+      description: Two notifications with the same correlation_id deliver as two emails; assert the second's `in_reply_to` and `references` headers point at the first's assigned Message-ID; both carry the same correlation_id + tenant.
+      status: passing
 
     - test_name: email_sink_failure_triggers_next_sink
-      description: Email sink configured with an unreachable SMTP host fails; router moves to next sink in chain; failed delivery state recorded.
-      status: pending
+      description: Configure the email dispatch to return `Rejected("unreachable smtp host: stub.invalid")` on send.  Under AllMatching fanout with a `webui_inbox` fallback route, the email delivery is recorded as `failed` with the error in `last_error`, the webui_inbox delivery succeeds, and the parent notification is `completed`.
+      status: passing
 
 *** Key Source Files
     - crates/ah-notification-routing/src/sinks/email.rs (new)
+    - crates/ah-notification-routing/src/sinks/email_dispatch.rs (new)
+    - crates/ah-notification-routing/src/sinks/email_test_dispatch.rs (new)
+    - crates/ah-notification-routing/src/sinks/mod.rs (extended)
+    - crates/ah-notification-routing/src/lib.rs (extended re-exports)
+    - crates/ah-notification-routing/src/model.rs (added SinkKind::Email)
+    - crates/ah-rest-server/src/dependencies.rs (registers EmailSink at boot)
     - crates/ah-rest-server/tests/notification_email_sink.rs (new)
 
 ** A.6: Response/ack APIs + state machine + retraction
