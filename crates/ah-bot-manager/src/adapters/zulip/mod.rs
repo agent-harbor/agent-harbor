@@ -80,8 +80,8 @@ mod tests;
 
 pub use client::{
     DEFAULT_ZULIP_BASE_URL, EventQueueRegistration, MockZulipApiClient, RealZulipApiClient,
-    SendStreamMessageCall, SendDmMessageCall, ZULIP_CHANNEL_TYPE, ZulipApiClient, ZulipError,
+    SendDmMessageCall, SendStreamMessageCall, ZULIP_CHANNEL_TYPE, ZulipApiClient, ZulipError,
     ZulipEvent, ZulipMessage, ZulipStream, ZulipTopic, ZulipUser,
 };
 pub use events::{ParsedZulipChatKind, ParsedZulipEvent, parse_inbound};
-pub use topic::{render_mention, render_spoiler_block, render_code_block};
+pub use topic::{render_code_block, render_mention, render_spoiler_block};

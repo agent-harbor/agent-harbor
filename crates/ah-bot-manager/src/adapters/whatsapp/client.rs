@@ -353,13 +353,25 @@ impl RealWhatsAppApiClient {
         token: &str,
         body: &Value,
     ) -> Result<Value, WhatsAppError> {
-        let resp =
-            self.http.post(url).bearer_auth(token).json(body).send().await.map_err(WhatsAppError::from)?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .map_err(WhatsAppError::from)?;
         Self::decode_response(resp).await
     }
 
     async fn get_json(&self, url: &str, token: &str) -> Result<Value, WhatsAppError> {
-        let resp = self.http.get(url).bearer_auth(token).send().await.map_err(WhatsAppError::from)?;
+        let resp = self
+            .http
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(WhatsAppError::from)?;
         Self::decode_response(resp).await
     }
 
@@ -594,10 +606,8 @@ fn write_file_field(
 ) {
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     body.extend_from_slice(
-        format!(
-            "Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n",
-        )
-        .as_bytes(),
+        format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n",)
+            .as_bytes(),
     );
     body.extend_from_slice(format!("Content-Type: {content_type}\r\n\r\n").as_bytes());
     body.extend_from_slice(bytes);
@@ -668,8 +678,8 @@ pub fn interactive_payload_to_json(to: &str, payload: &InteractivePayload) -> Va
 
 /// In-process [`WhatsAppApiClient`] for tests that do not want to spin
 /// up a wiremock instance — used by the cross-network matrix harness
-/// + by the adapter unit tests.  Records every outbound call into an
-/// in-memory outbox and emits synthetic wamids of the form
+/// plus by the adapter unit tests.  Records every outbound call into
+/// an in-memory outbox and emits synthetic wamids of the form
 /// `wamid.mock-<n>`.
 ///
 /// State is `Arc<Mutex<…>>` and the wrapper is cheap to clone.
@@ -708,12 +718,20 @@ impl MockWhatsAppApiClient {
 
     /// Snapshot of every `send_interactive_message` call.
     pub fn interactive_outbox(&self) -> Vec<SendInteractiveMessageCall> {
-        self.inner.interactive_outbox.lock().expect("mock interactive outbox lock").clone()
+        self.inner
+            .interactive_outbox
+            .lock()
+            .expect("mock interactive outbox lock")
+            .clone()
     }
 
     /// Snapshot of every `mark_as_read` call.
     pub fn mark_as_read_outbox(&self) -> Vec<MarkAsReadCall> {
-        self.inner.mark_as_read_outbox.lock().expect("mock mark-as-read outbox lock").clone()
+        self.inner
+            .mark_as_read_outbox
+            .lock()
+            .expect("mock mark-as-read outbox lock")
+            .clone()
     }
 
     /// Snapshot of every `upload_media` call.
@@ -791,7 +809,11 @@ impl WhatsAppApiClient for MockWhatsAppApiClient {
             to: to.to_string(),
             payload: interactive.clone(),
         };
-        self.inner.interactive_outbox.lock().expect("mock interactive outbox lock").push(call);
+        self.inner
+            .interactive_outbox
+            .lock()
+            .expect("mock interactive outbox lock")
+            .push(call);
         Ok(self.allocate_wamid())
     }
 
@@ -804,7 +826,11 @@ impl WhatsAppApiClient for MockWhatsAppApiClient {
             install_id: install.id.clone(),
             message_id: message_id.to_string(),
         };
-        self.inner.mark_as_read_outbox.lock().expect("mock mark-as-read outbox lock").push(call);
+        self.inner
+            .mark_as_read_outbox
+            .lock()
+            .expect("mock mark-as-read outbox lock")
+            .push(call);
         Ok(())
     }
 
@@ -845,11 +871,8 @@ impl WhatsAppApiClient for MockWhatsAppApiClient {
         &self,
         install: &OrgInstall,
     ) -> Result<BusinessProfile, WhatsAppError> {
-        let phone_number_id = install
-            .extra
-            .get("phone_number_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let phone_number_id =
+            install.extra.get("phone_number_id").and_then(Value::as_str).unwrap_or("");
         let store = self.inner.business_profiles.lock().expect("mock business profile lock");
         if let Some(p) = store.get(phone_number_id) {
             return Ok(p.clone());

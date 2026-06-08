@@ -565,11 +565,9 @@ impl Default for ServerConfig {
             irc_flood_rate: ah_bot_manager::DEFAULT_IRC_FLOOD_RATE_PER_SEC,
             irc_flood_burst: ah_bot_manager::DEFAULT_IRC_FLOOD_BURST,
             // Zulip-Channel M3.
-            zulip_max_concurrent_polls:
-                crate::zulip_inbound::DEFAULT_ZULIP_MAX_CONCURRENT_POLLS,
+            zulip_max_concurrent_polls: crate::zulip_inbound::DEFAULT_ZULIP_MAX_CONCURRENT_POLLS,
             // Matrix-Channel M3.
-            matrix_max_concurrent_syncs:
-                crate::matrix_inbound::DEFAULT_MATRIX_MAX_CONCURRENT_SYNCS,
+            matrix_max_concurrent_syncs: crate::matrix_inbound::DEFAULT_MATRIX_MAX_CONCURRENT_SYNCS,
         }
     }
 }

@@ -345,7 +345,8 @@ mod tests {
             "ubuntu-zfs-x86_64",
             "ubuntu-zfs-aarch64",
         ] {
-            let cmd = fetch_command(name).unwrap_or_else(|| panic!("{} missing fetch command", name));
+            let cmd =
+                fetch_command(name).unwrap_or_else(|| panic!("{} missing fetch command", name));
             assert!(
                 cmd.starts_with("gh release download --repo agent-harbor/agent-harbor"),
                 "{}: unexpected fetch command: {}",

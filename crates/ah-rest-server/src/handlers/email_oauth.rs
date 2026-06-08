@@ -126,9 +126,7 @@ pub async fn install(
     )
     .await
     {
-        return Err(ServerError::BadRequest(format!(
-            "IMAP LOGIN failed: {err}"
-        )));
+        return Err(ServerError::BadRequest(format!("IMAP LOGIN failed: {err}")));
     }
 
     // 2. SMTP NOOP check (with optional AUTH PLAIN).
@@ -141,9 +139,7 @@ pub async fn install(
     )
     .await
     {
-        return Err(ServerError::BadRequest(format!(
-            "SMTP auth failed: {err}"
-        )));
+        return Err(ServerError::BadRequest(format!("SMTP auth failed: {err}")));
     }
 
     let tenant_id = TenantId::new(&req.tenant_id)
@@ -162,10 +158,8 @@ pub async fn install(
         .await
         .map_err(|e| ServerError::Internal(format!("encrypt smtp password: {e}")))?;
 
-    let webhook_secret = req
-        .webhook_secret_override
-        .clone()
-        .unwrap_or_else(ah_bot_manager::fresh_jti);
+    let webhook_secret =
+        req.webhook_secret_override.clone().unwrap_or_else(ah_bot_manager::fresh_jti);
 
     // 4. Create the tombstone channels row (every install rolls up to a
     // channels row — that's the registry's invariant).

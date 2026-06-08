@@ -361,8 +361,9 @@ async fn zulip_install_validates_api_key() {
         database_path: fresh_db_path(),
         ..ServerConfig::default()
     };
-    let bad_server =
-        Server::with_state(bad_config.clone(), state2.clone()).await.expect("bad server");
+    let bad_server = Server::with_state(bad_config.clone(), state2.clone())
+        .await
+        .expect("bad server");
     let bad_bound = bad_server.bind().await.expect("bad bind");
     let bad_addr = bad_bound.local_addr();
     let bad_serve = tokio::spawn(async move {
@@ -487,11 +488,8 @@ async fn zulip_user_bind_via_dm_token() {
         .and_then(|v| v.as_str())
         .expect("response carries token")
         .to_string();
-    let instructions = body
-        .get("instructions")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let instructions =
+        body.get("instructions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     assert!(
         instructions.iter().any(|s| {
             s.as_str()
@@ -559,9 +557,7 @@ async fn zulip_user_bind_via_dm_token() {
             recorded.iter().any(|r| {
                 let body_text = String::from_utf8_lossy(&r.body);
                 let form: HashMap<String, String> =
-                    url::form_urlencoded::parse(body_text.as_bytes())
-                        .into_owned()
-                        .collect();
+                    url::form_urlencoded::parse(body_text.as_bytes()).into_owned().collect();
                 form.get("type").map(String::as_str) == Some("private")
                     && form
                         .get("content")
@@ -876,9 +872,7 @@ async fn zulip_stream_flow_b_workspace_picker() {
             recorded.iter().any(|r| {
                 let body_text = String::from_utf8_lossy(&r.body);
                 let form: HashMap<String, String> =
-                    url::form_urlencoded::parse(body_text.as_bytes())
-                        .into_owned()
-                        .collect();
+                    url::form_urlencoded::parse(body_text.as_bytes()).into_owned().collect();
                 if form.get("type").map(String::as_str) != Some("private") {
                     return false;
                 }
@@ -1079,7 +1073,10 @@ async fn zulip_per_topic_override() {
         async move { i.seen().len() >= 2 }
     })
     .await;
-    assert!(saw_both, "both inbound messages must reach the inner dispatcher");
+    assert!(
+        saw_both,
+        "both inbound messages must reach the inner dispatcher"
+    );
 
     let seen = inner.seen();
     assert_eq!(seen.len(), 2, "exactly two inbound messages observed");

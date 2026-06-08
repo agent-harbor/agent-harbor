@@ -41,9 +41,7 @@ use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
 use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
-use ah_rest_server::email_inbound::{
-    ScriptedEmailDispatcher, SingleEmailClientResolver,
-};
+use ah_rest_server::email_inbound::{ScriptedEmailDispatcher, SingleEmailClientResolver};
 use cfdkim::DkimPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
 
@@ -66,8 +64,7 @@ Cm1Yqz232a9Mn4u92LfBqtb9FOAaSQJAXfjavk67Rz1cnQffKLm8QuS9ooGTCJLJ\n\
 rmhhERw+M4M/uA==\n\
 -----END PRIVATE KEY-----\n";
 
-const TEST_DKIM_PUBLIC_TXT_RECORD: &str =
-    "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC/1Tp0ENuXFCVaTM+sYzzS382w/mW7lgXO4MgwETKKKlWvZDi4na6uZcZLeyuDW/AnBPfjsaWQUONkZC7zBhwGvta4KGMrEw0TiaLczh4RithKbzaJyeMEGGPJKrza4rWUfnXIftaLTgWwp+Lf+oIbB0CEnrQwz2aWa+BtFzrR1QIDAQAB";
+const TEST_DKIM_PUBLIC_TXT_RECORD: &str = "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC/1Tp0ENuXFCVaTM+sYzzS382w/mW7lgXO4MgwETKKKlWvZDi4na6uZcZLeyuDW/AnBPfjsaWQUONkZC7zBhwGvta4KGMrEw0TiaLczh4RithKbzaJyeMEGGPJKrza4rWUfnXIftaLTgWwp+Lf+oIbB0CEnrQwz2aWa+BtFzrR1QIDAQAB";
 
 const TEST_SELECTOR: &str = "ahtest";
 const TEST_FROM_DOMAIN: &str = "example.com";
@@ -118,12 +115,10 @@ fn build_signed_message(message_id: &str, subject: &str, body: &str) -> Vec<u8> 
 }
 
 fn fixture_resolver() -> Arc<StaticDkimResolver> {
-    Arc::new(
-        StaticDkimResolver::new().with_record(
-            format!("{TEST_SELECTOR}._domainkey.{TEST_FROM_DOMAIN}"),
-            vec![TEST_DKIM_PUBLIC_TXT_RECORD.to_string()],
-        ),
-    )
+    Arc::new(StaticDkimResolver::new().with_record(
+        format!("{TEST_SELECTOR}._domainkey.{TEST_FROM_DOMAIN}"),
+        vec![TEST_DKIM_PUBLIC_TXT_RECORD.to_string()],
+    ))
 }
 
 async fn seed_email_install(
@@ -209,9 +204,8 @@ async fn email_m1_mailpit_inbound_to_outbound() {
         mailpit.http_api.clone(),
         resolver,
     ));
-    let dispatcher = ScriptedEmailDispatcher::new(
-        "Acknowledged — Email-Channel M1 scripted reply.",
-    );
+    let dispatcher =
+        ScriptedEmailDispatcher::new("Acknowledged — Email-Channel M1 scripted reply.");
 
     state.email_dispatcher = Some(dispatcher.clone());
     state.email_api_per_row = Some(Arc::new(SingleEmailClientResolver {
@@ -279,7 +273,12 @@ async fn email_m1_mailpit_inbound_to_outbound() {
     let reply = reply_message.unwrap_or_else(|| {
         let snapshot: Vec<String> = last_list
             .iter()
-            .map(|m| format!("id={} subject={:?} from={:?}", m.id, m.subject, m.from.address))
+            .map(|m| {
+                format!(
+                    "id={} subject={:?} from={:?}",
+                    m.id, m.subject, m.from.address
+                )
+            })
             .collect();
         panic!(
             "scripted reply not visible in Mailpit outbox within 5s; \
@@ -362,8 +361,7 @@ async fn email_m1_threading_preserves_message_id() {
         let list = mailpit.list_messages().await.expect("list");
         if let Some(reply) = list.into_iter().find(|m| {
             m.subject == "Re: existing thread"
-                && m.message_id.trim_start_matches('<').trim_end_matches('>')
-                    != inbound_message_id
+                && m.message_id.trim_start_matches('<').trim_end_matches('>') != inbound_message_id
         }) {
             got_reply = Some(reply);
             break;

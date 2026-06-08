@@ -86,9 +86,11 @@ impl RawIrcSession {
 
     async fn read_line(&mut self) -> Option<String> {
         let mut buf = String::new();
-        match tokio::time::timeout(Duration::from_millis(500), self.reader.read_line(&mut buf)).await {
+        match tokio::time::timeout(Duration::from_millis(500), self.reader.read_line(&mut buf))
+            .await
+        {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => None,
-            Ok(Ok(_)) => Some(buf.trim_end_matches(|c| c == '\r' || c == '\n').to_string()),
+            Ok(Ok(_)) => Some(buf.trim_end_matches(['\r', '\n']).to_string()),
         }
     }
 
@@ -96,11 +98,7 @@ impl RawIrcSession {
     /// `sasl_creds` is `Some((user, pass))`, we negotiate CAP REQ
     /// :sasl and AUTHENTICATE.  Otherwise we just NICK + USER and read
     /// past `001 RPL_WELCOME`.
-    async fn handshake(
-        &mut self,
-        nick: &str,
-        sasl_creds: Option<(&str, &str)>,
-    ) {
+    async fn handshake(&mut self, nick: &str, sasl_creds: Option<(&str, &str)>) {
         self.write_line("CAP LS 302").await;
         self.write_line(&format!("NICK {nick}")).await;
         self.write_line(&format!("USER {nick} 0 * :{nick}")).await;
@@ -108,7 +106,9 @@ impl RawIrcSession {
             self.write_line("CAP REQ :sasl").await;
             // Wait for ACK
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.contains(" CAP ") && line.contains(" ACK ") && line.contains("sasl") {
                     break;
                 }
@@ -120,7 +120,9 @@ impl RawIrcSession {
             self.write_line("AUTHENTICATE PLAIN").await;
             // Wait for `AUTHENTICATE +`
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.starts_with("AUTHENTICATE +") || line.contains(" AUTHENTICATE +") {
                     break;
                 }
@@ -130,11 +132,17 @@ impl RawIrcSession {
             self.write_line(&format!("AUTHENTICATE {payload}")).await;
             // Wait for 903 SASLSUCCESS or 904/905/906/907 failure.
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.contains(" 903 ") {
                     break;
                 }
-                if line.contains(" 904 ") || line.contains(" 905 ") || line.contains(" 906 ") || line.contains(" 907 ") {
+                if line.contains(" 904 ")
+                    || line.contains(" 905 ")
+                    || line.contains(" 906 ")
+                    || line.contains(" 907 ")
+                {
                     panic!("SASL failed: {line}");
                 }
                 respond_ping_if_any(&line, &mut self.writer).await;
@@ -145,7 +153,9 @@ impl RawIrcSession {
         }
         // Wait for 001 RPL_WELCOME.
         loop {
-            let Some(line) = self.read_line().await else { continue };
+            let Some(line) = self.read_line().await else {
+                continue;
+            };
             if line.contains(" 001 ") {
                 break;
             }
@@ -158,12 +168,18 @@ impl RawIrcSession {
     }
 
     /// Read lines until one matches `pred`, or the deadline elapses.
-    async fn wait_for_line<F>(&mut self, deadline: std::time::Instant, mut pred: F) -> Option<String>
+    async fn wait_for_line<F>(
+        &mut self,
+        deadline: std::time::Instant,
+        mut pred: F,
+    ) -> Option<String>
     where
         F: FnMut(&str) -> bool,
     {
         while std::time::Instant::now() < deadline {
-            let Some(line) = self.read_line().await else { continue };
+            let Some(line) = self.read_line().await else {
+                continue;
+            };
             respond_ping_if_any(&line, &mut self.writer).await;
             if pred(&line) {
                 return Some(line);
@@ -185,6 +201,10 @@ async fn respond_ping_if_any(line: &str, writer: &mut WriteHalf<TcpStream>) {
 // Install seeding
 // ---------------------------------------------------------------------------
 
+// reason: this test seed helper aggregates the IRC install fixture
+// inputs; collapsing them into a struct would just duplicate the
+// fields without simplifying the call sites.
+#[allow(clippy::too_many_arguments)]
 async fn seed_irc_install(
     channel_store: &dyn ChannelStore,
     install_store: &ChatOrgInstallStore,
@@ -258,16 +278,12 @@ async fn irc_m1_ergo_inbound_to_outbound() {
 
     // Pre-register the bot's SASL account on ergo so the supervisor
     // can SASL-PLAIN authenticate as it.
-    ergo.register_account(BOT_NICK, BOT_PASSWORD)
-        .await
-        .expect("register ahbot");
+    ergo.register_account(BOT_NICK, BOT_PASSWORD).await.expect("register ahbot");
 
     // Pre-register alice — only needed because Flow B of the test
     // exercises SASL on the alice side too (so JOIN echoes carry an
     // `account=alice` tag).
-    ergo.register_account("alice", "alicepass1")
-        .await
-        .expect("register alice");
+    ergo.register_account("alice", "alicepass1").await.expect("register alice");
 
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -289,8 +305,7 @@ async fn irc_m1_ergo_inbound_to_outbound() {
     )
     .await;
 
-    let dispatcher =
-        ScriptedIrcDispatcher::new("ack — irc-channel m1 scripted reply");
+    let dispatcher = ScriptedIrcDispatcher::new("ack — irc-channel m1 scripted reply");
     state.irc_dispatcher = Some(dispatcher.clone());
 
     let server = Server::with_state(config, state.clone()).await.expect("server");
@@ -326,8 +341,7 @@ async fn irc_m1_ergo_inbound_to_outbound() {
     let reply_deadline = std::time::Instant::now() + Duration::from_secs(5);
     let reply_line = alice
         .wait_for_line(reply_deadline, |line| {
-            line.contains(&format!(":{BOT_NICK}!"))
-                && line.contains(" PRIVMSG #testroom :")
+            line.contains(&format!(":{BOT_NICK}!")) && line.contains(" PRIVMSG #testroom :")
         })
         .await;
 
@@ -364,12 +378,8 @@ async fn irc_m1_pm_inbound_to_outbound() {
     let host = "127.0.0.1";
     let port = ergo.tcp_port();
 
-    ergo.register_account(BOT_NICK, BOT_PASSWORD)
-        .await
-        .expect("register ahbot");
-    ergo.register_account("alice", "alicepass1")
-        .await
-        .expect("register alice");
+    ergo.register_account(BOT_NICK, BOT_PASSWORD).await.expect("register ahbot");
+    ergo.register_account("alice", "alicepass1").await.expect("register alice");
 
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -426,15 +436,17 @@ async fn irc_m1_pm_inbound_to_outbound() {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert!(bot_ready, "bot nick must be visible on the network within 5s");
+    assert!(
+        bot_ready,
+        "bot nick must be visible on the network within 5s"
+    );
 
     alice.privmsg(BOT_NICK, "hello bot, this is a PM").await;
 
     let reply_deadline = std::time::Instant::now() + Duration::from_secs(5);
     let reply_line = alice
         .wait_for_line(reply_deadline, |line| {
-            line.contains(&format!(":{BOT_NICK}!"))
-                && line.contains(" PRIVMSG alice :")
+            line.contains(&format!(":{BOT_NICK}!")) && line.contains(" PRIVMSG alice :")
         })
         .await;
 
@@ -482,25 +494,22 @@ fn irc_m1_mention_detection() {
         "agentbot",
         "@agentbot foo",
         "@agentbot",
-        "AGENTBOT: foo", // case-insensitive
+        "AGENTBOT: foo",   // case-insensitive
         "  agentbot: foo", // leading whitespace OK
     ];
     for body in positives {
-        assert!(
-            is_channel_mention(body, bot),
-            "expected mention: {body:?}",
-        );
+        assert!(is_channel_mention(body, bot), "expected mention: {body:?}",);
     }
 
     // Negative cases: bot is NOT at the start, or the prefix is part
     // of a longer word.
     let negatives = [
-        "hello agentbot",         // not at start
-        "say hi to agentbot",     // not at start
-        "agentbotty: foo",        // longer word
-        "agentbot2",              // bare alphanumeric extension
-        "",                       // empty body
-        "  ",                     // whitespace only
+        "hello agentbot",     // not at start
+        "say hi to agentbot", // not at start
+        "agentbotty: foo",    // longer word
+        "agentbot2",          // bare alphanumeric extension
+        "",                   // empty body
+        "  ",                 // whitespace only
     ];
     for body in negatives {
         assert!(

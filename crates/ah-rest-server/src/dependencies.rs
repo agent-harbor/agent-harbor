@@ -152,6 +152,25 @@ impl DefaultServerDependencies {
     }
 
     async fn build(config: ServerConfig, start_executor: bool) -> Result<Self> {
+        // Notification-Routing A.1 wires its own SqlitePool against the
+        // same database URL (sqlite only — postgres support lands later).
+        // Captured here so we can build the store after the main DB.
+        let nr_sqlite_url: Option<String> = if config.database_path == ":memory:" {
+            // In-memory + a separate pool would be a different database
+            // (sqlite memory isolation).  Skip notification-routing
+            // wiring for the in-memory dev path; tests that exercise it
+            // pass a file path.
+            None
+        } else if config.database_path.starts_with("postgres:")
+            || config.database_path.starts_with("postgresql:")
+        {
+            None
+        } else if config.database_path.starts_with("sqlite:") {
+            Some(config.database_path.clone())
+        } else {
+            Some(format!("sqlite:{}", config.database_path))
+        };
+
         let db = if config.database_path == ":memory:" {
             Arc::new(Database::open_in_memory().await?)
         } else {
@@ -168,6 +187,28 @@ impl DefaultServerDependencies {
             };
             Arc::new(Database::open(&db_url, &Default::default()).await?)
         };
+
+        // Notification-Routing A.1: open a dedicated SqlitePool against
+        // the same DB path and run the embedded migrations.  Failures
+        // here are logged but do NOT block server boot — the notification
+        // routes endpoints will surface 503 until the store is wired.
+        let notification_routes: Option<Arc<ah_notification_routing::NotificationStore>> =
+            match nr_sqlite_url {
+                None => None,
+                Some(url) => {
+                    match ah_notification_routing::NotificationStore::open_at_url(&url).await {
+                        Ok(store) => Some(Arc::new(store)),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to open notification-routing store; \
+                                 /api/v1/notification-routes will return 503",
+                            );
+                            None
+                        }
+                    }
+                }
+            };
 
         // Create AHR event writer registry if recordings directory is configured
         let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
@@ -402,9 +443,7 @@ impl DefaultServerDependencies {
             // Email-Channel M3: quarantine store always present.  The
             // DMARC enforcer pushes onto it; the admin endpoint reads
             // from it.
-            email_quarantine: std::sync::Arc::new(
-                crate::email_inbound::QuarantineStore::new(),
-            ),
+            email_quarantine: std::sync::Arc::new(crate::email_inbound::QuarantineStore::new()),
             email_supervisor: None,
             // WhatsApp-Channel M1: dispatcher + per-row resolver
             // default to `None` so the webhook handler 200-accepts
@@ -420,9 +459,7 @@ impl DefaultServerDependencies {
             // WhatsApp-Channel M3: fresh in-memory rate-limit state +
             // metrics registry (per-install counters).  Empty at boot;
             // populated by the webhook + dispatcher on the hot path.
-            whatsapp_rate_limit: std::sync::Arc::new(
-                ah_bot_manager::WhatsAppRateLimitState::new(),
-            ),
+            whatsapp_rate_limit: std::sync::Arc::new(ah_bot_manager::WhatsAppRateLimitState::new()),
             whatsapp_metrics: std::sync::Arc::new(
                 crate::whatsapp_inbound::WhatsAppMetricsRegistry::new(),
             ),
@@ -459,6 +496,8 @@ impl DefaultServerDependencies {
             matrix_dispatcher: None,
             matrix_api_per_row: None,
             matrix_sync_worker: None,
+            // Notification-Routing A.1 — see top of `build` for the wiring.
+            notification_routes,
         };
 
         Ok(Self {

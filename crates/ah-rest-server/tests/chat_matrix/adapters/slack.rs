@@ -16,13 +16,13 @@ use ah_bot_manager::adapters::slack::signature::{
     SLACK_SIGNATURE_HEADER, SLACK_TIMESTAMP_HEADER, compute_signature,
 };
 use ah_bot_manager::{
-    ChannelStore, ChatBindingStore, ChatOrgInstallStore, ChatRoomBindingStore,
-    CreateChannelParams, CreateOrgInstallParams, JtiSeenSet, MockSlackApiClient,
+    ChannelStore, ChatBindingStore, ChatOrgInstallStore, ChatRoomBindingStore, CreateChannelParams,
+    CreateOrgInstallParams, JtiSeenSet, MockSlackApiClient,
 };
 use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
+use ah_rest_server::channel_inbound::{HandlerReply, test_handler::ScriptedHandler};
 use ah_rest_server::channel_inbound::{WorkspaceChoice, WorkspaceListLookup};
 use ah_rest_server::slack_inbound::{ProductionSlackDispatcher, SingleSlackClientResolver};
-use ah_rest_server::channel_inbound::{HandlerReply, test_handler::ScriptedHandler};
 
 use crate::chat_matrix::{ChatMatrixAdapter, ChatMatrixContext};
 
@@ -43,7 +43,10 @@ impl SlackMatrixAdapter {
     }
 
     fn next_team_id(&self) -> String {
-        format!("T_MATRIX_{:04}", self.team_seed.fetch_add(1, Ordering::SeqCst))
+        format!(
+            "T_MATRIX_{:04}",
+            self.team_seed.fetch_add(1, Ordering::SeqCst)
+        )
     }
 
     fn next_ts(&self) -> String {
@@ -78,8 +81,7 @@ impl SlackMatrixAdapter {
             client: mock.clone(),
         }));
 
-        let (handler, _seen_rx) =
-            ScriptedHandler::new(Vec::<Option<HandlerReply>>::new());
+        let (handler, _seen_rx) = ScriptedHandler::new(Vec::<Option<HandlerReply>>::new());
         let mut dispatcher = ProductionSlackDispatcher::new(
             state.db.clone(),
             TenantContext::default(),
@@ -93,8 +95,7 @@ impl SlackMatrixAdapter {
         .with_bot_user_id(BOT_USER_ID);
 
         if let Some(choices) = flow_b_choices {
-            dispatcher = dispatcher
-                .with_workspace_list(Arc::new(FixedWorkspaceList { choices }));
+            dispatcher = dispatcher.with_workspace_list(Arc::new(FixedWorkspaceList { choices }));
         }
 
         state.slack_dispatcher = Some(Arc::new(dispatcher));

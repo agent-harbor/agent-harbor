@@ -13,11 +13,8 @@
 //! path.  Assertions are network-agnostic — only the @mention syntax
 //! differs per network.
 
-#[allow(dead_code)]
 mod chat_matrix;
-#[allow(dead_code)]
 mod irc_fixtures;
-#[allow(dead_code)]
 mod matrix_fixtures;
 
 use crate::chat_matrix::adapters::slack::SlackMatrixAdapter;

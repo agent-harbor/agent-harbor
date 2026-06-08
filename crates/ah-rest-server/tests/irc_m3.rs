@@ -96,10 +96,11 @@ impl RawIrcSession {
 
     async fn read_line(&mut self) -> Option<String> {
         let mut buf = String::new();
-        match tokio::time::timeout(Duration::from_millis(500), self.reader.read_line(&mut buf)).await
+        match tokio::time::timeout(Duration::from_millis(500), self.reader.read_line(&mut buf))
+            .await
         {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => None,
-            Ok(Ok(_)) => Some(buf.trim_end_matches(|c| c == '\r' || c == '\n').to_string()),
+            Ok(Ok(_)) => Some(buf.trim_end_matches(['\r', '\n']).to_string()),
         }
     }
 
@@ -110,7 +111,9 @@ impl RawIrcSession {
         if let Some((user, pass)) = sasl_creds {
             self.write_line("CAP REQ :sasl").await;
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.contains(" CAP ") && line.contains(" ACK ") && line.contains("sasl") {
                     break;
                 }
@@ -121,7 +124,9 @@ impl RawIrcSession {
             }
             self.write_line("AUTHENTICATE PLAIN").await;
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.starts_with("AUTHENTICATE +") || line.contains(" AUTHENTICATE +") {
                     break;
                 }
@@ -130,7 +135,9 @@ impl RawIrcSession {
             let payload = ah_bot_manager::build_sasl_plain_payload(user, pass);
             self.write_line(&format!("AUTHENTICATE {payload}")).await;
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.contains(" 903 ") {
                     break;
                 }
@@ -148,7 +155,9 @@ impl RawIrcSession {
             self.write_line("CAP END").await;
         }
         loop {
-            let Some(line) = self.read_line().await else { continue };
+            let Some(line) = self.read_line().await else {
+                continue;
+            };
             if line.contains(" 001 ") {
                 break;
             }
@@ -169,7 +178,9 @@ impl RawIrcSession {
         F: FnMut(&str) -> bool,
     {
         while std::time::Instant::now() < deadline {
-            let Some(line) = self.read_line().await else { continue };
+            let Some(line) = self.read_line().await else {
+                continue;
+            };
             respond_ping_if_any(&line, &mut self.writer).await;
             if pred(&line) {
                 return Some(line);
@@ -181,7 +192,9 @@ impl RawIrcSession {
     async fn drain_until(&mut self, deadline: std::time::Instant) -> Vec<String> {
         let mut lines = Vec::new();
         while std::time::Instant::now() < deadline {
-            let Some(line) = self.read_line().await else { continue };
+            let Some(line) = self.read_line().await else {
+                continue;
+            };
             respond_ping_if_any(&line, &mut self.writer).await;
             lines.push(line);
         }
@@ -201,6 +214,10 @@ async fn respond_ping_if_any(line: &str, writer: &mut WriteHalf<TcpStream>) {
 // Install seeding
 // ---------------------------------------------------------------------------
 
+// reason: this test seed helper aggregates the IRC install fixture
+// inputs; collapsing them into a struct would just duplicate the
+// fields without simplifying the call sites.
+#[allow(clippy::too_many_arguments)]
 async fn seed_irc_install(
     channel_store: &dyn ChannelStore,
     install_store: &ChatOrgInstallStore,
@@ -297,9 +314,7 @@ impl IrcInboundDispatcher for PerTenantRecordingDispatcher {
             .push(ctx.body.clone());
         // Echo back so tests can ALSO observe the round trip.
         let mut guard = connection.lock().await;
-        let _ = guard
-            .send_privmsg(&ctx.reply_target, &self.reply_body)
-            .await;
+        let _ = guard.send_privmsg(&ctx.reply_target, &self.reply_body).await;
         Ok(())
     }
 }
@@ -341,9 +356,7 @@ impl IrcInboundDispatcher for BurstScriptedDispatcher {
         }
         let mut guard = connection.lock().await;
         for i in 1..=self.burst_lines {
-            let _ = guard
-                .send_privmsg(&ctx.reply_target, &format!("flood-{i}"))
-                .await;
+            let _ = guard.send_privmsg(&ctx.reply_target, &format!("flood-{i}")).await;
         }
         Ok(())
     }
@@ -360,8 +373,14 @@ async fn irc_reconnect_with_backoff() {
     // Step 1 — start ergo #1 and wire the supervisor against it.
     let ergo_a = ErgoFixture::start().await;
     let port = ergo_a.tcp_port();
-    ergo_a.register_account(BOT_NICK, BOT_PASSWORD).await.expect("register bot at A");
-    ergo_a.register_account("alice", "alicepass1").await.expect("register alice at A");
+    ergo_a
+        .register_account(BOT_NICK, BOT_PASSWORD)
+        .await
+        .expect("register bot at A");
+    ergo_a
+        .register_account("alice", "alicepass1")
+        .await
+        .expect("register alice at A");
 
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -451,8 +470,14 @@ async fn irc_reconnect_with_backoff() {
     // same-port strategy avoids depending on a long backoff cap +
     // an install-metadata mutation visibility window.
     let ergo_b = ErgoFixture::start_on_port(port).await;
-    ergo_b.register_account(BOT_NICK, BOT_PASSWORD).await.expect("register bot at B");
-    ergo_b.register_account("alice", "alicepass1").await.expect("register alice at B");
+    ergo_b
+        .register_account(BOT_NICK, BOT_PASSWORD)
+        .await
+        .expect("register bot at B");
+    ergo_b
+        .register_account("alice", "alicepass1")
+        .await
+        .expect("register alice at B");
 
     // Step 6 — alice (B) connects + waits for the bot to JOIN
     // #m3reconnect (proving the worker reconnected).  The reconnect
@@ -474,7 +499,7 @@ async fn irc_reconnect_with_backoff() {
         .wait_for_line(deadline, |l| {
             // The bot's JOIN echo: `:ahbot!… JOIN #m3reconnect`
             // OR (race winner) NAMES burst listing the bot.
-            (l.starts_with(&bot_prefix) && l.contains(&format!(" JOIN ")) && l.contains("#m3reconnect"))
+            (l.starts_with(&bot_prefix) && l.contains(" JOIN ") && l.contains("#m3reconnect"))
                 || (l.contains(" 353 ") && l.contains("#m3reconnect") && l.contains(BOT_NICK))
         })
         .await;
@@ -594,10 +619,7 @@ async fn irc_flood_protection_token_bucket() {
     // Filter to bot-PRIVMSG-to-#m3flood lines.
     let bot_msgs: Vec<&str> = lines
         .iter()
-        .filter(|l| {
-            l.contains(&format!(":{BOT_NICK}!"))
-                && l.contains(" PRIVMSG #m3flood :flood-")
-        })
+        .filter(|l| l.contains(&format!(":{BOT_NICK}!")) && l.contains(" PRIVMSG #m3flood :flood-"))
         .map(|s| s.as_str())
         .collect();
     assert_eq!(
@@ -728,9 +750,7 @@ async fn irc_concurrent_install_supervisor() {
     // alice2 says hello on ergo 3.  Each message MUST land ONLY on
     // its own install's bucket of `seen` events.
     for (i, alice) in alices.iter_mut().enumerate() {
-        alice
-            .privmsg("#m3multi", &format!("{BOT_NICK}: hello-from-{i}"))
-            .await;
+        alice.privmsg("#m3multi", &format!("{BOT_NICK}: hello-from-{i}")).await;
     }
 
     // Poll up to 15s for all three messages to arrive at the
@@ -741,7 +761,7 @@ async fn irc_concurrent_install_supervisor() {
     while std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let snap = dispatcher.snapshot();
-        if installs.iter().all(|id| snap.get(id).map_or(false, |v| !v.is_empty())) {
+        if installs.iter().all(|id| snap.get(id).is_some_and(|v| !v.is_empty())) {
             all_seen = true;
             break;
         }
@@ -776,4 +796,3 @@ async fn irc_concurrent_install_supervisor() {
 
     serve.abort();
 }
-

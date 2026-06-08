@@ -62,8 +62,7 @@ rmhhERw+M4M/uA==\n\
 /// ```text
 /// openssl rsa -in private.pem -pubout -outform DER | base64 -w0
 /// ```
-const TEST_DKIM_PUBLIC_TXT_RECORD: &str =
-    "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC/1Tp0ENuXFCVaTM+sYzzS382w/mW7lgXO4MgwETKKKlWvZDi4na6uZcZLeyuDW/AnBPfjsaWQUONkZC7zBhwGvta4KGMrEw0TiaLczh4RithKbzaJyeMEGGPJKrza4rWUfnXIftaLTgWwp+Lf+oIbB0CEnrQwz2aWa+BtFzrR1QIDAQAB";
+const TEST_DKIM_PUBLIC_TXT_RECORD: &str = "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC/1Tp0ENuXFCVaTM+sYzzS382w/mW7lgXO4MgwETKKKlWvZDi4na6uZcZLeyuDW/AnBPfjsaWQUONkZC7zBhwGvta4KGMrEw0TiaLczh4RithKbzaJyeMEGGPJKrza4rWUfnXIftaLTgWwp+Lf+oIbB0CEnrQwz2aWa+BtFzrR1QIDAQAB";
 
 const TEST_SELECTOR: &str = "ahtest";
 const TEST_DOMAIN: &str = "example.com";
@@ -115,12 +114,10 @@ fn build_signed_email(body: &str) -> Vec<u8> {
 }
 
 fn fixture_resolver() -> Arc<StaticDkimResolver> {
-    Arc::new(
-        StaticDkimResolver::new().with_record(
-            format!("{TEST_SELECTOR}._domainkey.{TEST_DOMAIN}"),
-            vec![TEST_DKIM_PUBLIC_TXT_RECORD.to_string()],
-        ),
-    )
+    Arc::new(StaticDkimResolver::new().with_record(
+        format!("{TEST_SELECTOR}._domainkey.{TEST_DOMAIN}"),
+        vec![TEST_DKIM_PUBLIC_TXT_RECORD.to_string()],
+    ))
 }
 
 #[tokio::test]
@@ -180,20 +177,25 @@ fn email_mime_parse_extracts_threading_headers() {
     assert_eq!(parsed.in_reply_to.as_deref(), Some("reply-1@example.com"));
     assert_eq!(
         parsed.references,
-        vec!["root@example.com".to_string(), "reply-1@example.com".to_string()]
+        vec![
+            "root@example.com".to_string(),
+            "reply-1@example.com".to_string()
+        ]
     );
     assert_eq!(parsed.from, "alice@example.com");
     assert_eq!(
         parsed.to,
-        vec!["bot@acme.com".to_string(), "project-eng@acme.com".to_string()]
+        vec![
+            "bot@acme.com".to_string(),
+            "project-eng@acme.com".to_string()
+        ]
     );
     assert_eq!(parsed.cc, vec!["observer@acme.com".to_string()]);
     assert_eq!(parsed.subject, "Re: thread");
     assert!(parsed.text_body.contains("body content"));
 
     // The triggering thread id is the topmost References entry.
-    let event =
-        super::events::parse_email_event(0, raw, DkimResult::Pass).expect("build event");
+    let event = super::events::parse_email_event(0, raw, DkimResult::Pass).expect("build event");
     assert_eq!(event.thread_id, "root@example.com");
 
     // Addressed-mention contract: the bot's address matches To/Cc.

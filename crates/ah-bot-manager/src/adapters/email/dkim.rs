@@ -132,10 +132,7 @@ impl StaticDkimResolver {
 }
 
 impl Lookup for StaticDkimResolver {
-    fn lookup_txt<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<String>, DKIMError>> {
+    fn lookup_txt<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<String>, DKIMError>> {
         let result = self
             .records
             .get(name)

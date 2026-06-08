@@ -1942,8 +1942,7 @@ pub struct AppState {
     /// When `None`, the boot path does not spawn a `MailboxPollLoop`
     /// task — useful for non-email server boots and the unset-dispatcher
     /// onboarding tests.
-    pub email_dispatcher:
-        Option<std::sync::Arc<dyn crate::email_inbound::EmailInboundDispatcher>>,
+    pub email_dispatcher: Option<std::sync::Arc<dyn crate::email_inbound::EmailInboundDispatcher>>,
 
     /// Email-Channel M1: per-row Email API client resolver.  When
     /// `None`, the boot path constructs a fresh
@@ -1951,8 +1950,7 @@ pub struct AppState {
     /// resolver; tests override with a resolver that returns a
     /// per-row [`ah_bot_manager::MailpitHttpEmailApiClient`] +
     /// `StaticDkimResolver`.
-    pub email_api_per_row:
-        Option<std::sync::Arc<dyn crate::email_inbound::EmailApiClientResolver>>,
+    pub email_api_per_row: Option<std::sync::Arc<dyn crate::email_inbound::EmailApiClientResolver>>,
 
     /// Email-Channel M3: in-memory quarantine store for DMARC
     /// `p=quarantine` verdicts.  Always populated; the DMARC enforcer
@@ -1996,16 +1994,14 @@ pub struct AppState {
     /// the handler 200-acks Meta so the platform does not retry.  A
     /// background sweeper (spawned in `Server::with_state`) drains the
     /// queue once the pause window elapses.
-    pub whatsapp_rate_limit:
-        std::sync::Arc<ah_bot_manager::WhatsAppRateLimitState>,
+    pub whatsapp_rate_limit: std::sync::Arc<ah_bot_manager::WhatsAppRateLimitState>,
 
     /// WhatsApp-Channel M3: per-install observability counters.  Keyed
     /// by `chat_org_installs.id`.  Mutated by the production dispatcher
     /// and `SessionWindowAwareClient` to record session vs template
     /// outbound counts plus rate-limit hits.  Exposed via the
     /// `GET /api/v1/chat/whatsapp/metrics?install_id=<id>` endpoint.
-    pub whatsapp_metrics:
-        std::sync::Arc<crate::whatsapp_inbound::WhatsAppMetricsRegistry>,
+    pub whatsapp_metrics: std::sync::Arc<crate::whatsapp_inbound::WhatsAppMetricsRegistry>,
 
     /// IRC-Channel M1: optional dispatcher for inbound IRC PRIVMSG
     /// events.  When `None`, the boot path does NOT spawn the
@@ -2048,15 +2044,13 @@ pub struct AppState {
     /// install's `platform_base_url` carries the per-realm URL).
     /// Tests override with a per-row resolver that points at a wiremock
     /// instance.
-    pub zulip_api_per_row:
-        Option<std::sync::Arc<dyn crate::zulip_inbound::ZulipApiClientResolver>>,
+    pub zulip_api_per_row: Option<std::sync::Arc<dyn crate::zulip_inbound::ZulipApiClientResolver>>,
 
     /// Zulip-Channel M3: optional handle to the EventQueue long-poll
     /// supervisor.  Populated by [`crate::server::Server::bind`] when
     /// `zulip_dispatcher` and `zulip_api_per_row` are both wired and
     /// at least one Zulip install opts in to the event-queue transport.
-    pub zulip_supervisor:
-        Option<std::sync::Arc<crate::zulip_inbound::ZulipEventQueueSupervisor>>,
+    pub zulip_supervisor: Option<std::sync::Arc<crate::zulip_inbound::ZulipEventQueueSupervisor>>,
 
     /// Matrix-Channel M1: optional dispatcher for inbound Matrix
     /// `m.room.message` events.  When `None`, the boot path does NOT
@@ -2079,8 +2073,19 @@ pub struct AppState {
     /// when there are no active Matrix installs.  Owns one persistent
     /// /sync long-poll worker per active `chat_org_installs` row whose
     /// `channel_type = "matrix"`.
-    pub matrix_sync_worker:
-        Option<std::sync::Arc<crate::matrix_inbound::MatrixSyncSupervisor>>,
+    pub matrix_sync_worker: Option<std::sync::Arc<crate::matrix_inbound::MatrixSyncSupervisor>>,
+
+    /// Notification-Routing A.1: store for `notification_routes` (plus
+    /// the empty `notifications` / `notification_deliveries` tables that
+    /// land alongside in migration `0001_notifications.sql`).  The
+    /// CRUD REST surface at `/api/v1/notification-routes` reads + writes
+    /// through this store.
+    ///
+    /// `None` when the deps builder couldn't open the dedicated
+    /// notification SQLite pool — for example, in non-SQLite
+    /// deployments (PostgreSQL support lands in a follow-up).  When
+    /// `None`, the notification-routes endpoints return 503.
+    pub notification_routes: Option<std::sync::Arc<ah_notification_routing::NotificationStore>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

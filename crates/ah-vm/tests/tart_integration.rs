@@ -24,8 +24,8 @@
 #![allow(clippy::disallowed_methods)]
 
 use ah_vm::backends::tart::{
-    TartOrchestrator, CIRRUSLABS_LINUX_ARM_GOLDEN, CIRRUSLABS_MACOS_GOLDEN, DEFAULT_TART_PASSWORD,
-    DEFAULT_TART_USER,
+    CIRRUSLABS_LINUX_ARM_GOLDEN, CIRRUSLABS_MACOS_GOLDEN, DEFAULT_TART_PASSWORD, DEFAULT_TART_USER,
+    TartOrchestrator,
 };
 use ah_vm::{VmCreateOptions, VmOrchestrator};
 
@@ -198,16 +198,13 @@ fn integration_ah_vm_tart_backend_smoke() {
         return;
     }
     if !sshpass_available() {
-        println!(
-            "SKIP: sshpass not installed (brew install hudochenkov/sshpass/sshpass)"
-        );
+        println!("SKIP: sshpass not installed (brew install hudochenkov/sshpass/sshpass)");
         return;
     }
 
     let orch = TartOrchestrator::new_linux_arm().expect("new_linux_arm");
     // Pull (idempotent) + reap stale ephemerals.
-    orch.provision_baseline(None)
-        .expect("provision_baseline (tart pull)");
+    orch.provision_baseline(None).expect("provision_baseline (tart pull)");
     println!(
         "tart provision_baseline OK; default golden = {}",
         orch.golden_image()

@@ -200,8 +200,7 @@ impl ChatMatrixAdapter for ZulipMatrixAdapter {
             // the stream:topic key.
             platform_chat_or_project_id: thread_key,
             platform_user_id: "100".to_string(),
-            mock_client: Arc::new(self.threads.clone())
-                as Arc<dyn std::any::Any + Send + Sync>,
+            mock_client: Arc::new(self.threads.clone()) as Arc<dyn std::any::Any + Send + Sync>,
             mock_client_secondary: None,
             signing_secret: "n/a-zulip-uses-shared-secret-in-url".to_string(),
             webhook_secret: format!("wh-zulip-matrix-{suffix}"),
@@ -216,18 +215,10 @@ impl ChatMatrixAdapter for ZulipMatrixAdapter {
         self.threads.seed(&ctx.platform_chat_or_project_id, count);
     }
 
-    async fn fetch_thread_comment_count(
-        &self,
-        ctx: &ChatMatrixContext,
-    ) -> anyhow::Result<usize> {
-        self.threads
-            .count(&ctx.platform_chat_or_project_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no thread seeded for {}",
-                    ctx.platform_chat_or_project_id
-                )
-            })
+    async fn fetch_thread_comment_count(&self, ctx: &ChatMatrixContext) -> anyhow::Result<usize> {
+        self.threads.count(&ctx.platform_chat_or_project_id).ok_or_else(|| {
+            anyhow::anyhow!("no thread seeded for {}", ctx.platform_chat_or_project_id)
+        })
     }
 
     async fn lookup_bound_workspace(

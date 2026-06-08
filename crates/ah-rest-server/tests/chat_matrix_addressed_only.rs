@@ -26,9 +26,7 @@
 
 mod chat_matrix;
 mod email_fixtures;
-#[allow(dead_code)]
 mod irc_fixtures;
-#[allow(dead_code)]
 mod matrix_fixtures;
 
 use std::collections::HashMap;
@@ -55,10 +53,7 @@ struct SingleResolver {
 }
 
 impl EmailApiClientResolver for SingleResolver {
-    fn resolve(
-        &self,
-        _install: &ah_bot_manager::ChatOrgInstall,
-    ) -> Arc<dyn EmailApiClient> {
+    fn resolve(&self, _install: &ah_bot_manager::ChatOrgInstall) -> Arc<dyn EmailApiClient> {
         self.client.clone()
     }
 }
@@ -245,8 +240,8 @@ async fn chat_matrix_addressed_only_email() {
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_matrix_addressed_only_whatsapp() {
     use ah_bot_manager::MockWhatsAppApiClient;
-    use chat_matrix::adapters::whatsapp::WhatsAppMatrixAdapter;
     use chat_matrix::ChatMatrixAdapter;
+    use chat_matrix::adapters::whatsapp::WhatsAppMatrixAdapter;
 
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -271,10 +266,8 @@ async fn chat_matrix_addressed_only_whatsapp() {
         ..ServerConfig::default()
     };
 
-    let mut state = DefaultServerDependencies::new(config.clone())
-        .await
-        .expect("deps")
-        .into_state();
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
     let adapter = WhatsAppMatrixAdapter::new();
     let ctx = adapter

@@ -214,8 +214,7 @@ async fn wait_for_event_any_room(
         }
         if let Some(join) = resp.pointer("/rooms/join").and_then(|v| v.as_object()) {
             for (room_id, room_obj) in join {
-                let Some(events) =
-                    room_obj.pointer("/timeline/events").and_then(|v| v.as_array())
+                let Some(events) = room_obj.pointer("/timeline/events").and_then(|v| v.as_array())
                 else {
                     continue;
                 };
@@ -259,10 +258,8 @@ async fn wait_for_bot_join(
                 for ev in arr {
                     let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let state_key = ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
-                    let mem = ev
-                        .pointer("/content/membership")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                    let mem =
+                        ev.pointer("/content/membership").and_then(|v| v.as_str()).unwrap_or("");
                     if ty == "m.room.member" && state_key == bot_mxid && mem == "join" {
                         return true;
                     }
@@ -295,15 +292,12 @@ async fn matrix_install_validates_login() {
     let homeserver_url = dendrite.base_url();
 
     // Pre-register the bot account so /login can succeed.
-    let (bot_mxid, _bot_token) = dendrite
-        .create_user("ahbot", "secret-password")
-        .await
-        .expect("register ahbot");
+    let (bot_mxid, _bot_token) =
+        dendrite.create_user("ahbot", "secret-password").await.expect("register ahbot");
     assert_eq!(bot_mxid, format!("@ahbot:{FIXTURE_SERVER_NAME}"));
 
     let config = fresh_config();
-    let state =
-        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
     let server = Server::with_state(config, state.clone()).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -332,7 +326,10 @@ async fn matrix_install_validates_login() {
     let body: serde_json::Value = resp.json().await.expect("install response json");
     let install_id = body["install_id"].as_i64().expect("install_id");
     assert!(install_id > 0, "install_id must be positive");
-    assert_eq!(body["bot_mxid"], serde_json::Value::String(bot_mxid.clone()));
+    assert_eq!(
+        body["bot_mxid"],
+        serde_json::Value::String(bot_mxid.clone())
+    );
 
     // Row inserted with envelope-encrypted access token in metadata.
     let installs = state
@@ -486,8 +483,9 @@ async fn matrix_user_bind_via_dm_token() {
     );
     state.matrix_dispatcher = Some(Arc::new(wiring.dispatcher));
     let client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-    state.matrix_api_per_row =
-        Some(Arc::new(SingleMatrixClientResolver { client: client.clone() }));
+    state.matrix_api_per_row = Some(Arc::new(SingleMatrixClientResolver {
+        client: client.clone(),
+    }));
 
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -511,19 +509,13 @@ async fn matrix_user_bind_via_dm_token() {
 
     // Wait for the bot's confirmation reply in the DM room.
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let (matched, _) = wait_for_event_in_room(
-        &dendrite,
-        &alice_token,
-        None,
-        &dm_room,
-        deadline,
-        |ev| {
+    let (matched, _) =
+        wait_for_event_in_room(&dendrite, &alice_token, None, &dm_room, deadline, |ev| {
             let from_bot = ev.get("sender").and_then(|v| v.as_str()) == Some(bot_mxid.as_str());
             let body = ev.pointer("/content/body").and_then(|v| v.as_str()).unwrap_or("");
             from_bot && body.contains(MATRIX_BIND_SUCCESS_PREFIX)
-        },
-    )
-    .await;
+        })
+        .await;
     assert!(
         matched.is_some(),
         "bot must DM alice the bind confirmation within 15s"
@@ -601,8 +593,9 @@ async fn matrix_room_flow_a_token_bind() {
     );
     state.matrix_dispatcher = Some(Arc::new(wiring.dispatcher));
     let client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-    state.matrix_api_per_row =
-        Some(Arc::new(SingleMatrixClientResolver { client: client.clone() }));
+    state.matrix_api_per_row = Some(Arc::new(SingleMatrixClientResolver {
+        client: client.clone(),
+    }));
 
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -621,9 +614,7 @@ async fn matrix_room_flow_a_token_bind() {
         .invite_to_room(&room_id, &alice_token, &bob_mxid)
         .await
         .expect("invite bob");
-    join_room(&dendrite, &bob_token, &room_id)
-        .await
-        .expect("bob joins room");
+    join_room(&dendrite, &bob_token, &room_id).await.expect("bob joins room");
     assert!(wait_for_bot_join(&dendrite, &alice_token, &bot_mxid, &room_id).await);
 
     // Alice posts `@bot /connect <token>`.
@@ -638,19 +629,13 @@ async fn matrix_room_flow_a_token_bind() {
 
     // Wait for the bot's confirmation reply in the same room.
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let (matched, _) = wait_for_event_in_room(
-        &dendrite,
-        &alice_token,
-        None,
-        &room_id,
-        deadline,
-        |ev| {
+    let (matched, _) =
+        wait_for_event_in_room(&dendrite, &alice_token, None, &room_id, deadline, |ev| {
             let from_bot = ev.get("sender").and_then(|v| v.as_str()) == Some(bot_mxid.as_str());
             let body = ev.pointer("/content/body").and_then(|v| v.as_str()).unwrap_or("");
             from_bot && body.contains(MATRIX_CONNECT_SUCCESS_PREFIX) && body.contains(workspace_id)
-        },
-    )
-    .await;
+        })
+        .await;
     assert!(
         matched.is_some(),
         "bot must post the connect confirmation within 15s"
@@ -742,8 +727,9 @@ async fn matrix_room_flow_b_workspace_picker() {
     let dispatcher_with_list = wiring.dispatcher.with_workspace_list(workspace_list);
     state.matrix_dispatcher = Some(Arc::new(dispatcher_with_list));
     let client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-    state.matrix_api_per_row =
-        Some(Arc::new(SingleMatrixClientResolver { client: client.clone() }));
+    state.matrix_api_per_row = Some(Arc::new(SingleMatrixClientResolver {
+        client: client.clone(),
+    }));
 
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -762,18 +748,12 @@ async fn matrix_room_flow_b_workspace_picker() {
         .invite_to_room(&room_id, &alice_token, &bob_mxid)
         .await
         .expect("invite bob");
-    join_room(&dendrite, &bob_token, &room_id)
-        .await
-        .expect("bob joins room");
+    join_room(&dendrite, &bob_token, &room_id).await.expect("bob joins room");
     assert!(wait_for_bot_join(&dendrite, &alice_token, &bot_mxid, &room_id).await);
 
     // Alice posts bare `@bot /connect`.
     dendrite
-        .send_message(
-            &room_id,
-            &alice_token,
-            &format!("{bot_mxid} /connect"),
-        )
+        .send_message(&room_id, &alice_token, &format!("{bot_mxid} /connect"))
         .await
         .expect("alice posts bare /connect");
 
@@ -813,8 +793,7 @@ async fn matrix_room_flow_b_workspace_picker() {
                 if rid == &room_id {
                     continue;
                 }
-                let Some(events) =
-                    room_obj.pointer("/timeline/events").and_then(|v| v.as_array())
+                let Some(events) = room_obj.pointer("/timeline/events").and_then(|v| v.as_array())
                 else {
                     continue;
                 };
@@ -824,8 +803,7 @@ async fn matrix_room_flow_b_workspace_picker() {
                     if !from_bot {
                         continue;
                     }
-                    let body =
-                        ev.pointer("/content/body").and_then(|v| v.as_str()).unwrap_or("");
+                    let body = ev.pointer("/content/body").and_then(|v| v.as_str()).unwrap_or("");
                     if body.contains("acme/web") {
                         saw_acme_web = true;
                         picker_room = Some(rid.clone());
@@ -967,8 +945,9 @@ async fn matrix_cross_homeserver_user() {
     );
     state.matrix_dispatcher = Some(Arc::new(wiring.dispatcher));
     let client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-    state.matrix_api_per_row =
-        Some(Arc::new(SingleMatrixClientResolver { client: client.clone() }));
+    state.matrix_api_per_row = Some(Arc::new(SingleMatrixClientResolver {
+        client: client.clone(),
+    }));
 
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -1003,9 +982,7 @@ async fn matrix_cross_homeserver_user() {
     assert!(matched.is_some(), "alice's bind confirmation must arrive");
 
     // Bob binds via DM.
-    let bob_dm = create_dm_room(&dendrite, &bob_token, &bot_mxid)
-        .await
-        .expect("bob creates DM");
+    let bob_dm = create_dm_room(&dendrite, &bob_token, &bot_mxid).await.expect("bob creates DM");
     assert!(wait_for_bot_join(&dendrite, &bob_token, &bot_mxid, &bob_dm).await);
     dendrite
         .send_message(&bob_dm, &bob_token, &format!("/bind {bob_token_jwt}"))
@@ -1013,19 +990,13 @@ async fn matrix_cross_homeserver_user() {
         .expect("bob /bind");
 
     let bob_deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let (matched, _) = wait_for_event_in_room(
-        &dendrite,
-        &bob_token,
-        None,
-        &bob_dm,
-        bob_deadline,
-        |ev| {
+    let (matched, _) =
+        wait_for_event_in_room(&dendrite, &bob_token, None, &bob_dm, bob_deadline, |ev| {
             let from_bot = ev.get("sender").and_then(|v| v.as_str()) == Some(bot_mxid.as_str());
             let body = ev.pointer("/content/body").and_then(|v| v.as_str()).unwrap_or("");
             from_bot && body.contains(MATRIX_BIND_SUCCESS_PREFIX)
-        },
-    )
-    .await;
+        })
+        .await;
     assert!(matched.is_some(), "bob's bind confirmation must arrive");
 
     // Two DISTINCT binding rows keyed by full mxid.
@@ -1066,16 +1037,17 @@ async fn create_dm_room(
     creator_token: &str,
     invite_mxid: &str,
 ) -> anyhow::Result<String> {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
     let body = serde_json::json!({
         "preset": "trusted_private_chat",
         "is_direct": true,
         "invite": [invite_mxid],
     });
     let resp = http
-        .post(format!("{}/_matrix/client/v3/createRoom", dendrite.base_url()))
+        .post(format!(
+            "{}/_matrix/client/v3/createRoom",
+            dendrite.base_url()
+        ))
         .bearer_auth(creator_token)
         .json(&body)
         .send()
@@ -1093,18 +1065,9 @@ async fn create_dm_room(
     Ok(room_id)
 }
 
-async fn join_room(
-    dendrite: &DendriteFixture,
-    token: &str,
-    room_id: &str,
-) -> anyhow::Result<()> {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
-    let path = format!(
-        "/_matrix/client/v3/join/{}",
-        urlencoding::encode(room_id),
-    );
+async fn join_room(dendrite: &DendriteFixture, token: &str, room_id: &str) -> anyhow::Result<()> {
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+    let path = format!("/_matrix/client/v3/join/{}", urlencoding::encode(room_id),);
     let resp = http
         .post(format!("{}{}", dendrite.base_url(), path))
         .bearer_auth(token)

@@ -7617,10 +7617,8 @@ impl FsCore {
                 }
             } else {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    path,
-                    std::fs::Permissions::from_mode(mode & 0o7777),
-                );
+                let _ =
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777));
                 let (target_uid, target_gid) =
                     self.user_for_process(pid).map(|u| (u.uid, u.gid)).unwrap_or((
                         self.config.security.default_uid,

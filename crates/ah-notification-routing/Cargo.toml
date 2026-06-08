@@ -1,0 +1,61 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-notification-routing"
+description = "Notification Routing subsystem for Agent Harbor: persistent inbox, typed response state machine, pluggable Sink trait, and DB-backed routing configuration (Milestone A.1: schema + CRUD REST for notification_routes)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Async runtime + axum web framework for REST handlers.
+axum = { version = "0.7", features = ["macros", "tokio"] }
+tokio = { workspace = true }
+
+# Database backing store for notifications + deliveries + routes.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "sqlite",
+  "chrono",
+] }
+
+# Serialization.
+#
+# The original spec called for `postcard` as the on-disk format for the
+# BLOB columns (match_filter / sink_config / failover / payload /
+# response_schema).  Postcard turned out to be a poor fit because:
+#   * `sink_config`, `payload.extras`, and `response_schema` are typed
+#     as `serde_json::Value`, which postcard fundamentally can't handle
+#     (it requires schema-known types; `Value` requires `serialize_any`).
+#   * `MatchFilter` and `NotificationRecipient` use adjacently-tagged
+#     enum representations (`#[serde(tag = ..., content = ...)]`) which
+#     postcard rejects for the same reason.
+#
+# Switching to JSON bytes for the BLOB columns keeps every blob
+# round-trippable through serde_json (the same codec the REST handlers
+# use at the edge — so no second format to maintain) at the cost of a
+# few extra bytes.  See the module-level comment in `store.rs`.
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# UUIDv7 for notification + delivery + route ids (lexicographic
+# time-ordered; matches the database PK convention).
+uuid = { workspace = true }
+
+# Timestamps for created_at / updated_at / delivered_at / responded_at /
+# expires_at columns.
+chrono = { workspace = true }
+
+# Error handling.
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+
+# Structured logging.
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

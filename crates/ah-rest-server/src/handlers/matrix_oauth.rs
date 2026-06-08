@@ -40,14 +40,14 @@
 
 use crate::error::ServerError;
 use crate::matrix_inbound::{
-    install_to_org, MATRIX_APPSERVICE_MODE, MATRIX_APPSERVICE_NAMESPACE_FIELD,
-    MATRIX_APPSERVICE_TOKEN_FIELD, MATRIX_MODE_FIELD,
+    MATRIX_APPSERVICE_MODE, MATRIX_APPSERVICE_NAMESPACE_FIELD, MATRIX_APPSERVICE_TOKEN_FIELD,
+    MATRIX_MODE_FIELD, install_to_org,
 };
 use crate::state::AppState;
 use ah_bot_manager::adapters::matrix::events::parse_message_event;
 use ah_bot_manager::{
-    CreateChannelParams, CreateOrgInstallParams, MATRIX_CHANNEL_TYPE, MatrixApiClient,
-    MatrixError, OrgInstall, RealMatrixApiClient,
+    CreateChannelParams, CreateOrgInstallParams, MATRIX_CHANNEL_TYPE, MatrixApiClient, MatrixError,
+    OrgInstall, RealMatrixApiClient,
 };
 use ah_local_db::{TenantContext, TenantId};
 use axum::{
@@ -100,13 +100,19 @@ pub async fn install(
         return Err(ServerError::BadRequest("tenant_id is required".to_string()));
     }
     if req.homeserver_url.trim().is_empty() {
-        return Err(ServerError::BadRequest("homeserver_url is required".to_string()));
+        return Err(ServerError::BadRequest(
+            "homeserver_url is required".to_string(),
+        ));
     }
     if req.bot_localpart.trim().is_empty() {
-        return Err(ServerError::BadRequest("bot_localpart is required".to_string()));
+        return Err(ServerError::BadRequest(
+            "bot_localpart is required".to_string(),
+        ));
     }
     if req.bot_password.is_empty() {
-        return Err(ServerError::BadRequest("bot_password is required".to_string()));
+        return Err(ServerError::BadRequest(
+            "bot_password is required".to_string(),
+        ));
     }
 
     let homeserver_url = req.homeserver_url.trim_end_matches('/').to_string();
@@ -129,20 +135,18 @@ pub async fn install(
     };
 
     let api_client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-    let login_resp = match api_client
-        .login(&probe_install, &req.bot_localpart, &req.bot_password)
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            tracing::warn!(
-                homeserver_url = %homeserver_url,
-                error = %err,
-                "matrix_install: login failed"
-            );
-            return Err(matrix_validation_error(err));
-        }
-    };
+    let login_resp =
+        match api_client.login(&probe_install, &req.bot_localpart, &req.bot_password).await {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(
+                    homeserver_url = %homeserver_url,
+                    error = %err,
+                    "matrix_install: login failed"
+                );
+                return Err(matrix_validation_error(err));
+            }
+        };
 
     let bot_mxid = login_resp.user_id.clone();
     let access_token = login_resp.access_token.clone();
@@ -150,8 +154,7 @@ pub async fn install(
 
     if bot_mxid.is_empty() || access_token.is_empty() {
         return Err(ServerError::BadRequest(
-            "Matrix login failed: homeserver response missing user_id or access_token"
-                .to_string(),
+            "Matrix login failed: homeserver response missing user_id or access_token".to_string(),
         ));
     }
 
@@ -259,7 +262,10 @@ pub async fn revoke(
         // base URL + access token from `extra`.
         let mut extra = HashMap::new();
         if let Some(base) = install.platform_base_url.as_deref() {
-            extra.insert("platform_base_url".to_string(), JsonValue::String(base.to_string()));
+            extra.insert(
+                "platform_base_url".to_string(),
+                JsonValue::String(base.to_string()),
+            );
         }
         let token = String::from_utf8(install.access_token_enc.clone()).unwrap_or_default();
         if !token.is_empty() {
@@ -276,17 +282,12 @@ pub async fn revoke(
         // method.  Best-effort: log + ignore failures.
         if let (Some(base_url), false) = (install.platform_base_url.as_deref(), token.is_empty()) {
             let base = base_url.trim_end_matches('/');
-            let http = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(5))
-                .build();
+            let http =
+                reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build();
             if let Ok(http) = http {
                 let url = format!("{base}/_matrix/client/v3/logout");
-                let _ = http
-                    .post(url)
-                    .bearer_auth(&token)
-                    .json(&serde_json::json!({}))
-                    .send()
-                    .await;
+                let _ =
+                    http.post(url).bearer_auth(&token).json(&serde_json::json!({})).send().await;
             }
         }
         // Silence the unused-probe warning when /logout isn't sent.
@@ -389,13 +390,19 @@ pub async fn install_appservice(
         return Err(ServerError::BadRequest("tenant_id is required".to_string()));
     }
     if req.homeserver_url.trim().is_empty() {
-        return Err(ServerError::BadRequest("homeserver_url is required".to_string()));
+        return Err(ServerError::BadRequest(
+            "homeserver_url is required".to_string(),
+        ));
     }
     if req.appservice_id.trim().is_empty() {
-        return Err(ServerError::BadRequest("appservice_id is required".to_string()));
+        return Err(ServerError::BadRequest(
+            "appservice_id is required".to_string(),
+        ));
     }
     if req.appservice_token.is_empty() {
-        return Err(ServerError::BadRequest("appservice_token is required".to_string()));
+        return Err(ServerError::BadRequest(
+            "appservice_token is required".to_string(),
+        ));
     }
     if req.namespace_user_prefix.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -530,9 +537,7 @@ pub async fn appservice_transaction(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_string)
-        .ok_or_else(|| {
-            ServerError::Auth("missing Authorization: Bearer header".to_string())
-        })?;
+        .ok_or_else(|| ServerError::Auth("missing Authorization: Bearer header".to_string()))?;
 
     // 2. Look up the appservice install whose stored token matches the
     //    incoming bearer.  M3 scans every active matrix install; M4
@@ -544,10 +549,7 @@ pub async fn appservice_transaction(
         .map_err(|e| ServerError::Internal(format!("list installs: {e}")))?;
     let install = installs.into_iter().find(|i| {
         let md = i.metadata_json();
-        let mode = md
-            .get(MATRIX_MODE_FIELD)
-            .and_then(|v| v.as_str())
-            .unwrap_or("client");
+        let mode = md.get(MATRIX_MODE_FIELD).and_then(|v| v.as_str()).unwrap_or("client");
         if mode != MATRIX_APPSERVICE_MODE {
             return false;
         }
@@ -597,21 +599,14 @@ pub async fn appservice_transaction(
 
     let client = resolver.resolve(&install);
     for raw in &body.events {
-        let room_id = raw
-            .get("room_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let room_id = raw.get("room_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if room_id.is_empty() {
             continue;
         }
         let Some(parsed) = parse_message_event(&room_id, raw) else {
             continue;
         };
-        if let Err(e) = dispatcher
-            .dispatch(install.clone(), parsed, client.clone())
-            .await
-        {
+        if let Err(e) = dispatcher.dispatch(install.clone(), parsed, client.clone()).await {
             tracing::warn!(
                 install_id = install.id,
                 error = %e,

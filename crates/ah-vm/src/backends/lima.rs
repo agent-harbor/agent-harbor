@@ -647,9 +647,8 @@ impl VmOrchestrator for LimaOrchestrator {
             )));
         }
         let raw = std::fs::read_to_string(&snap_path).map_err(VmError::Io)?;
-        let record: LimaSnapshotRecord = serde_json::from_str(&raw).map_err(|e| {
-            VmError::OperationFailed(format!("parse snapshot record: {e}"))
-        })?;
+        let record: LimaSnapshotRecord = serde_json::from_str(&raw)
+            .map_err(|e| VmError::OperationFailed(format!("parse snapshot record: {e}")))?;
         // stop + delete + create + start.
         if let Ok(info) = self.get_vm(vm) {
             if info.state == VmState::Running {
@@ -722,13 +721,14 @@ struct LimaSnapshotRecord {
 }
 
 fn lima_snapshot_dir(vm: &str) -> std::io::Result<PathBuf> {
-    let base = std::env::var("AH_VM_LIMA_SNAPSHOT_DIR")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            PathBuf::from(home).join(".cache").join("ah-vm").join("lima-snapshots")
-        });
+    let base =
+        std::env::var("AH_VM_LIMA_SNAPSHOT_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                PathBuf::from(home).join(".cache").join("ah-vm").join("lima-snapshots")
+            });
     Ok(base.join(vm))
 }
 

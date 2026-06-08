@@ -41,8 +41,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo,
-    VmOrchestrator, VmState,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
+    VmState,
 };
 
 // ---------------------------------------------------------------------------
@@ -130,17 +130,11 @@ impl WslOrchestrator {
     }
 
     fn rootfs_tarball(&self) -> String {
-        self.rootfs_tarball_path
-            .lock()
-            .map(|p| p.clone())
-            .unwrap_or_default()
+        self.rootfs_tarball_path.lock().map(|p| p.clone()).unwrap_or_default()
     }
 
     fn install_root(&self) -> String {
-        self.install_root_dir
-            .lock()
-            .map(|d| d.clone())
-            .unwrap_or_default()
+        self.install_root_dir.lock().map(|d| d.clone()).unwrap_or_default()
     }
 
     /// `wsl --list --quiet`. Returns an empty vector on non-Windows hosts
@@ -149,10 +143,7 @@ impl WslOrchestrator {
         if !cfg!(target_os = "windows") {
             return Vec::new();
         }
-        let out = match Command::new("wsl.exe")
-            .args(["--list", "--quiet"])
-            .output()
-        {
+        let out = match Command::new("wsl.exe").args(["--list", "--quiet"]).output() {
             Ok(o) if o.status.success() => o,
             _ => return Vec::new(),
         };
@@ -184,14 +175,7 @@ impl WslOrchestrator {
         std::fs::create_dir_all(&install_dir).map_err(VmError::Io)?;
         let tarball = self.rootfs_tarball();
         let out = Command::new("wsl.exe")
-            .args([
-                "--import",
-                distro,
-                &install_dir,
-                &tarball,
-                "--version",
-                "2",
-            ])
+            .args(["--import", distro, &install_dir, &tarball, "--version", "2"])
             .output()
             .map_err(VmError::Io)?;
         if out.status.success() {
@@ -333,16 +317,7 @@ impl VmOrchestrator for WslOrchestrator {
         let line = format!("{env_prefix}{quoted}");
         let user = opts.user.unwrap_or(self.default_user.as_str());
         let out = Command::new("wsl.exe")
-            .args([
-                "-d",
-                vm,
-                "--user",
-                user,
-                "--exec",
-                "/bin/bash",
-                "-c",
-                &line,
-            ])
+            .args(["-d", vm, "--user", user, "--exec", "/bin/bash", "-c", &line])
             .output()
             .map_err(VmError::Io)?;
         Ok(ExecResult {
@@ -417,7 +392,9 @@ impl VmOrchestrator for WslOrchestrator {
 
     fn ssh_endpoint(&self, _vm: &VmId) -> Result<SshEndpoint, VmError> {
         // WSL doesn't use SSH transport — exec goes through `wsl --exec`.
-        Err(VmError::NotAvailable("wsl: no SSH endpoint (transport is wsl --exec)"))
+        Err(VmError::NotAvailable(
+            "wsl: no SSH endpoint (transport is wsl --exec)",
+        ))
     }
 
     fn provision_baseline(&self, source_image: Option<&str>) -> Result<(), VmError> {
@@ -453,10 +430,7 @@ impl VmOrchestrator for WslOrchestrator {
             format!(
                 "{}-{}",
                 self.distro_prefix,
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0)
+                SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
             )
         };
         // Wipe any stale distro with the same name.
@@ -496,11 +470,7 @@ impl VmOrchestrator for WslOrchestrator {
         // Terminate first to ensure a consistent on-disk image.
         self.terminate_distro(vm);
         let out = Command::new("wsl.exe")
-            .args([
-                "--export",
-                vm,
-                &snap_path.to_string_lossy(),
-            ])
+            .args(["--export", vm, &snap_path.to_string_lossy()])
             .output()
             .map_err(VmError::Io)?;
         if !out.status.success() {
@@ -649,7 +619,10 @@ mod tests {
             host_path_to_wsl_path(Path::new("D:\\metacraft\\repo")),
             "/mnt/d/metacraft/repo"
         );
-        assert_eq!(host_path_to_wsl_path(Path::new("C:/foo/bar")), "/mnt/c/foo/bar");
+        assert_eq!(
+            host_path_to_wsl_path(Path::new("C:/foo/bar")),
+            "/mnt/c/foo/bar"
+        );
     }
 
     #[test]

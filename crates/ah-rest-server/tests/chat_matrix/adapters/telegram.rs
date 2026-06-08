@@ -69,10 +69,7 @@ impl TelegramMatrixAdapter {
 
     /// Shared setup: install the platform-bot mock + seed the user's
     /// private DM binding.  Leaves the group room UNBOUND.
-    async fn setup_common(
-        &self,
-        state: &mut ah_rest_server::state::AppState,
-    ) -> ChatMatrixContext {
+    async fn setup_common(&self, state: &mut ah_rest_server::state::AppState) -> ChatMatrixContext {
         let mock = Arc::new(MockTelegramApiClient::new());
         mock.set_identity(ah_bot_manager::BotIdentity {
             id: 99,
@@ -166,10 +163,7 @@ impl ChatMatrixAdapter for TelegramMatrixAdapter {
         let mut ctx = self.setup_common(state).await;
         // Pre-bind the room so the attention scenario routes through to
         // the dispatcher.
-        let chat_id: i64 = ctx
-            .platform_chat_or_project_id
-            .parse()
-            .expect("chat id parsed");
+        let chat_id: i64 = ctx.platform_chat_or_project_id.parse().expect("chat id parsed");
         let ah_user_id = ctx.extras.get("ah_user_id").cloned().unwrap_or_default();
         let room_store: Arc<ChatRoomBindingStore> = state.chat_room_bindings.clone();
         room_store
@@ -201,9 +195,8 @@ impl ChatMatrixAdapter for TelegramMatrixAdapter {
                 display_name,
             })
             .collect();
-        state.chat_workspace_list = Some(
-            Arc::new(FixedWorkspaceList { choices }) as Arc<dyn WorkspaceListLookup>,
-        );
+        state.chat_workspace_list =
+            Some(Arc::new(FixedWorkspaceList { choices }) as Arc<dyn WorkspaceListLookup>);
         self.setup_common(state).await
     }
 

@@ -84,9 +84,8 @@ fn e2e_resource_caps_enforced_under_synthetic_load() {
             host_fs: HostFsExposure::MutagenOnly,
             ..TestIsolationConfig::new(ws.path())
         };
-        let plan = TestIsolationPlan::validate(config).unwrap_or_else(|e| {
-            panic!("host-class {label:?} profile must validate, got {e}")
-        });
+        let plan = TestIsolationPlan::validate(config)
+            .unwrap_or_else(|e| panic!("host-class {label:?} profile must validate, got {e}"));
         assert!(plan.config().caps.vcpus <= M34_MAX_VCPUS);
         assert!(plan.config().caps.ram_mib <= M34_MAX_RAM_MIB);
         assert!(plan.config().caps.disk_gib <= M34_MAX_DISK_GIB);
@@ -100,21 +99,30 @@ fn e2e_resource_caps_enforced_under_synthetic_load() {
         ..TestIsolationConfig::new(ws.path())
     };
     let err = TestIsolationPlan::validate(over_cpu).unwrap_err();
-    assert!(matches!(err, TestIsolationError::ResourceCapsExceeded { .. }));
+    assert!(matches!(
+        err,
+        TestIsolationError::ResourceCapsExceeded { .. }
+    ));
 
     let over_ram = TestIsolationConfig {
         caps: ResourceCaps::new(M34_MAX_VCPUS, M34_MAX_RAM_MIB + 1024, M34_MAX_DISK_GIB),
         ..TestIsolationConfig::new(ws.path())
     };
     let err = TestIsolationPlan::validate(over_ram).unwrap_err();
-    assert!(matches!(err, TestIsolationError::ResourceCapsExceeded { .. }));
+    assert!(matches!(
+        err,
+        TestIsolationError::ResourceCapsExceeded { .. }
+    ));
 
     let over_disk = TestIsolationConfig {
         caps: ResourceCaps::new(M34_MAX_VCPUS, M34_MAX_RAM_MIB, M34_MAX_DISK_GIB + 10),
         ..TestIsolationConfig::new(ws.path())
     };
     let err = TestIsolationPlan::validate(over_disk).unwrap_err();
-    assert!(matches!(err, TestIsolationError::ResourceCapsExceeded { .. }));
+    assert!(matches!(
+        err,
+        TestIsolationError::ResourceCapsExceeded { .. }
+    ));
 }
 
 /// M37 verification: `verify_resource_caps_documented_per_host_class`.
@@ -135,8 +143,7 @@ fn verify_resource_caps_documented_per_host_class() {
 
     // The section must exist.
     assert!(
-        doc.contains("Per-host-class cap defaults")
-            || doc.contains("per-host-class cap defaults"),
+        doc.contains("Per-host-class cap defaults") || doc.contains("per-host-class cap defaults"),
         "M37: per-host-class cap defaults section must be present in {}",
         doc_path.display()
     );
@@ -149,8 +156,7 @@ fn verify_resource_caps_documented_per_host_class() {
             c.next().unwrap().to_ascii_uppercase().to_string() + c.as_str()
         };
         assert!(
-            doc.to_ascii_lowercase().contains(&needle_lower)
-                || doc.contains(&needle_title),
+            doc.to_ascii_lowercase().contains(&needle_lower) || doc.contains(&needle_title),
             "M37: documentation must reference host class {:?} for cap recommendations",
             class
         );
@@ -207,17 +213,20 @@ fn host_class_profiles_sit_at_or_below_m34_ceiling() {
         assert!(
             caps.vcpus <= M34_MAX_VCPUS,
             "host-class {label}: vcpus {} > ceiling {}",
-            caps.vcpus, M34_MAX_VCPUS
+            caps.vcpus,
+            M34_MAX_VCPUS
         );
         assert!(
             caps.ram_mib <= M34_MAX_RAM_MIB,
             "host-class {label}: ram_mib {} > ceiling {}",
-            caps.ram_mib, M34_MAX_RAM_MIB
+            caps.ram_mib,
+            M34_MAX_RAM_MIB
         );
         assert!(
             caps.disk_gib <= M34_MAX_DISK_GIB,
             "host-class {label}: disk_gib {} > ceiling {}",
-            caps.disk_gib, M34_MAX_DISK_GIB
+            caps.disk_gib,
+            M34_MAX_DISK_GIB
         );
     }
 }

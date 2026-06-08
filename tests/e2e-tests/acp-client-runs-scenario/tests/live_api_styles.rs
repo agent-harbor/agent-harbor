@@ -57,7 +57,6 @@ use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{info, warn};
 
-
 /// Initialize logging for tests
 fn init_logging() {
     let _ = tracing_subscriber::fmt()

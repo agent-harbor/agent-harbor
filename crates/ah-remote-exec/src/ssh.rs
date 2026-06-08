@@ -28,7 +28,7 @@
 use crate::config::{AuthMethod, RemoteHost, SshConfig};
 use crate::control_master::{ControlMaster, control_path_options};
 use crate::error::{RemoteExecError, Result, is_transient_ssh_error};
-use crate::events::{emit, RemoteExecEvent};
+use crate::events::{RemoteExecEvent, emit};
 use crate::executor::{ExecOptions, ExecOutput, RemoteExecutor};
 use ah_domain_types::OperatingSystem;
 use async_trait::async_trait;
@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info};
 
@@ -468,12 +468,10 @@ impl SshRemoteExecutor {
             self.host.host, command, wrapped_command
         );
 
-        let mut child =
-            cmd.spawn()
-                .map_err(|e| RemoteExecError::ConnectionFailed {
-                    host: self.host.host.clone(),
-                    message: format!("Failed to spawn SSH command: {}", e),
-                })?;
+        let mut child = cmd.spawn().map_err(|e| RemoteExecError::ConnectionFailed {
+            host: self.host.host.clone(),
+            message: format!("Failed to spawn SSH command: {}", e),
+        })?;
 
         // Take stdio handles so we can stream line-by-line.
         let stdout = child.stdout.take().expect("stdout was piped in build_base_command");
@@ -530,10 +528,7 @@ impl SshRemoteExecutor {
                 // Drain the line tasks so they don't leak.
                 let _ = stdout_task.await;
                 let _ = stderr_task.await;
-                emit(
-                    event_tx,
-                    RemoteExecEvent::command_end(-1, start.elapsed()),
-                );
+                emit(event_tx, RemoteExecEvent::command_end(-1, start.elapsed()));
                 return Err(RemoteExecError::CommandTimeout(timeout_duration));
             }
         };
@@ -560,7 +555,12 @@ impl SshRemoteExecutor {
 
         emit(event_tx, RemoteExecEvent::command_end(exit_code, duration));
 
-        Ok(ExecOutput::new(exit_code, stdout_text, stderr_text, duration))
+        Ok(ExecOutput::new(
+            exit_code,
+            stdout_text,
+            stderr_text,
+            duration,
+        ))
     }
 
     /// Execute a command once without retry.

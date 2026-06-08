@@ -40,8 +40,8 @@ use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::matrix_inbound::{
-    MATRIX_SINCE_TOKEN_FIELD, MatrixApiClientResolver, MatrixSyncSupervisor, ScriptedMatrixDispatcher,
-    SingleMatrixClientResolver,
+    MATRIX_SINCE_TOKEN_FIELD, MatrixApiClientResolver, MatrixSyncSupervisor,
+    ScriptedMatrixDispatcher, SingleMatrixClientResolver,
 };
 
 use matrix_fixtures::{DendriteFixture, FIXTURE_SERVER_NAME};
@@ -128,22 +128,15 @@ async fn matrix_m1_dendrite_inbound_to_outbound() {
     let homeserver_url = dendrite.base_url();
 
     // Create bot + alice on dendrite via the open-registration endpoint.
-    let (bot_mxid, bot_token) = dendrite
-        .create_user("ahbot", "botpass1")
-        .await
-        .expect("register ahbot");
-    let (_alice_mxid, alice_token) = dendrite
-        .create_user("alice", "alicepass1")
-        .await
-        .expect("register alice");
+    let (bot_mxid, bot_token) =
+        dendrite.create_user("ahbot", "botpass1").await.expect("register ahbot");
+    let (_alice_mxid, alice_token) =
+        dendrite.create_user("alice", "alicepass1").await.expect("register alice");
     assert_eq!(bot_mxid, "@ahbot:test.local");
 
     // Alice creates a room and invites the bot.  The bot is NOT yet
     // joined — the supervisor's auto-join path is responsible.
-    let room_id = dendrite
-        .create_room(&alice_token)
-        .await
-        .expect("alice creates room");
+    let room_id = dendrite.create_room(&alice_token).await.expect("alice creates room");
     dendrite
         .invite_to_room(&room_id, &alice_token, &bot_mxid)
         .await
@@ -172,8 +165,9 @@ async fn matrix_m1_dendrite_inbound_to_outbound() {
     let dispatcher = ScriptedMatrixDispatcher::new("ack from matrix m1");
     state.matrix_dispatcher = Some(dispatcher.clone());
     let client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-    state.matrix_api_per_row =
-        Some(Arc::new(SingleMatrixClientResolver { client: client.clone() }));
+    state.matrix_api_per_row = Some(Arc::new(SingleMatrixClientResolver {
+        client: client.clone(),
+    }));
 
     let server = Server::with_state(config, state.clone()).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -196,12 +190,17 @@ async fn matrix_m1_dendrite_inbound_to_outbound() {
             alice_since = Some(next.to_string());
         }
         // Look for the bot's join state event in the room's timeline.
-        if let Some(room) = resp.pointer(&format!("/rooms/join/{}/timeline/events", room_id_pointer(&room_id))) {
+        if let Some(room) = resp.pointer(&format!(
+            "/rooms/join/{}/timeline/events",
+            room_id_pointer(&room_id)
+        )) {
             if let Some(arr) = room.as_array() {
                 for ev in arr {
-                    let is_member = ev.get("type").and_then(|v| v.as_str()) == Some("m.room.member");
+                    let is_member =
+                        ev.get("type").and_then(|v| v.as_str()) == Some("m.room.member");
                     let key = ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
-                    let mem = ev.pointer("/content/membership").and_then(|v| v.as_str()).unwrap_or("");
+                    let mem =
+                        ev.pointer("/content/membership").and_then(|v| v.as_str()).unwrap_or("");
                     if is_member && key == bot_mxid && mem == "join" {
                         bot_joined = true;
                         break;
@@ -237,10 +236,14 @@ async fn matrix_m1_dendrite_inbound_to_outbound() {
         if let Some(next) = resp.get("next_batch").and_then(|v| v.as_str()) {
             alice_since = Some(next.to_string());
         }
-        if let Some(events) = resp.pointer(&format!("/rooms/join/{}/timeline/events", room_id_pointer(&room_id))) {
+        if let Some(events) = resp.pointer(&format!(
+            "/rooms/join/{}/timeline/events",
+            room_id_pointer(&room_id)
+        )) {
             if let Some(arr) = events.as_array() {
                 for ev in arr {
-                    let from_bot = ev.get("sender").and_then(|v| v.as_str()) == Some(bot_mxid.as_str());
+                    let from_bot =
+                        ev.get("sender").and_then(|v| v.as_str()) == Some(bot_mxid.as_str());
                     let body = ev.pointer("/content/body").and_then(|v| v.as_str()).unwrap_or("");
                     if from_bot && body.contains("ack from matrix m1") {
                         bot_reply_seen = true;
@@ -261,9 +264,7 @@ async fn matrix_m1_dendrite_inbound_to_outbound() {
         "scripted dispatcher must record at least one inbound after alice's mention"
     );
     let matched = inbounds.iter().any(|(_, ev)| {
-        ev.body.contains("hello there")
-            && ev.sender == "@alice:test.local"
-            && ev.room_id == room_id
+        ev.body.contains("hello there") && ev.sender == "@alice:test.local" && ev.room_id == room_id
     });
     assert!(
         matched,
@@ -288,14 +289,10 @@ async fn matrix_m1_room_membership_invite_accept() {
     let dendrite = DendriteFixture::start().await;
     let homeserver_url = dendrite.base_url();
 
-    let (bot_mxid, bot_token) = dendrite
-        .create_user("ahbot", "botpass1")
-        .await
-        .expect("register ahbot");
-    let (_alice_mxid, alice_token) = dendrite
-        .create_user("alice", "alicepass1")
-        .await
-        .expect("register alice");
+    let (bot_mxid, bot_token) =
+        dendrite.create_user("ahbot", "botpass1").await.expect("register ahbot");
+    let (_alice_mxid, alice_token) =
+        dendrite.create_user("alice", "alicepass1").await.expect("register alice");
 
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -317,8 +314,9 @@ async fn matrix_m1_room_membership_invite_accept() {
     let dispatcher = ScriptedMatrixDispatcher::new("auto-join ack");
     state.matrix_dispatcher = Some(dispatcher.clone());
     let client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-    state.matrix_api_per_row =
-        Some(Arc::new(SingleMatrixClientResolver { client: client.clone() }));
+    state.matrix_api_per_row = Some(Arc::new(SingleMatrixClientResolver {
+        client: client.clone(),
+    }));
 
     let server = Server::with_state(config, state.clone()).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -333,10 +331,7 @@ async fn matrix_m1_room_membership_invite_accept() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
     // Alice creates a NEW room and invites the bot.
-    let new_room = dendrite
-        .create_room(&alice_token)
-        .await
-        .expect("alice creates new room");
+    let new_room = dendrite.create_room(&alice_token).await.expect("alice creates new room");
     dendrite
         .invite_to_room(&new_room, &alice_token, &bot_mxid)
         .await
@@ -355,12 +350,17 @@ async fn matrix_m1_room_membership_invite_accept() {
         if let Some(next) = resp.get("next_batch").and_then(|v| v.as_str()) {
             alice_since = Some(next.to_string());
         }
-        if let Some(events) = resp.pointer(&format!("/rooms/join/{}/timeline/events", room_id_pointer(&new_room))) {
+        if let Some(events) = resp.pointer(&format!(
+            "/rooms/join/{}/timeline/events",
+            room_id_pointer(&new_room)
+        )) {
             if let Some(arr) = events.as_array() {
                 for ev in arr {
-                    let is_member = ev.get("type").and_then(|v| v.as_str()) == Some("m.room.member");
+                    let is_member =
+                        ev.get("type").and_then(|v| v.as_str()) == Some("m.room.member");
                     let key = ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
-                    let mem = ev.pointer("/content/membership").and_then(|v| v.as_str()).unwrap_or("");
+                    let mem =
+                        ev.pointer("/content/membership").and_then(|v| v.as_str()).unwrap_or("");
                     if is_member && key == bot_mxid && mem == "join" {
                         bot_joined = true;
                         break;
@@ -392,22 +392,15 @@ async fn matrix_m1_since_token_persisted() {
     let dendrite = DendriteFixture::start().await;
     let homeserver_url = dendrite.base_url();
 
-    let (bot_mxid, bot_token) = dendrite
-        .create_user("ahbot", "botpass1")
-        .await
-        .expect("register ahbot");
-    let (_alice_mxid, alice_token) = dendrite
-        .create_user("alice", "alicepass1")
-        .await
-        .expect("register alice");
+    let (bot_mxid, bot_token) =
+        dendrite.create_user("ahbot", "botpass1").await.expect("register ahbot");
+    let (_alice_mxid, alice_token) =
+        dendrite.create_user("alice", "alicepass1").await.expect("register alice");
 
     // Pre-create a room and invite the bot BEFORE the supervisor runs;
     // this guarantees the worker has at least one event to process and
     // produces a non-trivial since-token.
-    let room_id = dendrite
-        .create_room(&alice_token)
-        .await
-        .expect("alice creates room");
+    let room_id = dendrite.create_room(&alice_token).await.expect("alice creates room");
     dendrite
         .invite_to_room(&room_id, &alice_token, &bot_mxid)
         .await
@@ -433,19 +426,17 @@ async fn matrix_m1_since_token_persisted() {
     let dispatcher = ScriptedMatrixDispatcher::new("ack");
     state.matrix_dispatcher = Some(dispatcher.clone());
     let client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-    let resolver: Arc<dyn MatrixApiClientResolver> =
-        Arc::new(SingleMatrixClientResolver { client: client.clone() });
+    let resolver: Arc<dyn MatrixApiClientResolver> = Arc::new(SingleMatrixClientResolver {
+        client: client.clone(),
+    });
     state.matrix_api_per_row = Some(resolver.clone());
 
     // Manually drive the supervisor so we can stop / restart it
     // without tearing down the REST server.  We don't need the AH HTTP
     // surface at all for this test.
     let install_store = state.chat_org_installs.clone();
-    let supervisor = MatrixSyncSupervisor::new(
-        resolver.clone(),
-        dispatcher.clone(),
-        install_store.clone(),
-    );
+    let supervisor =
+        MatrixSyncSupervisor::new(resolver.clone(), dispatcher.clone(), install_store.clone());
     supervisor.start_all().await.expect("start_all");
 
     // Wait until the worker has persisted a since-token.  Poll the
@@ -488,10 +479,7 @@ async fn matrix_m1_since_token_persisted() {
         .expect("get_by_id mid")
         .expect("install present");
     let mid_meta = mid.metadata_json();
-    let persisted = mid_meta
-        .get(MATRIX_SINCE_TOKEN_FIELD)
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let persisted = mid_meta.get(MATRIX_SINCE_TOKEN_FIELD).and_then(|v| v.as_str()).unwrap_or("");
     assert!(
         !persisted.is_empty() && persisted == first_token,
         "after worker stops, the persisted since-token must remain in install_metadata"
@@ -501,11 +489,8 @@ async fn matrix_m1_since_token_persisted() {
     // its persisted token.  We don't have a direct "did the worker use
     // the stored token" hook, so we drive a new event through and
     // confirm the dispatcher fires AND the persisted token advances.
-    let supervisor2 = MatrixSyncSupervisor::new(
-        resolver,
-        dispatcher.clone(),
-        install_store.clone(),
-    );
+    let supervisor2 =
+        MatrixSyncSupervisor::new(resolver, dispatcher.clone(), install_store.clone());
     supervisor2.start_all().await.expect("start_all (restart)");
 
     // Push a fresh message that mentions the bot.

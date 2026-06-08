@@ -44,9 +44,9 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 use crate::conversational_channel::{
-    AttentionCapability, BodyFormat, ContextRef, ConversationUnit, ConversationalChannel, HeaderMap,
-    InboundMessage, InboundTransport, InstallationAuthModel, MentionResolution, OnboardingStrategy,
-    OrgInstall, WebhookSignatureScheme,
+    AttentionCapability, BodyFormat, ContextRef, ConversationUnit, ConversationalChannel,
+    HeaderMap, InboundMessage, InboundTransport, InstallationAuthModel, MentionResolution,
+    OnboardingStrategy, OrgInstall, WebhookSignatureScheme,
 };
 
 /// Channel-type identifier for this adapter.
@@ -353,9 +353,7 @@ impl RealZulipApiClient {
             .get("bot_email")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                ZulipError::Invalid("OrgInstall missing bot_email in extra".to_string())
-            })
+            .ok_or_else(|| ZulipError::Invalid("OrgInstall missing bot_email in extra".to_string()))
     }
 
     /// Extract the bot API key used for HTTP Basic auth.
@@ -379,23 +377,16 @@ impl RealZulipApiClient {
         let status = resp.status();
         let bytes = resp.bytes().await?;
         let raw: Value = serde_json::from_slice(&bytes).map_err(|e| {
-            ZulipError::Http(format!(
-                "non-JSON Zulip response (status {status}): {e}"
-            ))
+            ZulipError::Http(format!("non-JSON Zulip response (status {status}): {e}"))
         })?;
         let result = raw.get("result").and_then(Value::as_str).unwrap_or("");
         if result != "success" {
             let code = raw.get("code").and_then(Value::as_str).map(String::from);
-            let message = raw
-                .get("msg")
-                .and_then(Value::as_str)
-                .unwrap_or("(no msg)")
-                .to_string();
+            let message = raw.get("msg").and_then(Value::as_str).unwrap_or("(no msg)").to_string();
             return Err(ZulipError::Api { code, message });
         }
-        serde_json::from_value(raw).map_err(|e| {
-            ZulipError::Http(format!("Zulip response deserialization failed: {e}"))
-        })
+        serde_json::from_value(raw)
+            .map_err(|e| ZulipError::Http(format!("Zulip response deserialization failed: {e}")))
     }
 }
 
@@ -568,34 +559,20 @@ impl ZulipApiClient for RealZulipApiClient {
         let status = resp.status();
         let bytes = resp.bytes().await?;
         let raw: Value = serde_json::from_slice(&bytes).map_err(|e| {
-            ZulipError::Http(format!(
-                "non-JSON Zulip response (status {status}): {e}"
-            ))
+            ZulipError::Http(format!("non-JSON Zulip response (status {status}): {e}"))
         })?;
         let result = raw.get("result").and_then(Value::as_str).unwrap_or("");
         if result != "success" {
             let code = raw.get("code").and_then(Value::as_str).map(String::from);
-            let message = raw
-                .get("msg")
-                .and_then(Value::as_str)
-                .unwrap_or("(no msg)")
-                .to_string();
+            let message = raw.get("msg").and_then(Value::as_str).unwrap_or("(no msg)").to_string();
             return Err(ZulipError::Api { code, message });
         }
         // Build a ZulipUser from top-level fields.  The realm fills in
         // `user_id`, `full_name`, `email`, `is_bot` directly on /users/me.
         Ok(ZulipUser {
             user_id: raw.get("user_id").and_then(Value::as_u64).unwrap_or(0),
-            full_name: raw
-                .get("full_name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            email: raw
-                .get("email")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            full_name: raw.get("full_name").and_then(Value::as_str).unwrap_or("").to_string(),
+            email: raw.get("email").and_then(Value::as_str).unwrap_or("").to_string(),
             is_bot: raw.get("is_bot").and_then(Value::as_bool).unwrap_or(false),
         })
     }
@@ -798,12 +775,16 @@ impl ZulipApiClient for MockZulipApiClient {
         content: &str,
     ) -> Result<u64, ZulipError> {
         let id = self.next_id();
-        self.inner.stream_outbox.lock().expect("mock outbox lock").push(SendStreamMessageCall {
-            install_id: install.id.clone(),
-            stream: stream.to_string(),
-            topic: topic.to_string(),
-            content: content.to_string(),
-        });
+        self.inner
+            .stream_outbox
+            .lock()
+            .expect("mock outbox lock")
+            .push(SendStreamMessageCall {
+                install_id: install.id.clone(),
+                stream: stream.to_string(),
+                topic: topic.to_string(),
+                content: content.to_string(),
+            });
         Ok(id)
     }
 
@@ -814,11 +795,15 @@ impl ZulipApiClient for MockZulipApiClient {
         content: &str,
     ) -> Result<u64, ZulipError> {
         let id = self.next_id();
-        self.inner.dm_outbox.lock().expect("mock dm outbox lock").push(SendDmMessageCall {
-            install_id: install.id.clone(),
-            to_user_ids: to_user_ids.to_vec(),
-            content: content.to_string(),
-        });
+        self.inner
+            .dm_outbox
+            .lock()
+            .expect("mock dm outbox lock")
+            .push(SendDmMessageCall {
+                install_id: install.id.clone(),
+                to_user_ids: to_user_ids.to_vec(),
+                content: content.to_string(),
+            });
         Ok(id)
     }
 
@@ -857,29 +842,26 @@ impl ZulipApiClient for MockZulipApiClient {
             .unwrap_or_default())
     }
 
-    async fn get_user(
-        &self,
-        _install: &OrgInstall,
-        user_id: u64,
-    ) -> Result<ZulipUser, ZulipError> {
-        self.inner.users.lock().expect("mock users lock").get(&user_id).cloned().ok_or_else(
-            || ZulipError::Api {
+    async fn get_user(&self, _install: &OrgInstall, user_id: u64) -> Result<ZulipUser, ZulipError> {
+        self.inner
+            .users
+            .lock()
+            .expect("mock users lock")
+            .get(&user_id)
+            .cloned()
+            .ok_or_else(|| ZulipError::Api {
                 code: Some("BAD_REQUEST".to_string()),
                 message: format!("user {user_id} not found"),
-            },
-        )
+            })
     }
 
     async fn get_user_me(&self, _install: &OrgInstall) -> Result<ZulipUser, ZulipError> {
-        self.inner
-            .me_user
-            .lock()
-            .expect("mock me_user lock")
-            .clone()
-            .ok_or_else(|| ZulipError::Api {
+        self.inner.me_user.lock().expect("mock me_user lock").clone().ok_or_else(|| {
+            ZulipError::Api {
                 code: Some("UNAUTHORIZED".to_string()),
                 message: "no me_user scripted".to_string(),
-            })
+            }
+        })
     }
 
     async fn get_user_by_email(

@@ -162,9 +162,7 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         // `cmd.exe` under the recorder, asserts captured bytes / .ahr Data
         // records / session-socket PtyData frames.
         path: "crates/ah-recorder/tests/passthrough_recorder_windows_piped.rs",
-        filter_fragments: &[
-            "package(ah-recorder) & binary(passthrough_recorder_windows_piped)",
-        ],
+        filter_fragments: &["package(ah-recorder) & binary(passthrough_recorder_windows_piped)"],
     },
     CoveredPtySource {
         path: "crates/ah-mux/src/iterm2.rs",

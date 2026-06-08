@@ -61,8 +61,7 @@ async fn boot_without_dispatcher(
         database_path: ":memory:".to_string(),
         ..ServerConfig::default()
     };
-    let state =
-        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
     seed_email_install(
         state.channel_store.as_ref(),
@@ -203,8 +202,7 @@ async fn email_install_validates_imap_smtp_creds() {
         database_path: ":memory:".to_string(),
         ..ServerConfig::default()
     };
-    let state =
-        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
     let server = Server::with_state(config, state.clone()).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -231,7 +229,11 @@ async fn email_install_validates_imap_smtp_creds() {
         "smtp_plaintext": true,
     });
     let resp = http.post(&url).json(&body).send().await.expect("install POST");
-    assert_eq!(resp.status(), reqwest::StatusCode::OK, "happy path returns 200");
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::OK,
+        "happy path returns 200"
+    );
     let resp_body: serde_json::Value = resp.json().await.expect("install json");
     assert!(
         resp_body.get("install_id").and_then(|v| v.as_i64()).is_some(),
@@ -280,12 +282,7 @@ async fn email_install_validates_imap_smtp_creds() {
         "smtp_password": "ignored",
         "smtp_plaintext": true,
     });
-    let resp = http
-        .post(&url)
-        .json(&bad_imap_body)
-        .send()
-        .await
-        .expect("bad-IMAP POST");
+    let resp = http.post(&url).json(&bad_imap_body).send().await.expect("bad-IMAP POST");
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     assert!(
@@ -324,12 +321,7 @@ async fn email_install_validates_imap_smtp_creds() {
         "smtp_password": "ignored",
         "smtp_plaintext": true,
     });
-    let resp = http
-        .post(&url)
-        .json(&bad_smtp_body)
-        .send()
-        .await
-        .expect("bad-SMTP POST");
+    let resp = http.post(&url).json(&bad_smtp_body).send().await.expect("bad-SMTP POST");
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     assert!(
@@ -379,12 +371,7 @@ async fn email_user_bind_via_reply_token() {
     // Inject an email From alice with Subject `/bind <token>`.
     let subject = format!("/bind {token}");
     mailpit
-        .inject(
-            "alice@example.com",
-            BOT_EMAIL,
-            &subject,
-            "bind me please",
-        )
+        .inject("alice@example.com", BOT_EMAIL, &subject, "bind me please")
         .await
         .expect("inject bind email");
 
@@ -392,17 +379,13 @@ async fn email_user_bind_via_reply_token() {
     let chat_bindings = state.chat_bindings.clone();
     let bound = wait_until(Duration::from_secs(10), || {
         let store = chat_bindings.clone();
-        async move {
-            store
-                .get_active("email", "alice@example.com")
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-        }
+        async move { store.get_active("email", "alice@example.com").await.ok().flatten().is_some() }
     })
     .await;
-    assert!(bound, "expected chat_user_bindings row for alice@example.com");
+    assert!(
+        bound,
+        "expected chat_user_bindings row for alice@example.com"
+    );
 
     // Confirmation reply lands in Mailpit.
     let confirmation = wait_until(Duration::from_secs(10), || {
@@ -419,11 +402,8 @@ async fn email_user_bind_via_reply_token() {
                         .cloned()
                         .unwrap_or_default();
                     for m in messages {
-                        let to_list = m
-                            .get("To")
-                            .and_then(|v| v.as_array())
-                            .cloned()
-                            .unwrap_or_default();
+                        let to_list =
+                            m.get("To").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                         for entry in to_list {
                             let addr = entry
                                 .get("Address")
@@ -523,14 +503,7 @@ async fn email_user_bind_rejects_replayed_token() {
     let chat_bindings = state.chat_bindings.clone();
     let bound = wait_until(Duration::from_secs(10), || {
         let store = chat_bindings.clone();
-        async move {
-            store
-                .get_active("email", "alice@example.com")
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-        }
+        async move { store.get_active("email", "alice@example.com").await.ok().flatten().is_some() }
     })
     .await;
     assert!(bound, "first /bind must succeed");
@@ -540,7 +513,12 @@ async fn email_user_bind_rejects_replayed_token() {
     // JTI seen-set to be the gate.
     let subject_2 = format!("/bind {token}");
     mailpit
-        .inject("alice@example.com", BOT_EMAIL, &subject_2, "bind me #2 — replay")
+        .inject(
+            "alice@example.com",
+            BOT_EMAIL,
+            &subject_2,
+            "bind me #2 — replay",
+        )
         .await
         .expect("inject 2");
 
@@ -556,24 +534,16 @@ async fn email_user_bind_rejects_replayed_token() {
         .json::<serde_json::Value>()
         .await
         .expect("json");
-    let messages = value
-        .get("messages")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let messages = value.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let mut confirmations_to_alice = 0;
     for m in &messages {
-        let from_addr =
-            m.pointer("/From/Address").and_then(|v| v.as_str()).unwrap_or("");
+        let from_addr = m.pointer("/From/Address").and_then(|v| v.as_str()).unwrap_or("");
         if from_addr != BOT_EMAIL {
             continue;
         }
         let to_list = m.get("To").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         for entry in to_list {
-            if entry
-                .get("Address")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_ascii_lowercase())
+            if entry.get("Address").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase())
                 == Some("alice@example.com".to_string())
             {
                 confirmations_to_alice += 1;
@@ -653,14 +623,9 @@ async fn email_unbound_sender_dropped_silently() {
         .json::<serde_json::Value>()
         .await
         .expect("json");
-    let messages = value
-        .get("messages")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let messages = value.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let outbound_to_charlie = messages.iter().any(|m| {
-        let from_addr =
-            m.pointer("/From/Address").and_then(|v| v.as_str()).unwrap_or("");
+        let from_addr = m.pointer("/From/Address").and_then(|v| v.as_str()).unwrap_or("");
         if from_addr != BOT_EMAIL {
             return false;
         }
@@ -668,9 +633,7 @@ async fn email_unbound_sender_dropped_silently() {
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter().any(|e| {
-                    e.get("Address")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_ascii_lowercase())
+                    e.get("Address").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase())
                         == Some("charlie@nowhere.com".to_string())
                 })
             })
@@ -715,14 +678,7 @@ async fn email_project_bind_via_distribution_list() {
     let chat_project_bindings = state.chat_project_bindings.clone();
     let bound = wait_until(Duration::from_secs(10), || {
         let store = chat_project_bindings.clone();
-        async move {
-            store
-                .get_active("email", "team-eng@acme.com")
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-        }
+        async move { store.get_active("email", "team-eng@acme.com").await.ok().flatten().is_some() }
     })
     .await;
     assert!(bound, "expected chat_project_bindings row");
@@ -837,12 +793,7 @@ async fn email_hard_bounce_suppresses_outbound() {
     // should normally produce a reply; suppression must skip it.
     let outbox_before = count_outbound_to(&mailpit, "alice@example.com").await;
     mailpit
-        .inject(
-            "alice@example.com",
-            BOT_EMAIL,
-            "/help",
-            "what can I do?",
-        )
+        .inject("alice@example.com", BOT_EMAIL, "/help", "what can I do?")
         .await
         .expect("inject help");
 
@@ -862,17 +813,12 @@ async fn count_outbound_to(mailpit: &MailpitFixture, recipient: &str) -> usize {
     let Ok(value) = resp.json::<serde_json::Value>().await else {
         return 0;
     };
-    let messages = value
-        .get("messages")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let messages = value.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let lower_recipient = recipient.to_ascii_lowercase();
     messages
         .iter()
         .filter(|m| {
-            let from_addr =
-                m.pointer("/From/Address").and_then(|v| v.as_str()).unwrap_or("");
+            let from_addr = m.pointer("/From/Address").and_then(|v| v.as_str()).unwrap_or("");
             if from_addr != BOT_EMAIL {
                 return false;
             }
@@ -880,9 +826,7 @@ async fn count_outbound_to(mailpit: &MailpitFixture, recipient: &str) -> usize {
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter().any(|e| {
-                        e.get("Address")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_ascii_lowercase())
+                        e.get("Address").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase())
                             == Some(lower_recipient.clone())
                     })
                 })

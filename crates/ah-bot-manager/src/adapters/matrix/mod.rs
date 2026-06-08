@@ -61,4 +61,4 @@ pub use client::{
     MatrixSyncResponse, MatrixUserProfile, RealMatrixApiClient,
 };
 pub use events::{ParsedMatrixEvent, ParsedMatrixInvite, parse_sync_response};
-pub use mentions::{detect_mention, MentionScan};
+pub use mentions::{MentionScan, detect_mention};

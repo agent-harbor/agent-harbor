@@ -122,10 +122,9 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.kind),
             evt.total_count
         )),
-        ApiSessionEvent::FleetFence(evt) => agent_chunk(&format!(
-            "[fleet fence] {}",
-            bytes_to_string(&evt.kind)
-        )),
+        ApiSessionEvent::FleetFence(evt) => {
+            agent_chunk(&format!("[fleet fence] {}", bytes_to_string(&evt.kind)))
+        }
         ApiSessionEvent::FleetHost(evt) => agent_chunk(&format!(
             "[fleet host] {} {}",
             bytes_to_string(&evt.host),

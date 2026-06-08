@@ -3402,11 +3402,7 @@ pub async fn get_session_info(
                 .collect(),
         },
         None => FleetInfo {
-            leader: session
-                .workspace
-                .host
-                .clone()
-                .unwrap_or_else(|| "localhost".to_string()),
+            leader: session.workspace.host.clone().unwrap_or_else(|| "localhost".to_string()),
             followers: vec![],
         },
     };

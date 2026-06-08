@@ -49,8 +49,8 @@ use crate::test_runner::HostTestResult;
 
 /// One event in the session timeline.
 ///
-/// The variant names mirror the M27 leader/followers + M22 remote-exec
-/// + M24 remote-build event vocabularies where they overlap, with
+/// The variant names mirror the M27 leader/followers, M22 remote-exec,
+/// and M24 remote-build event vocabularies where they overlap, with
 /// fleet-level additions (SessionStart, ShardStart, HostResult, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "kebab-case")]
@@ -179,8 +179,8 @@ impl TimelineWriter {
     /// The format is one JSON object per line, terminated by `\n`. On
     /// serialization failure the call is a no-op + error.
     pub fn append(&self, event: &TimelineEvent) -> std::io::Result<usize> {
-        let json = serde_json::to_string(event)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let json =
+            serde_json::to_string(event).map_err(|e| std::io::Error::other(e.to_string()))?;
         let mut file = self.file.lock().expect("timeline file mutex poisoned");
         let bytes = file.write(json.as_bytes())?;
         file.write_all(b"\n")?;

@@ -365,18 +365,14 @@ impl MockServerDependencies {
             ),
             email_dispatcher: None,
             email_api_per_row: None,
-            email_quarantine: std::sync::Arc::new(
-                crate::email_inbound::QuarantineStore::new(),
-            ),
+            email_quarantine: std::sync::Arc::new(crate::email_inbound::QuarantineStore::new()),
             email_supervisor: None,
             whatsapp_dispatcher: None,
             whatsapp_api_per_row: None,
             whatsapp_session_tracker: std::sync::Arc::new(
                 ah_bot_manager::SessionWindowTracker::new(),
             ),
-            whatsapp_rate_limit: std::sync::Arc::new(
-                ah_bot_manager::WhatsAppRateLimitState::new(),
-            ),
+            whatsapp_rate_limit: std::sync::Arc::new(ah_bot_manager::WhatsAppRateLimitState::new()),
             whatsapp_metrics: std::sync::Arc::new(
                 crate::whatsapp_inbound::WhatsAppMetricsRegistry::new(),
             ),
@@ -390,6 +386,11 @@ impl MockServerDependencies {
             matrix_dispatcher: None,
             matrix_api_per_row: None,
             matrix_sync_worker: None,
+            // Notification-Routing A.1: mock deps don't expose the
+            // store; tests that exercise the notification-routes
+            // surface use `DefaultServerDependencies` against a
+            // per-test sqlite file.
+            notification_routes: None,
         };
 
         Ok(Self {
@@ -1687,18 +1688,14 @@ impl RealAgentDependencies {
             ),
             email_dispatcher: None,
             email_api_per_row: None,
-            email_quarantine: std::sync::Arc::new(
-                crate::email_inbound::QuarantineStore::new(),
-            ),
+            email_quarantine: std::sync::Arc::new(crate::email_inbound::QuarantineStore::new()),
             email_supervisor: None,
             whatsapp_dispatcher: None,
             whatsapp_api_per_row: None,
             whatsapp_session_tracker: std::sync::Arc::new(
                 ah_bot_manager::SessionWindowTracker::new(),
             ),
-            whatsapp_rate_limit: std::sync::Arc::new(
-                ah_bot_manager::WhatsAppRateLimitState::new(),
-            ),
+            whatsapp_rate_limit: std::sync::Arc::new(ah_bot_manager::WhatsAppRateLimitState::new()),
             whatsapp_metrics: std::sync::Arc::new(
                 crate::whatsapp_inbound::WhatsAppMetricsRegistry::new(),
             ),
@@ -1712,6 +1709,11 @@ impl RealAgentDependencies {
             matrix_dispatcher: None,
             matrix_api_per_row: None,
             matrix_sync_worker: None,
+            // Notification-Routing A.1: mock deps don't expose the
+            // store; tests that exercise the notification-routes
+            // surface use `DefaultServerDependencies` against a
+            // per-test sqlite file.
+            notification_routes: None,
         };
 
         Ok(Self {

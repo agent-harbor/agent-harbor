@@ -29,8 +29,8 @@
 #![allow(clippy::too_many_lines)]
 
 use ah_bot_manager::{
-    ChannelStore, ChatOrgInstall, ChatOrgInstallStore, CreateChannelParams,
-    CreateOrgInstallParams, RealZulipApiClient, ZULIP_CHANNEL_TYPE,
+    ChannelStore, ChatOrgInstall, ChatOrgInstallStore, CreateChannelParams, CreateOrgInstallParams,
+    RealZulipApiClient, ZULIP_CHANNEL_TYPE,
 };
 use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
 use ah_rest_server::Server;
@@ -262,7 +262,12 @@ async fn zulip_event_queue_register_and_poll() {
     );
 
     let seen = scripted.seen();
-    assert_eq!(seen.len(), 1, "exactly one event recorded; got {}", seen.len());
+    assert_eq!(
+        seen.len(),
+        1,
+        "exactly one event recorded; got {}",
+        seen.len()
+    );
     let (_install, event) = &seen[0];
     assert_eq!(event.message_id, 9001);
     assert_eq!(event.sender_id, 100);
@@ -591,10 +596,7 @@ async fn zulip_multi_realm_isolation() {
         clients: HashMap<i64, Arc<dyn ah_bot_manager::ZulipApiClient>>,
     }
     impl ah_rest_server::zulip_inbound::ZulipApiClientResolver for PerRowResolver {
-        fn resolve(
-            &self,
-            install: &ChatOrgInstall,
-        ) -> Arc<dyn ah_bot_manager::ZulipApiClient> {
+        fn resolve(&self, install: &ChatOrgInstall) -> Arc<dyn ah_bot_manager::ZulipApiClient> {
             self.clients.get(&install.id).cloned().expect("client present")
         }
     }

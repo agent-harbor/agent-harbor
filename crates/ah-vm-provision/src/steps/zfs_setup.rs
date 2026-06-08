@@ -176,10 +176,9 @@ impl ProvisionStep for ZfsSetupStep {
 
         if satisfied {
             let msg = match self.cfg.kind {
-                ZfsFilesystemKind::Zfs => format!(
-                    "ZFS pool '{}' present on remote",
-                    self.cfg.pool_name
-                ),
+                ZfsFilesystemKind::Zfs => {
+                    format!("ZFS pool '{}' present on remote", self.cfg.pool_name)
+                }
                 ZfsFilesystemKind::Btrfs => format!(
                     "Btrfs subvolume at '{}' present on remote",
                     self.cfg.mountpoint
@@ -206,9 +205,7 @@ impl ProvisionStep for ZfsSetupStep {
                 self.cfg.mountpoint
             ),
         };
-        StepProgressEvent::new(step_name, StepPhase::Failed)
-            .with_message(&msg)
-            .emit();
+        StepProgressEvent::new(step_name, StepPhase::Failed).with_message(&msg).emit();
         Ok(StepResult::new(
             step_name,
             StepStatus::Failed,

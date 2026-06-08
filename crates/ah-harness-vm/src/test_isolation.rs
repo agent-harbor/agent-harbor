@@ -540,10 +540,8 @@ impl TestRunSummary {
             let errors = parse_attr(header, "errors").unwrap_or(0);
             summary.failed = failures + errors;
             summary.skipped = parse_attr(header, "skipped").unwrap_or(0);
-            summary.passed = summary
-                .total
-                .saturating_sub(summary.failed)
-                .saturating_sub(summary.skipped);
+            summary.passed =
+                summary.total.saturating_sub(summary.failed).saturating_sub(summary.skipped);
         }
         summary
     }
@@ -711,86 +709,78 @@ pub async fn run_test_isolation<H: VmLifecycleHooks>(
             "stage start"
         );
 
-        let stage_result: Result<(), TestIsolationError> = match stage {
-            TestIsolationStage::Validate => {
-                // Already validated by `TestIsolationPlan::validate`; this
-                // stage is a no-op kept for observability symmetry with
-                // the other stages. Mock harnesses still see it fire so
-                // they can record stage counts deterministically.
-                Ok(())
-            }
-            TestIsolationStage::Clone => hooks
-                .clone_golden(&plan)
-                .await
-                .map_err(|e| TestIsolationError::StageFailed {
-                    stage: *stage,
-                    source: e,
-                }),
-            TestIsolationStage::Boot => hooks
-                .boot_and_wait_ssh(&plan)
-                .await
-                .map_err(|e| TestIsolationError::StageFailed {
-                    stage: *stage,
-                    source: e,
-                }),
-            TestIsolationStage::SyncSource => {
-                hooks
-                    .start_sync(&plan)
-                    .await
-                    .map_err(|e| TestIsolationError::StageFailed {
-                        stage: *stage,
-                        source: e,
-                    })
-            }
-            TestIsolationStage::AwaitSyncFlush => {
-                hooks
-                    .await_sync_flush(&plan)
-                    .await
-                    .map_err(|e| TestIsolationError::StageFailed {
-                        stage: *stage,
-                        source: e,
-                    })
-            }
-            TestIsolationStage::ExecTests => match hooks.exec_tests(&plan).await {
-                Ok(code) => {
-                    exec_exit_code = Some(code);
-                    // A non-zero exit code is *not* a stage failure — we
-                    // still want to collect JUnit so the user sees which
-                    // tests failed. The summary's `is_pass()` is the
-                    // signal the binary uses for its exit code.
+        let stage_result: Result<(), TestIsolationError> =
+            match stage {
+                TestIsolationStage::Validate => {
+                    // Already validated by `TestIsolationPlan::validate`; this
+                    // stage is a no-op kept for observability symmetry with
+                    // the other stages. Mock harnesses still see it fire so
+                    // they can record stage counts deterministically.
                     Ok(())
                 }
-                Err(e) => Err(TestIsolationError::StageFailed {
-                    stage: *stage,
-                    source: e,
-                }),
-            },
-            TestIsolationStage::CollectResults => match hooks.collect_results(&plan).await {
-                Ok(path) => {
-                    // Best-effort parse: failure to parse JUnit isn't a
-                    // hard error (the file is still on disk for the
-                    // operator), it just means `summary` stays `None`.
-                    if let Ok(xml) = std::fs::read_to_string(&path) {
-                        outcome.summary = Some(TestRunSummary::from_junit_xml(&xml));
+                TestIsolationStage::Clone => {
+                    hooks.clone_golden(&plan).await.map_err(|e| TestIsolationError::StageFailed {
+                        stage: *stage,
+                        source: e,
+                    })
+                }
+                TestIsolationStage::Boot => hooks.boot_and_wait_ssh(&plan).await.map_err(|e| {
+                    TestIsolationError::StageFailed {
+                        stage: *stage,
+                        source: e,
                     }
-                    outcome.host_junit_path = Some(path);
-                    Ok(())
-                }
-                Err(e) => Err(TestIsolationError::StageFailed {
-                    stage: *stage,
-                    source: e,
                 }),
-            },
-            TestIsolationStage::Teardown => {
-                hooks
-                    .teardown(&plan)
-                    .await
-                    .map_err(|e| TestIsolationError::StageFailed {
+                TestIsolationStage::SyncSource => {
+                    hooks.start_sync(&plan).await.map_err(|e| TestIsolationError::StageFailed {
                         stage: *stage,
                         source: e,
                     })
-            }
-        };
+                }
+                TestIsolationStage::AwaitSyncFlush => {
+                    hooks.await_sync_flush(&plan).await.map_err(|e| {
+                        TestIsolationError::StageFailed {
+                            stage: *stage,
+                            source: e,
+                        }
+                    })
+                }
+                TestIsolationStage::ExecTests => match hooks.exec_tests(&plan).await {
+                    Ok(code) => {
+                        exec_exit_code = Some(code);
+                        // A non-zero exit code is *not* a stage failure — we
+                        // still want to collect JUnit so the user sees which
+                        // tests failed. The summary's `is_pass()` is the
+                        // signal the binary uses for its exit code.
+                        Ok(())
+                    }
+                    Err(e) => Err(TestIsolationError::StageFailed {
+                        stage: *stage,
+                        source: e,
+                    }),
+                },
+                TestIsolationStage::CollectResults => match hooks.collect_results(&plan).await {
+                    Ok(path) => {
+                        // Best-effort parse: failure to parse JUnit isn't a
+                        // hard error (the file is still on disk for the
+                        // operator), it just means `summary` stays `None`.
+                        if let Ok(xml) = std::fs::read_to_string(&path) {
+                            outcome.summary = Some(TestRunSummary::from_junit_xml(&xml));
+                        }
+                        outcome.host_junit_path = Some(path);
+                        Ok(())
+                    }
+                    Err(e) => Err(TestIsolationError::StageFailed {
+                        stage: *stage,
+                        source: e,
+                    }),
+                },
+                TestIsolationStage::Teardown => {
+                    hooks.teardown(&plan).await.map_err(|e| TestIsolationError::StageFailed {
+                        stage: *stage,
+                        source: e,
+                    })
+                }
+            };
 
         outcome.stages.push((*stage, t0.elapsed()));
 
@@ -916,10 +906,10 @@ pub mod mock {
             stage: TestIsolationStage,
         ) -> Option<Box<dyn std::error::Error + Send + Sync>> {
             if self.fail_at == Some(stage) {
-                Some(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("mock-injected failure at stage {:?}", stage),
-                )))
+                Some(Box::new(std::io::Error::other(format!(
+                    "mock-injected failure at stage {:?}",
+                    stage
+                ))))
             } else {
                 None
             }
@@ -1066,9 +1056,8 @@ pub mod mock {
                 if let Some(parent) = host_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                std::fs::write(&host_path, &self.junit_xml).map_err(|e| {
-                    Box::new(e) as Box<dyn std::error::Error + Send + Sync>
-                })?;
+                std::fs::write(&host_path, &self.junit_xml)
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
                 Ok(host_path)
             })
         }
@@ -1148,7 +1137,10 @@ mod unit_tests {
             ..TestIsolationConfig::new(ws.path())
         };
         let err = TestIsolationPlan::validate(config).unwrap_err();
-        assert!(matches!(err, TestIsolationError::ResourceCapsExceeded { .. }));
+        assert!(matches!(
+            err,
+            TestIsolationError::ResourceCapsExceeded { .. }
+        ));
     }
 
     #[test]
@@ -1180,16 +1172,20 @@ mod unit_tests {
     fn host_fs_exposure_classifies_writable_only_as_unsafe() {
         let ws = tmp_workspace();
         assert!(!HostFsExposure::MutagenOnly.is_writable_host_fs());
-        assert!(!HostFsExposure::SharedReadOnly {
-            host_path: ws.path().to_path_buf(),
-            guest_path: PathBuf::from("/mnt"),
-        }
-        .is_writable_host_fs());
-        assert!(HostFsExposure::SharedWritable {
-            host_path: ws.path().to_path_buf(),
-            guest_path: PathBuf::from("/mnt"),
-        }
-        .is_writable_host_fs());
+        assert!(
+            !HostFsExposure::SharedReadOnly {
+                host_path: ws.path().to_path_buf(),
+                guest_path: PathBuf::from("/mnt"),
+            }
+            .is_writable_host_fs()
+        );
+        assert!(
+            HostFsExposure::SharedWritable {
+                host_path: ws.path().to_path_buf(),
+                guest_path: PathBuf::from("/mnt"),
+            }
+            .is_writable_host_fs()
+        );
     }
 
     #[test]

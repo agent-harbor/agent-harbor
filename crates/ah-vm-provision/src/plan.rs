@@ -22,9 +22,7 @@
 //! The plan continues executing subsequent steps even if earlier steps
 //! are skipped (idempotent behavior).
 
-use crate::config::{
-    EnrollmentConfig, FollowerConfig, FollowerInstallModeConfig, ZfsSetupConfig,
-};
+use crate::config::{EnrollmentConfig, FollowerConfig, FollowerInstallModeConfig, ZfsSetupConfig};
 use crate::error::{ProvisionError, Result};
 use crate::step::{ProvisionStep, StepResult, StepStatus};
 use crate::steps::{
@@ -741,10 +739,8 @@ mod tests {
 
     #[test]
     fn test_standard_without_zfs_keeps_5_steps() {
-        let plan = ProvisionPlan::standard_with_options(
-            "ssh-ed25519 AAAA... test@example.com",
-            None,
-        );
+        let plan =
+            ProvisionPlan::standard_with_options("ssh-ed25519 AAAA... test@example.com", None);
         assert_eq!(plan.step_count(), 5);
         assert!(!plan.step_names().contains(&"ZfsSetup"));
     }

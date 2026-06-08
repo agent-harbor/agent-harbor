@@ -344,9 +344,7 @@ pub fn ensure_matrix_results_all_passed(
     let mut env_explained_skips: Vec<AgentType> = Vec::new();
     let mut unexplained_skips: Vec<(AgentType, SkipReason)> = Vec::new();
     for (agent_type, reason) in &results.skipped {
-        if let Some(env_var) =
-            crate::agent_launcher::host_incompatibility_env_var(*agent_type)
-        {
+        if let Some(env_var) = crate::agent_launcher::host_incompatibility_env_var(*agent_type) {
             if let Ok(detail) = std::env::var(env_var) {
                 if !detail.is_empty() {
                     let test_name = ci_skip_tracker::current_test_name();

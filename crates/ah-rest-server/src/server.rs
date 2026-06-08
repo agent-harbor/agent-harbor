@@ -154,8 +154,7 @@ impl Server {
         // through the regular dispatcher path.  Tests drive a single
         // tick deterministically via
         // [`crate::whatsapp_inbound::sweep_rate_limit_once`].
-        let _whatsapp_sweeper =
-            crate::whatsapp_inbound::spawn_rate_limit_sweeper(state.clone());
+        let _whatsapp_sweeper = crate::whatsapp_inbound::spawn_rate_limit_sweeper(state.clone());
 
         // Email-Channel M3: when an email dispatcher + per-row
         // resolver are wired, spawn the multi-tenant
@@ -165,9 +164,10 @@ impl Server {
         // — those are served by the relay webhook handler.  A global
         // semaphore caps concurrent IMAP connections.
         let mut maybe_state = state.clone();
-        if let (Some(dispatcher), Some(resolver)) =
-            (state.email_dispatcher.clone(), state.email_api_per_row.clone())
-        {
+        if let (Some(dispatcher), Some(resolver)) = (
+            state.email_dispatcher.clone(),
+            state.email_api_per_row.clone(),
+        ) {
             let deliveries = state.chat_webhook_deliveries.clone();
             let install_store = state.chat_org_installs.clone();
             let supervisor = crate::email_inbound::MailboxPollSupervisor::new(
@@ -191,9 +191,10 @@ impl Server {
         // installs (the default) are skipped — those are served by the
         // generic webhook handler.  A global semaphore caps in-flight
         // long-polls (see `ServerConfig::zulip_max_concurrent_polls`).
-        if let (Some(dispatcher), Some(resolver)) =
-            (state.zulip_dispatcher.clone(), state.zulip_api_per_row.clone())
-        {
+        if let (Some(dispatcher), Some(resolver)) = (
+            state.zulip_dispatcher.clone(),
+            state.zulip_api_per_row.clone(),
+        ) {
             let install_store = state.chat_org_installs.clone();
             let supervisor = crate::zulip_inbound::ZulipEventQueueSupervisor::new(
                 resolver,
@@ -213,9 +214,10 @@ impl Server {
         // "matrix"`.  The worker long-polls /sync, auto-joins
         // invitations, and dispatches mention-bearing m.room.message
         // events.
-        if let (Some(dispatcher), Some(resolver)) =
-            (state.matrix_dispatcher.clone(), state.matrix_api_per_row.clone())
-        {
+        if let (Some(dispatcher), Some(resolver)) = (
+            state.matrix_dispatcher.clone(),
+            state.matrix_api_per_row.clone(),
+        ) {
             let install_store = state.chat_org_installs.clone();
             let supervisor = crate::matrix_inbound::MatrixSyncSupervisor::with_caps(
                 resolver,
@@ -236,15 +238,12 @@ impl Server {
         // per-target flood limiter shared across every worker.
         if let Some(dispatcher) = state.irc_dispatcher.clone() {
             let install_store = state.chat_org_installs.clone();
-            let client: std::sync::Arc<dyn ah_bot_manager::IrcApiClient> =
-                state.irc_api_client.clone().unwrap_or_else(|| {
-                    std::sync::Arc::new(ah_bot_manager::RealIrcApiClient::new())
-                });
+            let client: std::sync::Arc<dyn ah_bot_manager::IrcApiClient> = state
+                .irc_api_client
+                .clone()
+                .unwrap_or_else(|| std::sync::Arc::new(ah_bot_manager::RealIrcApiClient::new()));
             let limiter = state.irc_flood_limiter.clone().unwrap_or_else(|| {
-                ah_bot_manager::IrcFloodLimiter::new(
-                    config.irc_flood_rate,
-                    config.irc_flood_burst,
-                )
+                ah_bot_manager::IrcFloodLimiter::new(config.irc_flood_rate, config.irc_flood_burst)
             });
             let supervisor = crate::irc_inbound::IrcGatewaySupervisor::with_caps(
                 client,
@@ -1074,24 +1073,15 @@ impl Server {
             // envelope-encrypted credentials.  The revoke handler is
             // a thin wrapper over `chat_org_installs.revoke`; the
             // running `MailboxPollLoop` is M3-supervisor scope.
-            .route(
-                "/chat/email/install",
-                post(handlers::email_oauth::install),
-            )
+            .route("/chat/email/install", post(handlers::email_oauth::install))
             .route(
                 "/chat/email/install/:id",
                 delete(handlers::email_oauth::revoke),
             )
             // IRC-Channel M2: per-server install (validates SASL via
             // a real TCP handshake) + revoke.
-            .route(
-                "/chat/irc/install",
-                post(handlers::irc_oauth::install),
-            )
-            .route(
-                "/chat/irc/install/:id",
-                delete(handlers::irc_oauth::revoke),
-            )
+            .route("/chat/irc/install", post(handlers::irc_oauth::install))
+            .route("/chat/irc/install/:id", delete(handlers::irc_oauth::revoke))
             // Matrix-Channel M2: per-homeserver install.  Admin POSTs
             // the homeserver URL + bot localpart + password; AH calls
             // `/login` to obtain the access token, envelope-encrypts
@@ -1125,10 +1115,7 @@ impl Server {
             // with HTTP Basic auth, envelope-encrypts the API key
             // under the tenant's DEK, and persists the
             // `chat_org_installs` row.
-            .route(
-                "/chat/zulip/install",
-                post(handlers::zulip_oauth::install),
-            )
+            .route("/chat/zulip/install", post(handlers::zulip_oauth::install))
             .route(
                 "/chat/zulip/install/:id",
                 delete(handlers::zulip_oauth::revoke),
@@ -1303,6 +1290,13 @@ impl Server {
             .merge(matrix_appservice_routes)
             .nest("/", openapi_routes);
 
+        // Notification-Routing A.1: prepare the sub-router; it will be
+        // merged into the main router AFTER `with_state(state)` below,
+        // because the sub-router is fully-stated (`Router<()>`) and
+        // axum's `nest` requires identical state types.  See
+        // `crate::notification_routes` for the wiring rationale.
+        let nr_router_opt = crate::notification_routes::build_nested_router(&state, config);
+
         // Add mock control routes if available (E2E testing)
         if let Some(mock_state) = &state.mock_control_state {
             let mock_router = crate::mock_control::mock_control_router();
@@ -1400,6 +1394,15 @@ impl Server {
 
         let webui_state = state.clone();
         let mut app = router.with_state(state).layer(middleware_stack);
+
+        // Notification-Routing A.1: merge the fully-stated sub-router
+        // (with tenant middleware already applied) onto the collapsed
+        // app.  We do this AFTER `with_state(state)` because the
+        // sub-router is `Router<()>` and `nest` requires identical
+        // state types.
+        if let Some(nr_router) = nr_router_opt {
+            app = app.merge(nr_router);
+        }
 
         // When webui serving is enabled, merge the static asset router as a
         // fallback so the API routes (/api/v1/...) always take precedence.

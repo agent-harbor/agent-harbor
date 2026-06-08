@@ -16,7 +16,7 @@
 //! Spec: `specs/Public/Multi-OS-Testing.md`.
 
 use ah_cli::agent::followers::{
-    FilesetDefinition, HostSlurpResult, ShardedAssignment, SlurpOutput, shard_commands_round_robin,
+    FilesetDefinition, HostSlurpResult, SlurpOutput, shard_commands_round_robin,
 };
 use ah_domain_types::{FleetHost, OperatingSystem, Tag, TransportMethod};
 use std::collections::BTreeMap;
@@ -90,10 +90,7 @@ fn integration_ah_agent_followers_slurp_multi_host() {
         .map(|(i, h)| {
             let host_dir = dest_root.join(&fileset.name).join(&h.name);
             let mut checksums = BTreeMap::new();
-            checksums.insert(
-                format!("file-{i}.log"),
-                "deadbeef".repeat(8),
-            );
+            checksums.insert(format!("file-{i}.log"), "deadbeef".repeat(8));
             HostSlurpResult {
                 host: h.name.clone(),
                 os: h.os,
@@ -176,7 +173,15 @@ fn integration_ah_agent_followers_sharding() {
     }
 
     // Round-robin: cmd0->linux, cmd1->macos, cmd2->windows, cmd3->linux, ...
-    let expected_hosts = ["linux-01", "macos-01", "windows-01", "linux-01", "macos-01", "windows-01", "linux-01"];
+    let expected_hosts = [
+        "linux-01",
+        "macos-01",
+        "windows-01",
+        "linux-01",
+        "macos-01",
+        "windows-01",
+        "linux-01",
+    ];
     for (i, a) in plan.iter().enumerate() {
         assert_eq!(a.host_name, expected_hosts[i], "shard {i} host mismatch");
     }
@@ -192,9 +197,7 @@ fn integration_ah_agent_followers_sharding() {
     }
 
     // Per-OS distribution: 7 cmds / 3 hosts => 3 linux, 2 macos, 2 windows.
-    let count_os = |os: OperatingSystem| {
-        plan.iter().filter(|a| a.host_os == os).count()
-    };
+    let count_os = |os: OperatingSystem| plan.iter().filter(|a| a.host_os == os).count();
     assert_eq!(count_os(OperatingSystem::Linux), 3);
     assert_eq!(count_os(OperatingSystem::Macos), 2);
     assert_eq!(count_os(OperatingSystem::Windows), 2);

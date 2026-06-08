@@ -87,16 +87,14 @@ pub use telegram_api::{
 };
 
 pub use adapters::email::{
-    BounceInfo as EmailBounceInfo, BounceKind as EmailBounceKind,
-    DkimResult as EmailDkimResult, DmarcAction, DmarcOverride, DmarcPolicy, DmarcVerdict,
-    EMAIL_CHANNEL_TYPE, EmailApiClient, EmailError, EmailInboxStream, InboundMessageUid,
-    MailgunVerifier, MailpitHttpEmailApiClient, OutboundEmail,
-    ParsedCommand as EmailParsedCommand, ParsedEmail as ParsedEmailMessage, ParsedEmailEvent,
-    PostmarkAuth, RawEmail, RealEmailApiClient, RelayParseError, RelayProvider,
+    BounceInfo as EmailBounceInfo, BounceKind as EmailBounceKind, DkimResult as EmailDkimResult,
+    DmarcAction, DmarcOverride, DmarcPolicy, DmarcVerdict, EMAIL_CHANNEL_TYPE, EmailApiClient,
+    EmailError, EmailInboxStream, InboundMessageUid, MailgunVerifier, MailpitHttpEmailApiClient,
+    OutboundEmail, ParsedCommand as EmailParsedCommand, ParsedEmail as ParsedEmailMessage,
+    ParsedEmailEvent, PostmarkAuth, RawEmail, RealEmailApiClient, RelayParseError, RelayProvider,
     SendgridVerifier, SpfRecord, SpfResult, StaticDkimResolver, evaluate_dmarc_verdict,
-    parse_bounce as parse_email_bounce, parse_command as parse_email_command,
-    parse_dmarc_record, parse_mailgun_form, parse_postmark_json, parse_sendgrid_form,
-    resolve_dmarc_policy,
+    parse_bounce as parse_email_bounce, parse_command as parse_email_command, parse_dmarc_record,
+    parse_mailgun_form, parse_postmark_json, parse_sendgrid_form, resolve_dmarc_policy,
 };
 pub use adapters::github::{
     DEFAULT_PER_INSTALL_CONCURRENCY, GITHUB_CHANNEL_TYPE, GITHUB_DELIVERY_HEADER,
@@ -118,12 +116,6 @@ pub use adapters::irc::{
     IrcConnection, IrcError, IrcEvent, IrcFloodLimiter, IrcMessage, RealIrcApiClient,
     RealIrcConnection, TokenBucket, build_sasl_plain_payload,
 };
-pub use adapters::matrix::{
-    MATRIX_CHANNEL_TYPE, MatrixApiClient, MatrixError, MatrixLoginResponse, MatrixMember,
-    MatrixSyncResponse, MatrixUserProfile, MentionScan as MatrixMentionScan, ParsedMatrixEvent,
-    ParsedMatrixInvite, RealMatrixApiClient, detect_mention as detect_matrix_mention,
-    parse_sync_response as parse_matrix_sync_response,
-};
 pub use adapters::linear::{
     ALERT_CLEAR_THRESHOLD_PCT as LINEAR_ALERT_CLEAR_THRESHOLD_PCT,
     ALERT_THRESHOLD_PCT as LINEAR_ALERT_THRESHOLD_PCT,
@@ -134,10 +126,29 @@ pub use adapters::linear::{
     MockLinearApiClient, ParsedLinearEvent, QueuedLinearDelivery, RealLinearApiClient,
     THROTTLE_THRESHOLD_PCT as LINEAR_THROTTLE_THRESHOLD_PCT,
 };
+pub use adapters::matrix::{
+    MATRIX_CHANNEL_TYPE, MatrixApiClient, MatrixError, MatrixLoginResponse, MatrixMember,
+    MatrixSyncResponse, MatrixUserProfile, MentionScan as MatrixMentionScan, ParsedMatrixEvent,
+    ParsedMatrixInvite, RealMatrixApiClient, detect_mention as detect_matrix_mention,
+    parse_sync_response as parse_matrix_sync_response,
+};
 pub use adapters::slack::{
     MockSlackApiClient, MockSocketModeTransport, PostMessageCall, RealSlackApiClient,
     RealSocketModeTransport, SOCKET_MODE_ENVELOPE_ID_KEY, SlackApiClient, SlackAuthTest,
     SlackError, SlackMessage, SlackUser, SocketModeAck, SocketModeTransport,
+};
+pub use adapters::whatsapp::{
+    BusinessProfile as WhatsAppBusinessProfile, DEFAULT_SESSION_WINDOW_SECS,
+    DEFAULT_WHATSAPP_BASE_URL, InteractiveButton as WhatsAppInteractiveButton,
+    InteractiveListRow as WhatsAppInteractiveListRow,
+    InteractivePayload as WhatsAppInteractivePayload, MarkAsReadCall as WhatsAppMarkAsReadCall,
+    MockWhatsAppApiClient, ParsedWhatsAppEvent, QueuedWhatsAppDelivery, RealWhatsAppApiClient,
+    SendInteractiveMessageCall as WhatsAppSendInteractiveMessageCall,
+    SendTemplateMessageCall as WhatsAppSendTemplateMessageCall,
+    SendTextMessageCall as WhatsAppSendTextMessageCall, SessionWindowTracker,
+    TemplateParameter as WhatsAppTemplateParameter, UploadMediaCall as WhatsAppUploadMediaCall,
+    WHATSAPP_CHANNEL_TYPE, WHATSAPP_SIGNATURE_HEADER, WhatsAppApiClient, WhatsAppError,
+    WhatsAppMessageKind, WhatsAppRateLimitState, WhatsAppTemplate,
 };
 pub use adapters::zulip::{
     DEFAULT_ZULIP_BASE_URL, EventQueueRegistration as ZulipEventQueueRegistration,
@@ -145,19 +156,6 @@ pub use adapters::zulip::{
     SendDmMessageCall as ZulipSendDmMessageCall,
     SendStreamMessageCall as ZulipSendStreamMessageCall, ZULIP_CHANNEL_TYPE, ZulipApiClient,
     ZulipError, ZulipEvent, ZulipMessage, ZulipStream, ZulipTopic, ZulipUser,
-};
-pub use adapters::whatsapp::{
-    BusinessProfile as WhatsAppBusinessProfile, DEFAULT_SESSION_WINDOW_SECS,
-    DEFAULT_WHATSAPP_BASE_URL, InteractiveButton as WhatsAppInteractiveButton,
-    InteractiveListRow as WhatsAppInteractiveListRow, InteractivePayload as WhatsAppInteractivePayload,
-    MarkAsReadCall as WhatsAppMarkAsReadCall, MockWhatsAppApiClient,
-    ParsedWhatsAppEvent, QueuedWhatsAppDelivery, RealWhatsAppApiClient,
-    SendInteractiveMessageCall as WhatsAppSendInteractiveMessageCall,
-    SendTemplateMessageCall as WhatsAppSendTemplateMessageCall,
-    SendTextMessageCall as WhatsAppSendTextMessageCall, SessionWindowTracker,
-    TemplateParameter as WhatsAppTemplateParameter, UploadMediaCall as WhatsAppUploadMediaCall,
-    WHATSAPP_CHANNEL_TYPE, WHATSAPP_SIGNATURE_HEADER, WhatsAppApiClient, WhatsAppError,
-    WhatsAppMessageKind, WhatsAppRateLimitState, WhatsAppTemplate,
 };
 pub use org_installs::{
     ChatOrgInstall, ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams, WebhookHealth,

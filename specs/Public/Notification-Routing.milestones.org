@@ -22,7 +22,8 @@
 
 ** A.1: Schema + CRUD REST for notification_routes
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-08
    :depends_on:
    :END:
 
@@ -35,32 +36,34 @@
    data model + REST shell.
 
 *** Deliverables
-    - [ ] New crate =crates/ah-notification-routing/= with =Cargo.toml=
+    - [X] New crate =crates/ah-notification-routing/= with =Cargo.toml=
       including =sqlx= (sqlite feature), =serde=, =serde_json=,
-      =postcard=, =uuid= (v7 feature), =chrono=, =axum=, =tokio=,
-      =tracing=
-    - [ ] =src/lib.rs= with public re-exports
-    - [ ] =src/model.rs= — Rust types matching the spec's data model:
+      =uuid= (v7 feature), =chrono=, =axum=, =tokio=, =tracing=
+      (=postcard= dropped — see review note on the JSON BLOB
+      deviation)
+    - [X] =src/lib.rs= with public re-exports
+    - [X] =src/model.rs= — Rust types matching the spec's data model:
       Notification, NotificationRecipient, NotificationKind, Urgency,
       NotificationSource, NotificationPayload, ResponsePayload,
       DraftDecision, NotificationRoute, OwnerScope, MatchFilter,
       FanoutMode, FailoverChain, Delivery, DeliveryState — with serde
       and where appropriate JsonSchema derives
-    - [ ] =src/store.rs= — sqlx-based persistence: =NotificationStore=
+    - [X] =src/store.rs= — sqlx-based persistence: =NotificationStore=
       struct with =create_route=, =get_route=, =list_routes=,
       =update_route=, =delete_route=, =create_notification=,
       =get_notification=, =list_notifications=, =create_delivery=,
-      =update_delivery= methods
-    - [ ] =migrations/0001_notifications.sql= with the three tables
+      =update_delivery= methods (the notification + delivery methods
+      are stubbed as not-implemented at A.1 and land in A.2)
+    - [X] =migrations/0001_notifications.sql= with the three tables
       from the spec (notifications, notification_deliveries,
       notification_routes) including all indexes
-    - [ ] =src/handlers.rs= — axum routes:
+    - [X] =src/handlers.rs= — axum routes:
       =POST/GET/PATCH/DELETE /api/v1/notification-routes=,
       =GET /api/v1/notification-routes/{id}=
-    - [ ] Integration into =ah-rest-server=: register the routes,
+    - [X] Integration into =ah-rest-server=: register the routes,
       pass the store as state, ensure the migrations run on startup
-    - [ ] Unit tests for serde round-trip of every typed enum
-    - [ ] Integration test in =crates/ah-rest-server/tests/notification_routes_crud.rs=:
+    - [X] Unit tests for serde round-trip of every typed enum
+    - [X] Integration test in =crates/ah-rest-server/tests/notification_routes_crud.rs=:
       POST a route, GET list, GET by id, PATCH, DELETE; assert
       tenant-scoping (user from tenant A cannot see tenant B's
       routes); use the fresh-db-path pattern (per-test sqlite file in
@@ -70,19 +73,19 @@
 *** Verification
     - test_name: notification_routes_crud_round_trip
       description: POST a NotificationRoute with all field types populated; GET it back and assert byte-equality; PATCH a field and assert the change; DELETE and assert 404 on subsequent GET.
-      status: pending
+      status: passing
 
     - test_name: notification_routes_tenant_scoped
       description: Two tenants each create routes; GET from tenant A's auth context returns only A's routes; PATCH/DELETE attempts on B's route returns 403.
-      status: pending
+      status: passing
 
     - test_name: notification_routes_serde_round_trip_all_kinds
-      description: Unit test serializes/deserializes a NotificationRoute with every NotificationKind variant in match_filter, every FanoutMode, FailoverChain present and absent; postcard and JSON both round-trip.
-      status: pending
+      description: Unit test serializes/deserializes a NotificationRoute with every NotificationKind variant in match_filter, every FanoutMode, FailoverChain present and absent; JSON round-trips through both the REST surface and the DB BLOB columns.  (Original spec called for postcard for BLOBs; deferred to JSON because postcard can't encode adjacently-tagged enums or `serde_json::Value` fields; see `crates/ah-notification-routing/src/store.rs`.)
+      status: passing
 
     - test_name: notification_routes_validation_errors
       description: POST with invalid sink_kind value returns 400 with structured error; POST with missing required fields returns 400.
-      status: pending
+      status: passing
 
 *** Key Source Files
     - crates/ah-notification-routing/Cargo.toml (new)

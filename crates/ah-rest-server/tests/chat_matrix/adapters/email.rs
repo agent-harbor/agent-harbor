@@ -181,8 +181,7 @@ impl ChatMatrixAdapter for EmailMatrixAdapter {
             // Message-ID at the thread root.
             platform_chat_or_project_id: thread_root,
             platform_user_id: SENDER_EMAIL.to_string(),
-            mock_client: Arc::new(self.threads.clone())
-                as Arc<dyn std::any::Any + Send + Sync>,
+            mock_client: Arc::new(self.threads.clone()) as Arc<dyn std::any::Any + Send + Sync>,
             mock_client_secondary: None,
             signing_secret: "n/a-email-uses-mailbox-credentials".to_string(),
             webhook_secret: format!("wh-email-matrix-{suffix}"),
@@ -198,13 +197,10 @@ impl ChatMatrixAdapter for EmailMatrixAdapter {
         self.threads.seed(&ctx.platform_chat_or_project_id, count);
     }
 
-    async fn fetch_thread_comment_count(
-        &self,
-        ctx: &ChatMatrixContext,
-    ) -> anyhow::Result<usize> {
-        self.threads
-            .count(&ctx.platform_chat_or_project_id)
-            .ok_or_else(|| anyhow::anyhow!("no thread seeded for {}", ctx.platform_chat_or_project_id))
+    async fn fetch_thread_comment_count(&self, ctx: &ChatMatrixContext) -> anyhow::Result<usize> {
+        self.threads.count(&ctx.platform_chat_or_project_id).ok_or_else(|| {
+            anyhow::anyhow!("no thread seeded for {}", ctx.platform_chat_or_project_id)
+        })
     }
 
     async fn lookup_bound_workspace(

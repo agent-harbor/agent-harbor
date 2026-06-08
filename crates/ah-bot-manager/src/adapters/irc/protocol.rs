@@ -55,7 +55,7 @@ impl IrcMessage {
     /// `@`-prefix but no command is rejected; a `:prefix` followed by
     /// EOL is rejected; etc.
     pub fn parse(input: &str) -> Option<Self> {
-        let trimmed = input.trim_end_matches(|c| c == '\r' || c == '\n');
+        let trimmed = input.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             return None;
         }
@@ -198,7 +198,10 @@ mod tests {
     fn parse_with_tags() {
         let line = "@time=2026-06-06T12:00:00.000Z;account=alice :alice!alice@host PRIVMSG #channel :hi\r\n";
         let msg = IrcMessage::parse(line).expect("parse");
-        assert_eq!(msg.tags.get("time").map(String::as_str), Some("2026-06-06T12:00:00.000Z"));
+        assert_eq!(
+            msg.tags.get("time").map(String::as_str),
+            Some("2026-06-06T12:00:00.000Z")
+        );
         assert_eq!(msg.tags.get("account").map(String::as_str), Some("alice"));
         assert_eq!(msg.command, "PRIVMSG");
         assert_eq!(msg.params, vec!["#channel", "hi"]);

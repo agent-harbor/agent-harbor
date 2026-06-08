@@ -84,21 +84,16 @@ impl DmarcPolicy {
 
 /// Per-tenant override for DMARC enforcement.  Stored as the
 /// `install_metadata.dmarc_policy_override` string field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DmarcOverride {
     /// Apply the domain's policy (the default).
+    #[default]
     Enforce,
     /// Log the policy verdict but never act on it.  Useful for tenants
     /// auditing the policy effect before flipping to `enforce`.
     Monitor,
     /// Skip DMARC entirely.
     Off,
-}
-
-impl Default for DmarcOverride {
-    fn default() -> Self {
-        DmarcOverride::Enforce
-    }
 }
 
 impl FromStr for DmarcOverride {
@@ -260,8 +255,8 @@ mod tests_unit {
 
     #[test]
     fn parse_full_dmarc_record() {
-        let p = parse_dmarc_record("v=DMARC1; p=reject; pct=50; rua=mailto:dm@x.com")
-            .expect("parses");
+        let p =
+            parse_dmarc_record("v=DMARC1; p=reject; pct=50; rua=mailto:dm@x.com").expect("parses");
         assert_eq!(p.p, DmarcAction::Reject);
         assert_eq!(p.pct, 50);
     }
@@ -322,8 +317,14 @@ mod tests_unit {
 
     #[test]
     fn dmarc_override_from_str() {
-        assert_eq!(DmarcOverride::from_str("enforce").unwrap(), DmarcOverride::Enforce);
-        assert_eq!(DmarcOverride::from_str("monitor").unwrap(), DmarcOverride::Monitor);
+        assert_eq!(
+            DmarcOverride::from_str("enforce").unwrap(),
+            DmarcOverride::Enforce
+        );
+        assert_eq!(
+            DmarcOverride::from_str("monitor").unwrap(),
+            DmarcOverride::Monitor
+        );
         assert_eq!(DmarcOverride::from_str("off").unwrap(), DmarcOverride::Off);
         assert_eq!(DmarcOverride::from_str("").unwrap(), DmarcOverride::Enforce);
     }

@@ -154,15 +154,9 @@ async fn integration_multi_os_partial_host_failure_aggregated() {
     runner.set_response("macos-follower", 0, "ok", "").await;
     runner.set_response("windows-follower", 3, "", "Set-Location failed").await;
 
-    let outcome = run_everywhere(
-        &fleet,
-        "proj",
-        &TestSelector::all(),
-        "true",
-        runner,
-    )
-    .await
-    .expect("run_everywhere does not short-circuit on partial failure");
+    let outcome = run_everywhere(&fleet, "proj", &TestSelector::all(), "true", runner)
+        .await
+        .expect("run_everywhere does not short-circuit on partial failure");
 
     assert!(!outcome.is_success(), "expected non-success");
     assert_eq!(outcome.failures(), vec!["windows-follower"]);
@@ -270,7 +264,13 @@ async fn integration_multi_os_select_targets_for_all_three_oses() {
     ] {
         let selector = TestSelector::tag("os", tag);
         let hosts = select_targets(&fleet.vms, &selector);
-        assert_eq!(hosts.len(), 1, "selector os={} matched {} hosts", tag, hosts.len());
+        assert_eq!(
+            hosts.len(),
+            1,
+            "selector os={} matched {} hosts",
+            tag,
+            hosts.len()
+        );
         assert_eq!(hosts[0].name, expected_name);
     }
 }
@@ -310,15 +310,9 @@ async fn integration_multi_os_run_everywhere_propagates_transport_error() {
         failing_host: "macos-follower".to_string(),
     });
 
-    let outcome = run_everywhere(
-        &fleet,
-        "proj",
-        &TestSelector::all(),
-        "true",
-        runner,
-    )
-    .await
-    .unwrap();
+    let outcome = run_everywhere(&fleet, "proj", &TestSelector::all(), "true", runner)
+        .await
+        .unwrap();
 
     assert!(!outcome.is_success());
     let macos = outcome

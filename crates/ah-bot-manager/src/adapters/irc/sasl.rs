@@ -35,8 +35,7 @@ mod tests {
         // From RFC 4616 §4 (modified: empty authzid + `tim`/`tanstaaftanstaaf`).
         let encoded = build_sasl_plain_payload("tim", "tanstaaftanstaaf");
         // base64("\0tim\0tanstaaftanstaaf") — verify the well-known vector.
-        let decoded =
-            base64::engine::general_purpose::STANDARD.decode(&encoded).expect("decode");
+        let decoded = base64::engine::general_purpose::STANDARD.decode(&encoded).expect("decode");
         assert_eq!(decoded, b"\0tim\0tanstaaftanstaaf");
     }
 }

@@ -25,10 +25,7 @@ fn bytes_to_string(value: &serde_json::Value) -> String {
     // Mirror `crates/ah-acp-bridge/src/lib.rs::bytes_to_string` but for the
     // JSON encoding (array of byte values produced by serde for Vec<u8>).
     let arr = value.as_array().expect("expected byte array");
-    let bytes: Vec<u8> = arr
-        .iter()
-        .map(|v| v.as_u64().expect("byte") as u8)
-        .collect();
+    let bytes: Vec<u8> = arr.iter().map(|v| v.as_u64().expect("byte") as u8).collect();
     String::from_utf8(bytes).expect("utf8")
 }
 
@@ -83,9 +80,14 @@ fn integration_rest_api_fleet_event_sse_stream() {
         1_700_000_003,
     );
 
-    let events = vec![fence_start, fence_complete, host_started, host_complete];
+    let events = [fence_start, fence_complete, host_started, host_complete];
     let expected_outer = ["fleet_fence", "fleet_fence", "fleet_host", "fleet_host"];
-    let expected_kinds = ["fence_start", "fence_complete", "host_started", "host_complete"];
+    let expected_kinds = [
+        "fence_start",
+        "fence_complete",
+        "host_started",
+        "host_complete",
+    ];
 
     for (idx, event) in events.iter().enumerate() {
         let json = serde_json::to_value(event).expect("serialize fleet event");

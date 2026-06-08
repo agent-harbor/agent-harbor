@@ -16,9 +16,9 @@ use ah_bot_manager::adapters::github::signature::{
     GITHUB_DELIVERY_HEADER, GITHUB_EVENT_HEADER, GITHUB_SIGNATURE_HEADER, compute_signature,
 };
 use ah_bot_manager::{
-    BoundedThread, ChannelStore, ChatInboundMessage, ChatOrgInstallStore,
-    ChatProjectBindingStore, CreateChannelParams, CreateOrgInstallParams,
-    CreateProjectBindingParams, GitHubApiClient, MockGitHubApiClient,
+    BoundedThread, ChannelStore, ChatInboundMessage, ChatOrgInstallStore, ChatProjectBindingStore,
+    CreateChannelParams, CreateOrgInstallParams, CreateProjectBindingParams, GitHubApiClient,
+    MockGitHubApiClient,
 };
 use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
 use ah_rest_server::github_inbound::{
@@ -211,11 +211,8 @@ impl ChatMatrixAdapter for GitHubMatrixAdapter {
         ctx: &ChatMatrixContext,
         body: &str,
     ) -> anyhow::Result<()> {
-        let issue_number: u32 = ctx
-            .extras
-            .get("issue_number")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(7);
+        let issue_number: u32 =
+            ctx.extras.get("issue_number").and_then(|v| v.parse().ok()).unwrap_or(7);
         let env = issue_comment_envelope(issue_number, body);
         post_webhook(
             addr,
@@ -233,11 +230,8 @@ impl ChatMatrixAdapter for GitHubMatrixAdapter {
             .clone()
             .downcast::<MockGitHubApiClient>()
             .expect("github mock downcast");
-        let issue_number: u32 = ctx
-            .extras
-            .get("issue_number")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(7);
+        let issue_number: u32 =
+            ctx.extras.get("issue_number").and_then(|v| v.parse().ok()).unwrap_or(7);
         let comments: Vec<ChatInboundMessage> = (0..count)
             .map(|i| ChatInboundMessage {
                 channel_type: "github".to_string(),
@@ -247,7 +241,10 @@ impl ChatMatrixAdapter for GitHubMatrixAdapter {
                 author_display: Some(HUMAN_COMMENTER.to_string()),
                 body: format!("matrix comment #{i}"),
                 timestamp: 1_700_000_000 + i as i64,
-                thread_ref: Some(format!("{}/{}/issues/{}", ORG_LOGIN, REPO_NAME, issue_number)),
+                thread_ref: Some(format!(
+                    "{}/{}/issues/{}",
+                    ORG_LOGIN, REPO_NAME, issue_number
+                )),
             })
             .collect();
         let thread = BoundedThread {
@@ -260,20 +257,14 @@ impl ChatMatrixAdapter for GitHubMatrixAdapter {
         mock.set_thread(ORG_LOGIN, REPO_NAME, issue_number, thread);
     }
 
-    async fn fetch_thread_comment_count(
-        &self,
-        ctx: &ChatMatrixContext,
-    ) -> anyhow::Result<usize> {
+    async fn fetch_thread_comment_count(&self, ctx: &ChatMatrixContext) -> anyhow::Result<usize> {
         let mock = ctx
             .mock_client
             .clone()
             .downcast::<MockGitHubApiClient>()
             .map_err(|_| anyhow::anyhow!("github mock downcast failed"))?;
-        let issue_number: u32 = ctx
-            .extras
-            .get("issue_number")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(7);
+        let issue_number: u32 =
+            ctx.extras.get("issue_number").and_then(|v| v.parse().ok()).unwrap_or(7);
         // Build a synthetic ChatOrgInstall + OrgInstall for the fetch.
         // The mock ignores most fields — we only need the call-shape
         // contract.
@@ -288,9 +279,7 @@ impl ChatMatrixAdapter for GitHubMatrixAdapter {
             installed_by_ah_user_id: "installer".to_string(),
             installed_at: chrono::Utc::now().to_rfc3339(),
             revoked_at: None,
-            install_metadata: Some(
-                serde_json::json!({ "bot_handle": BOT_HANDLE }).to_string(),
-            ),
+            install_metadata: Some(serde_json::json!({ "bot_handle": BOT_HANDLE }).to_string()),
             enterprise_id: None,
         };
         let org = install_to_org(&install);

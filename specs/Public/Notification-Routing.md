@@ -760,7 +760,7 @@ CREATE TABLE notifications (
     urgency             TEXT NOT NULL,
     source_kind         TEXT NOT NULL,
     source_ref          TEXT,                        -- e.g. session_id
-    payload             BLOB NOT NULL,               -- postcard-serialized NotificationPayload
+    payload             BLOB NOT NULL,               -- JSON-serialized NotificationPayload
     expect_response     INTEGER NOT NULL,            -- 0|1
     response_schema     BLOB,
     state               TEXT NOT NULL,               -- see Notification states table
@@ -797,7 +797,7 @@ CREATE TABLE notification_routes (
     owner_scope         TEXT NOT NULL,               -- delegated_agent|user|tenant|builtin
     owner_id            TEXT NOT NULL,
     name                TEXT,
-    match_filter        BLOB NOT NULL,               -- postcard-serialized MatchFilter
+    match_filter        BLOB NOT NULL,               -- JSON-serialized MatchFilter
     sink_kind           TEXT NOT NULL,
     sink_config         BLOB NOT NULL,
     priority            INTEGER NOT NULL DEFAULT 0,
@@ -811,8 +811,12 @@ CREATE INDEX notification_routes_owner ON notification_routes (owner_scope, owne
 ```
 
 The `payload`, `response_schema`, `match_filter`, `sink_config`, and
-`failover` columns use postcard for compact storage; the REST API
-serializes/deserializes them to/from JSON at the edge.
+`failover` columns hold UTF-8 JSON bytes; the REST API
+serializes/deserializes them to/from JSON at the edge. JSON is used
+in v1 because postcard cannot encode the adjacently-tagged enums or
+`serde_json::Value` fields that the configuration and payload types
+require — a more compact codec may be introduced later if storage
+size becomes a bottleneck.
 
 ## Quiet Hours
 

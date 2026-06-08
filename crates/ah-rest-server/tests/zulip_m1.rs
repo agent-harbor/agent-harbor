@@ -279,9 +279,8 @@ async fn zulip_m1_wiremock_inbound_to_outbound() {
     // Outbound is form-encoded — parse the form body and assert the
     // critical fields.
     let body_str = std::str::from_utf8(&outbound.body).expect("body is UTF-8");
-    let form: HashMap<String, String> = url::form_urlencoded::parse(body_str.as_bytes())
-        .into_owned()
-        .collect();
+    let form: HashMap<String, String> =
+        url::form_urlencoded::parse(body_str.as_bytes()).into_owned().collect();
     assert_eq!(form.get("type").map(String::as_str), Some("stream"));
     assert_eq!(form.get("to").map(String::as_str), Some(STREAM_NAME));
     assert_eq!(form.get("topic").map(String::as_str), Some(TOPIC));
@@ -381,11 +380,14 @@ async fn zulip_m1_topic_threading_preserved() {
     // (1) The outbound message's `topic` field exactly equals the
     // inbound's `subject` — this is the core threading invariant.
     let recorded = realm.received_requests().await.expect("recorded requests");
-    assert_eq!(recorded.len(), 1, "exactly one outbound /api/v1/messages POST");
+    assert_eq!(
+        recorded.len(),
+        1,
+        "exactly one outbound /api/v1/messages POST"
+    );
     let body_str = std::str::from_utf8(&recorded[0].body).expect("body is UTF-8");
-    let form: HashMap<String, String> = url::form_urlencoded::parse(body_str.as_bytes())
-        .into_owned()
-        .collect();
+    let form: HashMap<String, String> =
+        url::form_urlencoded::parse(body_str.as_bytes()).into_owned().collect();
     assert_eq!(
         form.get("topic").map(String::as_str),
         Some(TOPIC),
@@ -458,8 +460,7 @@ async fn zulip_m1_dm_inbound_to_outbound() {
     });
 
     let message_id = 33333u64;
-    let body = serde_json::to_vec(&dm_envelope(message_id))
-        .expect("serialize webhook payload");
+    let body = serde_json::to_vec(&dm_envelope(message_id)).expect("serialize webhook payload");
     let url = format!("http://{addr}/api/v1/chat/zulip/webhook/{WEBHOOK_SECRET}");
     let resp = reqwest::Client::new()
         .post(&url)
@@ -490,11 +491,14 @@ async fn zulip_m1_dm_inbound_to_outbound() {
 
     // The outbound was a private message — `type=private`.
     let recorded = realm.received_requests().await.expect("recorded requests");
-    assert_eq!(recorded.len(), 1, "exactly one outbound /api/v1/messages POST");
+    assert_eq!(
+        recorded.len(),
+        1,
+        "exactly one outbound /api/v1/messages POST"
+    );
     let body_str = std::str::from_utf8(&recorded[0].body).expect("body is UTF-8");
-    let form: HashMap<String, String> = url::form_urlencoded::parse(body_str.as_bytes())
-        .into_owned()
-        .collect();
+    let form: HashMap<String, String> =
+        url::form_urlencoded::parse(body_str.as_bytes()).into_owned().collect();
     assert_eq!(
         form.get("type").map(String::as_str),
         Some("private"),

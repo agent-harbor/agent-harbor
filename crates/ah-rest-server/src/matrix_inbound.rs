@@ -27,7 +27,7 @@
 
 use ah_bot_manager::adapters::matrix::events::ParsedMatrixEvent;
 use ah_bot_manager::adapters::matrix::mentions::detect_mention;
-use ah_bot_manager::adapters::matrix::{parse_sync_response, MATRIX_CHANNEL_TYPE};
+use ah_bot_manager::adapters::matrix::{MATRIX_CHANNEL_TYPE, parse_sync_response};
 use ah_bot_manager::{
     CHAT_PROJECT_BIND_SCOPE, ChatBindingStore, ChatOrgInstall, ChatOrgInstallStore,
     ChatRoomBindingStore, JtiSeenSet, MatrixApiClient, MatrixError, StartTokenError,
@@ -128,11 +128,7 @@ pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
         );
     }
 
-    let bot_handle = metadata
-        .get("bot_mxid")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let bot_handle = metadata.get("bot_mxid").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
     ah_bot_manager::OrgInstall {
         id: install.id.to_string(),
@@ -171,10 +167,7 @@ impl ScriptedMatrixDispatcher {
 
     /// Snapshot of events recorded so far.
     pub fn seen(&self) -> Vec<(ChatOrgInstall, ParsedMatrixEvent)> {
-        self.seen
-            .lock()
-            .expect("scripted matrix dispatcher seen lock")
-            .clone()
+        self.seen.lock().expect("scripted matrix dispatcher seen lock").clone()
     }
 }
 
@@ -453,9 +446,7 @@ impl MatrixSyncSupervisor {
     /// increment the counter).
     pub async fn consecutive_failures(&self, install_id: i64) -> Option<u32> {
         let guard = self.workers.lock().await;
-        guard
-            .get(&install_id)
-            .map(|w| w.consecutive_failures.load(Ordering::Relaxed))
+        guard.get(&install_id).map(|w| w.consecutive_failures.load(Ordering::Relaxed))
     }
 
     /// Stop a single install's worker (used by the revoke handler and
@@ -564,8 +555,7 @@ async fn run_sync_worker(
                     );
                     break;
                 }
-                let endpoint_changed = row.platform_base_url
-                    != install.platform_base_url
+                let endpoint_changed = row.platform_base_url != install.platform_base_url
                     || row.access_token_enc != install.access_token_enc;
                 install = row;
                 if endpoint_changed {
@@ -638,10 +628,7 @@ async fn run_sync_worker(
                 // the cleared error.
                 let prev = consecutive_failures.swap(0, Ordering::Relaxed);
                 if prev > 0 {
-                    if let Err(e) = install_store
-                        .update_last_error(install.id, None)
-                        .await
-                    {
+                    if let Err(e) = install_store.update_last_error(install.id, None).await {
                         tracing::debug!(
                             install_id = install.id,
                             error = %e,
@@ -677,9 +664,7 @@ async fn run_sync_worker(
 
                 // 1. Auto-join any pending invitations.
                 for inv in invites {
-                    if let Err(e) =
-                        client.join_room(&org, &inv.room_id).await
-                    {
+                    if let Err(e) = client.join_room(&org, &inv.room_id).await {
                         tracing::warn!(
                             install_id = install.id,
                             room_id = %inv.room_id,
@@ -725,10 +710,7 @@ async fn run_sync_worker(
                     if !ev.is_dm && mention.is_none() {
                         continue;
                     }
-                    if let Err(e) = dispatcher
-                        .dispatch(install.clone(), ev, client.clone())
-                        .await
-                    {
+                    if let Err(e) = dispatcher.dispatch(install.clone(), ev, client.clone()).await {
                         tracing::warn!(
                             install_id = install.id,
                             error = %e,
@@ -740,12 +722,8 @@ async fn run_sync_worker(
                 // 3. Persist the new since-token.
                 if !resp.next_batch.is_empty() {
                     since = Some(resp.next_batch.clone());
-                    if let Err(e) = persist_since_token(
-                        &install_store,
-                        &mut install,
-                        &resp.next_batch,
-                    )
-                    .await
+                    if let Err(e) =
+                        persist_since_token(&install_store, &mut install, &resp.next_batch).await
                     {
                         tracing::debug!(
                             install_id = install.id,
@@ -774,9 +752,8 @@ async fn run_sync_worker(
                     None
                 };
                 if let Some(s) = status {
-                    if let Err(e) = install_store
-                        .update_last_error(install.id, Some(s.to_string()))
-                        .await
+                    if let Err(e) =
+                        install_store.update_last_error(install.id, Some(s.to_string())).await
                     {
                         tracing::debug!(
                             install_id = install.id,
@@ -957,10 +934,7 @@ async fn persist_since_token(
 
 /// Sleep `dur` honoring the cancel token.  Returns `true` when the
 /// worker should exit because cancel fired.
-async fn sleep_with_cancel(
-    dur: Duration,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> bool {
+async fn sleep_with_cancel(dur: Duration, cancel: &tokio_util::sync::CancellationToken) -> bool {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => true,
@@ -974,8 +948,7 @@ async fn sleep_with_cancel(
 
 /// Hint reply DM'd to an unbound Matrix user who DMs the bot without
 /// first running `/bind <token>`.
-pub const MATRIX_BIND_HINT: &str =
-    "This Matrix account is not yet bound to an AH user. Mint a `/bind` token in the AH WebUI (Settings -> Chat networks -> Matrix) and reply: /bind <token>";
+pub const MATRIX_BIND_HINT: &str = "This Matrix account is not yet bound to an AH user. Mint a `/bind` token in the AH WebUI (Settings -> Chat networks -> Matrix) and reply: /bind <token>";
 
 /// Confirmation text DM'd back after a successful `/bind`.
 pub const MATRIX_BIND_SUCCESS_PREFIX: &str = "Bound. (Your binding key is";
@@ -1071,11 +1044,7 @@ impl ProductionMatrixDispatcher {
         let rest = trimmed.strip_prefix("/bind")?;
         let after = rest.strip_prefix(|c: char| c.is_whitespace())?;
         let token = after.trim();
-        if token.is_empty() {
-            None
-        } else {
-            Some(token)
-        }
+        if token.is_empty() { None } else { Some(token) }
     }
 
     /// Try to parse `/connect <token>` (or bare `/connect`) from a body
@@ -1162,14 +1131,10 @@ impl ProductionMatrixDispatcher {
             .await
             .map_err(|e| anyhow::anyhow!("createRoom request: {e}"))?;
         let status = resp.status();
-        let value: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| anyhow::anyhow!("createRoom json: {e}"))?;
+        let value: serde_json::Value =
+            resp.json().await.map_err(|e| anyhow::anyhow!("createRoom json: {e}"))?;
         if !status.is_success() {
-            return Err(anyhow::anyhow!(
-                "createRoom failed ({status}): {value}"
-            ));
+            return Err(anyhow::anyhow!("createRoom failed ({status}): {value}"));
         }
         let room_id = value
             .get("room_id")
@@ -1442,9 +1407,7 @@ impl MatrixInboundDispatcher for ProductionMatrixDispatcher {
             let body_trim = event.body.trim().to_string();
             if let Some(token) = Self::parse_bind_command(&body_trim) {
                 let token = token.to_string();
-                return self
-                    .handle_user_bind(install, event, client, &token)
-                    .await;
+                return self.handle_user_bind(install, event, client, &token).await;
             }
             if let Some(n) = Self::parse_dm_pick_number(&body_trim) {
                 return self.handle_dm_pick(install, event, client, n).await;
@@ -1472,9 +1435,7 @@ impl MatrixInboundDispatcher for ProductionMatrixDispatcher {
             if token.is_empty() {
                 return self.handle_bare_connect(install, event, client).await;
             }
-            return self
-                .handle_room_connect_token(install, event, client, &token)
-                .await;
+            return self.handle_room_connect_token(install, event, client, &token).await;
         }
 
         // Any other room mention: sender allowlist.

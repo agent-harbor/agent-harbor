@@ -66,8 +66,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo,
-    VmOrchestrator, VmState,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
+    VmState,
 };
 
 // ---------------------------------------------------------------------------
@@ -349,7 +349,8 @@ impl TartOrchestrator {
                     Duration::from_secs(15),
                 );
                 if let Ok(out) = res {
-                    if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ready")
+                    if out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).contains("ready")
                     {
                         return true;
                     }
@@ -487,9 +488,12 @@ impl VmOrchestrator for TartOrchestrator {
             Duration::from_secs(10),
         );
         if let Ok(out) = sshpass {
-            let combined =
-                format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
-                    .to_lowercase();
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .to_lowercase();
             combined.contains("ssh")
         } else {
             false
@@ -578,16 +582,14 @@ impl VmOrchestrator for TartOrchestrator {
         if !names.iter().any(|n| n == vm) {
             return Err(VmError::NotFound(vm.clone()));
         }
-        let ssh_endpoint = self
-            .ephemeral_ips
-            .lock()
-            .ok()
-            .and_then(|ips| ips.get(vm).cloned())
-            .map(|host| SshEndpoint {
-                host,
-                port: self.ssh_port,
-                user: self.ssh_user.clone(),
-                identity_file: None,
+        let ssh_endpoint =
+            self.ephemeral_ips.lock().ok().and_then(|ips| ips.get(vm).cloned()).map(|host| {
+                SshEndpoint {
+                    host,
+                    port: self.ssh_port,
+                    user: self.ssh_user.clone(),
+                    identity_file: None,
+                }
             });
         let state = if ssh_endpoint.is_some() {
             VmState::Running
@@ -755,10 +757,7 @@ impl VmOrchestrator for TartOrchestrator {
         let ephemeral = format!(
             "{}-{}-{}",
             self.ephemeral_prefix,
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
             std::process::id()
         );
         // Defensive: if a VM with the chosen name somehow exists, nuke it.
@@ -851,10 +850,7 @@ impl VmOrchestrator for TartOrchestrator {
         Ok(self
             .list_tart_vms()
             .into_iter()
-            .filter_map(|v| {
-                v.strip_prefix(&prefix)
-                    .map(|s| s.to_string())
-            })
+            .filter_map(|v| v.strip_prefix(&prefix).map(|s| s.to_string()))
             .collect())
     }
 }
@@ -884,18 +880,12 @@ fn resolve_tart_path() -> Result<String, VmError> {
 /// `Command::output` does not support timeouts directly; we manually spawn
 /// the child and poll. The implementation matches the contract used by the
 /// Nim `runProcessCapture` helper.
-fn run_with_timeout(
-    cmd: &mut Command,
-    timeout: Duration,
-) -> Result<std::process::Output, VmError> {
+fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, VmError> {
     if timeout.is_zero() {
         return cmd.output().map_err(VmError::Io);
     }
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(VmError::Io)?;
+    let mut child =
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(VmError::Io)?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait().map_err(VmError::Io)? {
@@ -915,15 +905,9 @@ fn run_with_timeout(
 /// Write the SSH password to a temp file (mode 0600 on POSIX) and return
 /// its path. Caller is responsible for removing the file after use.
 fn write_password_file(password: &str) -> Result<PathBuf, VmError> {
-    let now_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "ah-vm-tart-pwd-{}-{}",
-        std::process::id(),
-        now_ns
-    ));
+    let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let path =
+        std::env::temp_dir().join(format!("ah-vm-tart-pwd-{}-{}", std::process::id(), now_ns));
     let mut file = std::fs::File::create(&path).map_err(VmError::Io)?;
     file.write_all(password.as_bytes()).map_err(VmError::Io)?;
     drop(file);

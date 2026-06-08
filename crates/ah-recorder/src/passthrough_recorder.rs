@@ -765,6 +765,10 @@ impl PassthroughRecorder {
     /// the recorder thread handle, the cloned child killer, and the receiver
     /// of `PtyEvent` produced by the capture loop in `PtyRecorder::start_capture`.
     #[cfg(not(windows))]
+    // reason: tuple return groups the four PTY handles produced together at
+    // spawn; factoring into a named struct buys little since the call site
+    // immediately destructures all four.
+    #[allow(clippy::type_complexity)]
     fn spawn_pty_backend(
         config: &PassthroughRecorderConfig,
     ) -> Result<(
@@ -780,15 +784,13 @@ impl PassthroughRecorder {
             ..Default::default()
         };
 
-        let (mut recorder, rx) =
-            PtyRecorder::spawn(&config.command, &config.args, pty_config)
-                .context("Failed to spawn command in PTY")?;
+        let (mut recorder, rx) = PtyRecorder::spawn(&config.command, &config.args, pty_config)
+            .context("Failed to spawn command in PTY")?;
 
         info!("Command spawned in PTY");
 
         let pty_writer = recorder.take_writer();
-        let (recorder_handle, child_killer, _pty_control) =
-            recorder.start_capture_and_get_killer();
+        let (recorder_handle, child_killer, _pty_control) = recorder.start_capture_and_get_killer();
         Ok((pty_writer, recorder_handle, child_killer, rx))
     }
 
@@ -849,16 +851,13 @@ impl PassthroughRecorder {
             .spawn()
             .with_context(|| format!("Failed to spawn `{}` with piped stdio", config.command))?;
 
-        info!(pid = child.id(), "Command spawned with piped stdio (Windows)");
+        info!(
+            pid = child.id(),
+            "Command spawned with piped stdio (Windows)"
+        );
 
-        let stdout = child
-            .stdout
-            .take()
-            .expect("stdout was configured as piped");
-        let stderr = child
-            .stderr
-            .take()
-            .expect("stderr was configured as piped");
+        let stdout = child.stdout.take().expect("stdout was configured as piped");
+        let stderr = child.stderr.take().expect("stderr was configured as piped");
         let child_killer = ChildKiller::clone_killer(&child);
 
         // No PTY writer on Windows: stdin is `Stdio::null()` (immediate EOF
@@ -877,16 +876,12 @@ impl PassthroughRecorder {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if tx_stdout
-                            .send(PtyEvent::Data(buf[..n].to_vec()))
-                            .is_err()
-                        {
+                        if tx_stdout.send(PtyEvent::Data(buf[..n].to_vec())).is_err() {
                             break;
                         }
                     }
                     Err(e) => {
-                        let _ = tx_stdout
-                            .send(PtyEvent::Error(format!("stdout read error: {e}")));
+                        let _ = tx_stdout.send(PtyEvent::Error(format!("stdout read error: {e}")));
                         break;
                     }
                 }
@@ -901,16 +896,12 @@ impl PassthroughRecorder {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if tx_stderr
-                            .send(PtyEvent::Data(buf[..n].to_vec()))
-                            .is_err()
-                        {
+                        if tx_stderr.send(PtyEvent::Data(buf[..n].to_vec())).is_err() {
                             break;
                         }
                     }
                     Err(e) => {
-                        let _ = tx_stderr
-                            .send(PtyEvent::Error(format!("stderr read error: {e}")));
+                        let _ = tx_stderr.send(PtyEvent::Error(format!("stderr read error: {e}")));
                         break;
                     }
                 }

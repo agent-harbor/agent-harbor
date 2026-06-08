@@ -64,8 +64,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Networks the unified webhook handler accepts.
-const SUPPORTED_NETWORKS: &[&str] =
-    &["telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp", "zulip"];
+const SUPPORTED_NETWORKS: &[&str] = &[
+    "telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp", "zulip",
+];
 
 /// `POST /api/v1/chat/{network}/webhook/{secret}`.
 ///
@@ -3046,7 +3047,12 @@ async fn handle_whatsapp(
         // entry within a coalesced envelope) is dropped.
         let inserted = match state
             .chat_webhook_deliveries
-            .record_if_new(&parsed.wamid, "whatsapp", Some(install.id), Some("messages"))
+            .record_if_new(
+                &parsed.wamid,
+                "whatsapp",
+                Some(install.id),
+                Some("messages"),
+            )
             .await
         {
             Ok(b) => b,
@@ -3071,7 +3077,9 @@ async fn handle_whatsapp(
 
         // Bump the session-window tracker BEFORE dispatch so the
         // outbound path sees the most-recent inbound timestamp.
-        state.whatsapp_session_tracker.record_inbound(&parsed.sender_phone, parsed.timestamp);
+        state
+            .whatsapp_session_tracker
+            .record_inbound(&parsed.sender_phone, parsed.timestamp);
 
         // M3: if the install is paused due to a prior 429, enqueue
         // this delivery and skip dispatch.  The background sweeper
@@ -3147,7 +3155,10 @@ async fn dispatch_whatsapp(
     dispatcher.dispatch(install, event, client).await
 }
 
-fn resolve_whatsapp_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn WhatsAppApiClient> {
+fn resolve_whatsapp_client(
+    state: &AppState,
+    install: &ChatOrgInstall,
+) -> Arc<dyn WhatsAppApiClient> {
     if let Some(resolver) = state.whatsapp_api_per_row.as_ref() {
         return resolver.resolve(install);
     }

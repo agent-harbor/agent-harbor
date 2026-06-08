@@ -29,6 +29,12 @@
 //!   6. `chat_matrix_self_hosted_base_url` — GitLab-Channel
 //!   7. `chat_matrix_event_driven_mentions` — Linear-Channel
 
+// reason: this matrix test harness exports a shared surface used by
+// multiple `chat_matrix_*` test binaries; each binary uses only a
+// subset of the items, which would otherwise drown clippy in
+// `dead_code` warnings.
+#![allow(dead_code)]
+
 pub mod adapters;
 pub mod scenarios;
 
@@ -193,10 +199,7 @@ pub trait ChatMatrixAdapter: Send + Sync {
 
     /// Fetch a thread via the adapter's `fetch_thread`.  Only meaningful
     /// for BoundedThread adapters.  Returns the comment count.
-    async fn fetch_thread_comment_count(
-        &self,
-        _ctx: &ChatMatrixContext,
-    ) -> anyhow::Result<usize> {
+    async fn fetch_thread_comment_count(&self, _ctx: &ChatMatrixContext) -> anyhow::Result<usize> {
         anyhow::bail!("fetch_thread not supported by this adapter")
     }
 

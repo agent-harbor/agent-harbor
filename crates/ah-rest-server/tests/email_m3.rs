@@ -39,10 +39,9 @@ use ah_rest_server::email_inbound::{
     EmailApiClientResolver, ProductionEmailDispatcher, QuarantineStore, ScriptedEmailDispatcher,
     StaticDmarcResolver,
 };
-use ah_rest_server::state::AppState;
 
-use email_fixtures::fake_imap::FakeImapState;
 use email_fixtures::MailpitFixture;
+use email_fixtures::fake_imap::FakeImapState;
 
 const BOT_EMAIL: &str = "bot@acme.com";
 
@@ -66,10 +65,7 @@ impl PerRowResolver {
 }
 
 impl EmailApiClientResolver for PerRowResolver {
-    fn resolve(
-        &self,
-        install: &ah_bot_manager::ChatOrgInstall,
-    ) -> Arc<dyn EmailApiClient> {
+    fn resolve(&self, install: &ah_bot_manager::ChatOrgInstall) -> Arc<dyn EmailApiClient> {
         self.map
             .lock()
             .expect("per-row lock")
@@ -95,13 +91,9 @@ impl EmailApiClient for FakeImapEmailApiClient {
         &self,
         _install: &OrgInstall,
     ) -> Result<ah_bot_manager::EmailInboxStream, ah_bot_manager::EmailError> {
-        let uids: Vec<u32> = self
-            .state
-            .clone()
-            .inner_list_unseen_test_only();
+        let uids: Vec<u32> = self.state.clone().inner_list_unseen_test_only();
         let stream = futures::stream::iter(
-            uids.into_iter()
-                .map(|u| Ok(ah_bot_manager::InboundMessageUid { uid: u })),
+            uids.into_iter().map(|u| Ok(ah_bot_manager::InboundMessageUid { uid: u })),
         );
         Ok(Box::pin(stream))
     }
@@ -113,7 +105,9 @@ impl EmailApiClient for FakeImapEmailApiClient {
     ) -> Result<ah_bot_manager::RawEmail, ah_bot_manager::EmailError> {
         match self.state.clone().raw_by_uid_test_only(uid) {
             Some(raw) => Ok(ah_bot_manager::RawEmail { uid, raw }),
-            None => Err(ah_bot_manager::EmailError::Invalid(format!("UID {uid} not found"))),
+            None => Err(ah_bot_manager::EmailError::Invalid(format!(
+                "UID {uid} not found"
+            ))),
         }
     }
 
@@ -148,11 +142,7 @@ impl EmailApiClient for FakeImapEmailApiClient {
         Ok(())
     }
 
-    async fn verify_dkim(
-        &self,
-        raw: &[u8],
-        from_domain: &str,
-    ) -> ah_bot_manager::EmailDkimResult {
+    async fn verify_dkim(&self, raw: &[u8], from_domain: &str) -> ah_bot_manager::EmailDkimResult {
         ah_bot_manager::adapters::email::dkim::verify_dkim_with_resolver(
             raw,
             from_domain,
@@ -441,20 +431,18 @@ async fn email_imap_idle_reconnect_on_drop() {
     });
 
     // First message arrives.
-    fake_state.inject_message(
-        &build_unsigned_message(
-            "alice@example.com",
-            BOT_EMAIL,
-            "hello agent",
-            "first body",
-            "first-msg-id",
-        ),
-    );
+    fake_state.inject_message(&build_unsigned_message(
+        "alice@example.com",
+        BOT_EMAIL,
+        "hello agent",
+        "first body",
+        "first-msg-id",
+    ));
 
     let inner_clone = inner.clone();
     let ok = wait_until(Duration::from_secs(10), || {
         let ic = inner_clone.clone();
-        async move { ic.seen().len() >= 1 }
+        async move { !ic.seen().is_empty() }
     })
     .await;
     assert!(ok, "first inbound delivered to dispatcher");
@@ -464,15 +452,13 @@ async fn email_imap_idle_reconnect_on_drop() {
     // exercised on the next poll cycle).  We then inject a second
     // message and assert it also dispatches.
     let inner_count_before = inner.seen().len();
-    fake_state.inject_message(
-        &build_unsigned_message(
-            "alice@example.com",
-            BOT_EMAIL,
-            "hello again",
-            "second body",
-            "second-msg-id",
-        ),
-    );
+    fake_state.inject_message(&build_unsigned_message(
+        "alice@example.com",
+        BOT_EMAIL,
+        "hello again",
+        "second body",
+        "second-msg-id",
+    ));
 
     let inner_clone = inner.clone();
     let ok2 = wait_until(Duration::from_secs(15), || {

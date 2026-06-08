@@ -52,28 +52,27 @@ fn whatsapp_webhook_signature_verification() {
     let mut tampered = body.clone();
     let last = tampered.len() - 1;
     tampered[last] ^= 0x01;
-    let err = verify_signature(TEST_APP_SECRET, &tampered, &sig).expect_err("tampered body rejected");
+    let err =
+        verify_signature(TEST_APP_SECRET, &tampered, &sig).expect_err("tampered body rejected");
     assert_eq!(err, SignatureError::Mismatch);
 
     // Wrong secret is rejected.
-    let err =
-        verify_signature(b"another-secret", &body, &sig).expect_err("wrong secret rejected");
+    let err = verify_signature(b"another-secret", &body, &sig).expect_err("wrong secret rejected");
     assert_eq!(err, SignatureError::Mismatch);
 
     // Missing `sha256=` prefix is rejected as MissingVersionPrefix.
     let no_prefix = sig.strip_prefix("sha256=").unwrap();
-    let err = verify_signature(TEST_APP_SECRET, &body, no_prefix)
-        .expect_err("missing prefix rejected");
+    let err =
+        verify_signature(TEST_APP_SECRET, &body, no_prefix).expect_err("missing prefix rejected");
     assert_eq!(err, SignatureError::MissingVersionPrefix);
 
     // Malformed hex (odd length).
-    let err = verify_signature(TEST_APP_SECRET, &body, "sha256=abc")
-        .expect_err("malformed hex rejected");
+    let err =
+        verify_signature(TEST_APP_SECRET, &body, "sha256=abc").expect_err("malformed hex rejected");
     assert_eq!(err, SignatureError::Malformed);
 
     // Empty signature header is rejected.
-    let err =
-        verify_signature(TEST_APP_SECRET, &body, "").expect_err("empty header rejected");
+    let err = verify_signature(TEST_APP_SECRET, &body, "").expect_err("empty header rejected");
     assert_eq!(err, SignatureError::MissingVersionPrefix);
 }
 
@@ -219,7 +218,10 @@ fn whatsapp_inbound_parse_skips_status_only_envelope() {
         }]
     });
     let parsed = parse_inbound(&envelope);
-    assert!(parsed.is_empty(), "status-only envelope produces no messages");
+    assert!(
+        parsed.is_empty(),
+        "status-only envelope produces no messages"
+    );
 }
 
 #[test]

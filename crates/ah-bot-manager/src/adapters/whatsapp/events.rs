@@ -120,11 +120,8 @@ pub fn parse_inbound(raw: &Value) -> Vec<ParsedWhatsAppEvent> {
         return out;
     };
     for entry in entries {
-        let business_account_id = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let business_account_id =
+            entry.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
         let Some(changes) = entry.get("changes").and_then(Value::as_array) else {
             continue;
         };
@@ -209,16 +206,17 @@ fn parse_one_message(
         ),
         "interactive" => {
             let interactive = msg.get("interactive");
-            let itype = interactive
-                .and_then(|i| i.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let itype =
+                interactive.and_then(|i| i.get("type")).and_then(Value::as_str).unwrap_or("");
             match itype {
                 "button_reply" => {
                     let reply = interactive.and_then(|i| i.get("button_reply"));
                     (
                         WhatsAppMessageKind::Button,
-                        reply.and_then(|r| r.get("title")).and_then(Value::as_str).map(String::from),
+                        reply
+                            .and_then(|r| r.get("title"))
+                            .and_then(Value::as_str)
+                            .map(String::from),
                         None,
                         reply.and_then(|r| r.get("id")).and_then(Value::as_str).map(String::from),
                     )
@@ -227,7 +225,10 @@ fn parse_one_message(
                     let reply = interactive.and_then(|i| i.get("list_reply"));
                     (
                         WhatsAppMessageKind::List,
-                        reply.and_then(|r| r.get("title")).and_then(Value::as_str).map(String::from),
+                        reply
+                            .and_then(|r| r.get("title"))
+                            .and_then(Value::as_str)
+                            .map(String::from),
                         None,
                         reply.and_then(|r| r.get("id")).and_then(Value::as_str).map(String::from),
                     )
@@ -239,8 +240,10 @@ fn parse_one_message(
             // Sticker, audio, video, document, reaction, contacts,
             // location, system — record a best-effort kind so the
             // dispatcher knows the dedup happened.
-            let media_id =
-                msg.pointer(&format!("/{msg_type}/id")).and_then(Value::as_str).map(String::from);
+            let media_id = msg
+                .pointer(&format!("/{msg_type}/id"))
+                .and_then(Value::as_str)
+                .map(String::from);
             (WhatsAppMessageKind::Other, None, media_id, None)
         }
     };

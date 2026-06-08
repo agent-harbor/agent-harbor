@@ -23,9 +23,7 @@
 //!    24h window has expired, the dispatcher falls back to a
 //!    pre-approved template message instead of free-form text.
 
-use ah_bot_manager::adapters::whatsapp::signature::{
-    WHATSAPP_SIGNATURE_HEADER, compute_signature,
-};
+use ah_bot_manager::adapters::whatsapp::signature::{WHATSAPP_SIGNATURE_HEADER, compute_signature};
 use ah_bot_manager::{
     CHAT_USER_BIND_SCOPE, ChannelStore, ChatOrgInstallStore, CreateChannelParams,
     CreateOrgInstallParams, RealWhatsAppApiClient, StartTokenClaims,
@@ -108,14 +106,14 @@ async fn seed_whatsapp_install(
         "send_unbound_hint": send_unbound_hint,
     });
     if let Some(tpl) = agent_reply_template {
-        metadata
-            .as_object_mut()
-            .unwrap()
-            .insert("agent_reply_template".to_string(), serde_json::Value::String(tpl.to_string()));
-        metadata
-            .as_object_mut()
-            .unwrap()
-            .insert("agent_reply_template_language".to_string(), serde_json::Value::String("en_US".to_string()));
+        metadata.as_object_mut().unwrap().insert(
+            "agent_reply_template".to_string(),
+            serde_json::Value::String(tpl.to_string()),
+        );
+        metadata.as_object_mut().unwrap().insert(
+            "agent_reply_template_language".to_string(),
+            serde_json::Value::String("en_US".to_string()),
+        );
     }
 
     install_store
@@ -230,8 +228,7 @@ async fn whatsapp_install_validates_access_token() {
     // Point the install handler's validation client at wiremock by
     // installing a per-row resolver that always returns a wiremock-
     // targeting RealWhatsAppApiClient.
-    let api_client =
-        Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
+    let api_client = Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
     state.whatsapp_api_per_row = Some(Arc::new(SingleWhatsAppClientResolver {
         client: api_client.clone(),
     }));
@@ -301,10 +298,8 @@ async fn whatsapp_install_validates_access_token() {
         !enc_b64.is_empty() && !enc_b64.contains(ACCESS_TOKEN),
         "encrypted access_token must not contain plaintext"
     );
-    let app_enc_b64 = metadata
-        .get("app_secret_enc_ciphertext")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let app_enc_b64 =
+        metadata.get("app_secret_enc_ciphertext").and_then(|v| v.as_str()).unwrap_or("");
     assert!(
         !app_enc_b64.is_empty() && !app_enc_b64.contains(APP_SECRET),
         "encrypted app_secret must not contain plaintext"
@@ -323,8 +318,7 @@ async fn whatsapp_install_validates_access_token() {
         .await;
     // Swap the resolver before issuing the bad-creds request.
     let mut state2 = state.clone();
-    let bad_client =
-        Arc::new(RealWhatsAppApiClient::new().with_base_url(bad_api.uri()));
+    let bad_client = Arc::new(RealWhatsAppApiClient::new().with_base_url(bad_api.uri()));
     state2.whatsapp_api_per_row = Some(Arc::new(SingleWhatsAppClientResolver {
         client: bad_client.clone(),
     }));
@@ -334,7 +328,9 @@ async fn whatsapp_install_validates_access_token() {
         database_path: fresh_db_path(),
         ..ServerConfig::default()
     };
-    let bad_server = Server::with_state(bad_config.clone(), state2.clone()).await.expect("bad server");
+    let bad_server = Server::with_state(bad_config.clone(), state2.clone())
+        .await
+        .expect("bad server");
     let bad_bound = bad_server.bind().await.expect("bad bind");
     let bad_addr = bad_bound.local_addr();
     let bad_serve = tokio::spawn(async move {
@@ -417,13 +413,12 @@ async fn whatsapp_user_bind_via_text_token() {
     seed_whatsapp_install(
         state.channel_store.as_ref(),
         state.chat_org_installs.as_ref(),
-        true,  // hint flag enabled — but /bind is a command path so it doesn't matter
+        true, // hint flag enabled — but /bind is a command path so it doesn't matter
         None,
     )
     .await;
 
-    let api_client =
-        Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
+    let api_client = Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
     state.whatsapp_api_per_row = Some(Arc::new(SingleWhatsAppClientResolver {
         client: api_client.clone(),
     }));
@@ -478,15 +473,9 @@ async fn whatsapp_user_bind_via_text_token() {
         deep_link.contains("text=") && deep_link.contains("bind"),
         "deep_link carries /bind text param; got {deep_link}"
     );
-    let instructions = body
-        .get("instructions")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        !instructions.is_empty(),
-        "instructions present in response"
-    );
+    let instructions =
+        body.get("instructions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    assert!(!instructions.is_empty(), "instructions present in response");
 
     // Bump the session window so the confirmation reply goes out as
     // text (not template) — the M2 test isolates the session-window
@@ -592,8 +581,7 @@ async fn whatsapp_user_bind_rejects_replayed_token() {
     )
     .await;
 
-    let api_client =
-        Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
+    let api_client = Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
     state.whatsapp_api_per_row = Some(Arc::new(SingleWhatsAppClientResolver {
         client: api_client.clone(),
     }));
@@ -674,9 +662,7 @@ async fn whatsapp_user_bind_rejects_replayed_token() {
     assert!(bound1, "first /bind must succeed");
     let recorded_first = wait_until(Duration::from_secs(10), || {
         let mock = &cloud_api;
-        async move {
-            !mock.received_requests().await.unwrap_or_default().is_empty()
-        }
+        async move { !mock.received_requests().await.unwrap_or_default().is_empty() }
     })
     .await;
     assert!(recorded_first, "first confirmation reply observed");
@@ -768,8 +754,7 @@ async fn whatsapp_unbound_sender_gets_hint() {
         )
         .await;
 
-        let api_client =
-            Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
+        let api_client = Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
         state.whatsapp_api_per_row = Some(Arc::new(SingleWhatsAppClientResolver {
             client: api_client.clone(),
         }));
@@ -827,7 +812,8 @@ async fn whatsapp_unbound_sender_gets_hint() {
             );
             let body_text = String::from_utf8_lossy(&recorded[0].body);
             assert!(
-                body_text.contains("bind") || body_text.to_ascii_lowercase().contains("not yet bound"),
+                body_text.contains("bind")
+                    || body_text.to_ascii_lowercase().contains("not yet bound"),
                 "outbound body must mention bind/binding instructions; got {body_text}"
             );
         } else {
@@ -892,8 +878,7 @@ async fn whatsapp_session_window_falls_back_to_template() {
     )
     .await;
 
-    let api_client =
-        Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
+    let api_client = Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
     state.whatsapp_api_per_row = Some(Arc::new(SingleWhatsAppClientResolver {
         client: api_client.clone(),
     }));
@@ -971,7 +956,10 @@ async fn whatsapp_session_window_falls_back_to_template() {
         }
     })
     .await;
-    assert!(recorded_ok, "inner dispatcher fired + wiremock recorded outbound");
+    assert!(
+        recorded_ok,
+        "inner dispatcher fired + wiremock recorded outbound"
+    );
 
     let recorded = cloud_api.received_requests().await.expect("recorded");
     assert_eq!(recorded.len(), 1, "exactly one outbound POST");
@@ -983,9 +971,7 @@ async fn whatsapp_session_window_falls_back_to_template() {
         Some("template"),
         "outside-window outbound must be type=template (got body: {body_text})"
     );
-    let template_obj = body_json
-        .get("template")
-        .expect("template payload present");
+    let template_obj = body_json.get("template").expect("template payload present");
     assert_eq!(
         template_obj.get("name").and_then(|v| v.as_str()),
         Some("agent_reply_template"),
@@ -996,10 +982,7 @@ async fn whatsapp_session_window_falls_back_to_template() {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    assert!(
-        !params.is_empty(),
-        "template carries body parameter(s)"
-    );
+    assert!(!params.is_empty(), "template carries body parameter(s)");
     let param_text = params[0].get("text").and_then(|v| v.as_str()).unwrap_or("");
     assert_eq!(
         param_text, REPLY_BODY,
@@ -1016,11 +999,7 @@ async fn whatsapp_session_window_falls_back_to_template() {
         .filter(|r| {
             serde_json::from_slice::<serde_json::Value>(&r.body)
                 .ok()
-                .and_then(|v| {
-                    v.get("type")
-                        .and_then(|t| t.as_str())
-                        .map(|s| s == "text")
-                })
+                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| s == "text"))
                 .unwrap_or(false)
         })
         .count();

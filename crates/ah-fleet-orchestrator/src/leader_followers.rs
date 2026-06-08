@@ -166,8 +166,15 @@ pub fn adapt_command_for_host(os: OperatingSystem, working_dir: &str, command: &
         }
         OperatingSystem::Windows => {
             // PowerShell: Set-Location is the canonical equivalent of cd.
-            let payload = format!("Set-Location {}; {}", powershell_quote(working_dir), command);
-            format!("powershell -NoProfile -Command {}", powershell_quote(&payload))
+            let payload = format!(
+                "Set-Location {}; {}",
+                powershell_quote(working_dir),
+                command
+            );
+            format!(
+                "powershell -NoProfile -Command {}",
+                powershell_quote(&payload)
+            )
         }
     }
 }
@@ -434,7 +441,11 @@ impl RunEverywhereOutcome {
 
     /// Names of hosts that failed.
     pub fn failures(&self) -> Vec<&str> {
-        self.results.iter().filter(|r| !r.is_success()).map(|r| r.host.as_str()).collect()
+        self.results
+            .iter()
+            .filter(|r| !r.is_success())
+            .map(|r| r.host.as_str())
+            .collect()
     }
 }
 
@@ -596,10 +607,10 @@ impl MockHostRunner {
         stdout: impl Into<String>,
         stderr: impl Into<String>,
     ) {
-        self.responses
-            .lock()
-            .await
-            .insert(host_name.to_string(), (exit_code, stdout.into(), stderr.into()));
+        self.responses.lock().await.insert(
+            host_name.to_string(),
+            (exit_code, stdout.into(), stderr.into()),
+        );
     }
 
     /// Inject a delay before responding for `host_name` (used to test
@@ -756,8 +767,7 @@ workspace = "S:\\proj"
 
     #[test]
     fn adapt_command_windows_uses_powershell_set_location() {
-        let adapted =
-            adapt_command_for_host(OperatingSystem::Windows, "S:\\proj", "Get-ChildItem");
+        let adapted = adapt_command_for_host(OperatingSystem::Windows, "S:\\proj", "Get-ChildItem");
         assert!(
             adapted.starts_with("powershell -NoProfile -Command "),
             "got: {}",
@@ -773,22 +783,15 @@ workspace = "S:\\proj"
     #[test]
     fn adapt_command_escapes_embedded_single_quotes_posix() {
         // The payload contains a single quote — must be POSIX-escaped.
-        let adapted = adapt_command_for_host(
-            OperatingSystem::Linux,
-            "/tmp",
-            "echo it's working",
-        );
+        let adapted = adapt_command_for_host(OperatingSystem::Linux, "/tmp", "echo it's working");
         // The escape sequence '\'' appears for the embedded apostrophe.
         assert!(adapted.contains("'\\''"), "got: {}", adapted);
     }
 
     #[test]
     fn adapt_command_escapes_embedded_single_quotes_powershell() {
-        let adapted = adapt_command_for_host(
-            OperatingSystem::Windows,
-            "C:\\tmp",
-            "Write-Host 'hi'",
-        );
+        let adapted =
+            adapt_command_for_host(OperatingSystem::Windows, "C:\\tmp", "Write-Host 'hi'");
         // PowerShell doubles embedded single quotes.
         assert!(adapted.contains("''"), "got: {}", adapted);
     }
@@ -917,12 +920,7 @@ workspace = "S:\\proj"
         // Each adapted command must cd / Set-Location into the
         // OS-specific workspace path.
         assert!(by_host.get("linux-vm").unwrap().contains("/workspaces/proj"));
-        assert!(
-            by_host
-                .get("macos-vm")
-                .unwrap()
-                .contains("/Volumes/ah-overlays/proj")
-        );
+        assert!(by_host.get("macos-vm").unwrap().contains("/Volumes/ah-overlays/proj"));
         assert!(by_host.get("windows-vm").unwrap().contains("S:\\proj"));
     }
 
@@ -935,15 +933,9 @@ workspace = "S:\\proj"
         runner.set_response("macos-vm", 2, "", "boom").await;
         runner.set_response("windows-vm", 0, "ok", "").await;
 
-        let outcome = run_everywhere(
-            &fleet,
-            "proj",
-            &TestSelector::all(),
-            "false",
-            runner,
-        )
-        .await
-        .unwrap();
+        let outcome = run_everywhere(&fleet, "proj", &TestSelector::all(), "false", runner)
+            .await
+            .unwrap();
 
         assert!(!outcome.is_success());
         let failures = outcome.failures();

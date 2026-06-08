@@ -40,9 +40,7 @@ use ah_bot_manager::{
     RealMatrixApiClient,
 };
 use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
-use ah_rest_server::channel_inbound::{
-    PickerState, WorkspaceChoice, WorkspaceListLookup,
-};
+use ah_rest_server::channel_inbound::{PickerState, WorkspaceChoice, WorkspaceListLookup};
 use ah_rest_server::matrix_inbound::{
     ProductionMatrixDispatcher, ScriptedMatrixDispatcher, SingleMatrixClientResolver,
 };
@@ -134,18 +132,9 @@ impl WorkspaceListLookup for FixedWorkspaceList {
     }
 }
 
-async fn join_room(
-    dendrite: &DendriteFixture,
-    token: &str,
-    room_id: &str,
-) -> anyhow::Result<()> {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
-    let path = format!(
-        "/_matrix/client/v3/join/{}",
-        urlencoding::encode(room_id),
-    );
+async fn join_room(dendrite: &DendriteFixture, token: &str, room_id: &str) -> anyhow::Result<()> {
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+    let path = format!("/_matrix/client/v3/join/{}", urlencoding::encode(room_id),);
     let resp = http
         .post(format!("{}{}", dendrite.base_url(), path))
         .bearer_auth(token)
@@ -185,10 +174,8 @@ async fn wait_for_bot_join(
                 for ev in arr {
                     let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let state_key = ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
-                    let mem = ev
-                        .pointer("/content/membership")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                    let mem =
+                        ev.pointer("/content/membership").and_then(|v| v.as_str()).unwrap_or("");
                     if ty == "m.room.member" && state_key == bot_mxid && mem == "join" {
                         return true;
                     }
@@ -277,18 +264,14 @@ impl ChatMatrixAdapter for MatrixMatrixAdapter {
         // 1. Boot dendrite + register the three users.
         let dendrite = Arc::new(DendriteFixture::start().await);
         let homeserver_url = dendrite.base_url();
-        let (bot_mxid, bot_token) = dendrite
-            .create_user(&bot_localpart, "botpass1")
-            .await
-            .expect("register bot");
+        let (bot_mxid, bot_token) =
+            dendrite.create_user(&bot_localpart, "botpass1").await.expect("register bot");
         let (alice_mxid, alice_token) = dendrite
             .create_user(&alice_localpart, "alicepass1")
             .await
             .expect("register alice");
-        let (bob_mxid, bob_token) = dendrite
-            .create_user(&bob_localpart, "bobpass1")
-            .await
-            .expect("register bob");
+        let (bob_mxid, bob_token) =
+            dendrite.create_user(&bob_localpart, "bobpass1").await.expect("register bob");
 
         // 2. Seed the matrix install.
         seed_matrix_install(
@@ -327,9 +310,7 @@ impl ChatMatrixAdapter for MatrixMatrixAdapter {
                 display_name,
             })
             .collect();
-        let workspace_list: Arc<dyn WorkspaceListLookup> = Arc::new(FixedWorkspaceList {
-            choices,
-        });
+        let workspace_list: Arc<dyn WorkspaceListLookup> = Arc::new(FixedWorkspaceList { choices });
         let inner_scripted = ScriptedMatrixDispatcher::new("matrix-inner-bound-reply");
         let dispatcher = ProductionMatrixDispatcher::new(
             state.chat_bindings.clone() as Arc<ChatBindingStore>,
@@ -342,16 +323,14 @@ impl ChatMatrixAdapter for MatrixMatrixAdapter {
         .with_workspace_list(workspace_list);
         state.matrix_dispatcher = Some(Arc::new(dispatcher));
         let client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-        state.matrix_api_per_row =
-            Some(Arc::new(SingleMatrixClientResolver { client: client.clone() }));
+        state.matrix_api_per_row = Some(Arc::new(SingleMatrixClientResolver {
+            client: client.clone(),
+        }));
 
         // 5. Alice creates a multi-user room (bot + alice + bob).  Bob
         //    joining ensures the room is NOT classified as a DM so the
         //    bare `/connect` picker path fires.
-        let room_id = dendrite
-            .create_room(&alice_token)
-            .await
-            .expect("alice creates room");
+        let room_id = dendrite.create_room(&alice_token).await.expect("alice creates room");
         dendrite
             .invite_to_room(&room_id, &alice_token, &bot_mxid)
             .await
@@ -360,9 +339,7 @@ impl ChatMatrixAdapter for MatrixMatrixAdapter {
             .invite_to_room(&room_id, &alice_token, &bob_mxid)
             .await
             .expect("invite bob");
-        join_room(&dendrite, &bob_token, &room_id)
-            .await
-            .expect("bob joins room");
+        join_room(&dendrite, &bob_token, &room_id).await.expect("bob joins room");
 
         let shared = Arc::new(MatrixFlowBState {
             dendrite: dendrite.clone(),
@@ -444,15 +421,16 @@ impl ChatMatrixAdapter for MatrixMatrixAdapter {
     ) -> anyhow::Result<()> {
         let shared = downcast_shared(ctx)?;
         // Find the picker DM room discovered during `push_bare_connect`.
-        let picker_room = shared
-            .picker_room
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("picker DM room not yet discovered — call push_bare_connect first"))?;
+        let picker_room = shared.picker_room.lock().await.clone().ok_or_else(|| {
+            anyhow::anyhow!("picker DM room not yet discovered — call push_bare_connect first")
+        })?;
         shared
             .dendrite
-            .send_message(&picker_room, &shared.alice_token, &format!("/connect {index}"))
+            .send_message(
+                &picker_room,
+                &shared.alice_token,
+                &format!("/connect {index}"),
+            )
             .await
             .map_err(|e| anyhow::anyhow!("alice send picker selection: {e}"))?;
         // Drain for up to 10s so the bot's confirmation reply lands.
@@ -513,9 +491,7 @@ impl MatrixMatrixAdapter {
                     if invited_room == &shared.room_id {
                         continue;
                     }
-                    if join_room(&shared.dendrite, &shared.alice_token, invited_room)
-                        .await
-                        .is_ok()
+                    if join_room(&shared.dendrite, &shared.alice_token, invited_room).await.is_ok()
                     {
                         newly_joined.push(invited_room.clone());
                     }
@@ -540,10 +516,8 @@ impl MatrixMatrixAdapter {
                         if !from_bot {
                             continue;
                         }
-                        let body = ev
-                            .pointer("/content/body")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                        let body =
+                            ev.pointer("/content/body").and_then(|v| v.as_str()).unwrap_or("");
                         if body.is_empty() {
                             continue;
                         }

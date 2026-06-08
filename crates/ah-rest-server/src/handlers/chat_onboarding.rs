@@ -620,8 +620,7 @@ async fn create_email_start_token(
     // `mailto:<bot>?subject=Bind%20Token%20<jwt>&body=...`
     let subject_raw = format!("/bind {token}");
     let subject_param = urlencoding::encode(&subject_raw);
-    let body_param =
-        urlencoding::encode("Send this email to bind your AH account.\n");
+    let body_param = urlencoding::encode("Send this email to bind your AH account.\n");
     let deep_link = format!(
         "mailto:{bot}?subject={subject}&body={body}",
         bot = bot_email_address,
@@ -777,10 +776,7 @@ async fn create_irc_start_token(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| install.platform_org_id.clone());
-    let server_port = metadata
-        .get("server_port")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(6667);
+    let server_port = metadata.get("server_port").and_then(|v| v.as_u64()).unwrap_or(6667);
 
     let ah_user_id = tenant.tenant_id().as_str().to_string();
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
@@ -803,7 +799,8 @@ async fn create_irc_start_token(
 
     let instructions = vec![
         format!("PM {bot_nick} on {server_host}:{server_port}: /bind {token}"),
-        "Your binding is keyed by nickname; if you change your nick, you'll need to re-bind.".to_string(),
+        "Your binding is keyed by nickname; if you change your nick, you'll need to re-bind."
+            .to_string(),
     ];
 
     Ok(Json(CreateStartTokenResponse {
@@ -876,7 +873,8 @@ async fn create_zulip_start_token(
 
     let instructions = vec![
         format!("DM {bot_email} on {base_url} with body: /bind {token}"),
-        "Your binding is keyed by your numeric Zulip user id, so it survives display-name changes.".to_string(),
+        "Your binding is keyed by your numeric Zulip user id, so it survives display-name changes."
+            .to_string(),
     ];
 
     Ok(Json(CreateStartTokenResponse {

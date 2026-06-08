@@ -128,7 +128,8 @@ pub enum DkimResult {
 /// Stream type the [`EmailApiClient::poll_inbox`] surface returns.
 /// Boxed so the trait doesn't have to expose the inner stream's
 /// concrete type.
-pub type EmailInboxStream = Pin<Box<dyn Stream<Item = Result<InboundMessageUid, EmailError>> + Send>>;
+pub type EmailInboxStream =
+    Pin<Box<dyn Stream<Item = Result<InboundMessageUid, EmailError>> + Send>>;
 
 // ---------------------------------------------------------------------------
 // EmailApiClient trait
@@ -316,11 +317,8 @@ impl EmailApiClient for RealEmailApiClient {
         // Production builds an authenticated STARTTLS transport;
         // when the install names `smtp_plaintext=true` (Mailpit-style),
         // fall back to the dangerous plaintext builder.
-        let plaintext = install
-            .extra
-            .get("smtp_plaintext")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let plaintext =
+            install.extra.get("smtp_plaintext").and_then(|v| v.as_bool()).unwrap_or(false);
         let transport = if plaintext {
             super::smtp::SmtpTransport::build_plaintext(&host, port)
         } else {
@@ -414,8 +412,7 @@ impl EmailApiClient for MailpitHttpEmailApiClient {
         // session — the test dispatcher fetches by ID via the
         // companion HTTP endpoint.
         let url = format!("{}/api/v1/messages?limit=200", self.http_base);
-        let resp =
-            self.http.get(&url).send().await.map_err(|e| EmailError::Http(e.to_string()))?;
+        let resp = self.http.get(&url).send().await.map_err(|e| EmailError::Http(e.to_string()))?;
         let status = resp.status();
         let bytes = resp.bytes().await.map_err(|e| EmailError::Http(e.to_string()))?;
         if !status.is_success() {
@@ -426,11 +423,8 @@ impl EmailApiClient for MailpitHttpEmailApiClient {
         }
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| EmailError::Http(format!("parse messages: {e}")))?;
-        let messages = value
-            .get("messages")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let messages =
+            value.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let mut uids: Vec<Result<InboundMessageUid, EmailError>> = Vec::new();
         for (idx, msg) in messages.iter().enumerate() {
             // Skip messages already marked read so the test polling
@@ -461,16 +455,12 @@ impl EmailApiClient for MailpitHttpEmailApiClient {
         // then fetch its raw source.  Tests only inject a small
         // number of messages so the cost is irrelevant.
         let url = format!("{}/api/v1/messages?limit=200", self.http_base);
-        let resp =
-            self.http.get(&url).send().await.map_err(|e| EmailError::Http(e.to_string()))?;
+        let resp = self.http.get(&url).send().await.map_err(|e| EmailError::Http(e.to_string()))?;
         let bytes = resp.bytes().await.map_err(|e| EmailError::Http(e.to_string()))?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| EmailError::Http(format!("parse messages: {e}")))?;
-        let messages = value
-            .get("messages")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let messages =
+            value.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         // Mailpit returns newest-first; preserve that ordering when
         // resolving the UID so `poll_inbox` and `fetch_message_by_uid`
         // agree on which message a UID names.
@@ -487,11 +477,14 @@ impl EmailApiClient for MailpitHttpEmailApiClient {
             .ok_or_else(|| EmailError::Http("Mailpit message missing ID".to_string()))?;
 
         let raw_url = format!("{}/api/v1/message/{}/raw", self.http_base, id);
-        let raw_resp =
-            self.http.get(&raw_url).send().await.map_err(|e| EmailError::Http(e.to_string()))?;
+        let raw_resp = self
+            .http
+            .get(&raw_url)
+            .send()
+            .await
+            .map_err(|e| EmailError::Http(e.to_string()))?;
         let raw_status = raw_resp.status();
-        let raw_bytes =
-            raw_resp.bytes().await.map_err(|e| EmailError::Http(e.to_string()))?;
+        let raw_bytes = raw_resp.bytes().await.map_err(|e| EmailError::Http(e.to_string()))?;
         if !raw_status.is_success() {
             return Err(EmailError::Http(format!(
                 "GET {raw_url} → {raw_status} ({})",
@@ -521,16 +514,12 @@ impl EmailApiClient for MailpitHttpEmailApiClient {
         // list-then-index path used by fetch_message_by_uid) and PUT
         // the Read flag.
         let url = format!("{}/api/v1/messages?limit=200", self.http_base);
-        let resp =
-            self.http.get(&url).send().await.map_err(|e| EmailError::Http(e.to_string()))?;
+        let resp = self.http.get(&url).send().await.map_err(|e| EmailError::Http(e.to_string()))?;
         let bytes = resp.bytes().await.map_err(|e| EmailError::Http(e.to_string()))?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| EmailError::Http(format!("parse messages: {e}")))?;
-        let messages = value
-            .get("messages")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let messages =
+            value.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let unread: Vec<&serde_json::Value> = messages
             .iter()
             .filter(|m| !m.get("Read").and_then(|v| v.as_bool()).unwrap_or(false))
@@ -691,4 +680,3 @@ impl ConversationalChannel for MailpitHttpEmailApiClient {
         None
     }
 }
-

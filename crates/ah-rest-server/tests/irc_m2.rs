@@ -44,14 +44,12 @@ use ah_bot_manager::{
 };
 use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
 use ah_rest_server::Server;
-use ah_rest_server::channel_inbound::{
-    PickerState, WorkspaceChoice, WorkspaceListLookup,
-};
+use ah_rest_server::channel_inbound::{PickerState, WorkspaceChoice, WorkspaceListLookup};
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::irc_inbound::{
-    IRC_BIND_HINT, IRC_BIND_SUCCESS_PREFIX, IRC_CONNECT_SUCCESS_PREFIX,
-    ProductionIrcDispatcher, ScriptedIrcDispatcher,
+    IRC_BIND_HINT, IRC_BIND_SUCCESS_PREFIX, IRC_CONNECT_SUCCESS_PREFIX, ProductionIrcDispatcher,
+    ScriptedIrcDispatcher,
 };
 
 use irc_fixtures::ErgoFixture;
@@ -100,10 +98,11 @@ impl RawIrcSession {
 
     async fn read_line(&mut self) -> Option<String> {
         let mut buf = String::new();
-        match tokio::time::timeout(Duration::from_millis(500), self.reader.read_line(&mut buf)).await
+        match tokio::time::timeout(Duration::from_millis(500), self.reader.read_line(&mut buf))
+            .await
         {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => None,
-            Ok(Ok(_)) => Some(buf.trim_end_matches(|c| c == '\r' || c == '\n').to_string()),
+            Ok(Ok(_)) => Some(buf.trim_end_matches(['\r', '\n']).to_string()),
         }
     }
 
@@ -114,7 +113,9 @@ impl RawIrcSession {
         if let Some((user, pass)) = sasl_creds {
             self.write_line("CAP REQ :sasl").await;
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.contains(" CAP ") && line.contains(" ACK ") && line.contains("sasl") {
                     break;
                 }
@@ -125,7 +126,9 @@ impl RawIrcSession {
             }
             self.write_line("AUTHENTICATE PLAIN").await;
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.starts_with("AUTHENTICATE +") || line.contains(" AUTHENTICATE +") {
                     break;
                 }
@@ -134,7 +137,9 @@ impl RawIrcSession {
             let payload = ah_bot_manager::build_sasl_plain_payload(user, pass);
             self.write_line(&format!("AUTHENTICATE {payload}")).await;
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.contains(" 903 ") {
                     break;
                 }
@@ -152,7 +157,9 @@ impl RawIrcSession {
             self.write_line("CAP END").await;
         }
         loop {
-            let Some(line) = self.read_line().await else { continue };
+            let Some(line) = self.read_line().await else {
+                continue;
+            };
             if line.contains(" 001 ") {
                 break;
             }
@@ -173,7 +180,9 @@ impl RawIrcSession {
         F: FnMut(&str) -> bool,
     {
         while std::time::Instant::now() < deadline {
-            let Some(line) = self.read_line().await else { continue };
+            let Some(line) = self.read_line().await else {
+                continue;
+            };
             respond_ping_if_any(&line, &mut self.writer).await;
             if pred(&line) {
                 return Some(line);
@@ -187,7 +196,9 @@ impl RawIrcSession {
     async fn drain_until(&mut self, deadline: std::time::Instant) -> Vec<String> {
         let mut lines = Vec::new();
         while std::time::Instant::now() < deadline {
-            let Some(line) = self.read_line().await else { continue };
+            let Some(line) = self.read_line().await else {
+                continue;
+            };
             respond_ping_if_any(&line, &mut self.writer).await;
             lines.push(line);
         }
@@ -210,6 +221,10 @@ async fn respond_ping_if_any(line: &str, writer: &mut WriteHalf<TcpStream>) {
 const BOT_NICK: &str = "ahbot";
 const BOT_PASSWORD: &str = "botpass1";
 
+// reason: this test seed helper aggregates the IRC install fixture
+// inputs; collapsing them into a struct would just duplicate the
+// fields without simplifying the call sites.
+#[allow(clippy::too_many_arguments)]
 async fn seed_irc_install(
     channel_store: &dyn ChannelStore,
     install_store: &ChatOrgInstallStore,
@@ -302,17 +317,14 @@ async fn irc_install_validates_sasl() {
     let host = "127.0.0.1";
     let port = ergo.tcp_port();
 
-    ergo.register_account(BOT_NICK, BOT_PASSWORD)
-        .await
-        .expect("register ahbot");
+    ergo.register_account(BOT_NICK, BOT_PASSWORD).await.expect("register ahbot");
 
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: fresh_db_path(),
         ..ServerConfig::default()
     };
-    let state =
-        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
     let server = Server::with_state(config, state.clone()).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -540,18 +552,12 @@ async fn irc_user_bind_via_pm_token() {
                 && line.contains(IRC_BIND_SUCCESS_PREFIX)
         })
         .await;
-    assert!(
-        confirm.is_some(),
-        "bot must PM alice the bind confirmation"
-    );
+    assert!(confirm.is_some(), "bot must PM alice the bind confirmation");
 
     // Binding row inserted, keyed by alice's nick (no SASL account
     // tag on PM — ergo doesn't surface it through the default tag
     // negotiation here).
-    let binding = chat_bindings
-        .get_active(IRC_CHANNEL_TYPE, "alice")
-        .await
-        .expect("get_active");
+    let binding = chat_bindings.get_active(IRC_CHANNEL_TYPE, "alice").await.expect("get_active");
     assert!(binding.is_some(), "binding row must exist for alice");
     let binding = binding.unwrap();
     assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
@@ -639,7 +645,10 @@ async fn irc_channel_flow_a_token_bind() {
             line.contains(" 353 ") && line.contains("#testroom") && line.contains(BOT_NICK)
         })
         .await;
-    assert!(names.is_some(), "bot must appear in #testroom NAMES within 5s");
+    assert!(
+        names.is_some(),
+        "bot must appear in #testroom NAMES within 5s"
+    );
 
     // Send the /connect with the project-bind token.
     alice.privmsg("#testroom", &format!("{BOT_NICK}: /connect {token}")).await;
@@ -712,7 +721,13 @@ async fn irc_channel_flow_b_workspace_picker() {
     let ah_user_alice = "ah-user-alice";
     state
         .chat_bindings
-        .upsert(IRC_CHANNEL_TYPE, "alice", "alice", DEFAULT_TENANT_ID, ah_user_alice)
+        .upsert(
+            IRC_CHANNEL_TYPE,
+            "alice",
+            "alice",
+            DEFAULT_TENANT_ID,
+            ah_user_alice,
+        )
         .await
         .expect("pre-bind alice");
 
@@ -774,9 +789,7 @@ async fn irc_channel_flow_b_workspace_picker() {
     // Filter to PRIVMSGs the bot sent us.
     let bot_pms: Vec<&str> = lines
         .iter()
-        .filter(|l| {
-            l.contains(&format!(":{BOT_NICK}!")) && l.contains(" PRIVMSG alice :")
-        })
+        .filter(|l| l.contains(&format!(":{BOT_NICK}!")) && l.contains(" PRIVMSG alice :"))
         .map(|s| s.as_str())
         .collect();
     assert!(
@@ -887,10 +900,9 @@ async fn irc_unbound_sender_dropped_in_channel() {
     // Wait ~2s and assert no bot PRIVMSG arrives in the channel.
     let quiet_until = std::time::Instant::now() + Duration::from_secs(2);
     let lines = bob.drain_until(quiet_until).await;
-    let stray_channel_msg = lines.iter().find(|l| {
-        l.contains(&format!(":{BOT_NICK}!"))
-            && l.contains(" PRIVMSG #testroom :")
-    });
+    let stray_channel_msg = lines
+        .iter()
+        .find(|l| l.contains(&format!(":{BOT_NICK}!")) && l.contains(" PRIVMSG #testroom :"));
     assert!(
         stray_channel_msg.is_none(),
         "bot must NOT reply in the channel for an unbound sender; got: {stray_channel_msg:?}"
@@ -929,4 +941,3 @@ async fn irc_unbound_sender_dropped_in_channel() {
 
     serve.abort();
 }
-

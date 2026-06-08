@@ -27,9 +27,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::channel_inbound::{
-    EmptyWorkspaceList, PickerState, WorkspaceListLookup,
-};
+use crate::channel_inbound::{EmptyWorkspaceList, PickerState, WorkspaceListLookup};
 use crate::irc_inbound::PickerStateExt;
 
 /// Trait implemented by the per-tenant dispatcher that consumes a
@@ -116,11 +114,8 @@ pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
         );
     }
 
-    let bot_handle = metadata
-        .get("bot_full_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let bot_handle =
+        metadata.get("bot_full_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
     ah_bot_manager::OrgInstall {
         id: install.id.to_string(),
@@ -158,10 +153,7 @@ impl ScriptedZulipDispatcher {
 
     /// Snapshot of events recorded so far.
     pub fn seen(&self) -> Vec<(ChatOrgInstall, ParsedZulipEvent)> {
-        self.seen
-            .lock()
-            .expect("scripted zulip dispatcher seen lock")
-            .clone()
+        self.seen.lock().expect("scripted zulip dispatcher seen lock").clone()
     }
 }
 
@@ -188,12 +180,7 @@ impl ZulipInboundDispatcher for ScriptedZulipDispatcher {
                 // `subject` / topic.  This is the M1 verification's
                 // central invariant — the reply threads correctly.
                 client
-                    .send_message_stream(
-                        &org,
-                        &event.stream_name,
-                        &event.topic,
-                        &self.reply_body,
-                    )
+                    .send_message_stream(&org, &event.stream_name, &event.topic, &self.reply_body)
                     .await
                     .map_err(|e| anyhow::anyhow!("send_message_stream: {e}"))?;
             }
@@ -224,8 +211,7 @@ pub const ZULIP_CONNECT_SUCCESS_PREFIX: &str = "Stream bound to workspace";
 
 /// Hint reply DM'd to an unbound Zulip user when they DM the bot
 /// without first running `/bind <token>`.
-pub const ZULIP_BIND_HINT: &str =
-    "This Zulip account is not yet bound to an AH user. Mint a `/bind` token in the AH WebUI (Settings -> Chat networks -> Zulip) and DM me: /bind <token>";
+pub const ZULIP_BIND_HINT: &str = "This Zulip account is not yet bound to an AH user. Mint a `/bind` token in the AH WebUI (Settings -> Chat networks -> Zulip) and DM me: /bind <token>";
 
 /// Picker-state channel-type label used to namespace Zulip's bare
 /// `/connect` Flow B pickers within the shared [`PickerState`].
@@ -318,11 +304,7 @@ impl ProductionZulipDispatcher {
         let rest = trimmed.strip_prefix("/bind")?;
         let after = rest.strip_prefix(|c: char| c.is_whitespace())?;
         let token = after.trim();
-        if token.is_empty() {
-            None
-        } else {
-            Some(token)
-        }
+        if token.is_empty() { None } else { Some(token) }
     }
 
     /// Try to parse `/connect <token>` from a body that has already
@@ -365,8 +347,7 @@ impl ProductionZulipDispatcher {
     ) -> Option<ah_bot_manager::ChatRoomBinding> {
         if Self::allow_per_topic(install) && !topic.is_empty() {
             let topic_key = format!("{stream_id}:{topic}");
-            if let Ok(Some(b)) =
-                chat_room_bindings.get_active(ZULIP_CHANNEL_TYPE, &topic_key).await
+            if let Ok(Some(b)) = chat_room_bindings.get_active(ZULIP_CHANNEL_TYPE, &topic_key).await
             {
                 if b.is_active() {
                     return Some(b);
@@ -624,8 +605,7 @@ impl ProductionZulipDispatcher {
         n: usize,
     ) -> anyhow::Result<()> {
         let key = event.sender_id.to_string();
-        let Some(consumed) = self.picker_state.consume_for_user(ZULIP_PICKER_LABEL, &key, n)
-        else {
+        let Some(consumed) = self.picker_state.consume_for_user(ZULIP_PICKER_LABEL, &key, n) else {
             Self::send_dm(
                 &client,
                 &install,
@@ -677,10 +657,7 @@ impl ZulipInboundDispatcher for ProductionZulipDispatcher {
         client: Arc<dyn ZulipApiClient>,
     ) -> anyhow::Result<()> {
         // Self-echo guard: ignore messages the bot itself sent.
-        let bot_user_id = install
-            .metadata_json()
-            .get("bot_user_id")
-            .and_then(|v| v.as_u64());
+        let bot_user_id = install.metadata_json().get("bot_user_id").and_then(|v| v.as_u64());
         if bot_user_id == Some(event.sender_id) {
             return Ok(());
         }
@@ -695,17 +672,12 @@ impl ZulipInboundDispatcher for ProductionZulipDispatcher {
             ParsedZulipChatKind::Stream => {
                 // Strip the bot's `@**bot**` mention from the body to
                 // surface the command (if any).
-                let cmd_body =
-                    Self::strip_bot_mention(&event.content, &bot_full_name).to_string();
+                let cmd_body = Self::strip_bot_mention(&event.content, &bot_full_name).to_string();
                 if let Some(token) = Self::parse_connect_command(&cmd_body) {
                     if token.is_empty() {
-                        return self
-                            .handle_bare_connect(install, event, client)
-                            .await;
+                        return self.handle_bare_connect(install, event, client).await;
                     }
-                    return self
-                        .handle_stream_connect_token(install, event, client, &token)
-                        .await;
+                    return self.handle_stream_connect_token(install, event, client, &token).await;
                 }
 
                 // Not a command — check the room binding (with topic
@@ -742,9 +714,7 @@ impl ZulipInboundDispatcher for ProductionZulipDispatcher {
                 let body_trim = event.content.trim().to_string();
                 if let Some(token) = Self::parse_bind_command(&body_trim) {
                     let token = token.to_string();
-                    return self
-                        .handle_user_bind(install, event, client, &token)
-                        .await;
+                    return self.handle_user_bind(install, event, client, &token).await;
                 }
                 if let Some(n) = parse_dm_pick_number(&body_trim) {
                     return self.handle_dm_pick(install, event, client, n).await;
@@ -986,8 +956,7 @@ async fn run_event_queue_worker(
                     queue_id = reg.queue_id.clone();
                     last_event_id = reg.last_event_id;
                     if let Err(e) =
-                        persist_cursor(&install_store, &mut install, &queue_id, last_event_id)
-                            .await
+                        persist_cursor(&install_store, &mut install, &queue_id, last_event_id).await
                     {
                         tracing::warn!(
                             install_id = install.id,
@@ -1057,9 +1026,8 @@ async fn run_event_queue_worker(
                         Some(p) => p,
                         None => continue,
                     };
-                    if let Err(e) = dispatcher
-                        .dispatch(install.clone(), parsed, client.clone())
-                        .await
+                    if let Err(e) =
+                        dispatcher.dispatch(install.clone(), parsed, client.clone()).await
                     {
                         tracing::warn!(
                             install_id = install.id,
@@ -1071,8 +1039,7 @@ async fn run_event_queue_worker(
                 if max_seen != last_event_id {
                     last_event_id = max_seen;
                     if let Err(e) =
-                        persist_cursor(&install_store, &mut install, &queue_id, last_event_id)
-                            .await
+                        persist_cursor(&install_store, &mut install, &queue_id, last_event_id).await
                     {
                         tracing::debug!(
                             install_id = install.id,
@@ -1091,9 +1058,7 @@ async fn run_event_queue_worker(
                     );
                     queue_id.clear();
                     last_event_id = 0;
-                    if let Err(e) =
-                        persist_cursor(&install_store, &mut install, "", 0).await
-                    {
+                    if let Err(e) = persist_cursor(&install_store, &mut install, "", 0).await {
                         tracing::debug!(
                             install_id = install.id,
                             error = %e,
@@ -1129,9 +1094,7 @@ async fn register(
 /// after ~10 minutes of inactivity, or because the server restarted).
 fn is_bad_queue_id_error(err: &ZulipError) -> bool {
     match err {
-        ZulipError::Api { code, .. } => {
-            code.as_deref() == Some("BAD_EVENT_QUEUE_ID")
-        }
+        ZulipError::Api { code, .. } => code.as_deref() == Some("BAD_EVENT_QUEUE_ID"),
         _ => false,
     }
 }
@@ -1143,10 +1106,8 @@ fn read_cursor(install: &ChatOrgInstall) -> (String, i64) {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let last_event_id = metadata
-        .get("event_queue_last_event_id")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let last_event_id =
+        metadata.get("event_queue_last_event_id").and_then(|v| v.as_i64()).unwrap_or(0);
     (queue_id, last_event_id)
 }
 
@@ -1189,10 +1150,7 @@ async fn persist_cursor(
 
 /// Sleep `dur` honoring the cancel token.  Returns `true` when the
 /// worker should exit because cancel fired.
-async fn sleep_with_cancel(
-    dur: Duration,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> bool {
+async fn sleep_with_cancel(dur: Duration, cancel: &tokio_util::sync::CancellationToken) -> bool {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => true,
@@ -1205,9 +1163,7 @@ async fn sleep_with_cancel(
 /// [`ah_bot_manager::adapters::zulip::events::parse_inbound`] so the
 /// downstream dispatcher cannot tell webhook events apart from
 /// EventQueue events.
-fn build_parsed_event(
-    msg: &ah_bot_manager::ZulipMessage,
-) -> Option<ParsedZulipEvent> {
+fn build_parsed_event(msg: &ah_bot_manager::ZulipMessage) -> Option<ParsedZulipEvent> {
     let (chat_kind, stream_id, stream_name, topic, dm_user_ids) = match msg.r#type.as_str() {
         "stream" => (
             ParsedZulipChatKind::Stream,

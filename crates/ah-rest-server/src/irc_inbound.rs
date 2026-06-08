@@ -31,8 +31,7 @@ use std::time::Duration;
 use ah_bot_manager::{
     CHAT_PROJECT_BIND_SCOPE, CHAT_USER_BIND_SCOPE, ChatBindingStore, ChatOrgInstall,
     ChatOrgInstallStore, ChatRoomBindingStore, IRC_CHANNEL_TYPE, IrcApiClient, IrcConnection,
-    IrcError, IrcEvent, IrcFloodLimiter, JtiSeenSet, OrgInstall, StartTokenError,
-    StartTokenSigner,
+    IrcError, IrcEvent, IrcFloodLimiter, JtiSeenSet, OrgInstall, StartTokenError, StartTokenSigner,
 };
 
 use crate::channel_inbound::{
@@ -341,7 +340,13 @@ impl IrcGatewaySupervisor {
         dispatcher: Arc<dyn IrcInboundDispatcher>,
         install_store: Arc<ChatOrgInstallStore>,
     ) -> Arc<Self> {
-        Self::with_caps(client, dispatcher, install_store, 50, IrcFloodLimiter::with_defaults())
+        Self::with_caps(
+            client,
+            dispatcher,
+            install_store,
+            50,
+            IrcFloodLimiter::with_defaults(),
+        )
     }
 
     /// Construct a supervisor with explicit M3 caps.  `max_concurrent`
@@ -427,8 +432,7 @@ impl IrcGatewaySupervisor {
         let mut guard = self.workers.lock().await;
         if let Some(worker) = guard.remove(&install_id) {
             worker.cancel.cancel();
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(2), worker.handle).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker.handle).await;
         }
     }
 
@@ -499,11 +503,7 @@ impl FloodLimitedConnection {
 
 #[async_trait::async_trait]
 impl IrcConnection for FloodLimitedConnection {
-    async fn authenticate_sasl(
-        &mut self,
-        username: &str,
-        password: &str,
-    ) -> Result<(), IrcError> {
+    async fn authenticate_sasl(&mut self, username: &str, password: &str) -> Result<(), IrcError> {
         self.inner.authenticate_sasl(username, password).await
     }
 
@@ -617,9 +617,8 @@ async fn run_install_worker(
                     None
                 };
                 if let Some(s) = status {
-                    if let Err(e) = install_store
-                        .update_last_error(install_id, Some(s.to_string()))
-                        .await
+                    if let Err(e) =
+                        install_store.update_last_error(install_id, Some(s.to_string())).await
                     {
                         tracing::debug!(install_id, error = %e, "irc supervisor: set last_error");
                     }
@@ -653,7 +652,7 @@ enum SessionOutcome {
 /// Connect once, JOIN the configured channels, run the read loop until
 /// cancelled or the socket closes.  Returns a `SessionOutcome` the
 /// caller uses to decide reconnect timing.  Resets the failure counter
-/// + clears `last_error` once the connect succeeds, so the caller's
+/// and clears `last_error` once the connect succeeds, so the caller's
 /// degraded/unreachable thresholds only trigger on EXTENDED outages.
 #[allow(clippy::too_many_arguments)]
 async fn run_one_session(
@@ -676,11 +675,7 @@ async fn run_one_session(
         .metadata_json()
         .get("join_channels")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
 
     let org = install_to_org(install);
@@ -709,11 +704,8 @@ async fn run_one_session(
     }
 
     // Wrap in the flood limiter before any outbound flows through.
-    let wrapped: Box<dyn IrcConnection> = Box::new(FloodLimitedConnection::new(
-        conn,
-        flood_limiter,
-        install_id,
-    ));
+    let wrapped: Box<dyn IrcConnection> =
+        Box::new(FloodLimitedConnection::new(conn, flood_limiter, install_id));
     let connection: Arc<tokio::sync::Mutex<Box<dyn IrcConnection>>> =
         Arc::new(tokio::sync::Mutex::new(wrapped));
 
@@ -829,8 +821,7 @@ fn jitter(backoff: Duration) -> Duration {
 
 /// Hint reply PM'd to an unbound IRC user when they PM the bot
 /// without first running `/bind <token>`.
-pub const IRC_BIND_HINT: &str =
-    "This IRC account is not yet bound to an AH user. Mint a `/bind` token in the AH WebUI (Settings -> Chat networks -> IRC) and reply: /bind <token>";
+pub const IRC_BIND_HINT: &str = "This IRC account is not yet bound to an AH user. Mint a `/bind` token in the AH WebUI (Settings -> Chat networks -> IRC) and reply: /bind <token>";
 
 /// Confirmation text PM'd back after a successful `/bind`.
 pub const IRC_BIND_SUCCESS_PREFIX: &str = "Bound. (Your binding key is";
@@ -927,11 +918,7 @@ impl ProductionIrcDispatcher {
         let rest = body.strip_prefix("bind")?;
         let after = rest.strip_prefix(|c: char| c.is_whitespace())?;
         let token = after.trim();
-        if token.is_empty() {
-            None
-        } else {
-            Some(token)
-        }
+        if token.is_empty() { None } else { Some(token) }
     }
 
     /// Try to parse `/connect <token>` from a body that has ALREADY
@@ -1056,14 +1043,10 @@ impl ProductionIrcDispatcher {
         // shape used by other adapters where the platform_chat_id is
         // network-globally unique.
         let metadata = ctx.install.metadata_json();
-        let server_host = metadata
-            .get("server_host")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let server_host =
+            metadata.get("server_host").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let server_port = metadata.get("server_port").and_then(|v| v.as_u64()).unwrap_or(6667);
-        let platform_chat_id =
-            format!("{server_host}:{server_port}{}", ctx.target);
+        let platform_chat_id = format!("{server_host}:{server_port}{}", ctx.target);
 
         self.chat_room_bindings
             .upsert(
@@ -1128,11 +1111,8 @@ impl ProductionIrcDispatcher {
         // user PMs back with a number.  We key the picker by
         // (channel, nick) so the PM follow-up can recover the channel.
         let metadata = ctx.install.metadata_json();
-        let server_host = metadata
-            .get("server_host")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let server_host =
+            metadata.get("server_host").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let server_port = metadata.get("server_port").and_then(|v| v.as_u64()).unwrap_or(6667);
         let pending_room_id = format!("{server_host}:{server_port}{}", ctx.target);
 

@@ -200,13 +200,19 @@ impl PassthroughRecorderTestHarness {
             ),
             email_dispatcher: None,
             email_api_per_row: None,
-            email_quarantine: std::sync::Arc::new(ah_rest_server::email_inbound::QuarantineStore::new()),
+            email_quarantine: std::sync::Arc::new(
+                ah_rest_server::email_inbound::QuarantineStore::new(),
+            ),
             email_supervisor: None,
             whatsapp_dispatcher: None,
             whatsapp_api_per_row: None,
-            whatsapp_session_tracker: std::sync::Arc::new(ah_bot_manager::SessionWindowTracker::new()),
+            whatsapp_session_tracker: std::sync::Arc::new(
+                ah_bot_manager::SessionWindowTracker::new(),
+            ),
             whatsapp_rate_limit: std::sync::Arc::new(ah_bot_manager::WhatsAppRateLimitState::new()),
-            whatsapp_metrics: std::sync::Arc::new(ah_rest_server::whatsapp_inbound::WhatsAppMetricsRegistry::new()),
+            whatsapp_metrics: std::sync::Arc::new(
+                ah_rest_server::whatsapp_inbound::WhatsAppMetricsRegistry::new(),
+            ),
             irc_dispatcher: None,
             irc_supervisor: None,
             irc_api_client: None,
@@ -217,6 +223,7 @@ impl PassthroughRecorderTestHarness {
             matrix_dispatcher: None,
             matrix_api_per_row: None,
             matrix_sync_worker: None,
+            notification_routes: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

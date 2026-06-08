@@ -175,7 +175,10 @@ fn zulip_conversation_unit_for_context_aware() {
     // The first multi-network test of `conversation_unit_for`.
     let client = RealZulipApiClient::new();
     // No context → SlidingWindow.
-    assert_eq!(client.conversation_unit_for(None), ConversationUnit::SlidingWindow);
+    assert_eq!(
+        client.conversation_unit_for(None),
+        ConversationUnit::SlidingWindow
+    );
     // DM context → SlidingWindow.
     let dm_ctx = ContextRef {
         stream_id: None,
@@ -247,10 +250,7 @@ async fn zulip_mock_client_records_stream_and_dm_outbox() {
     assert_eq!(outbox[0].install_id, "install-1");
 
     // DM send.
-    let dm_id = client
-        .send_message_dm(&install, &[42, 99], "hello dm")
-        .await
-        .expect("dm send");
+    let dm_id = client.send_message_dm(&install, &[42, 99], "hello dm").await.expect("dm send");
     assert!(dm_id > id);
     let dm_outbox = client.dm_outbox();
     assert_eq!(dm_outbox.len(), 1);

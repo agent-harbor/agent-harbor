@@ -210,7 +210,9 @@ mod tests {
                 "connect-ok",
             ),
             (
-                RemoteExecEvent::CommandStart { command: "x".into() },
+                RemoteExecEvent::CommandStart {
+                    command: "x".into(),
+                },
                 "command-start",
             ),
             (
@@ -221,7 +223,10 @@ mod tests {
                 RemoteExecEvent::CommandStderr { line: "x".into() },
                 "command-stderr",
             ),
-            (RemoteExecEvent::command_end(0, Duration::ZERO), "command-end"),
+            (
+                RemoteExecEvent::command_end(0, Duration::ZERO),
+                "command-end",
+            ),
             (
                 RemoteExecEvent::ConnectClose {
                     host: "h".into(),
@@ -232,7 +237,12 @@ mod tests {
         ];
         for (event, tag) in cases {
             let json = serde_json::to_string(&event).unwrap();
-            assert!(json.contains(&format!("\"type\":\"{}\"", tag)), "missing {}: {}", tag, json);
+            assert!(
+                json.contains(&format!("\"type\":\"{}\"", tag)),
+                "missing {}: {}",
+                tag,
+                json
+            );
         }
     }
 
@@ -240,14 +250,18 @@ mod tests {
     async fn emit_drops_event_silently_when_channel_full() {
         let (tx, mut rx) = mpsc::channel::<RemoteExecEvent>(1);
         // Fill the channel.
-        tx.send(RemoteExecEvent::CommandStart { command: "first".into() })
-            .await
-            .unwrap();
+        tx.send(RemoteExecEvent::CommandStart {
+            command: "first".into(),
+        })
+        .await
+        .unwrap();
         // The next emit() should not block / panic; it logs at debug
         // and drops the event.
         emit(
             &Some(tx.clone()),
-            RemoteExecEvent::CommandStart { command: "second".into() },
+            RemoteExecEvent::CommandStart {
+                command: "second".into(),
+            },
         );
         // Only the first event made it through.
         let first = rx.recv().await.unwrap();
@@ -260,6 +274,11 @@ mod tests {
     #[tokio::test]
     async fn emit_does_nothing_when_channel_is_none() {
         // None sender means observability is off; emit() returns immediately.
-        emit(&None, RemoteExecEvent::CommandStart { command: "noop".into() });
+        emit(
+            &None,
+            RemoteExecEvent::CommandStart {
+                command: "noop".into(),
+            },
+        );
     }
 }

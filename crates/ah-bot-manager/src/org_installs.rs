@@ -402,12 +402,9 @@ impl ChatOrgInstallStore {
         // bindings on every driver — do a small read-then-write so
         // the SQL stays portable across SQLite + Postgres.
         let install = self.get_by_id(id).await?.ok_or(ChatOrgInstallError::NotFound)?;
-        let new_url = platform_base_url
-            .map(str::to_string)
-            .or(install.platform_base_url);
-        let new_token: Vec<u8> = access_token_enc
-            .map(|s| s.to_vec())
-            .unwrap_or(install.access_token_enc);
+        let new_url = platform_base_url.map(str::to_string).or(install.platform_base_url);
+        let new_token: Vec<u8> =
+            access_token_enc.map(|s| s.to_vec()).unwrap_or(install.access_token_enc);
         sqlx::query(
             r#"
             UPDATE chat_org_installs

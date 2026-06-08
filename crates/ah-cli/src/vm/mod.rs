@@ -483,11 +483,7 @@ pub fn run_vm_snapshot(
         VmSnapshotAction::Create(args) => {
             let (orch, vm_id) = find_vm(orchestrators, &args.vm)?;
             let snap_id = orch.snapshot(&vm_id, &args.name).with_context(|| {
-                format!(
-                    "Failed to snapshot VM '{}' on {}",
-                    args.vm,
-                    orch.name()
-                )
+                format!("Failed to snapshot VM '{}' on {}", args.vm, orch.name())
             })?;
             if json {
                 Ok(serde_json::to_string_pretty(&json!({

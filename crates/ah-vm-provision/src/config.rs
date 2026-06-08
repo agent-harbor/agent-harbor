@@ -330,8 +330,7 @@ impl SyncIgnoreConfig {
         if self.replace_defaults {
             return self.extra.clone();
         }
-        let mut out: Vec<String> =
-            defaults.iter().map(|s| s.as_ref().to_string()).collect();
+        let mut out: Vec<String> = defaults.iter().map(|s| s.as_ref().to_string()).collect();
         out.extend(self.extra.iter().cloned());
         out
     }
@@ -696,8 +695,7 @@ replace_defaults = false
         let cfg = ProvisionConfig::from_toml(toml).unwrap();
         assert_eq!(cfg.provisioning.sync_ignores.extra.len(), 2);
         assert!(!cfg.provisioning.sync_ignores.replace_defaults);
-        let resolved =
-            cfg.provisioning.sync_ignores.resolve(&[".git/", "target/"]);
+        let resolved = cfg.provisioning.sync_ignores.resolve(&[".git/", "target/"]);
         assert_eq!(resolved.len(), 4);
     }
 

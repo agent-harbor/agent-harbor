@@ -16,18 +16,15 @@
 //! return `Attention::Buffer` for an unaddressed body.  The matrix
 //! file is structured to accept Teams as a column when it lands.
 
-#[allow(dead_code)]
 mod chat_matrix;
-#[allow(dead_code)]
 mod irc_fixtures;
-#[allow(dead_code)]
 mod matrix_fixtures;
 
+use crate::chat_matrix::ChatMatrixAdapter;
 use crate::chat_matrix::adapters::linear::LinearMatrixAdapter;
 use crate::chat_matrix::scenarios::{
     fresh_state, run_event_driven_scenario_for_linear, start_server,
 };
-use crate::chat_matrix::ChatMatrixAdapter;
 
 /// `chat_matrix_event_driven_mentions` — for EventDriven adapters, the
 /// dispatcher invokes the agent without a body-string scan.
@@ -42,9 +39,7 @@ async fn chat_matrix_event_driven_mentions() {
     );
 
     let mut state = fresh_state().await;
-    let ctx = adapter
-        .setup_install_with_binding(&mut state, "ws-matrix-event-driven")
-        .await;
+    let ctx = adapter.setup_install_with_binding(&mut state, "ws-matrix-event-driven").await;
     let scripted = adapter
         .last_scripted_dispatcher()
         .expect("Linear adapter stashed its scripted dispatcher on setup");

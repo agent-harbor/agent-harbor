@@ -180,18 +180,10 @@ pub trait MatrixApiClient: Send + Sync {
     /// `POST /_matrix/client/v3/rooms/{room_id}/join` (or `/_matrix/
     /// client/v3/join/{room_id_or_alias}` when the id is actually an
     /// alias).  Returns the joined room id.
-    async fn join_room(
-        &self,
-        install: &OrgInstall,
-        room_id: &str,
-    ) -> Result<String, MatrixError>;
+    async fn join_room(&self, install: &OrgInstall, room_id: &str) -> Result<String, MatrixError>;
 
     /// `POST /_matrix/client/v3/rooms/{room_id}/leave`.
-    async fn leave_room(
-        &self,
-        install: &OrgInstall,
-        room_id: &str,
-    ) -> Result<(), MatrixError>;
+    async fn leave_room(&self, install: &OrgInstall, room_id: &str) -> Result<(), MatrixError>;
 
     /// `GET /_matrix/client/v3/profile/{user_id}`.
     async fn get_user_profile(
@@ -202,11 +194,8 @@ pub trait MatrixApiClient: Send + Sync {
 
     /// `GET /_matrix/client/v3/directory/room/{alias}` — resolve a
     /// `#room:server` alias into a `!room_id:server` id.
-    async fn resolve_alias(
-        &self,
-        install: &OrgInstall,
-        alias: &str,
-    ) -> Result<String, MatrixError>;
+    async fn resolve_alias(&self, install: &OrgInstall, alias: &str)
+    -> Result<String, MatrixError>;
 
     /// `GET /_matrix/client/v3/rooms/{room_id}/members` — list the
     /// member-state events for the room.
@@ -273,7 +262,7 @@ impl RealMatrixApiClient {
 
     /// Resolve the per-call base URL.  The install MUST carry a
     /// `platform_base_url` in `extra`; missing → [`MatrixError::Invalid`].
-    fn resolve_base_url<'a>(&self, install: &'a OrgInstall) -> Result<String, MatrixError> {
+    fn resolve_base_url(&self, install: &OrgInstall) -> Result<String, MatrixError> {
         let url = install
             .extra
             .get("platform_base_url")
@@ -305,9 +294,7 @@ impl RealMatrixApiClient {
     }
 
     fn next_txn_id(&self) -> String {
-        let n = self
-            .txn_counter
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let n = self.txn_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         format!("ah-{n}-{}", std::process::id())
     }
 
@@ -334,9 +321,8 @@ impl RealMatrixApiClient {
                 "non-2xx Matrix response (status {status}); body not JSON"
             )));
         }
-        serde_json::from_slice(&bytes).map_err(|e| {
-            MatrixError::Http(format!("Matrix response deserialization failed: {e}"))
-        })
+        serde_json::from_slice(&bytes)
+            .map_err(|e| MatrixError::Http(format!("Matrix response deserialization failed: {e}")))
     }
 }
 
@@ -357,12 +343,7 @@ impl MatrixApiClient for RealMatrixApiClient {
             },
             "password": password,
         });
-        let resp = self
-            .client
-            .post(url)
-            .json(&body)
-            .send()
-            .await?;
+        let resp = self.client.post(url).json(&body).send().await?;
         Self::decode(resp).await
     }
 
@@ -380,13 +361,7 @@ impl MatrixApiClient for RealMatrixApiClient {
                 query.push(("since", s.to_string()));
             }
         }
-        let resp = self
-            .client
-            .get(url)
-            .bearer_auth(token)
-            .query(&query)
-            .send()
-            .await?;
+        let resp = self.client.get(url).bearer_auth(token).query(&query).send().await?;
         Self::decode(resp).await
     }
 
@@ -417,13 +392,7 @@ impl MatrixApiClient for RealMatrixApiClient {
                 "body": body,
             }),
         };
-        let resp = self
-            .client
-            .put(url)
-            .bearer_auth(token)
-            .json(&payload)
-            .send()
-            .await?;
+        let resp = self.client.put(url).bearer_auth(token).json(&payload).send().await?;
         #[derive(Deserialize)]
         struct Resp {
             event_id: String,
@@ -432,27 +401,14 @@ impl MatrixApiClient for RealMatrixApiClient {
         Ok(r.event_id)
     }
 
-    async fn join_room(
-        &self,
-        install: &OrgInstall,
-        room_id: &str,
-    ) -> Result<String, MatrixError> {
+    async fn join_room(&self, install: &OrgInstall, room_id: &str) -> Result<String, MatrixError> {
         let token = self.access_token(install)?;
         // The `/join/{idOrAlias}` endpoint accepts BOTH room ids and
         // aliases.  Using it uniformly simplifies the auto-join path
         // (we always know the room id from the invite event).
-        let path = format!(
-            "/_matrix/client/v3/join/{}",
-            urlencoding::encode(room_id),
-        );
+        let path = format!("/_matrix/client/v3/join/{}", urlencoding::encode(room_id),);
         let url = self.endpoint(install, &path)?;
-        let resp = self
-            .client
-            .post(url)
-            .bearer_auth(token)
-            .json(&json!({}))
-            .send()
-            .await?;
+        let resp = self.client.post(url).bearer_auth(token).json(&json!({})).send().await?;
         #[derive(Deserialize)]
         struct Resp {
             room_id: String,
@@ -461,24 +417,14 @@ impl MatrixApiClient for RealMatrixApiClient {
         Ok(r.room_id)
     }
 
-    async fn leave_room(
-        &self,
-        install: &OrgInstall,
-        room_id: &str,
-    ) -> Result<(), MatrixError> {
+    async fn leave_room(&self, install: &OrgInstall, room_id: &str) -> Result<(), MatrixError> {
         let token = self.access_token(install)?;
         let path = format!(
             "/_matrix/client/v3/rooms/{}/leave",
             urlencoding::encode(room_id),
         );
         let url = self.endpoint(install, &path)?;
-        let resp = self
-            .client
-            .post(url)
-            .bearer_auth(token)
-            .json(&json!({}))
-            .send()
-            .await?;
+        let resp = self.client.post(url).bearer_auth(token).json(&json!({})).send().await?;
         let _: serde_json::Value = Self::decode(resp).await?;
         Ok(())
     }
@@ -538,12 +484,7 @@ impl MatrixApiClient for RealMatrixApiClient {
             urlencoding::encode(room_id),
         );
         let url = self.endpoint(install, &path)?;
-        let resp = self
-            .client
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?;
+        let resp = self.client.get(url).bearer_auth(token).send().await?;
         // The endpoint returns `{chunk: [m.room.member state events]}`.
         #[derive(Deserialize)]
         struct Resp {
@@ -553,11 +494,7 @@ impl MatrixApiClient for RealMatrixApiClient {
         let r: Resp = Self::decode(resp).await?;
         let mut out = Vec::with_capacity(r.chunk.len());
         for ev in r.chunk {
-            let state_key = ev
-                .get("state_key")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let state_key = ev.get("state_key").and_then(Value::as_str).unwrap_or("").to_string();
             let content = ev.get("content");
             let membership = content
                 .and_then(|c| c.get("membership"))
@@ -661,11 +598,7 @@ impl ConversationalChannel for RealMatrixApiClient {
         let sender = raw.get("sender").and_then(Value::as_str)?.to_string();
         let room_id = raw.get("room_id").and_then(Value::as_str)?.to_string();
         let content = raw.get("content")?;
-        let body = content
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let body = content.get("body").and_then(Value::as_str).unwrap_or("").to_string();
         let timestamp = raw
             .get("origin_server_ts")
             .and_then(Value::as_i64)

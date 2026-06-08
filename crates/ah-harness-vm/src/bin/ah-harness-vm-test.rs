@@ -1,6 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// reason: this is a CLI binary entrypoint; println!/eprintln! to the
+// operator's terminal is the intended output channel, not structured
+// logging. See specs/Public/Logging-Guidelines.md.
+#![allow(clippy::disallowed_methods)]
+
 //! `ah-harness-vm-test` — entry point invoked by the M36 Justfile
 //! target `just test-in-vm`.
 //!
@@ -23,10 +28,10 @@
 //! ah-harness-vm --bin ah-harness-vm-test` succeeds regardless of
 //! sibling crates' state.
 
+use ah_harness_vm::test_isolation::mock::MockLifecycle;
 use ah_harness_vm::test_isolation::{
     HostFsExposure, ResourceCaps, TestIsolationConfig, TestIsolationPlan, run_test_isolation,
 };
-use ah_harness_vm::test_isolation::mock::MockLifecycle;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -203,7 +208,9 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
         match args[i].as_str() {
             "--workspace" => {
                 i += 1;
-                workspace = Some(PathBuf::from(args.get(i).ok_or("--workspace needs a value")?));
+                workspace = Some(PathBuf::from(
+                    args.get(i).ok_or("--workspace needs a value")?,
+                ));
             }
             "--junit" => {
                 i += 1;

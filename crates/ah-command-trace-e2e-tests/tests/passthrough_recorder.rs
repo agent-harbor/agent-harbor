@@ -1,10 +1,18 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// reason: this test driver intentionally uses eprintln! for [PTY-TRACE]
+// and [PT-TRACE] diagnostic markers because the test exists specifically
+// to capture timing on a tricky PTY interaction. Structured logging is
+// the wrong tool here.
+#![allow(clippy::disallowed_methods)]
+
 //! Passthrough recorder integration tests (without shim).
 //! These spawn the controlled helper under direct execution and emulate the
 //! session/follower sockets to validate backlog + live streaming behavior.
 
+#[cfg(not(windows))]
+use std::io::Read;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -12,8 +20,6 @@ use std::{
     sync::Once,
     time::Duration,
 };
-#[cfg(not(windows))]
-use std::io::Read;
 
 use ah_ipc::connect as ipc_connect;
 use anyhow::Result;
@@ -315,7 +321,10 @@ async fn launch_pty(control_path: PathBuf) -> Result<PtyProc> {
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => {
-                    eprintln!("[PTY-TRACE reader-thread] read EOF after {} bytes", total_bytes);
+                    eprintln!(
+                        "[PTY-TRACE reader-thread] read EOF after {} bytes",
+                        total_bytes
+                    );
                     break;
                 }
                 Ok(n) => {
@@ -331,7 +340,10 @@ async fn launch_pty(control_path: PathBuf) -> Result<PtyProc> {
                     fanout_clone.push_blocking(&handle, &buf[..n]);
                 }
                 Err(e) => {
-                    eprintln!("[PTY-TRACE reader-thread] read err: {} after {} bytes", e, total_bytes);
+                    eprintln!(
+                        "[PTY-TRACE reader-thread] read err: {} after {} bytes",
+                        e, total_bytes
+                    );
                     break;
                 }
             }

@@ -53,8 +53,7 @@ use tempfile::TempDir;
 /// returned immediately after the listener is dropped, so there's a
 /// tiny TOCTOU window — fine for tests.
 pub fn pick_free_port() -> u16 {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port for fixture");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port for fixture");
     let port = listener.local_addr().expect("local_addr").port();
     drop(listener);
     port
@@ -202,11 +201,7 @@ impl MailpitFixture {
             );
         }
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        Ok(value
-            .get("ID")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string())
+        Ok(value.get("ID").and_then(|v| v.as_str()).unwrap_or_default().to_string())
     }
 
     /// Inject a fully-formed RFC 5322 message by speaking SMTP at
@@ -214,8 +209,8 @@ impl MailpitFixture {
     /// DKIM-signed Message-ID exactly (the `POST /send` endpoint
     /// rewrites + re-signs).
     pub async fn inject_raw(&self, from: &str, to: &str, raw: &[u8]) -> anyhow::Result<()> {
-        use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
         use lettre::message::Mailbox;
+        use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
         let transport: AsyncSmtpTransport<Tokio1Executor> =
             AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.smtp_host)
@@ -224,11 +219,8 @@ impl MailpitFixture {
                 .build();
         let from_mb: Mailbox = from.parse().map_err(|e| anyhow::anyhow!("from: {e}"))?;
         let to_mb: Mailbox = to.parse().map_err(|e| anyhow::anyhow!("to: {e}"))?;
-        let envelope = lettre::address::Envelope::new(
-            Some(from_mb.email),
-            vec![to_mb.email],
-        )
-        .map_err(|e| anyhow::anyhow!("envelope: {e}"))?;
+        let envelope = lettre::address::Envelope::new(Some(from_mb.email), vec![to_mb.email])
+            .map_err(|e| anyhow::anyhow!("envelope: {e}"))?;
         transport
             .send_raw(&envelope, raw)
             .await
@@ -243,21 +235,14 @@ impl MailpitFixture {
         let status = resp.status();
         let bytes = resp.bytes().await?;
         if !status.is_success() {
-            anyhow::bail!(
-                "GET {url} → {status} ({})",
-                String::from_utf8_lossy(&bytes)
-            );
+            anyhow::bail!("GET {url} → {status} ({})", String::from_utf8_lossy(&bytes));
         }
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let messages = value
-            .get("messages")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let messages =
+            value.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let mut out = Vec::new();
         for m in messages {
-            let summary: MailpitMessageSummary =
-                serde_json::from_value(m).unwrap_or_default();
+            let summary: MailpitMessageSummary = serde_json::from_value(m).unwrap_or_default();
             out.push(summary);
         }
         Ok(out)
@@ -270,10 +255,7 @@ impl MailpitFixture {
         let status = resp.status();
         let bytes = resp.bytes().await?;
         if !status.is_success() {
-            anyhow::bail!(
-                "GET {url} → {status} ({})",
-                String::from_utf8_lossy(&bytes)
-            );
+            anyhow::bail!("GET {url} → {status} ({})", String::from_utf8_lossy(&bytes));
         }
         Ok(bytes.to_vec())
     }
@@ -304,7 +286,11 @@ pub struct MailpitMessageSummary {
     pub id: String,
     #[serde(rename = "MessageID", default)]
     pub message_id: String,
-    #[serde(rename = "From", default, deserialize_with = "deserialize_null_default")]
+    #[serde(
+        rename = "From",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub from: MailpitAddress,
     #[serde(rename = "To", default, deserialize_with = "deserialize_null_default")]
     pub to: Vec<MailpitAddress>,

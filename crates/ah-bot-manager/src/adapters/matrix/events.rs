@@ -115,10 +115,8 @@ pub fn parse_sync_response(
         for (room_id, room_obj) in join {
             let is_dm = detect_dm_room(room_obj);
 
-            let Some(timeline_events) = room_obj
-                .get("timeline")
-                .and_then(|t| t.get("events"))
-                .and_then(Value::as_array)
+            let Some(timeline_events) =
+                room_obj.get("timeline").and_then(|t| t.get("events")).and_then(Value::as_array)
             else {
                 continue;
             };
@@ -156,21 +154,10 @@ pub fn parse_message_event(room_id: &str, raw: &Value) -> Option<ParsedMatrixEve
     let event_id = raw.get("event_id").and_then(Value::as_str)?.to_string();
     let sender = raw.get("sender").and_then(Value::as_str)?.to_string();
     let content = raw.get("content")?;
-    let msgtype = content
-        .get("msgtype")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let body = content
-        .get("body")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let formatted_body = content
-        .get("formatted_body")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let msgtype = content.get("msgtype").and_then(Value::as_str).unwrap_or("").to_string();
+    let body = content.get("body").and_then(Value::as_str).unwrap_or("").to_string();
+    let formatted_body =
+        content.get("formatted_body").and_then(Value::as_str).unwrap_or("").to_string();
     let timestamp = raw
         .get("origin_server_ts")
         .and_then(Value::as_i64)
@@ -180,11 +167,7 @@ pub fn parse_message_event(room_id: &str, raw: &Value) -> Option<ParsedMatrixEve
         .get("m.mentions")
         .and_then(|m| m.get("user_ids"))
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect::<Vec<_>>()
-        })
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>())
         .unwrap_or_default();
     Some(ParsedMatrixEvent {
         event_id,

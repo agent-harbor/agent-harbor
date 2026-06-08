@@ -86,11 +86,8 @@ pub fn parse_inbound(raw: &Value) -> Option<ParsedZulipEvent> {
     let message = raw.get("message")?;
     let message_id = message.get("id").and_then(Value::as_u64)?;
     let sender_id = message.get("sender_id").and_then(Value::as_u64).unwrap_or(0);
-    let sender_email = message
-        .get("sender_email")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let sender_email =
+        message.get("sender_email").and_then(Value::as_str).unwrap_or("").to_string();
     let sender_full_name = message
         .get("sender_full_name")
         .and_then(Value::as_str)
@@ -106,11 +103,7 @@ pub fn parse_inbound(raw: &Value) -> Option<ParsedZulipEvent> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let topic = message
-                .get("subject")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let topic = message.get("subject").and_then(Value::as_str).unwrap_or("").to_string();
             (ParsedZulipChatKind::Stream, sid, name, topic, Vec::new())
         }
         "private" => {
@@ -123,21 +116,20 @@ pub fn parse_inbound(raw: &Value) -> Option<ParsedZulipEvent> {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            (ParsedZulipChatKind::Private, None, String::new(), String::new(), dm_ids)
+            (
+                ParsedZulipChatKind::Private,
+                None,
+                String::new(),
+                String::new(),
+                dm_ids,
+            )
         }
         // Unknown envelope kind — bail out.
         _ => return None,
     };
 
-    let content = message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let timestamp = message
-        .get("timestamp")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    let content = message.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+    let timestamp = message.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
 
     Some(ParsedZulipEvent {
         message_id,

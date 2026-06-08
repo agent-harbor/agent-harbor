@@ -48,7 +48,9 @@ impl SmtpTransport {
                 .port(port)
                 .credentials(Credentials::new(username.to_string(), password.to_string()))
                 .timeout(Some(Duration::from_secs(30)));
-        Ok(Self { inner: builder.build() })
+        Ok(Self {
+            inner: builder.build(),
+        })
     }
 
     /// Build a plaintext (no-TLS, no-auth) transport — the Mailpit
@@ -59,7 +61,9 @@ impl SmtpTransport {
             AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
                 .port(port)
                 .timeout(Some(Duration::from_secs(30)));
-        Self { inner: builder.build() }
+        Self {
+            inner: builder.build(),
+        }
     }
 
     /// Send the given email.  Returns the assigned Message-ID (or
@@ -82,11 +86,13 @@ pub fn build_message(outbound: &OutboundEmail) -> Result<Message, EmailError> {
     let mut builder: MessageBuilder = Message::builder().from(from).subject(&outbound.subject);
 
     for to in &outbound.to {
-        let mb: Mailbox = to.parse().map_err(|e| EmailError::InvalidAddress(format!("to {to}: {e}")))?;
+        let mb: Mailbox =
+            to.parse().map_err(|e| EmailError::InvalidAddress(format!("to {to}: {e}")))?;
         builder = builder.to(mb);
     }
     for cc in &outbound.cc {
-        let mb: Mailbox = cc.parse().map_err(|e| EmailError::InvalidAddress(format!("cc {cc}: {e}")))?;
+        let mb: Mailbox =
+            cc.parse().map_err(|e| EmailError::InvalidAddress(format!("cc {cc}: {e}")))?;
         builder = builder.cc(mb);
     }
 
@@ -95,8 +101,12 @@ pub fn build_message(outbound: &OutboundEmail) -> Result<Message, EmailError> {
         builder = builder.in_reply_to(wrap_message_id(irt));
     }
     if !outbound.references.is_empty() {
-        let references: String =
-            outbound.references.iter().map(|r| wrap_message_id(r)).collect::<Vec<_>>().join(" ");
+        let references: String = outbound
+            .references
+            .iter()
+            .map(|r| wrap_message_id(r))
+            .collect::<Vec<_>>()
+            .join(" ");
         builder = builder.references(references);
     }
 
@@ -140,9 +150,7 @@ fn message_id_from(message: &Message) -> String {
     let bytes = message.formatted();
     let text = String::from_utf8_lossy(&bytes);
     for line in text.lines() {
-        if line.len() >= 11
-            && line.as_bytes()[..11].eq_ignore_ascii_case(b"Message-ID:")
-        {
+        if line.len() >= 11 && line.as_bytes()[..11].eq_ignore_ascii_case(b"Message-ID:") {
             let value = line[11..].trim();
             return value.trim_start_matches('<').trim_end_matches('>').to_string();
         }

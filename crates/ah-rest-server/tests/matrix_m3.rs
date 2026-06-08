@@ -42,8 +42,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ah_bot_manager::{
-    ChannelStore, ChatOrgInstall, ChatOrgInstallStore, CreateChannelParams,
-    CreateOrgInstallParams, MATRIX_CHANNEL_TYPE, MatrixApiClient, RealMatrixApiClient,
+    ChannelStore, ChatOrgInstall, ChatOrgInstallStore, CreateChannelParams, CreateOrgInstallParams,
+    MATRIX_CHANNEL_TYPE, MatrixApiClient, RealMatrixApiClient,
 };
 use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
 use ah_rest_server::Server;
@@ -216,17 +216,13 @@ async fn matrix_sync_reconnect_with_backoff() {
     // Step 1 — start dendrite A + register a bot.
     let dendrite_a = DendriteFixture::start().await;
     let homeserver_a = dendrite_a.base_url();
-    let (bot_mxid_a, bot_token_a) = dendrite_a
-        .create_user("ahbot", "botpass1")
-        .await
-        .expect("register ahbot at A");
+    let (bot_mxid_a, bot_token_a) =
+        dendrite_a.create_user("ahbot", "botpass1").await.expect("register ahbot at A");
 
     // Step 2 — boot AH with the supervisor + dispatcher wired.
     let config = fresh_config();
-    let mut state = DefaultServerDependencies::new(config.clone())
-        .await
-        .expect("deps")
-        .into_state();
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
     let install = seed_matrix_install(
         state.channel_store.as_ref(),
         state.chat_org_installs.as_ref(),
@@ -242,8 +238,9 @@ async fn matrix_sync_reconnect_with_backoff() {
     let dispatcher = ScriptedMatrixDispatcher::new("ack-m3-reconnect");
     state.matrix_dispatcher = Some(dispatcher.clone());
     let client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-    state.matrix_api_per_row =
-        Some(Arc::new(SingleMatrixClientResolver { client: client.clone() }));
+    state.matrix_api_per_row = Some(Arc::new(SingleMatrixClientResolver {
+        client: client.clone(),
+    }));
 
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -299,10 +296,8 @@ async fn matrix_sync_reconnect_with_backoff() {
     // changes).
     let dendrite_b = DendriteFixture::start().await;
     let homeserver_b = dendrite_b.base_url();
-    let (bot_mxid_b, bot_token_b) = dendrite_b
-        .create_user("ahbot", "botpass1")
-        .await
-        .expect("register ahbot at B");
+    let (bot_mxid_b, bot_token_b) =
+        dendrite_b.create_user("ahbot", "botpass1").await.expect("register ahbot at B");
     assert_eq!(
         bot_mxid_b, bot_mxid_a,
         "dendrite B must issue the same mxid for the same localpart (server_name is fixed)"
@@ -358,10 +353,7 @@ async fn matrix_sync_reconnect_with_backoff() {
         .create_user("alice", "alicepass1")
         .await
         .expect("register alice at B");
-    let room_id = dendrite_b
-        .create_room(&alice_token)
-        .await
-        .expect("alice creates room");
+    let room_id = dendrite_b.create_room(&alice_token).await.expect("alice creates room");
     dendrite_b
         .invite_to_room(&room_id, &alice_token, &bot_mxid_b)
         .await
@@ -387,10 +379,8 @@ async fn matrix_sync_reconnect_with_backoff() {
                 for ev in arr {
                     let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let key = ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
-                    let mem = ev
-                        .pointer("/content/membership")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                    let mem =
+                        ev.pointer("/content/membership").and_then(|v| v.as_str()).unwrap_or("");
                     if ty == "m.room.member" && key == bot_mxid_b && mem == "join" {
                         bot_joined = true;
                         break;
@@ -469,10 +459,8 @@ async fn matrix_appservice_namespace_claim() {
     let homeserver_url = dendrite.base_url();
 
     let config = fresh_config();
-    let mut state = DefaultServerDependencies::new(config.clone())
-        .await
-        .expect("deps")
-        .into_state();
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
     // Wire per-install recorder + a per-row resolver (the appservice
     // transaction handler invokes the dispatcher with the same
@@ -480,8 +468,9 @@ async fn matrix_appservice_namespace_claim() {
     let recorder = PerInstallRecorder::new("appservice-recorder-reply");
     state.matrix_dispatcher = Some(recorder.clone() as Arc<dyn MatrixInboundDispatcher>);
     let client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-    state.matrix_api_per_row =
-        Some(Arc::new(SingleMatrixClientResolver { client: client.clone() }) as Arc<dyn MatrixApiClientResolver>);
+    state.matrix_api_per_row = Some(Arc::new(SingleMatrixClientResolver {
+        client: client.clone(),
+    }) as Arc<dyn MatrixApiClientResolver>);
 
     let server = Server::with_state(config, state.clone()).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -616,14 +605,10 @@ async fn matrix_concurrent_homeservers() {
     let dendrite_a = DendriteFixture::start().await;
     let dendrite_b = DendriteFixture::start().await;
 
-    let (bot_mxid_a, bot_token_a) = dendrite_a
-        .create_user("ahbot_a", "botpass1")
-        .await
-        .expect("register bot at A");
-    let (bot_mxid_b, bot_token_b) = dendrite_b
-        .create_user("ahbot_b", "botpass1")
-        .await
-        .expect("register bot at B");
+    let (bot_mxid_a, bot_token_a) =
+        dendrite_a.create_user("ahbot_a", "botpass1").await.expect("register bot at A");
+    let (bot_mxid_b, bot_token_b) =
+        dendrite_b.create_user("ahbot_b", "botpass1").await.expect("register bot at B");
 
     let (_alice_mxid_a, alice_token_a) = dendrite_a
         .create_user("alice_a", "alicepass1")
@@ -636,10 +621,8 @@ async fn matrix_concurrent_homeservers() {
 
     // Step 2 — boot AH with TWO installs, one per homeserver.
     let config = fresh_config();
-    let mut state = DefaultServerDependencies::new(config.clone())
-        .await
-        .expect("deps")
-        .into_state();
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
     let install_a = seed_matrix_install(
         state.channel_store.as_ref(),
@@ -663,8 +646,9 @@ async fn matrix_concurrent_homeservers() {
     let recorder = PerInstallRecorder::new("concurrent-recorder-reply");
     state.matrix_dispatcher = Some(recorder.clone() as Arc<dyn MatrixInboundDispatcher>);
     let client: Arc<dyn MatrixApiClient> = Arc::new(RealMatrixApiClient::new());
-    state.matrix_api_per_row =
-        Some(Arc::new(SingleMatrixClientResolver { client: client.clone() }));
+    state.matrix_api_per_row = Some(Arc::new(SingleMatrixClientResolver {
+        client: client.clone(),
+    }));
 
     let server = Server::with_state(config, state.clone()).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -704,9 +688,7 @@ async fn matrix_concurrent_homeservers() {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let mut since: Option<String> = None;
         while std::time::Instant::now() < deadline {
-            let resp = dendrite
-                .sync_once(alice_token, since.as_deref(), 500)
-                .await;
+            let resp = dendrite.sync_once(alice_token, since.as_deref(), 500).await;
             let Ok(resp) = resp else {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;

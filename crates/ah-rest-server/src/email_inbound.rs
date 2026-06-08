@@ -171,17 +171,17 @@ impl QuarantineStore {
     /// first.
     pub async fn list_for_tenant(&self, tenant_id: &str) -> Vec<QuarantinedEmail> {
         let guard = self.inner.lock().await;
-        guard
-            .iter()
-            .rev()
-            .filter(|m| m.tenant_id == tenant_id)
-            .cloned()
-            .collect()
+        guard.iter().rev().filter(|m| m.tenant_id == tenant_id).cloned().collect()
     }
 
     /// Total entries currently held.
     pub async fn len(&self) -> usize {
         self.inner.lock().await.len()
+    }
+
+    /// Whether the quarantine store has any entries.
+    pub async fn is_empty(&self) -> bool {
+        self.inner.lock().await.is_empty()
     }
 }
 
@@ -397,6 +397,10 @@ impl ProductionEmailDispatcher {
     /// optional webhook-delivery audit.  Drop-recording uses
     /// `deliveries.record_if_new` with `reason="dmarc_reject"` when
     /// supplied.
+    // reason: this is a builder-style assembly point that pulls together
+    // the M3 wiring; collapsing args into a struct would just shift the
+    // arity onto the caller without simplifying anything.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_dmarc(
         inner: Arc<dyn EmailInboundDispatcher>,
         start_token_signer: Arc<StartTokenSigner>,
@@ -553,8 +557,7 @@ const TOKEN_EXPIRED_REPLY: &str =
 
 /// Reply text shown when an unbound sender emails the bot and the
 /// tenant has opted in to the hint.
-const UNBOUND_HINT_REPLY: &str =
-    "This address is not bound to an AH account. Mint a /bind token in the AH web UI and reply with `/bind <token>`.";
+const UNBOUND_HINT_REPLY: &str = "This address is not bound to an AH account. Mint a /bind token in the AH web UI and reply with `/bind <token>`.";
 
 /// Confirmation reply for a successful `/bind`.
 const BIND_OK_REPLY: &str = "Your email address is now bound to your AH account. Reply to this thread to talk to the agent.";
@@ -563,7 +566,8 @@ const BIND_OK_REPLY: &str = "Your email address is now bound to your AH account.
 const BIND_PROJECT_OK_REPLY: &str = "This distribution list is now bound to the requested workspace. Subsequent emails from this address route to the bound workspace.";
 
 /// Confirmation reply for `/unbind`.
-const UNBIND_OK_REPLY: &str = "Your binding has been revoked. Future emails will be dropped silently until you rebind.";
+const UNBIND_OK_REPLY: &str =
+    "Your binding has been revoked. Future emails will be dropped silently until you rebind.";
 
 /// Normalize an email address (lowercase, trim).
 fn normalize_address(addr: &str) -> String {
@@ -597,9 +601,8 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
                         } else {
                             format!("dmarc-reject:{}", event.parsed.message_id)
                         };
-                        let _ = deliveries
-                            .record_if_new(&key, "email", Some(install.id), None)
-                            .await;
+                        let _ =
+                            deliveries.record_if_new(&key, "email", Some(install.id), None).await;
                     }
                     let org = install_to_org(&install);
                     let _ = client.mark_as_seen(&org, event.uid).await;
@@ -656,9 +659,7 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
                 kind = ?bounce.kind,
                 "email_inbound: bounce detected"
             );
-            if !bounce.failed_recipient.is_empty()
-                && matches!(bounce.kind, EmailBounceKind::Hard)
-            {
+            if !bounce.failed_recipient.is_empty() && matches!(bounce.kind, EmailBounceKind::Hard) {
                 if let Err(err) = self
                     .chat_bindings
                     .mark_delivery_failed(EMAIL_CHANNEL_TYPE, &bounce.failed_recipient)
@@ -704,11 +705,8 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
         }
 
         // 5. User-binding allowlist.
-        let user_binding = self
-            .chat_bindings
-            .get_active(EMAIL_CHANNEL_TYPE, &sender)
-            .await
-            .unwrap_or(None);
+        let user_binding =
+            self.chat_bindings.get_active(EMAIL_CHANNEL_TYPE, &sender).await.unwrap_or(None);
         match user_binding {
             Some(b) if b.is_active() => {
                 // Bound — delegate to inner.
@@ -733,7 +731,8 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if send_hint {
-                    let _ = self.send_reply(&client, &install, &event.parsed, UNBOUND_HINT_REPLY).await;
+                    let _ =
+                        self.send_reply(&client, &install, &event.parsed, UNBOUND_HINT_REPLY).await;
                 }
                 // Mark seen so we don't re-fetch.
                 let org = install_to_org(&install);
@@ -762,9 +761,7 @@ impl ProductionEmailDispatcher {
                 self.handle_bind_project(install, event, client, &sender, &token).await
             }
             EmailParsedCommand::Unbind => {
-                if let Err(err) =
-                    self.chat_bindings.revoke(EMAIL_CHANNEL_TYPE, &sender).await
-                {
+                if let Err(err) = self.chat_bindings.revoke(EMAIL_CHANNEL_TYPE, &sender).await {
                     tracing::warn!(
                         install_id = install.id,
                         error = %err,
@@ -862,13 +859,8 @@ impl ProductionEmailDispatcher {
                             install_id = install.id,
                             "email_inbound: /bind-project token missing workspace_id"
                         );
-                        self.send_reply(
-                            &client,
-                            &install,
-                            &event.parsed,
-                            TOKEN_EXPIRED_REPLY,
-                        )
-                        .await?;
+                        self.send_reply(&client, &install, &event.parsed, TOKEN_EXPIRED_REPLY)
+                            .await?;
                         return Ok(());
                     }
                 };
@@ -984,22 +976,20 @@ pub fn spawn_mailbox_poll_loop(
                     }
                 };
                 // Parse + DKIM-verify + dispatch.
-                let parsed = match ah_bot_manager::adapters::email::mime::ParsedEmail::parse(&raw.raw) {
-                    Some(p) => p,
-                    None => {
-                        tracing::warn!(
-                            install_id = install.id,
-                            uid,
-                            "email poll_loop: MIME parse failed"
-                        );
-                        continue;
-                    }
-                };
-                let from_domain = parsed
-                    .from
-                    .split_once('@')
-                    .map(|(_, d)| d.to_string())
-                    .unwrap_or_default();
+                let parsed =
+                    match ah_bot_manager::adapters::email::mime::ParsedEmail::parse(&raw.raw) {
+                        Some(p) => p,
+                        None => {
+                            tracing::warn!(
+                                install_id = install.id,
+                                uid,
+                                "email poll_loop: MIME parse failed"
+                            );
+                            continue;
+                        }
+                    };
+                let from_domain =
+                    parsed.from.split_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
                 let dkim = client.verify_dkim(&raw.raw, &from_domain).await;
 
                 // Message-ID dedup: if we've already dispatched this
@@ -1277,9 +1267,7 @@ async fn run_install_worker(
             Ok(()) => {
                 if consecutive_failures > 0 {
                     // Clear the last_error column on recovery.
-                    if let Err(e) =
-                        install_store.update_last_error(install.id, None).await
-                    {
+                    if let Err(e) = install_store.update_last_error(install.id, None).await {
                         tracing::debug!(install_id = install.id, error = %e, "clear last_error");
                     }
                 }
@@ -1302,9 +1290,8 @@ async fn run_install_worker(
                     None
                 };
                 if let Some(s) = status {
-                    if let Err(e) = install_store
-                        .update_last_error(install.id, Some(s.to_string()))
-                        .await
+                    if let Err(e) =
+                        install_store.update_last_error(install.id, Some(s.to_string())).await
                     {
                         tracing::debug!(install_id = install.id, error = %e, "set last_error");
                     }
@@ -1364,15 +1351,16 @@ async fn run_one_poll_cycle(
         let parsed = match ah_bot_manager::adapters::email::mime::ParsedEmail::parse(&raw.raw) {
             Some(p) => p,
             None => {
-                tracing::warn!(install_id = install.id, uid, "email supervisor: MIME parse failed");
+                tracing::warn!(
+                    install_id = install.id,
+                    uid,
+                    "email supervisor: MIME parse failed"
+                );
                 continue;
             }
         };
-        let from_domain = parsed
-            .from
-            .split_once('@')
-            .map(|(_, d)| d.to_string())
-            .unwrap_or_default();
+        let from_domain =
+            parsed.from.split_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
         let dkim = client.verify_dkim(&raw.raw, &from_domain).await;
         let dedup_key = if parsed.message_id.is_empty() {
             format!("email-no-msgid-uid-{uid}")
@@ -1443,11 +1431,7 @@ pub async fn dispatch_raw_email(
             anyhow::bail!("MIME parse failed");
         }
     };
-    let from_domain = parsed
-        .from
-        .split_once('@')
-        .map(|(_, d)| d.to_string())
-        .unwrap_or_default();
+    let from_domain = parsed.from.split_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
     let dkim = client.verify_dkim(&raw_bytes, &from_domain).await;
     let dedup_key = if parsed.message_id.is_empty() {
         format!("email-relay-uid-{synthetic_uid}")

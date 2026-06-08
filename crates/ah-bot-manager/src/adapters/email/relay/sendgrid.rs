@@ -97,9 +97,7 @@ impl SendgridVerifier {
 /// `to`, `subject`, `text`, `headers`).
 ///
 /// `parts` is the form-field map decoded from the multipart body.
-pub fn parse_sendgrid_form(
-    parts: &HashMap<String, String>,
-) -> Result<RawEmail, RelayParseError> {
+pub fn parse_sendgrid_form(parts: &HashMap<String, String>) -> Result<RawEmail, RelayParseError> {
     if let Some(raw) = parts.get("email") {
         return Ok(parsed_into_raw_email(0, raw.as_bytes().to_vec()));
     }
@@ -115,9 +113,7 @@ pub fn parse_sendgrid_form(
         ));
     }
     let headers = parts.get("headers").map(|s| s.as_str()).unwrap_or("");
-    let raw = format!(
-        "{headers}From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{text}\r\n"
-    );
+    let raw = format!("{headers}From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{text}\r\n");
     Ok(parsed_into_raw_email(0, raw.into_bytes()))
 }
 
@@ -157,7 +153,10 @@ mod tests_unit {
     #[test]
     fn sendgrid_parse_raw_email_field() {
         let mut parts = HashMap::new();
-        parts.insert("email".to_string(), "From: a\r\nSubject: x\r\n\r\nbody".to_string());
+        parts.insert(
+            "email".to_string(),
+            "From: a\r\nSubject: x\r\n\r\nbody".to_string(),
+        );
         let raw = parse_sendgrid_form(&parts).expect("parse");
         assert!(raw.raw.starts_with(b"From: a"));
     }

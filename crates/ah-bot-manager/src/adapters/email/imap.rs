@@ -124,10 +124,7 @@ pub async fn fetch_unseen_uids(
     .await
     .map_err(|_| EmailError::Imap(format!("UID SEARCH to {connect_addr}: timeout")))??;
 
-    Ok(result
-        .into_iter()
-        .map(|uid| InboundMessageUid { uid })
-        .collect())
+    Ok(result.into_iter().map(|uid| InboundMessageUid { uid }).collect())
 }
 
 /// Fetch one UID's raw RFC 5322 body.
@@ -154,11 +151,10 @@ pub async fn fetch_uid(
             .select("INBOX")
             .await
             .map_err(|e| EmailError::Imap(format!("SELECT INBOX: {e}")))?;
-        let mut stream =
-            session
-                .uid_fetch(uid.to_string(), "BODY[]")
-                .await
-                .map_err(|e| EmailError::Imap(format!("UID FETCH: {e}")))?;
+        let mut stream = session
+            .uid_fetch(uid.to_string(), "BODY[]")
+            .await
+            .map_err(|e| EmailError::Imap(format!("UID FETCH: {e}")))?;
         let mut raw = Vec::new();
         while let Some(msg) = stream.next().await {
             let msg = msg.map_err(|e| EmailError::Imap(format!("UID FETCH item: {e}")))?;
@@ -205,15 +201,14 @@ pub async fn mark_uid_seen(
             .await
             .map_err(|e| EmailError::Imap(format!("SELECT INBOX: {e}")))?;
         {
-            let stream =
-                session
-                    .uid_store(uid.to_string(), "+FLAGS (\\Seen)")
-                    .await
-                    .map_err(|e| EmailError::Imap(format!("UID STORE: {e}")))?;
+            let stream = session
+                .uid_store(uid.to_string(), "+FLAGS (\\Seen)")
+                .await
+                .map_err(|e| EmailError::Imap(format!("UID STORE: {e}")))?;
             // Drain the response stream.  uid_store's stream is not
             // Unpin so we box-pin it.
             let mut pinned = Box::pin(stream);
-            while let Some(_) = pinned.next().await {}
+            while pinned.next().await.is_some() {}
         }
         let _ = session.logout().await;
         Ok::<(), EmailError>(())
@@ -255,17 +250,16 @@ pub async fn move_uid_to_folder(
             .await
             .map_err(|e| EmailError::Imap(format!("UID COPY: {e}")))?;
         {
-            let stream =
-                session
-                    .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
-                    .await
-                    .map_err(|e| EmailError::Imap(format!("UID STORE +Deleted: {e}")))?;
+            let stream = session
+                .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+                .await
+                .map_err(|e| EmailError::Imap(format!("UID STORE +Deleted: {e}")))?;
             let mut pinned = Box::pin(stream);
-            while let Some(_) = pinned.next().await {}
+            while pinned.next().await.is_some() {}
         }
         if let Ok(s) = session.expunge().await {
             let mut pinned = Box::pin(s);
-            while let Some(_) = pinned.next().await {}
+            while pinned.next().await.is_some() {}
         }
         let _ = session.logout().await;
         Ok::<(), EmailError>(())

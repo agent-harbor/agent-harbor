@@ -45,19 +45,13 @@ async fn integration_vm_starting_point_zfs_backend() {
     let provider = vm_provider_with(SnapshotProviderKind::Zfs);
 
     // Clean starting point materialised inside the VM.
-    let sp = provider
-        .create_clean_clone("https://example/repo.git", "abc123")
-        .await
-        .unwrap();
+    let sp = provider.create_clean_clone("https://example/repo.git", "abc123").await.unwrap();
     assert!(matches!(sp.kind, StartingPointKind::CleanClone));
     let snap_id = snapshot_id_of(&sp);
     assert!(snap_id.starts_with("stub-snap-"));
 
     // Branch a per-task overlay from the clean snapshot.
-    let workspace = provider
-        .prepare_workspace(&sp, WorkingCopyMode::CowOverlay)
-        .await
-        .unwrap();
+    let workspace = provider.prepare_workspace(&sp, WorkingCopyMode::CowOverlay).await.unwrap();
     assert_eq!(workspace.provider, SnapshotProviderKind::Zfs);
     // Rollback equivalent: dropping the workspace (no leak).
     drop(workspace);
@@ -90,10 +84,7 @@ async fn integration_vm_starting_point_agentfs_backend() {
     let snap_id = snapshot_id_of(&sp);
     assert!(snap_id.starts_with("stub-snap-"));
 
-    let workspace = provider
-        .prepare_workspace(&sp, WorkingCopyMode::CowOverlay)
-        .await
-        .unwrap();
+    let workspace = provider.prepare_workspace(&sp, WorkingCopyMode::CowOverlay).await.unwrap();
     assert_eq!(workspace.provider, SnapshotProviderKind::AgentFs);
 }
 
@@ -112,14 +103,8 @@ async fn integration_vm_starting_point_incremental_build_across_commits() {
         timeout: Some(std::time::Duration::from_secs(30)),
     };
 
-    let sp_a = provider
-        .create_clean_build("repo", "commit-A", &build)
-        .await
-        .unwrap();
-    let sp_b = provider
-        .create_clean_build("repo", "commit-B", &build)
-        .await
-        .unwrap();
+    let sp_a = provider.create_clean_build("repo", "commit-A", &build).await.unwrap();
+    let sp_b = provider.create_clean_build("repo", "commit-B", &build).await.unwrap();
 
     // Two distinct starting points, two distinct snapshot IDs (the
     // provider is allowed to share storage across commits at the
@@ -155,10 +140,7 @@ async fn integration_vm_starting_point_incremental_build_across_commits() {
 async fn integration_vm_starting_point_session_moment_linkage() {
     let provider = vm_provider_with(SnapshotProviderKind::AgentFs);
 
-    let sp = provider
-        .create_clean_clone("repo", "moment-commit")
-        .await
-        .unwrap();
+    let sp = provider.create_clean_clone("repo", "moment-commit").await.unwrap();
     let snap_id = snapshot_id_of(&sp);
 
     // Construct a synthetic "session moment" pointing at the same
@@ -183,10 +165,7 @@ async fn integration_vm_starting_point_session_moment_linkage() {
     // Re-materialise: branch from the same snapshot ID, recovering a
     // workable in-VM workspace. This is the operational shape of
     // time-travel replay.
-    let ws = provider
-        .prepare_workspace(&sp, WorkingCopyMode::CowOverlay)
-        .await
-        .unwrap();
+    let ws = provider.prepare_workspace(&sp, WorkingCopyMode::CowOverlay).await.unwrap();
     assert_eq!(ws.provider, SnapshotProviderKind::AgentFs);
 }
 

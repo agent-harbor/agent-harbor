@@ -20,9 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ah_bot_manager::adapters::whatsapp::signature::{
-    WHATSAPP_SIGNATURE_HEADER, compute_signature,
-};
+use ah_bot_manager::adapters::whatsapp::signature::{WHATSAPP_SIGNATURE_HEADER, compute_signature};
 use ah_bot_manager::{
     ChannelStore, ChatOrgInstallStore, CreateChannelParams, CreateOrgInstallParams,
     MockWhatsAppApiClient, WHATSAPP_CHANNEL_TYPE,
@@ -265,10 +263,7 @@ impl ChatMatrixAdapter for WhatsAppMatrixAdapter {
             .send()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!(
-                "whatsapp webhook returned {} — expected 200",
-                resp.status()
-            );
+            anyhow::bail!("whatsapp webhook returned {} — expected 200", resp.status());
         }
         Ok(())
     }

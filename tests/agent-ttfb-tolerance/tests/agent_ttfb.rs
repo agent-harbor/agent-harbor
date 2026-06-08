@@ -1,6 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Test driver legitimately uses eprintln! for human-readable test-runner
+// output (skip reasons, cache hit/miss, pass/fail summaries). The workspace
+// disallowed_methods lint applies to production code only; tests reporting
+// progress via stderr is the idiomatic test-binary pattern.
+#![allow(clippy::disallowed_methods)]
+
 //! Per-agent TTFB-tolerance test driver.
 //!
 //! For each entry in [`AGENT_REGISTRY`]:

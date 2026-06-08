@@ -81,9 +81,7 @@ impl MailgunVerifier {
 /// Parse a Mailgun multipart/form-data inbound payload.  Prefers the
 /// `body-mime` raw field; falls back to reconstructing a minimal RFC
 /// 5322 message from the convenience fields.
-pub fn parse_mailgun_form(
-    parts: &HashMap<String, String>,
-) -> Result<RawEmail, RelayParseError> {
+pub fn parse_mailgun_form(parts: &HashMap<String, String>) -> Result<RawEmail, RelayParseError> {
     if let Some(raw) = parts.get("body-mime") {
         return Ok(parsed_into_raw_email(0, raw.as_bytes().to_vec()));
     }
@@ -115,9 +113,8 @@ pub fn parse_mailgun_form(
     } else {
         format!("Message-ID: {message_id}\r\n")
     };
-    let raw = format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n{msg_id_header}\r\n{text}\r\n"
-    );
+    let raw =
+        format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n{msg_id_header}\r\n{text}\r\n");
     Ok(parsed_into_raw_email(0, raw.into_bytes()))
 }
 

@@ -35,7 +35,7 @@
 //! ```
 
 use crate::error::{RemoteExecError, Result};
-use crate::events::{emit, RemoteExecEvent};
+use crate::events::{RemoteExecEvent, emit};
 use crate::executor::{ExecOptions, ExecOutput, RemoteExecutor};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -444,13 +444,17 @@ impl RemoteExecutor for MockRemoteExecutor {
                 for line in output.stdout_lines() {
                     emit(
                         &event_tx,
-                        RemoteExecEvent::CommandStdout { line: line.to_string() },
+                        RemoteExecEvent::CommandStdout {
+                            line: line.to_string(),
+                        },
                     );
                 }
                 for line in output.stderr_lines() {
                     emit(
                         &event_tx,
-                        RemoteExecEvent::CommandStderr { line: line.to_string() },
+                        RemoteExecEvent::CommandStderr {
+                            line: line.to_string(),
+                        },
                     );
                 }
                 emit(

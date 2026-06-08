@@ -21,9 +21,7 @@
 //! process via SQLite shared cache, which causes
 //! `Manager(AuthFailure)` from the per-tenant DEK layer.
 
-use ah_bot_manager::adapters::whatsapp::signature::{
-    WHATSAPP_SIGNATURE_HEADER, compute_signature,
-};
+use ah_bot_manager::adapters::whatsapp::signature::{WHATSAPP_SIGNATURE_HEADER, compute_signature};
 use ah_bot_manager::{
     CHAT_USER_BIND_SCOPE, ChannelStore, ChatOrgInstallStore, CreateChannelParams,
     CreateOrgInstallParams, RealWhatsAppApiClient, StartTokenClaims,
@@ -107,13 +105,10 @@ async fn seed_whatsapp_install(
         "send_unbound_hint": false,
     });
     if let Some(tpl) = agent_reply_template {
-        metadata
-            .as_object_mut()
-            .unwrap()
-            .insert(
-                "agent_reply_template".to_string(),
-                serde_json::Value::String(tpl.to_string()),
-            );
+        metadata.as_object_mut().unwrap().insert(
+            "agent_reply_template".to_string(),
+            serde_json::Value::String(tpl.to_string()),
+        );
         metadata.as_object_mut().unwrap().insert(
             "agent_reply_template_language".to_string(),
             serde_json::Value::String("en_US".to_string()),
@@ -140,12 +135,7 @@ fn sign_for_test(body: &[u8]) -> String {
     compute_signature(APP_SECRET.as_bytes(), body)
 }
 
-fn text_message_envelope(
-    wamid: &str,
-    body: &str,
-    sender: &str,
-    ts: i64,
-) -> serde_json::Value {
+fn text_message_envelope(wamid: &str, body: &str, sender: &str, ts: i64) -> serde_json::Value {
     serde_json::json!({
         "object": "whatsapp_business_account",
         "entry": [{
@@ -240,14 +230,14 @@ async fn whatsapp_rate_limit_pause_and_resume() {
     Mock::given(method("POST"))
         .and(path(format!("/{PHONE_NUMBER_ID}/messages")))
         .respond_with(
-            ResponseTemplate::new(429)
-                .insert_header("Retry-After", "2")
-                .set_body_json(serde_json::json!({
+            ResponseTemplate::new(429).insert_header("Retry-After", "2").set_body_json(
+                serde_json::json!({
                     "error": {
                         "message": "Application request limit reached",
                         "code": 80007,
                     }
-                })),
+                }),
+            ),
         )
         .up_to_n_times(1)
         .with_priority(1)
@@ -269,10 +259,8 @@ async fn whatsapp_rate_limit_pause_and_resume() {
         database_path: fresh_db_path(),
         ..ServerConfig::default()
     };
-    let mut state = DefaultServerDependencies::new(config.clone())
-        .await
-        .expect("deps")
-        .into_state();
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
     seed_whatsapp_install(
         state.channel_store.as_ref(),
@@ -290,15 +278,11 @@ async fn whatsapp_rate_limit_pause_and_resume() {
     // Warm the session window so the dispatcher's outbound goes as
     // free-form text (no template configured).
     let now = chrono::Utc::now().timestamp();
-    state
-        .whatsapp_session_tracker
-        .record_inbound(SENDER_PHONE, now);
+    state.whatsapp_session_tracker.record_inbound(SENDER_PHONE, now);
 
     install_dispatcher(&mut state);
 
-    let server = Server::with_state(config, state.clone())
-        .await
-        .expect("server");
+    let server = Server::with_state(config, state.clone()).await.expect("server");
     let bound = server.bind().await.expect("bind");
     let addr = bound.local_addr();
     let serve = tokio::spawn(async move {
@@ -319,12 +303,7 @@ async fn whatsapp_rate_limit_pause_and_resume() {
 
     // --- First delivery: dispatcher trips the 429; install paused;
     //     delivery queued; webhook returns 200. ---
-    let envelope1 = text_message_envelope(
-        "wamid.RL_M3_001",
-        "hello agent",
-        SENDER_PHONE,
-        now,
-    );
+    let envelope1 = text_message_envelope("wamid.RL_M3_001", "hello agent", SENDER_PHONE, now);
     let body1 = serde_json::to_vec(&envelope1).expect("serialize 1");
     let sig1 = sign_for_test(&body1);
     let resp1 = http
@@ -403,12 +382,7 @@ async fn whatsapp_rate_limit_pause_and_resume() {
     // three total POSTs landing in wiremock.
     let cloud_api_ref = &cloud_api;
     let ok = wait_until(Duration::from_secs(8), || async move {
-        cloud_api_ref
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .len()
-            >= 3
+        cloud_api_ref.received_requests().await.unwrap_or_default().len() >= 3
     })
     .await;
     assert!(
@@ -422,11 +396,7 @@ async fn whatsapp_rate_limit_pause_and_resume() {
         3,
         "three POSTs total: original 429-receiving + two queued-then-drained"
     );
-    assert_eq!(
-        pause_state.queue_len(install_id),
-        0,
-        "pause queue drained"
-    );
+    assert_eq!(pause_state.queue_len(install_id), 0, "pause queue drained");
     assert!(
         pause_state.paused_until_value(install_id).is_none(),
         "pause record cleared"
@@ -463,14 +433,14 @@ async fn whatsapp_per_install_observability() {
     Mock::given(method("POST"))
         .and(path(format!("/{PHONE_NUMBER_ID}/messages")))
         .respond_with(
-            ResponseTemplate::new(429)
-                .insert_header("Retry-After", "2")
-                .set_body_json(serde_json::json!({
+            ResponseTemplate::new(429).insert_header("Retry-After", "2").set_body_json(
+                serde_json::json!({
                     "error": {
                         "message": "Application request limit reached",
                         "code": 80007,
                     }
-                })),
+                }),
+            ),
         )
         .up_to_n_times(1)
         .with_priority(2)
@@ -492,10 +462,8 @@ async fn whatsapp_per_install_observability() {
         database_path: fresh_db_path(),
         ..ServerConfig::default()
     };
-    let mut state = DefaultServerDependencies::new(config.clone())
-        .await
-        .expect("deps")
-        .into_state();
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
     seed_whatsapp_install(
         state.channel_store.as_ref(),
@@ -512,9 +480,7 @@ async fn whatsapp_per_install_observability() {
     prebind_sender(&state).await;
     install_dispatcher(&mut state);
 
-    let server = Server::with_state(config, state.clone())
-        .await
-        .expect("server");
+    let server = Server::with_state(config, state.clone()).await.expect("server");
     let bound = server.bind().await.expect("bind");
     let addr = bound.local_addr();
     let serve = tokio::spawn(async move {
@@ -530,11 +496,8 @@ async fn whatsapp_per_install_observability() {
     let install_id = installs[0].id;
 
     let http = reqwest::Client::new();
-    let metrics_url = format!(
-        "http://{addr}/api/v1/chat/whatsapp/metrics?install_id={install_id}"
-    );
-    let webhook_url =
-        format!("http://{addr}/api/v1/chat/whatsapp/webhook/{WEBHOOK_SECRET}");
+    let metrics_url = format!("http://{addr}/api/v1/chat/whatsapp/metrics?install_id={install_id}");
+    let webhook_url = format!("http://{addr}/api/v1/chat/whatsapp/webhook/{WEBHOOK_SECRET}");
 
     // --- 3 inbound + 3 corresponding outbound within session window. ---
     let now = chrono::Utc::now().timestamp();
@@ -561,9 +524,7 @@ async fn whatsapp_per_install_observability() {
     // Wait until 3 outbound POSTs land in wiremock.
     let ok = wait_until(Duration::from_secs(10), || {
         let mock = &cloud_api;
-        async move {
-            mock.received_requests().await.unwrap_or_default().len() >= 3
-        }
+        async move { mock.received_requests().await.unwrap_or_default().len() >= 3 }
     })
     .await;
     assert!(ok, "3 outbound replies recorded by wiremock");
@@ -634,9 +595,7 @@ async fn whatsapp_per_install_observability() {
             recorded.iter().any(|r| {
                 serde_json::from_slice::<serde_json::Value>(&r.body)
                     .ok()
-                    .and_then(|v| {
-                        v.get("type").and_then(|t| t.as_str()).map(|s| s == "template")
-                    })
+                    .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| s == "template"))
                     .unwrap_or(false)
             })
         }
@@ -709,5 +668,8 @@ async fn whatsapp_per_install_observability() {
 
     // Silence unused-warning for the unused but documentation-relevant
     // import.
-    let _ = (CHAT_USER_BIND_SCOPE, std::marker::PhantomData::<StartTokenClaims>);
+    let _ = (
+        CHAT_USER_BIND_SCOPE,
+        std::marker::PhantomData::<StartTokenClaims>,
+    );
 }

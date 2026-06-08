@@ -142,11 +142,8 @@ pub fn parse_dsn_text(body: &str) -> Option<BounceInfo> {
         }
         if let Some(rest) = strip_ci_prefix(trimmed, "Message-ID:") {
             if original_message_id.is_empty() {
-                original_message_id = rest
-                    .trim()
-                    .trim_start_matches('<')
-                    .trim_end_matches('>')
-                    .to_string();
+                original_message_id =
+                    rest.trim().trim_start_matches('<').trim_end_matches('>').to_string();
             }
         }
     }
@@ -182,7 +179,10 @@ fn is_bounce_sender(from: &str) -> bool {
         return false;
     }
     let local_part = lower.split('@').next().unwrap_or("");
-    matches!(local_part, "mailer-daemon" | "postmaster" | "" /* null sender */)
+    matches!(
+        local_part,
+        "mailer-daemon" | "postmaster" | "" /* null sender */
+    )
 }
 
 /// Subject heuristics: most MTAs prefix bounce subjects with
@@ -300,11 +300,7 @@ mod tests {
 
     #[test]
     fn regular_inbound_returns_none() {
-        let parsed = parsed_with(
-            "alice@example.com",
-            "Hello agent",
-            "please help me",
-        );
+        let parsed = parsed_with("alice@example.com", "Hello agent", "please help me");
         assert!(parse_bounce(&parsed).is_none());
     }
 }

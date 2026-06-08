@@ -86,8 +86,16 @@ fn verify_documentation_warns_against_host_test_invocation() {
     // 2. AGENTS.md — the agent guidance file. Must be unmissable for
     //    implementation agents.
     let agents = read(&root.join("AGENTS.md"));
-    assert_contains(&agents, "just test-in-vm", "AGENTS.md must mention `just test-in-vm`");
-    assert_contains(&agents, "just test-all", "AGENTS.md must name the dangerous recipe");
+    assert_contains(
+        &agents,
+        "just test-in-vm",
+        "AGENTS.md must mention `just test-in-vm`",
+    );
+    assert_contains(
+        &agents,
+        "just test-all",
+        "AGENTS.md must name the dangerous recipe",
+    );
     assert!(
         agents.contains("NEVER") || agents.contains("never"),
         "AGENTS.md must include an explicit NEVER/never directive against \

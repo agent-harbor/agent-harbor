@@ -11,13 +11,10 @@
 //! carrying every workspace the user can reach, and selecting one
 //! creates a `chat_room_bindings` row.
 
-#[allow(dead_code)]
 mod chat_matrix;
 
-#[allow(dead_code)]
 mod irc_fixtures;
 
-#[allow(dead_code)]
 mod matrix_fixtures;
 
 use crate::chat_matrix::adapters::irc::IrcMatrixAdapter;

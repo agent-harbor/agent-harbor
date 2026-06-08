@@ -152,11 +152,11 @@ mailparse = "0.14"
 slog = "2.7"
 
 [dev-dependencies]
-tempfile = { workspace = true }
-tokio = { workspace = true }
-wiremock = "0.6"
 # Email-Channel M1: RSA key parsing for the DKIM signed-fixture
 # generation in `adapters/email/tests.rs`.  cfdkim already pulls
 # `rsa` 0.9 transitively so this dev-dep matches without adding a
 # fresh crate to the workspace.
 rsa = { version = "0.9", features = ["pem"] }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+wiremock = "0.6"

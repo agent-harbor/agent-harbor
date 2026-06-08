@@ -3055,8 +3055,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         // raw bytes that should not be reformatted or filtered by a
         // subscriber.
         use std::io::Write;
-        let captured =
-            failure_capture.lock().ok().map(|guard| guard.clone()).unwrap_or_default();
+        let captured = failure_capture.lock().ok().map(|guard| guard.clone()).unwrap_or_default();
         let stderr = std::io::stderr();
         let mut handle = stderr.lock();
         if !captured.is_empty() {
@@ -3082,10 +3081,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             }
             let _ = writeln!(handle, "--- end captured output ---");
         } else {
-            let _ = writeln!(
-                handle,
-                "--- failed agent produced no captured output ---"
-            );
+            let _ = writeln!(handle, "--- failed agent produced no captured output ---");
         }
         drop(handle);
         anyhow::bail!(

@@ -50,7 +50,6 @@ fn init_logging() {
         .try_init();
 }
 
-
 /// Get the path to the test scenarios directory
 fn scenarios_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

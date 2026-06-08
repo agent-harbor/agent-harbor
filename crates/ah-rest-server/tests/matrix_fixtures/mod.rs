@@ -93,12 +93,10 @@ impl DendriteFixture {
                    https://github.com/element-hq/dendrite/releases"
             )
         });
-        let generate_keys_bin = which::which("generate-keys").unwrap_or_else(|err| {
-            panic!("generate-keys binary not found on PATH: {err}")
-        });
-        let generate_config_bin = which::which("generate-config").unwrap_or_else(|err| {
-            panic!("generate-config binary not found on PATH: {err}")
-        });
+        let generate_keys_bin = which::which("generate-keys")
+            .unwrap_or_else(|err| panic!("generate-keys binary not found on PATH: {err}"));
+        let generate_config_bin = which::which("generate-config")
+            .unwrap_or_else(|err| panic!("generate-config binary not found on PATH: {err}"));
 
         let tempdir = TempDir::new().expect("tempdir");
         let dir_path = tempdir.path();
@@ -237,10 +235,7 @@ impl DendriteFixture {
     ) -> anyhow::Result<(String, String)> {
         let resp = self
             .http
-            .post(format!(
-                "{}/_matrix/client/v3/register",
-                self.base_url()
-            ))
+            .post(format!("{}/_matrix/client/v3/register", self.base_url()))
             .json(&serde_json::json!({
                 "username": localpart,
                 "password": password,
@@ -270,10 +265,7 @@ impl DendriteFixture {
     pub async fn create_room(&self, creator_token: &str) -> anyhow::Result<String> {
         let resp = self
             .http
-            .post(format!(
-                "{}/_matrix/client/v3/createRoom",
-                self.base_url()
-            ))
+            .post(format!("{}/_matrix/client/v3/createRoom", self.base_url()))
             .bearer_auth(creator_token)
             .json(&serde_json::json!({ "preset": "private_chat" }))
             .send()
@@ -372,10 +364,7 @@ impl DendriteFixture {
     ) -> anyhow::Result<serde_json::Value> {
         let mut req = self
             .http
-            .get(format!(
-                "{}/_matrix/client/v3/sync",
-                self.base_url()
-            ))
+            .get(format!("{}/_matrix/client/v3/sync", self.base_url()))
             .bearer_auth(access_token)
             .query(&[("timeout", timeout_ms.to_string())]);
         if let Some(s) = since {

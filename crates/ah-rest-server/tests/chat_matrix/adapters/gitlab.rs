@@ -16,9 +16,9 @@ use ah_bot_manager::adapters::gitlab::signature::{
     GITLAB_DELIVERY_HEADER, GITLAB_SIGNATURE_HEADER, compute_signature,
 };
 use ah_bot_manager::{
-    BoundedThread, ChannelStore, ChatInboundMessage, ChatOrgInstallStore,
-    ChatProjectBindingStore, CreateChannelParams, CreateOrgInstallParams,
-    CreateProjectBindingParams, GitLabApiClient, GitLabIssuableKind, MockGitLabApiClient,
+    BoundedThread, ChannelStore, ChatInboundMessage, ChatOrgInstallStore, ChatProjectBindingStore,
+    CreateChannelParams, CreateOrgInstallParams, CreateProjectBindingParams, GitLabApiClient,
+    GitLabIssuableKind, MockGitLabApiClient,
 };
 use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
 use ah_rest_server::gitlab_inbound::{
@@ -233,11 +233,7 @@ impl ChatMatrixAdapter for GitLabMatrixAdapter {
             .platform_chat_or_project_id
             .parse()
             .map_err(|_| anyhow::anyhow!("gitlab project_id parse"))?;
-        let issue_iid: u32 = ctx
-            .extras
-            .get("issue_iid")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(7);
+        let issue_iid: u32 = ctx.extras.get("issue_iid").and_then(|v| v.parse().ok()).unwrap_or(7);
         let env = note_hook_envelope(project_id, issue_iid, body);
         post_webhook(addr, &ctx.webhook_secret, &self.next_delivery_id(), &env).await
     }
@@ -248,15 +244,8 @@ impl ChatMatrixAdapter for GitLabMatrixAdapter {
             .clone()
             .downcast::<MockGitLabApiClient>()
             .expect("gitlab mock downcast");
-        let project_id: u64 = ctx
-            .platform_chat_or_project_id
-            .parse()
-            .expect("project_id parse");
-        let issue_iid: u32 = ctx
-            .extras
-            .get("issue_iid")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(7);
+        let project_id: u64 = ctx.platform_chat_or_project_id.parse().expect("project_id parse");
+        let issue_iid: u32 = ctx.extras.get("issue_iid").and_then(|v| v.parse().ok()).unwrap_or(7);
         let comments: Vec<ChatInboundMessage> = (0..count)
             .map(|i| ChatInboundMessage {
                 channel_type: "gitlab".to_string(),
@@ -279,10 +268,7 @@ impl ChatMatrixAdapter for GitLabMatrixAdapter {
         mock.set_thread(project_id, issue_iid, GitLabIssuableKind::Issue, thread);
     }
 
-    async fn fetch_thread_comment_count(
-        &self,
-        ctx: &ChatMatrixContext,
-    ) -> anyhow::Result<usize> {
+    async fn fetch_thread_comment_count(&self, ctx: &ChatMatrixContext) -> anyhow::Result<usize> {
         let mock = ctx
             .mock_client
             .clone()
@@ -292,11 +278,7 @@ impl ChatMatrixAdapter for GitLabMatrixAdapter {
             .platform_chat_or_project_id
             .parse()
             .map_err(|_| anyhow::anyhow!("project_id parse"))?;
-        let issue_iid: u32 = ctx
-            .extras
-            .get("issue_iid")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(7);
+        let issue_iid: u32 = ctx.extras.get("issue_iid").and_then(|v| v.parse().ok()).unwrap_or(7);
         let install = synthetic_install("matrix-tenant", "https://gitlab.example.com");
         let org = install_to_org(&install);
         let thread = mock
@@ -338,7 +320,10 @@ impl ChatMatrixAdapter for GitLabMatrixAdapter {
     }
 }
 
-fn synthetic_install(platform_org_id: &str, platform_base_url: &str) -> ah_bot_manager::ChatOrgInstall {
+fn synthetic_install(
+    platform_org_id: &str,
+    platform_base_url: &str,
+) -> ah_bot_manager::ChatOrgInstall {
     ah_bot_manager::ChatOrgInstall {
         id: 1,
         channel_id: "channel-matrix".to_string(),

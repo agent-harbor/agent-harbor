@@ -153,7 +153,9 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         whatsapp_api_per_row: None,
         whatsapp_session_tracker: std::sync::Arc::new(ah_bot_manager::SessionWindowTracker::new()),
         whatsapp_rate_limit: std::sync::Arc::new(ah_bot_manager::WhatsAppRateLimitState::new()),
-        whatsapp_metrics: std::sync::Arc::new(ah_rest_server::whatsapp_inbound::WhatsAppMetricsRegistry::new()),
+        whatsapp_metrics: std::sync::Arc::new(
+            ah_rest_server::whatsapp_inbound::WhatsAppMetricsRegistry::new(),
+        ),
         irc_dispatcher: None,
         irc_supervisor: None,
         irc_api_client: None,
@@ -164,6 +166,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         matrix_dispatcher: None,
         matrix_api_per_row: None,
         matrix_sync_worker: None,
+        notification_routes: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

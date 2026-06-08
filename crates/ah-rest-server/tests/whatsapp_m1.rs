@@ -18,9 +18,7 @@
 //! - `whatsapp_m1_idempotency_wamid_dedup` — POST the same `wamid`
 //!   twice; only one dispatch + only one Cloud API call.
 
-use ah_bot_manager::adapters::whatsapp::signature::{
-    WHATSAPP_SIGNATURE_HEADER, compute_signature,
-};
+use ah_bot_manager::adapters::whatsapp::signature::{WHATSAPP_SIGNATURE_HEADER, compute_signature};
 use ah_bot_manager::{
     ChannelStore, ChatOrgInstallStore, CreateChannelParams, CreateOrgInstallParams,
     RealWhatsAppApiClient,
@@ -29,9 +27,7 @@ use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
 use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
-use ah_rest_server::whatsapp_inbound::{
-    ScriptedWhatsAppDispatcher, SingleWhatsAppClientResolver,
-};
+use ah_rest_server::whatsapp_inbound::{ScriptedWhatsAppDispatcher, SingleWhatsAppClientResolver};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -172,8 +168,7 @@ async fn whatsapp_m1_inbound_to_outbound() {
     )
     .await;
 
-    let api_client =
-        Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
+    let api_client = Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
     let dispatcher = ScriptedWhatsAppDispatcher::new(REPLY_BODY);
     state.whatsapp_dispatcher = Some(dispatcher.clone());
     state.whatsapp_api_per_row = Some(Arc::new(SingleWhatsAppClientResolver {
@@ -304,7 +299,11 @@ async fn whatsapp_m1_verification_handshake() {
         .send()
         .await
         .expect("verification GET");
-    assert_eq!(resp.status().as_u16(), 200, "matching verify_token returns 200");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "matching verify_token returns 200"
+    );
     let body_text = resp.text().await.expect("body");
     assert_eq!(body_text, challenge, "body echoes the bare challenge value");
 
@@ -377,8 +376,7 @@ async fn whatsapp_m1_idempotency_wamid_dedup() {
     )
     .await;
 
-    let api_client =
-        Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
+    let api_client = Arc::new(RealWhatsAppApiClient::new().with_base_url(cloud_api.uri()));
     let dispatcher = ScriptedWhatsAppDispatcher::new(REPLY_BODY);
     state.whatsapp_dispatcher = Some(dispatcher.clone());
     state.whatsapp_api_per_row = Some(Arc::new(SingleWhatsAppClientResolver {
@@ -413,7 +411,9 @@ async fn whatsapp_m1_idempotency_wamid_dedup() {
     // Wait for the first dispatch.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        if !dispatcher.seen().is_empty() && !cloud_api.received_requests().await.unwrap_or_default().is_empty() {
+        if !dispatcher.seen().is_empty()
+            && !cloud_api.received_requests().await.unwrap_or_default().is_empty()
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;

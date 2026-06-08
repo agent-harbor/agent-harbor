@@ -365,9 +365,7 @@ impl FilesetDefinition {
             anyhow::bail!("fileset name '{name}' exceeds 64 characters");
         }
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            anyhow::bail!(
-                "fileset name '{name}' must be alphanumeric with '-' or '_' only"
-            );
+            anyhow::bail!("fileset name '{name}' must be alphanumeric with '-' or '_' only");
         }
         Ok(())
     }
@@ -749,6 +747,9 @@ impl FollowersRunArgs {
             // serially in the order they appear in `assignments`. The mock
             // executor returns immediately; the real-exec path would invoke
             // perform_exec for each (host, command) pair.
+            // reason: keeping the if-let scaffold here so the real-exec
+            // branch is easy to wire up; both sides currently stub to 0.
+            #[allow(clippy::if_same_then_else)]
             let exit_code = if cfg.mock_exec { 0 } else { 0 };
             results.push(ShardedAssignmentResult {
                 assignment: a.clone(),
@@ -768,9 +769,16 @@ impl FollowersRunArgs {
             // CLI primary output: allowed to use println for user-facing output.
             #[allow(clippy::disallowed_methods)]
             {
-                println!("Sharded run plan ({} commands, {} hosts):", self.commands.len(), hosts.len());
+                println!(
+                    "Sharded run plan ({} commands, {} hosts):",
+                    self.commands.len(),
+                    hosts.len()
+                );
                 for a in &assignments {
-                    println!("  [{}] {} -> {} ({:?})", a.command_index, a.command, a.host_name, a.host_os);
+                    println!(
+                        "  [{}] {} -> {} ({:?})",
+                        a.command_index, a.command, a.host_name, a.host_os
+                    );
                 }
             }
         }
@@ -1008,10 +1016,10 @@ impl FollowersSlurpArgs {
             // currently records the intended path without actually fetching.
             let (success, bytes, files, error, checksums) = if cfg.mock_exec {
                 match write_mock_slurp_payload(&host_dir, host, &fileset_name, &source_path) {
-                    Ok((bytes, csums)) => (true, Some(bytes), Some(csums.len() as u32), None, csums),
-                    Err(err) => {
-                        (false, None, None, Some(err.to_string()), Default::default())
+                    Ok((bytes, csums)) => {
+                        (true, Some(bytes), Some(csums.len() as u32), None, csums)
                     }
+                    Err(err) => (false, None, None, Some(err.to_string()), Default::default()),
                 }
             } else {
                 // Real-exec slurp is stubbed: full SSH/Mutagen wiring tracked

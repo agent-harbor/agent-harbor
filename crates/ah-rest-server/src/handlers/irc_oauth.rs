@@ -86,16 +86,24 @@ pub async fn install(
         return Err(ServerError::BadRequest("tenant_id is required".to_string()));
     }
     if req.server_host.trim().is_empty() {
-        return Err(ServerError::BadRequest("server_host is required".to_string()));
+        return Err(ServerError::BadRequest(
+            "server_host is required".to_string(),
+        ));
     }
     if req.server_port == 0 {
-        return Err(ServerError::BadRequest("server_port is required".to_string()));
+        return Err(ServerError::BadRequest(
+            "server_port is required".to_string(),
+        ));
     }
     if req.sasl_username.trim().is_empty() {
-        return Err(ServerError::BadRequest("sasl_username is required".to_string()));
+        return Err(ServerError::BadRequest(
+            "sasl_username is required".to_string(),
+        ));
     }
     if req.sasl_password.is_empty() {
-        return Err(ServerError::BadRequest("sasl_password is required".to_string()));
+        return Err(ServerError::BadRequest(
+            "sasl_password is required".to_string(),
+        ));
     }
     if req.bot_nick.trim().is_empty() {
         return Err(ServerError::BadRequest("bot_nick is required".to_string()));
@@ -108,14 +116,23 @@ pub async fn install(
     //    immediately disconnect — this is just a credential probe.
     let client = RealIrcApiClient::new();
     let mut extra = HashMap::new();
-    extra.insert("server_host".to_string(), JsonValue::String(req.server_host.clone()));
+    extra.insert(
+        "server_host".to_string(),
+        JsonValue::String(req.server_host.clone()),
+    );
     extra.insert(
         "server_port".to_string(),
         JsonValue::Number(serde_json::Number::from(req.server_port)),
     );
     extra.insert("use_tls".to_string(), JsonValue::Bool(req.use_tls));
-    extra.insert("bot_nick".to_string(), JsonValue::String(req.bot_nick.clone()));
-    extra.insert("bot_realname".to_string(), JsonValue::String(bot_realname.clone()));
+    extra.insert(
+        "bot_nick".to_string(),
+        JsonValue::String(req.bot_nick.clone()),
+    );
+    extra.insert(
+        "bot_realname".to_string(),
+        JsonValue::String(bot_realname.clone()),
+    );
     extra.insert(
         "sasl_username".to_string(),
         JsonValue::String(req.sasl_username.clone()),

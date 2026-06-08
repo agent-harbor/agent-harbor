@@ -57,8 +57,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo,
-    VmOrchestrator, VmState,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
+    VmState,
 };
 
 // ---------------------------------------------------------------------------
@@ -162,7 +162,10 @@ impl UtmOrchestrator {
     }
 
     fn user(&self) -> String {
-        self.ssh_user.lock().map(|s| s.clone()).unwrap_or_else(|_| DEFAULT_ADMIN_USER.to_string())
+        self.ssh_user
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| DEFAULT_ADMIN_USER.to_string())
     }
 
     fn password(&self) -> String {
@@ -310,7 +313,8 @@ impl UtmOrchestrator {
                     Duration::from_secs(20),
                 );
                 if let Ok(out) = res {
-                    if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ready")
+                    if out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).contains("ready")
                     {
                         return true;
                     }
@@ -371,11 +375,7 @@ impl VmOrchestrator for UtmOrchestrator {
     fn list_images(&self) -> Result<Vec<String>, VmError> {
         // UTM has no OCI image concept; the "images" are the registered
         // bundles whose names start with "ah-windows-arm" or similar.
-        Ok(self
-            .list_utm_vms()
-            .into_iter()
-            .map(|e| e.name)
-            .collect())
+        Ok(self.list_utm_vms().into_iter().map(|e| e.name).collect())
     }
 
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
@@ -435,16 +435,14 @@ impl VmOrchestrator for UtmOrchestrator {
             "paused" => VmState::Paused,
             _ => VmState::Error,
         };
-        let ssh_endpoint = self
-            .ephemeral_ips
-            .lock()
-            .ok()
-            .and_then(|ips| ips.get(vm).cloned())
-            .map(|host| SshEndpoint {
-                host,
-                port: self.ssh_port,
-                user: self.user(),
-                identity_file: None,
+        let ssh_endpoint =
+            self.ephemeral_ips.lock().ok().and_then(|ips| ips.get(vm).cloned()).map(|host| {
+                SshEndpoint {
+                    host,
+                    port: self.ssh_port,
+                    user: self.user(),
+                    identity_file: None,
+                }
             });
         Ok(VmInfo {
             id: entry.uuid,
@@ -569,7 +567,14 @@ impl VmOrchestrator for UtmOrchestrator {
                 std::fs::create_dir_all(parent).map_err(VmError::Io)?;
             }
         }
-        scp_copy(self, &host, guest_path, &host_path.to_string_lossy(), false, true)
+        scp_copy(
+            self,
+            &host,
+            guest_path,
+            &host_path.to_string_lossy(),
+            false,
+            true,
+        )
     }
 
     fn ssh_endpoint(&self, vm: &VmId) -> Result<SshEndpoint, VmError> {
@@ -626,10 +631,7 @@ impl VmOrchestrator for UtmOrchestrator {
         let ephemeral = format!(
             "{}-{}-{}",
             self.ephemeral_prefix,
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
             std::process::id()
         );
         for entry in self.list_utm_vms() {
@@ -715,11 +717,7 @@ impl VmOrchestrator for UtmOrchestrator {
         Ok(self
             .list_utm_vms()
             .into_iter()
-            .filter_map(|e| {
-                e.name
-                    .strip_prefix(&prefix)
-                    .map(|s| s.to_string())
-            })
+            .filter_map(|e| e.name.strip_prefix(&prefix).map(|s| s.to_string()))
             .collect())
     }
 }
@@ -742,18 +740,12 @@ fn resolve_utmctl_path() -> Result<String, VmError> {
     Ok("utmctl".to_string())
 }
 
-fn run_with_timeout(
-    cmd: &mut Command,
-    timeout: Duration,
-) -> Result<std::process::Output, VmError> {
+fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, VmError> {
     if timeout.is_zero() {
         return cmd.output().map_err(VmError::Io);
     }
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(VmError::Io)?;
+    let mut child =
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(VmError::Io)?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait().map_err(VmError::Io)? {
@@ -771,15 +763,9 @@ fn run_with_timeout(
 }
 
 fn write_password_file(password: &str) -> Result<PathBuf, VmError> {
-    let now_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "ah-vm-utm-pwd-{}-{}",
-        std::process::id(),
-        now_ns
-    ));
+    let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let path =
+        std::env::temp_dir().join(format!("ah-vm-utm-pwd-{}-{}", std::process::id(), now_ns));
     let mut file = std::fs::File::create(&path).map_err(VmError::Io)?;
     file.write_all(password.as_bytes()).map_err(VmError::Io)?;
     drop(file);

@@ -280,9 +280,8 @@ impl WinFspHost {
         if let Some(parent) = lock_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let mut spawn_lock = fslock::LockFile::open(&lock_path).with_context(|| {
-            format!("opening WinFsp spawn lock {}", lock_path.display())
-        })?;
+        let mut spawn_lock = fslock::LockFile::open(&lock_path)
+            .with_context(|| format!("opening WinFsp spawn lock {}", lock_path.display()))?;
         spawn_lock.lock().context("acquiring WinFsp spawn lock")?;
         if control_path.exists() {
             return Ok(());
@@ -812,9 +811,7 @@ fn spawn_host_isolated(
                 }
             } else {
                 let err = std::io::Error::last_os_error();
-                tracing::warn!(
-                    "CreateJobObjectW failed; child may orphan on abnormal exit: {err}"
-                );
+                tracing::warn!("CreateJobObjectW failed; child may orphan on abnormal exit: {err}");
             }
         }
 

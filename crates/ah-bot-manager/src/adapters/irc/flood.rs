@@ -168,7 +168,10 @@ mod tests {
         assert_eq!(b.consume(1.0), Duration::ZERO);
         // Third consume must request a wait.
         let wait = b.consume(1.0);
-        assert!(wait > Duration::from_millis(800), "wait too small: {wait:?}");
+        assert!(
+            wait > Duration::from_millis(800),
+            "wait too small: {wait:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

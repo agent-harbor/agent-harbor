@@ -25,11 +25,8 @@
 //! adapter's in-memory thread store directly — the contract being
 //! tested is that ten seeded messages come back as a count of ten.
 
-#[allow(dead_code)]
 mod chat_matrix;
-#[allow(dead_code)]
 mod irc_fixtures;
-#[allow(dead_code)]
 mod matrix_fixtures;
 
 use crate::chat_matrix::adapters::email::EmailMatrixAdapter;

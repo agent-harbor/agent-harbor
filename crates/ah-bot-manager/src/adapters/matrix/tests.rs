@@ -89,8 +89,7 @@ fn matrix_event_parse_message() {
     assert_eq!(evt.body, "@ahbot:test.local hello there");
     assert_eq!(evt.msgtype, "m.text");
     assert_eq!(
-        evt.formatted_body,
-        "<b>@ahbot:test.local</b> hello there",
+        evt.formatted_body, "<b>@ahbot:test.local</b> hello there",
         "formatted_body must be carried through when present"
     );
     assert_eq!(
@@ -148,10 +147,7 @@ fn matrix_mention_detection() {
 
     // Structured field wins over body-scan when both fire.
     assert_eq!(
-        detect_mention(
-            &evt("@ahbot:test.local hi", &["@ahbot:test.local"]),
-            bot,
-        ),
+        detect_mention(&evt("@ahbot:test.local hi", &["@ahbot:test.local"]), bot,),
         Some(MentionScan::StructuredField),
         "structured field is the canonical form and wins"
     );

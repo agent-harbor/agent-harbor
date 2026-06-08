@@ -1,6 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// reason: this is an embedded test fixture; eprintln! is used to surface
+// session-handling errors to the test harness's stderr when a session
+// dies unexpectedly. Structured logging is not appropriate in a test
+// fixture.
+#![allow(clippy::disallowed_methods)]
+
 //! Embedded fake-IMAP TCP listener for the Email-Channel M2 + M3 tests.
 //!
 //! ## M2 surface (LOGIN validation)
@@ -188,13 +194,8 @@ impl FakeImapServer {
     /// Start the listener with an externally-owned [`FakeImapState`].
     /// The state is `Clone`d into each connection task so concurrent
     /// reads/writes share the same mutex.
-    pub async fn start_with_state(
-        username: &str,
-        password: &str,
-        state: FakeImapState,
-    ) -> Self {
-        let listener =
-            TcpListener::bind("127.0.0.1:0").await.expect("bind fake IMAP listener");
+    pub async fn start_with_state(username: &str, password: &str, state: FakeImapState) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake IMAP listener");
         let local = listener.local_addr().expect("local_addr");
         let port = local.port();
         let addr = format!("127.0.0.1:{port}");
@@ -270,9 +271,7 @@ async fn serve_session(
         let command = command_raw.to_ascii_uppercase();
         match command.as_str() {
             "CAPABILITY" => {
-                write_half
-                    .write_all(b"* CAPABILITY IMAP4rev1 IDLE LOGIN\r\n")
-                    .await?;
+                write_half.write_all(b"* CAPABILITY IMAP4rev1 IDLE LOGIN\r\n").await?;
                 let reply = format!("{tag} OK CAPABILITY completed\r\n");
                 write_half.write_all(reply.as_bytes()).await?;
             }
@@ -330,11 +329,7 @@ async fn serve_session(
                 if upper.starts_with("SEARCH") {
                     // `SEARCH UNSEEN`.  Reply with the unseen UID list.
                     let uids = state.list_unseen();
-                    let uid_list = uids
-                        .iter()
-                        .map(|u| u.to_string())
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let uid_list = uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(" ");
                     let untagged = format!("* SEARCH {uid_list}\r\n");
                     write_half.write_all(untagged.as_bytes()).await?;
                     let reply = format!("{tag} OK UID SEARCH completed\r\n");
@@ -346,10 +341,7 @@ async fn serve_session(
                     let uid_str = args.next().unwrap_or("");
                     let uid: u32 = uid_str.parse().unwrap_or(0);
                     if let Some(raw) = state.raw_by_uid(uid) {
-                        let header = format!(
-                            "* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n",
-                            raw.len()
-                        );
+                        let header = format!("* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len());
                         write_half.write_all(header.as_bytes()).await?;
                         write_half.write_all(&raw).await?;
                         // Close the FETCH response and emit OK.

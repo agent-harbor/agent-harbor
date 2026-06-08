@@ -97,9 +97,7 @@ pub fn round_robin_schedule(
 ///
 /// The keys are sorted (`BTreeMap`) so callers iterating over the
 /// queues get a deterministic order for logging and result archival.
-pub fn group_by_host(
-    schedule: &[ShardAssignment],
-) -> BTreeMap<String, Vec<ShardAssignment>> {
+pub fn group_by_host(schedule: &[ShardAssignment]) -> BTreeMap<String, Vec<ShardAssignment>> {
     let mut out: BTreeMap<String, Vec<ShardAssignment>> = BTreeMap::new();
     for assignment in schedule {
         out.entry(assignment.host_name.clone()).or_default().push(assignment.clone());
@@ -166,8 +164,7 @@ mod tests {
         let h1 = host("a");
         let h2 = host("b");
         let hosts = vec![&h1, &h2];
-        let cmds: Vec<String> =
-            vec!["c0".into(), "c1".into(), "c2".into(), "c3".into()];
+        let cmds: Vec<String> = vec!["c0".into(), "c1".into(), "c2".into(), "c3".into()];
 
         let schedule = round_robin_schedule(&cmds, &hosts).unwrap();
         let grouped = group_by_host(&schedule);

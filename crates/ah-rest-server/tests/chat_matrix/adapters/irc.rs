@@ -92,10 +92,11 @@ impl RawIrcSession {
 
     async fn read_line(&mut self) -> Option<String> {
         let mut buf = String::new();
-        match tokio::time::timeout(Duration::from_millis(500), self.reader.read_line(&mut buf)).await
+        match tokio::time::timeout(Duration::from_millis(500), self.reader.read_line(&mut buf))
+            .await
         {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => None,
-            Ok(Ok(_)) => Some(buf.trim_end_matches(|c| c == '\r' || c == '\n').to_string()),
+            Ok(Ok(_)) => Some(buf.trim_end_matches(['\r', '\n']).to_string()),
         }
     }
 
@@ -106,7 +107,9 @@ impl RawIrcSession {
         if let Some((user, pass)) = sasl_creds {
             self.write_line("CAP REQ :sasl").await;
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.contains(" CAP ") && line.contains(" ACK ") && line.contains("sasl") {
                     break;
                 }
@@ -117,7 +120,9 @@ impl RawIrcSession {
             }
             self.write_line("AUTHENTICATE PLAIN").await;
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.starts_with("AUTHENTICATE +") || line.contains(" AUTHENTICATE +") {
                     break;
                 }
@@ -126,7 +131,9 @@ impl RawIrcSession {
             let payload = ah_bot_manager::build_sasl_plain_payload(user, pass);
             self.write_line(&format!("AUTHENTICATE {payload}")).await;
             loop {
-                let Some(line) = self.read_line().await else { continue };
+                let Some(line) = self.read_line().await else {
+                    continue;
+                };
                 if line.contains(" 903 ") {
                     break;
                 }
@@ -144,7 +151,9 @@ impl RawIrcSession {
             self.write_line("CAP END").await;
         }
         loop {
-            let Some(line) = self.read_line().await else { continue };
+            let Some(line) = self.read_line().await else {
+                continue;
+            };
             if line.contains(" 001 ") {
                 break;
             }
@@ -161,7 +170,9 @@ impl RawIrcSession {
     /// the accumulated picker traffic.
     async fn drain_until(&mut self, deadline: std::time::Instant) {
         while std::time::Instant::now() < deadline {
-            let Some(line) = self.read_line().await else { continue };
+            let Some(line) = self.read_line().await else {
+                continue;
+            };
             respond_ping_if_any(&line, &mut self.writer).await;
             self.buffered.push(line);
         }
@@ -335,12 +346,8 @@ impl ChatMatrixAdapter for IrcMatrixAdapter {
 
         // Start ergo + register both accounts.
         let ergo = ErgoFixture::start().await;
-        ergo.register_account(&bot_nick, BOT_PASSWORD)
-            .await
-            .expect("register bot");
-        ergo.register_account(&alice_nick, &alice_pass)
-            .await
-            .expect("register alice");
+        ergo.register_account(&bot_nick, BOT_PASSWORD).await.expect("register bot");
+        ergo.register_account(&alice_nick, &alice_pass).await.expect("register alice");
 
         let host = "127.0.0.1";
         let port = ergo.tcp_port();
@@ -382,9 +389,7 @@ impl ChatMatrixAdapter for IrcMatrixAdapter {
                 display_name,
             })
             .collect();
-        let workspace_list: Arc<dyn WorkspaceListLookup> = Arc::new(FixedWorkspaceList {
-            choices,
-        });
+        let workspace_list: Arc<dyn WorkspaceListLookup> = Arc::new(FixedWorkspaceList { choices });
 
         let inner_scripted = ScriptedIrcDispatcher::new("inner-bound-reply");
         let dispatcher = ProductionIrcDispatcher::new(
@@ -473,13 +478,16 @@ impl ChatMatrixAdapter for IrcMatrixAdapter {
             let deadline = std::time::Instant::now() + Duration::from_secs(8);
             let mut saw_bot = false;
             while std::time::Instant::now() < deadline {
-                let Some(line) = alice.read_line().await else { continue };
+                let Some(line) = alice.read_line().await else {
+                    continue;
+                };
                 respond_ping_if_any(&line, &mut alice.writer).await;
-                if line.contains(" 353 ") && line.contains(&shared.channel_name) {
-                    if line.contains(&bot_nick) {
-                        saw_bot = true;
-                        break;
-                    }
+                if line.contains(" 353 ")
+                    && line.contains(&shared.channel_name)
+                    && line.contains(&bot_nick)
+                {
+                    saw_bot = true;
+                    break;
                 }
             }
             if !saw_bot {
@@ -496,9 +504,7 @@ impl ChatMatrixAdapter for IrcMatrixAdapter {
         // Send the bare /connect.  The dispatcher PMs alice with the
         // picker — the scenario harvests those PMs via
         // `read_outbound_bodies`.
-        alice
-            .privmsg(&shared.channel_name, &format!("{bot_nick}: /connect"))
-            .await;
+        alice.privmsg(&shared.channel_name, &format!("{bot_nick}: /connect")).await;
         // Give the bot up to 6s to PM the picker back.  We accumulate
         // into `alice.buffered` so `read_outbound_bodies` can scan.
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
@@ -557,10 +563,8 @@ impl ChatMatrixAdapter for IrcMatrixAdapter {
             .filter_map(|l| {
                 if let Some(idx) = l.find(&pm_target) {
                     Some(l[idx + pm_target.len()..].to_string())
-                } else if let Some(idx) = l.find(&chan_target) {
-                    Some(l[idx + chan_target.len()..].to_string())
                 } else {
-                    None
+                    l.find(&chan_target).map(|idx| l[idx + chan_target.len()..].to_string())
                 }
             })
             .collect()

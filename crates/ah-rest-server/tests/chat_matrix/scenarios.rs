@@ -1,6 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// reason: scenarios emit human-readable progress markers to stderr to
+// help operators triage the cross-network matrix when individual
+// adapters opt out. Structured logging is not appropriate here.
+#![allow(clippy::disallowed_methods)]
+
 //! Cross-network scenarios used by the chat matrix test files.  Each
 //! function is a network-agnostic round-trip the matrix tests run
 //! against every adapter that opts-in.
@@ -51,10 +56,7 @@ where
 /// A per-scenario temp file dodges the shared-cache aliasing entirely.
 pub async fn fresh_state() -> ah_rest_server::state::AppState {
     let config = fresh_config();
-    DefaultServerDependencies::new(config)
-        .await
-        .expect("deps")
-        .into_state()
+    DefaultServerDependencies::new(config).await.expect("deps").into_state()
 }
 
 /// Build a fresh ServerConfig wired to a unique temp-file SQLite DB.
@@ -136,10 +138,7 @@ pub async fn run_flow_b_scenario_for(adapter: &dyn ChatMatrixAdapter) {
     let (addr, serve) = start_server(state).await;
 
     // Step 1: bare /connect.
-    adapter
-        .push_bare_connect(addr, &ctx)
-        .await
-        .expect("push bare connect");
+    adapter.push_bare_connect(addr, &ctx).await.expect("push bare connect");
 
     // Step 2: wait for the picker output to mention BOTH workspaces.
     poll_until(
@@ -323,19 +322,14 @@ pub async fn run_thread_fetch_scenario_for(adapter: &dyn ChatMatrixAdapter) {
     );
 
     let mut state = fresh_state().await;
-    let ctx = adapter
-        .setup_install_with_binding(&mut state, "ws-matrix-fetch")
-        .await;
+    let ctx = adapter.setup_install_with_binding(&mut state, "ws-matrix-fetch").await;
     // Server doesn't need to run for this scenario — the fetch is a
     // direct mock call.  But starting it keeps the path realistic.
     let (_addr, serve) = start_server(state).await;
 
     adapter.seed_thread_with_comments(&ctx, 10);
 
-    let count = adapter
-        .fetch_thread_comment_count(&ctx)
-        .await
-        .expect("fetch_thread");
+    let count = adapter.fetch_thread_comment_count(&ctx).await.expect("fetch_thread");
     assert_eq!(
         count,
         10,

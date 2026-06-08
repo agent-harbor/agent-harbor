@@ -92,9 +92,8 @@ pub fn parse_postmark_json(value: &serde_json::Value) -> Result<RawEmail, RelayP
     } else {
         format!("Message-ID: <{message_id}>\r\n")
     };
-    let raw = format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n{msg_id_header}\r\n{text}\r\n"
-    );
+    let raw =
+        format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n{msg_id_header}\r\n{text}\r\n");
     Ok(parsed_into_raw_email(0, raw.into_bytes()))
 }
 
@@ -117,8 +116,7 @@ mod tests_unit {
     fn postmark_auth_round_trip() {
         let user = "ah-user";
         let pass = "ah-pass";
-        let encoded =
-            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
         let header = format!("Basic {encoded}");
         assert!(PostmarkAuth::verify(&header, user, pass).is_ok());
         assert!(PostmarkAuth::verify(&header, user, "wrong").is_err());

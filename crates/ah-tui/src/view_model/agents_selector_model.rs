@@ -12812,11 +12812,7 @@ fn suggested_directories_for_input(input: &str) -> Vec<String> {
     }
 
     raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    suggestions.extend(
-        raw.into_iter()
-            .take(200)
-            .map(|(_, path)| normalize_directory_path(&path)),
-    );
+    suggestions.extend(raw.into_iter().take(200).map(|(_, path)| normalize_directory_path(&path)));
     suggestions
 }
 

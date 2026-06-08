@@ -155,11 +155,7 @@ pub trait IrcConnection: Send {
     /// negotiation, in which case this method is a no-op — kept on the
     /// trait so adapters that want to issue a re-AUTH mid-session
     /// (M3) have a uniform entry point.
-    async fn authenticate_sasl(
-        &mut self,
-        username: &str,
-        password: &str,
-    ) -> Result<(), IrcError>;
+    async fn authenticate_sasl(&mut self, username: &str, password: &str) -> Result<(), IrcError>;
 
     /// Send `JOIN #channel`.  Does not block on the server's JOIN
     /// echo; callers that want to observe the JOIN should drain
@@ -213,12 +209,11 @@ impl RealIrcApiClient {
     }
 
     fn extra_u16(install: &OrgInstall, key: &str) -> Option<u16> {
-        install
-            .extra
-            .get(key)
-            .and_then(|v| v.as_u64().map(|n| n as u16).or_else(|| {
-                v.as_str().and_then(|s| s.parse::<u16>().ok())
-            }))
+        install.extra.get(key).and_then(|v| {
+            v.as_u64()
+                .map(|n| n as u16)
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u16>().ok()))
+        })
     }
 
     fn extra_bool(install: &OrgInstall, key: &str) -> bool {
@@ -241,8 +236,7 @@ impl IrcApiClient for RealIrcApiClient {
         }
         let bot_nick = Self::extra_str(install, "bot_nick")
             .ok_or_else(|| IrcError::Protocol("install missing bot_nick".into()))?;
-        let bot_realname =
-            Self::extra_str(install, "bot_realname").unwrap_or(bot_nick).to_string();
+        let bot_realname = Self::extra_str(install, "bot_realname").unwrap_or(bot_nick).to_string();
         let sasl_username = Self::extra_str(install, "sasl_username").map(str::to_string);
         let sasl_password = Self::extra_str(install, "sasl_password").map(str::to_string);
 
@@ -295,7 +289,10 @@ impl RealIrcConnection {
 
     /// Write a CRLF-terminated line, taking the writer lock for the
     /// duration of the write.
-    async fn write_line(writer: &Arc<Mutex<WriteHalf<TcpStream>>>, line: &str) -> Result<(), IrcError> {
+    async fn write_line(
+        writer: &Arc<Mutex<WriteHalf<TcpStream>>>,
+        line: &str,
+    ) -> Result<(), IrcError> {
         let mut guard = writer.lock().await;
         guard.write_all(line.as_bytes()).await.map_err(IrcError::from)?;
         if !line.ends_with("\r\n") {
@@ -343,8 +340,7 @@ impl RealIrcConnection {
             match msg.command.as_str() {
                 "PING" => {
                     // Respond to PING during handshake too.
-                    let token =
-                        msg.params.first().cloned().unwrap_or_default();
+                    let token = msg.params.first().cloned().unwrap_or_default();
                     Self::write_line(&self.writer, &format!("PONG :{token}")).await?;
                 }
                 "CAP" => {
@@ -362,11 +358,7 @@ impl RealIrcConnection {
                     // it for parsing — the trailing param carries the
                     // capabilities for THIS line.
                     let payload = msg.params.last().cloned().unwrap_or_default();
-                    let is_continuation = msg
-                        .params
-                        .get(2)
-                        .map(|s| s == "*")
-                        .unwrap_or(false)
+                    let is_continuation = msg.params.get(2).map(|s| s == "*").unwrap_or(false)
                         && msg.params.len() > 3;
                     if subcmd == "LS" {
                         let mentions_sasl =

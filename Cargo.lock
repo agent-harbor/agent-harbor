@@ -1741,6 +1741,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-notification-routing"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum 0.7.9",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ah-output-guard"
 version = "0.2.0"
 dependencies = [
@@ -2010,6 +2027,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-logging",
+ "ah-notification-routing",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",

@@ -434,11 +434,9 @@ impl ProjectSyncOverrides {
 
     /// Parse overrides from a TOML string.
     pub fn from_toml(content: &str) -> Result<Self> {
-        toml::from_str(content).map_err(|e| {
-            crate::error::MutagenSyncError::ConfigWriteFailed {
-                path: std::path::PathBuf::from("<toml>"),
-                message: format!("parse failed: {e}"),
-            }
+        toml::from_str(content).map_err(|e| crate::error::MutagenSyncError::ConfigWriteFailed {
+            path: std::path::PathBuf::from("<toml>"),
+            message: format!("parse failed: {e}"),
         })
     }
 }
@@ -683,7 +681,10 @@ mod tests {
 
     #[test]
     fn test_conflict_resolution_default_prefer_local() {
-        assert_eq!(ConflictResolution::default(), ConflictResolution::PreferLocal);
+        assert_eq!(
+            ConflictResolution::default(),
+            ConflictResolution::PreferLocal
+        );
     }
 
     #[test]
@@ -691,8 +692,8 @@ mod tests {
         let cfg = MutagenConfig::default().with_conflict_resolution(ConflictResolution::Manual);
         assert_eq!(cfg.sync_mode, "two-way-safe");
 
-        let cfg = MutagenConfig::default()
-            .with_conflict_resolution(ConflictResolution::PreferRemote);
+        let cfg =
+            MutagenConfig::default().with_conflict_resolution(ConflictResolution::PreferRemote);
         assert_eq!(cfg.sync_mode, "one-way-replica");
     }
 

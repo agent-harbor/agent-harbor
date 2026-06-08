@@ -284,10 +284,7 @@ impl ChatMatrixAdapter for LinearMatrixAdapter {
         mock.set_thread(&issue_id, thread);
     }
 
-    async fn fetch_thread_comment_count(
-        &self,
-        ctx: &ChatMatrixContext,
-    ) -> anyhow::Result<usize> {
+    async fn fetch_thread_comment_count(&self, ctx: &ChatMatrixContext) -> anyhow::Result<usize> {
         let mock = ctx
             .mock_client
             .clone()

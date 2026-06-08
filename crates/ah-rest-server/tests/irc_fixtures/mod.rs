@@ -198,14 +198,11 @@ impl ErgoFixture {
                 anyhow::bail!("timed out waiting for REGISTER response");
             }
             buf.clear();
-            let n = tokio::time::timeout(
-                Duration::from_secs(1),
-                reader.read_line(&mut buf),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(0);
+            let n = tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut buf))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(0);
             if n == 0 {
                 continue;
             }
@@ -221,9 +218,7 @@ impl ErgoFixture {
                 let _ = writer.shutdown().await;
                 return Ok(());
             }
-            if trimmed.contains("FAIL REGISTER")
-                && trimmed.contains("ACCOUNT_EXISTS")
-            {
+            if trimmed.contains("FAIL REGISTER") && trimmed.contains("ACCOUNT_EXISTS") {
                 // Already registered — treat as success.
                 let _ = write_line(&mut writer, "QUIT").await;
                 let _ = writer.shutdown().await;

@@ -22,8 +22,8 @@
 use crate::error::ServerError;
 use crate::state::AppState;
 use ah_bot_manager::{
-    CreateChannelParams, CreateOrgInstallParams, OrgInstall, RealZulipApiClient, ZULIP_CHANNEL_TYPE,
-    ZulipApiClient, ZulipError,
+    CreateChannelParams, CreateOrgInstallParams, OrgInstall, RealZulipApiClient,
+    ZULIP_CHANNEL_TYPE, ZulipApiClient, ZulipError,
 };
 use ah_local_db::{TenantContext, TenantId};
 use axum::{
@@ -103,9 +103,7 @@ pub async fn install(
         return Err(ServerError::BadRequest("base_url is required".to_string()));
     }
     if req.bot_email.trim().is_empty() {
-        return Err(ServerError::BadRequest(
-            "bot_email is required".to_string(),
-        ));
+        return Err(ServerError::BadRequest("bot_email is required".to_string()));
     }
     if req.bot_api_key.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -156,10 +154,8 @@ pub async fn install(
         .await
         .map_err(|e| ServerError::Internal(format!("encrypt bot_api_key: {e}")))?;
 
-    let webhook_secret = req
-        .webhook_secret_override
-        .clone()
-        .unwrap_or_else(ah_bot_manager::fresh_jti);
+    let webhook_secret =
+        req.webhook_secret_override.clone().unwrap_or_else(ah_bot_manager::fresh_jti);
 
     // 4. Create the tombstone channels row (every install rolls up to a
     //    channels row — the registry invariant).
@@ -189,10 +185,7 @@ pub async fn install(
     //    helper still resolves the bearer at outbound time.  The
     //    encrypted nonce + ciphertext pair lives in `install_metadata`
     //    so production callers can swap to decrypt-on-read.
-    let bot_full_name = req
-        .bot_full_name
-        .clone()
-        .unwrap_or_else(|| bot_user.full_name.clone());
+    let bot_full_name = req.bot_full_name.clone().unwrap_or_else(|| bot_user.full_name.clone());
 
     let metadata = serde_json::json!({
         "webhook_secret": webhook_secret,
@@ -266,10 +259,7 @@ fn build_probe_install(req: &InstallRequest, base_url: &str) -> OrgInstall {
     OrgInstall {
         id: "install-probe".to_string(),
         channel_type: ZULIP_CHANNEL_TYPE.to_string(),
-        bot_handle: req
-            .bot_full_name
-            .clone()
-            .unwrap_or_default(),
+        bot_handle: req.bot_full_name.clone().unwrap_or_default(),
         tenant_id: req.tenant_id.clone(),
         extra,
     }

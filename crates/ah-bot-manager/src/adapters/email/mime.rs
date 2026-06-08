@@ -96,7 +96,10 @@ impl ParsedEmail {
         if needle.is_empty() {
             return false;
         }
-        self.to.iter().chain(self.cc.iter()).any(|a| a.trim().to_ascii_lowercase() == needle)
+        self.to
+            .iter()
+            .chain(self.cc.iter())
+            .any(|a| a.trim().to_ascii_lowercase() == needle)
     }
 }
 
@@ -170,7 +173,10 @@ mod local_tests {
         assert_eq!(parsed.in_reply_to.as_deref(), Some("root-1@example.com"));
         assert_eq!(
             parsed.references,
-            vec!["root-1@example.com".to_string(), "reply-0@example.com".to_string()]
+            vec![
+                "root-1@example.com".to_string(),
+                "reply-0@example.com".to_string()
+            ]
         );
     }
 

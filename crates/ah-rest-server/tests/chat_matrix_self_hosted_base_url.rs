@@ -14,11 +14,8 @@
 //! more adapters as they land (Plane, Gitea, Zulip, Teams,
 //! YouTrack-Server, ADO-Server).
 
-#[allow(dead_code)]
 mod chat_matrix;
-#[allow(dead_code)]
 mod irc_fixtures;
-#[allow(dead_code)]
 mod matrix_fixtures;
 
 use std::time::Duration;
@@ -74,16 +71,10 @@ async fn chat_matrix_self_hosted_base_url() {
     .await;
 
     let outbox = mock.outbox();
-    let project_a: u64 = fixture
-        .adapter_a
-        .platform_chat_or_project_id
-        .parse()
-        .expect("project_id A");
-    let project_b: u64 = fixture
-        .adapter_b
-        .platform_chat_or_project_id
-        .parse()
-        .expect("project_id B");
+    let project_a: u64 =
+        fixture.adapter_a.platform_chat_or_project_id.parse().expect("project_id A");
+    let project_b: u64 =
+        fixture.adapter_b.platform_chat_or_project_id.parse().expect("project_id B");
 
     let call_a = outbox
         .iter()

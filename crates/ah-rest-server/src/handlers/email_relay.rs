@@ -26,8 +26,8 @@ use ah_bot_manager::adapters::email::relay::sendgrid::{
     SENDGRID_SIGNATURE_HEADER, SENDGRID_TIMESTAMP_HEADER,
 };
 use ah_bot_manager::{
-    ChatOrgInstall, EmailApiClient, MailgunVerifier, PostmarkAuth, RelayProvider,
-    SendgridVerifier, parse_mailgun_form, parse_postmark_json, parse_sendgrid_form,
+    ChatOrgInstall, EmailApiClient, MailgunVerifier, PostmarkAuth, RelayProvider, SendgridVerifier,
+    parse_mailgun_form, parse_postmark_json, parse_sendgrid_form,
 };
 use axum::{
     Json,
@@ -64,10 +64,7 @@ pub async fn relay_webhook(
 
     // 2. Determine the relay provider.
     let metadata = install.metadata_json();
-    let provider_raw = metadata
-        .get("relay_provider")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let provider_raw = metadata.get("relay_provider").and_then(|v| v.as_str()).unwrap_or("");
     let provider = match RelayProvider::parse(provider_raw) {
         Some(p) => p,
         None => {
@@ -148,18 +145,12 @@ pub async fn relay_webhook(
             }
         }
         RelayProvider::Postmark => {
-            let auth = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let expected_user = metadata
-                .get("postmark_basic_user")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let expected_pass = metadata
-                .get("postmark_basic_password")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let auth =
+                headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+            let expected_user =
+                metadata.get("postmark_basic_user").and_then(|v| v.as_str()).unwrap_or("");
+            let expected_pass =
+                metadata.get("postmark_basic_password").and_then(|v| v.as_str()).unwrap_or("");
             if let Err(err) = PostmarkAuth::verify(auth, expected_user, expected_pass) {
                 tracing::warn!(install_id = install.id, error = %err, "email_relay/postmark: auth failed");
                 return (StatusCode::UNAUTHORIZED, "").into_response();
@@ -218,7 +209,12 @@ pub async fn relay_webhook(
         return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
     }
 
-    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], "{}").into_response()
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        "{}",
+    )
+        .into_response()
 }
 
 /// `GET /api/v1/chat/email/quarantine?tenant_id=<id>`.
@@ -285,7 +281,7 @@ fn synthesize_uid() -> u32 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| (d.as_nanos() as u32))
+        .map(|d| d.as_nanos() as u32)
         .unwrap_or(0)
         .max(1)
 }
@@ -295,16 +291,10 @@ fn synthesize_uid() -> u32 {
 /// the relay parsers care about.  This is intentionally a hand-rolled
 /// parser to avoid pulling in a dedicated multipart dep — the relay
 /// providers post a small fixed set of fields.
-fn parse_multipart(
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<HashMap<String, String>, String> {
-    let ct = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let boundary = extract_boundary(ct)
-        .ok_or_else(|| format!("missing or malformed boundary in {ct:?}"))?;
+fn parse_multipart(headers: &HeaderMap, body: &[u8]) -> Result<HashMap<String, String>, String> {
+    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let boundary =
+        extract_boundary(ct).ok_or_else(|| format!("missing or malformed boundary in {ct:?}"))?;
 
     let needle_start = format!("--{boundary}").into_bytes();
     let needle_end = format!("--{boundary}--").into_bytes();
@@ -349,8 +339,7 @@ fn parse_multipart(
         }
         let part = &body[hdr_start..hdr_start + part_len];
         // Split headers from body at the first \r\n\r\n.
-        let split = find_subseq(part, b"\r\n\r\n")
-            .or_else(|| find_subseq(part, b"\n\n"));
+        let split = find_subseq(part, b"\r\n\r\n").or_else(|| find_subseq(part, b"\n\n"));
         let (hdrs, val) = match split {
             Some(s) => (&part[..s], &part[s..]),
             None => (part, &[] as &[u8]),
@@ -358,7 +347,7 @@ fn parse_multipart(
         // Find Content-Disposition: form-data; name="<name>"
         let hdr_str = std::str::from_utf8(hdrs).unwrap_or("");
         let mut name: Option<String> = None;
-        for line in hdr_str.split(|c| c == '\r' || c == '\n') {
+        for line in hdr_str.split(['\r', '\n']) {
             let lower = line.to_ascii_lowercase();
             if lower.starts_with("content-disposition:") {
                 if let Some(idx) = lower.find("name=\"") {
@@ -398,9 +387,7 @@ fn find_subseq(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn generic_404() -> Response {

@@ -425,10 +425,7 @@ async fn main() -> ExitCode {
             zfs_opt,
         )
     } else {
-        ProvisionPlan::standard_with_options(
-            &config.provisioning.ssh_public_key,
-            zfs_opt,
-        )
+        ProvisionPlan::standard_with_options(&config.provisioning.ssh_public_key, zfs_opt)
     };
 
     // Set remote host for enrollment record keeping.

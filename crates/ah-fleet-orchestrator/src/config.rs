@@ -504,10 +504,7 @@ impl FleetConfig {
     /// Returns every VM except the one returned by [`Self::leader`].
     pub fn followers(&self) -> Vec<&VmConfig> {
         let leader_name = self.leader().map(|l| l.name.as_str());
-        self.vms
-            .iter()
-            .filter(|vm| leader_name.is_none_or(|n| vm.name != n))
-            .collect()
+        self.vms.iter().filter(|vm| leader_name.is_none_or(|n| vm.name != n)).collect()
     }
 
     /// Returns true if any VM in the fleet is explicitly marked Leader.
@@ -720,8 +717,8 @@ workspace = "/ws"
 
     #[test]
     fn test_vm_role_with_role() {
-        let vm = VmConfig::new("a", "h", "u", OperatingSystem::Linux, "/ws")
-            .with_role(VmRole::Leader);
+        let vm =
+            VmConfig::new("a", "h", "u", OperatingSystem::Linux, "/ws").with_role(VmRole::Leader);
         assert!(vm.is_leader());
     }
 

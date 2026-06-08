@@ -37,11 +37,7 @@ pub fn detect_mention(event: &ParsedMatrixEvent, bot_mxid: &str) -> Option<Menti
         return None;
     }
     // Structured field wins — newer clients use it.
-    if event
-        .mention_user_ids
-        .iter()
-        .any(|mxid| mxid == bot_mxid)
-    {
+    if event.mention_user_ids.iter().any(|mxid| mxid == bot_mxid) {
         return Some(MentionScan::StructuredField);
     }
     // Fallback: scan the plain-text body.  Match the bot mxid as a

@@ -18,11 +18,11 @@
 //! Linux/aarch64 builder; the orchestrator's `VmLifecycleHooks` trait
 //! is the only seam that needs to change at that point.
 
+use ah_harness_vm::test_isolation::mock::MockLifecycle;
 use ah_harness_vm::test_isolation::{
     HostFsExposure, ResourceCaps, TestIsolationConfig, TestIsolationError, TestIsolationPlan,
     TestIsolationStage, run_test_isolation,
 };
-use ah_harness_vm::test_isolation::mock::MockLifecycle;
 use std::path::PathBuf;
 use std::time::Duration;
 

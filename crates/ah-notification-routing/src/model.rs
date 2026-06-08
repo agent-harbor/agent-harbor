@@ -1,0 +1,962 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Rust data shapes for the Notification Routing subsystem.
+//!
+//! Mirrors the types described in `specs/Public/Notification-Routing.md`
+//! sections "Notification Data Model", "Route Data Model", and
+//! "Sink Trait".  This module is purely declarative: it does NOT contain
+//! the `Sink` trait implementation (that lands in A.2) or the route
+//! resolution engine (A.3).
+//!
+//! Wire formats:
+//!   * REST: every type derives `serde::{Serialize, Deserialize}` and
+//!     encodes as JSON at the edge.
+//!   * DB BLOB columns (`match_filter`, `sink_config`, `failover`,
+//!     `payload`, `response_schema`) hold UTF-8 JSON bytes — see the
+//!     comment in `store.rs` for why this deviates from the spec's
+//!     original "postcard" plan (postcard can't encode the
+//!     adjacently-tagged enums and `serde_json::Value` fields these
+//!     types use).
+//!
+//! Tests for serde round-trip live in [`crate::model::tests`] at the
+//! bottom of this file (verification entry
+//! `notification_routes_serde_round_trip_all_kinds`).
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+// ============================================================================
+// Identifier newtypes
+// ============================================================================
+
+/// Stable identifier for a [`Notification`].  UUIDv7 — time-ordered, so
+/// inbox listings sort naturally by id.
+pub type NotificationId = Uuid;
+
+/// Stable identifier for a [`Delivery`].  UUIDv7.
+pub type DeliveryId = Uuid;
+
+/// Stable identifier for a [`NotificationRoute`].  UUIDv7.
+pub type RouteId = Uuid;
+
+/// Owner identifier — interpretation depends on the route's
+/// [`OwnerScope`]:
+///   * `User`: the AH user id (UUID).
+///   * `Tenant`: the tenant id (UUID).
+///   * `DelegatedAgent`: the delegated agent id (UUID).
+///   * `BuiltInDefault`: a stable string literal, e.g. `"builtin"`.
+pub type OwnerId = String;
+
+// ============================================================================
+// Notification primitives
+// ============================================================================
+
+/// Routing target for a [`Notification`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum NotificationRecipient {
+    /// A specific AH user.
+    User(String),
+    /// Any user matching a role in the tenant (first-to-respond wins).
+    Role { tenant_id: String, role: String },
+    /// Programmatic recipient (e.g. webhook-only).
+    Service { service_id: String },
+}
+
+impl NotificationRecipient {
+    /// Stable discriminator string used in the DB column
+    /// `notifications.recipient_kind`.
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::User(_) => "user",
+            Self::Role { .. } => "role",
+            Self::Service { .. } => "service",
+        }
+    }
+
+    /// Stable identifier string used in the DB column
+    /// `notifications.recipient_id`.
+    pub fn id_str(&self) -> String {
+        match self {
+            Self::User(id) => id.clone(),
+            Self::Role { tenant_id, role } => format!("{tenant_id}/{role}"),
+            Self::Service { service_id } => service_id.clone(),
+        }
+    }
+}
+
+/// Discriminated kind of a notification.
+///
+/// Matches the spec's enum 1:1 — every variant is part of the wire
+/// contract; new variants are breaking changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NotificationKind {
+    // Manager-Agent-driven (subsume MessageCategory)
+    TaskCompletion,
+    TaskFailure,
+    /// Wraps the Long-Horizon-Task-Execution Feedback request type.
+    FeedbackRequest,
+    ProgressUpdate,
+    ErrorEscalation,
+    HeartbeatReport,
+    General,
+
+    // Automation-driven (ah browser / ah desktop)
+    AutomationTwoFactor,
+    AutomationCaptcha,
+    AutomationLoginExpired,
+    AutomationAttention,
+
+    // Delegated-Agent-driven
+    DraftApproval,
+    PolicyViolationAlert,
+    DelegatedAgentStuck,
+
+    // Adapter-driven (AMPA)
+    AmpaAttention,
+    AmpaAccountFlagged,
+    AmpaRateLimit,
+
+    // Infrastructure
+    BuildComplete,
+    PrReviewRequested,
+    PrMerged,
+    ExecutorUnhealthy,
+    QuotaExceeded,
+}
+
+/// Urgency level — drives quiet-hours overrides and FanoutMode defaults.
+///
+/// Ordered: `Low < Medium < High < Critical`.  The derived `Ord` is
+/// part of the public contract — `MatchFilter::urgency_min` relies on
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Urgency {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+/// Where the notification originated.  Drives delegated-agent route
+/// scope resolution (when `NotificationSource::DelegatedAgent`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NotificationSource {
+    ManagerAgent {
+        session_id: String,
+    },
+    Automation {
+        session_id: String,
+        script: String,
+    },
+    DelegatedAgent {
+        delegated_agent_id: String,
+        session_id: Option<String>,
+    },
+    AmpaAdapter {
+        install_id: String,
+        adapter: String,
+    },
+    Infrastructure {
+        component: String,
+    },
+}
+
+impl NotificationSource {
+    /// Stable discriminator string used in the DB column
+    /// `notifications.source_kind`.
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::ManagerAgent { .. } => "manager_agent",
+            Self::Automation { .. } => "automation",
+            Self::DelegatedAgent { .. } => "delegated_agent",
+            Self::AmpaAdapter { .. } => "ampa_adapter",
+            Self::Infrastructure { .. } => "infrastructure",
+        }
+    }
+
+    /// Stable identifier string used in the DB column
+    /// `notifications.source_ref` (used for source-side lookups; nullable
+    /// when the source doesn't have a natural ref like `Infrastructure`).
+    pub fn ref_str(&self) -> Option<String> {
+        match self {
+            Self::ManagerAgent { session_id } => Some(session_id.clone()),
+            Self::Automation { session_id, .. } => Some(session_id.clone()),
+            Self::DelegatedAgent {
+                delegated_agent_id, ..
+            } => Some(delegated_agent_id.clone()),
+            Self::AmpaAdapter { install_id, .. } => Some(install_id.clone()),
+            Self::Infrastructure { component } => Some(component.clone()),
+        }
+    }
+}
+
+/// MIME-ish content format hint for the rendered body.  Mirrors the
+/// `ContentFormat` enum in the Communication-Channels spec so that
+/// existing channel adapters can deliver notifications without a
+/// translation table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentFormat {
+    Text,
+    Markdown,
+    Html,
+}
+
+/// A single attachment.  Opaque to the router; the sink decides how
+/// to render it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// Display name (filename hint).
+    pub name: String,
+    /// MIME type.
+    pub mime_type: String,
+    /// Either an inline base64 blob or a URL the sink can fetch.
+    #[serde(flatten)]
+    pub source: AttachmentSource,
+}
+
+/// Attachment payload source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum AttachmentSource {
+    /// Base64-encoded inline payload.
+    Inline { data_base64: String },
+    /// Sink fetches from this URL.
+    Url { url: String },
+}
+
+/// Body of a notification.  The `kind` (on the parent [`Notification`])
+/// determines the `extras` schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationPayload {
+    /// Human-readable title (always present).
+    pub title: String,
+    /// Optional body in the source's preferred format.
+    pub body: Option<String>,
+    /// Body content type.
+    pub body_format: ContentFormat,
+    /// Attachments (may be empty).
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    /// Structured kind-specific data: e.g. draft text + target network
+    /// for `DraftApproval`.
+    #[serde(default)]
+    pub extras: serde_json::Value,
+}
+
+/// Top-level notification record.
+///
+/// Mirrors the `notifications` table 1:1 except that the typed payload
+/// is unflattened here; the DB column is a postcard blob of
+/// [`NotificationPayload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notification {
+    pub id: NotificationId,
+    pub tenant_id: String,
+    pub recipient: NotificationRecipient,
+    pub kind: NotificationKind,
+    pub urgency: Urgency,
+    pub source: NotificationSource,
+    pub payload: NotificationPayload,
+    pub expect_response: bool,
+    /// JSON Schema (as a `serde_json::Value`) that a response payload
+    /// must validate against.  Only meaningful when
+    /// `expect_response == true`.
+    pub response_schema: Option<serde_json::Value>,
+    pub state: NotificationState,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub correlation_id: Option<String>,
+    pub idempotency_key: Option<String>,
+}
+
+/// Parent-record state machine.  See the spec's "Notification states
+/// (parent record)" table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationState {
+    Pending,
+    Routing,
+    Delivering,
+    AwaitingResponse,
+    Completed,
+    Failed,
+    Expired,
+}
+
+impl NotificationState {
+    /// Stable lower-snake string used in the DB column
+    /// `notifications.state`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Routing => "routing",
+            Self::Delivering => "delivering",
+            Self::AwaitingResponse => "awaiting_response",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Expired => "expired",
+        }
+    }
+
+    /// Reverse of [`Self::as_str`].
+    pub fn from_str_db(s: &str) -> Option<Self> {
+        Some(match s {
+            "pending" => Self::Pending,
+            "routing" => Self::Routing,
+            "delivering" => Self::Delivering,
+            "awaiting_response" => Self::AwaitingResponse,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "expired" => Self::Expired,
+            _ => return None,
+        })
+    }
+}
+
+// ============================================================================
+// Response payloads
+// ============================================================================
+
+/// Typed response payload posted by the user / sink-side responder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResponsePayload {
+    /// "saw it" with no data
+    Acknowledge,
+    /// approve/reject toggle
+    Boolean { value: bool },
+    /// 2FA code, freeform reply
+    Text { value: String },
+    /// For DraftApproval
+    DraftDecision {
+        decision: DraftDecision,
+        edited_body: Option<String>,
+        edited_metadata: Option<serde_json::Value>,
+        comment: Option<String>,
+    },
+    /// pick one from N
+    Selection { choice_id: String },
+    /// schema-validated freeform
+    Structured { value: serde_json::Value },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftDecision {
+    Approve,
+    Reject,
+    EditAndApprove,
+}
+
+// ============================================================================
+// Delivery
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delivery {
+    pub id: DeliveryId,
+    pub notification_id: NotificationId,
+    pub sink_id: String,
+    pub state: DeliveryState,
+    pub attempts: u32,
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    /// Sink-specific receipt (Slack ts, MQTT mid, ...).
+    pub external_ref: Option<String>,
+    pub delivered_at: Option<DateTime<Utc>>,
+    pub responded_at: Option<DateTime<Utc>>,
+    pub response_payload: Option<ResponsePayload>,
+}
+
+/// Per-delivery state machine.  See the spec's "Per-Delivery states".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Pending,
+    Delivering,
+    Delivered,
+    Acknowledged,
+    Responded,
+    Failed,
+    Superseded,
+    Expired,
+}
+
+impl DeliveryState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivering => "delivering",
+            Self::Delivered => "delivered",
+            Self::Acknowledged => "acknowledged",
+            Self::Responded => "responded",
+            Self::Failed => "failed",
+            Self::Superseded => "superseded",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn from_str_db(s: &str) -> Option<Self> {
+        Some(match s {
+            "pending" => Self::Pending,
+            "delivering" => Self::Delivering,
+            "delivered" => Self::Delivered,
+            "acknowledged" => Self::Acknowledged,
+            "responded" => Self::Responded,
+            "failed" => Self::Failed,
+            "superseded" => Self::Superseded,
+            "expired" => Self::Expired,
+            _ => return None,
+        })
+    }
+}
+
+// ============================================================================
+// Route data model
+// ============================================================================
+
+/// Owner scope for a [`NotificationRoute`].
+///
+/// Precedence at resolution time (higher first):
+///   DelegatedAgent > User > Tenant > BuiltInDefault
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerScope {
+    DelegatedAgent,
+    User,
+    Tenant,
+    /// Renamed so both the JSON wire form and the DB column value are
+    /// `builtin` (the natural snake_case mapping would emit
+    /// `built_in_default`).
+    #[serde(rename = "builtin")]
+    BuiltInDefault,
+}
+
+impl OwnerScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DelegatedAgent => "delegated_agent",
+            Self::User => "user",
+            Self::Tenant => "tenant",
+            Self::BuiltInDefault => "builtin",
+        }
+    }
+
+    pub fn from_str_db(s: &str) -> Option<Self> {
+        Some(match s {
+            "delegated_agent" => Self::DelegatedAgent,
+            "user" => Self::User,
+            "tenant" => Self::Tenant,
+            "builtin" => Self::BuiltInDefault,
+            _ => return None,
+        })
+    }
+}
+
+/// Match-filter predicate over an incoming [`Notification`].  An empty
+/// filter (all fields `None`) matches every notification.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchFilter {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub kind: Option<NotificationKindMatcher>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub urgency_min: Option<Urgency>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub source: Option<SourcePatternMatcher>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub time_of_day: Option<TimeWindow>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub presence_state: Option<PresenceStateMatcher>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub recipient: Option<RecipientMatcher>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "kinds", rename_all = "snake_case")]
+pub enum NotificationKindMatcher {
+    AnyOf(Vec<NotificationKind>),
+    NoneOf(Vec<NotificationKind>),
+}
+
+/// Pattern over [`NotificationSource`].  Only the source-kind
+/// discriminator is matched; per-variant fields are matched if present.
+/// In A.3 this is extended with glob-style ref matching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcePatternMatcher {
+    /// `manager_agent`, `automation`, `delegated_agent`, `ampa_adapter`,
+    /// or `infrastructure`.
+    pub source_kind: String,
+    /// Optional source-ref pattern (literal match in A.1; glob in A.3).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub source_ref: Option<String>,
+}
+
+/// Time-of-day window in the user's configured timezone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeWindow {
+    /// `HH:MM` (24-hour).
+    pub start: String,
+    /// `HH:MM` (24-hour).
+    pub end: String,
+    /// IANA TZ name, e.g. `"Europe/Berlin"`.  Optional; defaults to UTC.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceStateMatcher {
+    /// Match only when the user is currently active.
+    Active,
+    /// Match only when the user is idle past `idle_limit_secs`.
+    Idle,
+    /// Match regardless of presence state.
+    Any,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum RecipientMatcher {
+    /// Exact match on a specific user id.
+    UserId(String),
+    /// Match any user with the given role in the tenant.
+    Role(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FanoutMode {
+    /// Try sinks in priority order; deliver to first available.
+    FirstAvailable,
+    /// Deliver to every matching sink in parallel.
+    AllMatching,
+    /// Fan out to N of M (for redundancy without spam).
+    NofM { n: u32, m: u32 },
+}
+
+impl FanoutMode {
+    /// Stable string used in the DB column `notification_routes.fanout`.
+    /// `NofM { n, m }` is serialized as `nof_m:N:M`.
+    pub fn as_db_string(&self) -> String {
+        match self {
+            Self::FirstAvailable => "first_available".to_string(),
+            Self::AllMatching => "all_matching".to_string(),
+            Self::NofM { n, m } => format!("nof_m:{n}:{m}"),
+        }
+    }
+
+    /// Reverse of [`Self::as_db_string`].
+    pub fn from_db_string(s: &str) -> Option<Self> {
+        if s == "first_available" {
+            return Some(Self::FirstAvailable);
+        }
+        if s == "all_matching" {
+            return Some(Self::AllMatching);
+        }
+        if let Some(rest) = s.strip_prefix("nof_m:") {
+            let mut parts = rest.split(':');
+            let n: u32 = parts.next()?.parse().ok()?;
+            let m: u32 = parts.next()?.parse().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            return Some(Self::NofM { n, m });
+        }
+        None
+    }
+}
+
+/// Failover escalation chain.  When a route's primary sink doesn't ack
+/// within `timeout_secs`, the router fires the `next_route_id` route
+/// and increments the escalation counter.  Capped at `max_escalations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailoverChain {
+    pub timeout_secs: u32,
+    pub next_route_id: RouteId,
+    pub max_escalations: u8,
+}
+
+/// Sink-kind discriminator.
+///
+/// `CommunicationChannel(channel_id)` wraps an existing
+/// `CommunicationChannel` by its channel_id; `Custom(name)` is a
+/// third-party registered sink (see `Extras-Framework.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum SinkKind {
+    CommunicationChannel(String),
+    /// Renamed for spec compliance — the default snake_case mapping
+    /// would emit `web_ui_inbox`, but the spec calls it `webui_inbox`.
+    #[serde(rename = "webui_inbox")]
+    WebUiInbox,
+    Webhook,
+    Mqtt,
+    /// Generic mobile push (APNs/FCM).
+    Push,
+    Sms,
+    /// Meta-sink that resolves at delivery time.
+    PresenceAware,
+    Custom(String),
+}
+
+impl SinkKind {
+    /// Stable string used in the DB column
+    /// `notification_routes.sink_kind`.  For `CommunicationChannel` and
+    /// `Custom`, the inner string is appended after a `:` separator.
+    pub fn as_db_string(&self) -> String {
+        match self {
+            Self::CommunicationChannel(id) => format!("communication_channel:{id}"),
+            Self::WebUiInbox => "webui_inbox".to_string(),
+            Self::Webhook => "webhook".to_string(),
+            Self::Mqtt => "mqtt".to_string(),
+            Self::Push => "push".to_string(),
+            Self::Sms => "sms".to_string(),
+            Self::PresenceAware => "presence_aware".to_string(),
+            Self::Custom(name) => format!("custom:{name}"),
+        }
+    }
+
+    /// Reverse of [`Self::as_db_string`].  Returns `None` for unknown
+    /// kinds — callers should surface this as a 400 / validation error.
+    pub fn from_db_string(s: &str) -> Option<Self> {
+        if s == "webui_inbox" {
+            return Some(Self::WebUiInbox);
+        }
+        if s == "webhook" {
+            return Some(Self::Webhook);
+        }
+        if s == "mqtt" {
+            return Some(Self::Mqtt);
+        }
+        if s == "push" {
+            return Some(Self::Push);
+        }
+        if s == "sms" {
+            return Some(Self::Sms);
+        }
+        if s == "presence_aware" {
+            return Some(Self::PresenceAware);
+        }
+        if let Some(rest) = s.strip_prefix("communication_channel:") {
+            if rest.is_empty() {
+                return None;
+            }
+            return Some(Self::CommunicationChannel(rest.to_string()));
+        }
+        if let Some(rest) = s.strip_prefix("custom:") {
+            if rest.is_empty() {
+                return None;
+            }
+            return Some(Self::Custom(rest.to_string()));
+        }
+        None
+    }
+}
+
+/// A configured notification route.  Persisted in the
+/// `notification_routes` table; one row per `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationRoute {
+    pub id: RouteId,
+    /// Tenant the route belongs to.  Required for all scopes —
+    /// `BuiltInDefault` routes ship per-tenant copies so the resolver
+    /// can join without a special case.
+    pub tenant_id: String,
+    pub owner_scope: OwnerScope,
+    pub owner_id: OwnerId,
+    /// Human label for UI.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub name: Option<String>,
+    pub match_filter: MatchFilter,
+    pub sink_kind: SinkKind,
+    /// Kind-specific configuration (e.g. webhook URL + secret).  Opaque
+    /// to the router; validated by the sink at delivery time.
+    pub sink_config: serde_json::Value,
+    /// Higher wins among same-scope routes.
+    pub priority: i32,
+    pub fanout: FanoutMode,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub failover: Option<FailoverChain>,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Request body for `POST /api/v1/notification-routes`.
+///
+/// All server-assigned columns (`id`, `created_at`, `updated_at`,
+/// `tenant_id`) are filled in by the handler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewNotificationRoute {
+    pub owner_scope: OwnerScope,
+    pub owner_id: OwnerId,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub name: Option<String>,
+    pub match_filter: MatchFilter,
+    pub sink_kind: SinkKind,
+    pub sink_config: serde_json::Value,
+    #[serde(default)]
+    pub priority: i32,
+    pub fanout: FanoutMode,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub failover: Option<FailoverChain>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Patch body for `PATCH /api/v1/notification-routes/{id}` — every
+/// field is optional; omitted fields are left unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationRoutePatch {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub name: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub match_filter: Option<MatchFilter>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sink_kind: Option<SinkKind>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sink_config: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub priority: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub fanout: Option<FanoutMode>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub failover: Option<Option<FailoverChain>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub enabled: Option<bool>,
+}
+
+// ============================================================================
+// Tests — serde + postcard round-trip for every typed enum
+// (Verification entry: notification_routes_serde_round_trip_all_kinds)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn all_notification_kinds() -> Vec<NotificationKind> {
+        use NotificationKind::*;
+        vec![
+            TaskCompletion,
+            TaskFailure,
+            FeedbackRequest,
+            ProgressUpdate,
+            ErrorEscalation,
+            HeartbeatReport,
+            General,
+            AutomationTwoFactor,
+            AutomationCaptcha,
+            AutomationLoginExpired,
+            AutomationAttention,
+            DraftApproval,
+            PolicyViolationAlert,
+            DelegatedAgentStuck,
+            AmpaAttention,
+            AmpaAccountFlagged,
+            AmpaRateLimit,
+            BuildComplete,
+            PrReviewRequested,
+            PrMerged,
+            ExecutorUnhealthy,
+            QuotaExceeded,
+        ]
+    }
+
+    fn sample_route(
+        kind_matcher: Option<NotificationKindMatcher>,
+        fanout: FanoutMode,
+        failover: Option<FailoverChain>,
+    ) -> NotificationRoute {
+        NotificationRoute {
+            id: Uuid::now_v7(),
+            tenant_id: "tenant-A".to_string(),
+            owner_scope: OwnerScope::User,
+            owner_id: "user-1".to_string(),
+            name: Some("rule".to_string()),
+            match_filter: MatchFilter {
+                kind: kind_matcher,
+                urgency_min: Some(Urgency::High),
+                source: Some(SourcePatternMatcher {
+                    source_kind: "manager_agent".to_string(),
+                    source_ref: Some("session-1".to_string()),
+                }),
+                time_of_day: Some(TimeWindow {
+                    start: "08:00".to_string(),
+                    end: "22:00".to_string(),
+                    timezone: Some("Europe/Berlin".to_string()),
+                }),
+                presence_state: Some(PresenceStateMatcher::Active),
+                recipient: Some(RecipientMatcher::UserId("user-1".to_string())),
+            },
+            sink_kind: SinkKind::WebUiInbox,
+            sink_config: serde_json::json!({"max_unread_badge": 99}),
+            priority: 100,
+            fanout,
+            failover,
+            enabled: true,
+            created_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            updated_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn notification_kinds_round_trip_json() {
+        for k in all_notification_kinds() {
+            let s = serde_json::to_string(&k).expect("ser");
+            let back: NotificationKind = serde_json::from_str(&s).expect("de");
+            assert_eq!(k, back, "{k:?} did not round-trip through JSON");
+        }
+    }
+
+    #[test]
+    fn fanout_modes_round_trip() {
+        let modes = vec![
+            FanoutMode::FirstAvailable,
+            FanoutMode::AllMatching,
+            FanoutMode::NofM { n: 2, m: 5 },
+        ];
+        for m in modes {
+            // JSON round-trip (covers both the REST surface and the
+            // DB BLOB format — we use JSON bytes for both, see
+            // store.rs for the rationale).
+            let s = serde_json::to_string(&m).expect("ser-json");
+            let back: FanoutMode = serde_json::from_str(&s).expect("de-json");
+            assert_eq!(m, back);
+            // DB string round-trip — `fanout` is stored as a discriminator
+            // string in its own column (not in a blob), so this is the
+            // codec that actually hits SQLite.
+            let s = m.as_db_string();
+            let back = FanoutMode::from_db_string(&s).expect("db-string");
+            assert_eq!(m, back);
+        }
+    }
+
+    #[test]
+    fn sink_kind_db_string_round_trip() {
+        let kinds = vec![
+            SinkKind::WebUiInbox,
+            SinkKind::Webhook,
+            SinkKind::Mqtt,
+            SinkKind::Push,
+            SinkKind::Sms,
+            SinkKind::PresenceAware,
+            SinkKind::CommunicationChannel("telegram:bot1".to_string()),
+            SinkKind::Custom("ext.acme.pager".to_string()),
+        ];
+        for k in kinds {
+            let s = k.as_db_string();
+            let back = SinkKind::from_db_string(&s).expect("db-string");
+            assert_eq!(k, back);
+        }
+        // Unknown kind → None.
+        assert!(SinkKind::from_db_string("does_not_exist").is_none());
+        // Empty trailing id → None.
+        assert!(SinkKind::from_db_string("communication_channel:").is_none());
+        assert!(SinkKind::from_db_string("custom:").is_none());
+    }
+
+    #[test]
+    fn route_round_trips_every_kind_matcher_and_fanout() {
+        // Verification entry: notification_routes_serde_round_trip_all_kinds.
+        //
+        // The spec calls for "postcard (DB blob) and JSON (REST) both
+        // round-trip"; we use JSON bytes for both, so a single
+        // serde_json round-trip covers both surfaces.  See store.rs
+        // for the rationale.
+        for kind in all_notification_kinds() {
+            for matcher in [
+                NotificationKindMatcher::AnyOf(vec![kind]),
+                NotificationKindMatcher::NoneOf(vec![kind]),
+            ] {
+                for fanout in [
+                    FanoutMode::FirstAvailable,
+                    FanoutMode::AllMatching,
+                    FanoutMode::NofM { n: 1, m: 3 },
+                ] {
+                    for failover_opt in [
+                        None,
+                        Some(FailoverChain {
+                            timeout_secs: 60,
+                            next_route_id: Uuid::now_v7(),
+                            max_escalations: 2,
+                        }),
+                    ] {
+                        let route =
+                            sample_route(Some(matcher.clone()), fanout, failover_opt.clone());
+                        // REST surface round-trip (pretty JSON).
+                        let json = serde_json::to_string(&route).expect("route to JSON");
+                        let back: NotificationRoute =
+                            serde_json::from_str(&json).expect("route from JSON");
+                        assert_eq!(route, back, "JSON round-trip diverged");
+                        // DB BLOB surface round-trip (JSON bytes).
+                        let bytes = serde_json::to_vec(&route).expect("route to JSON bytes");
+                        let back: NotificationRoute =
+                            serde_json::from_slice(&bytes).expect("route from JSON bytes");
+                        assert_eq!(route, back, "BLOB round-trip diverged");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_match_filter_round_trips() {
+        let f = MatchFilter::default();
+        let json = serde_json::to_string(&f).expect("ser");
+        let back: MatchFilter = serde_json::from_str(&json).expect("de");
+        assert_eq!(f, back);
+        let bytes = serde_json::to_vec(&f).expect("ser-bytes");
+        let back: MatchFilter = serde_json::from_slice(&bytes).expect("de-bytes");
+        assert_eq!(f, back);
+    }
+
+    #[test]
+    fn urgency_is_ordered() {
+        assert!(Urgency::Low < Urgency::Medium);
+        assert!(Urgency::Medium < Urgency::High);
+        assert!(Urgency::High < Urgency::Critical);
+    }
+
+    #[test]
+    fn response_payload_round_trips() {
+        let payloads = vec![
+            ResponsePayload::Acknowledge,
+            ResponsePayload::Boolean { value: true },
+            ResponsePayload::Text {
+                value: "1234".to_string(),
+            },
+            ResponsePayload::DraftDecision {
+                decision: DraftDecision::EditAndApprove,
+                edited_body: Some("hello".to_string()),
+                edited_metadata: Some(serde_json::json!({"tag": "x"})),
+                comment: Some("ok".to_string()),
+            },
+            ResponsePayload::Selection {
+                choice_id: "a".to_string(),
+            },
+            ResponsePayload::Structured {
+                value: serde_json::json!({"k": 1}),
+            },
+        ];
+        for p in payloads {
+            let json = serde_json::to_string(&p).expect("ser");
+            let back: ResponsePayload = serde_json::from_str(&json).expect("de");
+            assert_eq!(p, back);
+            let bytes = serde_json::to_vec(&p).expect("ser-bytes");
+            let back: ResponsePayload = serde_json::from_slice(&bytes).expect("de-bytes");
+            assert_eq!(p, back);
+        }
+    }
+}

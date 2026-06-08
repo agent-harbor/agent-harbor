@@ -616,10 +616,7 @@ impl FleetOrchestrator {
                         Ok(e) => e,
                         Err(e) => {
                             let duration = shard_start.elapsed();
-                            warn!(
-                                "Sharded SSH connect failed on {}: {}",
-                                vm_config.name, e
-                            );
+                            warn!("Sharded SSH connect failed on {}: {}", vm_config.name, e);
                             if let Some(ref w) = timeline {
                                 let _ = w.append(&TimelineEvent::ShardEnd {
                                     host_name: vm_config.name.clone(),
@@ -644,15 +641,11 @@ impl FleetOrchestrator {
                     let exec_result = executor.exec(&assignment.command, timeout).await;
                     let duration = shard_start.elapsed();
 
-                    let (exit_code, stdout, stderr, error): (
-                        i32,
-                        String,
-                        String,
-                        Option<String>,
-                    ) = match exec_result {
-                        Ok(o) => (o.exit_code, o.stdout, o.stderr, None),
-                        Err(e) => (-1, String::new(), String::new(), Some(e.to_string())),
-                    };
+                    let (exit_code, stdout, stderr, error): (i32, String, String, Option<String>) =
+                        match exec_result {
+                            Ok(o) => (o.exit_code, o.stdout, o.stderr, None),
+                            Err(e) => (-1, String::new(), String::new(), Some(e.to_string())),
+                        };
 
                     let success = exit_code == 0 && error.is_none();
                     if !success {
@@ -691,10 +684,8 @@ impl FleetOrchestrator {
                         if let Err(e) = std::fs::create_dir_all(&shard_dir) {
                             warn!("Failed to create shard dir {:?}: {}", shard_dir, e);
                         } else {
-                            let _ =
-                                std::fs::write(shard_dir.join("stdout.log"), &stdout);
-                            let _ =
-                                std::fs::write(shard_dir.join("stderr.log"), &stderr);
+                            let _ = std::fs::write(shard_dir.join("stdout.log"), &stdout);
+                            let _ = std::fs::write(shard_dir.join("stderr.log"), &stderr);
                             shard_result =
                                 shard_result.with_stdout_log(shard_dir.join("stdout.log"));
                             shard_result =

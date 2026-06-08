@@ -46,6 +46,9 @@ ah-ipc = { workspace = true }
 # Database
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+# Notification routing (Milestone A.1: schema + CRUD REST for
+# notification_routes; wired into the API router and migrated on boot).
+ah-notification-routing = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
@@ -175,44 +178,49 @@ ah-cli = { workspace = true }
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-followerd = { workspace = true }
+# Notification-Routing A.1 integration test reaches into the store
+# directly to exercise tenant scoping at the same code path the REST
+# handlers run (the rest-server can't impersonate a second tenant via
+# HTTP in single-user mode).
+ah-notification-routing = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
-ci-skip-tracker = { workspace = true }
-mock-agent = { workspace = true }
-mockall = { workspace = true }
-piper = "0.2"
-serde_yaml = { workspace = true }
-serial_test = "3"
-tempfile = "3"
-tracing-test = "0.2"
-wiremock = "0.6"
-# Email-Channel M1: locate the `mailpit` binary on PATH for the
-# MailpitFixture test helper.  Fixture panics with an install hint
-# when the binary is missing — tests are NOT skipped.
-which = "6"
-# Email-Channel M1: SMTP client used by the MailpitFixture's
-# inject_raw helper (preserves a pre-signed DKIM Message-ID by
-# speaking SMTP directly instead of going through Mailpit's
-# `POST /send` rewrite path).
-lettre = { workspace = true }
 # Email-Channel M1: anyhow for the fixture's Result type.
 anyhow = { workspace = true }
 # Email-Channel M1: DKIM signing in the integration test fixture
 # (the test builds a fresh signed `.eml` per scenario so the
 # Message-ID is deterministic per test).
 cfdkim = { workspace = true }
+ci-skip-tracker = { workspace = true }
+# Email-Channel M1: SMTP client used by the MailpitFixture's
+# inject_raw helper (preserves a pre-signed DKIM Message-ID by
+# speaking SMTP directly instead of going through Mailpit's
+# `POST /send` rewrite path).
+lettre = { workspace = true }
+# Email-Channel M1: low-level mail parser used by the cfdkim signer
+# API surface in tests.
+mailparse = "0.14"
+mock-agent = { workspace = true }
+mockall = { workspace = true }
+piper = "0.2"
 # Email-Channel M1: RSA key parsing for the integration test
 # fixture's DKIM signer (matches the unit-test dev-dep on
 # ah-bot-manager).
 rsa = { version = "0.9", features = ["pem"] }
-# Email-Channel M1: low-level mail parser used by the cfdkim signer
-# API surface in tests.
-mailparse = "0.14"
+serde_yaml = { workspace = true }
+serial_test = "3"
 # Email-Channel M1: slog Logger required by cfdkim's signer API.
 slog = "2.7"
+tempfile = "3"
 # Email-Channel M1: tracing-subscriber to surface dispatcher logs
 # when a test fails.
 tracing-subscriber = { workspace = true }
+tracing-test = "0.2"
+# Email-Channel M1: locate the `mailpit` binary on PATH for the
+# MailpitFixture test helper.  Fixture panics with an install hint
+# when the binary is missing — tests are NOT skipped.
+which = "6"
+wiremock = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, features = ["abi-7-40"] }

@@ -136,21 +136,19 @@ pub async fn install(
     //    when it isn't.  We resolve the per-row client when one is
     //    injected (tests) so wiremock can intercept; otherwise we use
     //    a freshly-constructed real client.
-    let api_client: std::sync::Arc<dyn WhatsAppApiClient> = match state
-        .whatsapp_api_per_row
-        .as_ref()
-    {
-        Some(resolver) => {
-            // The per-row resolver is keyed by install row, but at
-            // install time we haven't inserted yet — construct a stub
-            // `ChatOrgInstall` carrying the same `phone_number_id` so
-            // the resolver lands on the right client.  The test
-            // resolver (`SingleWhatsAppClientResolver`) ignores the
-            // input so this is safe.
-            resolver.resolve(&stub_install_for_resolver(&req))
-        }
-        None => std::sync::Arc::new(RealWhatsAppApiClient::new()),
-    };
+    let api_client: std::sync::Arc<dyn WhatsAppApiClient> =
+        match state.whatsapp_api_per_row.as_ref() {
+            Some(resolver) => {
+                // The per-row resolver is keyed by install row, but at
+                // install time we haven't inserted yet — construct a stub
+                // `ChatOrgInstall` carrying the same `phone_number_id` so
+                // the resolver lands on the right client.  The test
+                // resolver (`SingleWhatsAppClientResolver`) ignores the
+                // input so this is safe.
+                resolver.resolve(&stub_install_for_resolver(&req))
+            }
+            None => std::sync::Arc::new(RealWhatsAppApiClient::new()),
+        };
 
     let probe_install = build_probe_install(&req);
     let profile = match api_client.get_business_profile(&probe_install).await {
@@ -175,9 +173,7 @@ pub async fn install(
     // upstream returns no `id`, fall through (the
     // `BusinessProfile::phone_number_id` default mirrors back the
     // request).
-    if !profile.phone_number_id.is_empty()
-        && profile.phone_number_id != req.phone_number_id
-    {
+    if !profile.phone_number_id.is_empty() && profile.phone_number_id != req.phone_number_id {
         return Err(ServerError::BadRequest(format!(
             "validation returned phone_number_id='{}' but request asked for '{}'",
             profile.phone_number_id, req.phone_number_id
@@ -200,10 +196,8 @@ pub async fn install(
         .await
         .map_err(|e| ServerError::Internal(format!("encrypt app_secret: {e}")))?;
 
-    let webhook_secret = req
-        .webhook_secret_override
-        .clone()
-        .unwrap_or_else(ah_bot_manager::fresh_jti);
+    let webhook_secret =
+        req.webhook_secret_override.clone().unwrap_or_else(ah_bot_manager::fresh_jti);
 
     // 4. Create the tombstone channels row (every install rolls up to
     // a channels row — the registry invariant).
@@ -237,10 +231,8 @@ pub async fn install(
     //      bytes in `access_token_enc`).  Production M3 will swap this
     //      for a decrypt-on-read mode.
     let agent_reply_template = req.agent_reply_template.clone();
-    let agent_reply_template_language = req
-        .agent_reply_template_language
-        .clone()
-        .unwrap_or_else(|| "en_US".to_string());
+    let agent_reply_template_language =
+        req.agent_reply_template_language.clone().unwrap_or_else(|| "en_US".to_string());
 
     let metadata = serde_json::json!({
         "webhook_secret": webhook_secret,

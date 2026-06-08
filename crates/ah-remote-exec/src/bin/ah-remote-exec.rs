@@ -39,14 +39,14 @@
 //!   to the regular stdout forwarding). Useful for shell pipelines
 //!   that want machine-readable progress.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 use ah_remote_exec::{
-    AuthMethod, ExecOptions, OperatingSystem, RemoteExecEvent, RemoteHost, RemoteExecutor,
+    AuthMethod, ExecOptions, OperatingSystem, RemoteExecEvent, RemoteExecutor, RemoteHost,
     SshConfig, SshRemoteExecutor,
 };
 
@@ -108,7 +108,10 @@ fn parse_os(s: &str) -> std::result::Result<OperatingSystem, String> {
         "linux" => Ok(OperatingSystem::Linux),
         "macos" | "darwin" => Ok(OperatingSystem::Macos),
         "windows" => Ok(OperatingSystem::Windows),
-        other => Err(format!("unknown os `{}` (expected linux|macos|windows)", other)),
+        other => Err(format!(
+            "unknown os `{}` (expected linux|macos|windows)",
+            other
+        )),
     }
 }
 
@@ -147,10 +150,14 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Validate auth combinations: at most one of identity/password/agent.
-    let auth_count = [cli.identity.is_some(), cli.password.is_some(), cli.use_agent]
-        .iter()
-        .filter(|b| **b)
-        .count();
+    let auth_count = [
+        cli.identity.is_some(),
+        cli.password.is_some(),
+        cli.use_agent,
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count();
     if auth_count > 1 {
         return Err(anyhow!(
             "--identity, --password, and --use-agent are mutually exclusive"
@@ -169,9 +176,11 @@ async fn main() -> Result<()> {
 
     let (username, host_addr, port) = parse_host(&cli.host)?;
 
-    let mut config = SshConfig::default();
-    config.disable_host_key_check = cli.no_host_key_check;
-    config.use_control_master = !cli.no_control_master;
+    let config = SshConfig {
+        disable_host_key_check: cli.no_host_key_check,
+        use_control_master: !cli.no_control_master,
+        ..SshConfig::default()
+    };
 
     let remote_host = RemoteHost {
         host: host_addr,
@@ -228,7 +237,13 @@ async fn main() -> Result<()> {
     match result {
         Ok(output) => std::process::exit(output.exit_code),
         Err(e) => {
-            eprintln!("ah-remote-exec: {}", e);
+            // reason: CLI binary entrypoint reports fatal errors to the
+            // operator's terminal; structured logging is not appropriate
+            // here.
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("ah-remote-exec: {}", e);
+            }
             std::process::exit(1);
         }
     }

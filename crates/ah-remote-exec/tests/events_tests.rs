@@ -57,7 +57,10 @@ async fn integration_ah_remote_exec_emits_structured_progress_events() {
             _ => None,
         })
         .collect();
-    assert_eq!(stdout_events, vec!["hello".to_string(), "world".to_string()]);
+    assert_eq!(
+        stdout_events,
+        vec!["hello".to_string(), "world".to_string()]
+    );
 
     // Stderr line streamed.
     let stderr_events: Vec<_> = events
@@ -96,7 +99,11 @@ async fn integration_ah_remote_exec_per_command_timeout_enforced() {
         .expect_err("expected CommandTimeout");
     match err_short {
         ah_remote_exec::RemoteExecError::CommandTimeout(d) => {
-            assert_eq!(d, Duration::from_secs(2), "per-call timeout must round-trip");
+            assert_eq!(
+                d,
+                Duration::from_secs(2),
+                "per-call timeout must round-trip"
+            );
         }
         other => panic!("expected CommandTimeout(2s), got {:?}", other),
     }

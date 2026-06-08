@@ -24,11 +24,7 @@ fn trace(msg: &str) {
     // swallowed by Windows.
     let path = std::env::temp_dir().join("passthrough_controlled.trace");
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(
             f,
             "pid={} {} {}",

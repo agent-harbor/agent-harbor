@@ -181,7 +181,10 @@ impl VmStartingPointProvider {
     }
 
     /// Convenience constructor wiring the [`StubBuildRunner`].
-    pub fn with_stub_build_runner(vm_id: impl Into<GuestVmId>, fs: Arc<dyn FsSnapshotProvider>) -> Self {
+    pub fn with_stub_build_runner(
+        vm_id: impl Into<GuestVmId>,
+        fs: Arc<dyn FsSnapshotProvider>,
+    ) -> Self {
         Self::new(vm_id, fs, Arc::new(StubBuildRunner::default()))
     }
 
@@ -207,10 +210,8 @@ impl VmStartingPointProvider {
             provider: self.fs.kind(),
             cleanup_token: format!("vm-{}-{}", self.vm_id, label),
         };
-        let snap = self
-            .fs
-            .snapshot_now(&ws, Some(label))
-            .context("in-guest snapshot_now failed")?;
+        let snap =
+            self.fs.snapshot_now(&ws, Some(label)).context("in-guest snapshot_now failed")?;
         Ok(VmSnapshotRef {
             vm_id: self.vm_id.clone(),
             fs_snapshot_id: snap.id,
@@ -293,11 +294,8 @@ impl VmStartingPointProvider {
 impl StartingPointProvider for VmStartingPointProvider {
     async fn list(&self, repo_url: &str) -> Result<Vec<StartingPoint>> {
         let guard = self.records.lock().expect("records mutex poisoned");
-        let mut out: Vec<StartingPoint> = guard
-            .values()
-            .filter(|sp| sp.repo_url == repo_url)
-            .cloned()
-            .collect();
+        let mut out: Vec<StartingPoint> =
+            guard.values().filter(|sp| sp.repo_url == repo_url).cloned().collect();
         // Newest first, mirroring HostFsStartingPointProvider semantics.
         out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         Ok(out)
@@ -315,7 +313,10 @@ impl StartingPointProvider for VmStartingPointProvider {
             .filter(|sp| {
                 sp.repo_url == repo_url
                     && sp.base_commit == commit
-                    && kind.as_ref().map(|k| std::mem::discriminant(k) == std::mem::discriminant(&sp.kind)).unwrap_or(true)
+                    && kind
+                        .as_ref()
+                        .map(|k| std::mem::discriminant(k) == std::mem::discriminant(&sp.kind))
+                        .unwrap_or(true)
             })
             .collect();
         candidates.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -441,10 +442,7 @@ mod tests {
     #[tokio::test]
     async fn clean_clone_records_storage_in_vm() {
         let provider = build_provider();
-        let sp = provider
-            .create_clean_clone("https://example/repo.git", "abc123")
-            .await
-            .unwrap();
+        let sp = provider.create_clean_clone("https://example/repo.git", "abc123").await.unwrap();
         assert!(matches!(sp.kind, StartingPointKind::CleanClone));
         assert_eq!(sp.repo_url, "https://example/repo.git");
         match sp.storage {

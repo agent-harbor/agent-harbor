@@ -133,7 +133,13 @@ impl WhatsAppRateLimitState {
         let guard = self.paused_until.lock().expect("whatsapp rate-limit lock");
         guard
             .iter()
-            .filter_map(|(id, until)| if now_unix_secs >= *until { Some(*id) } else { None })
+            .filter_map(|(id, until)| {
+                if now_unix_secs >= *until {
+                    Some(*id)
+                } else {
+                    None
+                }
+            })
             .collect()
     }
 }
