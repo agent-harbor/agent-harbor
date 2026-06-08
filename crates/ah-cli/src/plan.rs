@@ -606,16 +606,24 @@ impl PlanArgs {
                 "iterations".to_string(),
                 self.iterations.clone().unwrap_or_else(|| "auto".to_string()),
             );
-            options.insert("output".to_string(), inferred.display().to_string());
+            // Serialise paths as forward-slash strings so the resulting
+            // outer-agent prompt is identical on every host (matches the
+            // TUI Plan modal — see `ah-tui::view_model::plan_modal::
+            // output_preview_for_request` and `ip_m11_plan_action_tests::
+            // e2e_tui_plan_action_creates_task`).
+            options.insert(
+                "output".to_string(),
+                ah_workflows::plan_resolver::path_to_posix_string(&inferred),
+            );
             options.insert(
                 "directory".to_string(),
-                self.directory.display().to_string(),
+                ah_workflows::plan_resolver::path_to_posix_string(&self.directory),
             );
             if !self.related_spec.is_empty() {
                 let joined = self
                     .related_spec
                     .iter()
-                    .map(|p| p.display().to_string())
+                    .map(|p| ah_workflows::plan_resolver::path_to_posix_string(p))
                     .collect::<Vec<_>>()
                     .join(",");
                 options.insert("related-specs".to_string(), joined);

@@ -42,7 +42,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ah_workflows::plan_resolver::{
-    DEFAULT_OUTPUT_DIRECTORY, PlanBlock, ResolvedPlan, resolve_plan,
+    DEFAULT_OUTPUT_DIRECTORY, PlanBlock, ResolvedPlan, path_to_posix_string, resolve_plan,
 };
 
 /// Editor template prefixed into the goal textarea when the Plan modal
@@ -290,13 +290,13 @@ impl PlanModalViewModel {
     /// inference will do once they start typing.
     pub fn output_preview(&self) -> String {
         if let Some(p) = &self.output_override {
-            return p.display().to_string();
+            return path_to_posix_string(p);
         }
         let goal = strip_template_comments(&self.goal);
         if goal.is_empty() {
             return "<inferred from goal>".to_string();
         }
-        infer_output_path(&goal, &self.directory).display().to_string()
+        path_to_posix_string(&infer_output_path(&goal, &self.directory))
     }
 
     /// True when the modal has enough content to submit (a non-empty
@@ -332,7 +332,7 @@ impl PlanModalViewModel {
         options.insert("output".to_string(), self.output_preview_for_request(&goal));
         options.insert(
             "directory".to_string(),
-            self.directory.display().to_string(),
+            path_to_posix_string(&self.directory),
         );
         if !self.related_specs.is_empty() {
             options.insert("related-specs".to_string(), self.related_specs.join(","));
@@ -348,9 +348,9 @@ impl PlanModalViewModel {
     /// already validated that the goal is non-empty.
     fn output_preview_for_request(&self, stripped_goal: &str) -> String {
         if let Some(p) = &self.output_override {
-            return p.display().to_string();
+            return path_to_posix_string(p);
         }
-        infer_output_path(stripped_goal, &self.directory).display().to_string()
+        path_to_posix_string(&infer_output_path(stripped_goal, &self.directory))
     }
 }
 

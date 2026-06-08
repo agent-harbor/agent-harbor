@@ -19,11 +19,25 @@
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Path to the milestone-files format specification, surfaced into the
 /// outer-agent prompt as `{{MILESTONES_SPEC_PATH}}`.
 pub const MILESTONES_SPEC_PATH: &str = "ah-lib/specs/Milestones-Files.md";
+
+/// Serialize a path as a forward-slash string regardless of host platform.
+///
+/// The `output`, `directory`, and `related-specs` fields of a `/plan`
+/// request body are repository-relative POSIX paths that get substituted
+/// into the outer-agent prompt template and compared byte-for-byte across
+/// platforms (see `ip_m11_plan_action_tests::e2e_tui_plan_action_creates_task`
+/// and `specs/Public/Iterative-Planning.md` "Output path"). On Windows,
+/// `Path::join` introduces native `\` separators that would otherwise
+/// leak into the JSON body. This helper normalises them to `/` so the
+/// TUI and CLI emit identical bodies on every host.
+pub fn path_to_posix_string(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
 
 /// Default directory under which inferred output paths live, mirroring
 /// the CLI default for `ah plan --directory`.
