@@ -1358,7 +1358,18 @@ mod tests {
     #[test]
     fn test_measure_terminal_size() {
         skip_in_ci!("Terminal size measurement requires a real TTY, not available in CI");
-        // This test just verifies the measurement function works
+        // CI detection (CLAUDECODE-aware skip_in_ci) is not enough: the
+        // nextest runner inside a dev VM has neither CI nor a controlling
+        // TTY, so the ioctl below returns EWOULDBLOCK. Bail out cleanly
+        // when no TTY is connected — the test is meaningless without one.
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal()
+            && !std::io::stdout().is_terminal()
+            && !std::io::stderr().is_terminal()
+        {
+            eprintln!("test_measure_terminal_size: no TTY connected, skipping");
+            return;
+        }
         let size = common::measure_terminal_size().unwrap();
         assert!(size.cols > 0);
         assert!(size.rows > 0);
