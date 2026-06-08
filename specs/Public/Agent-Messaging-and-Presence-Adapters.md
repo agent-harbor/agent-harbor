@@ -1,10 +1,15 @@
-# Agent Messaging and Presence Adapters (AMPA) — Protocol Specification v1
+# Agent Messaging and Presence Adapters (AMPA) — Protocol Specification v1.1
 
-**Status:** Draft v1
+**Status:** Draft v1.1
 **Editor:** Agent Harbor Team
 **Last updated:** 2026-06-07
+**Versioning:** v1.1 is an additive extension of v1; v1 adapters and hosts interoperate with v1.1 peers without modification. New capability fields, the `ui_automation` adapter class, and the `inbound/human_attention` notification are all optional. Hosts and adapters declare `protocol_versions: [1, 1.1]` to indicate v1.1 support; the handshake (§4.1) picks the highest mutually-supported version.
 **Related specs:**
+
 - [External-Conversation-Routing.md](./External-Conversation-Routing.md) — the in-tree `ConversationalChannel` trait this protocol externalizes.
+- [Notification-Routing.md](./Notification-Routing.md) — the host's notification router that `inbound/human_attention` events surface through.
+- [Executor-Enrollment.md](./Executor-Enrollment.md) — §6.8 Capability Advertisement, which AMPA `required_executor_features` references.
+- [UI-Automation-Adapter-Authoring.md](./UI-Automation-Adapter-Authoring.md) — patterns for authoring adapters with `adapter_class: ui_automation`.
 - [Telegram-Chat.milestones.org](./Telegram-Chat.milestones.org), [Slack-Chat.milestones.org](./Slack-Chat.milestones.org), [GitHub-Channel.milestones.org](./GitHub-Channel.milestones.org), [GitLab-Channel.milestones.org](./GitLab-Channel.milestones.org), [Linear-Channel.milestones.org](./Linear-Channel.milestones.org), [Email-Channel.milestones.org](./Email-Channel.milestones.org), [WhatsApp-Channel.milestones.org](./WhatsApp-Channel.milestones.org), [IRC-Channel.milestones.org](./IRC-Channel.milestones.org), [Zulip-Channel.milestones.org](./Zulip-Channel.milestones.org), [Matrix-Channel.milestones.org](./Matrix-Channel.milestones.org) — the ten reference adapters.
 
 ---
@@ -13,22 +18,22 @@
 
 ### 1.1 What AMPA is
 
-The **Agent Messaging and Presence Adapter (AMPA) Protocol** is a vendor-neutral contract between an *Agent Harbor host* and an *adapter* that bridges to an external messaging or presence network (chat platforms, issue trackers, email, IRC, Matrix, voice services, custom enterprise systems, etc.). The protocol carries inbound events, outbound sends, context-fetch requests, binding lookups, credential mediation, agent tool invocations, and lifecycle control between the two peers.
+The **Agent Messaging and Presence Adapter (AMPA) Protocol** is a vendor-neutral contract between an _Agent Harbor host_ and an _adapter_ that bridges to an external messaging or presence network (chat platforms, issue trackers, email, IRC, Matrix, voice services, custom enterprise systems, etc.). The protocol carries inbound events, outbound sends, context-fetch requests, binding lookups, credential mediation, agent tool invocations, and lifecycle control between the two peers.
 
-AMPA is defined as a **typed message schema with documented stream semantics** (§3-§4). Concrete transports — JSON-RPC over stdio, JSON-RPC over WebSocket, SSZ over WebSocket, etc. — are *bindings* of the schema to specific wire encodings (§9). Adapters and hosts that implement different bindings of the same schema version remain interoperable up to the bindings they share.
+AMPA is defined as a **typed message schema with documented stream semantics** (§3-§4). Concrete transports — JSON-RPC over stdio, JSON-RPC over WebSocket, SSZ over WebSocket, etc. — are _bindings_ of the schema to specific wire encodings (§9). Adapters and hosts that implement different bindings of the same schema version remain interoperable up to the bindings they share.
 
 ### 1.2 What AMPA is NOT
 
 - AMPA is **not** an end-user protocol. It does not define how end users authenticate to messaging networks, nor how organizations register OAuth applications. Those are operator/admin concerns documented per network in the cutover runbooks.
 - AMPA is **not** a federation protocol. Each adapter mediates exactly one tenant×install relationship with the external network. Federation (Matrix, fediverse, etc.) is handled inside the adapter; the host sees a single logical install.
-- AMPA does not prescribe an LLM tool calling convention. AMPA carries tool *invocations*; the LLM's calling convention is the host's concern (MCP, OpenAI tool-calling, Anthropic's tool-use, etc.).
-- AMPA does not standardize the *network-side* protocols (Telegram Bot API, Matrix Client-Server API, etc.). Each adapter speaks whatever the network requires. AMPA only standardizes the *host↔adapter* boundary.
+- AMPA does not prescribe an LLM tool calling convention. AMPA carries tool _invocations_; the LLM's calling convention is the host's concern (MCP, OpenAI tool-calling, Anthropic's tool-use, etc.).
+- AMPA does not standardize the _network-side_ protocols (Telegram Bot API, Matrix Client-Server API, etc.). Each adapter speaks whatever the network requires. AMPA only standardizes the _host↔adapter_ boundary.
 
 ### 1.3 Goals
 
 1. **One contract; many networks.** The same message types and semantics serve chat platforms (sliding-window), issue trackers (bounded-thread), email (long-poll mailbox), real-time protocols (IRC gateway), federated networks (Matrix), and async queues (Twilio).
 2. **One contract; many wires.** The abstract schema admits multiple transport bindings without semantic drift.
-3. **Per-adapter extensibility.** Adapters declare *custom agentic tools* that surface to the agent's LLM when an install is bound, expanding the network-agnostic tool set with network-specific capabilities (Slack Block Kit pickers, GitHub PR review-resolve flows, Linear agent-session activities, etc.).
+3. **Per-adapter extensibility.** Adapters declare _custom agentic tools_ that surface to the agent's LLM when an install is bound, expanding the network-agnostic tool set with network-specific capabilities (Slack Block Kit pickers, GitHub PR review-resolve flows, Linear agent-session activities, etc.).
 4. **Tenant-safe.** Adapters never see plaintext credentials at rest, never touch the host's database, and have a scoped permission surface. The reference SDK enforces this by construction.
 5. **Operationally clean.** Adapters run as separate OS processes. Host restarts respawn adapters; adapter crashes restart with backoff; the protocol's state model permits resume-from-checkpoint without event loss.
 6. **Forward-compatible.** A v1 adapter must still work when the host upgrades to v1.x; an adapter that does not implement an optional method must be ignored cleanly. Major version bumps require explicit negotiation.
@@ -43,7 +48,7 @@ AMPA is defined as a **typed message schema with documented stream semantics** (
 - **Channel type** — The string identifier of an adapter (`telegram` | `slack` | `github` | …). Stored on the install row; AMPA adapters declare which channel type they handle in their manifest.
 - **Binding** — A `chat_user_bindings` / `chat_room_bindings` / `chat_project_bindings` row that resolves an external identity to an Agent Harbor user/workspace.
 - **Session** — One live duplex stream between a host and an adapter, associated with one install row. The session's lifetime is bounded by `initialize` and graceful or abrupt termination.
-- **Message** — A discrete, typed unit of protocol traffic. AMPA messages are *requests*, *responses*, or *notifications* (§3.4).
+- **Message** — A discrete, typed unit of protocol traffic. AMPA messages are _requests_, _responses_, or _notifications_ (§3.4).
 - **Method** — The string identifier of a request or notification (e.g., `outbound/send`, `notifications/inbound_message`).
 - **Capability descriptor** — A handshake-declared value describing how the adapter behaves on one axis (conversation unit, body format, auth model, etc.) — see §7.
 - **Custom tool** — An adapter-declared agentic capability the LLM can invoke when an install of that channel type is in scope (§6).
@@ -89,16 +94,16 @@ Both peers MAY initiate requests and emit notifications after the handshake comp
 
 AMPA presumes the underlying transport provides a **duplex stream** with the following properties. Bindings (§9) MUST realize all of these. Transports that cannot honor a property cannot bind AMPA.
 
-| # | Property | Statement |
-|---|----------|-----------|
-| S1 | **Reliable** | Every message either arrives at the peer in full or the stream is reported as failed to both peers. No silent truncation. |
-| S2 | **In-order per direction** | Messages sent in order A → B → C from one peer arrive at the other peer in the order A, B, C. |
-| S3 | **Framed** | Discrete message boundaries are preserved; the recipient receives a sequence of whole messages, not a byte stream. |
-| S4 | **Bidirectional** | Either peer can send a message at any time after the handshake completes. There is no "client speaks, server responds" asymmetry. |
-| S5 | **Half-closeable** | Either peer can signal "no further messages from this side" while still accepting messages from the other side, enabling graceful shutdown. |
-| S6 | **Backpressured** | The receiver can signal "slow down" to the sender. The mechanism is transport-specific; the schema-level effect is that a sender MUST NOT silently drop messages because of pressure. |
-| S7 | **Authenticated and confidential at the transport layer** | The transport binding MUST specify how the peers establish each other's identity and how the channel is protected from eavesdropping/tampering. For stdio bindings this is implicit (the host spawned the adapter). For network bindings (WebSocket, TCP), TLS + mutual auth or equivalent is REQUIRED. |
-| S8 | **Errored cleanly** | If the stream fails, both peers MUST observe a definitive failure event. The protocol does not require explicit retry; reconnection is a session-level concern (§4.5). |
+| #   | Property                                                  | Statement                                                                                                                                                                                                                                                                                               |
+| --- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| S1  | **Reliable**                                              | Every message either arrives at the peer in full or the stream is reported as failed to both peers. No silent truncation.                                                                                                                                                                               |
+| S2  | **In-order per direction**                                | Messages sent in order A → B → C from one peer arrive at the other peer in the order A, B, C.                                                                                                                                                                                                           |
+| S3  | **Framed**                                                | Discrete message boundaries are preserved; the recipient receives a sequence of whole messages, not a byte stream.                                                                                                                                                                                      |
+| S4  | **Bidirectional**                                         | Either peer can send a message at any time after the handshake completes. There is no "client speaks, server responds" asymmetry.                                                                                                                                                                       |
+| S5  | **Half-closeable**                                        | Either peer can signal "no further messages from this side" while still accepting messages from the other side, enabling graceful shutdown.                                                                                                                                                             |
+| S6  | **Backpressured**                                         | The receiver can signal "slow down" to the sender. The mechanism is transport-specific; the schema-level effect is that a sender MUST NOT silently drop messages because of pressure.                                                                                                                   |
+| S7  | **Authenticated and confidential at the transport layer** | The transport binding MUST specify how the peers establish each other's identity and how the channel is protected from eavesdropping/tampering. For stdio bindings this is implicit (the host spawned the adapter). For network bindings (WebSocket, TCP), TLS + mutual auth or equivalent is REQUIRED. |
+| S8  | **Errored cleanly**                                       | If the stream fails, both peers MUST observe a definitive failure event. The protocol does not require explicit retry; reconnection is a session-level concern (§4.5).                                                                                                                                  |
 
 A binding MAY also provide:
 
@@ -140,7 +145,7 @@ AMPA defines the following ordering rules. Bindings MUST preserve them.
 
 **O4. Same-install notification ordering.** Notifications referring to the same `install_id` AND the same `binding_id` (or the same `platform_user_id`, or the same `platform_chat_id`) MUST be delivered in causal order from the originating peer. Cross-resource notifications MAY interleave freely.
 
-> Example: an adapter that observes a user say two things in a chat MUST send the two `notifications/inbound_message` events in the order the user said them. An adapter that observes a user in *room A* and another user in *room B* MAY send those notifications in either order, as long as each per-room sequence is preserved.
+> Example: an adapter that observes a user say two things in a chat MUST send the two `notifications/inbound_message` events in the order the user said them. An adapter that observes a user in _room A_ and another user in _room B_ MAY send those notifications in either order, as long as each per-room sequence is preserved.
 
 **O5. Shutdown is last.** Notification `lifecycle/shutdown_intent`, when used, MUST be the last message a peer sends before half-closing its send side (§4.4).
 
@@ -148,10 +153,10 @@ AMPA defines the following ordering rules. Bindings MUST preserve them.
 
 ### 3.6 What AMPA does not specify at this layer
 
-- *Encoding of identifiers.* `request_id` is a binding-typed value (e.g., 64-bit integer for SSZ, string-or-integer for JSON-RPC).
-- *Maximum message size.* Bindings document their limits and how oversized messages are handled. Schema MAY indicate when a payload is expected to be large (e.g., `fetch/thread`); the adapter MAY paginate at the application layer.
-- *Concurrency limits.* The host MAY have multiple Requests in flight simultaneously; the adapter MAY too. The application-layer methods document whether they are safe to interleave (§5.4).
-- *Idle behavior.* Bindings document keepalive expectations; the application layer's `notifications/heartbeat` (§5.3) is the schema-level expectation.
+- _Encoding of identifiers._ `request_id` is a binding-typed value (e.g., 64-bit integer for SSZ, string-or-integer for JSON-RPC).
+- _Maximum message size._ Bindings document their limits and how oversized messages are handled. Schema MAY indicate when a payload is expected to be large (e.g., `fetch/thread`); the adapter MAY paginate at the application layer.
+- _Concurrency limits._ The host MAY have multiple Requests in flight simultaneously; the adapter MAY too. The application-layer methods document whether they are safe to interleave (§5.4).
+- _Idle behavior._ Bindings document keepalive expectations; the application layer's `notifications/heartbeat` (§5.3) is the schema-level expectation.
 
 ---
 
@@ -209,7 +214,7 @@ If the host and adapter share no compatible protocol version, the adapter MUST r
 
 The handshake completes when the host receives the Response. From that moment, either peer MAY issue any method permitted by the agreed capabilities.
 
-> *Note.* AMPA versioning is per-session: each session begins with a fresh negotiation. An adapter that adds a method at v1.4 can be ignored by a v1.0 host; the host simply doesn't call it.
+> _Note._ AMPA versioning is per-session: each session begins with a fresh negotiation. An adapter that adds a method at v1.4 can be ignored by a v1.0 host; the host simply doesn't call it.
 
 ### 4.2 Active state
 
@@ -266,88 +271,118 @@ This section enumerates the v1 methods. Each entry gives method name, direction,
 
 > Notation: **H → A** = host calls adapter. **A → H** = adapter calls host. **Req** = Request. **Notif** = Notification.
 
-### 5.1 init/* — handshake
+### 5.1 init/\* — handshake
 
-| Method | Dir | Kind | Purpose |
-|---|---|---|---|
-| `init/initialize` | H → A | Req | Negotiate version, exchange capabilities, register custom tools. §4.1. MUST be first. |
-| `init/refresh_capabilities` | H → A | Req | Renegotiate capabilities mid-session (rare — adapter feature-flag flip). Adapter SHOULD support if its capabilities can change at runtime. |
+| Method                      | Dir   | Kind | Purpose                                                                                                                                    |
+| --------------------------- | ----- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `init/initialize`           | H → A | Req  | Negotiate version, exchange capabilities, register custom tools. §4.1. MUST be first.                                                      |
+| `init/refresh_capabilities` | H → A | Req  | Renegotiate capabilities mid-session (rare — adapter feature-flag flip). Adapter SHOULD support if its capabilities can change at runtime. |
 
-### 5.2 inbound/* — adapter pushes events to host
+### 5.2 inbound/\* — adapter pushes events to host
 
-| Method | Dir | Kind | Purpose |
-|---|---|---|---|
-| `inbound/message` | A → H | Notif | An end-user message arrived from the network. Payload includes the network-agnostic `InboundMessage` (§11). The host's dispatcher applies attention model + binding lookup + agent dispatch. |
-| `inbound/thread_event` | A → H | Notif | A thread-level event in a BoundedThread adapter (issue opened, PR closed, etc.). Distinct from `inbound/message` so hosts can route differently. |
-| `inbound/presence` | A → H | Notif | A user came online / went offline (where the network exposes presence). Optional. |
-| `inbound/membership_change` | A → H | Notif | A room/channel membership changed (user joined, left, was kicked). Used for room-binding lifecycle. |
-| `inbound/auth_event` | A → H | Notif | The network signaled an auth lifecycle event (token expired, install revoked, OAuth refresh required). Triggers host-side reauth flow. |
-| `inbound/relay_payload` | A → H | Notif | The adapter received a relay-mode webhook the host should index in `chat_webhook_deliveries`. Used by SendGrid/Mailgun/Postmark email relays and similar. |
+| Method                      | Dir   | Kind  | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------------- | ----- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `inbound/message`           | A → H | Notif | An end-user message arrived from the network. Payload includes the network-agnostic `InboundMessage` (§11). The host's dispatcher applies attention model + binding lookup + agent dispatch.                                                                                                                                                                                                                                                                                                                                       |
+| `inbound/thread_event`      | A → H | Notif | A thread-level event in a BoundedThread adapter (issue opened, PR closed, etc.). Distinct from `inbound/message` so hosts can route differently.                                                                                                                                                                                                                                                                                                                                                                                   |
+| `inbound/presence`          | A → H | Notif | A user came online / went offline (where the network exposes presence). Optional.                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `inbound/membership_change` | A → H | Notif | A room/channel membership changed (user joined, left, was kicked). Used for room-binding lifecycle.                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `inbound/auth_event`        | A → H | Notif | The network signaled an auth lifecycle event (token expired, install revoked, OAuth refresh required). Triggers host-side reauth flow.                                                                                                                                                                                                                                                                                                                                                                                             |
+| `inbound/relay_payload`     | A → H | Notif | The adapter received a relay-mode webhook the host should index in `chat_webhook_deliveries`. Used by SendGrid/Mailgun/Postmark email relays and similar.                                                                                                                                                                                                                                                                                                                                                                          |
+| `inbound/human_attention`   | A → H | Notif | **v1.1.** The adapter needs human attention (login expired, CAPTCHA, ToS prompt, 2FA, account flagged, ambiguous UI state). The host publishes a `Notification` via [Notification Routing](./Notification-Routing.md) and awaits a response. Adapter sets `correlation_id` so the host's reply (delivered as a `tool/event` or as a follow-up `inbound/human_attention_response` notification per the negotiated `attention_response_mode`) can be matched. Only adapters declaring `may_request_human_attention = true` may emit. |
 
 All inbound notifications carry `delivery_id` when available, `install_id` (always), and a per-event causal timestamp.
 
-### 5.3 outbound/*, health/*, lifecycle/*
+#### `inbound/human_attention` payload (v1.1)
 
-| Method | Dir | Kind | Purpose |
-|---|---|---|---|
-| `outbound/send` | H → A | Req | Send a message to the network. Payload is an `OutboundMessage` (§11) with target reference (room/channel/user/thread), body, optional thread context, optional rendering hints. Result carries the platform-side message id and any platform-specific receipt data. |
-| `outbound/edit` | H → A | Req | Edit a previously sent message (networks that support edits). Optional capability. |
-| `outbound/delete` | H → A | Req | Delete a previously sent message. Optional. |
-| `outbound/reaction` | H → A | Req | Add/remove a reaction. Optional. |
-| `health/heartbeat` | both | Notif | Periodic liveness. Default cadence 30s; bindings MAY override. Carries cumulative metric counters in the payload. |
-| `health/budget_update` | H → A | Notif | Host advises adapter of remaining per-method quota (e.g., "you have 100 outbound/send budgets remaining this minute"). Optional. |
-| `health/alert` | A → H | Notif | Adapter signals a degraded condition (rate-limited, mailbox unreachable, peer-server quit IRC) the host should reflect in `install.last_error`. |
-| `lifecycle/shutdown_intent` | both | Notif | Graceful shutdown signal. §4.4. |
-| `lifecycle/pause` | H → A | Req | Pause inbound delivery without tearing down the session. Useful for tenant suspend, maintenance windows. The adapter MUST stop emitting `inbound/*` until `lifecycle/resume`. |
-| `lifecycle/resume` | H → A | Req | Resume after pause. |
+```json
+{
+  "correlation_id": "ulid-here",
+  "kind": "two_factor | captcha | login_expired | tos_prompt | account_flagged | attention",
+  "title": "Short summary surfaced to user",
+  "body": "Optional longer description",
+  "body_format": "text | markdown | html",
+  "expect_response": true,
+  "response_schema": {
+    /* JSON Schema */
+  },
+  "urgency": "low | medium | high | critical",
+  "expires_in_secs": 300,
+  "visual_handoff_url": "https://...optional",
+  "extras": {
+    /* adapter-specific */
+  }
+}
+```
 
-### 5.4 fetch/* — host reads context from adapter
+When `expect_response = true`, the host responds via the same correlation through:
+
+- `tool/event` notification carrying `{ correlation_id, response: ResponsePayload }`, if the adapter declared `attention_response_mode = "tool_event"` in `init/initialize`; or
+- `outbound/send`-style `attention_response` request, if `attention_response_mode = "request"`.
+
+The adapter unblocks its in-progress operation upon receipt.
+
+### 5.3 outbound/_, health/_, lifecycle/\*
+
+| Method                      | Dir   | Kind  | Purpose                                                                                                                                                                                                                                                             |
+| --------------------------- | ----- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `outbound/send`             | H → A | Req   | Send a message to the network. Payload is an `OutboundMessage` (§11) with target reference (room/channel/user/thread), body, optional thread context, optional rendering hints. Result carries the platform-side message id and any platform-specific receipt data. |
+| `outbound/edit`             | H → A | Req   | Edit a previously sent message (networks that support edits). Optional capability.                                                                                                                                                                                  |
+| `outbound/delete`           | H → A | Req   | Delete a previously sent message. Optional.                                                                                                                                                                                                                         |
+| `outbound/reaction`         | H → A | Req   | Add/remove a reaction. Optional.                                                                                                                                                                                                                                    |
+| `health/heartbeat`          | both  | Notif | Periodic liveness. Default cadence 30s; bindings MAY override. Carries cumulative metric counters in the payload.                                                                                                                                                   |
+| `health/budget_update`      | H → A | Notif | Host advises adapter of remaining per-method quota (e.g., "you have 100 outbound/send budgets remaining this minute"). Optional.                                                                                                                                    |
+| `health/alert`              | A → H | Notif | Adapter signals a degraded condition (rate-limited, mailbox unreachable, peer-server quit IRC) the host should reflect in `install.last_error`.                                                                                                                     |
+| `lifecycle/shutdown_intent` | both  | Notif | Graceful shutdown signal. §4.4.                                                                                                                                                                                                                                     |
+| `lifecycle/pause`           | H → A | Req   | Pause inbound delivery without tearing down the session. Useful for tenant suspend, maintenance windows. The adapter MUST stop emitting `inbound/*` until `lifecycle/resume`.                                                                                       |
+| `lifecycle/resume`          | H → A | Req   | Resume after pause.                                                                                                                                                                                                                                                 |
+
+### 5.4 fetch/\* — host reads context from adapter
 
 The fetch methods are the agent's read-side surface for context the host's local cache does not have.
 
-| Method | Dir | Kind | Purpose |
-|---|---|---|---|
-| `fetch/thread` | H → A | Req | BoundedThread adapters: return the full thread body + comments. The agent's invocation-context builder calls this on the addressed thread. |
-| `fetch/recent_history` | H → A | Req | SlidingWindow adapters: return the last N messages in a room/conversation. Falls back to the host's buffered `channel_messages` for adapters that don't expose history. |
-| `fetch/user_profile` | H → A | Req | Return the user record (display name, email-when-permitted, network-role-when-permitted) for a platform_user_id. Backs the agent's `chat_get_user` tool. |
-| `fetch/room_members` | H → A | Req | Return the current members of a room. Backs `chat_list_room_members`. |
-| `fetch/search_messages` | H → A | Req | Optional. When the network has a native message-search API (Slack, Zulip, Teams, JIRA), the adapter exposes it here. Adapters that lack native search MAY return `unsupported` (§14); the host falls back to its buffered index. |
+| Method                  | Dir   | Kind | Purpose                                                                                                                                                                                                                          |
+| ----------------------- | ----- | ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fetch/thread`          | H → A | Req  | BoundedThread adapters: return the full thread body + comments. The agent's invocation-context builder calls this on the addressed thread.                                                                                       |
+| `fetch/recent_history`  | H → A | Req  | SlidingWindow adapters: return the last N messages in a room/conversation. Falls back to the host's buffered `channel_messages` for adapters that don't expose history.                                                          |
+| `fetch/user_profile`    | H → A | Req  | Return the user record (display name, email-when-permitted, network-role-when-permitted) for a platform_user_id. Backs the agent's `chat_get_user` tool.                                                                         |
+| `fetch/room_members`    | H → A | Req  | Return the current members of a room. Backs `chat_list_room_members`.                                                                                                                                                            |
+| `fetch/search_messages` | H → A | Req  | Optional. When the network has a native message-search API (Slack, Zulip, Teams, JIRA), the adapter exposes it here. Adapters that lack native search MAY return `unsupported` (§14); the host falls back to its buffered index. |
 
-These methods are *idempotent and safe to interleave*. A host may have multiple `fetch/*` requests outstanding simultaneously.
+These methods are _idempotent and safe to interleave_. A host may have multiple `fetch/*` requests outstanding simultaneously.
 
-### 5.5 binding/* and credential/* — host services exposed to adapter
+### 5.5 binding/\* and credential/\* — host services exposed to adapter
 
 These methods are A → H. The host is the keymaster and the source of truth for bindings.
 
-| Method | Dir | Kind | Purpose |
-|---|---|---|---|
-| `binding/lookup_user` | A → H | Req | "Is `platform_user_id=X` bound to an AH user?" Adapter calls when it needs the allowlist check; the host's reply is `bound | unbound | revoked`. |
-| `binding/lookup_room` | A → H | Req | "Is `platform_chat_id=X` bound to an AH workspace?" |
-| `binding/lookup_project` | A → H | Req | "Is `platform_project_id=X` bound?" |
-| `binding/list_user_workspaces` | A → H | Req | "What workspaces can `platform_user_id=X` reach?" Backs the Flow-B picker rendering. |
-| `credential/fetch_install` | A → H | Req | Adapter requests its install's decrypted credentials (network bot tokens, OAuth tokens, IMAP/SMTP passwords, etc.). The host's response is scoped: only credentials for installs matching this session's channel type. Adapters SHOULD cache results in memory only and NEVER persist them. |
-| `credential/rotate_oauth` | A → H | Req | Adapter completed an OAuth token refresh; new tokens persisted in `install_metadata`. |
-| `idempotency/check_delivery` | A → H | Req | Adapter asks "have you already processed `delivery_id=X`?" Host returns `seen | unseen`. Adapter SHOULD pre-flight every inbound event before dispatching to the agent. |
+| Method                         | Dir   | Kind | Purpose                                                                                                                                                                                                                                                                                     |
+| ------------------------------ | ----- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `binding/lookup_user`          | A → H | Req  | "Is `platform_user_id=X` bound to an AH user?" Adapter calls when it needs the allowlist check; the host's reply is `bound \| unbound \| revoked`.                                                                                                                                          |
+| `binding/lookup_room`          | A → H | Req  | "Is `platform_chat_id=X` bound to an AH workspace?"                                                                                                                                                                                                                                         |
+| `binding/lookup_project`       | A → H | Req  | "Is `platform_project_id=X` bound?"                                                                                                                                                                                                                                                         |
+| `binding/list_user_workspaces` | A → H | Req  | "What workspaces can `platform_user_id=X` reach?" Backs the Flow-B picker rendering.                                                                                                                                                                                                        |
+| `credential/fetch_install`     | A → H | Req  | Adapter requests its install's decrypted credentials (network bot tokens, OAuth tokens, IMAP/SMTP passwords, etc.). The host's response is scoped: only credentials for installs matching this session's channel type. Adapters SHOULD cache results in memory only and NEVER persist them. |
+| `credential/rotate_oauth`      | A → H | Req  | Adapter completed an OAuth token refresh; new tokens persisted in `install_metadata`.                                                                                                                                                                                                       |
+| `idempotency/check_delivery`   | A → H | Req  | Adapter asks "have you already processed `delivery_id=X`?" Host returns `seen \| unseen`. Adapter SHOULD pre-flight every inbound event before dispatching to the agent.                                                                                                                    |
 
 Hosts MUST authorize every adapter request against the session's install scope. An adapter MUST NOT be able to read another install's credentials, even if it tries.
 
-### 5.6 state/* — opaque-state checkpoint and resume
+### 5.6 state/\* — opaque-state checkpoint and resume
 
-| Method | Dir | Kind | Purpose |
-|---|---|---|---|
-| `state/save` | A → H | Req | Adapter checkpoints opaque state (Matrix since-token, Zulip queue cursor, IMAP UID-NEXT, etc.). Host persists in `install_metadata.adapter_state`. Payload is a byte-string; host treats it as opaque. |
-| `state/load` | A → H | Req | Adapter retrieves the last persisted state at session start. Returns the bytes and a `saved_at` timestamp. |
-| `state/clear` | A → H | Req | Adapter requests the host discard persisted state (post-reset, after re-auth). |
+| Method        | Dir   | Kind | Purpose                                                                                                                                                                                                |
+| ------------- | ----- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `state/save`  | A → H | Req  | Adapter checkpoints opaque state (Matrix since-token, Zulip queue cursor, IMAP UID-NEXT, etc.). Host persists in `install_metadata.adapter_state`. Payload is a byte-string; host treats it as opaque. |
+| `state/load`  | A → H | Req  | Adapter retrieves the last persisted state at session start. Returns the bytes and a `saved_at` timestamp.                                                                                             |
+| `state/clear` | A → H | Req  | Adapter requests the host discard persisted state (post-reset, after re-auth).                                                                                                                         |
 
 Per §3.5 O4, `state/save` for the same install MUST be ordered: a later `state/save` overwrites the earlier. The adapter SHOULD include a monotonic `epoch` to detect out-of-order persistence.
 
-### 5.7 tool/* — agentic-tool invocation
+### 5.7 tool/\* — agentic-tool invocation
 
-| Method | Dir | Kind | Purpose |
-|---|---|---|---|
-| `tool/invoke` | H → A | Req | Host invokes a custom tool (§6) declared by the adapter. Payload carries tool name + JSON-Schema-validated args. Result carries the tool's typed return value. |
-| `tool/event` | A → H | Notif | The adapter pushes an asynchronous tool-event back to the host (e.g., the user clicked an interactive button the adapter posted via a tool earlier). The host routes to the agent's tool-event stream. |
-| `tool/cancel` | H → A | Req | Cancel an in-flight long-running tool invocation. Adapter SHOULD honor by aborting and returning a `cancelled` error. |
+| Method        | Dir   | Kind  | Purpose                                                                                                                                                                                                |
+| ------------- | ----- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tool/invoke` | H → A | Req   | Host invokes a custom tool (§6) declared by the adapter. Payload carries tool name + JSON-Schema-validated args. Result carries the tool's typed return value.                                         |
+| `tool/event`  | A → H | Notif | The adapter pushes an asynchronous tool-event back to the host (e.g., the user clicked an interactive button the adapter posted via a tool earlier). The host routes to the agent's tool-event stream. |
+| `tool/cancel` | H → A | Req   | Cancel an in-flight long-running tool invocation. Adapter SHOULD honor by aborting and returning a `cancelled` error.                                                                                  |
 
 ---
 
@@ -369,11 +404,15 @@ A custom tool is declared in the adapter's manifest (§8) and re-confirmed in th
     "required": ["channel_id", "user_id", "title", "options"],
     "properties": {
       "channel_id": { "type": "string" },
-      "user_id":    { "type": "string" },
-      "title":      { "type": "string" },
+      "user_id": { "type": "string" },
+      "title": { "type": "string" },
       "options": {
         "type": "array",
-        "items": { "type": "object", "properties": { "id": {"type": "string"}, "label": {"type": "string"} }, "required": ["id", "label"] }
+        "items": {
+          "type": "object",
+          "properties": { "id": { "type": "string" }, "label": { "type": "string" } },
+          "required": ["id", "label"]
+        }
       }
     }
   },
@@ -420,20 +459,65 @@ To avoid every adapter re-declaring the same tools, AMPA defines a small set of 
 
 The host renders network-agnostic UX and routing based on capability values the adapter declares. v1 capabilities (matches the in-tree `ConversationalChannel` trait):
 
-| Capability | Type | Examples |
-|---|---|---|
-| `channel_type` | string | `"telegram"`, `"slack"`, `"github"`, `"custom-foo"` |
-| `conversation_unit` | enum | `sliding_window` \| `bounded_thread` \| `hybrid` (per-context, see below) |
-| `body_format` | enum | `plain_text` \| `markdown` \| `gfm_markdown` \| `slack_mrkdwn` \| `slack_block_kit` \| `matrix_message` \| `adaptive_card` \| `email_multipart` \| `whatsapp_template` |
-| `mention_resolution` | discriminated union | `addressed` \| `event_driven` \| `string_match { bot_handle }` \| `structured_field { field_path }` |
-| `auth_model` | discriminated union | `bot_token` \| `oauth_with_refresh { scopes }` \| `github_app_like { app_pem_path, installation_id_field }` \| `email_mailbox` \| `credentials` \| `api_key` \| `access_token` |
-| `webhook_signature_scheme` | discriminated union | `none` \| `hmac_sha256 { header, secret_source }` \| `ed25519 { header }` \| `shared_secret { header }` |
-| `recommended_inbound_transport` | enum | `webhook` \| `long_poll` \| `gateway_ws` \| `mailbox_poll` \| `irc_gateway` |
-| `attention_capability` | enum | `full_read_act_on_mention` \| `mention_only_backfill_on_invoke` \| `per_room { lookup }` |
-| `supports_threading` | enum | `none` \| `flat_replies` \| `bounded_threads` \| `topic_scoped` |
-| `supports_attachments` | bool | true / false |
-| `supports_voice` | bool | (forward-looking) |
-| `delivery_id_header` | optional string | `"X-GitHub-Delivery"`, `"webhook-id"`, `"Linear-Delivery"`, `"Message-ID"` |
+| Capability                      | Type                | Examples                                                                                                                                                                       |
+| ------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `channel_type`                  | string              | `"telegram"`, `"slack"`, `"github"`, `"custom-foo"`                                                                                                                            |
+| `conversation_unit`             | enum                | `sliding_window` \| `bounded_thread` \| `hybrid` (per-context, see below)                                                                                                      |
+| `body_format`                   | enum                | `plain_text` \| `markdown` \| `gfm_markdown` \| `slack_mrkdwn` \| `slack_block_kit` \| `matrix_message` \| `adaptive_card` \| `email_multipart` \| `whatsapp_template`         |
+| `mention_resolution`            | discriminated union | `addressed` \| `event_driven` \| `string_match { bot_handle }` \| `structured_field { field_path }`                                                                            |
+| `auth_model`                    | discriminated union | `bot_token` \| `oauth_with_refresh { scopes }` \| `github_app_like { app_pem_path, installation_id_field }` \| `email_mailbox` \| `credentials` \| `api_key` \| `access_token` |
+| `webhook_signature_scheme`      | discriminated union | `none` \| `hmac_sha256 { header, secret_source }` \| `ed25519 { header }` \| `shared_secret { header }`                                                                        |
+| `recommended_inbound_transport` | enum                | `webhook` \| `long_poll` \| `gateway_ws` \| `mailbox_poll` \| `irc_gateway`                                                                                                    |
+| `attention_capability`          | enum                | `full_read_act_on_mention` \| `mention_only_backfill_on_invoke` \| `per_room { lookup }`                                                                                       |
+| `supports_threading`            | enum                | `none` \| `flat_replies` \| `bounded_threads` \| `topic_scoped`                                                                                                                |
+| `supports_attachments`          | bool                | true / false                                                                                                                                                                   |
+| `supports_voice`                | bool                | (forward-looking)                                                                                                                                                              |
+| `delivery_id_header`            | optional string     | `"X-GitHub-Delivery"`, `"webhook-id"`, `"Linear-Delivery"`, `"Message-ID"`                                                                                                     |
+
+### 7.1 v1.1 capability additions
+
+The following capability fields are additive in v1.1. Hosts that do not understand them treat them as defaults (`adapter_class = api_native`, `requires_*` = false, `may_request_human_attention = false`).
+
+| Capability                    | Type                       | Examples                                                                                                                                            |
+| ----------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `adapter_class`               | enum                       | `api_native` \| `ui_automation`                                                                                                                     |
+| `required_executor_features`  | array of `RequiredFeature` | `[{ name: "browser.automation", version_req: ">=1.0" }, { name: "messaging.imessage", version_req: ">=1.0", scope_required: "PerSessionAccount" }]` |
+| `requires_browser_profile`    | bool                       | `true` for adapters that drive `ah browser`                                                                                                         |
+| `requires_desktop_session`    | bool                       | `true` for adapters that drive `ah desktop`                                                                                                         |
+| `requires_human_bootstrap`    | bool                       | `true` for adapters whose first session needs a one-time human login                                                                                |
+| `may_request_human_attention` | bool                       | `true` if the adapter emits `inbound/human_attention` notifications                                                                                 |
+| `session_persistence`         | enum                       | `cookies_in_profile` \| `passwordstore_with_unlock` \| `tokens_in_install`                                                                          |
+| `expected_volume`             | enum                       | `low_marketing` \| `moderate_support` \| `high_throughput` — sizing hint for placement and rate-limit defaults                                      |
+| `terms_of_service_url`        | optional string            | URL to the platform's ToS; surfaced in install UI for `ui_automation` adapters as a compliance prompt                                               |
+
+`RequiredFeature` follows the schema declared in [Executor-Enrollment.md § 6.8 Capability Advertisement](./Executor-Enrollment.md#68-capability-advertisement):
+
+```json
+{
+  "name": "browser.automation",
+  "version_req": ">=1.0",
+  "attribute_constraints": [{ "kind": "Contains", "key": "engines", "value": "chromium" }],
+  "scope_required": null
+}
+```
+
+When a session is launched for an install whose adapter declares non-empty `required_executor_features`, the host scheduler uses these constraints as inputs to the placement algorithm (§6.8). A session for which no executor advertises the required features fails with `NoMatchingExecutor` and surfaces the unmet constraint to the operator.
+
+### 7.2 `adapter_class` semantics
+
+`api_native`: the adapter speaks the network's official API (Bot API, REST, WebSocket gateway, IMAP/SMTP, etc.). No browser or desktop session is required. The default for all v1 reference adapters.
+
+`ui_automation`: the adapter drives a real client UI as if it were a human user — `ah browser` for web clients (Mastodon, Bluesky, Threads, Reddit, Twitter/X, LinkedIn, etc.), `ah desktop` for native clients (iMessage on macOS, Signal Desktop, WeChat/KakaoTalk Desktop). The host MUST:
+
+1. Render a compliance prompt on install referencing the `terms_of_service_url` and requiring explicit operator acknowledgement.
+2. Default sandbox profile to VM-class for the adapter's session (§10).
+3. Default network egress allowlist to the platform's domains plus the adapter's LLM/API endpoints.
+4. Apply tighter rate-limit defaults (`expected_volume` adjusts these downward for `low_marketing`).
+5. Bind the adapter to a specific `agent_browser_profile_id` or `desktop_session_id` per install.
+
+See [UI-Automation-Adapter-Authoring.md](./UI-Automation-Adapter-Authoring.md) for the patterns adapters of this class follow.
+
+---
 
 The `hybrid` value for `conversation_unit` instructs the host that the adapter additionally implements `init/conversation_unit_for_context` to resolve the unit per inbound. Zulip is the reference example (stream-level sliding window + topic-level bounded thread).
 
@@ -470,12 +554,28 @@ The manifest is a JSON document (`<adapter-name>.json`) that:
     "conversation_unit": "sliding_window",
     "body_format": "slack_block_kit",
     "mention_resolution": { "kind": "structured_field", "field_path": "authorizations.0.user_id" },
-    "auth_model": { "kind": "oauth_with_refresh", "scopes": ["chat:write", "channels:history", "..."] },
-    "webhook_signature_scheme": { "kind": "hmac_sha256", "header": "X-Slack-Signature", "secret_source": "OrgInstall" },
+    "auth_model": {
+      "kind": "oauth_with_refresh",
+      "scopes": ["chat:write", "channels:history", "..."]
+    },
+    "webhook_signature_scheme": {
+      "kind": "hmac_sha256",
+      "header": "X-Slack-Signature",
+      "secret_source": "OrgInstall"
+    },
     "recommended_inbound_transport": "webhook",
     "attention_capability": "full_read_act_on_mention",
     "supports_threading": "flat_replies",
-    "supports_attachments": true
+    "supports_attachments": true,
+
+    "adapter_class": "api_native",
+    "required_executor_features": [],
+    "requires_browser_profile": false,
+    "requires_desktop_session": false,
+    "requires_human_bootstrap": false,
+    "may_request_human_attention": false,
+    "session_persistence": "tokens_in_install",
+    "expected_volume": "moderate_support"
   },
   "install_form_schema": {
     "fields": [
@@ -535,6 +635,82 @@ No per-adapter REST handler is needed. The form schema is the contract.
 
 Some adapters (Slack, GitHub) hold one connection per install and benefit from a per-install process. Others (a stateless REST-only adapter) can multiplex many installs through one process. The manifest's `process_lifecycle` declares which mode the adapter prefers. The host MAY override based on operational policy (e.g., always isolate untrusted adapters one-per-install).
 
+### 8.5 UI-automation manifest example (v1.1)
+
+Adapters with `adapter_class: ui_automation` declare browser/desktop binding requirements, executor feature requirements, and `may_request_human_attention: true`. Example for a Mastodon UI-automation adapter:
+
+```json
+{
+  "schema_version": "ampa-manifest/v1.1",
+  "name": "ah-adapter-mastodon-ui",
+  "channel_type": "mastodon",
+  "version": "1.0.0",
+  "protocol_versions": [1, 1.1],
+  "binary": "/usr/local/lib/ah-adapters/mastodon-ui/ah-adapter-mastodon-ui",
+  "args": ["serve", "--stdio"],
+  "transport": { "kind": "stdio_json_rpc", "framing": "newline_delimited" },
+  "capabilities": {
+    "conversation_unit": "sliding_window",
+    "body_format": "markdown",
+    "mention_resolution": { "kind": "string_match", "bot_handle": "@bot" },
+    "auth_model": { "kind": "credentials" },
+    "webhook_signature_scheme": { "kind": "none" },
+    "recommended_inbound_transport": "gateway_ws",
+    "attention_capability": "full_read_act_on_mention",
+    "supports_threading": "flat_replies",
+    "supports_attachments": true,
+
+    "adapter_class": "ui_automation",
+    "required_executor_features": [
+      {
+        "name": "browser.automation",
+        "version_req": ">=1.0",
+        "attribute_constraints": [{ "kind": "Contains", "key": "engines", "value": "chromium" }]
+      }
+    ],
+    "requires_browser_profile": true,
+    "requires_desktop_session": false,
+    "requires_human_bootstrap": true,
+    "may_request_human_attention": true,
+    "session_persistence": "cookies_in_profile",
+    "expected_volume": "low_marketing",
+    "terms_of_service_url": "https://docs.joinmastodon.org/user/acceptable-use/"
+  },
+  "install_form_schema": {
+    "fields": [
+      { "name": "instance_url", "label": "Mastodon Instance", "type": "string", "required": true },
+      {
+        "name": "bot_handle",
+        "label": "Bot Account Handle (@user)",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "agent_browser_profile_id",
+        "label": "Agent Browser Profile",
+        "type": "agent_browser_profile_ref",
+        "required": true
+      }
+    ]
+  },
+  "custom_tools": [],
+  "common_tools_opt_in": ["search_messages", "user_lookup", "recent_history"],
+  "security": {
+    "sandbox": "vm_required",
+    "filesystem_access": "configured_paths",
+    "network_access": "outbound_only"
+  },
+  "process_lifecycle": {
+    "per_install_session": true,
+    "max_concurrent_sessions": 1,
+    "respawn_policy": "on_crash"
+  },
+  "minimum_host_version": "0.x.y"
+}
+```
+
+The `agent_browser_profile_ref` form field type is rendered as a dropdown of existing profiles in the host's WebUI (created via `ah browser-profiles add` or the WebUI's profile manager). Selecting one binds the install to that profile for life. UI-automation adapters MUST validate at session start that the bound profile exists and is healthy.
+
 ---
 
 ## 9. Transport Bindings
@@ -547,14 +723,14 @@ A binding documents how the abstract message envelope, message kinds, and stream
 
 **Message mapping:**
 
-| AMPA | JSON-RPC |
-|---|---|
-| Request | JSON-RPC Request object with `id` |
-| Response | JSON-RPC Response object with matching `id` and either `result` or `error` |
-| Notification | JSON-RPC Notification (no `id`) |
-| `method` | `method` |
-| `params` | `params` |
-| `request_id` | `id` |
+| AMPA         | JSON-RPC                                                                   |
+| ------------ | -------------------------------------------------------------------------- |
+| Request      | JSON-RPC Request object with `id`                                          |
+| Response     | JSON-RPC Response object with matching `id` and either `result` or `error` |
+| Notification | JSON-RPC Notification (no `id`)                                            |
+| `method`     | `method`                                                                   |
+| `params`     | `params`                                                                   |
+| `request_id` | `id`                                                                       |
 
 **Stream contract realization:**
 
@@ -634,14 +810,14 @@ The adapter SHOULD cache the result in memory only for the lifetime of the sessi
 
 The manifest declares one of:
 
-| Sandbox | Description |
-|---|---|
-| `none` | Adapter runs as the host's UID. Acceptable for first-party in-tree adapters; the operator is trusting Agent Harbor itself. |
-| `seccomp` | Adapter runs under a seccomp-bpf filter the host generates from the manifest's declared `syscalls`. Linux-only. |
-| `landlock` | Adapter runs under Linux LSM Landlock with file system access restricted to the declared `filesystem_access` paths. |
+| Sandbox    | Description                                                                                                                                     |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `none`     | Adapter runs as the host's UID. Acceptable for first-party in-tree adapters; the operator is trusting Agent Harbor itself.                      |
+| `seccomp`  | Adapter runs under a seccomp-bpf filter the host generates from the manifest's declared `syscalls`. Linux-only.                                 |
+| `landlock` | Adapter runs under Linux LSM Landlock with file system access restricted to the declared `filesystem_access` paths.                             |
 | `wasmtime` | Adapter is a WebAssembly component the host runs in an in-process Wasmtime sandbox. Most isolated; requires the adapter to be compiled to WASI. |
 
-The wasmtime mode is the recommended trust posture for *untrusted third-party adapters* a future ecosystem marketplace would distribute. v1 hosts MUST implement at least `none`; they SHOULD implement `seccomp` or `landlock`; they MAY implement `wasmtime`.
+The wasmtime mode is the recommended trust posture for _untrusted third-party adapters_ a future ecosystem marketplace would distribute. v1 hosts MUST implement at least `none`; they SHOULD implement `seccomp` or `landlock`; they MAY implement `wasmtime`.
 
 ### 10.4 Per-tenant isolation
 
@@ -669,7 +845,7 @@ Limits are operator policy; AMPA does not standardize specific numbers.
 
 This section enumerates the v1 message-payload schemas in a transport-neutral type system. The reference encoding is JSON Schema; SSZ schemas are derived mechanically from the JSON Schema by the SSZ binding's code generator.
 
-> *In the interest of length, this section sketches the structures; the full machine-readable schemas live alongside the spec at `specs/Public/Agent-Messaging-and-Presence-Adapters/schema/v1/`. Sections below describe the core types.*
+> _In the interest of length, this section sketches the structures; the full machine-readable schemas live alongside the spec at `specs/Public/Agent-Messaging-and-Presence-Adapters/schema/v1/`. Sections below describe the core types._
 
 ### 11.1 Common types
 
@@ -888,28 +1064,28 @@ AMPA reuses JSON-RPC 2.0 error codes for bindings that derive from JSON-RPC, plu
 
 ### 14.1 Standard codes (JSON-RPC inherited)
 
-| Code | Name | Meaning |
-|---|---|---|
-| `-32700` | `parse_error` | Bad framing or syntax. |
-| `-32600` | `invalid_request` | Schema-invalid envelope. |
-| `-32601` | `method_not_found` | Method not implemented by the recipient. |
-| `-32602` | `invalid_params` | Schema-invalid params. |
-| `-32603` | `internal_error` | Receiver encountered an unspecified error. |
+| Code     | Name               | Meaning                                    |
+| -------- | ------------------ | ------------------------------------------ |
+| `-32700` | `parse_error`      | Bad framing or syntax.                     |
+| `-32600` | `invalid_request`  | Schema-invalid envelope.                   |
+| `-32601` | `method_not_found` | Method not implemented by the recipient.   |
+| `-32602` | `invalid_params`   | Schema-invalid params.                     |
+| `-32603` | `internal_error`   | Receiver encountered an unspecified error. |
 
 ### 14.2 AMPA-specific codes
 
-| Code | Name | Meaning |
-|---|---|---|
-| `-32000` | `unsupported_capability` | A method requires a capability the adapter did not declare. |
-| `-32001` | `auth_required` | The adapter's credentials are missing or rejected. Host should refresh. |
-| `-32002` | `rate_limited` | The adapter (or its target network) is rate-limited; retry-after in `data.retry_after_secs`. |
-| `-32003` | `idempotency_conflict` | `delivery_id` already processed. |
-| `-32004` | `not_in_session` | The referenced install is not associated with this session. |
-| `-32005` | `tool_validation_failed` | Tool args/output didn't match declared schema. |
-| `-32006` | `cancelled` | The Request was cancelled (`tool/cancel` or `lifecycle/shutdown_intent`). |
-| `-32007` | `state_epoch_conflict` | `state/save` arrived with a stale epoch; resaving is required. |
-| `-32008` | `binding_revoked` | A binding the call referenced has been revoked. |
-| `-32009` | `degraded` | Adapter is functional but degraded (e.g., webhook auto-disable warning). |
+| Code     | Name                     | Meaning                                                                                      |
+| -------- | ------------------------ | -------------------------------------------------------------------------------------------- |
+| `-32000` | `unsupported_capability` | A method requires a capability the adapter did not declare.                                  |
+| `-32001` | `auth_required`          | The adapter's credentials are missing or rejected. Host should refresh.                      |
+| `-32002` | `rate_limited`           | The adapter (or its target network) is rate-limited; retry-after in `data.retry_after_secs`. |
+| `-32003` | `idempotency_conflict`   | `delivery_id` already processed.                                                             |
+| `-32004` | `not_in_session`         | The referenced install is not associated with this session.                                  |
+| `-32005` | `tool_validation_failed` | Tool args/output didn't match declared schema.                                               |
+| `-32006` | `cancelled`              | The Request was cancelled (`tool/cancel` or `lifecycle/shutdown_intent`).                    |
+| `-32007` | `state_epoch_conflict`   | `state/save` arrived with a stale epoch; resaving is required.                               |
+| `-32008` | `binding_revoked`        | A binding the call referenced has been revoked.                                              |
+| `-32009` | `degraded`               | Adapter is functional but degraded (e.g., webhook auto-disable warning).                     |
 
 `retryable: bool` on Errors tells the caller whether to retry; default false. Hosts and adapters SHOULD use `retryable` to drive their automatic retry policies.
 

@@ -371,6 +371,306 @@ Keep **control** traffic on its own stream (or a tiny control service) and invok
 
 - Server consumes the heartbeat stream to keep its resource graph current, then invokes `LaunchSession` when placing new work.
 
+### 6.8 Capability advertisement
+
+`ResourceCapacity` answers _how much_ an executor can do; the
+**capability set** answers _what kinds_ of work it can do. The
+scheduler needs both: a session requiring `browser.automation@v1` must
+not land on a headless server even if it has spare CPU.
+
+#### `FeatureDescriptor`
+
+```rust
+pub struct FeatureDescriptor {
+    /// Namespaced canonical name, e.g. "browser.automation".
+    pub name: FeatureName,
+    /// Semver of the capability surface (separate from ah-agent version).
+    pub version: String,
+    /// Optional attribute bag with kind-specific facts.
+    pub attributes: BTreeMap<String, serde_json::Value>,
+    /// Scope of usability.
+    pub scope: FeatureScope,
+    /// Current health.
+    pub health: FeatureHealth,
+}
+
+pub enum FeatureScope {
+    /// Usable by any session on this executor.
+    SystemWide,
+    /// Capped — N concurrent sessions can use it (e.g. one Wayland
+    /// compositor per nested session, N pre-provisioned login accounts).
+    PerSessionAccount { max_concurrent: u16 },
+    /// Single-instance lock (e.g. one X server, one phone-tethered iMessage).
+    Singleton,
+}
+
+pub enum FeatureHealth {
+    Available,
+    Degraded { reason: String },
+    Unavailable { reason: String },
+}
+```
+
+`FeatureName` is a canonical, namespaced string. Names live in
+`ah_domain_types::executor_features::CANONICAL` and follow
+`<group>.<name>` form (no version suffix in the name — the version
+field carries that).
+
+#### Canonical feature catalog (v1)
+
+The catalog below is the initial canonical set. New canonical names
+are added via a one-paragraph RFC in `specs/Public/Executor-Features-RFCs/`
+that registers the name, version, and attribute schema. Executors may
+also advertise non-canonical names (see § Executor-side manifest); the
+scheduler accepts them but the WebUI shows a "non-canonical" tag.
+
+| Group       | Name                   | Attributes                                                                                                                                  | Notes                                                                            |
+| ----------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `browser`   | `automation`           | `engines: [chromium\|firefox\|webkit]`, `headed: bool`, `cdp_screencast: bool`, `vnc: bool`                                                 | Backed by `ah browser`.                                                          |
+| `desktop`   | `automation`           | `os: linux-wayland\|linux-x11\|macos\|windows`, `accessibility_backend: at-spi\|ui_automation\|nsaccessibility`, `appium_version: <semver>` | Backed by `ah desktop`.                                                          |
+| `desktop`   | `rustdesk`             | `version: <semver>`                                                                                                                         | RustDesk available for remote interactive viewport.                              |
+| `desktop`   | `vnc`                  | —                                                                                                                                           | Generic VNC server reachable.                                                    |
+| `vm`        | `kvm`                  | `kernel_min: <semver>`, `nested_virt: bool`                                                                                                 | Linux VM via KVM/Lima/Colima.                                                    |
+| `vm`        | `apple_virtualization` | `arch: arm64\|x86_64`                                                                                                                       | macOS Virtualization.framework.                                                  |
+| `vm`        | `hyperv`               | —                                                                                                                                           | Windows.                                                                         |
+| `vm`        | `wsl2`                 | `distro: <name>`                                                                                                                            | Windows Subsystem for Linux 2.                                                   |
+| `container` | `docker`               | `version: <semver>`                                                                                                                         | —                                                                                |
+| `container` | `podman`               | `version: <semver>`                                                                                                                         | —                                                                                |
+| `container` | `gvisor`               | —                                                                                                                                           | runtime sandbox available.                                                       |
+| `gpu`       | `cuda`                 | `version: <semver>`, `devices: [{vendor, model, vram_bytes}]`                                                                               | Mirrors `ResourceCapacity.gpu` but as a capability gate.                         |
+| `gpu`       | `rocm`                 | `version: <semver>`                                                                                                                         | AMD.                                                                             |
+| `gpu`       | `metal`                | `version: <semver>`                                                                                                                         | macOS Metal.                                                                     |
+| `messaging` | `imessage`             | `apple_id_account: <opaque-id>`                                                                                                             | macOS executor with Messages.app + accessibility permission granted to AH agent. |
+| `messaging` | `signal_desktop`       | `version: <semver>`                                                                                                                         | Signal Desktop installed and logged in.                                          |
+| `messaging` | `kakaotalk_desktop`    | `version: <semver>`                                                                                                                         | —                                                                                |
+| `messaging` | `wechat_desktop`       | `version: <semver>`                                                                                                                         | —                                                                                |
+| `network`   | `egress_public`        | `tier: low\|medium\|high`                                                                                                                   | Some executors are LAN-only and cannot reach the public internet.                |
+| `network`   | `port_forward`         | —                                                                                                                                           | Can publish a port reachable by clients via the access-point.                    |
+| `crypto`    | `tpm2`                 | —                                                                                                                                           | TPM2 sealing available.                                                          |
+| `crypto`    | `secure_enclave`       | `vendor: apple\|amd-sev\|intel-tdx`                                                                                                         | —                                                                                |
+| `os`        | `*`                    | `family, version, kernel`                                                                                                                   | Always emitted (one per executor).                                               |
+
+Feature names are stable; attributes may extend by appending new
+optional keys. A new required attribute requires a major-version bump
+on the feature (e.g. `browser.automation@v2`).
+
+#### `Hello` extension
+
+```rust
+pub struct Hello {
+    // ...existing fields (executor_id, version, host_facts, ResourceCapacity)...
+    pub features: Vec<FeatureDescriptor>,
+    pub feature_set_hash: u64, // FxHash of the canonicalized features list
+}
+```
+
+The hash is computed over a canonical encoding (features sorted by
+name, attributes sorted by key, scope serialized in a deterministic
+form). The server stores both the full list and the hash.
+
+#### `Heartbeat` extension
+
+```rust
+pub struct Heartbeat {
+    // ...existing fields...
+    pub feature_set_hash: u64, // current hash
+}
+```
+
+If the heartbeat's hash diverges from the server's stored hash, the
+server immediately issues `FeaturesReannounce` (a server→executor RPC
+declared on `ExecutorControl`) and the executor replies with the full
+fresh `Vec<FeatureDescriptor>`. This minimizes per-heartbeat payload
+while preserving correctness on feature changes (driver install,
+RustDesk service crash, account login).
+
+#### Feature health updates
+
+Individual feature health can change without the feature set changing.
+Executors include a small `feature_health_diff` field on the heartbeat:
+
+```rust
+pub struct FeatureHealthDiff {
+    pub changes: Vec<(FeatureName, FeatureHealth)>,
+}
+```
+
+The server applies the diff in place and updates the hash deterministically.
+
+#### Executor-side manifest
+
+A YAML file at `/etc/agent-harbor/executor-features.yaml` (Linux/macOS)
+or `%ProgramData%\AgentHarbor\executor-features.yaml` (Windows) merges
+with probe-discovered features. The merge order is:
+
+1. Built-in probe library detects features (chromium binary, RustDesk
+   socket, KVM `/dev/kvm`, etc.).
+2. Manifest overrides for the canonical catalog (e.g. force-disable a
+   feature the probe found, or add an attribute).
+3. Manifest registers non-canonical features (custom internal tools).
+
+```yaml
+# Example executor-features.yaml
+features:
+  - name: browser.automation
+    version: '1.0'
+    attributes:
+      engines: [chromium]
+      headed: true
+      cdp_screencast: true
+    scope: SystemWide
+    health: Available
+
+  - name: messaging.imessage
+    version: '1.0'
+    attributes:
+      apple_id_account: 'ops-bot-mac-mini-3'
+    scope: { PerSessionAccount: { max_concurrent: 1 } }
+    health: Available
+
+  # Non-canonical: organization-specific tool
+  - name: example.internal_doc_signer
+    version: '1.0'
+    attributes:
+      ca: 'internal-pki-root'
+    scope: SystemWide
+    health: Available
+
+overrides:
+  # Force-disable a probe-discovered feature
+  - name: vm.kvm
+    health:
+      Unavailable: { reason: 'host policy disables nested virt' }
+```
+
+The manifest is hot-reloaded; on change, the executor recomputes the
+feature set, emits a new hash on the next heartbeat, and the server
+issues `FeaturesReannounce`.
+
+#### Placement matching
+
+`LaunchSession.spec` gains a `required_features` field:
+
+```rust
+pub struct SessionSpec {
+    // ...existing fields...
+    pub required_features: Vec<RequiredFeature>,
+}
+
+pub struct RequiredFeature {
+    pub name: FeatureName,
+    pub version_req: VersionReq, // semver requirement
+    pub attribute_constraints: Vec<AttributeConstraint>,
+    pub scope_required: Option<FeatureScope>,
+}
+
+pub enum AttributeConstraint {
+    Equals { key: String, value: serde_json::Value },
+    OneOf { key: String, values: Vec<serde_json::Value> },
+    Contains { key: String, value: serde_json::Value }, // array contains value
+}
+```
+
+The scheduler's placement function evaluates candidates as follows:
+
+```
+for executor in healthy_executors:
+    for required in spec.required_features:
+        match executor.features find by required.name:
+          case Some(f):
+            if !required.version_req.matches(f.version): reject
+            if f.health != Available: reject (unless degraded acceptable)
+            for c in required.attribute_constraints:
+                if !c.matches(f.attributes): reject
+            if let Some(scope) = required.scope_required:
+                if !scope_compatible(f.scope, executor.session_count(name)):
+                    reject
+          case None: reject
+    if not rejected: emit candidate (executor, score)
+
+# Score combines resource fit + feature locality + executor load.
+pick top candidate, fall back to next on RPC failure.
+```
+
+When no executor matches, the scheduler returns a structured error
+(`NoMatchingExecutor { unmet: Vec<UnmetFeatureReason> }`) that the
+caller surfaces:
+
+> No executor in this tenant advertises `messaging.imessage@>=1.0`.
+> Provision a macOS executor with Messages.app and accessibility
+> permissions, or remove `required_features` from the AMPA install.
+
+#### REST endpoints
+
+```
+GET    /api/v1/executors                                   ?features=<name>&healthy=true
+GET    /api/v1/executors/{id}                              — includes features
+GET    /api/v1/executors/{id}/features
+GET    /api/v1/executor-features/catalog                    — canonical names
+GET    /api/v1/executor-features/by-name/{name}             — which executors advertise
+POST   /api/v1/executors/{id}/features/reannounce           — admin RPC trigger
+```
+
+Authorization: tenant admins see executors in their tenant; the
+catalog is global.
+
+#### Manager-agent tool
+
+The manager agent gets a tool surface:
+
+- `executor_inventory(filter)` — returns executors and their features.
+- `executor_feature_lookup(name)` — returns executors advertising a
+  feature.
+- `executor_placement_dryrun(required_features)` — returns the
+  matching set without launching a session.
+
+These tools are read-only and tenant-scoped; the manager agent uses
+them to answer "do we have somewhere we can run an iMessage adapter?"
+and to author error messages when a delegated agent's configuration is
+unsatisfiable.
+
+#### Feature-set storage
+
+```sql
+CREATE TABLE executor_features (
+    executor_id     TEXT NOT NULL,
+    feature_name    TEXT NOT NULL,
+    feature_version TEXT NOT NULL,
+    attributes      BLOB NOT NULL,           -- canonical JSON
+    scope           TEXT NOT NULL,
+    health          TEXT NOT NULL,
+    health_detail   TEXT,
+    updated_at      TEXT NOT NULL,
+    PRIMARY KEY (executor_id, feature_name)
+);
+CREATE INDEX executor_features_name ON executor_features (feature_name, health);
+```
+
+The scheduler reads this table for placement; it is refreshed by the
+`Hello` and `FeaturesReannounce` handlers.
+
+#### Verification points
+
+1. An executor's `Hello` carries `features` and `feature_set_hash`;
+   the server persists both.
+2. Changing `executor-features.yaml` causes the next heartbeat hash
+   to diverge; the server issues `FeaturesReannounce` and the executor
+   replies with the fresh list.
+3. A `FeatureHealthDiff` on heartbeat updates individual feature
+   health without forcing a full re-announce.
+4. A `LaunchSession` with `required_features = [browser.automation@>=1.0]`
+   is placed on an executor that advertises it and rejected from one
+   that does not.
+5. A `required_features` constraint that no executor satisfies returns
+   `NoMatchingExecutor` with a structured `unmet` reason that names
+   the missing feature and version range.
+6. `PerSessionAccount { max_concurrent: N }` features bind only N
+   concurrent sessions; the (N+1)th placement attempt fails over to
+   another executor.
+7. Non-canonical features advertised by an executor are accepted,
+   stored, and selectable in placement constraints; the REST surface
+   tags them.
+
 ---
 
 ## 7) Security model

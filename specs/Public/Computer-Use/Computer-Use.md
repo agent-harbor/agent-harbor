@@ -254,6 +254,26 @@ The MCP server exposes tools organized in three tiers, reflecting the accessibil
 | `desktop_mouse_move` | `coordinate: [x, y]`                                          | Move cursor without clicking.                                             |
 | `desktop_drag`       | `from: [x, y]`, `to: [x, y]`                                  | Drag from one position to another.                                        |
 
+#### Tier 2.5: Human-Cadence Options
+
+`desktop_type`, `desktop_click`, `desktop_mouse_move`, and `desktop_drag` accept optional cadence parameters that produce realistic timing and motion (mirrors the [Browser Automation human-like interaction primitives](../Browser-Automation/README.md#human-like-interaction-primitives)):
+
+| Tool                 | Cadence parameter            | Effect                                                                                                                                                                                               |
+| -------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `desktop_type`       | `cadence: TypingCadenceOpts` | Log-normal inter-keystroke delays, optional word/punctuation pauses, optional transient typo-and-correct. Backends translate to platform-native delays where supported (CGEvent, SendInput, AT-SPI). |
+| `desktop_click`      | `motion: MouseMotionOpts`    | Bezier-curve cursor path with jitter, optional overshoot-and-correct before the click.                                                                                                               |
+| `desktop_mouse_move` | `motion: MouseMotionOpts`    | Same path generator; emits intermediate mouse-move events along the curve.                                                                                                                           |
+| `desktop_drag`       | `motion: MouseMotionOpts`    | Bezier curve along the drag path.                                                                                                                                                                    |
+
+`TypingCadenceOpts` and `MouseMotionOpts` share their schema with the [browser automation helpers](../Browser-Automation/README.md#human-like-interaction-primitives) (`preset`, `target_wpm`, `jitter`, `typo_rate`; `curve`, `duration_ms`, `overshoot_rate`, `endpoint_jitter_px`). Presets — `thoughtful`, `quick`, `texting`, `careful` — pick reasonable distributions; per-call overrides refine them.
+
+Backend-specific limitations:
+
+- **Linux AT-SPI**: AT-SPI's text-injection paths do not always honor per-keystroke timing; the driver falls back to compositor-level key-event injection (libei on Wayland, xdotool on X11) when fine-grained timing is requested, at a small reliability cost. The script can opt out via `cadence: { backend: "best_effort" }`.
+- **macOS CGEvent / Windows SendInput**: Honor sub-millisecond timing precisely; presets work as-specified.
+
+The [idle pacing helper](../Browser-Automation/README.md#human-like-interaction-primitives) (`ah.pacing.wait_for_natural_send_window`) is available from desktop automation scripts as `ah.desktop.pacing.wait_for_natural_send_window` with identical semantics; it is implemented by the same `ah-automation-pacing` crate.
+
 #### Tier 3: Visual (Screenshot / OCR)
 
 | Tool                 | Parameters                                  | Description                                                                                                |
@@ -687,6 +707,37 @@ VNC/noVNC is downgraded to a **Linux-only diagnostic fallback**. It is no longer
 - **Linux**: wayvnc attaches to the agent's wlroots compositor for diagnostic use.
 
 See [Browser-Automation — User Intervention](Browser-Automation/README.md#user-intervention--remote-display) for the existing remote display infrastructure.
+
+#### Human-attention handoff API
+
+Desktop automation scripts call the same `ah.requestHumanAttention(opts)` API that `ah browser` exposes; the host populates the `visual_handoff_url` field of the resulting `Notification` from the active RustDesk session (or VNC fallback) instead of CDP screencast. The API surface, options, and response semantics are unchanged from [Browser Automation § `requestHumanAttention`](../Browser-Automation/README.md#requesthumanattention-host-bridge).
+
+```typescript
+// From a desktop script
+const resp = await ah.requestHumanAttention({
+  kind: 'two_factor',
+  title: 'Messages app: enter SMS code',
+  body_format: 'markdown',
+  body: "Apple ID 2FA prompt — enter the 6-digit code that arrived on the user's phone.",
+  expect_response: true,
+  response_schema: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] },
+  urgency: 'high',
+  expires_in_secs: 300,
+});
+// resp.code is now available; script types it into the prompt.
+```
+
+When the configured Notification Routing sink supports interactive viewport handoff (WebUI inbox, Slack with a button to open the RustDesk web client, chat message with a URL), the user can open the desktop session directly and complete the action there. The session's idle TTL is paused while awaiting the response. See [Notification Routing](../Notification-Routing.md) for routing configuration and sink details.
+
+#### Desktop session profile + account binding
+
+Desktop sessions on platforms that support multiple login accounts (macOS, Windows) can be bound to a specific platform account via the session's metadata. The metadata extends `Automation-Session-Lifecycle.md`'s shared model with optional fields:
+
+- `platform_account`: opaque identifier of the local OS account hosting the session (e.g. `agent-harbor-3` on macOS, or `AHAgent$` on Windows).
+- `platform_bindings`: list of third-party platform accounts the session is dedicated to (mirrors `metadata.json` v2 `platformBindings` from Agent Browser Profiles). For an iMessage agent, this lists the Apple ID; for a Signal Desktop agent, the Signal phone number.
+- `fingerprint`: stable identity hints persisted across session re-creation (locale, timezone, hostname suffix). Used to keep an agent's apparent identity stable to third-party services that fingerprint clients.
+
+These fields are written by the host when the desktop session is provisioned and consumed by AMPA UI-automation adapters that bind to a specific session. They are advisory; sessions without them continue to work for one-off scripted automation.
 
 ### Platform Backends (Appium Drivers)
 

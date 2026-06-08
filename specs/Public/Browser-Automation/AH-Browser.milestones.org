@@ -376,10 +376,201 @@
       description: ah review codebase with no --accounts-strategy flag and Auto-as-default produces a multi-account fan-out that respects observed window pressure.
       status: pending
 
+** M7: Human-cadence typing primitive
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   Add a typing-cadence helper to the Electron-hosted Playwright API
+   exposed by =ah browser=. Implements log-normal inter-keystroke
+   timing, configurable jitter, word/punctuation pauses, and
+   optional transient typo-and-correct. Backed by a small JS module
+   that wraps =Locator.pressSequentially= with per-character delay
+   sampling. See
+   [[file:README.md#human-like-interaction-primitives][Browser Automation §
+   Human-like Interaction Primitives]] for the API surface.
+
+*** Deliverables
+    - [ ] =ah.type(locator, text, opts)= helper in the Electron host JS module
+    - [ ] Preset constants (=thoughtful=, =quick=, =texting=, =careful=)
+    - [ ] Log-normal sampler with seedable RNG for reproducible tests
+    - [ ] Profile-level defaults read from =metadata.json= v2 =humanCadenceDefaults.typing=
+    - [ ] CLI flag passthrough (=ah browser run-script --typing-preset thoughtful=)
+    - [ ] Unit tests for the sampler (distribution properties)
+    - [ ] Integration test on a static test page
+
+*** Verification
+    - test_name: test_typing_cadence_distribution
+      description: Sampled inter-keystroke delays from preset 'thoughtful' fall within configured mean ± stddev over 10k samples.
+      status: pending
+
+    - test_name: test_typing_cadence_seeded_repro
+      description: Two runs with the same seed produce identical key-event timing.
+      status: pending
+
+    - test_name: e2e_type_into_textarea_realistic_timing
+      description: Script types a paragraph into a static test page; recorded CDP keyboard events show realistic distribution; CDP Page.keyboard.layoutName remains stable.
+      status: pending
+
+** M8: Mouse motion primitive
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   Add bezier-curve mouse motion with configurable jitter and
+   overshoot for =ah.click=, =ah.hover=, =ah.drag=. Generates a
+   sequence of intermediate mouse-move events along a curve before
+   the click. Backed by an Electron-side JS module reusing
+   Playwright's =mouse.move= and =mouse.down/up= primitives.
+
+*** Deliverables
+    - [ ] =ah.click=, =ah.hover=, =ah.drag= helpers
+    - [ ] Cubic-bezier path generator with control-point jitter
+    - [ ] Overshoot-and-correct option (probability + magnitude)
+    - [ ] Profile-level defaults from =metadata.json= v2 =humanCadenceDefaults.mouse=
+    - [ ] Unit tests for the path generator (smoothness, endpoint accuracy)
+    - [ ] Integration test on a static page
+
+*** Verification
+    - test_name: test_bezier_path_endpoint_within_tolerance
+      description: Generated path terminates within configured endpoint_jitter_px of the target.
+      status: pending
+
+    - test_name: test_bezier_path_continuity
+      description: Inter-point distances stay below max_step_px; no teleportation gaps.
+      status: pending
+
+    - test_name: e2e_click_button_realistic_motion
+      description: Script clicks a button; recorded mousemove events form a smooth curve; click registers correctly.
+      status: pending
+
+** M9: Idle pacing helper crate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   Introduce =crates/ah-automation-pacing= with the
+   =wait_for_natural_send_window= primitive. JS bindings exposed
+   through =ah.pacing= in =ah browser=. Generic enough for use
+   beyond browser automation (e.g. =ah desktop=, AMPA UI-automation
+   adapters, scheduled-posting workflows).
+
+*** Deliverables
+    - [ ] =crates/ah-automation-pacing= with =ActiveWindow=, =Density=, =SendWindowScheduler= types
+    - [ ] =wait_for_natural_send_window(active_window, recent_outbound_ts, min_gap_secs)= API
+    - [ ] JS binding =ah.pacing.wait_for_natural_send_window(opts)=
+    - [ ] Timezone-aware active-hours evaluation
+    - [ ] Unit tests for the scheduler (window correctness, density distribution)
+
+*** Verification
+    - test_name: test_active_window_respects_timezone
+      description: Schedule with timezone=Europe/Berlin returns "wait" outside 08-22 Berlin local time and "go" inside.
+      status: pending
+
+    - test_name: test_density_low_spreads_sends
+      description: 10 send slots with density=low spread across at least 50% of the active window; density=high concentrates them more tightly.
+      status: pending
+
+    - test_name: test_min_gap_secs_enforced
+      description: Two consecutive sends never come closer than min_gap_secs across 1000 simulations.
+      status: pending
+
+** M10: Profile metadata v2 + migration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+   Implement =metadata.json= v2 reader/writer in
+   =agent-browser-profiles-utils=. v1→v2 migration runs in place
+   on first read; v1 files are detected by =schemaVersion=1= and
+   upgraded with conservative defaults.
+
+*** Deliverables
+    - [ ] =AgentBrowserProfileMetadata= updated to v2 schema
+    - [ ] =read_metadata()= accepts both v1 and v2; emits v2 on next write
+    - [ ] v1→v2 migration: synthesizes =fingerprint= from existing
+      Chromium profile; =authenticatedOrigins= seeded from cookie
+      heuristic; =platformBindings= empty
+    - [ ] =write_metadata()= always writes v2
+    - [ ] =ah browser-profiles show= surfaces new fields
+    - [ ] Unit tests for forward/backward compatibility
+
+*** Verification
+    - test_name: test_read_v1_returns_normalized_v2
+      description: A fixture v1 metadata.json is read; the in-memory representation has all v2 fields populated with defaults.
+      status: pending
+
+    - test_name: test_write_v2_round_trips
+      description: Constructed v2 metadata is written, re-read, and is bit-identical.
+      status: pending
+
+    - test_name: test_v1_to_v2_migration_idempotent
+      description: Running the v1→v2 migration twice produces identical results.
+      status: pending
+
+    - test_name: test_unknown_v3_fields_ignored
+      description: A file with schemaVersion=3 and unknown fields parses successfully; unknown fields preserved on write.
+      status: pending
+
+** M11: =requestHumanAttention= bridge via Notification Routing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :ah_ref: ../Notification-Routing.md
+   :END:
+
+   Wire the JS =ah.requestHumanAttention(opts)= API in the Electron
+   host to publish a =Notification= via the host's local
+   =NotificationRouter= (in-process when =ah browser= is running
+   under =ah-rest-server=; via the QUIC executor control channel
+   when running on a remote executor). The script's promise
+   resolves when the user responds (typed via the configured sink)
+   or rejects on =expires_in_secs= timeout. The automation
+   session's idle TTL is paused while awaiting.
+
+   See [[file:../Notification-Routing.md][Notification-Routing.md]]
+   for the underlying router, sink resolution, and the response
+   API.
+
+*** Deliverables
+    - [ ] =ah.requestHumanAttention(opts)= JS API in the Electron host
+    - [ ] Host-side bridge: publishes Notification with =NotificationSource::Automation= and kind in {AutomationTwoFactor, AutomationCaptcha, AutomationLoginExpired, AutomationAttention}
+    - [ ] CDP screencast URL embedded in the Notification's =payload.extras.visual_handoff_url=
+    - [ ] Session idle-TTL paused while awaiting response; resumes on resolve/reject
+    - [ ] Local (in-process) and remote (QUIC) router routing both supported
+    - [ ] Unit tests for the host bridge (serde, TTL pause)
+    - [ ] Integration test: script triggers attention, harness posts response via REST, script resumes
+
+*** Verification
+    - test_name: test_request_human_attention_publishes_notification
+      description: Script call results in a Notification persisted with the correct kind, source, urgency, and visual_handoff_url.
+      status: pending
+
+    - test_name: test_request_human_attention_blocks_until_response
+      description: Promise unresolved until POST /api/v1/notifications/{id}/respond arrives; then resolves with the typed payload.
+      status: pending
+
+    - test_name: test_request_human_attention_expires
+      description: With expires_in_secs=5 and no response, promise rejects with TimeoutError after ~5s.
+      status: pending
+
+    - test_name: test_session_ttl_paused_during_await
+      description: Session's idle reaper does not fire while requestHumanAttention is pending, even if pause >= idle window.
+      status: pending
+
+    - test_name: e2e_login_handoff_via_cdp_screencast
+      description: Cookies cleared, script navigates to a login page, calls requestHumanAttention(kind=login_expired); harness opens the screencast URL, types creds, script resumes and observes logged-in state.
+      status: pending
+
 * References
 
   - [[file:Browser-Command.md][Browser-Command.md]] — ah browser command spec (six subcommands + instance lifecycle binding).
   - [[file:../Automation-Session-Lifecycle.md][Automation-Session-Lifecycle.md]] — shared lifecycle mechanism for ah browser and ah desktop.
-  - [[file:../Computer-Use/Computer-Use.md][Computer-Use.md]] — ah desktop spec; M4 updates its session management.
-  - [[file:../Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]] — profile naming, layout, and metadata schema.
+  - [[file:../Computer-Use/Computer-Use.md][Computer-Use.md]] — ah desktop spec; M4 updates its session management; mirrors M7-M11 enhancements desktop-side.
+  - [[file:../Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]] — profile naming, layout, and metadata schema (v1+v2).
   - [[file:../Credentials-Management.md][Credentials-Management.md]] — SelectionStrategy::Auto policy and the Known Gaps that M5/M6 close.
+  - [[file:../Notification-Routing.md][Notification-Routing.md]] — the router and inbox the =requestHumanAttention= bridge publishes into (M11).

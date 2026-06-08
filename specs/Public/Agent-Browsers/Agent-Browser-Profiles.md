@@ -46,7 +46,7 @@ Notes:
 - Data in these directories may contain secrets (cookies, tokens). Store them in user scope; do not commit to VCS.
 - Electron-based automation MAY use `<profile>/browsers/chromium` as its `userData` directory, allowing Electron and standalone Playwright sessions to share authentication state for the same profile.
 
-### Metadata File: `metadata.json` (Schema v1)
+### Metadata File: `metadata.json` (Schema v1, v2)
 
 Format: JSON, UTF‑8. Unknown fields must be ignored for forward compatibility.
 
@@ -67,7 +67,7 @@ Format: JSON, UTF‑8. Unknown fields must be ignored for forward compatibility.
 }
 ```
 
-Field definitions:
+Field definitions (v1):
 
 - `schemaVersion` (number): Always `1` for this spec.
 - `profileName` (string): Redundant safety for human inspection. Not authoritative for path resolution.
@@ -78,6 +78,85 @@ Field definitions:
   - `origins` (array<string>): Allowed origins for the site (schemes required).
   - `username` (string): Account identifier expected to be logged in (email, handle, or user ID).
     Applications MAY include additional, application‑specific keys inside `loginExpectations` entries to support their own check mechanisms; such keys are not standardized by this spec.
+
+#### Schema v2 (additive, backward compatible)
+
+v2 adds optional fields used by AH primitives (presence-aware profile
+selection, AMPA UI-automation adapter authoring, fingerprint
+consistency). Readers must accept v1 files unchanged; writers that
+emit v2 set `schemaVersion: 2` and may populate any of the new fields.
+
+```json
+{
+  "schemaVersion": 2,
+  "profileName": "marketing-bot-mastodon",
+  "createdAt": "2026-06-07T12:00:00Z",
+  "updatedAt": "2026-06-07T12:00:00Z",
+  "createdBy": ["ah-bot-manager", "v0.4.0"],
+  "loginExpectations": [{ "origins": ["https://mastodon.social"], "username": "@acme_growth" }],
+
+  "authenticatedOrigins": {
+    "https://mastodon.social": {
+      "lastAuthenticatedAt": "2026-06-07T08:23:11Z",
+      "method": "cookie-session",
+      "expiresHint": "2026-08-07T08:23:11Z"
+    }
+  },
+
+  "platformBindings": [
+    {
+      "platform": "mastodon",
+      "instance": "mastodon.social",
+      "accountIdentifier": "@acme_growth",
+      "displayName": "Acme Growth"
+    }
+  ],
+
+  "fingerprint": {
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 ...",
+    "viewport": { "width": 1280, "height": 800 },
+    "deviceScaleFactor": 1,
+    "locale": "en-US",
+    "timezone": "Europe/Berlin",
+    "acceptLanguage": "en-US,en;q=0.9",
+    "platform": "Linux x86_64"
+  },
+
+  "humanCadenceDefaults": {
+    "typing": { "preset": "thoughtful", "target_wpm": 65, "jitter": 0.25 },
+    "mouse": { "curve": "bezier", "overshoot_rate": 0.05 }
+  }
+}
+```
+
+v2 field definitions:
+
+- `authenticatedOrigins` (object, keys are origin strings): Tracks the
+  last successful authentication per origin. Used by automation
+  schedulers to decide whether a profile is ready or needs a
+  `requestHumanAttention` login handoff. `method` is one of
+  `cookie-session`, `oauth-refresh`, or `mfa-cached`. `expiresHint`
+  is a best-effort hint; do not rely on it for security decisions.
+- `platformBindings` (array): Identifies which third-party
+  platform/account this profile represents. Used by the
+  [Delegated Agent Layer](../Delegated-Agent-Layer.md) and AMPA
+  UI-automation adapters to pick the right profile for a given
+  `ampa_adapter_install`. Multiple bindings allowed for profiles that
+  host multiple accounts (rare).
+- `fingerprint` (object): Stable per-profile browser identity. Stored
+  here so it persists across automation invocations (the underlying
+  Chromium profile already retains these but reading them from
+  metadata avoids a launch). Writers should set on first use and not
+  change unless explicitly rotated; randomly varying these between
+  sessions is a strong bot signal.
+- `humanCadenceDefaults` (object): Default
+  [human-cadence options](../Browser-Automation/README.md#human-like-interaction-primitives)
+  for `ah.type` / `ah.click` when the script omits per-call options.
+
+Readers must continue to honor v1 files unchanged. A v1→v2 in-place
+migration adds the new fields with conservative defaults (no platform
+bindings, fingerprint synthesized from the existing user-data-dir);
+the migration is idempotent.
 
 ### Environment Variables
 

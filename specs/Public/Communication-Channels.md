@@ -1,7 +1,7 @@
 ---
 title: Communication Channels
 status: Draft
-last_updated: 2026-03-17
+last_updated: 2026-06-07
 ---
 
 # Communication Channels
@@ -9,6 +9,18 @@ last_updated: 2026-03-17
 ## Summary
 
 Communication Channels provides a unified abstraction for all interactions between Agent Harbor and its users. Rather than hard-coding communication into specific UIs, the system defines a `CommunicationChannel` trait that decouples message routing from delivery. This enables the [Manager Agent](Manager-Agent.md) to send notifications, request feedback, and deliver reports through whichever channel the user prefers — CLI, WebUI, Slack, email, or [voice](Voice-Channel.md).
+
+> **See also:** [Notification Routing](Notification-Routing.md) extends
+> this trait with a persistent inbox, typed response/ack state machine,
+> DB-backed and REST-managed configuration, presence-aware sink
+> resolution, per-delegated-agent override scopes, and a pluggable
+> `Sink` registry that lets non-channel delivery targets (WebUI inbox,
+> webhook, MQTT, push, SMS) participate alongside `CommunicationChannel`
+> implementations. The `ChannelRouter` described in this document is the
+> in-memory, TOML-configured routing engine that ships as the bootstrap
+> default; when a tenant's Notification Routing DB tables hold rules,
+> those rules take precedence and the TOML defaults are loaded into the
+> registry only when DB rules are absent for the user.
 
 ## Goals
 
@@ -212,6 +224,13 @@ The router decides which channel(s) to use for each message based on urgency, ca
 
 ### Notification Preferences
 
+> The TOML block below is the **bootstrap default**. When a user has
+> any DB-backed routes in `notification_routes` for the active tenant,
+> those routes win and this TOML is suppressed for that user. See
+> [Notification Routing](Notification-Routing.md) § TOML Bootstrap
+> Preferences for the migration semantics and the
+> `POST /api/v1/notification-routes/import-toml` helper.
+
 Users configure per-channel, per-category routing:
 
 ```toml
@@ -264,6 +283,13 @@ The [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) spec defines a
 5. The next agent session picks up the feedback.
 
 This means a user could receive a feedback request on Slack, respond there, and the agent picks up the response — even though the agent runs in a terminal workspace.
+
+> [Notification Routing](Notification-Routing.md) generalizes this:
+> feedback requests become `NotificationKind::FeedbackRequest` and the
+> legacy `/v1/feedback-*` REST endpoints delegate to the Notification
+> Router. The mapping is documented in Notification Routing
+> § Integration with Human Feedback; existing agents continue to use the
+> legacy endpoints without modification.
 
 ## Configuration
 
@@ -337,9 +363,11 @@ ah channels history --since "2 hours ago"
 
 ## Cross-References
 
+- [Notification Routing](Notification-Routing.md) — DB-backed configuration, persistent inbox, typed responses, pluggable Sink registry, and presence-aware routing built on top of this trait
 - [Manager Agent](Manager-Agent.md) — the primary sender of messages through channels
 - [Voice Channel](Voice-Channel.md) — voice-specific `CommunicationChannel` implementation
 - [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) — defines the Feedback mechanism that channels extend
+- [External Conversation Routing](External-Conversation-Routing.md) — per-binding presence signal consumed by Notification Routing's `PresenceAware` sink
 - [Agent Memory](Agent-Memory.md) — stores user communication preferences
 - [Workspaces](Workspaces.md) — channels are registered per-workspace
 - [Repository Layout](Repository-Layout.md) — crate placement within the workspace

@@ -110,6 +110,128 @@ easy to run from the Nix development shell. Production packaging must keep the s
 contract but should route the wrapper to the Electron browser host described above, because the
 Electron host is the long-term anti-bot and cookie-encryption-compatible browser runtime.
 
+### Human-like Interaction Primitives
+
+`ah browser` exposes a set of JS helpers on top of the Electron-hosted
+Playwright `Page` API that produce realistic timing and motion. They
+are first-party utilities that every automation script can use; the
+goal is to keep behavior indistinguishable from a human at low to
+moderate volumes without forcing each script author to re-invent the
+same jitter math.
+
+#### Typing cadence
+
+```typescript
+interface TypingCadenceOptions {
+  /// Preset that picks a target distribution; overridable per field.
+  preset?: 'thoughtful' | 'quick' | 'texting' | 'careful';
+  /// Average keystrokes per minute. Default per preset.
+  target_wpm?: number;
+  /// Standard deviation as a fraction of the target.
+  jitter?: number;
+  /// Probability of a transient backspace-and-retype per character.
+  typo_rate?: number;
+  /// Longer pause after punctuation (ms range).
+  punctuation_pause_ms?: [number, number];
+  /// Pause between words (ms range).
+  inter_word_pause_ms?: [number, number];
+  /// Optional active-hours window that suppresses bursts outside it
+  /// (used by the idle-pacing helper, see below).
+  active_window?: ActiveWindow;
+}
+
+ah.type(locator: Locator, text: string, opts?: TypingCadenceOptions): Promise<void>
+ah.types: { thoughtful, quick, texting, careful }   // preset constants
+```
+
+Implementation note: inter-keystroke delays are sampled from a
+log-normal distribution rather than the uniform `{ delay: X }` that
+Playwright's native `Page.type` accepts; this matches measured human
+typing curves and avoids the "metronome" signature.
+
+#### Mouse motion
+
+```typescript
+interface MouseMotionOptions {
+  /// Curve shape — bezier with control-point jitter.
+  curve?: 'bezier' | 'linear';
+  /// Approximate transit time (ms range).
+  duration_ms?: [number, number];
+  /// Probability of an overshoot-and-correct.
+  overshoot_rate?: number;
+  /// Pixel jitter at endpoints.
+  endpoint_jitter_px?: number;
+}
+
+ah.click(locator: Locator, opts?: MouseMotionOptions): Promise<void>
+ah.hover(locator: Locator, opts?: MouseMotionOptions): Promise<void>
+ah.drag(from: Locator, to: Locator, opts?: MouseMotionOptions): Promise<void>
+```
+
+#### Idle pacing helper
+
+```typescript
+interface ActiveWindow {
+  /// e.g. "08:00-22:00" in the bot's apparent timezone
+  hours: string;
+  timezone: string;
+  /// Density: how dense the activity should appear within the window.
+  density?: 'low' | 'normal' | 'high';
+}
+
+ah.pacing.wait_for_natural_send_window(opts: {
+  active_window: ActiveWindow;
+  recent_outbound_ts?: Date[];
+  min_gap_secs?: number;
+}): Promise<void>
+```
+
+`wait_for_natural_send_window` returns when the current time is inside
+the configured active window AND a randomized cool-down past the last
+outbound has elapsed (proportional to the `density`). Useful for
+marketing-style agents and any scheduled posting workflow.
+
+These helpers are not messaging-specific. Any script that wants to
+look like a human user benefits — research scrapers, QA harnesses,
+demo recorders, and AMPA UI-automation adapters all consume the same
+APIs.
+
+### `requestHumanAttention` (host bridge)
+
+Scripts use a single API to escalate to a human (for 2FA, CAPTCHA,
+expired-login takeover, ambiguous UI state, or any other reason):
+
+```typescript
+interface RequestHumanAttentionOptions {
+  kind: 'two_factor' | 'captcha' | 'login_expired' | 'attention';
+  title: string;
+  body?: string;
+  body_format?: 'text' | 'markdown' | 'html';
+  attachments?: Attachment[];
+  expect_response: boolean;
+  response_schema?: JsonSchema;
+  urgency?: 'low' | 'medium' | 'high' | 'critical';
+  expires_in_secs?: number;
+}
+
+ah.requestHumanAttention<T extends RequestHumanAttentionOptions>(
+  opts: T
+): Promise<T['expect_response'] extends true ? ResponsePayload : void>
+```
+
+The host populates `visual_handoff_url` from its CDP screencast or
+VNC infrastructure (see § User Intervention — Remote Display) and
+publishes a `Notification` through
+[Notification Routing](../Notification-Routing.md). The user's
+configured routes decide where the notification surfaces. The
+returned promise blocks the script until the user responds or
+`expires_in_secs` elapses; the automation session's idle TTL is
+paused while awaiting.
+
+The same API exists on `ah desktop`; see
+[Computer-Use.md](../Computer-Use/Computer-Use.md) § Human-attention
+handoff.
+
 ### Electron Profile Model
 
 Electron can create provider-login windows tied to explicit sessions:

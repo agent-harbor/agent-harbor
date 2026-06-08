@@ -1287,11 +1287,143 @@
 *** Outstanding Tasks
     - [ ] Do not mark the initiative complete until every mode reported as supported by `doctor --json` is covered by the green conformance matrix.
 
+** M8.a: Human-cadence options for Tier 2 input tools
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2.g3 M3.b3 M4.b3
+   :END:
+
+   Add =cadence= / =motion= optional parameters to =desktop_type=,
+   =desktop_click=, =desktop_mouse_move=, =desktop_drag=. Implements
+   log-normal inter-keystroke timing, bezier-curve mouse motion with
+   jitter and optional overshoot. Cross-platform; backends translate
+   to platform-native event APIs (CGEvent on macOS, SendInput on
+   Windows, libei/xdotool on Linux). See
+   [[file:Computer-Use.md][Computer-Use.md]] § Tier 2.5 Human-Cadence
+   Options.
+
+*** Deliverables
+    - [ ] =TypingCadenceOpts= + =MouseMotionOpts= schema shared with the
+      browser equivalents
+    - [ ] =desktop_type= accepts =cadence= and honors it on all three
+      backend families
+    - [ ] =desktop_click=, =desktop_mouse_move=, =desktop_drag= accept
+      =motion= and emit intermediate move events along the curve
+    - [ ] Backend opt-out =cadence: { backend: "best_effort" }= for
+      AT-SPI text-injection fallback
+    - [ ] Unit tests for samplers and path generators
+    - [ ] Per-OS integration tests on fixture applications
+
+*** Verification
+    - test_name: test_desktop_type_cadence_distribution_linux
+      description: Sample inter-keystroke deltas on Linux AT-SPI / Wayland backend; verify log-normal distribution within tolerance.
+      status: pending
+
+    - test_name: test_desktop_type_cadence_distribution_macos
+      description: macOS CGEvent backend honors target_wpm within ±5%.
+      status: pending
+
+    - test_name: test_desktop_type_cadence_distribution_windows
+      description: Windows SendInput backend honors target_wpm within ±5%.
+      status: pending
+
+    - test_name: test_desktop_click_bezier_curve
+      description: Mouse-move events between desktop_click start and end form a smooth curve with endpoint accuracy < endpoint_jitter_px.
+      status: pending
+
+    - test_name: e2e_typed_text_round_trip
+      description: Script types a fixture paragraph into a fixture editor with cadence preset; the text content is exactly correct after typos-and-corrections settle.
+      status: pending
+
+** M8.b: =ah desktop= idle pacing helper
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8.a
+   :END:
+
+   Expose =ah.desktop.pacing.wait_for_natural_send_window= from the
+   desktop scripting runtime, delegating to the
+   =ah-automation-pacing= crate introduced for browser automation.
+
+*** Deliverables
+    - [ ] JS binding inside the Electron-hosted scripting runtime
+    - [ ] Documentation example in
+      [[file:Computer-Use.md][Computer-Use.md]] § Tier 2.5
+    - [ ] Integration test scheduling sends across an active window
+
+*** Verification
+    - test_name: test_desktop_pacing_active_window
+      description: Script entering wait_for_natural_send_window outside the active window blocks; entering inside returns within min_gap_secs of the previous send.
+      status: pending
+
+** M9: Human-attention handoff via Notification Routing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6.c
+   :ah_ref: ../Notification-Routing.md
+   :END:
+
+   Implement =ah.requestHumanAttention(opts)= in the desktop scripting
+   runtime. Publishes a =Notification= via the host's
+   =NotificationRouter= with =NotificationSource::Automation=,
+   embedding the active RustDesk session URL (or VNC fallback URL on
+   Linux) as the =visual_handoff_url=. The session's idle TTL is
+   paused while awaiting response. See
+   [[file:Computer-Use.md][Computer-Use.md]] § Human-attention handoff
+   API.
+
+*** Deliverables
+    - [ ] =ah.requestHumanAttention= JS API in the desktop runtime
+    - [ ] Host bridge: publishes Notification with appropriate kind
+      ({AutomationTwoFactor, AutomationCaptcha, AutomationLoginExpired, AutomationAttention})
+    - [ ] =visual_handoff_url= populated from active RustDesk session;
+      VNC fallback on Linux when RustDesk is unavailable
+    - [ ] Session idle-TTL paused while awaiting
+    - [ ] Integration test on at least one OS
+
+*** Verification
+    - test_name: test_desktop_request_human_attention_publishes_notification
+      description: Script call results in a persisted Notification with correct kind, source, urgency, and visual_handoff_url pointing at the active RustDesk session.
+      status: pending
+
+    - test_name: test_desktop_request_human_attention_session_pause
+      description: Idle reaper does not fire on the session while requestHumanAttention is pending.
+      status: pending
+
+    - test_name: e2e_desktop_login_handoff
+      description: Desktop script clicks a Login button on a fixture app that requires SMS code; calls requestHumanAttention; test harness POSTs response via REST; script types the code; app reports authenticated state.
+      status: pending
+
+** M10: Desktop session profile + account binding metadata
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4.b3
+   :END:
+
+   Extend =Automation-Session-Lifecycle.md='s session metadata with
+   optional =platform_account=, =platform_bindings=, =fingerprint=
+   fields. Required by AMPA UI-automation adapters for messaging
+   platforms; useful generally for any per-account workflow.
+
+*** Deliverables
+    - [ ] Session metadata schema extension (backward compatible)
+    - [ ] CLI helper: =ah desktop session bind --platform <name> --account <id>=
+    - [ ] Read API surfaced through =ah desktop session show=
+    - [ ] Migration for existing in-flight sessions (synthesize empty)
+    - [ ] Unit tests for serde round-trip
+
+*** Verification
+    - test_name: test_desktop_session_bind_metadata
+      description: bind sets platform_bindings; show returns the bound platform; existing sessions without bindings still load.
+      status: pending
+
 * References
 
 - [[file:specs/Public/Computer-Use/Computer-Use.md][Computer-Use.md]]
 - [[file:specs/Public/Computer-Use/Accessibility-Testing.md][Accessibility-Testing.md]]
 - [[file:specs/Public/Browser-Automation/README.md][Browser-Automation/README.md]]
+- [[file:specs/Public/Browser-Automation/AH-Browser.milestones.org][AH-Browser.milestones.org]] — mirrors M8/M9 for browser side
+- [[file:specs/Public/Notification-Routing.md][Notification-Routing.md]] — the router and inbox the M9 handoff publishes into
 - [[file:specs/Public/Multi-OS-Testing.md][Multi-OS-Testing.md]]
 - [[file:specs/Public/Executor-Enrollment.md][Executor-Enrollment.md]]
 - [[file:../../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
