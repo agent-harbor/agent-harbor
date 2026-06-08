@@ -1449,7 +1449,12 @@ pub fn render_agent_session(
         h.clear();
     }
 
-    let render_now = vm.render_now();
+    // Resolve "now" through the view model's clock so production renders
+    // see wall-clock time while scenario tests see a deterministic
+    // `ManualClock`. Using `clock_now()` (rather than `Instant::now()`)
+    // here is what keeps the ToolUse elapsed-time control segment stable
+    // across snapshot runs.
+    let render_now = Some(vm.render_now().unwrap_or_else(|| vm.clock_now()));
     let area = frame.area();
     // Paint the entire viewport with the base color (matches `scripts/tui_mockup.py`).
     frame.render_widget(Clear, area);

@@ -8,6 +8,7 @@
 
 pub mod acp_client;
 pub mod agent_session_loop;
+pub mod clock;
 pub mod dashboard_loop;
 pub mod error;
 pub mod event;

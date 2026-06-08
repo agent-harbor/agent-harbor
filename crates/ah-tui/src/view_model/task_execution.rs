@@ -4,6 +4,7 @@
 //! Task Execution ViewModel - for active/completed/merged task cards
 
 // No super imports needed here; remove unused imports
+use crate::clock::{Clock, SystemClock};
 use crate::settings::Settings;
 use crate::view::text_utils::sanitize_display_text;
 use ah_core::SessionEvent;
@@ -1826,12 +1827,34 @@ impl TaskExecutionViewModel {
     }
 }
 
-/// Process a SessionEvent to update activity rows.
-/// Returns true if the rows were modified (requiring a redraw).
+/// Process a SessionEvent to update activity rows, using the production
+/// wall-clock for any `Instant` captured during the event handling.
+///
+/// This is the entry point used by callers that do not need a deterministic
+/// time source (production code paths and tests that only inspect activity
+/// row structure rather than rendered elapsed-time strings).
+///
+/// Callers that need deterministic time (notably the scenario snapshot
+/// runner) should use [`process_activity_event_with_clock`] and pass a
+/// [`crate::clock::ManualClock`].
 pub fn process_activity_event(
     activity_entries: &mut Vec<AgentActivityRow>,
     event: &SessionEvent,
     max_rows: usize,
+) -> bool {
+    process_activity_event_with_clock(activity_entries, event, max_rows, &SystemClock)
+}
+
+/// Process a SessionEvent to update activity rows, using `clock` as the
+/// source of every `Instant` captured during the event handling
+/// (`start_time`, `end_time`, optimistic input timestamps).
+///
+/// Returns true if the rows were modified (requiring a redraw).
+pub fn process_activity_event_with_clock(
+    activity_entries: &mut Vec<AgentActivityRow>,
+    event: &SessionEvent,
+    max_rows: usize,
+    clock: &dyn Clock,
 ) -> bool {
     let mut modified = false;
 
@@ -1895,7 +1918,7 @@ pub fn process_activity_event(
                 completed: false,
                 status: *status,
                 pipeline: None,
-                start_time: std::time::Instant::now(),
+                start_time: clock.now(),
                 end_time: None,
             };
             activity_entries.push(activity_entry);
@@ -1965,7 +1988,7 @@ pub fn process_activity_event(
                 *completed = true;
                 *status = *result_status;
                 // Record completion time for static timestamp display
-                *end_time = Some(std::time::Instant::now());
+                *end_time = Some(clock.now());
                 // Set last_line to first line of final output if not already set
                 if last_line.is_none() {
                     *last_line = Some(
@@ -2039,7 +2062,7 @@ pub fn process_activity_event(
                     content: content.clone(),
                     input_type: InputType::default(), // Default to Text; audio detection TODO
                     confirmed: true,
-                    timestamp: std::time::Instant::now(),
+                    timestamp: clock.now(),
                 };
                 activity_entries.push(activity_entry);
                 modified = true;
@@ -2058,7 +2081,7 @@ pub fn process_activity_event(
                 completed: false,
                 status: ah_domain_types::ToolStatus::Started,
                 pipeline: None,
-                start_time: std::time::Instant::now(),
+                start_time: clock.now(),
                 end_time: None,
             };
             activity_entries.push(activity_entry);
@@ -2089,7 +2112,7 @@ pub fn process_activity_event(
                     ah_domain_types::ToolStatus::Failed
                 };
                 // Record completion time for static timestamp display
-                *end_time = Some(std::time::Instant::now());
+                *end_time = Some(clock.now());
                 if last_line.is_none() {
                     *last_line = Some(format!("exit code: {:?}", exit_code));
                 }
@@ -2149,7 +2172,7 @@ pub fn process_activity_event(
                 completed: false,
                 status: ah_domain_types::ToolStatus::Started,
                 pipeline: None,
-                start_time: std::time::Instant::now(),
+                start_time: clock.now(),
                 end_time: None,
             };
             activity_entries.push(activity_entry);
@@ -2194,7 +2217,7 @@ pub fn process_activity_event(
             }) {
                 *completed = true;
                 // Record completion time for static timestamp display
-                *end_time = Some(std::time::Instant::now());
+                *end_time = Some(clock.now());
                 *status = match (exit_code, signal) {
                     (Some(0), _) => ah_domain_types::ToolStatus::Completed,
                     (_, Some(sig)) => {

@@ -35,6 +35,7 @@
 
 use ah_core::SessionEvent;
 use ah_test_scenarios::{Scenario, ScenarioError, Step, VmAssertion};
+use ah_tui::clock::ManualClock;
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::{AgentSessionViewModel, FocusArea};
@@ -44,6 +45,7 @@ use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Configuration for the scenario runner.
@@ -96,6 +98,13 @@ pub struct ScenarioRunner {
     pending_events: HashMap<usize, Vec<SessionEvent>>,
     /// Current step index for event injection.
     current_step: usize,
+    /// Deterministic clock shared with the view model. Advanced in lockstep
+    /// with `tokio::time::advance(..)` on every `Step::AdvanceMs`, so
+    /// `start_time`/`end_time` captures and `render_now` all see the same
+    /// virtual time. Without this, the rendered ToolUse elapsed-time
+    /// control segment ("00:00") would flicker to "00:01" whenever real
+    /// wall-clock between event injection and snapshot exceeds one second.
+    clock: Arc<ManualClock>,
 }
 
 impl ScenarioRunner {
@@ -114,7 +123,7 @@ impl ScenarioRunner {
             ..Settings::default()
         };
 
-        let vm = AgentSessionViewModel::new(
+        let mut vm = AgentSessionViewModel::new(
             scenario.name.clone(),
             Vec::new(),
             viewport_rows,
@@ -123,6 +132,11 @@ impl ScenarioRunner {
             config.theme.clone(),
         );
 
+        // Install the deterministic clock BEFORE any event injection so
+        // `start_time` captures share the same epoch with `render_now`.
+        let clock = Arc::new(ManualClock::new());
+        vm.set_clock(clock.clone());
+
         Self {
             scenario,
             config,
@@ -130,6 +144,7 @@ impl ScenarioRunner {
             snapshots: HashMap::new(),
             pending_events: HashMap::new(),
             current_step: 0,
+            clock,
         }
     }
 
@@ -181,7 +196,11 @@ impl ScenarioRunner {
     async fn execute_step(&mut self, index: usize, step: &Step) -> Result<(), ScenarioError> {
         match step {
             Step::AdvanceMs { ms } => {
-                tokio::time::advance(Duration::from_millis(*ms)).await;
+                let dur = Duration::from_millis(*ms);
+                // Keep the manual clock in lockstep with tokio's virtual time
+                // so any rendering during this step sees consistent elapsed.
+                self.clock.advance(dur);
+                tokio::time::advance(dur).await;
             }
 
             Step::Key { key, modifiers } => {
@@ -450,7 +469,9 @@ impl ScenarioRunner {
     ) -> Result<(), ScenarioError> {
         // For now, just advance time and check condition
         // In a real implementation, this would poll until condition is met
-        tokio::time::advance(Duration::from_millis(timeout_ms)).await;
+        let dur = Duration::from_millis(timeout_ms);
+        self.clock.advance(dur);
+        tokio::time::advance(dur).await;
 
         // Evaluate condition
         match condition {

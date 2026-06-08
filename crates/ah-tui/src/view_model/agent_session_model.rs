@@ -8,12 +8,14 @@
 //! ViewModel focuses on scrollable presentation of agent activity rows
 //! (thoughts, tool calls, file edits, etc.) that come from scenario playback.
 
+use crate::clock::{Clock, SystemClock};
 use crate::settings::{KeyboardOperation, Settings};
 use crate::view_model::TaskEntryViewModel;
 use crate::view_model::input::{InputState, minor_modes};
 
-use crate::view_model::task_execution::{AgentActivityRow, process_activity_event};
+use crate::view_model::task_execution::{AgentActivityRow, process_activity_event_with_clock};
 use ah_core::SessionEvent;
+use std::sync::Arc;
 
 /// Information about a single file in the agent's context.
 #[derive(Debug, Clone)]
@@ -125,9 +127,15 @@ pub struct AgentSessionViewModel {
     /// Total tokens available
     context_tokens_total: u64,
     /// Optional override for "now" used when computing elapsed time during rendering.
-    /// When `Some`, the render layer uses this instant instead of `Instant::now()`,
+    /// When `Some`, the render layer uses this instant instead of `clock.now()`,
     /// making snapshot tests deterministic (no timer flicker between 00:00 and 00:01).
     render_now: Option<std::time::Instant>,
+    /// Time source used for every `Instant` captured by the view model:
+    /// `start_time`/`end_time` on activity rows (via `process_activity_event_with_clock`)
+    /// and the fallback for `render_now` when no explicit override is set.
+    /// In production this is [`SystemClock`]; scenario tests install
+    /// [`crate::clock::ManualClock`] so snapshots are deterministic.
+    clock: Arc<dyn Clock>,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -206,6 +214,7 @@ impl AgentSessionViewModel {
             context_tokens_used: 0,
             context_tokens_total: 0,
             render_now: None,
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -218,6 +227,24 @@ impl AgentSessionViewModel {
     /// Returns the render-time override, if set.
     pub fn render_now(&self) -> Option<std::time::Instant> {
         self.render_now
+    }
+
+    /// Install a custom time source.
+    ///
+    /// All subsequent `Instant` captures during event handling
+    /// (`start_time`, `end_time`, optimistic-input `timestamp`) and the
+    /// fallback for `render_now` will come from this clock. Used by
+    /// scenario tests to make goldens deterministic.
+    pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
+        self.clock = clock;
+    }
+
+    /// Returns the current "now" used by the renderer when no explicit
+    /// `render_now` override is set. This is the same source from which
+    /// `start_time` on activity rows is captured, so elapsed-time math
+    /// in tests is consistent.
+    pub fn clock_now(&self) -> std::time::Instant {
+        self.clock.now()
     }
 
     /// Set whether the task entry card should be shown.
@@ -276,7 +303,12 @@ impl AgentSessionViewModel {
         {
             self.apply_context_files_event(kind, files_json, *total_count);
         }
-        if process_activity_event(&mut self.activity, event, self.settings.activity_rows()) {
+        if process_activity_event_with_clock(
+            &mut self.activity,
+            event,
+            self.settings.activity_rows(),
+            &*self.clock,
+        ) {
             // Activity entries may have been trimmed from the front (eviction of
             // old rows when the max-rows limit is exceeded). Clamp the scroll
             // offset so it never points past the end of the list.
