@@ -17,7 +17,9 @@
 /// Version 12: Added branch_catalog table for branch metadata storage.
 /// Version 13: Added session DAG and snapshot-backed branch fork metadata.
 /// Version 14: Added recordings_index table for Dev-VM-Sessions M3 AHR streaming.
-pub const SCHEMA_VERSION: u32 = 14;
+/// Version 15: Added vm_provisioning_attempts + vm_lifecycle_events tables
+///             for Cloud-VM-Adapters CV14 (lifecycle persistence + crash recovery).
+pub const SCHEMA_VERSION: u32 = 15;
 
 // Table names
 pub const TABLE_SCHEMA_MIGRATIONS: &str = "schema_migrations";
@@ -37,6 +39,8 @@ pub const TABLE_REPOSITORY_CATALOG: &str = "repository_catalog";
 pub const TABLE_REPOSITORY_METADATA: &str = "repository_metadata";
 pub const TABLE_BRANCH_CATALOG: &str = "branch_catalog";
 pub const TABLE_RECORDINGS_INDEX: &str = "recordings_index";
+pub const TABLE_VM_PROVISIONING_ATTEMPTS: &str = "vm_provisioning_attempts";
+pub const TABLE_VM_LIFECYCLE_EVENTS: &str = "vm_lifecycle_events";
 
 // Column names for repos table
 pub mod repos {

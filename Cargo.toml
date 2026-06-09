@@ -146,6 +146,7 @@ members = [
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
   "crates/ah-vm",
+  "crates/ah-vm-lifecycle",
   "crates/ah-vm-provision",
   "crates/ah-voice",
   "crates/ah-workflows",
@@ -345,6 +346,7 @@ ah-tier1 = { path = "./crates/ah-tier1" }
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
 ah-vm = { path = "./crates/ah-vm" }
+ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
 ah-voice = { path = "./crates/ah-voice", default-features = false }
 ah-workflows = { path = "./crates/ah-workflows" }

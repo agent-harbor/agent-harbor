@@ -14,6 +14,7 @@ pub mod models;
 pub mod placement;
 pub mod schema;
 pub mod tenant;
+pub mod vm_lifecycle;
 
 /// Result type for database operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -147,6 +148,12 @@ pub use schema::*;
 
 /// Tenant isolation types for multi-tenant database access.
 pub use tenant::{DEFAULT_TENANT_ID, SystemContext, SystemPrivilege, TenantContext, TenantId};
+
+/// VM lifecycle persistence (Cloud-VM-Adapters CV14).
+pub use vm_lifecycle::{
+    apply_cv14_schema, open_in_memory_cv14_only, VmAttemptState, VmLifecycleEvent,
+    VmLifecycleStore, VmProvisioningAttempt,
+};
 
 #[cfg(test)]
 mod integration_tests {

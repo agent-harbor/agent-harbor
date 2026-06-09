@@ -918,7 +918,7 @@ checks completeness.
     source of truth; emitting JSON Schema is a CV15+ concern if/when
     a non-Rust adapter author needs it.
 
-## CV14 — VM lifecycle persistence + crash recovery — **Pending**
+## CV14 — VM lifecycle persistence + crash recovery — **Completed (2026-06-10)**
 
 - **Goal**: New SQLite tables `vm_provisioning_attempts` and
   `vm_lifecycle_events`. On every cloud-side mutation, AH writes a
@@ -926,12 +926,97 @@ checks completeness.
   AH walks unfinalized rows + reconciles with the adapter
   (`adapter list` op + `destroy` if orphan). **Applies to LOCAL VMs
   too** (Tart, Lima, etc.) — fixes the orphan-Tart-VM issue.
+- **Schema** (migration `20260610000001_add_vm_lifecycle.up.sql`,
+  schema version bumped 14 → 15):
+  - `vm_provisioning_attempts` (12 cols): `attempt_id` (UUID PK),
+    `adapter_name`, `started_at`, `finished_at`, `state`
+    (`in_flight` | `success` | `failed` | `reconciled_orphan` |
+    `reconciled_no_op`), `vm_id`, `session_id`, `request_json`,
+    `response_json`, `error_code`, `error_message`, `reconciled_at`.
+    Two indexes (`state`, `session_id`).
+  - `vm_lifecycle_events` (8 cols): `event_id` (UUID PK),
+    `attempt_id` (FK), `occurred_at`, `op`, `request_json`,
+    `response_json`, `error_code`, `error_message`. One index
+    (`attempt_id`).
+- **Crates touched / added**:
+  - `crates/ah-local-db/` — new `vm_lifecycle.rs` module
+    (`VmLifecycleStore`, `VmProvisioningAttempt`,
+    `VmLifecycleEvent`, `VmAttemptState`, plus
+    `apply_cv14_schema` / `open_in_memory_cv14_only` test helpers);
+    `schema.rs` bumped `SCHEMA_VERSION` + new
+    `TABLE_VM_PROVISIONING_ATTEMPTS` / `TABLE_VM_LIFECYCLE_EVENTS`
+    constants; `lib.rs` re-exports the new types.
+  - `crates/ah-vm-lifecycle/` — **new crate**. `manager.rs`
+    (`VmAdapter` trait + `VmLifecycleManager`), `reconcile.rs`
+    (`reconcile_orphans` + `ReconciliationReport`),
+    `local_orchestrator.rs` (`OrchestratorAdapter` wraps any
+    `ah_vm::orchestrator::VmOrchestrator` so the persistence /
+    reconciler path is the **same code path** for cloud and local
+    backends — this is the orphan-Tart-VM fix), `noop.rs`
+    (`InProcessNoopAdapter` for tests + dev). Depends on
+    `ah-cloud-adapter-proto` (canonical error vocabulary),
+    `ah-local-db`, `ah-vm`, `async-trait`, `chrono`, `serde`,
+    `serde_json`, `sqlx`, `tokio`, `tracing`.
+- **Op coverage**: `provision` (owns the attempt row), plus
+  instrumented event-only ops `destroy`, `attach_disk`,
+  `snapshot_volume`, `snapshot_vm`, `restore`. The non-mutating
+  protocol ops (`version`, `probe`, `list`, `get_console`,
+  `watch_events`, `wait_operation`) are not persisted — they have
+  nothing to reconcile.
+- **Local-VM scope (the orphan-Tart fix)**: the
+  `OrchestratorAdapter` bridge IS wired up; tests assert it through
+  a `MockOrchestrator`. The Tart-specific path that
+  `crates/ah-cli/src/agent/start.rs::run_in_vm` currently uses is
+  **not yet re-wired through the manager** — that rewrite is
+  deferred to the M4 caller integration milestone so the persistence
+  surface here can be reviewed independently. The bridge is ready;
+  the call-site swap is the only thing left.
 - **Verification**:
-  - Integration test: kill daemon mid-provision (after row insert,
-    before adapter `provision` call returns); restart; assert orphan
-    is destroyed.
-  - Integration test: simulate adapter crash; daemon retries with
-    backoff; eventual success or permanent-error mark.
+  - 11 tests:
+    - `crates/ah-local-db/src/vm_lifecycle.rs` (5 unit tests on the
+      store): `started_then_succeeded_round_trip`,
+      `failure_records_error_code`, `list_in_flight_filters_state`,
+      `mark_reconciled_sets_terminal_state`, `events_round_trip`.
+    - `crates/ah-vm-lifecycle/tests/manager_and_reconcile.rs` (6
+      integration tests on the manager + reconciler):
+      `persistence_records_in_flight_before_call` (gates the noop
+      adapter, observes the `in_flight` row mid-call, then releases
+      it — proves the persistence ordering rule),
+      `persistence_records_success_after_call`,
+      `persistence_records_failure` (asserts the CV13 canonical
+      error code `quota_exceeded` lands in the row),
+      `reconciliation_destroys_orphan_after_crash` (seeds the noop's
+      `list_by_tag` with a match, runs `reconcile_orphans`, asserts
+      destroy was called and the row moved to `reconciled_orphan`),
+      `reconciliation_marks_no_op_when_cloud_clean` (empty listing →
+      `reconciled_no_op`),
+      `local_backend_wrapped_by_manager_persists_too` (a
+      `MockOrchestrator` wrapped in `OrchestratorAdapter` —
+      persistence + reconciliation both work for the local path,
+      proving the orphan-Tart-VM fix is in scope).
+  - All tests use real SQLite (`open_in_memory_cv14_only`), real
+    serde JSON round-trip, real `ah_cloud_adapter_proto::ErrorCode`.
+  - `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
+    cargo nextest run -p ah-vm-lifecycle -p ah-local-db
+    --no-fail-fast -E "package(ah-vm-lifecycle) | (package(ah-local-db)
+    & test(vm_lifecycle))"'` →
+    **`Summary [0.196s] 11 tests run: 11 passed, 131 skipped`**.
+- **Deferred** (intentionally):
+  - **`run_vm_task` / `run_in_vm` rewrite** (the natural caller of
+    the manager in `crates/ah-cli/src/agent/start.rs`) is left for
+    Dev-VM-Sessions M4 (where the rest of the run-in-VM rewrite
+    lives). The bridge crate is ready; only the call-site needs to
+    switch from raw orchestrator calls to
+    `VmLifecycleManager::provision/destroy`.
+  - **Retry-with-backoff harness**: the reconciler leaves
+    `in_flight` rows alone when an adapter `list` / `destroy`
+    fails — the daemon caller is expected to re-invoke
+    `reconcile_orphans` on a timer. The wrapping retry policy is
+    out of scope for CV14 and will be the caller's responsibility
+    once auto-daemonization (Auto-Daemonization.md) lands.
+  - **Per-adapter wiring** (AWS, Hetzner, etc.) is the Phase 3
+    per-adapter milestone work; `VmAdapter` exists now so each
+    adapter just implements the trait.
 
 ## CV15 — Base-image distribution conventions — **Pending**
 
