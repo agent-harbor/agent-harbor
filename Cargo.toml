@@ -37,6 +37,8 @@ members = [
   "crates/ah-admin-api",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
+  # AMPA Adapter Manifest parser (Phase E.1 of AMPA v1.1)
+  "crates/ah-ampa-manifest",
   # Human-cadence sampling (typing/idle pacing) for ah browser + AMPA adapters
   "crates/ah-automation-pacing",
   # Interactive background process management for agent systems
@@ -248,6 +250,7 @@ ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-agents = { path = "./crates/ah-agents" }
+ah-ampa-manifest = { path = "./crates/ah-ampa-manifest" }
 ah-automation-pacing = { path = "./crates/ah-automation-pacing" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }

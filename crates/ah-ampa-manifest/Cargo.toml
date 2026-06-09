@@ -1,0 +1,38 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-ampa-manifest"
+description = "AMPA Adapter Manifest parser (schema_version ampa-manifest/v1 and v1.1): capability descriptors, install form schema, custom tools, security profile. Phase E.1 of AMPA v1.1."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# RequiredFeature lives in ah-domain-types::executor_features; the manifest
+# parser embeds it verbatim in `capabilities.required_executor_features`.
+ah-domain-types = { workspace = true }
+
+# Manifest documents are JSON; serde + serde_json handle the round-trip.
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+# Manifest discovery (load from `/etc/ah/adapters/*.json` etc.) needs IO
+# + path/glob handling.  std::fs + std::path are enough for v1.1; no
+# extra crates pulled in.
+
+# Error helpers.
+thiserror = { workspace = true }
+
+# Structured logging for the "unknown capability field, treating as
+# default" warning path the spec calls out in §7 ("New capability values
+# are added by minor protocol revisions. Adapters declaring an enum value
+# the host does not recognize cause the host to log a warning and proceed
+# treating the value as the namespace's default").
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Round-trip tests construct semver::VersionReq values for
+# RequiredFeature; pin to the same version ah-domain-types uses.
+semver = { version = "1", features = ["serde"] }

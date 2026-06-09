@@ -1,0 +1,70 @@
+{
+  "schema_version": "ampa-manifest/v1.1",
+  "name": "ah-adapter-mastodon-ui",
+  "channel_type": "mastodon",
+  "version": "1.0.0",
+  "protocol_versions": [1, 1.1],
+  "binary": "/usr/local/lib/ah-adapters/mastodon-ui/ah-adapter-mastodon-ui",
+  "args": ["serve", "--stdio"],
+  "transport": { "kind": "stdio_json_rpc", "framing": "newline_delimited" },
+  "capabilities": {
+    "conversation_unit": "sliding_window",
+    "body_format": "markdown",
+    "mention_resolution": { "kind": "string_match", "bot_handle": "@bot" },
+    "auth_model": { "kind": "credentials" },
+    "webhook_signature_scheme": { "kind": "none" },
+    "recommended_inbound_transport": "gateway_ws",
+    "attention_capability": { "kind": "full_read_act_on_mention" },
+    "supports_threading": "flat_replies",
+    "supports_attachments": true,
+
+    "adapter_class": "ui_automation",
+    "required_executor_features": [
+      {
+        "name": "browser.automation",
+        "version_req": ">=1.0",
+        "attribute_constraints": [
+          { "contains": { "key": "engines", "value": "chromium" } }
+        ],
+        "scope_required": null
+      }
+    ],
+    "requires_browser_profile": true,
+    "requires_desktop_session": false,
+    "requires_human_bootstrap": true,
+    "may_request_human_attention": true,
+    "session_persistence": "cookies_in_profile",
+    "expected_volume": "low_marketing",
+    "terms_of_service_url": "https://docs.joinmastodon.org/user/acceptable-use/"
+  },
+  "install_form_schema": {
+    "fields": [
+      { "name": "instance_url", "label": "Mastodon Instance", "type": "string", "required": true },
+      {
+        "name": "bot_handle",
+        "label": "Bot Account Handle (@user)",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "agent_browser_profile_id",
+        "label": "Agent Browser Profile",
+        "type": "agent_browser_profile_ref",
+        "required": true
+      }
+    ]
+  },
+  "custom_tools": [],
+  "common_tools_opt_in": ["search_messages", "user_lookup", "recent_history"],
+  "security": {
+    "sandbox": "vm_required",
+    "filesystem_access": "configured_paths",
+    "network_access": "outbound_only"
+  },
+  "process_lifecycle": {
+    "per_install_session": true,
+    "max_concurrent_sessions": 1,
+    "respawn_policy": "on_crash"
+  },
+  "minimum_host_version": "0.2.0"
+}

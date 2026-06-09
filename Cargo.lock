@@ -798,6 +798,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-ampa-manifest"
+version = "0.2.0"
+dependencies = [
+ "ah-domain-types",
+ "semver 1.0.27",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
 name = "ah-automation-pacing"
 version = "0.2.0"
 dependencies = [

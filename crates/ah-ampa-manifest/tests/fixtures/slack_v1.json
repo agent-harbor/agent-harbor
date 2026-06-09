@@ -1,0 +1,73 @@
+{
+  "schema_version": "ampa-manifest/v1",
+  "name": "ah-adapter-slack",
+  "channel_type": "slack",
+  "version": "1.0.0",
+  "protocol_versions": [1],
+  "binary": "/usr/local/lib/ah-adapters/slack/ah-adapter-slack",
+  "args": ["serve", "--stdio"],
+  "transport": {
+    "kind": "stdio_json_rpc",
+    "framing": "newline_delimited"
+  },
+  "capabilities": {
+    "conversation_unit": "sliding_window",
+    "body_format": "slack_block_kit",
+    "mention_resolution": {
+      "kind": "structured_field",
+      "field_path": "authorizations.0.user_id"
+    },
+    "auth_model": {
+      "kind": "oauth_with_refresh",
+      "scopes": ["chat:write", "channels:history", "groups:history", "im:history"]
+    },
+    "webhook_signature_scheme": {
+      "kind": "hmac_sha256",
+      "header": "X-Slack-Signature",
+      "secret_source": "OrgInstall"
+    },
+    "recommended_inbound_transport": "webhook",
+    "attention_capability": { "kind": "full_read_act_on_mention" },
+    "supports_threading": "flat_replies",
+    "supports_attachments": true
+  },
+  "install_form_schema": {
+    "fields": [
+      { "name": "team_id", "label": "Slack Workspace ID", "type": "string", "required": true },
+      { "name": "bot_token", "label": "Bot User OAuth Token", "type": "secret", "required": true },
+      {
+        "name": "signing_secret",
+        "label": "Signing Secret",
+        "type": "secret",
+        "required": true
+      },
+      { "name": "app_id", "label": "App ID", "type": "string", "required": false }
+    ]
+  },
+  "custom_tools": [
+    {
+      "name": "slack_post_block_kit_picker",
+      "namespace": "slack",
+      "description": "Post a Block Kit picker into a channel.",
+      "input_schema": { "type": "object" },
+      "output_schema": { "type": "object" }
+    }
+  ],
+  "common_tools_opt_in": [
+    "search_messages",
+    "user_lookup",
+    "room_member_list",
+    "recent_history"
+  ],
+  "security": {
+    "sandbox": "seccomp",
+    "filesystem_access": "scratch_tmpdir",
+    "network_access": "outbound_only"
+  },
+  "process_lifecycle": {
+    "per_install_session": true,
+    "max_concurrent_sessions": 100,
+    "respawn_policy": "on_crash"
+  },
+  "minimum_host_version": "0.1.0"
+}

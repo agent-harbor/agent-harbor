@@ -1,0 +1,375 @@
+#+TITLE: AMPA v1.1 Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: E.1 -- AMPA v1.1 manifest parser -- completed; proceed to E.2 wiring required_executor_features into the placement matcher from Phase B M8.f.
+  :last_updated: 2026-06-09
+  :current_milestone: E.1
+  :executive_summary: Four-milestone Phase E implementing the AMPA v1.1 protocol extensions per Agent-Messaging-and-Presence-Adapters.md section 7.1 + 8.5.  E.1 parses adapter_class + required_executor_features + requires_browser_profile / requires_desktop_session + capability flags + terms_of_service_url with backward-compatibility for v1.0 manifests (all v1.1 additions default per spec).  E.2 wires required_executor_features into the placement matcher from Phase B M8.f so the scheduler refuses placement when the chosen executor does not advertise the required features.  E.3 adds the inbound/human_attention notification kind that adapters emit via Notification Routing (Phase A) when a UI-automation session needs a human (login expired, CAPTCHA, 2FA, ToS prompt, ambiguous UI).  E.4 ships the ah-ampa-ui-adapter-sdk crate that adapter authors use to bind their adapter to ah browser / ah desktop sessions and proxy events into the AMPA stream.  Phase E depends on B.M8.a (FeatureDescriptor + RequiredFeature in ah-domain-types), B.M8.f (ExecutorPlacementMatcher), and Notification Routing (Phase A).  E.1 status: COMPLETED 2026-06-09: 16 verification entries pass (11 integration tests in crates/ah-ampa-manifest/tests/parse_manifests.rs + 5 unit tests in src/lib.rs); the parser ships as a fresh crate crates/ah-ampa-manifest because no in-tree AMPA manifest parser existed before this milestone -- ah-bot-manager carries the v1 ConversationalChannel _trait_ surface (typed Rust contract) but did not carry a JSON-manifest parser; the new crate's wire schema mirrors the spec text verbatim and is independent of ah-bot-manager's heavy dep graph, which keeps Phase E.2/E.4 free to import it without inheriting Mailpit / OAuth / IMAP deps.
+  :related_specs: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA spec]], [[file:Notification-Routing.md][Notification Routing]], [[file:Executor-Enrollment.md][Executor Enrollment section 6.8]], [[file:UI-Automation-Adapter-Authoring.md][UI-Automation Adapter Authoring]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Land the AMPA v1.1 protocol additions documented in Agent-Messaging-and-Presence-Adapters.md sections 7.1 + 8.5 in a backward-compatible way.  The v1.1 additions are the integration surface that lets adapters drive UI-automation sessions (ah browser / ah desktop) via a manifest-declared adapter_class = ui_automation, request placement against executor features advertised under the canonical catalog from Executor-Enrollment section 6.8, and route inbound/human_attention notifications through the Notification Routing subsystem.
+  :END:
+
+  Phase E builds on the foundational work landed in Phases A-D:
+
+  - Phase A: =ah-notification-routing= (Notification + Sinks + Router
+    + Response state machine).
+  - Phase B: =ah-domain-types::executor_features= (FeatureDescriptor +
+    RequiredFeature + 25-name canonical catalog), =ah-executor-features=
+    (20 probes), =ExecutorPlacementMatcher=, REST inventory endpoints.
+  - Phase C: =ah-automation-pacing= (typing/mouse/pacing samplers),
+    =agent-browser-profiles= metadata v2.
+  - Phase D: =ah-domain-types::desktop_cadence= + =desktop_session=
+    metadata extensions.
+
+  AMPA v1.0 ships as a Rust trait surface (=ConversationalChannel= in
+  =ah-bot-manager=) -- there is no in-tree JSON manifest parser before
+  E.1.  E.1 therefore lands the entire =ampa-manifest/v1= +
+  =ampa-manifest/v1.1= JSON parser as a fresh crate, rather than
+  bolting v1.1 onto an existing one.  The wire schema mirrors the
+  spec text verbatim and stays independent of the heavyweight
+  ah-bot-manager dep graph (Mailpit, IMAP, OAuth, DKIM) so E.2 / E.4
+  can consume the parser without inheriting those deps.
+
+* Milestones
+
+** E.1: AMPA v1.1 manifest parser
+   :PROPERTIES:
+   :status: completed
+   :depends_on: B.M8.a, B.M8.f, C.M11
+   :related_spec: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA spec sections 7.1 + 8.5]]
+   :completed: 2026-06-09
+   :END:
+
+   Parse the =ampa-manifest/v1= and =ampa-manifest/v1.1= JSON schemas
+   into typed Rust structures.  v1 manifests round-trip with v1.1
+   capability fields defaulted per spec section 7.1 ("Hosts that do
+   not understand them treat them as defaults").  Unknown / future
+   capability fields are preserved in an extras bag + emit a warning
+   per spec section 7 ("log a warning and proceed").
+
+*** Deliverables
+    - [X] New crate =crates/ah-ampa-manifest/= registered in the
+      workspace (no in-tree parser existed before; ah-bot-manager
+      carries the Rust trait surface but not a manifest parser):
+      - [X] =SchemaVersion::{V1, V1_1}= with wire round-trip
+        (=ampa-manifest/v1=, =ampa-manifest/v1.1=); any other value
+        rejected with a structured =ManifestParseError= rather than a
+        generic serde error.
+      - [X] =AdapterManifest= top-level struct mirroring the JSON
+        shape from section 8.1: schema_version, name, channel_type,
+        version, protocol_versions, binary, args, transport,
+        capabilities, install_form_schema, custom_tools,
+        common_tools_opt_in, security, process_lifecycle,
+        minimum_host_version.
+      - [X] =AdapterCapabilities= with all v1 fields
+        (=channel_type=, =conversation_unit=, =body_format=,
+        =mention_resolution=, =auth_model=,
+        =webhook_signature_scheme=,
+        =recommended_inbound_transport=, =attention_capability=,
+        =supports_threading=, =supports_attachments=, =supports_voice=,
+        =delivery_id_header=) and all v1.1 additions
+        (=adapter_class=, =required_executor_features=,
+        =requires_browser_profile=, =requires_desktop_session=,
+        =requires_human_bootstrap=, =may_request_human_attention=,
+        =session_persistence=, =expected_volume=,
+        =terms_of_service_url=).
+      - [X] v1.1 enums =AdapterClass::{ApiNative, UiAutomation}= (default
+        ApiNative), =SessionPersistence::{TokensInInstall,
+        CookiesInProfile, PasswordstoreWithUnlock}= (default
+        TokensInInstall), =ExpectedVolume::{LowMarketing,
+        ModerateSupport, HighThroughput}= (default ModerateSupport)
+        with =#[derive(Default)]= matching spec.
+      - [X] =required_executor_features: Vec<RequiredFeature>= where
+        =RequiredFeature= is the same type from
+        =ah-domain-types::executor_features= (B.M8.a) -- no copy,
+        the parser embeds the canonical type so E.2's placement
+        matcher consumes the same Rust value.
+      - [X] Wire-format enums for v1 capabilities (=ConversationUnit=,
+        =BodyFormat=, =MentionResolution=, =AuthModel=,
+        =WebhookSignatureScheme=, =InboundTransport=,
+        =AttentionCapability=, =ThreadingSupport=,
+        =Transport=) distinct from the =ConversationalChannel= trait
+        enums in =ah-bot-manager= -- the parser stays independent of
+        the heavyweight adapter dep graph (Mailpit, IMAP, OAuth, DKIM)
+        so E.2 / E.4 can import it cleanly.
+      - [X] Forward-compat extras bag (=#[serde(flatten)]=
+        =serde_json::Map=) at both the manifest top level and inside
+        =AdapterCapabilities=; unknown fields are preserved and
+        round-trip back through serialization.
+      - [X] =AdapterManifest::parse_json_str= + =from_path= returning
+        =(Self, Vec<ParseWarning>)=; warnings cover
+        =UnknownCapabilityFields=, =UnknownTopLevelFields=,
+        =UiAutomationMissingTos= (spec section 7.2 compliance prompt),
+        =UiAutomationWithoutBindingRequirement=.
+      - [X] Convenience accessors on =AdapterCapabilities=:
+        =has_executor_constraints=, =requires_install_binding=,
+        =is_ui_automation= -- consumed by E.2's placement matcher
+        wiring + the install-time UI.
+      - [X] =v1_1_capability_field_names()= helper enumerating the 9
+        v1.1 capability additions, sorted, for documentation tooling.
+      - [X] Workspace registration: =Cargo.toml= members + workspace
+        dependencies entry.
+
+*** Out of scope (later milestones)
+    - Wiring required_executor_features into the
+      ExecutorPlacementMatcher from B.M8.f (E.2).
+    - inbound/human_attention notification kind + Notification
+      Routing integration (E.3).
+    - ah-ampa-ui-adapter-sdk crate -- SDK-level helpers for adapter
+      authors binding to ah browser / ah desktop (E.4).
+    - Manifest discovery (=/etc/ah/adapters/*.json= scanning,
+      =$XDG_CONFIG_HOME/ah/adapters/= scanning, =$AH_ADAPTER_PATH=
+      search-path traversal); the discovery loader will land in E.4
+      when the SDK ships -- E.1 only parses single-manifest input
+      since callers can compose discovery on top trivially.
+    - Hot-reload on SIGHUP (E.4 / operator runbook).
+    - install_form_schema renderer in the WebUI; E.1 only parses the
+      schema, not renders it.
+
+*** Verification
+    - test_name: ampa_v1_manifest_still_parses
+      file: crates/ah-ampa-manifest/tests/parse_manifests.rs
+      description: Integration test -- the v1.0 Slack manifest example from spec section 8.1 (loaded from tests/fixtures/slack_v1.json) parses successfully via AdapterManifest::parse_json_str.  All v1 capability fields land on the expected values (conversation_unit = SlidingWindow, body_format = SlackBlockKit, mention_resolution = StructuredField, etc.).  All v1.1 capability fields default per spec section 7.1 (adapter_class = ApiNative, requires_* = false, may_request_human_attention = false, session_persistence = TokensInInstall, expected_volume = ModerateSupport, terms_of_service_url = None).  No parse warnings emitted -- a clean v1 manifest is forward-compatible by construction.
+      status: passing
+    - test_name: ampa_v1_1_manifest_parses_with_ui_automation_class
+      file: crates/ah-ampa-manifest/tests/parse_manifests.rs
+      description: Integration test -- the v1.1 UI-automation Mastodon manifest from spec section 8.5 (loaded from tests/fixtures/mastodon_ui_v1_1.json) parses successfully.  adapter_class = UiAutomation, required_executor_features contains the browser.automation requirement with version_req ">=1.0" and a Contains attribute_constraint on engines, requires_browser_profile = true, requires_human_bootstrap = true, may_request_human_attention = true, session_persistence = CookiesInProfile, expected_volume = LowMarketing, terms_of_service_url present.  protocol_versions array preserves both 1 (integer) and 1.1 (float).  install_form_schema carries the agent_browser_profile_ref field type required by the WebUI dropdown.  Security profile defaults to sandbox = vm_required per spec section 7.2.  Convenience helpers (is_ui_automation, has_executor_constraints, requires_install_binding) return true.  No parse warnings -- a fully-populated v1.1 manifest is well-formed.
+      status: passing
+    - test_name: adapter_class_default_is_api_native
+      file: crates/ah-ampa-manifest/tests/parse_manifests.rs
+      description: AdapterClass::default() == ApiNative, SessionPersistence::default() == TokensInInstall, ExpectedVolume::default() == ModerateSupport.  The JSON wire form of the AdapterClass default is "api_native".  The v1 Slack manifest reads back as ApiNative.  This pins the spec's forward-compatibility contract -- v1.0 hosts loading a v1.1 manifest receive the right defaults.
+      status: passing
+    - test_name: required_executor_features_round_trip
+      file: crates/ah-ampa-manifest/tests/parse_manifests.rs
+      description: A RequiredFeature built programmatically (messaging.imessage, version_req ">=1.0, <2.0", three attribute_constraints covering Equals + OneOf + Contains, scope_required None) is embedded into a synthetic v1.1 manifest JSON.  AdapterManifest::parse_json_str preserves the constraint exactly; re-serializing the parsed manifest and re-parsing returns a bit-identical AdapterManifest (Eq round-trip).  This proves the RequiredFeature type from ah-domain-types is embedded with no copy or transformation -- E.2's placement matcher will operate on the same Rust value.
+      status: passing
+    - test_name: unknown_capability_field_warns_but_parses
+      file: crates/ah-ampa-manifest/tests/parse_manifests.rs
+      description: A manifest declaring two unknown capability fields (future_capability_xyz: "some_value", another_unknown_one: {"nested": 42}) parses successfully -- both land in AdapterCapabilities::extras (sorted), preserved by the #[serde(flatten)] extras-bag.  ParseWarning::UnknownCapabilityFields is emitted listing both names in sorted order, mapping the spec section 7 "log a warning and proceed" policy.  Round-tripping the parsed manifest back through serde_json preserves the unknown fields verbatim -- a v1.1 host can pass through a v1.2 manifest without rewriting it.
+      status: passing
+    - test_name: unsupported_schema_version_rejected_with_structured_error
+      file: crates/ah-ampa-manifest/tests/parse_manifests.rs
+      description: A manifest with schema_version = "ampa-manifest/v2.0" is rejected with ManifestParseError::UnsupportedSchemaVersion("ampa-manifest/v2.0") rather than a generic serde error.  This separates schema-version errors (operator-visible, fixable by upgrading the host) from generic JSON parse errors (manifest typos).
+      status: passing
+    - test_name: ui_automation_without_tos_emits_compliance_warning
+      file: crates/ah-ampa-manifest/tests/parse_manifests.rs
+      description: A v1.1 manifest with adapter_class = UiAutomation but no terms_of_service_url emits ParseWarning::UiAutomationMissingTos.  Spec section 7.2 mandates the host render a compliance prompt referencing the ToS URL at install time; the parser surfaces missing-URL cases up-front so operators can flag the manifest before it ever ships rather than discovering it at install time.  Parsing succeeds (the spec leaves enforcement to the install UI) -- this is a warning, not an error.
+      status: passing
+    - test_name: ui_automation_without_binding_requirement_warns
+      file: crates/ah-ampa-manifest/tests/parse_manifests.rs
+      description: A v1.1 UI-automation manifest that declares neither requires_browser_profile nor requires_desktop_session emits ParseWarning::UiAutomationWithoutBindingRequirement.  By spec section 7.2 definition a UI-automation adapter drives one or the other -- a manifest declaring neither is almost certainly an authoring mistake.  Parsing succeeds (operators can still install a misconfigured manifest if they accept the warning) -- this surfaces the configuration smell to the loader log.
+      status: passing
+    - test_name: v1_1_capability_field_names_match_spec_table
+      file: crates/ah-ampa-manifest/tests/parse_manifests.rs
+      description: v1_1_capability_field_names() returns the 9 capability additions from spec section 7.1, sorted: adapter_class, expected_volume, may_request_human_attention, required_executor_features, requires_browser_profile, requires_desktop_session, requires_human_bootstrap, session_persistence, terms_of_service_url.  This is the integration surface for documentation tooling that enumerates the v1.1 addition set without re-reading the spec.
+      status: passing
+    - test_name: capabilities_helpers_reflect_v1_defaults
+      file: crates/ah-ampa-manifest/tests/parse_manifests.rs
+      description: An AdapterCapabilities struct constructed with the v1 defaults reports has_executor_constraints() = false, requires_install_binding() = false, is_ui_automation() = false.  This pins the convenience-helper contract E.2's placement matcher relies on -- v1.0 adapters short-circuit the constraint evaluation without consulting required_executor_features.
+      status: passing
+    - test_name: schema_version_round_trips
+      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      description: Unit test -- SchemaVersion::{V1, V1_1} round-trip through serde_json with the wire strings "ampa-manifest/v1" and "ampa-manifest/v1.1"; as_str() returns the matching wire form.
+      status: passing
+    - test_name: adapter_class_default_is_api_native (unit)
+      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      description: Unit test -- AdapterClass::default() == ApiNative.  Duplicates the integration-test entry of the same name but as a pure-Rust check (no JSON), pinning the Default impl independent of serde.
+      status: passing
+    - test_name: session_persistence_default_is_tokens_in_install
+      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      description: Unit test -- SessionPersistence::default() == TokensInInstall, matching spec section 7.1 default for the new field.
+      status: passing
+    - test_name: expected_volume_default_is_moderate_support
+      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      description: Unit test -- ExpectedVolume::default() == ModerateSupport, matching spec section 7.1 default for the new field.
+      status: passing
+    - test_name: v1_1_capability_field_names_are_sorted_and_unique
+      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      description: Unit test -- v1_1_capability_field_names() returns 9 names, sorted lexicographically, with no duplicates.  This is the invariant the documentation tooling depends on (downstream renders rely on stable ordering).
+      status: passing
+    - test_name: unsupported_schema_version_is_rejected (unit)
+      file: crates/ah-ampa-manifest/src/lib.rs (in-crate)
+      description: Unit test -- a manifest carrying schema_version = "ampa-manifest/v2.0" fails with ManifestParseError::UnsupportedSchemaVersion ("ampa-manifest/v2.0").  Duplicates the integration-test entry of the same name as an in-crate sanity check (catches regressions before the integration tests link).
+      status: passing
+
+** E.2: required_executor_features wired into placement
+   :PROPERTIES:
+   :status: planned
+   :depends_on: E.1, B.M8.f
+   :related_spec: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA section 7.1]], [[file:Executor-Enrollment.md][Executor Enrollment section 6.8]]
+   :END:
+
+   Surface the parsed =required_executor_features= constraint set from
+   E.1's =AdapterCapabilities= into the =ExecutorPlacementMatcher= so
+   the scheduler refuses placement when no enrolled executor advertises
+   the required features.  Per spec section 7.1: "A session for which
+   no executor advertises the required features fails with
+   =NoMatchingExecutor= and surfaces the unmet constraint to the
+   operator."
+
+*** Deliverables
+    - [ ] =SessionPlacementRequest= (or equivalent) extended with a
+      =required_executor_features: Vec<RequiredFeature>= field;
+      callers (REST server's session-launch handler, daemon's
+      adapter-spawn path) populate it from the bound install's
+      manifest capabilities.
+    - [ ] =ExecutorPlacementMatcher= consults the new field; rejects
+      candidate executors whose advertised
+      =FeatureDescriptor= set does not satisfy every
+      =RequiredFeature= (via the existing
+      =RequiredFeature::matches= helper).
+    - [ ] New error variant =NoMatchingExecutor { unmet_constraints:
+      Vec<UnmetConstraint> }= where =UnmetConstraint= captures the
+      feature name + the human-facing reason (=NotAdvertised=,
+      =VersionMismatch=, =AttributeConstraintFailed=,
+      =ScopeMismatch=, =HealthUnavailable=) so the operator UI can
+      render a structured error.
+    - [ ] Operator-visible diagnostic helper:
+      =explain_unmet_constraints(req, all_executors)= returning a
+      typed report enumerating which executors failed which
+      constraints; consumed by the WebUI and the CLI's
+      =ah executors diagnose= subcommand.
+
+*** Verification (pending — E.2)
+    - test_name: placement_rejects_executor_missing_required_feature
+      file: crates/ah-executor-features/tests/placement_with_required_features.rs
+      description: A SessionPlacementRequest with required_executor_features = [{name: browser.automation, version_req: ">=1.0"}] against an executor advertising only os.linux + vm.kvm fails with NoMatchingExecutor; unmet_constraints lists browser.automation/NotAdvertised.
+      status: pending
+    - test_name: placement_accepts_executor_with_required_features
+      file: crates/ah-executor-features/tests/placement_with_required_features.rs
+      description: The same request against an executor advertising browser.automation 1.5.0 succeeds.
+      status: pending
+    - test_name: placement_rejects_on_attribute_constraint_failure
+      file: crates/ah-executor-features/tests/placement_with_required_features.rs
+      description: A request requiring Contains{engines, chromium} against an executor advertising browser.automation with engines = [firefox] fails with NoMatchingExecutor / AttributeConstraintFailed.
+      status: pending
+    - test_name: explain_unmet_constraints_structured_report
+      file: crates/ah-executor-features/tests/placement_with_required_features.rs
+      description: explain_unmet_constraints returns a typed report listing every executor and which constraints each failed, suitable for direct rendering in the operator UI without further parsing.
+      status: pending
+
+** E.3: inbound/human_attention notification kind
+   :PROPERTIES:
+   :status: planned
+   :depends_on: E.1, Phase A (ah-notification-routing)
+   :related_spec: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA section 5.2]], [[file:Notification-Routing.md][Notification Routing]]
+   :END:
+
+   Add the =inbound/human_attention= AMPA notification kind (spec
+   section 5.2) so UI-automation adapters can request operator
+   attention (login expired, CAPTCHA, 2FA, ToS prompt, ambiguous UI
+   state).  The host publishes a Notification via Notification Routing
+   (Phase A) and awaits a response per the negotiated
+   =attention_response_mode=.  Only adapters declaring
+   =may_request_human_attention = true= in their manifest may emit;
+   other adapters trigger a protocol error.
+
+*** Deliverables
+    - [ ] AMPA notification kind =inbound/human_attention= in the
+      protocol enum; payload struct =HumanAttentionRequest { kind:
+      String, message: String, correlation_id: String, response_schema:
+      Option<serde_json::Value>, expires_at: Option<DateTime<Utc>> }=.
+    - [ ] Bridge from the adapter session handler into
+      =ah-notification-routing=: parsed =HumanAttentionRequest=
+      becomes a =Notification= with kind =adapter.human_attention=
+      and the install's tenant + the operator route as the default
+      recipient.
+    - [ ] Gate the emission path on the manifest's
+      =may_request_human_attention= flag (parsed by E.1); reject the
+      notification at the adapter-IO layer when the flag is false,
+      emitting a structured protocol error.
+    - [ ] Response routing per =attention_response_mode= ({tool/event,
+      inbound/human_attention_response}); the response state machine
+      from Phase A delivers the operator's reply back to the adapter
+      keyed on correlation_id.
+
+*** Verification (pending — E.3)
+    - test_name: human_attention_publishes_notification
+      file: crates/ah-notification-routing/tests/human_attention_kind.rs
+      description: An adapter session emitting an inbound/human_attention notification publishes a Notification via the configured Sink; recipient routing picks the install's operator route; payload preserves kind + message + correlation_id.
+      status: pending
+    - test_name: human_attention_gated_by_manifest_flag
+      file: crates/ah-notification-routing/tests/human_attention_kind.rs
+      description: An adapter whose manifest declares may_request_human_attention = false has its emission rejected with a structured protocol error; no Notification published.
+      status: pending
+    - test_name: human_attention_response_routes_via_correlation_id
+      file: crates/ah-notification-routing/tests/human_attention_kind.rs
+      description: Operator responds via /respond on the notification; the response is delivered to the adapter via the negotiated attention_response_mode (tool/event or inbound/human_attention_response notification); correlation_id matches.
+      status: pending
+
+** E.4: ah-ampa-ui-adapter-sdk crate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: E.2, E.3
+   :related_spec: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA spec]], [[file:UI-Automation-Adapter-Authoring.md][UI-Automation Adapter Authoring]]
+   :END:
+
+   Ship =crates/ah-ampa-ui-adapter-sdk= -- a Rust SDK that adapter
+   authors implementing UI-automation adapters use to bind their
+   adapter to =ah browser= / =ah desktop= sessions and proxy events
+   into the AMPA stream.  The SDK packages the manifest authoring
+   helpers, the human-attention emission helper, the bound-session
+   client, and the manifest discovery loader.
+
+*** Deliverables
+    - [ ] Crate =crates/ah-ampa-ui-adapter-sdk= with feature flags
+      =browser= (ah browser bindings via the existing
+      agent-browser-profiles surface) + =desktop= (ah desktop
+      bindings via the existing desktop_session surface from
+      Phase D).
+    - [ ] =UiAutomationAdapter= trait + builder that:
+      - [ ] Validates the manifest declares =adapter_class =
+        ui_automation= + at least one of =requires_browser_profile=
+        or =requires_desktop_session=.
+      - [ ] Connects to the bound =agent_browser_profile_id= /
+        =desktop_session_id= at session start.
+      - [ ] Surfaces a typed =request_human_attention= helper that
+        emits an =inbound/human_attention= notification (E.3) and
+        awaits the operator's response via the configured
+        =attention_response_mode=.
+      - [ ] Proxies UI events into the AMPA inbound stream.
+    - [ ] Manifest discovery loader scanning =/etc/ah/adapters/*.json=,
+      =$XDG_CONFIG_HOME/ah/adapters/*.json=, =$AH_ADAPTER_PATH=
+      (colon-separated).
+    - [ ] Hot-reload on SIGHUP.
+    - [ ] Reference adapter =crates/ah-adapter-mastodon-ui-example=
+      demonstrating the full pattern -- this is the doc-by-example
+      target the UI-Automation-Adapter-Authoring.md spec
+      cross-references.
+
+*** Verification (pending — E.4)
+    - test_name: ui_automation_adapter_builder_validates_manifest
+      file: crates/ah-ampa-ui-adapter-sdk/tests/builder_validation.rs
+      description: UiAutomationAdapter::builder rejects manifests whose adapter_class != ui_automation; rejects manifests declaring neither requires_browser_profile nor requires_desktop_session.
+      status: pending
+    - test_name: ui_automation_adapter_binds_browser_profile
+      file: crates/ah-ampa-ui-adapter-sdk/tests/browser_binding.rs
+      description: At session start the adapter resolves the bound agent_browser_profile_id via the host's binding-lookup helper; a missing profile fails the session with a clear error before any UI traffic.
+      status: pending
+    - test_name: ui_automation_request_human_attention_round_trip
+      file: crates/ah-ampa-ui-adapter-sdk/tests/human_attention_helper.rs
+      description: SDK helper emits inbound/human_attention via E.3's plumbing; awaits the operator's response; returns the typed reply to the caller.
+      status: pending
+    - test_name: manifest_discovery_loads_all_search_paths
+      file: crates/ah-ampa-ui-adapter-sdk/tests/discovery.rs
+      description: Loader scans /etc/ah/adapters/, $XDG_CONFIG_HOME/ah/adapters/, and AH_ADAPTER_PATH; deduplicates by name; emits warnings for malformed manifests; surfaces a sorted list of valid manifests + parse warnings.
+      status: pending
+    - test_name: manifest_discovery_hot_reloads_on_sighup
+      file: crates/ah-ampa-ui-adapter-sdk/tests/discovery.rs
+      description: Sending SIGHUP to the loader process re-scans the manifest paths; newly-added manifests appear; removed manifests disappear; existing sessions are not disrupted (re-scan applies to next session start only).
+      status: pending
+    - test_name: reference_mastodon_ui_adapter_runs_against_mock_instance
+      file: crates/ah-adapter-mastodon-ui-example/tests/reference_smoke.rs
+      description: The reference adapter binds to a mock browser profile + a stub Mastodon instance; receives an inbound mention; emits a reply; round-trip completes without protocol errors -- proves the SDK surface is usable end-to-end.
+      status: pending
+
+* References
+- [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA spec]]
+- [[file:Notification-Routing.md][Notification Routing]]
+- [[file:Executor-Enrollment.md][Executor Enrollment section 6.8]]
+- [[file:UI-Automation-Adapter-Authoring.md][UI-Automation Adapter Authoring]]
