@@ -3,8 +3,10 @@
 
 ---
 title: Cloud-VM-Adapters — Implementation status
-last_updated: 2026-06-09
+last_updated: 2026-06-10
 ---
+
+**Phase 1 (CV1-CV12) complete as of 2026-06-10.** Aggregate: 12 research docs in specs/Research/Cloud-VM-*.md totalling ~46k words. Protocol-design items: 55 (5 CV1 AWS, 5 GCP, 5 AZ, 5 OCI, 3 HC, 5 OVH, 6 DO, 9 KS, 7 NM, 5 OS). Mocking strategies per cloud + Incus harness per local cloud established. Phase 2 (CV13-CV15 design) ready to start.
 
 Status of each milestone defined in
 [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md). Implementation agents
@@ -797,14 +799,54 @@ checks completeness.
   spot-validated before CV28+/CV32+/CV36+ commit to it as a secondary
   backend.
 
-## CV12 — Incus integration test harness — **Pending**
+## CV12 — Incus integration test harness — **Completed (2026-06-10)**
 
-- **Goal**: `specs/Research/Cloud-VM-Incus-Test-Harness.md`.
-- **Coverage**: Incus container/VM creation from CI; running a
-  single-node Kubernetes (k3s/k0s/kind) inside Incus; running
-  OpenStack DevStack inside Incus; running Nomad+qemu inside Incus;
-  resource budget and test runtime targets; Incus profile templates;
-  artifact retention.
+- **Deliverable**: `specs/Research/Cloud-VM-Incus-Test-Harness.md` (~3866 words).
+- **Summary**: Final Phase-1 milestone. Designs the Incus-based
+  integration test harness for the three local-cloud lanes
+  (CV8 KubeVirt-on-k3s, CV9 Nomad, CV10 OpenStack/DevStack),
+  consolidating the `§7 Mocking strategies / CV12 (Incus harness)`
+  sub-sections of those three docs and pairing with CV11 (HTTP-API
+  fakes for the seven public clouds) to close out the Phase-1
+  test-strategy surface. Nine sections: rationale (Incus is the only
+  mainstream orchestrator with nested-KVM as a first-class profile
+  flag), capabilities map (profiles, image server, ZFS snapshots,
+  `raw.qemu`, `security.nesting`, cgroup limits, bridge networking,
+  cloud-init), per-adapter profiles (`ah-cv-k8s` ~3-5 GB / ~10 GB /
+  ~3-5 min/cycle; `ah-cv-nomad` ~2-3 GB / ~5-8 GB / ~2 min/cycle;
+  `ah-cv-openstack` ~8 GB / ~40 GB / ~30 min first boot then
+  ~3 min/cycle), host requirements (Linux x86_64/ARM64 with
+  `/dev/kvm`; ZFS for snapshots; ≥16 GB serial / ≥32 GB concurrent),
+  CI integration (recommend `ubuntu-latest-nestedvirt` GA for K8s+Nomad
+  + self-hosted Linux runner with persistent ZFS pool for OpenStack;
+  pre-baked Incus VM images published to
+  `ghcr.io/agent-harbor/incus-images/`), test workload pattern
+  (snapshot-restore between tests as the second load-bearing
+  optimisation alongside pre-baked images), local-dev workflow
+  (Linux-native via `nix-shell -p incus zfs`; macOS/Windows have three
+  options: push-to-CI, remote Linux dev box, or Orbstack/Lima/WSL2
+  Linux microVM with TCG-emulated nested KVM), alternatives
+  (DinD, VirtualBox, bare QEMU, Vagrant, libvirt directly, Firecracker
+  directly, k3d/kind directly, systemd-nspawn — all rejected with
+  reasons), roadmap (8 open questions seeded for Phase 2/3, headed by
+  the macOS/Windows dev-loop spike).
+- **CI runner recommendation**: adopt `ubuntu-latest-nestedvirt` once
+  GA (target 2026-Q3) for K8s and Nomad lanes; keep a self-hosted
+  Linux runner with persistent ZFS pool for the OpenStack lane so the
+  post-`stack.sh` Incus snapshot can amortise across days; bridge with
+  a single self-hosted runner serving all three lanes during the GA
+  gap.
+- **Top open question for Phase 2 (CV13)**: macOS/Windows contributor
+  dev-loop. Recommend a 2-day spike on a `nix-shell -p
+  ah-cv-darwin-microvm` flake (Orbstack/Lima/WSL2-hosted Linux microVM
+  with Incus + AH image cache preinstalled) before locking CV13's
+  contract-battery driver design.
+- **Closes Phase 1**: CV1-CV7 mapped the seven public clouds; CV8-CV10
+  mapped the three local-cloud substrates; CV11 consolidated the
+  public-cloud mock surface; CV12 (this doc) consolidated the
+  local-cloud test-substrate surface. Phase 2 (CV13 protocol, CV14
+  persistence, CV15 image distribution) ready to start with concrete
+  test harnesses already specified.
 
 # Phase 2 — Design (CV13–CV15)
 
