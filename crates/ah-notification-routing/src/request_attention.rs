@@ -386,6 +386,125 @@ pub fn build_new_notification(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Desktop-flavoured wrapper (Computer-Use M9)
+// ---------------------------------------------------------------------------
+
+/// Caller-supplied options for [`desktop_request_human_attention`].
+///
+/// Computer-Use **M9** — the desktop-runtime cousin of
+/// [`RequestHumanAttentionOpts`]. The shape is a strict subset plus a
+/// `visual_handoff_url` override slot: the desktop runtime should
+/// populate this from the active RustDesk session (or VNC fallback on
+/// Linux) before calling the wrapper, but callers without a
+/// session-discovery API yet can pass `None` and the wrapper omits the
+/// URL from the underlying [`NewNotification`].
+///
+/// The other audit fields ([`Self::session_id`] / [`Self::script`]) are
+/// passed through verbatim to
+/// [`RequestHumanAttentionOpts::session_id`] /
+/// [`RequestHumanAttentionOpts::script`] so the inbox UI keeps
+/// attributing the request to the calling desktop session.
+#[derive(Debug, Clone)]
+pub struct DesktopAttentionOpts {
+    /// Identifier of the desktop automation session the script is running
+    /// in (e.g. an `ah desktop` instance id).
+    pub session_id: String,
+    /// Identifier of the script that issued the attention request
+    /// (path, adapter id, script name).
+    pub script: String,
+    /// Kind of attention being requested.
+    pub kind: AttentionKind,
+    /// Human-readable title (always present).
+    pub title: String,
+    /// Optional body in the source's preferred format.
+    pub body: Option<String>,
+    /// Body content type — drives sink rendering.
+    pub body_format: ContentFormat,
+    /// Urgency — drives quiet-hours overrides and `FanoutMode` defaults.
+    pub urgency: Urgency,
+    /// When `true`, the bridge awaits the response; when `false`, it
+    /// fires-and-forgets.
+    pub expect_response: bool,
+    /// Optional JSON Schema the response payload must validate against.
+    /// Only meaningful when `expect_response == true`.
+    pub response_schema: Option<serde_json::Value>,
+    /// Optional caller-supplied TTL, in seconds.
+    pub expires_in_secs: Option<u32>,
+    /// Visual handoff URL the host embeds in
+    /// `payload.extras.visual_handoff_url`. Per the M9 spec, the
+    /// desktop runtime populates this from the active RustDesk session
+    /// (or VNC fallback on Linux); callers without a session-discovery
+    /// API yet pass `None`.
+    pub visual_handoff_url: Option<String>,
+}
+
+/// Trait the desktop runtime implements to surface the URL of the
+/// active RustDesk session (or VNC fallback) to
+/// [`desktop_request_human_attention`].
+///
+/// The desktop runtime threads an implementation in when calling the
+/// wrapper, so the wrapper can populate
+/// [`DesktopAttentionOpts::visual_handoff_url`] when the caller didn't
+/// supply one explicitly. Today no in-tree session abstraction
+/// surfaces this URL, so production code passes `None` for the
+/// resolver argument — the wrapper then leaves the URL untouched.
+///
+/// See `specs/Public/Computer-Use/Computer-Use.milestones.org` § M9
+/// for the wire contract.
+pub trait DesktopHandoffUrlResolver: Send + Sync {
+    /// Return the visual handoff URL for the current desktop session,
+    /// or `None` when no remote-view session is running.
+    fn visual_handoff_url(&self) -> Option<String>;
+}
+
+/// Desktop-flavoured wrapper over [`request_human_attention`].
+///
+/// Implements **Computer-Use M9** — the host bridge for
+/// `ah.requestHumanAttention(opts)` invoked from the desktop scripting
+/// runtime. The wrapper:
+///
+///   1. Resolves the visual handoff URL from
+///      [`DesktopAttentionOpts::visual_handoff_url`] when the caller
+///      supplied one, otherwise from `handoff_resolver` (when both are
+///      `None` the URL is omitted from the underlying notification).
+///   2. Builds the [`RequestHumanAttentionOpts`] body and dispatches
+///      through [`request_human_attention`], so the session TTL pause
+///      guard and the publish/await semantics are identical to the
+///      browser-automation surface.
+///
+/// See `specs/Public/Computer-Use/Computer-Use.md` § Human-attention
+/// handoff API for the user-facing JS surface.
+pub async fn desktop_request_human_attention(
+    router: &impl NotificationRouter,
+    recipient: NotificationRecipient,
+    tenant_id: String,
+    opts: DesktopAttentionOpts,
+    handoff_resolver: Option<&dyn DesktopHandoffUrlResolver>,
+    session_ttl_guard: Option<&dyn SessionTtlGuard>,
+) -> Result<Option<ResponsePayload>, RouterError> {
+    let visual_handoff_url = match opts.visual_handoff_url {
+        Some(url) => Some(url),
+        None => handoff_resolver.and_then(|r| r.visual_handoff_url()),
+    };
+
+    let inner = RequestHumanAttentionOpts {
+        session_id: opts.session_id,
+        script: opts.script,
+        kind: opts.kind,
+        title: opts.title,
+        body: opts.body,
+        body_format: opts.body_format,
+        urgency: opts.urgency,
+        expect_response: opts.expect_response,
+        response_schema: opts.response_schema,
+        expires_in_secs: opts.expires_in_secs,
+        visual_handoff_url,
+    };
+
+    request_human_attention(router, recipient, tenant_id, inner, session_ttl_guard).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,5 +934,200 @@ mod tests {
         let _ = AwaitOutcome::Cancelled(AwaitCancellation::Expired);
         let reg = PendingAwaitRegistry::new();
         assert_eq!(reg.len(), 0);
+    }
+
+    // ---- Computer-Use M9: desktop wrapper tests -----------------------
+
+    /// Mock resolver that returns a canned URL — exercises the
+    /// [`DesktopHandoffUrlResolver`] code path when the caller didn't
+    /// supply `visual_handoff_url` explicitly.
+    struct StaticHandoffResolver(Option<String>);
+
+    impl DesktopHandoffUrlResolver for StaticHandoffResolver {
+        fn visual_handoff_url(&self) -> Option<String> {
+            self.0.clone()
+        }
+    }
+
+    fn desktop_sample_opts() -> DesktopAttentionOpts {
+        DesktopAttentionOpts {
+            session_id: "ah-desktop:run-7".to_string(),
+            script: "scripts/login-imessage.js".to_string(),
+            kind: AttentionKind::TwoFactor,
+            title: "iMessage 2FA code".to_string(),
+            body: Some("Sent to your trusted device".to_string()),
+            body_format: ContentFormat::Markdown,
+            urgency: Urgency::High,
+            expect_response: true,
+            response_schema: None,
+            expires_in_secs: Some(120),
+            visual_handoff_url: None,
+        }
+    }
+
+    /// `test_desktop_request_human_attention_publishes_notification`
+    /// (M9 verification): the wrapper publishes a notification carrying
+    /// `NotificationSource::Automation` with the expected session_id /
+    /// script audit fields, the correct
+    /// [`NotificationKind::AutomationTwoFactor`] kind, and the
+    /// `visual_handoff_url` populated via the resolver.
+    #[tokio::test]
+    async fn test_desktop_request_human_attention_publishes_notification() {
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Text {
+            value: "456789".to_string(),
+        }));
+        let resolver =
+            StaticHandoffResolver(Some("https://host.example/rustdesk/sess-xyz".to_string()));
+        let out = desktop_request_human_attention(
+            &router,
+            sample_recipient(),
+            "tenant-A".to_string(),
+            desktop_sample_opts(),
+            Some(&resolver),
+            None,
+        )
+        .await
+        .expect("desktop request_human_attention");
+
+        // Response surfaces through the wrapper unchanged.
+        assert_eq!(
+            out,
+            Some(ResponsePayload::Text {
+                value: "456789".to_string()
+            }),
+        );
+
+        // The underlying NewNotification carries the right kind /
+        // source / extras for an inbox client to render.
+        let recorded = router.recorded();
+        assert_eq!(recorded.len(), 1);
+        let body = &recorded[0];
+        assert_eq!(body.kind, NotificationKind::AutomationTwoFactor);
+        assert_eq!(body.urgency, Urgency::High);
+        match &body.source {
+            NotificationSource::Automation { session_id, script } => {
+                assert_eq!(session_id, "ah-desktop:run-7");
+                assert_eq!(script, "scripts/login-imessage.js");
+            }
+            other => panic!("expected Automation source, got {other:?}"),
+        }
+        assert!(body.expect_response);
+        let extras = &body.payload.extras;
+        assert_eq!(
+            extras.get("attention_kind").and_then(|v| v.as_str()),
+            Some("two_factor"),
+        );
+        assert_eq!(
+            extras.get("visual_handoff_url").and_then(|v| v.as_str()),
+            Some("https://host.example/rustdesk/sess-xyz"),
+        );
+        // expires_at was carried through (120s window).
+        assert!(body.expires_at.is_some());
+    }
+
+    /// The caller's explicit `visual_handoff_url` takes precedence over
+    /// the resolver. Lets desktop scripts pin a specific viewer URL
+    /// (e.g. a VNC fallback) even when a RustDesk session is running.
+    #[tokio::test]
+    async fn desktop_wrapper_caller_url_overrides_resolver() {
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Acknowledge));
+        let resolver =
+            StaticHandoffResolver(Some("https://host.example/rustdesk/sess-xyz".to_string()));
+        let mut opts = desktop_sample_opts();
+        opts.visual_handoff_url = Some("vnc://127.0.0.1:5901".to_string());
+        let _ = desktop_request_human_attention(
+            &router,
+            sample_recipient(),
+            "tenant-A".to_string(),
+            opts,
+            Some(&resolver),
+            None,
+        )
+        .await
+        .expect("desktop request_human_attention");
+        let recorded = router.recorded();
+        let body = &recorded[0];
+        let url = body
+            .payload
+            .extras
+            .get("visual_handoff_url")
+            .and_then(|v| v.as_str())
+            .expect("visual_handoff_url present");
+        assert_eq!(url, "vnc://127.0.0.1:5901");
+    }
+
+    /// When the desktop runtime has no active remote-view session, the
+    /// resolver yields `None`; the wrapper then omits the
+    /// `visual_handoff_url` extras key entirely (sinks see a clean
+    /// extras object).
+    #[tokio::test]
+    async fn desktop_wrapper_omits_url_when_resolver_returns_none() {
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Acknowledge));
+        let resolver = StaticHandoffResolver(None);
+        let _ = desktop_request_human_attention(
+            &router,
+            sample_recipient(),
+            "tenant-A".to_string(),
+            desktop_sample_opts(),
+            Some(&resolver),
+            None,
+        )
+        .await
+        .expect("desktop request_human_attention");
+        let recorded = router.recorded();
+        let body = &recorded[0];
+        assert!(
+            body.payload.extras.get("visual_handoff_url").is_none(),
+            "visual_handoff_url omitted when neither caller nor resolver supplies one",
+        );
+    }
+
+    /// `test_desktop_request_human_attention_session_pause` (M9
+    /// verification): when a [`SessionTtlGuard`] is threaded in, the
+    /// desktop wrapper inherits the pause/resume cycle from
+    /// [`request_human_attention`] — the resume fires symmetrically on
+    /// every exit path.
+    #[tokio::test]
+    async fn test_desktop_request_human_attention_session_pause() {
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Acknowledge));
+        let guard = CountingTtlGuard::default();
+        let _ = desktop_request_human_attention(
+            &router,
+            sample_recipient(),
+            "tenant-A".to_string(),
+            desktop_sample_opts(),
+            None,
+            Some(&guard),
+        )
+        .await
+        .expect("desktop request_human_attention");
+        assert_eq!(guard.pauses(), 1, "pause fired once");
+        assert_eq!(guard.resumes(), 1, "resume fired once");
+    }
+
+    /// Fire-and-forget path on the desktop wrapper: still walks the
+    /// TTL pause/resume cycle so callers don't have to special-case
+    /// the resume on `expect_response == false`.
+    #[tokio::test]
+    async fn desktop_wrapper_fire_and_forget_returns_ok_none() {
+        let router = MockNotificationRouter::new(None);
+        let mut opts = desktop_sample_opts();
+        opts.expect_response = false;
+        let guard = CountingTtlGuard::default();
+        let out = desktop_request_human_attention(
+            &router,
+            sample_recipient(),
+            "tenant-A".to_string(),
+            opts,
+            None,
+            Some(&guard),
+        )
+        .await
+        .expect("desktop request_human_attention");
+        assert_eq!(out, None);
+        assert_eq!(guard.pauses(), 1);
+        assert_eq!(guard.resumes(), 1);
+        let recorded = router.recorded();
+        assert!(!recorded[0].expect_response);
     }
 }

@@ -19,6 +19,7 @@ pub mod pointer;
 pub mod remote_view_cmd;
 pub mod rustdesk_provider;
 pub mod script_runner;
+pub mod session;
 pub mod session_supervisor;
 pub mod speech;
 pub mod tree;
@@ -101,4 +102,8 @@ pub enum DesktopCommands {
     ProfileLogin(browser_profile::ProfileLoginArgs),
     /// Run as an MCP stdio server for desktop automation tools
     McpServer(mcp_server::McpServerArgs),
+    /// Per-session metadata management (Computer-Use M10):
+    /// `bind` attaches platform / fingerprint metadata to a session;
+    /// `show` prints stored metadata.
+    Session(session::SessionArgs),
 }

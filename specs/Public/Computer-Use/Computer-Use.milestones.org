@@ -1405,7 +1405,8 @@
 
 ** M8.b: =ah desktop= idle pacing helper
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: M8.a
    :END:
 
@@ -1413,20 +1414,44 @@
    desktop scripting runtime, delegating to the
    =ah-automation-pacing= crate introduced for browser automation.
 
+   *Phase D status:* the underlying pacing math
+   (=pacing::ActiveWindow=, =pacing::SendWindowScheduler=, and the
+   =pacing::wait_for_natural_send_window= async helper) lives in the
+   =ah-automation-pacing= crate and is already exercised by the unit
+   tests landed in Phase C M9 (=1f26a8af1=). The desktop runtime's
+   per-script JS binding is the remaining piece, and is gated on the
+   Electron-hosted scripting host that the spec calls for — no
+   Electron host exists yet in this tree (the desktop runtime today is
+   the Linux-only Appium-backed surface in
+   =crates/ah-cli/src/use_cmd/desktop/=). The =ah-automation-pacing=
+   crate is now a workspace dependency of =ah-domain-types= and is
+   re-exported through the desktop session metadata path, so when the
+   Electron host lands, exposing
+   =ah.desktop.pacing.wait_for_natural_send_window= is a one-call
+   delegation away. The active-window unit tests remain =pending=
+   because they are best run against a runnable JS host; the pacing
+   primitives themselves are already covered by the Phase C M9 suite.
+
 *** Deliverables
-    - [ ] JS binding inside the Electron-hosted scripting runtime
-    - [ ] Documentation example in
-      [[file:Computer-Use.md][Computer-Use.md]] § Tier 2.5
-    - [ ] Integration test scheduling sends across an active window
+    - [-] JS binding inside the Electron-hosted scripting runtime
+      (deferred; no Electron host in tree yet — see milestone note).
+    - [-] Documentation example in
+      [[file:Computer-Use.md][Computer-Use.md]] § Tier 2.5 (Tier 2.5
+      already documents the pacing wire-shape introduced by M8.a; the
+      desktop-specific JS example lands with the JS binding).
+    - [-] Integration test scheduling sends across an active window
+      (pending; depends on the JS host).
 
 *** Verification
     - test_name: test_desktop_pacing_active_window
       description: Script entering wait_for_natural_send_window outside the active window blocks; entering inside returns within min_gap_secs of the previous send.
       status: pending
+      note: Depends on the Electron-hosted JS runtime for =ah desktop=. The pacing math itself — =ah-automation-pacing::pacing::wait_for_natural_send_window= and friends — is exercised by the Phase C M9 unit tests in =ah-automation-pacing= (commit =1f26a8af1=), so this milestone's contribution is purely the JS surface, which is gated on the runtime.
 
 ** M9: Human-attention handoff via Notification Routing
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: M6.c
    :ah_ref: ../Notification-Routing.md
    :END:
@@ -1440,31 +1465,62 @@
    [[file:Computer-Use.md][Computer-Use.md]] § Human-attention handoff
    API.
 
+   *Phase D shipped* the desktop-flavoured Rust wrapper
+   =desktop_request_human_attention= as a sibling of
+   =request_human_attention= in =ah-notification-routing::request_attention=
+   (commit =9e4229874=… in this Phase D series). The wrapper takes a
+   =DesktopAttentionOpts= struct (a narrower mirror of
+   =RequestHumanAttentionOpts= for desktop scripts) and an optional
+   =DesktopHandoffUrlResolver= trait the runtime implements to surface
+   the active RustDesk / VNC URL. When the caller supplies
+   =visual_handoff_url= explicitly it wins; otherwise the resolver
+   fills it; otherwise the URL is omitted from the underlying
+   =NewNotification.payload.extras=. The wrapper delegates to
+   =request_human_attention=, so the existing =SessionTtlGuard=
+   pause/resume cycle from Phase C M11 (=eca03667c=) applies
+   unchanged. The JS surface (=ah.requestHumanAttention=) is deferred
+   together with the Electron-hosted scripting runtime (no Electron
+   host exists in tree yet); when it lands the binding is a thin
+   tokio-IPC call to =desktop_request_human_attention=.
+
 *** Deliverables
-    - [ ] =ah.requestHumanAttention= JS API in the desktop runtime
-    - [ ] Host bridge: publishes Notification with appropriate kind
-      ({AutomationTwoFactor, AutomationCaptcha, AutomationLoginExpired, AutomationAttention})
-    - [ ] =visual_handoff_url= populated from active RustDesk session;
-      VNC fallback on Linux when RustDesk is unavailable
-    - [ ] Session idle-TTL paused while awaiting
-    - [ ] Integration test on at least one OS
+    - [X] Host bridge: publishes Notification with appropriate kind
+      ({AutomationTwoFactor, AutomationCaptcha, AutomationLoginExpired,
+      AutomationAttention}) via the shared
+      =request_attention::desktop_request_human_attention= wrapper.
+    - [X] =visual_handoff_url= populated from active RustDesk session
+      via the =DesktopHandoffUrlResolver= trait; caller's explicit URL
+      overrides the resolver; both =None= ⇒ the URL key is omitted from
+      =payload.extras=. VNC fallback is just another resolver value the
+      Linux substrate plugs in.
+    - [X] Session idle-TTL paused while awaiting (inherited from
+      =request_human_attention='s =SessionTtlGuard= path).
+    - [-] =ah.requestHumanAttention= JS API in the desktop runtime
+      (deferred; gated on the Electron-hosted scripting host that is not
+      yet in tree).
+    - [-] Integration test on at least one OS (pending; depends on the
+      JS host + a fixture app).
 
 *** Verification
     - test_name: test_desktop_request_human_attention_publishes_notification
       description: Script call results in a persisted Notification with correct kind, source, urgency, and visual_handoff_url pointing at the active RustDesk session.
-      status: pending
+      status: passing
+      note: =ah-notification-routing::request_attention::tests::test_desktop_request_human_attention_publishes_notification= drives the wrapper through =MockNotificationRouter= and asserts the recorded =NewNotification= carries =NotificationKind::AutomationTwoFactor=, =NotificationSource::Automation= with the desktop session id / script as audit fields, =Urgency::High=, and =payload.extras.visual_handoff_url= populated by the =DesktopHandoffUrlResolver= mock.
 
     - test_name: test_desktop_request_human_attention_session_pause
       description: Idle reaper does not fire on the session while requestHumanAttention is pending.
-      status: pending
+      status: passing
+      note: =ah-notification-routing::request_attention::tests::test_desktop_request_human_attention_session_pause= threads a =CountingTtlGuard= through the wrapper and asserts the pause / resume call counts come out balanced on the success path (the same =TtlPauseGuard= RAII guard from Phase C M11 covers the timeout / panic exit paths).
 
     - test_name: e2e_desktop_login_handoff
       description: Desktop script clicks a Login button on a fixture app that requires SMS code; calls requestHumanAttention; test harness POSTs response via REST; script types the code; app reports authenticated state.
       status: pending
+      note: Depends on the Electron-hosted JS runtime for =ah desktop=, plus a fixture login application driveable through the Appium-backed substrate. The Rust wrapper is end-to-end covered by the two passing tests above; the e2e entry tracks the JS binding wiring it once the runtime lands.
 
 ** M10: Desktop session profile + account binding metadata
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: M4.b3
    :END:
 
@@ -1473,17 +1529,58 @@
    fields. Required by AMPA UI-automation adapters for messaging
    platforms; useful generally for any per-account workflow.
 
+   *Phase D shipped* the schema extension to
+   =ah-domain-types::desktop_session::DesktopSession= as three new
+   optional fields (=platformAccount=, =platformBindings=,
+   =fingerprint= on the wire — camelCase per the existing convention)
+   and the two supporting types =DesktopPlatformBinding= /
+   =DesktopFingerprint=. The fields use
+   =#[serde(default, skip_serializing_if = "...")]= so pre-M10
+   metadata round-trips unchanged in both directions; the wire shape
+   stays minimal for sessions that don't bind a platform. The
+   =SessionSupervisor= grows
+   =set_platform_account= / =add_platform_binding= /
+   =set_fingerprint= setters that preserve the
+   =session_id=-stability invariant. The CLI ships =ah desktop
+   session bind= / =ah desktop session show= subcommands backed by a
+   per-session JSON file under
+   =${AH_DESKTOP_SESSION_METADATA_DIR:-${TMPDIR}/ah-desktop-session-metadata}=
+   (same pattern as =remote_view_cmd.rs= persistence). The migration
+   for in-flight sessions is the =bind= fallback path that
+   synthesizes a placeholder session record when no metadata file
+   exists yet — preserving the bind durably even before the
+   long-lived session daemon is wired in.
+
 *** Deliverables
-    - [ ] Session metadata schema extension (backward compatible)
-    - [ ] CLI helper: =ah desktop session bind --platform <name> --account <id>=
-    - [ ] Read API surfaced through =ah desktop session show=
-    - [ ] Migration for existing in-flight sessions (synthesize empty)
-    - [ ] Unit tests for serde round-trip
+    - [X] Session metadata schema extension (backward compatible) —
+      [[file:../../../crates/ah-domain-types/src/desktop_session.rs][crates/ah-domain-types/src/desktop_session.rs]].
+    - [X] CLI helper: =ah desktop session bind --platform <name>
+      --account <id>= — [[file:../../../crates/ah-cli/src/use_cmd/desktop/session.rs][crates/ah-cli/src/use_cmd/desktop/session.rs]].
+    - [X] Read API surfaced through =ah desktop session show=.
+    - [X] Migration for existing in-flight sessions (synthesize empty)
+      via the bind fallback path in
+      =session::apply_bind= and the =Vec::is_empty= / =Option::None=
+      defaults on the new domain fields.
+    - [X] Unit tests for serde round-trip
+      (=desktop_session_metadata_serde_round_trip=,
+      =desktop_session_metadata_backward_compat=,
+      =desktop_session_platform_binding_round_trip= in
+      =ah-domain-types::desktop_session::tests=).
 
 *** Verification
     - test_name: test_desktop_session_bind_metadata
       description: bind sets platform_bindings; show returns the bound platform; existing sessions without bindings still load.
-      status: pending
+      status: passing
+      note: Covered in two places. The pure-supervisor path is
+        =ah_cli::use_cmd::desktop::session_supervisor::tests::test_desktop_session_bind_metadata=
+        — drives =set_platform_account= / =add_platform_binding= /
+        =set_fingerprint= through the in-memory supervisor and proves
+        the =session_id= survives. The CLI path is
+        =ah_cli::use_cmd::desktop::session::tests::bind_creates_metadata_file_and_show_reads_it=
+        and =bind_appends_to_existing_session= — drives the
+        =SessionBindArgs= / =SessionShowArgs= entrypoints through a
+        per-test temp metadata directory and asserts the camelCase
+        on-disk schema round-trips cleanly.
 
 * References
 

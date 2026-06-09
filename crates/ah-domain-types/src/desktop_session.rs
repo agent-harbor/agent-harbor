@@ -47,11 +47,69 @@ pub enum DesktopSessionState {
     Stopped,
 }
 
+/// Identifies which third-party platform/account this desktop session
+/// is dedicated to.
+///
+/// Mirrors the [`agent_browser_profiles::PlatformBinding`] shape on the
+/// desktop side: an AMPA UI-automation adapter that drives iMessage,
+/// Signal, KakaoTalk, WhatsApp Desktop, etc. needs to know which
+/// platform account a given desktop session represents so it can pick
+/// the right session for a per-account workflow.
+///
+/// Introduced by Computer-Use **M10**; see
+/// `specs/Public/Computer-Use/Computer-Use.milestones.org` § M10 and
+/// `specs/Public/Automation-Session-Lifecycle.md`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPlatformBinding {
+    /// Platform key, e.g. `"imessage"`, `"signal"`, `"kakaotalk"`,
+    /// `"whatsapp"`.
+    pub platform: String,
+    /// Stable account identifier within the platform (handle, phone
+    /// number, DID, ...).
+    pub account_identifier: String,
+    /// Optional human-readable display name for inbox / UI surfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// Stable identity hints persisted across desktop session re-creation.
+///
+/// The desktop counterpart to
+/// [`agent_browser_profiles::Fingerprint`] — narrower because the
+/// desktop substrate already pins user-agent / viewport / scale-factor
+/// via the underlying OS account. The fields kept here are the ones
+/// AMPA UI-automation adapters need to re-establish a consistent
+/// per-account identity when the session is destroyed and recreated:
+/// locale, IANA timezone, and an optional stable hostname suffix.
+///
+/// Introduced by Computer-Use **M10**.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopFingerprint {
+    /// Locale (BCP-47), e.g. `"en-US"`.
+    pub locale: String,
+    /// IANA timezone identifier, e.g. `"Europe/Berlin"`.
+    pub timezone: String,
+    /// Stable hostname suffix used by the desktop session — distinguishes
+    /// otherwise-identical executor-owned OS accounts (`agent-harbor-3`
+    /// vs `agent-harbor-4`).  Optional because not every host pins a
+    /// suffix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname_suffix: Option<String>,
+}
+
 /// The normative DesktopSession contract.
 ///
 /// Invariants:
 /// - Remote-view attach/detach and Appium restarts MUST preserve `session_id`.
 /// - Destroying and recreating the session MUST create a new `session_id`.
+///
+/// **Computer-Use M10** adds the optional `platform_account`,
+/// `platform_bindings`, and `fingerprint` fields. They are backward
+/// compatible: pre-M10 metadata that omits them parses cleanly and
+/// the fields default to `None` / empty vec.  See
+/// `specs/Public/Computer-Use/Computer-Use.milestones.org` § M10.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopSession {
@@ -65,6 +123,29 @@ pub struct DesktopSession {
     pub remote_view: RemoteView,
     pub artifacts_dir: String,
     pub state: DesktopSessionState,
+
+    // --- M10 additions (backward compatible) ---
+    /// Opaque identifier of the local OS account hosting the session
+    /// (e.g. `agent-harbor-3` on macOS, `AHAgent$` on Windows).
+    /// Distinct from [`Self::owner_account`] (the high-level AH owner)
+    /// because executors that pool OS accounts need to surface which
+    /// concrete account the session is bound to without exposing the
+    /// pool's internal layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_account: Option<String>,
+    /// Third-party platform accounts this desktop session is dedicated
+    /// to.  Mirrors `metadata.json` v2 `platformBindings` from the
+    /// Agent Browser Profiles schema so AMPA UI-automation adapters can
+    /// pick a session by (platform, account_identifier).
+    ///
+    /// Defaults to empty; pre-M10 sessions deserialize cleanly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platform_bindings: Vec<DesktopPlatformBinding>,
+    /// Stable identity hints persisted across desktop session
+    /// re-creation.  Optional because not every session needs to pin
+    /// these (containerized sessions can rely on the OS default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<DesktopFingerprint>,
 }
 
 impl DesktopSession {
@@ -210,6 +291,9 @@ mod tests {
             },
             artifacts_dir: "/tmp/artifacts".to_string(),
             state: DesktopSessionState::Ready,
+            platform_account: None,
+            platform_bindings: Vec::new(),
+            fingerprint: None,
         };
 
         let original_id = session.session_id.clone();
@@ -239,9 +323,141 @@ mod tests {
             },
             artifacts_dir: "".to_string(),
             state: DesktopSessionState::Ready,
+            platform_account: None,
+            platform_bindings: Vec::new(),
+            fingerprint: None,
         };
 
         let errors = session.validate().unwrap_err();
         assert_eq!(errors.len(), 8);
+    }
+
+    // --- M10 tests ---
+
+    fn sample_full_session() -> DesktopSession {
+        DesktopSession {
+            session_id: "sess-m10-001".to_string(),
+            host_id: "executor-7".to_string(),
+            execution_mode: ExecutionMode::IsolatedExecutorSession,
+            owner_account: "agent-harbor".to_string(),
+            display_handle: ":3".to_string(),
+            accessibility_handle: "session-3".to_string(),
+            appium_endpoint: "http://127.0.0.1:4730".to_string(),
+            remote_view: RemoteView {
+                provider: "rustdesk".to_string(),
+                state: RemoteViewState::Running,
+            },
+            artifacts_dir: "/var/lib/ah/artifacts/sess-m10-001".to_string(),
+            state: DesktopSessionState::Ready,
+            platform_account: Some("agent-harbor-3".to_string()),
+            platform_bindings: vec![
+                DesktopPlatformBinding {
+                    platform: "imessage".to_string(),
+                    account_identifier: "+15551234567".to_string(),
+                    display_name: Some("Sales Account".to_string()),
+                },
+                DesktopPlatformBinding {
+                    platform: "signal".to_string(),
+                    account_identifier: "+15557654321".to_string(),
+                    display_name: None,
+                },
+            ],
+            fingerprint: Some(DesktopFingerprint {
+                locale: "en-US".to_string(),
+                timezone: "America/Los_Angeles".to_string(),
+                hostname_suffix: Some("ah-mac-3".to_string()),
+            }),
+        }
+    }
+
+    /// `desktop_session_metadata_serde_round_trip` (M10 verification):
+    /// a fully-populated `DesktopSession` carrying all the new M10 fields
+    /// JSON-round-trips with every field preserved, exercising the
+    /// `#[serde(default, skip_serializing_if = ...)]` wiring on
+    /// `platform_account` / `platform_bindings` / `fingerprint`.
+    #[test]
+    fn desktop_session_metadata_serde_round_trip() {
+        let original = sample_full_session();
+        let json = serde_json::to_string(&original).expect("serialize");
+        let round_tripped: DesktopSession =
+            serde_json::from_str(&json).expect("deserialize round-trip");
+        assert_eq!(original, round_tripped);
+
+        // Verify the wire format uses camelCase for the new fields.
+        assert!(json.contains("\"platformAccount\":\"agent-harbor-3\""));
+        assert!(json.contains("\"platformBindings\""));
+        assert!(json.contains("\"accountIdentifier\":\"+15551234567\""));
+        assert!(json.contains("\"displayName\":\"Sales Account\""));
+        assert!(json.contains("\"fingerprint\""));
+        assert!(json.contains("\"timezone\":\"America/Los_Angeles\""));
+        assert!(json.contains("\"hostnameSuffix\":\"ah-mac-3\""));
+    }
+
+    /// `desktop_session_metadata_backward_compat` (M10 verification):
+    /// pre-M10 metadata (no `platformAccount` / `platformBindings` /
+    /// `fingerprint` keys) parses successfully with the new fields
+    /// defaulted to `None` / empty.
+    #[test]
+    fn desktop_session_metadata_backward_compat() {
+        let pre_m10_json = r#"{
+            "sessionId": "sess-legacy-001",
+            "hostId": "local",
+            "executionMode": "current_user",
+            "ownerAccount": "agent-harbor",
+            "displayHandle": "wayland-1",
+            "accessibilityHandle": "unix:path=/tmp/at-spi-bus",
+            "appiumEndpoint": "http://127.0.0.1:4723",
+            "remoteView": { "provider": "rustdesk", "state": "stopped" },
+            "artifactsDir": "/tmp/ah-artifacts/sess-legacy-001",
+            "state": "ready"
+        }"#;
+        let session: DesktopSession =
+            serde_json::from_str(pre_m10_json).expect("pre-M10 metadata still parses");
+        assert_eq!(session.session_id, "sess-legacy-001");
+        // M10 fields default cleanly.
+        assert_eq!(session.platform_account, None);
+        assert!(session.platform_bindings.is_empty());
+        assert_eq!(session.fingerprint, None);
+        // Re-serialize: M10 fields are skipped when absent so the wire
+        // shape stays minimal for pre-M10-style sessions.
+        let json = serde_json::to_string(&session).expect("re-serialize");
+        assert!(!json.contains("platformAccount"));
+        assert!(!json.contains("platformBindings"));
+        assert!(!json.contains("\"fingerprint\""));
+    }
+
+    /// `desktop_session_platform_binding_round_trip` (M10 verification):
+    /// multiple `DesktopPlatformBinding` entries with mixed
+    /// `display_name` populated/absent round-trip without losing
+    /// ordering or per-entry detail.
+    #[test]
+    fn desktop_session_platform_binding_round_trip() {
+        let bindings = vec![
+            DesktopPlatformBinding {
+                platform: "imessage".to_string(),
+                account_identifier: "+15551234567".to_string(),
+                display_name: Some("Primary".to_string()),
+            },
+            DesktopPlatformBinding {
+                platform: "signal".to_string(),
+                account_identifier: "+15557654321".to_string(),
+                display_name: None,
+            },
+            DesktopPlatformBinding {
+                platform: "kakaotalk".to_string(),
+                account_identifier: "kakao-user-42".to_string(),
+                display_name: Some("KakaoTalk EN".to_string()),
+            },
+        ];
+        let json = serde_json::to_string(&bindings).expect("serialize");
+        let round_tripped: Vec<DesktopPlatformBinding> =
+            serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(bindings, round_tripped);
+        assert_eq!(round_tripped.len(), 3);
+        // The empty display_name on the Signal entry is skipped on
+        // serialization, so it shouldn't appear in the wire format.
+        // Find the Signal entry in the JSON and confirm.
+        assert!(json.contains("\"platform\":\"signal\""));
+        assert!(!json.contains("\"displayName\":null"));
     }
 }

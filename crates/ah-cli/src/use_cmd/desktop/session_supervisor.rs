@@ -73,6 +73,12 @@ impl SessionSupervisor {
             },
             artifacts_dir: params.artifacts,
             state: DesktopSessionState::Starting,
+            // M10: optional metadata, populated lazily via `ah desktop
+            // session bind` / direct callers; defaults preserve
+            // backward compatibility with pre-M10 supervisors.
+            platform_account: None,
+            platform_bindings: Vec::new(),
+            fingerprint: None,
         };
 
         let managed = ManagedSession {
@@ -150,6 +156,50 @@ impl SessionSupervisor {
             managed.appium_pid = None;
             // Recovery complete — back to ready
             managed.session.state = DesktopSessionState::Ready;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Set the optional `platform_account` (M10) on a session.
+    /// Returns `true` if the session exists.
+    pub fn set_platform_account(&self, session_id: &str, platform_account: Option<String>) -> bool {
+        let mut guard = self.sessions.lock().expect("session lock poisoned");
+        if let Some(managed) = guard.get_mut(session_id) {
+            managed.session.platform_account = platform_account;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Append a [`DesktopPlatformBinding`] (M10) to the session's
+    /// `platform_bindings` list. Returns `true` if the session exists.
+    ///
+    /// Bindings are appended (not deduplicated) so the supervisor
+    /// preserves the binding-call ordering for callers that need a
+    /// per-session "primary first" convention.
+    pub fn add_platform_binding(&self, session_id: &str, binding: DesktopPlatformBinding) -> bool {
+        let mut guard = self.sessions.lock().expect("session lock poisoned");
+        if let Some(managed) = guard.get_mut(session_id) {
+            managed.session.platform_bindings.push(binding);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Set the optional [`DesktopFingerprint`] (M10) on a session.
+    /// Returns `true` if the session exists.
+    pub fn set_fingerprint(
+        &self,
+        session_id: &str,
+        fingerprint: Option<DesktopFingerprint>,
+    ) -> bool {
+        let mut guard = self.sessions.lock().expect("session lock poisoned");
+        if let Some(managed) = guard.get_mut(session_id) {
+            managed.session.fingerprint = fingerprint;
             true
         } else {
             false
@@ -389,5 +439,81 @@ mod tests {
             !sup.handle_appium_restart("nonexistent", "http://127.0.0.1:4723"),
             "should return false for missing session"
         );
+    }
+
+    /// `test_desktop_session_bind_metadata` (M10 verification): the
+    /// `bind` API populates `platform_bindings`; subsequent `show`
+    /// returns the bound platform; pre-bind sessions (no bindings)
+    /// load cleanly with an empty list — exercising the backward-
+    /// compatibility default for the new field.
+    #[test]
+    fn test_desktop_session_bind_metadata() {
+        let (sup, id) = make_supervisor_with_session();
+
+        // Pre-bind: sessions load with an empty binding list (back-compat default).
+        let s0 = sup.get_session(&id).expect("session exists");
+        assert!(s0.platform_bindings.is_empty());
+        assert_eq!(s0.platform_account, None);
+        assert_eq!(s0.fingerprint, None);
+
+        // Bind: platform_account + a single platform binding.
+        assert!(sup.set_platform_account(&id, Some("agent-harbor-3".to_string())));
+        assert!(sup.add_platform_binding(
+            &id,
+            DesktopPlatformBinding {
+                platform: "imessage".to_string(),
+                account_identifier: "+15551234567".to_string(),
+                display_name: Some("Sales".to_string()),
+            }
+        ));
+
+        // Show: bound metadata round-trips through `get_session`.
+        let s1 = sup.get_session(&id).expect("session exists");
+        assert_eq!(s1.platform_account.as_deref(), Some("agent-harbor-3"));
+        assert_eq!(s1.platform_bindings.len(), 1);
+        assert_eq!(s1.platform_bindings[0].platform, "imessage");
+        assert_eq!(s1.platform_bindings[0].account_identifier, "+15551234567");
+
+        // Additional bind: appends a second binding (multi-account
+        // session is supported).
+        assert!(sup.add_platform_binding(
+            &id,
+            DesktopPlatformBinding {
+                platform: "signal".to_string(),
+                account_identifier: "+15557654321".to_string(),
+                display_name: None,
+            }
+        ));
+        let s2 = sup.get_session(&id).expect("session exists");
+        assert_eq!(s2.platform_bindings.len(), 2);
+        assert_eq!(s2.platform_bindings[1].platform, "signal");
+
+        // Fingerprint: set + read.
+        assert!(sup.set_fingerprint(
+            &id,
+            Some(DesktopFingerprint {
+                locale: "en-US".to_string(),
+                timezone: "America/Los_Angeles".to_string(),
+                hostname_suffix: Some("ah-mac-3".to_string()),
+            })
+        ));
+        let s3 = sup.get_session(&id).expect("session exists");
+        let fp = s3.fingerprint.expect("fingerprint set");
+        assert_eq!(fp.locale, "en-US");
+        assert_eq!(fp.timezone, "America/Los_Angeles");
+        assert_eq!(fp.hostname_suffix.as_deref(), Some("ah-mac-3"));
+
+        // Calls against an unknown session id return false (no panic
+        // on the lock).
+        assert!(!sup.set_platform_account("nonexistent", Some("x".to_string())));
+        assert!(!sup.add_platform_binding(
+            "nonexistent",
+            DesktopPlatformBinding {
+                platform: "x".to_string(),
+                account_identifier: "y".to_string(),
+                display_name: None,
+            }
+        ));
+        assert!(!sup.set_fingerprint("nonexistent", None));
     }
 }
