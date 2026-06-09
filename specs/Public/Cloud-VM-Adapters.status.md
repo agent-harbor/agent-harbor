@@ -21,21 +21,38 @@ candidate libraries/CLIs. Each document is ~1500–3000 words. The
 review agent verifies factual claims against linked sources and
 checks completeness.
 
-## CV1 — AWS (EC2 + AMI ecosystem) — **Pending**
+## CV1 — AWS (EC2 + AMI ecosystem) — **Completed (2026-06-09)**
 
-- **Goal**: Research document at `specs/Research/Cloud-VM-AWS.md`.
-- **Coverage**:
-  - EC2 instance lifecycle (run-instances, stop, terminate, with
-    TTL/spot-cancellation semantics).
-  - AMI build (Packer with `amazon-ebs` builder, or aws-cli
-    `create-image`), AMI sharing/marketplace.
-  - IMDS v2 for in-VM identity.
-  - Auth: IAM users, IAM roles, SSO. Recommended profile for
-    third-party adapter use.
-  - Cost signal: EC2 pricing API + per-instance billing tags.
-  - Snapshot/restore: EBS snapshots + image creation.
-  - Mocking: LocalStack Pro (paid) vs LocalStack Community vs moto vs
-    aws-sdk-rust + httpmock; coverage gaps each has.
+- **Deliverable**: `specs/Research/Cloud-VM-AWS.md` (~3287 words; overage
+  is code blocks, IAM JSON, and the §10 protocol-mapping table, all
+  explicitly allowed by the brief).
+- **Coverage**: All 10 brief sections present — EC2 lifecycle
+  (`RunInstances`, stop vs terminate, TTL options), AMI build (Packer
+  `amazon-ebs`, `CreateImage`, sharing, KMS cross-region), IMDSv2 (PUT
+  token flow, in-VM identity), auth (long-lived keys, assumed role, IAM
+  Identity Center, IAM Roles Anywhere; minimal tag-scoped IAM policy
+  sketch), cost (Pricing API + Cost Explorer + cost-allocation tags),
+  snapshot/restore (EBS snapshot vs AMI; restore paths; DLM), mocking
+  (LocalStack Community vs Pro, moto, `aws-sdk-rust + httpmock`,
+  real-cloud smoke), adapter binary (Rust + `aws-sdk-ec2` recommended),
+  gotchas, and a full op-by-op protocol mapping for all 8 draft ops.
+- **Protocol feedback for CV13**: 5 design issues surfaced, each
+  grounded in the doc body:
+  1. No callback channel for async events (spot interruption notice,
+     instance-state changes) — needs `watch` or `events` op.
+  2. `get_console` response is too narrow — text and screenshot are
+     distinct media types; no stable console URL exists.
+  3. `snapshot`/`restore` collapse two cost/restore models — split
+     into `snapshot_volume` vs `snapshot_vm`; restore returns either
+     `{vm_id}` or `{disk_handle}`.
+  4. Exit-code `1` lumps quota/capacity/throttling failures — needs
+     structured `error.code` + `error.retry_hint_ms`.
+  5. `attach_disk.mount_path` is mis-attributed to the adapter — only
+     the in-VM agent can mount; rename to `device_hint` or specify a
+     callback contract. Also: `disk_ref` polymorphism (volume id vs
+     snapshot id vs spec) is underspecified; no `build_image` op.
+
+  These feed forward to CV13 (adapter protocol design).
 
 ## CV2 — GCP (GCE + image families) — **Pending**
 
