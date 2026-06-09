@@ -1453,8 +1453,16 @@ while true; do sleep 1; done
         );
     }
 
+    // Production-mode default-path assertions are platform-specific by
+    // design: Linux uses XDG_RUNTIME_DIR (per-user); macOS uses
+    // /var/run/agent-harbor (system-wide LaunchDaemon path); Windows
+    // uses LOCALAPPDATA. The single-test-fits-all version of this used
+    // to assert the Linux shape and fail on macOS — covering each
+    // platform's actual contract is the proper fix.
+
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn default_runtime_dir_uses_workspace_paths() {
+    async fn default_runtime_dir_linux_uses_xdg_runtime_dir() {
         let _guard = TEST_GUARD.lock().await;
         let runtime_base = tempdir().unwrap();
         let old_runtime = std::env::var_os("AGENTFS_FUSE_RUNTIME_DIR");
@@ -1477,6 +1485,67 @@ while true; do sleep 1; done
         match old_xdg {
             Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
             None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+        match old_dev_mode {
+            Some(value) => std::env::set_var("AH_DEV_MODE", value),
+            None => std::env::remove_var("AH_DEV_MODE"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn default_runtime_dir_macos_prod_uses_system_path() {
+        let _guard = TEST_GUARD.lock().await;
+        let old_runtime = std::env::var_os("AGENTFS_FUSE_RUNTIME_DIR");
+        let old_dev_mode = std::env::var_os("AH_DEV_MODE");
+
+        std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR");
+        std::env::set_var("AH_DEV_MODE", "0");
+
+        // macOS prod mode = system-wide LaunchDaemon path, which by
+        // design is /var/run/agent-harbor (accessible to all users).
+        assert_eq!(
+            runtime_dir_from_env(),
+            std::path::PathBuf::from("/var/run/agent-harbor/fuse-runtime")
+        );
+
+        match old_runtime {
+            Some(value) => std::env::set_var("AGENTFS_FUSE_RUNTIME_DIR", value),
+            None => std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR"),
+        }
+        match old_dev_mode {
+            Some(value) => std::env::set_var("AH_DEV_MODE", value),
+            None => std::env::remove_var("AH_DEV_MODE"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn default_runtime_dir_macos_dev_uses_user_cache() {
+        let _guard = TEST_GUARD.lock().await;
+        let old_runtime = std::env::var_os("AGENTFS_FUSE_RUNTIME_DIR");
+        let old_dev_mode = std::env::var_os("AH_DEV_MODE");
+
+        std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR");
+        std::env::set_var("AH_DEV_MODE", "1");
+
+        let result = runtime_dir_from_env();
+        let home = std::path::PathBuf::from(std::env::var("HOME").expect("HOME"));
+        // dev mode = per-user path under ~/Library/Caches/agent-harbor/run;
+        // worktree-suffix isolation may add a per-tree component but
+        // the prefix is invariant.
+        assert!(
+            result.starts_with(home.join("Library/Caches/agent-harbor/run")),
+            "expected dev-mode runtime under ~/Library/Caches/agent-harbor/run, got {result:?}"
+        );
+        assert!(
+            result.ends_with("fuse-runtime"),
+            "runtime dir tail must be 'fuse-runtime', got {result:?}"
+        );
+
+        match old_runtime {
+            Some(value) => std::env::set_var("AGENTFS_FUSE_RUNTIME_DIR", value),
+            None => std::env::remove_var("AGENTFS_FUSE_RUNTIME_DIR"),
         }
         match old_dev_mode {
             Some(value) => std::env::set_var("AH_DEV_MODE", value),

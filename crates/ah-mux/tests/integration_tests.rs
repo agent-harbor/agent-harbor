@@ -1353,14 +1353,31 @@ mod tests {
         }
     }
 
-    /// Verifies that terminal size measurement returns valid positive dimensions for both
-    /// columns and rows.
+    /// Verifies that terminal size measurement returns valid positive
+    /// dimensions for both columns and rows. Uses the COLUMNS/LINES env
+    /// var fallback so the test produces deterministic, TTY-independent
+    /// values rather than relying on whatever the host terminal happens
+    /// to be sized to (which made the test break in non-TTY contexts:
+    /// nextest in a dev VM, sandboxed agents, CI without PTY allocation).
     #[test]
     fn test_measure_terminal_size() {
-        skip_in_ci!("Terminal size measurement requires a real TTY, not available in CI");
-        // This test just verifies the measurement function works
-        let size = common::measure_terminal_size().unwrap();
-        assert!(size.cols > 0);
-        assert!(size.rows > 0);
+        // Save + scope-restore in case other tests rely on these.
+        let prev_cols = std::env::var_os("COLUMNS");
+        let prev_lines = std::env::var_os("LINES");
+        std::env::set_var("COLUMNS", "120");
+        std::env::set_var("LINES", "42");
+
+        let size = common::measure_terminal_size().expect("measure with env-var fallback");
+        assert_eq!(size.cols, 120, "should read COLUMNS env var");
+        assert_eq!(size.rows, 42, "should read LINES env var");
+
+        match prev_cols {
+            Some(v) => std::env::set_var("COLUMNS", v),
+            None => std::env::remove_var("COLUMNS"),
+        }
+        match prev_lines {
+            Some(v) => std::env::set_var("LINES", v),
+            None => std::env::remove_var("LINES"),
+        }
     }
 }
