@@ -705,14 +705,97 @@ checks completeness.
   Kolla-Ansible all-in-one (~12 GB RAM) is useful for CV15 image-build
   pipeline testing.
 
-## CV11 — Public-cloud mocking strategies — **Pending**
+## CV11 — Public-cloud mocking strategies — **Completed (2026-06-09)**
 
-- **Goal**: `specs/Research/Cloud-VM-Public-Cloud-Mocks.md`.
-- **Coverage**: LocalStack (open vs Pro), moto, gcloud emulator suite,
-  Azurite (Azure Storage emulator), httpmock-based custom mocks,
-  cloud-vendor-provided sandboxes (AWS Free Tier programmatic
-  acquisition?), record-and-replay tools (VCR-style). For each: what
-  it covers, what it doesn't, license, maintenance level.
+- **Deliverable**: `specs/Research/Cloud-VM-Public-Cloud-Mocks.md` (~4007 words).
+- **Summary**: Consolidates the §7 mocking sections from CV1–CV7 (the
+  seven public clouds) into a single survey + recommendation matrix;
+  local-cloud lanes (CV8 KubeVirt, CV9 Nomad, CV10 OpenStack) stay
+  with CV12 Incus harness — different shape, "real software in a
+  sandbox" not "fake HTTP API". **Three test workloads** justify
+  mocking: contract tests (CV13) need determinism, crash-recovery
+  (CV14) needs injectable partial-failures, unit loops need
+  millisecond feedback; cost is a tertiary concern (Hetzner/OCI/DO/OVH
+  cycles are sub-cent). **Eight workloads A–H** define coverage:
+  A=happy-path, B=throttle/backoff, C=orphan-reap on capacity error,
+  D=adapter-SIGKILL/daemon-reconcile (the binding constraint —
+  requires out-of-process stateful mock), E=all-8-ops, F=error-class
+  triggerability, G=`billing_seconds`, H=`achieved_enforcement`
+  honesty. **Headline finding**: LocalStack Community is the **only**
+  broad out-of-the-box Compute-API fake in the entire matrix, and it
+  covers exactly one cloud (AWS); the other six fall back to a mix of
+  partial community mocks (`hcloud-mock`, `godo` httptest mux),
+  record-replay against published OpenAPI/SDK traffic, and Project
+  Vera (multi-cloud Go emulator, single-maintainer, "best-effort"
+  AWS/Azure, partial GCE). **Spec-driven mocks via Prism +
+  middleware** are viable for the three clouds with clean OpenAPI
+  (Hetzner, DO, partly OVH); AWS/GCE/Azure SDKs are too fragmented for
+  this. **Real-cloud-with-cleanup is unusually cheap**: ~$50/month
+  typical, ~$400/month worst-case across all seven clouds at 50
+  cycles/day per cloud; OCI Always Free contributes $0; Hetzner at
+  €0.001/cycle is below any mock-maintenance budget.
+- **Recommended stacking matrix** (two layers per cloud — fast/cheap
+  inner loop + slow/fidelity outer loop): **AWS** = LocalStack
+  Community + moto (inner) / LocalStack Pro + real-cloud smoke (outer);
+  **GCP** = `wiremock-rs`/`httpmock` cassettes + Vera secondary /
+  real-cloud `e2-micro` smoke; **Azure** = cassettes (`responses` /
+  VCR.py) / real-cloud `B1ls` smoke + Automation runbook cleanup;
+  **Oracle** = `httpmock`/VCR.py cassettes for signing / **Always-Free
+  real-cloud as default** (cheaper than any mock); **Hetzner** =
+  `hcloud-mock` + custom cassettes / real-cloud every PR
+  (€0.001/cycle); **OVH** = DevStack-in-Incus (shared with CV10) +
+  cassettes for the wrapper / real-cloud `s1-2` smoke; **DO** =
+  `godo` httptest mux + cassettes / real-cloud `s-1vcpu-512mb` smoke.
+- **Cost-budget estimate** — per-cloud monthly alert/hard cap:
+  AWS $50/$100, GCP $50/$100, Azure $50/$100, OCI $5/$20 (drift
+  detector — Always Free should be $0), Hetzner €5/€15, OVH €5/€15,
+  DO $20/$50, LocalStack Pro $30/seat/mo (one seat for the AWS
+  adapter maintainer; CI uses Community). Typical aggregate
+  $30–60/month; worst-case-all-caps-firing $400/month.
+- **CI integration**: three nextest profiles — `default` (cassette
+  backend, every commit, no Docker/network), `integration`
+  (LocalStack Community / `hcloud-mock` / `godo` / DevStack-in-Incus,
+  every PR), `real-cloud` (maintainer credentials,
+  `workflow_dispatch`-gated). Seven `sweeper-{cloud}.yml`
+  cron-`*/15min` workflows walk `list` + `destroy` against anything
+  tagged `ah_managed=true` older than 2 h. Tag-by-CI-run-id +
+  adapter-side teardown + sweeper + cloud-native TTL +
+  PagerDuty-equivalent budget alarms = five-layer cleanup.
+- **Open question flagged for spike before CV28+**: **LocalStack Pro
+  free-tier limits + "Karpenter container-per-instance" AMI loading**.
+  As of 2026-06, $30/seat/mo floor ($420/mo Team starter). Whether
+  Karpenter mode loads arbitrary AMI artifacts (incl. AH's base
+  image) or only LocalStack-curated bases determines whether AWS
+  workload D runs on LocalStack Pro or falls back to real-cloud-only
+  (+$20/month, no further complications). 1-day spike needed.
+- **Other gaps**: spot-interruption-at-controlled-times (no tool
+  stages this on cue — fix via transport-wrapper shim);
+  eventually-consistent-read injection (each backend has its own
+  knob, no uniform `inject-404-for-Ns`); request-counting quota
+  injection (moto has it, `hcloud-mock` doesn't — ~2 weeks to unify);
+  cross-AZ failure modes (only LocalStack Pro + real); OVH-4
+  bootstrap-consent (no mock can fake browser click);
+  authoritative-billing reconciliation (Hetzner HC-3 — manual
+  quarterly maintainer check).
+- **CV13 inputs**: contract battery needs a first-class
+  `--backend={cassette|mock|real}` switch + workload A–H taxonomy;
+  defaults are LocalStack for AWS, cassettes for GCP/Azure/OVH-wrapper,
+  DevStack for OVH-OpenStack subset, `hcloud-mock` for Hetzner,
+  `godo` mux for DO, "real" (Always Free) for OCI.
+- **CV14 inputs**: workload D is the binding constraint — in-process
+  mocks (moto, `godo` mux) cannot satisfy it; CV14 uses LocalStack
+  for AWS, Vera for GCP/Azure (best available), `hcloud-mock
+  --state-file` for Hetzner; OCI's free tier covers it natively; OVH
+  and DO use the local mock with a `wiremock`-injected `503` at
+  request-N+1.
+- **Suspect claim flagged**: **Project Vera 0.7.x** is described as
+  Apache-2.0 multi-cloud (AWS+GCE+Azure) Go emulator with "91 GCE
+  resource types"; the document admits single-maintainer, "best-effort
+  AWS", and instructs "do not stake the GCE/Azure contract battery
+  on Vera alone" — accurate hedge, but the existence of an
+  Apache-2.0 GCE/Azure/AWS Compute emulator as of 2026-06 should be
+  spot-validated before CV28+/CV32+/CV36+ commit to it as a secondary
+  backend.
 
 ## CV12 — Incus integration test harness — **Pending**
 
