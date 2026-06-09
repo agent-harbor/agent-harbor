@@ -1,0 +1,66 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-ampa-ui-adapter-sdk"
+description = "SDK for AMPA UI-automation adapters (Phase E.4 of AMPA v1.1): binds adapter logic to ah browser / ah desktop primitive sessions, proxies UI events into the AMPA inbound stream, enforces the manifest's may_request_human_attention flag, and composes the Notification Routing AMPA bridge for human-attention requests."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# E.1 manifest parser supplies AdapterManifest + AdapterCapabilities +
+# the v1.1 capability fields (adapter_class, required_executor_features,
+# may_request_human_attention, expected_volume, ...).  The SDK uses the
+# manifest to enforce capability gates at the SDK boundary.
+ah-ampa-manifest = { workspace = true }
+# Human-cadence sampling primitives (typing, mouse, send-window pacing).
+# The SDK exposes them through the Primitive trait so adapter authors
+# don't reach around into ah-automation-pacing directly.
+ah-automation-pacing = { workspace = true }
+# RequiredFeature lives in ah-domain-types::executor_features; surfaced
+# via re-export for SDK callers that need to introspect manifest's
+# executor-feature constraints without depending on ah-domain-types.
+ah-domain-types = { workspace = true }
+# E.3 bridge: ampa_request_human_attention + AmpaAttentionOpts.  The
+# SDK's request_human_attention wrapper enforces the manifest flag,
+# then delegates to this bridge.
+ah-notification-routing = { workspace = true }
+
+# Async trait for the Primitive trait (the SDK's cross-process RPC
+# contract for ah browser / ah desktop primitives).
+async-trait = { workspace = true }
+# Time math for wait_for_natural_send_window's return value and for
+# correlation_id timestamps embedded in the ULID-shaped IDs.
+chrono = { workspace = true }
+# Rng + log-normal sampling shared with ah-automation-pacing.
+rand = { version = "0.8", features = ["std"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+# Error type derive.
+thiserror = { workspace = true }
+# Concurrent map for PendingCorrelations.
+tokio = { workspace = true, features = ["sync"] }
+# Structured tracing for the manifest-enforcement boundary, primitive
+# stub disposition, and correlation-id resolution.
+tracing = { workspace = true }
+# UUIDv7 for correlation_ids (ULID-shaped, time-ordered).
+uuid = { workspace = true }
+
+[dev-dependencies]
+# Seeded Rng for deterministic test cadence sampling.
+rand = { version = "0.8", features = ["std", "std_rng"] }
+# Integration test wires the real BasicNotificationRouter + sqlite.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "sqlite",
+  "chrono",
+] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "test-util",
+] }

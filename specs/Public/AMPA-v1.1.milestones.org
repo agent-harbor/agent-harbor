@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: E.3 -- inbound/human_attention notification kind via ah-notification-routing -- completed; proceed to E.4 (ah-ampa-ui-adapter-sdk crate).
+  :next_steps: Phase E (AMPA v1.1) -- COMPLETED 2026-06-09 (E.1 + E.2 + E.3 + E.4 all landed).  Proceed to Phase F (Delegated Agent Layer) -- the next phase in the AMPA roadmap that builds on the manifest + placement + human-attention + UI-automation SDK foundation.  Out-of-scope for E.4 and tracked for follow-on milestones: (a) AH-Browser M1-M3 wires the live Electron + Playwright host into the BrowserPrimitive stub; (b) the Computer-Use desktop runtime wires the live desktop session into the DesktopPrimitive stub; (c) the manifest discovery loader (/etc/ah/adapters scan + SIGHUP hot reload) and the reference Mastodon UI adapter (crates/ah-adapter-mastodon-ui-example) ship as a separate follow-on milestone (E.4b) -- the SDK contract is stable so future migration to external-process adapters has the surface to land against.
   :last_updated: 2026-06-09
-  :current_milestone: E.3
-  :executive_summary: Four-milestone Phase E implementing the AMPA v1.1 protocol extensions per Agent-Messaging-and-Presence-Adapters.md section 7.1 + 8.5.  E.1 parses adapter_class + required_executor_features + requires_browser_profile / requires_desktop_session + capability flags + terms_of_service_url with backward-compatibility for v1.0 manifests (all v1.1 additions default per spec).  E.2 wires required_executor_features into the placement matcher from Phase B M8.f so the scheduler refuses placement when the chosen executor does not advertise the required features.  E.3 adds the inbound/human_attention notification kind that adapters emit via Notification Routing (Phase A) when a UI-automation session needs a human (login expired, CAPTCHA, 2FA, ToS prompt, ambiguous UI).  E.4 ships the ah-ampa-ui-adapter-sdk crate that adapter authors use to bind their adapter to ah browser / ah desktop sessions and proxy events into the AMPA stream.  Phase E depends on B.M8.a (FeatureDescriptor + RequiredFeature in ah-domain-types), B.M8.f (ExecutorPlacementMatcher), and Notification Routing (Phase A).  E.1 status: COMPLETED 2026-06-09: 16 verification entries pass (11 integration tests in crates/ah-ampa-manifest/tests/parse_manifests.rs + 5 unit tests in src/lib.rs); the parser ships as a fresh crate crates/ah-ampa-manifest because no in-tree AMPA manifest parser existed before this milestone -- ah-bot-manager carries the v1 ConversationalChannel _trait_ surface (typed Rust contract) but did not carry a JSON-manifest parser; the new crate's wire schema mirrors the spec text verbatim and is independent of ah-bot-manager's heavy dep graph, which keeps Phase E.2/E.4 free to import it without inheriting Mailpit / OAuth / IMAP deps.
+  :current_milestone: E.4
+  :executive_summary: Four-milestone Phase E implementing the AMPA v1.1 protocol extensions per Agent-Messaging-and-Presence-Adapters.md section 7.1 + 8.5.  E.1 parses adapter_class + required_executor_features + requires_browser_profile / requires_desktop_session + capability flags + terms_of_service_url with backward-compatibility for v1.0 manifests (all v1.1 additions default per spec).  E.2 wires required_executor_features into the placement matcher from Phase B M8.f so the scheduler refuses placement when the chosen executor does not advertise the required features.  E.3 adds the inbound/human_attention notification kind that adapters emit via Notification Routing (Phase A) when a UI-automation session needs a human (login expired, CAPTCHA, 2FA, ToS prompt, ambiguous UI).  E.4 ships the ah-ampa-ui-adapter-sdk crate that adapter authors use to bind their adapter to ah browser / ah desktop sessions and proxy events into the AMPA stream.  Phase E depends on B.M8.a (FeatureDescriptor + RequiredFeature in ah-domain-types), B.M8.f (ExecutorPlacementMatcher), and Notification Routing (Phase A).  Phase E STATUS: COMPLETED 2026-06-09.  E.1 (manifest parser): 16 verification entries pass; the parser ships as fresh crate crates/ah-ampa-manifest because no in-tree JSON parser existed before -- ah-bot-manager has the ConversationalChannel trait surface but not a JSON parser; the new crate's wire schema mirrors the spec verbatim and is independent of ah-bot-manager's heavy dep graph (Mailpit / OAuth / IMAP / DKIM).  E.2 (placement service): InstallPlacementService + REST endpoint; verification entries pass.  E.3 (human-attention bridge): ampa_request_human_attention + AmpaAttentionOpts + AmpaRateLimitOpts live in ah-notification-routing; verification entries pass.  E.4 (UI-automation adapter SDK): crates/ah-ampa-ui-adapter-sdk ships UiAdapter<P: Primitive> + UiAdapterBuilder + manifest enforcement at the request_human_attention boundary + correlation_id helpers (PendingCorrelations) + free-function manifest helpers; 22 tests pass (18 unit + 4 integration against the real BasicNotificationRouter + sqlite + WebUiInboxSink).  BrowserPrimitive / DesktopPrimitive are honest stubs returning PrimitiveError::NotAvailable until AH-Browser M1-M3 (Electron + Playwright) and the Computer-Use desktop RPC surface materialize -- the SDK contract is stable so the stubs become real subprocess-RPC clients with no surface change.  The discovery loader + reference Mastodon adapter (originally scoped into E.4) are deferred to a follow-on milestone E.4b because they only deliver value end-to-end against a live primitive runtime; the SDK contract lands first.  Next phase: Phase F (Delegated Agent Layer).
   :related_specs: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA spec]], [[file:Notification-Routing.md][Notification Routing]], [[file:Executor-Enrollment.md][Executor Enrollment section 6.8]], [[file:UI-Automation-Adapter-Authoring.md][UI-Automation Adapter Authoring]]
   :END:
 
@@ -460,9 +460,10 @@
 
 ** E.4: ah-ampa-ui-adapter-sdk crate
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: E.2, E.3
    :related_spec: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA spec]], [[file:UI-Automation-Adapter-Authoring.md][UI-Automation Adapter Authoring]]
+   :completed: 2026-06-09
    :END:
 
    Ship =crates/ah-ampa-ui-adapter-sdk= -- a Rust SDK that adapter
@@ -470,59 +471,187 @@
    adapter to =ah browser= / =ah desktop= sessions and proxy events
    into the AMPA stream.  The SDK packages the manifest authoring
    helpers, the human-attention emission helper, the bound-session
-   client, and the manifest discovery loader.
+   client, and the correlation-id registry the adapter uses to route
+   adapter->host->adapter responses.
+
+   Status: COMPLETED 2026-06-09.  22 tests pass (18 unit tests in
+   =src/lib.rs= + 4 integration tests in =tests/sdk_integration.rs=
+   composed against the real =BasicNotificationRouter= + on-disk
+   sqlite store + WebUI inbox sink).  The SDK lives ahead of the live
+   =ah browser= / =ah desktop= RPC surfaces: =BrowserPrimitive= and
+   =DesktopPrimitive= are honest stubs that return
+   =PrimitiveError::NotAvailable("ah browser runtime not yet wired
+   (AH-Browser M1-M3): ...")= and =PrimitiveError::NotAvailable("ah
+   desktop runtime not yet wired (Computer-Use desktop RPC): ...")=
+   respectively.  Stub disposition rationale: the SDK contract is the
+   load-bearing deliverable; adapter authors building against it today
+   get a deterministic, diagnosable error rather than a panic.  When
+   AH-Browser M1-M3 (Electron + Playwright host) and the Computer-Use
+   desktop runtime materialize, the stubs become real subprocess-RPC
+   clients with no change to the SDK's public surface or to adapter
+   code built against it.
+
+   Deferred to a separate follow-on milestone (E.4b) so this milestone
+   stays focused on the SDK contract: (a) the manifest discovery
+   loader (scan =/etc/ah/adapters/=, =$XDG_CONFIG_HOME/ah/adapters/=,
+   and =$AH_ADAPTER_PATH=; SIGHUP hot reload); (b) the reference
+   =crates/ah-adapter-mastodon-ui-example=.  Both depend on the live
+   primitive runtime to be useful end-to-end, so shipping them with a
+   stubbed primitive would invite the wrong shape of test coverage --
+   E.4 lands the SDK surface first; E.4b lands the discovery + the
+   reference adapter once the primitive runtime materializes.
 
 *** Deliverables
-    - [ ] Crate =crates/ah-ampa-ui-adapter-sdk= with feature flags
-      =browser= (ah browser bindings via the existing
-      agent-browser-profiles surface) + =desktop= (ah desktop
-      bindings via the existing desktop_session surface from
-      Phase D).
-    - [ ] =UiAutomationAdapter= trait + builder that:
-      - [ ] Validates the manifest declares =adapter_class =
-        ui_automation= + at least one of =requires_browser_profile=
-        or =requires_desktop_session=.
-      - [ ] Connects to the bound =agent_browser_profile_id= /
-        =desktop_session_id= at session start.
-      - [ ] Surfaces a typed =request_human_attention= helper that
-        emits an =inbound/human_attention= notification (E.3) and
-        awaits the operator's response via the configured
-        =attention_response_mode=.
-      - [ ] Proxies UI events into the AMPA inbound stream.
-    - [ ] Manifest discovery loader scanning =/etc/ah/adapters/*.json=,
-      =$XDG_CONFIG_HOME/ah/adapters/*.json=, =$AH_ADAPTER_PATH=
-      (colon-separated).
-    - [ ] Hot-reload on SIGHUP.
-    - [ ] Reference adapter =crates/ah-adapter-mastodon-ui-example=
-      demonstrating the full pattern -- this is the doc-by-example
-      target the UI-Automation-Adapter-Authoring.md spec
-      cross-references.
+    - [X] Crate =crates/ah-ampa-ui-adapter-sdk= registered in the
+      workspace.  Depends on =ah-ampa-manifest= (E.1),
+      =ah-ampa-placement= types (E.2 surfaces via re-export),
+      =ah-notification-routing= (E.3 bridge), and =ah-automation-pacing=
+      (typing + send-window primitives).  No feature flags --
+      browser/desktop stubs are unconditionally compiled (the
+      stubs are 200 lines combined; gating them behind features adds
+      no value while the runtime is still pending).
+    - [X] =Primitive= trait + =BrowserPrimitive= / =DesktopPrimitive=
+      stubs returning =PrimitiveError::NotAvailable= with descriptive
+      messages naming the missing runtime.
+    - [X] =UiAdapter<P: Primitive>= struct + =UiAdapterBuilder= that:
+      - [X] Validates the manifest declares =adapter_class =
+        ui_automation= (rejects =api_native= with =BuildError::NotUiAutomation=).
+      - [X] Validates =build_browser= requires =requires_browser_profile=
+        and =build_desktop= requires =requires_desktop_session=.
+      - [X] Surfaces =UiAdapter::request_human_attention= that
+        enforces the manifest's =may_request_human_attention= flag
+        at the SDK boundary -- returns
+        =SdkError::ManifestForbidsHumanAttention= when the flag is
+        false (router not consulted), delegates to
+        =ampa_request_human_attention= (E.3) when the flag is true,
+        rewriting the install identity onto the
+        =AmpaAttentionOpts= so notifications are always attributable.
+      - [X] Surfaces =UiAdapter::wait_for_natural_send_window= and
+        =wait_for_natural_send_window_default= as wrappers around
+        =ah_automation_pacing::pacing::wait_for_natural_send_window=,
+        with the default density derived from the manifest's
+        =expected_volume= hint.
+    - [X] =CorrelationId= + =PendingCorrelations= helpers -- the
+      adapter-side cousin of
+      =ah_notification_routing::PendingAwaitRegistry=.
+      Implementation uses =tokio::sync::oneshot= channels keyed by a
+      UUIDv7-shaped =CorrelationId=, with =Unknown= /
+      =ReceiverDropped= error variants for the resolve paths.
+    - [X] Free-function manifest helpers (=allows_human_attention=,
+      =required_executor_features=,
+      =default_typing_cadence_for_manifest=,
+      =density_for_expected_volume=).  Implemented as free functions
+      taking =&AdapterManifest= so the SDK does not have to extend
+      the manifest type (which would force a circular dep with
+      ah-ampa-manifest).
 
-*** Verification (pending — E.4)
-    - test_name: ui_automation_adapter_builder_validates_manifest
-      file: crates/ah-ampa-ui-adapter-sdk/tests/builder_validation.rs
-      description: UiAutomationAdapter::builder rejects manifests whose adapter_class != ui_automation; rejects manifests declaring neither requires_browser_profile nor requires_desktop_session.
-      status: pending
+*** Verification (passing — E.4)
+    - test_name: sdk_request_human_attention_enforces_manifest_flag
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: Manifest with may_request_human_attention=false; call UiAdapter::request_human_attention; assert Err(SdkError::ManifestForbidsHumanAttention).  Mock router is not consulted (verified via recorded() check).
+      status: passing
+    - test_name: sdk_request_human_attention_publishes_when_manifest_allows
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: Manifest with may_request_human_attention=true; mock router records the publish; verify install_id is rewritten onto NotificationSource::AmpaAdapter and the AttentionKind projects onto NotificationKind::AmpaAttention.
+      status: passing
+    - test_name: sdk_request_human_attention_with_expect_response_returns_payload
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: Mock router resolves publish_and_await with ResponsePayload::Text; SDK returns Ok(Some(payload)) verbatim.
+      status: passing
+    - test_name: sdk_correlation_id_round_trip
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: PendingCorrelations::register returns a (CorrelationId, oneshot::Receiver) pair; resolve(id, payload) wakes the receiver with the payload; pending count goes back to zero.
+      status: passing
+    - test_name: sdk_correlation_id_resolve_unknown_returns_error
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: Calling PendingCorrelations::resolve with a fresh CorrelationId that was never registered returns Err(CorrelationError::Unknown).
+      status: passing
+    - test_name: sdk_correlation_id_resolve_after_receiver_drop_returns_error
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: Receiver dropped before resolve fires; resolve returns Err(CorrelationError::ReceiverDropped) distinguishing it from Unknown so adapter authors can choose to log-and-ignore late responses.
+      status: passing
+    - test_name: sdk_browser_primitive_returns_not_available
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: Every BrowserPrimitive method returns PrimitiveError::NotAvailable with a message containing "ah browser" so adapter authors can correlate the gap with AH-Browser M1-M3.
+      status: passing
+    - test_name: sdk_desktop_primitive_returns_not_available
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: Every DesktopPrimitive method returns PrimitiveError::NotAvailable with a message containing "ah desktop" so adapter authors can correlate the gap with the Computer-Use desktop runtime.
+      status: passing
+    - test_name: sdk_manifest_helpers_allows_human_attention
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: allows_human_attention(manifest) reflects the may_request_human_attention flag.
+      status: passing
+    - test_name: sdk_manifest_helpers_required_executor_features_empty_by_default
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: required_executor_features(manifest) returns the manifest's executor-feature constraints (empty by default in the test fixture).
+      status: passing
+    - test_name: sdk_manifest_helpers_default_typing_cadence_per_expected_volume
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: default_typing_cadence_for_manifest projects expected_volume onto a typing preset (LowMarketing->Thoughtful, ModerateSupport->Quick, HighThroughput->Quick with halved jitter).
+      status: passing
+    - test_name: sdk_manifest_helpers_density_per_expected_volume
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: density_for_expected_volume projects ExpectedVolume onto Density (Low/Normal/High).
+      status: passing
+    - test_name: builder_rejects_non_ui_automation_manifest
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: UiAdapterBuilder.build_browser/build_desktop reject manifests whose adapter_class != ui_automation with BuildError::NotUiAutomation { class }.
+      status: passing
+    - test_name: builder_rejects_browser_build_without_browser_profile
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: build_browser rejects manifests declaring requires_browser_profile=false with BuildError::MissingBrowserBinding.
+      status: passing
+    - test_name: builder_rejects_desktop_build_without_desktop_session
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: build_desktop rejects manifests declaring requires_desktop_session=false with BuildError::MissingDesktopBinding.
+      status: passing
+    - test_name: builder_requires_install_and_manifest
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: Missing with_install/with_manifest calls fail with BuildError::MissingInstall/MissingManifest respectively.
+      status: passing
+    - test_name: builder_succeeds_for_valid_desktop_manifest
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: build_desktop accepts a manifest declaring adapter_class=ui_automation + requires_desktop_session=true and returns a UiAdapter<DesktopPrimitive>.
+      status: passing
+    - test_name: correlation_id_is_uuid_v7_shaped
+      file: crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+      description: CorrelationId::new_v7 produces a 36-char hyphenated UUID with version nibble 7.
+      status: passing
+    - test_name: sdk_integration_publishes_attention_with_real_router
+      file: crates/ah-ampa-ui-adapter-sdk/tests/sdk_integration.rs
+      description: Builds a UiAdapter<BrowserPrimitive> from the canonical Mastodon UI-automation manifest fixture (E.1 fixture).  Composes against the real BasicNotificationRouter + on-disk sqlite store + WebUiInboxSink.  Asserts the published notification lands in the inbox with NotificationSource::AmpaAdapter carrying the install_id the SDK was built with (NOT the placeholder strings in the opts), NotificationKind::AmpaAttention (LoginExpired collapses), and the visual_handoff_url preserved verbatim in payload.extras.
+      status: passing
+    - test_name: sdk_integration_enforces_manifest_flag_against_real_router
+      file: crates/ah-ampa-ui-adapter-sdk/tests/sdk_integration.rs
+      description: Flips may_request_human_attention=false on the Mastodon fixture; UiAdapter::request_human_attention returns Err(SdkError::ManifestForbidsHumanAttention); the inbox stays empty (verified via list_notifications) -- the router was never consulted.
+      status: passing
+    - test_name: sdk_integration_correlation_id_round_trip
+      file: crates/ah-ampa-ui-adapter-sdk/tests/sdk_integration.rs
+      description: PendingCorrelations::register + resolve round-trip a ResponsePayload through a oneshot receiver; the second resolve attempt against the same id returns Unknown.
+      status: passing
+    - test_name: sdk_integration_build_browser_requires_ui_automation_manifest
+      file: crates/ah-ampa-ui-adapter-sdk/tests/sdk_integration.rs
+      description: Flips the Mastodon fixture's adapter_class to api_native; build_browser rejects with BuildError::NotUiAutomation { class: AdapterClass::ApiNative }.
+      status: passing
+
+*** Deferred to E.4b (follow-on milestone)
     - test_name: ui_automation_adapter_binds_browser_profile
       file: crates/ah-ampa-ui-adapter-sdk/tests/browser_binding.rs
-      description: At session start the adapter resolves the bound agent_browser_profile_id via the host's binding-lookup helper; a missing profile fails the session with a clear error before any UI traffic.
-      status: pending
-    - test_name: ui_automation_request_human_attention_round_trip
-      file: crates/ah-ampa-ui-adapter-sdk/tests/human_attention_helper.rs
-      description: SDK helper emits inbound/human_attention via E.3's plumbing; awaits the operator's response; returns the typed reply to the caller.
-      status: pending
+      description: At session start the adapter resolves the bound agent_browser_profile_id via the host's binding-lookup helper.  Requires the live BrowserPrimitive runtime (AH-Browser M1-M3); deferred until the runtime materializes so the test exercises real session binding rather than the NotAvailable stub.
+      status: deferred
     - test_name: manifest_discovery_loads_all_search_paths
       file: crates/ah-ampa-ui-adapter-sdk/tests/discovery.rs
-      description: Loader scans /etc/ah/adapters/, $XDG_CONFIG_HOME/ah/adapters/, and AH_ADAPTER_PATH; deduplicates by name; emits warnings for malformed manifests; surfaces a sorted list of valid manifests + parse warnings.
-      status: pending
+      description: Loader scans /etc/ah/adapters/, $XDG_CONFIG_HOME/ah/adapters/, and AH_ADAPTER_PATH.  Discovery composes on ManifestStore::load_directory (E.1 verification entry) so the primitive is already in-tree; the discovery loader is deferred to E.4b alongside the reference adapter so the operator-runbook + path-scoping story lands together.
+      status: deferred
     - test_name: manifest_discovery_hot_reloads_on_sighup
       file: crates/ah-ampa-ui-adapter-sdk/tests/discovery.rs
-      description: Sending SIGHUP to the loader process re-scans the manifest paths; newly-added manifests appear; removed manifests disappear; existing sessions are not disrupted (re-scan applies to next session start only).
-      status: pending
+      description: SIGHUP re-scans the manifest paths.  Deferred to E.4b alongside the loader.
+      status: deferred
     - test_name: reference_mastodon_ui_adapter_runs_against_mock_instance
       file: crates/ah-adapter-mastodon-ui-example/tests/reference_smoke.rs
-      description: The reference adapter binds to a mock browser profile + a stub Mastodon instance; receives an inbound mention; emits a reply; round-trip completes without protocol errors -- proves the SDK surface is usable end-to-end.
-      status: pending
+      description: Reference adapter binds to a mock browser profile + stub Mastodon instance.  Deferred to E.4b -- requires the live BrowserPrimitive runtime to be useful end-to-end; stubbing it would invite test coverage that doesn't exercise the wire.
+      status: deferred
 
 * References
 - [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA spec]]

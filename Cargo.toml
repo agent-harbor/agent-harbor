@@ -41,6 +41,8 @@ members = [
   "crates/ah-ampa-manifest",
   # AMPA install placement service (Phase E.2 of AMPA v1.1)
   "crates/ah-ampa-placement",
+  # AMPA UI-automation adapter SDK (Phase E.4 of AMPA v1.1)
+  "crates/ah-ampa-ui-adapter-sdk",
   # Human-cadence sampling (typing/idle pacing) for ah browser + AMPA adapters
   "crates/ah-automation-pacing",
   # Interactive background process management for agent systems
@@ -254,6 +256,7 @@ ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-agents = { path = "./crates/ah-agents" }
 ah-ampa-manifest = { path = "./crates/ah-ampa-manifest" }
 ah-ampa-placement = { path = "./crates/ah-ampa-placement" }
+ah-ampa-ui-adapter-sdk = { path = "./crates/ah-ampa-ui-adapter-sdk" }
 ah-automation-pacing = { path = "./crates/ah-automation-pacing" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }
