@@ -67,6 +67,60 @@ The dashboard screen has the following elements:
 
 - **Footer**: Displays context-specific keyboard shortcuts.
 
+#### Scheduled Tasks View (PLANNED)
+
+The dashboard exposes a **Scheduled Tasks** view alongside the regular
+task feed, reachable via the global menu (default keybinding `S`) or
+the filter bar's "View" selector. The view lists `ScheduledTask` rows
+with the following per-row layout (similar to the active-task card
+but compressed for tabular scanning):
+
+```
+─ Scheduled Tasks ──────────────────────────────────────────────────────────────
+[●] marketing-hashtag-hourly      Cron 0 * * * * UTC   Next: in 12m   Last: ✓ 3m ago   p/r/t/⏵
+[⏸] daily-news-summary-berlin     Cron 0 9 * * * Berlin   Next: in 8h    Last: ✓ 1d ago    p/r/t/⏵
+[●] competitor-headlines-2h       Interval PT2H UTC    Next: in 27m   Last: ⚠ 2h ago   p/r/t/⏵
+```
+
+Per row, the leading badge shows status (`●` Enabled, `⏸` Paused,
+`✕` Disabled), then the row's name, the schedule echo, the next
+fire (relative), the last-run outcome with relative time, and the
+keyboard shortcut hints `p` (pause), `r` (resume), `t` (trigger),
+`⏵` (open run history).
+
+**Keyboard shortcuts** on the highlighted row:
+
+| Key           | Action                                                                  |
+| ------------- | ----------------------------------------------------------------------- |
+| `Enter`       | Open the **Scheduled Task Detail** view (config + next 5 fires + runs)  |
+| `p`           | Pause                                                                   |
+| `r`           | Resume                                                                  |
+| `t`           | Trigger immediately (subject to concurrency_policy)                     |
+| `e`           | Edit — opens the Advanced Task Launch Options Modal pre-populated       |
+| `d`           | Delete (soft-delete; confirms before flipping status to `Disabled`)     |
+| `R` (capital) | Open **Run History** for the highlighted row                            |
+| `n`           | Create new scheduled task — opens a fresh draft card with Scheduling on |
+
+**Scheduled Task Detail view** shows:
+
+- Header bar: name, status, schedule echo (`Cron 0 * * * *`), timezone,
+  concurrency policy, misfire policy, jitter.
+- Natural-language hint.
+- Stored `task_spec` (prompt + agent + sandbox + workspace + delivery)
+  rendered as the regular task-card preview.
+- **Next 5 Fires** panel.
+- **Recent Runs** panel (last 10): per run, the fire time, started /
+  finished times, state badge, link to the underlying task ID.
+  Pressing `Enter` on a run row navigates to that task's details
+  (the regular task-details page).
+
+**Run History view** (`R` from a row, or scrollable on the detail
+page) lists scheduled-task runs with paginated loading via
+`GET /api/v1/scheduled-tasks/{id}/runs`. Filters: `--state`
+(running / succeeded / failed / cancelled / skipped / replaced) and
+`--since`. The footer exposes `c` (cancel-run on the highlighted
+in-flight row).
+
 #### Task States and Card Layouts
 
 Tasks display in four different states with optimized heights and consistent layout principles:
@@ -671,6 +725,47 @@ The left column contains grouped configuration options organized by category and
 - **ChatGPT Username**: Username for ChatGPT profile discovery
 - **Codex Workspace**: Cloud workspace identifier for Codex
 - **Workspace**: Generic workspace identifier for cloud agents
+
+###### Scheduling (PLANNED — see [Scheduled-Tasks.md](Scheduled-Tasks.md))
+
+The Scheduling section is collapsed by default. When a schedule is
+configured, the launch button label changes to **"Schedule"** and the
+task entry creates a `ScheduledTask` record (POST `/api/v1/scheduled-tasks`)
+instead of launching a one-off run. All other Advanced Options fields
+(prompt, agent, sandbox profile, working copy mode, delivery, etc.)
+become the `task_spec` reused on each scheduled run.
+
+- **Enable Scheduling**: Checkbox. When unchecked (default), the
+  remaining fields are hidden and the launch button stays at "Go".
+- **Schedule Spec**: Text field accepting one of:
+  - 5-field POSIX cron (`"0 * * * *"`, `"@daily"`, `"@hourly"`)
+  - ISO 8601 duration (`"PT2H"`, `"P1D"`)
+  - RRULE subset (`"FREQ=WEEKLY;BYDAY=MO"`)
+  - Natural-language hint (`"every hour"`, `"every weekday at 9am"`)
+    — the TUI debounces a call to `POST /api/v1/scheduled-tasks/validate-schedule`
+    and translates the hint into a canonical spec before saving.
+- **Timezone**: IANA timezone selector (default `UTC`). Common
+  presets (UTC, host local, `Europe/Berlin`, `America/New_York`,
+  `Asia/Tokyo`) plus a free-text autocomplete.
+- **Concurrency Policy**: `Allow` (default) | `Forbid` | `Replace`.
+- **Misfire Policy**: `RunOnce` (default) | `RunAll`. When `RunAll`
+  is selected, a `Catch-up Window (secs)` field appears (default
+  21600).
+- **Jitter (secs)**: Integer 0..`scheduled_tasks.jitter_cap_secs`.
+  Default 0.
+- **Max Completed Runs** / **Max Failed Runs**: History-retention
+  caps (defaults 100 / 100).
+- **Natural-language Hint**: Free-text description stored verbatim
+  on the row for display + manager-agent round-tripping.
+- **Next 5 Fires Preview**: Read-only multi-line panel showing the
+  next 5 wall-clock fires in the configured timezone, refreshed via
+  the `validate-schedule` endpoint whenever any scheduling field
+  changes.
+
+When scheduling is enabled and the operator presses **Enter**, the
+TUI POSTs to `/api/v1/scheduled-tasks` instead of `/api/v1/tasks`;
+the dashboard transitions to the **Scheduled Tasks** view focused
+on the newly created row.
 
 **Option Navigation**: `keys:navigate-left`/`keys:navigate-right` move between left and right columns. `keys:navigate-up`/`keys:navigate-down` navigate within each column. `keys:move-to-next-field` cycles through all controls in left-to-right, top-to-bottom order.
 

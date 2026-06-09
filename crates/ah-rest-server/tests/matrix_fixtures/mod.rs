@@ -140,8 +140,8 @@ impl DendriteFixture {
         // ready". Replacing `type: std` with `type: file` is sufficient
         // — dendrite still writes to the log path the config carries,
         // it just goes through the cross-platform file hook.
-        let mut config_text = String::from_utf8(config_out.stdout)
-            .expect("generate-config produced non-UTF-8 yaml");
+        let mut config_text =
+            String::from_utf8(config_out.stdout).expect("generate-config produced non-UTF-8 yaml");
         if cfg!(windows) {
             config_text = config_text.replace("- type: std", "- type: file");
         }

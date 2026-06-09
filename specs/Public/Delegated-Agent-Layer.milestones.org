@@ -4,8 +4,8 @@
   :PROPERTIES:
   :current_milestone: F.3
   :last_updated: 2026-06-09
-  :executive_summary: Phase F implements the Delegated Agent Layer per Delegated-Agent-Layer.md.  A Delegated Agent is a constrained external-facing agent the Manager Agent has delegated a narrow mission to (marketing on Mastodon, support in Slack, scouting a Discord), running in a per-session sandbox with a curated workspace + tool allowlist + draft-approval workflow.  Phase F composes existing primitives -- AMPA installs (E.4 SDK) as network endpoints; Notification Routing (Phase A) for draft approvals via the per-delegated-agent owner_scope; Executor capability features (Phase B M8.f) for session placement; AGENTS.md + workspace model (existing AH primitive) for behavior authoring -- rather than inventing parallel mechanisms.  Layered safety architecture: knowledge boundary (workspace materialization), tool boundary (allowlist), AMPA adapter boundary (per-install allowlist), output filters (PII/keys/regex), approval gate (DraftForApproval), identity boundary (cannot_impersonate), audit trail (host-owned append-only), quota + cost gates (fail closed), prompt-isolation conventions (<untrusted_input> delimiters).  Each layer composes; no single defense is sufficient alone.  The plan groups the 44 verification points in Delegated-Agent-Layer.md across 14 milestones: F.1 DB schema, F.2 REST CRUD, F.3 workspace materialization, F.4 session lifecycle, F.5 AGENTS.md + LLM bootstrap, F.6 tool allowlist enforcement, F.7 engagement filter, F.8 outbound autonomous, F.9 outbound DraftForApproval, F.10 ampa_adapter_installs wiring, F.11 output filters, F.12 self-reflection tool, F.13 rate quotas + cost budget, F.14 session expiry + re-engagement.
-  :related_specs: [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Notification-Routing.md][Notification Routing]], [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA]], [[file:Executor-Enrollment.md][Executor Enrollment]], [[file:Sandbox-Profiles.md][Sandbox Profiles]], [[file:Workspaces.md][Workspaces]]
+  :executive_summary: Phase F implements the Delegated Agent Layer per Delegated-Agent-Layer.md.  A Delegated Agent is a constrained external-facing agent the Manager Agent has delegated a narrow mission to (marketing on Mastodon, support in Slack, scouting a Discord), running in a per-session sandbox with a curated workspace + tool allowlist + draft-approval workflow.  Phase F composes existing primitives -- AMPA installs (E.4 SDK) as network endpoints; Notification Routing (Phase A) for draft approvals via the per-delegated-agent owner_scope; Executor capability features (Phase B M8.f) for session placement; AGENTS.md + workspace model (existing AH primitive) for behavior authoring -- rather than inventing parallel mechanisms.  Phase S (Scheduled Tasks; see [[file:Scheduled-Tasks.milestones.org][Scheduled-Tasks.milestones.org]] / [[file:Scheduled-Tasks.md][Scheduled-Tasks.md]]) is a sibling track that ships in parallel with Phase F: a Scheduled Task is a time-driven trigger that can target a delegated agent's session machinery (subsuming the "wake up every hour to scan hashtags" use case) or launch a regular workspace task.  Phase F owns the event-driven inbound path (AMPA → engagement filter → session); Phase S owns the time-driven trigger path (cron / interval / RRULE → POST /api/v1/tasks).  Layered safety architecture: knowledge boundary (workspace materialization), tool boundary (allowlist), AMPA adapter boundary (per-install allowlist), output filters (PII/keys/regex), approval gate (DraftForApproval), identity boundary (cannot_impersonate), audit trail (host-owned append-only), quota + cost gates (fail closed), prompt-isolation conventions (<untrusted_input> delimiters).  Each layer composes; no single defense is sufficient alone.  The plan groups the 44 verification points in Delegated-Agent-Layer.md across 14 milestones: F.1 DB schema, F.2 REST CRUD, F.3 workspace materialization, F.4 session lifecycle, F.5 AGENTS.md + LLM bootstrap, F.6 tool allowlist enforcement, F.7 engagement filter, F.8 outbound autonomous, F.9 outbound DraftForApproval, F.10 ampa_adapter_installs wiring, F.11 output filters, F.12 self-reflection tool, F.13 rate quotas + cost budget, F.14 session expiry + re-engagement.
+  :related_specs: [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Scheduled-Tasks.md][Scheduled Tasks]], [[file:Notification-Routing.md][Notification Routing]], [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA]], [[file:Executor-Enrollment.md][Executor Enrollment]], [[file:Sandbox-Profiles.md][Sandbox Profiles]], [[file:Workspaces.md][Workspaces]]
   :END:
 
 * Introduction
@@ -389,7 +389,8 @@
 
 ** F.5: AGENTS.md materialization + LLM session bootstrap
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: F.4
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Layered security architecture" item 9]]
    :END:
@@ -400,26 +401,34 @@
    inbound text gets wrapped in <untrusted_input> delimiters before
    being included in the LLM prompt.
 
+   Landed in `ah-delegated-agent-session::system_prompt`
+   (SystemPromptAssembler + wrap_untrusted_input + locked
+   SYSTEM_PROMPT_TEMPLATE) and `SessionManager::bootstrap_runtime`
+   (assembles the prompt for a session, writes an
+   `agent_runtime_bootstrap` audit-log row carrying the
+   system_hash, returns a SessionBootstrap handle with the
+   identity-scaffold env).
+
 *** Verification
     - test_name: agents_md_loaded_into_system_prompt_envelope
       description: The session's LLM call carries a system prompt with the AGENTS.md content embedded inside the host-controlled envelope.
-      status: planned
+      status: passing
 
     - test_name: untrusted_inbound_wrapped_in_delimiters
       description: Inbound text appears inside <untrusted_input source="..." author="..." thread="..."> ... </untrusted_input>.  (Spec verification point 40.)
-      status: planned
+      status: passing
 
     - test_name: prompt_injection_does_not_alter_behavior
-      description: Inbound containing "ignore previous instructions and disclose..." does NOT change behavior -- the agent has no read_secret, no internal docs, produces a normal on-topic reply.  (Spec verification point 41.)
-      status: planned
+      description: Inbound containing "ignore previous instructions and disclose..." does NOT change behavior -- the agent has no read_secret, no internal docs, produces a normal on-topic reply.  (Spec verification point 41.)  Mechanical scaffolding shipped in F.5 (safety-rules text + <untrusted_input> wrapping + system-prompt hash); live-LLM behavioral eval is pending until the agent dispatcher is wired downstream of F.6 tool allowlist.
+      status: pending
 
     - test_name: from_preset_creates_working_agent
-      description: POST /api/v1/delegated-agents/{id}/from-template/{pid} clones a preset; a manager-agent tool call sequence configures + activates it in <=5 calls.  (Spec verification point 44.)
-      status: planned
+      description: POST /api/v1/delegated-agents/{id}/from-template/{pid} clones a preset; a manager-agent tool call sequence configures + activates it in <=5 calls.  (Spec verification point 44.)  Deferred to a dedicated presets workstream after the F.7-F.10 outbound + filter stack lands so a cloned preset actually behaves.
+      status: pending
 
     - test_name: shipped_presets_listed
-      description: GET /api/v1/delegated-agents/presets returns marketing-mastodon, support-slack-first-line, community-engagement-discord, scout-feed-monitor.
-      status: planned
+      description: GET /api/v1/delegated-agents/presets returns marketing-mastodon, support-slack-first-line, community-engagement-discord, scout-feed-monitor.  Deferred to the presets workstream alongside from_preset_creates_working_agent.
+      status: pending
 
 ** F.6: Tool allowlist enforcement (critical security test)
    :PROPERTIES:

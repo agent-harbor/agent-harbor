@@ -29,9 +29,10 @@ use ah_delegated_agent_workspace::{MaterializeError, MaterializedWorkspace, Mate
 use ah_domain_types::delegated_agent::{
     AwaitingReason, DelegatedAgent, DelegatedAgentSession, SessionState,
 };
-use ah_local_db::{DelegatedAgentsStore, NewDelegatedAgentSession};
+use ah_local_db::{DelegatedAgentsStore, NewAuditLogEntry, NewDelegatedAgentSession};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::AnyPool;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -39,6 +40,7 @@ use crate::error::{SessionError, TerminationReason};
 use crate::sandbox::{SandboxHandle, SandboxProvisioner, decode_handle, encode_handle};
 use crate::scope_key::ScopeKeyInputs;
 use crate::state_machine::SessionStateMachine;
+use crate::system_prompt::{AssembledSystemPrompt, SystemPromptAssembler};
 
 /// Per-host orchestrator for delegated-agent sessions.  Clone-cheap
 /// (every field is wrapped in `Arc`).
@@ -85,6 +87,24 @@ pub struct SessionHandle {
     /// True when this call provisioned a new session (false when
     /// reusing an existing active row).
     pub created: bool,
+}
+
+/// Result of [`SessionManager::bootstrap_runtime`]: everything the
+/// LLM dispatcher needs to start the model call for the supplied
+/// session.
+#[derive(Debug, Clone)]
+pub struct SessionBootstrap {
+    /// The owning session's id.
+    pub session_id: String,
+    /// Absolute path of the materialized workspace (also where
+    /// `AGENTS.md` was read from).
+    pub workspace_root: PathBuf,
+    /// Assembled trusted system prompt plus its audit hash.
+    pub system_prompt: AssembledSystemPrompt,
+    /// Initial environment (e.g. `AH_DELEGATED_AGENT_ID`,
+    /// `AH_SESSION_ID`) for the agent runtime.  Callers append /
+    /// override entries before launching the runtime.
+    pub env: BTreeMap<String, String>,
 }
 
 impl SessionManager {
@@ -378,6 +398,89 @@ impl SessionManager {
         );
 
         Ok(())
+    }
+
+    /// Bootstrap the LLM runtime for a session (Phase F.5).
+    ///
+    /// Reads `AGENTS.md` from the session's materialized workspace,
+    /// wraps it in the host-controlled trusted-prompt envelope, writes
+    /// an `agent_runtime_bootstrap` row to `delegated_agent_audit_log`
+    /// (carrying the assembled prompt's `system_hash`), and returns a
+    /// [`SessionBootstrap`] handle the agent runtime / LLM dispatcher
+    /// uses to start the model call.
+    ///
+    /// The returned environment is the minimum identity scaffold the
+    /// runtime needs to know which agent / tenant / session it is
+    /// operating as.  Secrets / config from the materialized workspace
+    /// flow through [`MaterializedWorkspace::env`] instead.
+    pub async fn bootstrap_runtime(
+        &self,
+        session: &DelegatedAgentSession,
+    ) -> Result<SessionBootstrap, SessionError> {
+        let workspace_root = PathBuf::from(&session.workspace_path);
+        let assembler = SystemPromptAssembler::new(workspace_root.clone());
+        let system_prompt = assembler
+            .assemble()
+            .await
+            .map_err(|e| SessionError::SystemPrompt(e.to_string()))?;
+
+        // Record the bootstrap in the audit log so operators can
+        // verify which prompt hash was used for this session.
+        let store = self.store();
+        let payload = serde_json::json!({
+            "system_hash": system_prompt.system_hash,
+            "agents_md_present": system_prompt.agents_md.is_some(),
+        });
+        store
+            .record_audit_log(&NewAuditLogEntry {
+                delegated_agent_id: session.delegated_agent_id.clone(),
+                session_id: Some(session.id.clone()),
+                ts: Utc::now(),
+                kind: "agent_runtime_bootstrap".to_string(),
+                payload,
+                redactions_applied: None,
+            })
+            .await
+            .map_err(|e| SessionError::Store(e.to_string()))?;
+
+        // Identity scaffold for the runtime.  Kept narrow on purpose:
+        // anything else (per-template env vars, secrets) lives on the
+        // materialized workspace.
+        let mut env = BTreeMap::new();
+        env.insert(
+            "AH_DELEGATED_AGENT_ID".to_string(),
+            session.delegated_agent_id.clone(),
+        );
+        env.insert("AH_SESSION_ID".to_string(), session.id.clone());
+        // The session row does not carry tenant_id directly; the
+        // agent's tenant is the source of truth and the caller knows
+        // it from the parent agent lookup.  We still surface a slot
+        // here so the runtime always sees the variable defined; the
+        // caller can replace it via [`SessionBootstrap::env`] before
+        // launching the runtime.  The session row carries
+        // `executor_id`; expose it too.
+        env.insert("AH_EXECUTOR_ID".to_string(), session.executor_id.clone());
+
+        Ok(SessionBootstrap {
+            session_id: session.id.clone(),
+            workspace_root,
+            system_prompt,
+            env,
+        })
+    }
+
+    /// Same as [`Self::bootstrap_runtime`] but also stamps the
+    /// agent's tenant id into the environment scaffold.  Most callers
+    /// have the parent [`DelegatedAgent`] handy already; this saves
+    /// them from cloning + mutating the env map themselves.
+    pub async fn bootstrap_runtime_with_agent(
+        &self,
+        session: &DelegatedAgentSession,
+        agent: &DelegatedAgent,
+    ) -> Result<SessionBootstrap, SessionError> {
+        let mut boot = self.bootstrap_runtime(session).await?;
+        boot.env.insert("AH_TENANT_ID".to_string(), agent.tenant_id.clone());
+        Ok(boot)
     }
 
     /// One reaper pass.  Find sessions past `expires_at` in state

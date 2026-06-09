@@ -1,0 +1,539 @@
+#+TITLE: Scheduled Tasks Milestones
+
+* Document
+  :PROPERTIES:
+  :current_milestone: S.1
+  :last_updated: 2026-06-09
+  :executive_summary: Phase S implements the Scheduled Tasks subsystem per Scheduled-Tasks.md.  A Scheduled Task is a regular Agent Harbor task whose trigger is a time-based schedule (cron, interval, or RRULE subset) rather than a direct operator invocation.  Phase S subsumes the "delegated agent that wakes up periodically" use case (marketing hashtag scans, daily security checks, periodic competitor visits) while remaining orthogonal to AMPA (the manifest layer) and the Delegated Agent layer (event-driven sessions): a scheduled run can target a delegated agent's session machinery, or it can launch a regular workspace task with no delegated-agent involvement at all.  The plan groups Scheduled-Tasks.md's 26 verification entries across 8 milestones: S.1 DB schema + Rust types, S.2 REST CRUD, S.3 schedule parser + next-fire computation, S.4 scheduler runtime, S.5 run-history persistence + concurrency policy, S.6 pause/resume/trigger + cancellation, S.7 manager-agent tool surface, S.8 WebUI + TUI integration.  Reuses Phase F's JSON-blob persistence convention (postcard cannot round-trip adjacently-tagged enums without an envelope), Phase B M8.f executor placement, Phase A Notification Routing for failure alerts, and the regular task pipeline for downstream execution.
+  :related_specs: [[file:Scheduled-Tasks.md][Scheduled Tasks]], [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Notification-Routing.md][Notification Routing]], [[file:CLI.md][CLI]], [[file:TUI-PRD.md][TUI-PRD]], [[file:WebUI-PRD.md][WebUI-PRD]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Stand up the Scheduled Tasks subsystem -- the time-driven counterpart to the event-driven Delegated Agent layer.  Scheduled Tasks reuse the full ah-task parameter set (prompt, executor, agent / model, sandbox profile, workspace, fleet, delivery) and add scheduling options (cron / interval / RRULE + timezone + jitter + concurrency + misfire + history retention).  Operator UX is the load-bearing concern: the manager agent should be able to author "every weekday at 9am Berlin" → a working schedule in a single chat turn via manager.scheduled_task.parse_natural + manager.scheduled_task.create.  The cron syntax is GitHub-Actions-compatible so paste-from-Actions works; the interval syntax is ISO 8601; the RRULE subset matches Temporal / Prefect / Airflow.  Each scheduled run goes through the regular POST /api/v1/tasks pipeline (executor placement, sandbox provisioning, snapshot creation, delivery) so the existing observability surfaces -- WebUI, TUI, CLI, time travel -- work unchanged on scheduled runs.
+  :END:
+
+  Phase S composes existing primitives:
+
+  - DB + REST patterns from Phase A (Notification Routing) and
+    Phase F (Delegated Agent Layer) -- JSON blobs for complex
+    fields, sqlite per-test-file fixtures, tenant-scoped queries
+    via TenantContext middleware.
+  - Phase B M8.f =ExecutorPlacementMatcher= for placement at fire
+    time (a scheduled run is just another task creation).
+  - Phase A Notification Routing for failure / stuck / misfire
+    alerts.
+  - The regular task pipeline (POST /api/v1/tasks) for downstream
+    execution.
+
+  Tests run via =scripts/run-test-suite.sh cargo nextest run=. The
+  sqlite per-test-file pattern is the convention (NOT =:memory:=).
+
+* Milestones
+
+** S.1: DB schema + Rust types
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Database schema"]]
+   :END:
+
+   Land the two DB tables that back the entire Scheduled Tasks
+   subsystem plus the typed configuration model in
+   =ah-domain-types=.  Mirrors the F.1 pattern (separate schema +
+   typed-model milestone before REST CRUD).
+
+*** Deliverables
+    - Migration =crates/ah-local-db/migrations/2026MMDD000001_add_scheduled_tasks.up.sql=
+      (+ matching =.down.sql=) creates:
+      - =scheduled_tasks= (canonical configuration; soft-delete via
+        =status = Disabled=).
+      - =scheduled_task_runs= (per-fire history; UNIQUE index on
+        =(scheduled_task_id, fire_at)= to deduplicate multi-host
+        fire claims).
+    - New module =crates/ah-domain-types/src/scheduled_task.rs= with
+      the full typed configuration model from the spec:
+      =ScheduledTask=, =ScheduledTaskStatus=, =ScheduleSpec=,
+      =ScheduleTrigger= (=Cron= / =Interval= / =RRule=),
+      =ConcurrencyPolicy=, =MisfirePolicy=, =HistoryRetention=,
+      =ScheduledTaskSpec=, =ScheduledTaskRun=, =RunState=.  All
+      types derive =Debug, Clone, PartialEq, Serialize, Deserialize=.
+    - New module =crates/ah-local-db/src/scheduled_tasks.rs= with
+      =ScheduledTasksStore=: =create_task=, =get_task=, =list_tasks=,
+      =update_task=, =delete_task= (soft-delete), =create_run=,
+      =get_run=, =list_runs=, =update_run_state=, =due_now=
+      (returns rows where =next_fire_at <= now && !paused &&
+      status = Enabled=), =has_in_flight_run= (helper for
+      concurrency-policy evaluation).
+    - Every method takes an explicit =tenant_id: &str= so
+      cross-tenant access cannot happen by accident.
+
+*** Verification
+    - test_name: scheduled_task_serde_round_trip_all_kinds
+      description: Every variant of ScheduleTrigger (Cron, Interval { with and without anchor }, RRule), ConcurrencyPolicy (Allow, Forbid, Replace), MisfirePolicy (RunOnce, RunAll { catch_up_window_secs }), and RunState round-trips through serde_json.  (Spec verification point 1 partial.)
+      status: planned
+
+    - test_name: scheduled_task_db_round_trip
+      description: Insert a fully-populated ScheduledTask via the store; read it back; equality (excluding scheduler-bookkeeping fields).  (Spec verification point 1.)
+      status: planned
+
+    - test_name: scheduled_task_runs_unique_fire_at
+      description: Two inserts of (scheduled_task_id, fire_at) within the same row population fail the UNIQUE constraint; the second host claiming the same fire observes the row and skips.  (Spec §"Multi-host coordination".)
+      status: planned
+
+    - test_name: tenant_scoped_queries_isolate
+      description: Create scheduled tasks in tenant A and tenant B; list / get / update / delete cross-tenant calls do not surface the other tenant's rows.
+      status: planned
+
+    - test_name: soft_delete_keeps_row_with_disabled_status
+      description: delete_task() flips status to Disabled; the row is still findable via get_task; default list_tasks hides it; include_disabled=true surfaces it.  (Spec verification point 4.)
+      status: planned
+
+** S.2: REST CRUD endpoints
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S.1
+   :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"REST API surface"]]
+   :END:
+
+   Expose the S.1 store on the public REST surface.  Same
+   tenant-middleware + axum patterns the rest of the API uses; the
+   REST body's =tenant_id= field is ignored to prevent spoofing.
+
+*** Deliverables
+    - New module =crates/ah-rest-server/src/handlers/scheduled_tasks.rs=
+      with handlers for the CRUD slice:
+      - =POST   /api/v1/scheduled-tasks=
+      - =GET    /api/v1/scheduled-tasks=               (?workspace_id=&paused=&include_disabled=)
+      - =GET    /api/v1/scheduled-tasks/{id}=
+      - =PATCH  /api/v1/scheduled-tasks/{id}=
+      - =DELETE /api/v1/scheduled-tasks/{id}=          (soft delete)
+    - Routes registered in =crates/ah-rest-server/src/server.rs=.
+    - Validation: invalid schedule expressions surface as 400 via
+      the S.3 parser; missing required fields surface as 400 via
+      axum's =Json= extractor.
+
+*** Out of scope (later milestones)
+    - Schedule parser / =validate-schedule= endpoint (S.3 ships it).
+    - =pause= / =resume= / =trigger= endpoints (S.6 ships them).
+    - =/runs= sub-endpoints (S.5 ships them).
+    - =/next-fires= convenience endpoint (S.3 ships it).
+
+*** Verification
+    - test_name: scheduled_task_crud_round_trip
+      description: POST a fully-populated scheduled task -> 201; GET by id -> 200 + byte-equal shape; PATCH a subset of fields -> 200 + untouched fields preserved; DELETE -> 204 (soft delete); subsequent GET still finds the row with status=Disabled; default LIST hides it; ?include_disabled=true surfaces it.  (Spec verification points 1 + 4.)
+      status: planned
+
+    - test_name: tenant_isolation_on_rest
+      description: Tenant A's scheduled tasks are invisible to tenant B at the REST layer.
+      status: planned
+
+    - test_name: validation_errors_returned_as_400
+      description: Empty body, missing required field, unknown enum variant (trigger.kind, concurrency_policy, misfire_policy.kind) all surface as 4xx.  GET / PATCH / DELETE on unknown id surface 404.
+      status: planned
+
+** S.3: Schedule parser + next-fire computation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S.1
+   :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Schedule spec format"]]
+   :END:
+
+   Implement the schedule-spec parser (cron + ISO 8601 interval +
+   RRULE subset) and the next-fire computation with full
+   timezone + DST handling.  Ships as a new
+   =crates/ah-scheduled-tasks-parser= crate so the scheduler runtime
+   (S.4) and the REST =validate-schedule= endpoint can share it.
+
+*** Deliverables
+    - New crate =crates/ah-scheduled-tasks-parser= with:
+      - =CronExpression::parse(&str) -> Result<CronExpression, ParseError>=
+        accepting 5-field POSIX cron, aliases (=@yearly=, =@monthly=,
+        =@weekly=, =@daily=, =@hourly=), step values, ranges, and
+        lists.  Tolerates the Quartz 7th-field (year) by silently
+        dropping it with a logged warning.  Rejects =@reboot= and
+        the 6-field seconds form.
+      - =IntervalSpec::parse(&str) -> Result<IntervalSpec, ParseError>=
+        accepting ISO 8601 durations (=PT2H=, =PT30M=, =P1D=).
+      - =RRuleSpec::parse(&str) -> Result<RRuleSpec, ParseError>=
+        accepting the documented subset (FREQ + INTERVAL + BYDAY +
+        BYHOUR + BYMINUTE + BYMONTH + BYMONTHDAY + UNTIL + COUNT).
+        Rejects =BYSECOND=.
+      - =next_fire(spec: &ScheduleSpec, after: DateTime<Utc>) ->
+        Result<DateTime<Utc>, ScheduleError>= -- the central
+        next-fire computation.  Loads the IANA timezone via
+        =chrono-tz=; interprets cron / RRule wall-clock fields in
+        the configured timezone; converts back to UTC.
+      - DST handling per spec: spring-forward → first valid
+        wall-clock time after the gap; fall-back → first match
+        only.
+      - =preview_fires(spec: &ScheduleSpec, after: DateTime<Utc>,
+        count: u32) -> Vec<DateTime<Utc>>= for the
+        =validate-schedule= / =/next-fires= endpoints.
+      - =apply_jitter(spec_id: &str, base: DateTime<Utc>,
+        jitter_secs: u32) -> DateTime<Utc>= -- deterministic per
+        (id, base) pair.
+    - REST endpoints registered by S.3 alongside the CRUD slice:
+      - =POST /api/v1/scheduled-tasks/validate-schedule= -- parses
+        + returns the next 5 fires in the configured timezone.
+      - =GET  /api/v1/scheduled-tasks/{id}/next-fires?count=N=
+
+*** Verification
+    - test_name: cron_parser_accepts_documented_forms
+      description: 5-field POSIX cron, aliases (@yearly..@hourly), step values, ranges, lists all parse.  (Spec verification point 5.)
+      status: planned
+
+    - test_name: cron_parser_rejects_at_reboot_and_seconds_field
+      description: "@reboot" returns ParseError::UnsupportedAlias; "* * * * * *" (6-field) returns ParseError::UnsupportedSecondsField.  (Spec verification point 5.)
+      status: planned
+
+    - test_name: cron_parser_tolerates_quartz_year_field
+      description: A 6/7-field Quartz expression with the year column silently drops the year and logs a warning; the resulting CronExpression matches the 5-field equivalent.
+      status: planned
+
+    - test_name: interval_parser_accepts_iso8601_durations
+      description: PT2H, PT30M, PT15S, P1D, P7D all parse; without anchor first-fire is now + duration rounded up to the next minute.  (Spec verification point 6.)
+      status: planned
+
+    - test_name: rrule_parser_accepts_subset_rejects_bysecond
+      description: FREQ=WEEKLY;BYDAY=MO + FREQ=MONTHLY;BYDAY=1MO parse; BYSECOND=30 returns ParseError::UnsupportedRRuleComponent.  UNTIL / COUNT honored.  (Spec verification point 7.)
+      status: planned
+
+    - test_name: natural_language_hint_round_trips_does_not_affect_fires
+      description: natural_language_hint stored verbatim via CRUD; mutating it does not change next_fire computation.  (Spec verification point 8.)
+      status: planned
+
+    - test_name: validate_schedule_endpoint_returns_5_fires
+      description: POST /api/v1/scheduled-tasks/validate-schedule with a cron / interval / rrule body returns the parsed spec + 5 upcoming wall-clock fires in the configured timezone.  (Spec verification point 9.)
+      status: planned
+
+    - test_name: dst_spring_forward_fires_after_gap
+      description: cron "0 2 * * *" with timezone "America/New_York" on the spring-forward Sunday fires at 03:00 (first valid wall-clock time after the gap).  (Spec verification point 10.)
+      status: planned
+
+    - test_name: dst_fall_back_fires_once_at_first_match
+      description: cron "30 1 * * *" with timezone "America/New_York" on the fall-back Sunday fires once at the first 01:30 match (not twice).  (Spec verification point 10.)
+      status: planned
+
+    - test_name: jitter_is_deterministic_per_seed
+      description: apply_jitter(scheduled_task_id, base, 600) returns the same offset on two calls; different scheduled_task_id with same base returns a different offset; jitter_secs=0 returns base unchanged.  (Spec verification point 11.)
+      status: planned
+
+** S.4: Scheduler runtime
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S.1, S.3
+   :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Scheduler runtime"]]
+   :END:
+
+   The background tokio task that polls =due_now=, fires scheduled
+   tasks through the regular task-creation REST path, and recomputes
+   =next_fire_at=.  Ships as a new
+   =crates/ah-scheduled-tasks-runtime= crate with a =Runner= driver
+   the host spawns from its dependency-init code (parallel to the
+   Notification Routing =TtlReaper= / Delegated Agent
+   =SessionReaper= pattern).
+
+*** Deliverables
+    - New crate =crates/ah-scheduled-tasks-runtime= with:
+      - =Runner= driver: polls the store every =poll_interval= (default
+        5 s), processes due rows, sleeps until the earliest next
+        fire (with a wakeup channel for PATCH-induced reschedules).
+      - =FireDispatcher= trait abstracting the
+        =POST /api/v1/tasks= call so tests can stub it.  Production
+        impl shells out via an in-process REST client.
+      - =Clock= trait abstracting time so tests can advance the
+        clock deterministically.
+      - =StubFireDispatcher= + =StubClock= in a public =stubs=
+        module so the S.5 / S.6 / S.7 tests reuse them without
+        external deps.
+      - Wakeup channel: when the REST CRUD path PATCHes a row, the
+        store notifies the runtime to recompute the sleep horizon
+        without waiting for the next poll interval.
+    - Integration: =ah-rest-server= startup wires the runtime
+      against the production store + REST dispatcher; tests use
+      stubs.
+
+*** Verification
+    - test_name: scheduler_fires_at_next_fire_at
+      description: A scheduled task with next_fire_at = T fires within one poll-interval of T (StubClock advanced to T + delta); the FireDispatcher is called with the row's task_spec.
+      status: planned
+
+    - test_name: scheduler_recomputes_next_fire_after_each_fire
+      description: After a fire, the store's next_fire_at advances to the next match of the schedule (verified for cron, interval, rrule).
+      status: planned
+
+    - test_name: scheduler_honors_pause_flag
+      description: A paused row is not returned by due_now even when next_fire_at <= now; resume re-enables firing.  (Spec verification point 2.)
+      status: planned
+
+    - test_name: scheduler_handles_wakeup_on_patch
+      description: A PATCH that changes the schedule wakes the runtime so the new fire is honored without waiting for the next poll interval.
+      status: planned
+
+    - test_name: multi_host_dedup_via_unique_index
+      description: Two Runner instances racing on the same row see exactly one fire dispatch; the second's INSERT into scheduled_task_runs fails the UNIQUE (scheduled_task_id, fire_at) constraint and is logged as "claimed by another host".  (Spec §"Multi-host coordination".)
+      status: planned
+
+** S.5: Run-history persistence + concurrency-policy enforcement
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S.4
+   :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Concurrency policy" + §"Misfire policy" + §"History retention"]]
+   :END:
+
+   Persist run history with full state-machine semantics, enforce
+   the three concurrency policies, apply the misfire policy on
+   host startup, and reap history per retention.  Adds the
+   =/runs= REST sub-endpoints (read-only at this milestone; the
+   =cancel= path lands in S.6 alongside =trigger=).
+
+*** Deliverables
+    - Concurrency-policy enforcement:
+      - =Allow=: insert a fresh run row, dispatch.
+      - =Forbid=: query =has_in_flight_run=; if true, insert a row
+        with =state = Skipped, skipped_reason = "ConcurrencyForbid"=
+        and no task POST.
+      - =Replace=: cancel in-flight runs via the regular task-cancel
+        endpoint (recorded as =state = Replaced=), then dispatch the
+        new fire.
+    - Misfire-policy enforcement on host startup:
+      - =RunOnce=: if any fires were missed during downtime, fire
+        immediately once; resume normal cadence.
+      - =RunAll { catch_up_window_secs }=: enqueue catch-up fires
+        for each missed fire within the window; older missed fires
+        are recorded as =Skipped(Misfire)=.
+      - Host-config =scheduled_tasks.misfire_lateness_threshold_secs=
+        (default 300) treats fires more than N seconds late as
+        missed.
+    - Run-state transitions: =Pending -> Provisioning -> Running ->
+      (Succeeded | Failed | Cancelled)=, plus =Skipped= and
+      =Replaced= terminal entry-states.  Recorded by S.4's
+      FireDispatcher + a separate watcher that reflects the
+      underlying task's terminal transitions back into the run row.
+    - REST run-history endpoints (read-only):
+      - =GET    /api/v1/scheduled-tasks/{id}/runs=               (?since=&state=&limit=)
+      - =GET    /api/v1/scheduled-tasks/{id}/runs/{run_id}=
+    - Daily reaper applying =history_retention=: prune older
+      =Succeeded= rows beyond =max_completed_runs=, older =Failed=
+      rows beyond =max_failed_runs=.  Never prunes in-flight rows.
+
+*** Verification
+    - test_name: concurrency_allow_permits_overlapping_runs
+      description: Allow policy: two consecutive fires both dispatch tasks; both run rows exist in Running.  (Spec verification point 12.)
+      status: planned
+
+    - test_name: concurrency_forbid_skips_when_previous_inflight
+      description: Forbid policy: while a previous run is in Running, the next fire is recorded as Skipped(ConcurrencyForbid); no task POST.  (Spec verification point 13.)
+      status: planned
+
+    - test_name: concurrency_replace_cancels_inflight
+      description: Replace policy: while a previous run is in Running, the next fire cancels it (recorded as Replaced) and dispatches the new one (recorded as Running).  (Spec verification point 14.)
+      status: planned
+
+    - test_name: misfire_runonce_one_catchup
+      description: Host downtime spans two missed fires; with MisfirePolicy::RunOnce, exactly one catch-up fire dispatches after the host returns; the second missed fire is recorded as Skipped(Misfire).  (Spec verification point 15.)
+      status: planned
+
+    - test_name: misfire_runall_catches_up_within_window
+      description: Same downtime with RunAll { catch_up_window_secs: 7200 } produces two catch-up runs (both within the window).  (Spec verification point 16.)
+      status: planned
+
+    - test_name: misfire_runall_skips_outside_window
+      description: A missed fire older than catch_up_window_secs is recorded as Skipped(Misfire); no task POST.  (Spec verification point 17.)
+      status: planned
+
+    - test_name: history_retention_prunes_old_succeeded
+      description: max_completed_runs = 5 keeps only the 5 most recent Succeeded rows after the daily reaper runs; older rows are deleted.  (Spec verification point 18.)
+      status: planned
+
+    - test_name: history_retention_preserves_inflight
+      description: The reaper does NOT delete in-flight Running rows even if they are older than the configured retention.  (Spec verification point 19.)
+      status: planned
+
+    - test_name: history_retention_does_not_delete_task_records
+      description: Pruned run rows do NOT cascade-delete the underlying regular task records.  (Spec verification point 20.)
+      status: planned
+
+** S.6: Pause / resume / trigger + run cancellation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S.4, S.5
+   :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Lifecycle controls"]]
+   :END:
+
+   Operator lifecycle controls.  =pause= halts subsequent fires
+   without affecting in-flight runs; =resume= re-enables firing
+   without catching up missed fires (catch-up applies only to host
+   downtime via the misfire policy, NOT to pause windows); =trigger=
+   fires immediately, subject to the same concurrency policy; the
+   =/runs/{run_id}/cancel= endpoint cancels an in-flight run.
+
+*** Deliverables
+    - REST endpoints:
+      - =POST   /api/v1/scheduled-tasks/{id}/pause=
+      - =POST   /api/v1/scheduled-tasks/{id}/resume=
+      - =POST   /api/v1/scheduled-tasks/{id}/trigger= (body:
+        { override_prompt?, labels? })
+      - =POST   /api/v1/scheduled-tasks/{id}/runs/{run_id}/cancel=
+    - =trigger= path:
+      - Honors =concurrency_policy= (Forbid → Skipped+409; Replace →
+        cancels in-flight; Allow → dispatches).
+      - =override_prompt= is recorded on the run row's
+        =extras_jsonb= (=override_prompt_id= referencing a separate
+        one-off-prompt row, to avoid blowing out the run table).
+    - =cancel= path:
+      - Calls the regular task-cancel endpoint.
+      - Updates the run row to =state = Cancelled, finished_at = now=.
+      - Idempotent: cancelling an already-terminal run returns 200
+        with no state change.
+
+*** Verification
+    - test_name: pause_halts_subsequent_fires
+      description: After POST /pause, the scheduler does not fire the row; in-flight runs continue.  (Spec verification point 2.)
+      status: planned
+
+    - test_name: resume_does_not_catchup_pause_window
+      description: After POST /resume, fires missed while paused are NOT replayed; the next fire is computed from now.  (Spec verification point 2.)
+      status: planned
+
+    - test_name: trigger_fires_immediately_respects_concurrency
+      description: POST /trigger fires immediately; with Forbid + in-flight run, returns 409 + records Skipped; with Replace + in-flight run, cancels and fires; with Allow, fires unconditionally.  (Spec verification point 3.)
+      status: planned
+
+    - test_name: trigger_override_prompt_overrides_task_spec_prompt
+      description: POST /trigger with override_prompt="X" dispatches a task whose prompt is "X" (not the stored task_spec.prompt); the run row's extras_jsonb references the one-off prompt.  Stored task_spec is unchanged.
+      status: planned
+
+    - test_name: cancel_inflight_run
+      description: POST /runs/{run_id}/cancel cancels the underlying task via the regular cancel endpoint; the run row transitions to Cancelled.  Second call is idempotent.
+      status: planned
+
+** S.7: Manager-agent tool surface
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S.6
+   :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Manager-Agent tool surface"]]
+   :END:
+
+   Wrap the REST CRUD + lifecycle endpoints in the manager-agent
+   tool namespace, plus a host-side
+   =manager.scheduled_task.parse_natural= tool that translates
+   natural-language descriptions into ScheduleSpecs without
+   round-tripping to an LLM.
+
+*** Deliverables
+    - Tools registered in the manager-agent runtime under the
+      =manager.scheduled_task.*= namespace:
+      - =manager.scheduled_task.create=
+      - =manager.scheduled_task.list=
+      - =manager.scheduled_task.show=
+      - =manager.scheduled_task.update=
+      - =manager.scheduled_task.pause=
+      - =manager.scheduled_task.resume=
+      - =manager.scheduled_task.trigger=
+      - =manager.scheduled_task.delete=
+      - =manager.scheduled_task.show_runs=
+      - =manager.scheduled_task.cancel_run=
+      - =manager.scheduled_task.parse_natural=
+    - =parse_natural= grammar handles the documented sample
+      inputs ("every hour", "every weekday at 9am Berlin",
+      "every 2 hours", "every Monday at 9am") plus the standard
+      preset names (@daily, @hourly, @weekly).  Returns a
+      structured ScheduleSpec + a human-readable echo + the next
+      five wall-clock fires for the operator to review.
+    - =show= bundles the configuration + next 5 fires + last 10
+      runs in a single tool call so the manager agent can present
+      a complete summary without orchestrating multiple round-trips.
+
+*** Verification
+    - test_name: parse_natural_translates_documented_inputs
+      description: parse_natural("every weekday at 9am Berlin") returns Cron "0 9 * * 1-5" + timezone "Europe/Berlin"; parse_natural("every 2 hours") returns Interval "PT2H"; parse_natural("@daily") returns Cron "0 0 * * *".  (Spec verification point 21.)
+      status: planned
+
+    - test_name: create_from_marketing_hourly_example
+      description: manager.scheduled_task.create from the marketing-hourly worked-example body yields a working schedule whose first fire matches the next top-of-hour in UTC.  (Spec verification point 22.)
+      status: planned
+
+    - test_name: show_bundles_config_next_fires_recent_runs
+      description: manager.scheduled_task.show returns the configuration + next 5 fires + last 10 runs in one response.
+      status: planned
+
+** S.8: WebUI + TUI integration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S.6
+   :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"CLI surface"]], [[file:TUI-PRD.md][TUI-PRD §"Scheduled Tasks"]], [[file:WebUI-PRD.md][WebUI-PRD §"Scheduled Tasks"]]
+   :END:
+
+   Two operator-facing UIs: a "Scheduled Tasks" view in the
+   dashboard (list / status / next-fire / last-run) with
+   pause / resume / trigger controls + a run-history view, plus
+   schedule-fields in the Advanced Task Launch Options dialog
+   inside the task entry card (cron / interval / timezone /
+   concurrency policy / jitter / history retention).
+
+   Includes the =ah task --schedule= CLI integration and the
+   =ah scheduled-task= subcommand group documented in CLI.md.
+
+*** Deliverables
+    - CLI:
+      - =ah task --schedule <SPEC> [--timezone <TZ>] [--jitter <SECS>]
+        [--concurrency allow|forbid|replace] [--misfire runonce|runall:<SECS>]=
+        upgrades create-task to create-scheduled-task (POSTs to
+        /api/v1/scheduled-tasks instead of /api/v1/tasks).
+      - =ah scheduled-task list / show / pause / resume / trigger /
+        delete / runs / cancel-run=
+      - CLI/REST parity table additions in CLI.md.
+    - TUI Advanced Task Launch Options Modal: new "Scheduling"
+      section (collapsed by default) with the spec fields.  When
+      a schedule is configured, the launch button label changes
+      to "Schedule" and dispatches the scheduled-task creation
+      path.
+    - TUI dashboard: new "Scheduled Tasks" view accessible from
+      the main menu; lists scheduled tasks with status, next-fire,
+      last-run summary, and pause / resume / trigger / delete
+      keyboard shortcuts.  A "Runs" sub-view shows recent run
+      history.
+    - WebUI Options dialog: schedule sub-section mirroring the
+      TUI layout, with a live "next fires" preview via the
+      =validate-schedule= endpoint.
+    - WebUI dashboard: new "Scheduled Tasks" page; list + detail
+      with pause / resume / trigger / cancel-run controls; the
+      run-history panel uses the existing task-card design tier
+      (compact / expanded / hero) for individual runs.
+
+*** Verification
+    - test_name: cli_schedule_creates_scheduled_task
+      description: ah task --schedule "0 * * * *" --prompt "..." creates a ScheduledTask (not a one-off Task); subsequent ah scheduled-task list shows it.  (Spec verification point 23.)
+      status: planned
+
+    - test_name: cli_scheduled_task_runs_lists_history
+      description: ah scheduled-task runs <id> returns the persistent run history paginated by --limit.  (Spec verification point 24.)
+      status: planned
+
+    - test_name: webui_options_dialog_previews_next_fires
+      description: Entering a cron expression in the WebUI Options dialog's Scheduling sub-section triggers a debounced POST /api/v1/scheduled-tasks/validate-schedule call; the next 5 wall-clock fires are displayed in the configured timezone.
+      status: planned
+
+    - test_name: tui_scheduled_tasks_view_pause_resume_trigger
+      description: From the TUI Scheduled Tasks view, p pauses the highlighted task, r resumes, t triggers immediately; the row's status updates without a full refresh.
+      status: planned
+
+    - test_name: scheduled_run_failure_emits_notification
+      description: A scheduled run that fails to place (NoMatchingExecutor) records state=Failed with failure_reason="NoMatchingExecutor" and publishes a ScheduledTaskFailed notification via Notification Routing.  (Spec verification point 25.)
+      status: planned
+
+    - test_name: scheduled_run_timeout_records_failure
+      description: A scheduled run that exceeds its own timeout_secs is cancelled and recorded as Failed(reason="Timeout").  (Spec verification point 26.)
+      status: planned
+
+* References
+- [[file:Scheduled-Tasks.md][Scheduled Tasks]]
+- [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]]
+- [[file:Notification-Routing.md][Notification Routing]]
+- [[file:CLI.md][CLI]]
+- [[file:TUI-PRD.md][TUI-PRD]]
+- [[file:WebUI-PRD.md][WebUI-PRD]]
+- [[file:Executor-Enrollment.md][Executor Enrollment section 6.8]]
+- [[file:Manager-Agent.md][Manager Agent]]

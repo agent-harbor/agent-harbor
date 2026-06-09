@@ -367,6 +367,56 @@ Accessed via an Options button, the Advanced Options Modal provides:
 - **Timeout settings**: Session duration limits
 - **Delivery options**: Target branch, PR creation settings
 - **Context attachments**: Files to include in initial context
+- **Scheduling**: Collapsed by default. See [Scheduling sub-section](#scheduling-sub-section) below.
+
+##### Scheduling sub-section
+
+When the operator expands the Scheduling sub-section of the Advanced
+Options Modal, the task entry card becomes a **Scheduled Task** editor:
+on submit, the WebUI POSTs to `/api/v1/scheduled-tasks` instead of
+`/api/v1/tasks`. Every other Advanced Options field carries over to
+the stored `task_spec`. See [Scheduled-Tasks.md](Scheduled-Tasks.md)
+for the full data model.
+
+- **Enable Scheduling**: Toggle switch. When off (default), the
+  remaining fields are hidden and the launch button stays as "Go".
+- **Schedule Spec**: Single-line text input accepting:
+  - 5-field POSIX cron (`"0 * * * *"`, `"@daily"`)
+  - ISO 8601 duration (`"PT2H"`, `"P1D"`)
+  - RRULE subset (`"FREQ=WEEKLY;BYDAY=MO"`)
+  - Natural-language hint (`"every hour"`, `"every weekday at 9am"`)
+- **Live preview**: As the operator types, a debounced (500ms) call to
+  `POST /api/v1/scheduled-tasks/validate-schedule` returns the
+  parsed canonical spec + the next 5 wall-clock fires in the
+  configured timezone. The preview panel renders:
+  - The canonical echo (`"Cron 0 9 * * 1-5 Europe/Berlin"`)
+  - A bulleted list of the next 5 fires (relative + absolute)
+  - Any parse errors inline (red, with the column index of the
+    offending token).
+- **Timezone**: Searchable IANA timezone picker (default `UTC`).
+  Includes a "Use my browser timezone" affordance that pre-fills the
+  detected `Intl.DateTimeFormat().resolvedOptions().timeZone`.
+- **Concurrency Policy**: Radio buttons — `Allow` (default), `Forbid`,
+  `Replace`. Hover tooltips explain each.
+- **Misfire Policy**: Radio buttons — `RunOnce` (default), `RunAll`.
+  Selecting `RunAll` reveals a numeric field for
+  `catch_up_window_secs` (default 21600).
+- **Jitter (secs)**: Numeric input 0..`scheduled_tasks.jitter_cap_secs`
+  (default 0). Inline help: "Adds a random delay up to N seconds to
+  each fire — useful when many scheduled tasks fire at the same
+  cron boundary."
+- **History Retention**: Two numeric inputs (`Max Completed Runs`,
+  `Max Failed Runs`; defaults 100 / 100).
+- **Natural-language Hint**: Optional free-text description stored
+  verbatim on the row (used by the dashboard view and the manager
+  agent).
+- **Name**: Human-friendly name (used in dashboards). Defaults to a
+  slug derived from the prompt's first sentence.
+
+When the operator submits, the launch button label changes to
+**"Schedule"**, the WebUI POSTs to `/api/v1/scheduled-tasks`, and
+the response is used to navigate to the **Scheduled Task Detail**
+page (see below).
 
 ##### Autocomplete System
 
@@ -845,6 +895,81 @@ A compact filter bar sits between draft cards and existing task cards:
 - **Search/Filter bar**: Global search across tasks with filters for status, agent, repository
 - **Settings panel**: Theme selection (light/dark), IDE preferences, repository management
 - **Admin panel**: For enterprise mode - manage tenants, agents, runtimes, hosts (role-gated)
+
+#### Scheduled Tasks View (PLANNED)
+
+The Scheduled Tasks view is a sibling of the regular task feed,
+reachable via the dashboard sidebar (icon: clock) or the
+`/scheduled-tasks` route. See
+[Scheduled-Tasks.md](Scheduled-Tasks.md) for the underlying data
+model. The view has three components:
+
+**1. List page** (`/scheduled-tasks`): a tabular layout listing the
+tenant's `ScheduledTask` rows.
+
+| Column             | Description                                                                       |
+| ------------------ | --------------------------------------------------------------------------------- |
+| Status badge       | `●` Enabled (green) / `⏸` Paused (gray) / `✕` Disabled (red).                    |
+| Name               | The scheduled task's name; clickable, navigates to the detail page.               |
+| Schedule echo      | Canonical echo of the schedule (`Cron 0 * * * * UTC`, `Interval PT2H UTC`, etc.). |
+| Timezone           | IANA timezone string.                                                             |
+| Next fire          | Relative + absolute (`in 12m  ·  09:00 UTC`).                                     |
+| Last run           | State badge + relative time + duration (`✓ 3m ago · 2m14s`).                      |
+| Concurrency policy | `Allow` / `Forbid` / `Replace` pill.                                              |
+| Actions            | Pause / Resume / Trigger / Edit / Delete buttons (icons with tooltips).           |
+
+Filter bar above the table: status (`enabled | paused | disabled`),
+workspace, creator. Search box for name + natural-language hint.
+
+A "Create Scheduled Task" button opens the task entry card pre-set
+with the Scheduling sub-section enabled.
+
+**2. Detail page** (`/scheduled-tasks/{id}`): shows the full
+configuration, the next 5 fires preview, and the run history.
+
+- Header: name, status badge, schedule echo, action buttons (Pause /
+  Resume / Trigger / Edit / Delete).
+- **Configuration card**: schedule spec + timezone + concurrency
+  policy + misfire policy + jitter + history retention. Inline
+  edit links open the Advanced Options Modal pre-populated.
+- **Task Spec card**: the stored `task_spec` rendered like the
+  regular task-card preview (prompt, agent, sandbox profile,
+  workspace, delivery). If `delegated_agent_id` is set, the card
+  links to the Delegated Agent detail page.
+- **Next 5 Fires panel**: live-updating via the SSE stream when the
+  scheduler advances `next_fire_at`.
+- **Recent Runs panel**: paginated list of `scheduled_task_runs`
+  rows. Each row has a state badge (Pending / Provisioning /
+  Running / Succeeded / Failed / Cancelled / Skipped / Replaced), a
+  fire-time / started-at / finished-at triple, and a link to the
+  underlying regular-task detail page. In-flight rows expose a
+  "Cancel" button.
+
+**3. Run history page** (`/scheduled-tasks/{id}/runs`): a full
+filterable history backed by `GET /api/v1/scheduled-tasks/{id}/runs`.
+Filters: `state`, `since`, `limit`. Each row links to the
+underlying task's detail page (where the regular timeline / file
+diff / activity surfaces work unchanged).
+
+**Pause / Resume / Trigger semantics**:
+
+- **Pause**: instantly halts subsequent fires; in-flight runs
+  continue. The status badge flips to `⏸ Paused`. A toast confirms.
+- **Resume**: clears the paused flag; the scheduler recomputes
+  `next_fire_at` from `now()`. Fires missed during the pause window
+  are NOT replayed.
+- **Trigger**: fires immediately, subject to the configured
+  `concurrency_policy`. If `Forbid` would block (a previous run is
+  still in flight), the WebUI surfaces a confirm dialog offering
+  "Cancel previous and trigger" (which switches to a Replace-style
+  one-off) or "Cancel". The trigger button also supports a
+  ⌘-modifier opening a small popover for `override_prompt` (a
+  one-off prompt that does NOT edit the stored `task_spec`).
+
+**Real-time updates**: the Scheduled Tasks view subscribes to the
+existing SSE event stream and updates on
+`scheduled_task.next_fire_at_changed`, `scheduled_task_run.created`,
+and `scheduled_task_run.state_changed` events.
 
 #### Repository Management
 

@@ -405,6 +405,110 @@ older PR #420 local-session shapes.
 local-only ideas tied to a terminal multiplexer or namespace launcher. They do
 not currently have REST endpoints or implemented top-level CLI commands.
 
+### 2.1) Scheduled Tasks
+
+Scheduled Tasks are regular Agent Harbor tasks whose execution is triggered
+automatically on a schedule (cron expression, ISO 8601 interval, or RRULE
+subset). Every option that controls **how** a task runs is reusable from
+`ah task create`; the scheduling layer adds the trigger.
+
+See [Scheduled-Tasks.md](Scheduled-Tasks.md) for the full semantics
+(timezone handling, jitter, concurrency policy, misfire policy, history
+retention) and the run-history data model.
+
+#### ah task --schedule
+
+```text
+ah task --schedule <SPEC> [SCHEDULING_OPTIONS] [TASK_OPTIONS] [BRANCH_NAME]
+```
+
+When `--schedule` is provided, `ah task` creates a **Scheduled Task** record
+(POST `/api/v1/scheduled-tasks`) rather than launching a one-off task. All
+other `ah task` flags (prompt, agent, sandbox profile, workspace, fleet,
+delivery, etc.) carry over to the stored `task_spec` and are reused on each
+scheduled run.
+
+**SCHEDULING OPTIONS**:
+
+| Flag                            | Description                                                                                                                           | Default             |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `--schedule <SPEC>`             | Schedule spec: cron expression, ISO 8601 duration, RRULE, or a natural-language hint. See examples below.                             | (required)          |
+| `--timezone <IANA>`             | IANA timezone (e.g. `Europe/Berlin`, `America/New_York`). Applies to cron and RRULE schedules.                                        | `UTC`               |
+| `--jitter <SECS>`               | Random offset (0..`scheduled_tasks.jitter_cap_secs`) added to each computed fire time. Deterministic per (task, base-time) pair.      | `0`                 |
+| `--concurrency <POLICY>`        | Concurrency policy: `allow` (default), `forbid` (skip new fire if previous still running), `replace` (cancel previous and start new). | `allow`             |
+| `--misfire <POLICY>`            | Misfire policy: `runonce` (default; fire once after downtime), `runall:<SECS>` (catch up missed fires within window).                 | `runonce`           |
+| `--max-completed-runs <N>`      | History retention: how many `Succeeded` rows to keep.                                                                                 | `100`               |
+| `--max-failed-runs <N>`         | History retention: how many `Failed` rows to keep.                                                                                    | `100`               |
+| `--paused`                      | Create the schedule in paused state (no fires until `ah scheduled-task resume`).                                                      | not paused          |
+| `--schedule-description <TEXT>` | Free-text natural-language description of the schedule. Stored on the row for display + manager-agent round-tripping.                 | (none)              |
+| `--name <NAME>`                 | Human-friendly name for the scheduled task (used in `list` / `show`).                                                                 | derived from prompt |
+
+**SPEC syntax**:
+
+- **Cron** (5-field POSIX): `"0 * * * *"`, `"15 9 * * 1-5"`, `"@daily"`,
+  `"@hourly"`.
+- **Interval** (ISO 8601 duration): `"PT2H"`, `"PT30M"`, `"P1D"`.
+- **RRULE** (RFC 5545 subset): `"FREQ=WEEKLY;BYDAY=MO"`,
+  `"FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9"`.
+- **Natural-language hint**: `"every hour"`, `"every weekday at 9am"`.
+  The CLI translates this via the server's
+  `POST /api/v1/scheduled-tasks/validate-schedule` endpoint before saving.
+
+**Examples**:
+
+```bash
+# Every hour, marketing hashtag scan (delegated agent)
+$ ah task --schedule "0 * * * *" \
+    --prompt "Review tweets posted in the last hour with the configured hashtag and reply per the marketing AGENTS.md" \
+    --delegated-agent acme-mastodon-growth \
+    --name marketing-hashtag-hourly
+
+# Daily summary at 9am Berlin time
+$ ah task --schedule "0 9 * * *" --timezone "Europe/Berlin" \
+    --prompt "Summarize yesterday's product news from the configured RSS feeds and post a Markdown digest." \
+    --agent claude --model sonnet \
+    --name daily-news-summary-berlin
+
+# Periodic competitor site visit, every 2 hours with 5-minute jitter
+$ ah task --schedule "PT2H" --jitter 300 \
+    --prompt "Visit the configured competitor URLs; surface relevant headlines for the operator's review queue." \
+    --agent claude \
+    --concurrency replace \
+    --name competitor-headlines-2h
+
+# Weekly Monday morning report (RRULE)
+$ ah task --schedule "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9" --timezone "Europe/London" \
+    --prompt "Generate the weekly engineering status report." \
+    --name weekly-status-monday
+```
+
+#### ah scheduled-task
+
+```text
+ah scheduled-task list   [--workspace <NAME>] [--paused <BOOL>] [--include-disabled] [--remote-server <URL>]
+ah scheduled-task show   <ID> [--remote-server <URL>]
+ah scheduled-task pause  <ID> [--remote-server <URL>]
+ah scheduled-task resume <ID> [--remote-server <URL>]
+ah scheduled-task trigger <ID> [--override-prompt <TEXT>] [--remote-server <URL>]
+ah scheduled-task delete <ID> [--remote-server <URL>]
+ah scheduled-task runs   <ID> [--state <STATE>] [--since <TS>] [--limit <N>] [--remote-server <URL>]
+ah scheduled-task cancel-run <ID> <RUN_ID> [--remote-server <URL>]
+```
+
+- `list` / `show` mirror the REST `GET /api/v1/scheduled-tasks` and
+  `GET /api/v1/scheduled-tasks/{id}` shapes. `show` includes the next 5
+  computed fire times in the configured timezone.
+- `pause` / `resume` toggle the row's `paused` flag. Resuming does NOT
+  catch up fires missed while paused (catch-up only applies to host
+  downtime per the misfire policy).
+- `trigger` fires the schedule immediately; subject to the configured
+  `concurrency_policy`. `--override-prompt` runs the trigger once with a
+  one-off prompt without editing the stored `task_spec`.
+- `delete` soft-deletes (status flips to `Disabled`); the row remains
+  visible via `--include-disabled` for audit.
+- `runs` returns the persistent run history.
+- `cancel-run` cancels an in-flight run via the regular task-cancel path.
+
 ### 4) Snapshots, Branches, Feedback, and Manager Channels
 
 #### ah snapshot
@@ -658,6 +762,19 @@ must include a note and are not treated as implemented mappings.
 | planned     | none                                                    | ah session attach <SESSION_ID>                                              | Local multiplexer attach has no REST endpoint or CLI implementation in M18                 |
 | planned     | none                                                    | ah session run <SESSION_ID> <PROCESS>                                       | Local namespace process launch has no REST endpoint or CLI implementation in M18           |
 | planned     | none                                                    | ah session diff --format split/html                                         | Current CLI prints server unified diffs only                                               |
+| planned     | POST /api/v1/scheduled-tasks                            | ah task --schedule <SPEC>                                                   | Creates a ScheduledTask record; see Scheduled-Tasks.md                                     |
+| planned     | GET /api/v1/scheduled-tasks                             | ah scheduled-task list                                                      | Tenant-scoped list                                                                         |
+| planned     | GET /api/v1/scheduled-tasks/{id}                        | ah scheduled-task show <ID>                                                 | Includes next 5 fires                                                                      |
+| planned     | PATCH /api/v1/scheduled-tasks/{id}                      | none                                                                        | Manager-agent tool only (no direct CLI update; use pause/resume/trigger)                   |
+| planned     | DELETE /api/v1/scheduled-tasks/{id}                     | ah scheduled-task delete <ID>                                               | Soft delete (status=Disabled)                                                              |
+| planned     | POST /api/v1/scheduled-tasks/{id}/pause                 | ah scheduled-task pause <ID>                                                | -                                                                                          |
+| planned     | POST /api/v1/scheduled-tasks/{id}/resume                | ah scheduled-task resume <ID>                                               | Does NOT catch up pause-window fires                                                       |
+| planned     | POST /api/v1/scheduled-tasks/{id}/trigger               | ah scheduled-task trigger <ID>                                              | Subject to concurrency_policy                                                              |
+| planned     | GET /api/v1/scheduled-tasks/{id}/runs                   | ah scheduled-task runs <ID>                                                 | Persistent run history                                                                     |
+| planned     | GET /api/v1/scheduled-tasks/{id}/runs/{run_id}          | none                                                                        | Run detail (covered by `runs` list)                                                        |
+| planned     | POST /api/v1/scheduled-tasks/{id}/runs/{run_id}/cancel  | ah scheduled-task cancel-run <ID> <RUN_ID>                                  | Cancels in-flight run                                                                      |
+| planned     | POST /api/v1/scheduled-tasks/validate-schedule          | none                                                                        | WebUI / TUI preview hook; CLI translates natural-language hints via this endpoint          |
+| planned     | GET /api/v1/scheduled-tasks/{id}/next-fires             | none                                                                        | Surfaced inline by `ah scheduled-task show`                                                |
 
 <!-- CLI_REST_PARITY:END -->
 

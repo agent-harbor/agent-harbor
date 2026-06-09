@@ -50,13 +50,14 @@ pub mod reaper;
 pub mod sandbox;
 pub mod scope_key;
 pub mod state_machine;
+pub mod system_prompt;
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
 
 pub use error::{SessionError, TerminationReason};
-pub use manager::{SessionHandle, SessionLookupKey, SessionManager};
+pub use manager::{SessionBootstrap, SessionHandle, SessionLookupKey, SessionManager};
 pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper};
 pub use sandbox::{
     ProvisionCall, SandboxError, SandboxHandle, SandboxProvisioner, StubSandboxProvisioner,
@@ -64,3 +65,7 @@ pub use sandbox::{
 };
 pub use scope_key::{ScopeKeyInputs, compute_scope_key};
 pub use state_machine::SessionStateMachine;
+pub use system_prompt::{
+    AssembleError, AssembledSystemPrompt, MISSING_AGENTS_MD_PLACEHOLDER, SYSTEM_PROMPT_TEMPLATE,
+    SystemPromptAssembler, wrap_untrusted_input,
+};

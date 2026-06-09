@@ -448,10 +448,7 @@ fn transport_available(transport: Transport) -> bool {
             // absence is a reliable proxy for "the user hasn't run the
             // .pkg installer and approved the system extension."
             #[cfg(target_os = "macos")]
-            if !std::path::Path::new(
-                "/Library/Filesystems/macfuse.fs/Contents/Info.plist",
-            )
-            .exists()
+            if !std::path::Path::new("/Library/Filesystems/macfuse.fs/Contents/Info.plist").exists()
             {
                 return false;
             }

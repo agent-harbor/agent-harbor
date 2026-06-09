@@ -97,7 +97,10 @@ mod tests {
         let c = ManualClock::new();
         let a = c.now();
         let b = c.now();
-        assert_eq!(a, b, "ManualClock must not advance without explicit advance()");
+        assert_eq!(
+            a, b,
+            "ManualClock must not advance without explicit advance()"
+        );
         c.advance(Duration::from_secs(5));
         let after = c.now();
         assert_eq!(after.duration_since(a), Duration::from_secs(5));

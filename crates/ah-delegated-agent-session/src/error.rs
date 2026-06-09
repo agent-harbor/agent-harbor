@@ -62,6 +62,12 @@ pub enum SessionError {
         /// The missing session id.
         session_id: String,
     },
+
+    /// Assembling the trusted system prompt failed (e.g. reading
+    /// `AGENTS.md` from the materialized workspace returned an I/O
+    /// error that was not "file not found").
+    #[error("system prompt assembly failed: {0}")]
+    SystemPrompt(String),
 }
 
 /// Why a session was terminated.  Recorded by the session manager

@@ -1,6 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Test driver legitimately uses eprintln for human-readable test-runner
+// output (e.g. skip-reason markers when no TTY is connected). The workspace
+// disallowed_methods lint applies to production code only.
+#![allow(clippy::disallowed_methods)]
+
 //! Integration tests for multiplexer functionality
 //!
 //! These tests verify that multiplexer implementations work correctly
