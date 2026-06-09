@@ -326,12 +326,74 @@ checks completeness.
 
   These feed forward to CV13 (adapter protocol design).
 
-## CV6 — OVH (Public + Private Cloud) — **Pending**
+## CV6 — OVH (Public Cloud, OpenStack-based) — **Completed (2026-06-09)**
 
-- **Goal**: `specs/Research/Cloud-VM-OVH.md`.
-- **Coverage**: OVH Public Cloud (OpenStack-based) vs Private Cloud
-  (VMware-based); OVH API auth (application key + secret + consumer
-  key); image management; pricing.
+- **Deliverable**: `specs/Research/Cloud-VM-OVH.md` (~4531 words).
+- **Coverage**: OVH Public Cloud (OpenStack-based) — Private Cloud
+  (VMware) explicitly out of scope. Ten sections matching CV1–CV5:
+  instance lifecycle (`POST /cloud/project/{sn}/instance` wrapper +
+  underlying Nova), image catalog (curated + private + no
+  marketplace) + snapshot semantics (live, project-scoped), OpenStack
+  metadata service (no in-VM cloud-signed identity), the OVH
+  three-token auth scheme (AK + AS + CK, interactive consent) vs
+  the OpenStack-Keystone path via `POST /cloud/project/{sn}/user`,
+  three-tier pricing (hourly / monthly / reserved) + `GET /cloud/price`,
+  snapshot/restore including in-place `reinstall`, mocking via
+  DevStack-in-Incus (CV12) + httpmock for wrapper, adapter binary
+  recommendation (Python `ovh-python` v0 → Rust hybrid with shared
+  `ah-cloud-openstack-lib`), and protocol-mapping table for all 8
+  AH ops with both OVH-wrapper and Nova-direct call shapes.
+- **Protocol feedback for CV13** (additive to CV1+CV2+CV3+CV4+CV5 —
+  all five CV1 issues, GCP-1..GCP-5, AZ-1..AZ-5, OCI-1..OCI-5, and
+  HC-1..HC-3 apply with the same shape; OVH-specific additions:
+  1. **OVH-1 (shared-secret in-VM auth, restates HC-1)**: OVH has no
+     in-VM cloud-signed identity (OpenStack metadata mints neither
+     JWT nor X.509). The `auth.kind = "shared_secret"` fallback first
+     introduced for Hetzner is the only viable adapter→daemon
+     handshake. Cross-cuts CV5, CV6, likely CV7.
+  2. **OVH-2 (stop-pause billing is monthly-vs-hourly, extends HC-2)**:
+     Hetzner's bool `stop_pauses_billing` is insufficient. For OVH a
+     stopped **hourly** instance pauses flavor billing at the next
+     hour boundary but the boot volume keeps billing; a **monthly**
+     instance does not pause at all. CV13 should expose a string enum
+     `{"never_monthly", "next_hour_boundary_hourly", "never_hourly"}`.
+  3. **OVH-3 (authoritative-billing varies per-instance, inverts HC-3)**:
+     `cost_report.is_authoritative` is `true` for `monthly`
+     (single flat prepaid charge) but `false` for `hourly` (rounding
+     + egress + voucher reconciliation at month-end). CV13 should make
+     the flag per-resource, not per-cloud.
+  4. **OVH-4 (bootstrap-is-interactive)**: OVH is the **first cloud
+     in CV1–CV6 where adapter bootstrap requires human browser
+     consent** — the `/auth/credential` flow returns a `validationUrl`
+     the user must visit to approve the access-rules list. CV13's
+     capabilities response should surface
+     `bootstrap_requires_human_consent: bool` so the TUI/daemon
+     prompts "open this URL to authorize" rather than failing 403.
+  5. **OVH-5 (dual-surface authentication)**: OVH is the only cloud
+     where a single adapter holds two unrelated auth contexts (OVH
+     three-token + OpenStack user/pass) and routes ops by surface.
+     CV13's capability report should expose
+     `auth_surfaces: ["ovh-wrapper", "openstack-keystone"]` so the
+     CV10 OpenStack adapter can optionally accept OVH-Keystone creds
+     for the OpenStack subset with **no OVH-specific code at all**.
+
+  Five additions; three are extensions of prior Hetzner items. OVH
+  adds little truly new capability surface beyond CV1–CV5 — the
+  expected outcome of "OVH Public Cloud is OpenStack underneath".
+- **Code-share recommendation**: lifecycle ops (provision, start,
+  stop, snapshot, restore, destroy, attach_disk, list, get_console)
+  are implementable entirely via OpenStack APIs (Nova/Glance/Cinder/
+  Neutron) with Keystone tokens minted from
+  `POST /cloud/project/{sn}/user`. That is **~85% of adapter code
+  volume** and is **bit-for-bit identical to the CV10 OpenStack
+  adapter** — share via one crate `crates/ah-cloud-openstack-lib/`
+  consumed by both `ah-cloud-openstack` and `ah-cloud-ovh`. The
+  remaining ~15% is OVH-specific: three-token signing (~150 LoC, or
+  zero if delegating to `ovh-python`); the bootstrap UX (~200 LoC
+  TUI); `GET /cloud/price` (~50 LoC); optional wrapper niceties
+  (project listing, vouchers, invoices) not on the hot path. This
+  confirms the roadmap's sequencing: **CV10 before CV52+**, with
+  `ah-cloud-ovh` as a thin flavored wrapper around the shared lib.
 
 ## CV7 — DigitalOcean — **Pending**
 
