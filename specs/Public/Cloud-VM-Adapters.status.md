@@ -460,13 +460,79 @@ checks completeness.
   wins CV15 image publishing (first-party URL upload vs Hetzner's
   rescue-mode community tool). Roadmap stays as planned.
 
-## CV8 — Kubernetes (KubeVirt or kubevirt-VirtualMachine) — **Pending**
+## CV8 — Kubernetes (KubeVirt) — **Completed (2026-06-09)**
 
-- **Goal**: `specs/Research/Cloud-VM-Kubernetes.md`.
-- **Coverage**: KubeVirt CRDs (`VirtualMachine`,
-  `VirtualMachineInstance`); kubectl vs k8s-openapi; image distribution
-  via containerized DataVolumes; service-account auth; namespace
-  isolation; integration with K8s storage classes.
+- **Deliverable**: `specs/Research/Cloud-VM-Kubernetes.md` (~3634 words).
+- **Summary**: First "user controls the substrate" cloud target in the
+  campaign. KubeVirt is paradigm-shifted from CV1–CV7: declarative CRDs
+  (`VirtualMachine` desired-state + `VirtualMachineInstance` runtime-
+  state) replace request/response RPCs; the adapter writes objects and
+  watches reconciliation. CDI handles image distribution via container-
+  disk registry images (AH-preferred). Auth is the richest in the
+  campaign (kubeconfig + OIDC/SAML federation + namespace-scoped RBAC).
+  No native cost API or TTL — both addressed via cluster-side patterns
+  (Kubecost/OpenCost; in-namespace `CronJob`). First-class snapshot
+  CRDs depend on the cluster's CSI driver; in-place restore works
+  cleanly (third campaign cloud after Azure and Hetzner). Mocking
+  cleanly viable in CV12 via k3s-in-Incus + KubeVirt (nested KVM on
+  Linux only; TCG fallback for macOS/GH-Actions). Tentative
+  implementation order: after the second public-cloud adapter, folding
+  KS-1..KS-9 into protocol_version 2.
+- **Protocol issues raised** — largest single-CV contribution so far;
+  all five CV1 issues plus all GCP-1..GCP-5, AZ-1..AZ-5,
+  OCI-1..OCI-5, HC-1..HC-3, OVH-1..OVH-5, and DO-1..DO-3 apply with
+  KubeVirt twists; KubeVirt-specific additions:
+  1. **KS-1 (declarative vs RPC)**: every op decomposes into "write
+     desired-state, watch until observed matches". Adapter must run
+     long-lived watchers; no fire-and-forget. CV13 v1 keeps `provision`
+     synchronous (adapter watches internally); streaming mode possible
+     in protocol_version 2.
+  2. **KS-2 (two-resource lifecycle, `VM` + `VMI`)**: desired and
+     observed state live in two API objects with independent watch
+     streams. Distinct from AZ-1's two-axis state on one object;
+     contract battery must include "VM exists, VMI does not" and
+     "VM running, VMI Failed" edge cases.
+  3. **KS-3 (`achieved_enforcement: cluster_cronjob`)**: a fourth TTL
+     enforcement value alongside `cloud_delete | cloud_deallocate |
+     in_vm | daemon_reaper`. Durable like `cloud_delete` without
+     cloud-side TTL; also applies to CV9, CV10.
+  4. **KS-4 (projected ServiceAccount token identity)**: extends HC-1
+     with `auth: {kind: "k8s_projected_token", audience,
+     service_account}`. In-VM agent treats it like an OIDC token.
+     Cross-cuts CV6+CV7+CV9+CV10.
+  5. **KS-5 (cost is non-authoritative by definition)**: KubeVirt
+     cannot quote a price; `cost: null` is a valid response shape. CV13
+     must accept it. Opposite end of HC-3.
+  6. **KS-6 (IP changes on live migration)**: long-running VMIs
+     migrate silently and change pod IP. `provision` response is a
+     snapshot; daemon must accept out-of-band IP updates. Suggests an
+     `events`/`update` channel on the adapter — OCI-side
+     no-async-events discussion reaches the same conclusion, but
+     KubeVirt makes it acute because migration is routine.
+  7. **KS-7 (network-kind discriminator)**: pod IP, `NodePort`,
+     `LoadBalancer`, `Multus`, `Service-of-ClusterIP` for daemon-bound
+     reverse-SSH all map to different `networks`/`interfaces` blocks.
+     `provision.network.kind` enum needed; unsupported kinds return
+     `not_supported`.
+  8. **KS-8 (hot-plug capability bit)**: whether `attach_disk` requires
+     a restart (cold-plug) or completes online (hot-plug) is
+     per-cluster (KubeVirt version + CSI driver). Add
+     `hot_plug_supported: bool` to adapter capabilities.
+  9. **KS-9 (runtime-probed capabilities)**: every CV1–CV7 adapter's
+     capabilities are fixed at build time; KubeVirt's are discovered at
+     startup (CDI present? snapshot class? KVM nodes? `LiveMigration`
+     feature gate?). Recommend a `probe` op separate from `version` so
+     callers can distinguish compiled capabilities from runtime ones.
+     Also applies to CV9 and CV10.
+- **CV12 (Incus harness) notes**: k3s in an Incus VM as the default K8s
+  flavour; pin to a KubeVirt-supported K8s minor. Install KubeVirt +
+  CDI via official manifests. Allow nested KVM in the Incus profile
+  (`raw.qemu: -cpu host`); macOS / Apple Silicon and stock GH-Actions
+  runners cannot host this lane. Provide a TCG / `--allow-emulation`
+  fallback profile (~30 min runtime budget) that still runs the
+  protocol-contract battery. Budget ~3–5 GB RAM and ~10 GB disk per
+  concurrent K8s lane. Install Longhorn or `csi-driver-host-path` for
+  snapshot tests; without it the `snapshot` op family is unverifiable.
 
 ## CV9 — Nomad (with qemu / firecracker drivers) — **Pending**
 
