@@ -16,6 +16,8 @@ ah-core-integration = []
 [dependencies]
 ah-domain-types = { workspace = true }
 anyhow = { workspace = true }
+# Opaque cursor encoding for the F.4 audit-log pagination API.
+base64 = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 # M8.f: in-flight session counter for PerSessionAccount capacity gating.
 # DashMap gives lock-free increment/decrement and concurrent reads.

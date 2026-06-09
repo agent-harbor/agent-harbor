@@ -229,6 +229,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),
         ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
+        delegated_agent_session_runtime: None,
     };
 
     let server = Server::with_state(config, state).await?;

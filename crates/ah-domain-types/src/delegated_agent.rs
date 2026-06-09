@@ -548,6 +548,161 @@ pub enum SecretMountKind {
 }
 
 // ---------------------------------------------------------------------
+// DelegatedAgentSession (Phase F.4)
+// ---------------------------------------------------------------------
+
+/// A per-thread / per-burst session record.  See Phase F spec
+/// §"Session lifetime data model".
+///
+/// One [`DelegatedAgentSession`] corresponds to a sandbox + materialized
+/// workspace + LLM session triple that processes inbound messages on
+/// one stable `scope_key`.  The session's lifetime is bounded by
+/// `expires_at`; the session reaper transitions expired rows to
+/// [`SessionState::Expired`] and tears down the sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedAgentSession {
+    /// UUIDv7 identifier.
+    pub id: DelegatedAgentSessionId,
+    /// Owning agent.
+    pub delegated_agent_id: DelegatedAgentId,
+    /// Scope-key derived from the agent's `session_scope` and the
+    /// inbound's identifiers.  Two inbounds sharing a `scope_key`
+    /// share a session.
+    pub scope_key: String,
+    /// Opaque sandbox handle bytes.  The host's sandbox subsystem
+    /// owns the format; this crate round-trips it.
+    pub sandbox_handle: Vec<u8>,
+    /// Absolute path to the per-session materialized workspace.
+    pub workspace_path: String,
+    /// Executor that holds the sandbox (host placement decision).
+    pub executor_id: String,
+    /// When the session was first provisioned.
+    pub started_at: DateTime<Utc>,
+    /// Last time inbound was processed (or `Awaiting` was paused).
+    pub last_activity_at: DateTime<Utc>,
+    /// Idle TTL deadline.  When the reaper sees this in the past it
+    /// transitions the row to [`SessionState::Expired`].
+    pub expires_at: DateTime<Utc>,
+    /// Number of inbound messages processed in this session.
+    pub message_count: u32,
+    /// Lifecycle state; see [`SessionState`].
+    pub state: SessionState,
+}
+
+/// Lifecycle states for a [`DelegatedAgentSession`].
+///
+/// The allowed transitions form a small DAG; see
+/// `ah-delegated-agent-session::SessionStateMachine` for the
+/// authoritative list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum SessionState {
+    /// Provisioning the sandbox + materializing the workspace.
+    Provisioning,
+    /// Sandbox is up; ready to process inbound.
+    Active,
+    /// Paused waiting for an external signal (draft approval,
+    /// human-attention, AMPA in-flight).  Idle TTL is paused.
+    Awaiting(AwaitingReason),
+    /// TTL elapsed; sandbox torn down.
+    Expired,
+    /// Operator-terminated; sandbox torn down.
+    Terminated,
+    /// Provisioning or runtime error; sandbox torn down if it ever
+    /// came up.
+    Failed,
+}
+
+/// Why a session is in the [`SessionState::Awaiting`] state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum AwaitingReason {
+    /// Waiting on a draft approval (Phase F.9).
+    DraftApproval {
+        /// Notification id correlated with the draft.
+        notification_id: NotificationId,
+    },
+    /// Waiting on a human-attention request (Notification Routing
+    /// `ampa_request_human_attention`).
+    HumanAttention {
+        /// Notification id correlated with the request.
+        notification_id: NotificationId,
+    },
+    /// Waiting on an in-flight AMPA call.
+    AmpaInFlight,
+}
+
+/// One row in `delegated_agent_audit_log`.  Populated incrementally as
+/// the delegated-agent runtime ships more behavior (F.6 onward); the
+/// F.4 milestone surfaces the read path so the manager-agent operator
+/// surface can page through entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    /// Append-only auto-increment id.  Stable enough to serve as the
+    /// secondary sort key inside the cursor encoding.
+    pub id: i64,
+    /// Owning agent.
+    pub delegated_agent_id: DelegatedAgentId,
+    /// Owning session, when the entry was captured inside a session's
+    /// hot path.  Some entries (e.g. `engagement_reject` for inbound
+    /// rejected before a session was created) carry `None`.
+    pub session_id: Option<DelegatedAgentSessionId>,
+    /// When the entry was captured.
+    pub ts: DateTime<Utc>,
+    /// Categorical tag — matches one of the values listed in the
+    /// `kind` column comment in the F.1 migration (e.g. `inbound`,
+    /// `tool_call`, `outbound`, `draft`, `approval`,
+    /// `policy_violation`, `sandbox_event`, `filtered_inbound`,
+    /// `engagement_reject`, `quota_exceeded`).
+    pub kind: String,
+    /// JSON payload.  Shape depends on `kind`; the F.4 read path
+    /// returns it verbatim and lets the caller interpret.
+    pub payload: serde_json::Value,
+    /// Optional JSON list of redactions applied to `payload` before
+    /// persistence.  `None` when no redaction layer ran.
+    pub redactions_applied: Option<serde_json::Value>,
+}
+
+impl SessionState {
+    /// Stable on-disk tag.  The DB stores the simple variants as
+    /// plain strings and the `Awaiting` variants as `"awaiting:..."`
+    /// with the reason kind appended.  The full reason payload
+    /// (notification_id) is stored alongside in JSON when needed by
+    /// the session row's auxiliary column; this helper covers the
+    /// tag-only encoding used by the indexed `state` column.
+    pub fn as_db_tag(&self) -> &'static str {
+        match self {
+            SessionState::Provisioning => "provisioning",
+            SessionState::Active => "active",
+            SessionState::Awaiting(AwaitingReason::DraftApproval { .. }) => {
+                "awaiting:draft_approval"
+            }
+            SessionState::Awaiting(AwaitingReason::HumanAttention { .. }) => {
+                "awaiting:human_attention"
+            }
+            SessionState::Awaiting(AwaitingReason::AmpaInFlight) => "awaiting:ampa_in_flight",
+            SessionState::Expired => "expired",
+            SessionState::Terminated => "terminated",
+            SessionState::Failed => "failed",
+        }
+    }
+
+    /// True when the session is in any `Awaiting(_)` variant.
+    pub fn is_awaiting(&self) -> bool {
+        matches!(self, SessionState::Awaiting(_))
+    }
+
+    /// True for `Expired`, `Terminated`, `Failed`.  Once a session
+    /// reaches a terminal state it never leaves it.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            SessionState::Expired | SessionState::Terminated | SessionState::Failed
+        )
+    }
+}
+
+// ---------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------
 

@@ -344,6 +344,7 @@ async fn spawn_m2_server() -> anyhow::Result<M2Server> {
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),
         ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
+        delegated_agent_session_runtime: None,
     };
 
     let server = Server::with_state(config, state).await?;

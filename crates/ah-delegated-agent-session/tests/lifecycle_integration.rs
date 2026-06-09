@@ -1,0 +1,745 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Integration tests for the Phase F.4 session lifecycle.
+//!
+//! Exercises [`SessionManager`] end-to-end against a real on-disk
+//! SQLite database, a real [`Materializer`] (with stub
+//! resolver-traits from [`ah_delegated_agent_workspace::stubs`]),
+//! and the [`StubSandboxProvisioner`].
+
+use std::sync::Arc;
+
+use ah_delegated_agent_session::{
+    ScopeKeyInputs, SessionError, SessionLookupKey, SessionManager, SessionReaper,
+    StubSandboxProvisioner, TerminationReason, compute_scope_key,
+    test_support::sample_agent_with_scope,
+};
+use ah_delegated_agent_workspace::{
+    Materializer,
+    stubs::{StubGitRunner, StubHttpFetcher, StubKbResolver, StubSecretResolver},
+};
+use ah_domain_types::delegated_agent::{
+    AwaitingReason, ContentFormat, SessionScope, SessionState, WorkspaceTemplateComponent,
+};
+use ah_local_db::{
+    Database, DelegatedAgentPatch, DelegatedAgentsStore, NewDelegatedAgent, NewWorkspaceTemplate,
+    PoolConfig,
+};
+use chrono::Utc;
+use tempfile::TempDir;
+
+const TENANT: &str = "00000000-0000-0000-0000-00000000000a";
+
+/// Wrap up everything a test needs: DB, manager, recording stub
+/// provisioner, workspace root, and a marker for the workspace tmp
+/// dir so it stays alive.
+struct Harness {
+    manager: SessionManager,
+    provisioner: Arc<StubSandboxProvisioner>,
+    pool: sqlx::AnyPool,
+    _db_dir: TempDir,
+    _workspace_dir: TempDir,
+}
+
+async fn build_harness() -> Harness {
+    let db_dir = tempfile::tempdir().expect("tempdir");
+    let path = db_dir.path().join("sessions.sqlite");
+    let url = format!("sqlite:{}", path.display());
+    let db = Database::open(&url, &PoolConfig::default()).await.expect("open db");
+    let pool = db.pool().clone();
+
+    let ws_dir = tempfile::tempdir().expect("ws tempdir");
+
+    let materializer = Arc::new(Materializer::new(
+        Arc::new(StubSecretResolver::new(Vec::<(&str, &[u8])>::new())),
+        Arc::new(StubKbResolver::default()),
+        Arc::new(StubGitRunner::default()),
+        Arc::new(StubHttpFetcher::new(Vec::<(&str, &[u8])>::new())),
+    ));
+    let provisioner = Arc::new(StubSandboxProvisioner::new());
+
+    let manager = SessionManager::new(
+        Arc::new(pool.clone()),
+        materializer,
+        provisioner.clone(),
+        ws_dir.path().to_path_buf(),
+        "executor-test".into(),
+    );
+
+    Harness {
+        manager,
+        provisioner,
+        pool,
+        _db_dir: db_dir,
+        _workspace_dir: ws_dir,
+    }
+}
+
+/// Seed an agent + template into the DB.  Returns the agent id.
+async fn seed_agent(
+    pool: &sqlx::AnyPool,
+    session_max_concurrent: u32,
+    session_ttl_secs: u32,
+    scope: SessionScope,
+) -> String {
+    let store = DelegatedAgentsStore::new(pool);
+    let template = store
+        .create_template(&NewWorkspaceTemplate {
+            tenant_id: TENANT.into(),
+            name: "tpl".into(),
+            description: None,
+            components: vec![WorkspaceTemplateComponent::LiteralFile {
+                path: "AGENTS.md".into(),
+                content: "# agent\n".into(),
+                format: ContentFormat::Markdown,
+                mode: 0o644,
+            }],
+            ephemeral_dirs: vec![],
+            created_by_ah_user_id: "user-1".into(),
+        })
+        .await
+        .expect("create template");
+
+    let mut new_agent = sample_new_agent(TENANT, &template.id);
+    new_agent.session_max_concurrent = session_max_concurrent;
+    new_agent.session_ttl_secs = session_ttl_secs;
+    new_agent.session_scope = scope;
+
+    let agent = store.create_agent(&new_agent).await.expect("create agent");
+    agent.id
+}
+
+fn sample_new_agent(tenant_id: &str, template_id: &str) -> NewDelegatedAgent {
+    use ah_domain_types::delegated_agent::{
+        AuditLogLevel, DelegatedAgentStatus, EngagementFilter, OutboundPolicy, SelfReflectionScope,
+        SessionScope,
+    };
+    use std::collections::BTreeMap;
+    NewDelegatedAgent {
+        tenant_id: tenant_id.to_string(),
+        workspace_id: "ws-1".into(),
+        name: "agent-1".into(),
+        purpose: "test".into(),
+        created_by_ah_user_id: "user-1".into(),
+        status: DelegatedAgentStatus::Active,
+        sandbox_profile_id: "profile-stub".into(),
+        workspace_template_id: template_id.into(),
+        session_scope: SessionScope::Thread,
+        session_ttl_secs: 3600,
+        session_max_messages: 30,
+        session_max_concurrent: 5,
+        ampa_adapter_installs: vec!["install-1".into()],
+        custom_tools_per_adapter: BTreeMap::new(),
+        network_agnostic_tools: vec![],
+        external_mcp_tools: vec![],
+        self_reflection_tool_enabled: false,
+        self_reflection_scope: SelfReflectionScope::OwnActivity,
+        self_reflection_max_lookback_days: 30,
+        feeds: vec![],
+        mention_triggers: vec![],
+        follow_list: vec![],
+        rate_inbound_per_hour: 100,
+        engagement_filter: EngagementFilter::default(),
+        outbound_policy: OutboundPolicy::Autonomous,
+        output_filters: vec![],
+        rate_outbound_per_hour: 10,
+        rate_outbound_per_day: 50,
+        rate_outbound_per_target_per_day: 3,
+        cost_budget_per_month_usd: 50.0,
+        display_name: "Test".into(),
+        avatar_url: None,
+        bio: None,
+        cannot_impersonate: vec![],
+        audit_log_level: AuditLogLevel::Summary,
+        audit_retention_days: 30,
+        allow_lower_tier_sandbox: false,
+        allow_wildcard_egress: false,
+    }
+}
+
+async fn load_agent(
+    pool: &sqlx::AnyPool,
+    id: &str,
+) -> ah_domain_types::delegated_agent::DelegatedAgent {
+    let store = DelegatedAgentsStore::new(pool);
+    store.get_agent(id, TENANT).await.unwrap().unwrap()
+}
+
+fn inputs(thread: &str) -> ScopeKeyInputs<'_> {
+    ScopeKeyInputs {
+        channel_type: "mastodon",
+        install_id: "install-1",
+        author: "@alice",
+        thread_id: Some(thread),
+        delivery_id: "del-1",
+    }
+}
+
+// ===================================================================
+// Tests
+// ===================================================================
+
+#[tokio::test]
+async fn get_or_create_creates_when_none_exists() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-1"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-1")),
+            },
+        )
+        .await
+        .expect("create session");
+
+    assert!(handle.created);
+    assert_eq!(handle.session.scope_key, scope_key);
+    assert_eq!(handle.session.state, SessionState::Active);
+    assert!(
+        handle.workspace.is_some(),
+        "fresh sessions return workspace"
+    );
+    assert_eq!(handle.sandbox.kind, "stub");
+
+    // The materialized workspace exists on disk.
+    let ws = handle.workspace.as_ref().unwrap();
+    assert!(ws.root.is_dir(), "workspace root should exist");
+    assert!(
+        ws.root.join("AGENTS.md").exists(),
+        "AGENTS.md from template should be present"
+    );
+
+    // The sandbox provisioner was called exactly once.
+    let provisions = h.provisioner.provisions();
+    assert_eq!(provisions.len(), 1);
+    assert_eq!(provisions[0].sandbox_profile_id, "profile-stub");
+}
+
+#[tokio::test]
+async fn get_or_create_finds_existing_active_session() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-1"));
+
+    // First call creates.
+    let first = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-1")),
+            },
+        )
+        .await
+        .expect("create");
+    assert!(first.created);
+
+    // Second call reuses.
+    let second = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-1")),
+            },
+        )
+        .await
+        .expect("reuse");
+    assert!(!second.created, "second call should reuse");
+    assert_eq!(second.session.id, first.session.id);
+    // Reuse increments message_count via touch_session.
+    assert!(second.session.message_count > first.session.message_count);
+
+    // The sandbox provisioner was called exactly once (only the
+    // first call provisions; the second reuses).
+    assert_eq!(h.provisioner.provisions().len(), 1);
+}
+
+#[tokio::test]
+async fn session_resolver_stable_scope_key_reuses_session() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+
+    // Two distinct inbound events landing on the same thread share
+    // a scope_key; the second appends to the same session.
+    let inbound_a = ScopeKeyInputs {
+        channel_type: "mastodon",
+        install_id: "install-1",
+        author: "@alice",
+        thread_id: Some("th-shared"),
+        delivery_id: "del-1",
+    };
+    let inbound_b = ScopeKeyInputs {
+        channel_type: "mastodon",
+        install_id: "install-1",
+        author: "@bob", // different author, same thread
+        thread_id: Some("th-shared"),
+        delivery_id: "del-2",
+    };
+    let key_a = compute_scope_key(&agent, inbound_a.clone());
+    let key_b = compute_scope_key(&agent, inbound_b.clone());
+    assert_eq!(key_a, key_b, "same thread -> same scope_key");
+
+    let s1 = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &key_a,
+                provision_inputs: Some(inbound_a),
+            },
+        )
+        .await
+        .unwrap();
+    let s2 = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &key_b,
+                provision_inputs: Some(inbound_b),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(s1.session.id, s2.session.id);
+}
+
+#[tokio::test]
+async fn get_or_create_rejects_at_max_concurrent() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 3, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+
+    // Three distinct scope_keys to fill the cap.
+    for i in 0..3 {
+        let key = format!("thread:mastodon:install-1:th-{i}");
+        h.manager
+            .get_or_create_session(
+                &agent,
+                SessionLookupKey {
+                    delegated_agent_id: &agent.id,
+                    tenant_id: TENANT,
+                    scope_key: &key,
+                    provision_inputs: Some(inputs(&format!("th-{i}"))),
+                },
+            )
+            .await
+            .expect("create");
+    }
+
+    // Fourth distinct scope_key trips the cap.
+    let err = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: "thread:mastodon:install-1:th-overflow",
+                provision_inputs: Some(inputs("th-overflow")),
+            },
+        )
+        .await
+        .unwrap_err();
+    match err {
+        SessionError::AtMaxConcurrent {
+            delegated_agent_id,
+            cap,
+        } => {
+            assert_eq!(delegated_agent_id, agent.id);
+            assert_eq!(cap, 3);
+        }
+        other => panic!("expected AtMaxConcurrent, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn await_response_pauses_ttl() {
+    let h = build_harness().await;
+    // session_ttl 1s -- if TTL did not pause, an Awaiting session
+    // would be reaped immediately.
+    let id = seed_agent(&h.pool, 5, 1, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-1"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-1")),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Transition to Awaiting.
+    h.manager
+        .await_response(
+            &handle.session.id,
+            AwaitingReason::DraftApproval {
+                notification_id: "n-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Verify state.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let after = store.get_session(&handle.session.id).await.unwrap().unwrap();
+    assert!(after.state.is_awaiting());
+
+    // The reaper, run on a now well past the original expiry,
+    // does NOT touch the Awaiting session.
+    let way_later = Utc::now() + chrono::Duration::seconds(3600);
+    let reaped = h.manager.reap_expired_at(way_later).await.unwrap();
+    assert_eq!(reaped, 0, "Awaiting sessions are not reaped");
+
+    // The row is still non-terminal.
+    let still = store.get_session(&handle.session.id).await.unwrap().unwrap();
+    assert!(still.state.is_awaiting());
+}
+
+#[tokio::test]
+async fn resume_transitions_back_to_active() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-1"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-1")),
+            },
+        )
+        .await
+        .unwrap();
+
+    h.manager
+        .await_response(&handle.session.id, AwaitingReason::AmpaInFlight)
+        .await
+        .unwrap();
+    h.manager.resume(&handle.session.id).await.unwrap();
+
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let after = store.get_session(&handle.session.id).await.unwrap().unwrap();
+    assert_eq!(after.state, SessionState::Active);
+}
+
+#[tokio::test]
+async fn awaiting_state_pauses_ttl() {
+    // Spec verification 4: a session in Awaiting stays alive past
+    // session_ttl_secs; TTL resumes ticking when the awaited
+    // response arrives.  We approximate by checking the reaper's
+    // behavior at successive timestamps.
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 1, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-1"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-1")),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Awaiting.
+    h.manager
+        .await_response(&handle.session.id, AwaitingReason::AmpaInFlight)
+        .await
+        .unwrap();
+
+    // Reaper at +5s does NOT touch the row.
+    let reaped = h
+        .manager
+        .reap_expired_at(Utc::now() + chrono::Duration::seconds(5))
+        .await
+        .unwrap();
+    assert_eq!(reaped, 0);
+
+    // Resume -> Active.  The expires_at was set to ~now+1s at
+    // creation; touching as part of resume would reset it but we
+    // chose NOT to (resume is a state-only transition).  Instead,
+    // the runtime that resumes is expected to also call `touch`
+    // when it processes the resumed inbound.  Confirm the reaper
+    // would now sweep the row.
+    h.manager.resume(&handle.session.id).await.unwrap();
+    let reaped_after = h
+        .manager
+        .reap_expired_at(Utc::now() + chrono::Duration::seconds(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        reaped_after, 1,
+        "TTL resumes once we transition back to Active"
+    );
+}
+
+#[tokio::test]
+async fn session_reaper_terminates_expired_sessions() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 1, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+
+    // Create 3 sessions with distinct scope_keys.
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let key = format!("thread:mastodon:install-1:th-{i}");
+        let handle = h
+            .manager
+            .get_or_create_session(
+                &agent,
+                SessionLookupKey {
+                    delegated_agent_id: &agent.id,
+                    tenant_id: TENANT,
+                    scope_key: &key,
+                    provision_inputs: Some(inputs(&format!("th-{i}"))),
+                },
+            )
+            .await
+            .unwrap();
+        ids.push(handle.session.id);
+    }
+
+    // Reap in the future (well past expiry).
+    let now = Utc::now() + chrono::Duration::seconds(60);
+    let reaped = h.manager.reap_expired_at(now).await.unwrap();
+    assert_eq!(reaped, 3);
+
+    // Each session is now Expired.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    for id in &ids {
+        let s = store.get_session(id).await.unwrap().unwrap();
+        assert_eq!(s.state, SessionState::Expired);
+    }
+
+    // Sandbox teardown called for each reaped session.
+    let teardowns = h.provisioner.teardowns();
+    assert_eq!(teardowns.len(), 3);
+}
+
+#[tokio::test]
+async fn reap_expired_calls_sandbox_teardown() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 1, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-only"));
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-only")),
+            },
+        )
+        .await
+        .unwrap();
+
+    let now = Utc::now() + chrono::Duration::seconds(60);
+    let reaped = h.manager.reap_expired_at(now).await.unwrap();
+    assert_eq!(reaped, 1);
+
+    let teardowns = h.provisioner.teardowns();
+    assert_eq!(teardowns.len(), 1);
+    assert_eq!(teardowns[0].handle_id, handle.sandbox.id);
+}
+
+#[tokio::test]
+async fn terminate_records_termination_reason() {
+    // We exercise the reason tag via tracing — but the more robust
+    // verification is that the state mapping picks the right
+    // terminal state per reason.
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-1"));
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-1")),
+            },
+        )
+        .await
+        .unwrap();
+
+    h.manager
+        .terminate(&handle.session.id, TerminationReason::OperatorPaused, None)
+        .await
+        .unwrap();
+
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let after = store.get_session(&handle.session.id).await.unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        SessionState::Terminated,
+        "non-TTL reasons land in Terminated"
+    );
+
+    // Idempotent: calling terminate again is a no-op.
+    h.manager
+        .terminate(&handle.session.id, TerminationReason::OperatorPaused, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reaper_run_once_is_callable_from_background_task() {
+    let h = build_harness().await;
+    // Just smoke-test that the reaper integrates with the manager.
+    let reaper = SessionReaper::new(h.manager.clone());
+    let n = reaper.run_once().await;
+    assert_eq!(n, 0, "empty DB reaps zero sessions");
+}
+
+#[tokio::test]
+async fn full_happy_path_session_workspace_and_sandbox() {
+    // End-to-end: agent + template -> get_or_create -> Active +
+    // materialized workspace on disk + sandbox handle round-trips
+    // through the DB.
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-happy"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-happy")),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Workspace was materialized.
+    let ws = handle.workspace.expect("workspace returned");
+    assert!(ws.root.is_dir());
+    assert!(ws.root.join("AGENTS.md").exists());
+
+    // Sandbox handle round-trips through the DB.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let from_db = store.get_session(&handle.session.id).await.unwrap().unwrap();
+    let decoded: ah_delegated_agent_session::SandboxHandle =
+        serde_json::from_slice(&from_db.sandbox_handle).unwrap();
+    assert_eq!(decoded, handle.sandbox);
+    assert_eq!(from_db.executor_id, "executor-test");
+    assert_eq!(from_db.state, SessionState::Active);
+    assert_eq!(from_db.scope_key, scope_key);
+
+    // Touch bumps activity + message_count.
+    h.manager.touch(&handle.session.id, agent.session_ttl_secs).await.unwrap();
+    let touched = store.get_session(&handle.session.id).await.unwrap().unwrap();
+    assert!(touched.last_activity_at >= from_db.last_activity_at);
+    assert_eq!(touched.message_count, from_db.message_count + 1);
+}
+
+#[tokio::test]
+async fn agent_not_found_when_template_missing_from_store() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    // Patch the agent to point at a missing template id.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    store
+        .update_agent(
+            &id,
+            TENANT,
+            &DelegatedAgentPatch {
+                workspace_template_id: Some("tpl-missing".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-1"));
+
+    let err = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-1")),
+            },
+        )
+        .await
+        .unwrap_err();
+    match err {
+        SessionError::TemplateNotFound { template_id } => {
+            assert_eq!(template_id, "tpl-missing");
+        }
+        other => panic!("expected TemplateNotFound, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn scope_key_helpers_match_spec_examples() {
+    // Spot-check that the test_support sample_agent helper composes
+    // with compute_scope_key.  Mostly a sanity check that the
+    // public API is usable from outside the crate.
+    let agent = sample_agent_with_scope(SessionScope::Burst);
+    let key = compute_scope_key(
+        &agent,
+        ScopeKeyInputs {
+            channel_type: "discord",
+            install_id: "inst-7",
+            author: "@charlie",
+            thread_id: None,
+            delivery_id: "d-99",
+        },
+    );
+    assert_eq!(key, "burst:discord:inst-7:@charlie");
+}

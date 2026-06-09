@@ -946,6 +946,30 @@ impl Server {
                 "/delegated-agents",
                 get(handlers::delegated_agents::list_delegated_agents),
             )
+            // Phase F.4 sessions + audit log sub-resources.  These
+            // must be registered BEFORE the `/delegated-agents/:id`
+            // CRUD verbs so axum's matcher picks the longer literal
+            // suffix when the URL has `/sessions` or `/audit-log`.
+            .route(
+                "/delegated-agents/:agent_id/sessions",
+                get(handlers::delegated_agent_sessions::list_sessions),
+            )
+            .route(
+                "/delegated-agents/:agent_id/sessions/:session_id",
+                get(handlers::delegated_agent_sessions::get_session),
+            )
+            .route(
+                "/delegated-agents/:agent_id/sessions/:session_id/terminate",
+                post(handlers::delegated_agent_sessions::terminate_session),
+            )
+            .route(
+                "/delegated-agents/:agent_id/sessions/:session_id/audit-log",
+                get(handlers::delegated_agent_sessions::list_session_audit_log),
+            )
+            .route(
+                "/delegated-agents/:agent_id/audit-log",
+                get(handlers::delegated_agent_sessions::list_agent_audit_log),
+            )
             .route(
                 "/delegated-agents/:id",
                 get(handlers::delegated_agents::get_delegated_agent),

@@ -230,6 +230,7 @@ impl PassthroughRecorderTestHarness {
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),
             ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
+            delegated_agent_session_runtime: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

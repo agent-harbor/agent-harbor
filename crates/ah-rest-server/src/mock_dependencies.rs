@@ -407,6 +407,10 @@ impl MockServerDependencies {
             // register fake manifests via
             // `state.ampa_manifest_store.register(...)`.
             ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
+            // Phase F.4: session runtime is `None` in mock dependencies.
+            // Tests that need to drive the terminate path wire a
+            // `SessionManager` via `AppState` mutation post-boot.
+            delegated_agent_session_runtime: None,
         };
 
         Ok(Self {
@@ -1744,6 +1748,8 @@ impl RealAgentDependencies {
             ),
             // AMPA v1.1 E.2 — empty manifest store for ACP-flavor mock deps.
             ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
+            // Phase F.4: session runtime is `None` in ACP-flavor mock deps.
+            delegated_agent_session_runtime: None,
         };
 
         Ok(Self {

@@ -1,0 +1,55 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-delegated-agent-session"
+description = "Delegated-agent session lifecycle orchestration. Phase F.4 of the Delegated Agent Layer: session creation, scope-key derivation, state-machine transitions, sandbox provisioning, workspace materialization integration, TTL enforcement, and reaper."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+# Re-export `test_support` fixtures so the lifecycle integration
+# test can reuse them without copy-pasting.
+test-support = []
+
+[dependencies]
+# Workspace materialization (F.3).
+ah-delegated-agent-workspace = { workspace = true }
+# Domain types: DelegatedAgent, SessionState, AwaitingReason, etc.
+ah-domain-types = { workspace = true }
+# Persistence: DelegatedAgentsStore + session-row helpers.
+ah-local-db = { workspace = true }
+
+# Trait objects for SandboxProvisioner.
+async-trait = { workspace = true }
+# Timestamps + expiry math.
+chrono = { workspace = true }
+# serde for sandbox-handle round-tripping in tests / stub provisioner.
+serde = { workspace = true }
+serde_json = { workspace = true }
+# AnyPool lives in sqlx; the manager holds an Arc<AnyPool>.  We only
+# need the `any` runtime + tokio so the dep is intentionally narrow.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "any",
+] }
+# Error helpers.
+thiserror = { workspace = true }
+# tokio runtime for spawning the reaper task.
+tokio = { workspace = true }
+# Tracing for the reaper.
+tracing = { workspace = true }
+# Sandbox handle ids.
+uuid = { workspace = true }
+
+[dev-dependencies]
+ah-delegated-agent-session = { path = ".", features = ["test-support"] }
+chrono = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+# Lifecycle integration test opens an on-disk sqlite database via
+# ah-local-db; that dependency is already in `[dependencies]`.

@@ -621,6 +621,13 @@ impl DefaultServerDependencies {
             // default ("no required executor features"), which is
             // the answer the placement-info endpoint returns.
             ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
+            // Delegated Agent Layer (Phase F.4): `None` at boot.  The
+            // production wiring (real SandboxProvisioner backed by the
+            // AH sandbox catalog) ships in a follow-up milestone; the
+            // F.4 sessions REST endpoints surface 503 until then.
+            // Tests populate this field via `AppState` mutation after
+            // calling `into_state` and BEFORE `Server::with_state`.
+            delegated_agent_session_runtime: None,
         };
 
         // Best-effort: pick up adapter manifests from

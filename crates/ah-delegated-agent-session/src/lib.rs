@@ -1,0 +1,66 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Delegated-Agent session lifecycle orchestration (Phase F.4).
+//!
+//! Owns the per-session state machine that turns an AMPA inbound into
+//! an LLM-ready sandbox + workspace + session row.  Composes:
+//!
+//! - `ah-local-db::delegated_agents` (F.1) for persistence,
+//! - `ah-delegated-agent-workspace::Materializer` (F.3) for the
+//!   per-session workspace tree, and
+//! - the [`SandboxProvisioner`] trait (this crate) for sandbox
+//!   creation / teardown.
+//!
+//! See `specs/Public/Delegated-Agent-Layer.md` §"Session lifecycle"
+//! for the 10-step diagram this crate implements + §"Session lifetime
+//! data model" for the state graph.
+//!
+//! # Public API surface
+//!
+//! - [`SessionManager`] - main entrypoint; owns the
+//!   pool, materializer, and provisioner.
+//! - [`compute_scope_key`] - derive the stable
+//!   scope key for an inbound per the agent's `session_scope`.
+//! - [`SessionStateMachine`] - the allowed-transition table; useful
+//!   for callers that want to validate a transition before
+//!   asking the manager to perform it.
+//! - [`SandboxProvisioner`] - the trait callers implement to
+//!   integrate with their sandbox subsystem.
+//! - [`StubSandboxProvisioner`] - a test-only impl that records
+//!   calls without actually launching sandboxes.  Suitable for the
+//!   F.4 state-machine tests and the lifecycle integration test;
+//!   production code uses a real provisioner.
+//! - [`SessionReaper`] - the background TTL reaper.
+//!
+//! # NOT for production (yet)
+//!
+//! The [`StubSandboxProvisioner`] is wired into integration tests
+//! only.  A real production provisioner that mounts containers /
+//! micro-VMs / restricted-local processes per
+//! `sandbox_profile_id` ships in a follow-up milestone.  Until then,
+//! consumers that need a production-grade session lifecycle must
+//! supply their own [`SandboxProvisioner`] implementation.
+
+#![deny(missing_docs)]
+
+pub mod error;
+pub mod manager;
+pub mod reaper;
+pub mod sandbox;
+pub mod scope_key;
+pub mod state_machine;
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
+
+pub use error::{SessionError, TerminationReason};
+pub use manager::{SessionHandle, SessionLookupKey, SessionManager};
+pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper};
+pub use sandbox::{
+    ProvisionCall, SandboxError, SandboxHandle, SandboxProvisioner, StubSandboxProvisioner,
+    TeardownCall,
+};
+pub use scope_key::{ScopeKeyInputs, compute_scope_key};
+pub use state_machine::SessionStateMachine;

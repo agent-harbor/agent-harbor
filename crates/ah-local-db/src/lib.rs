@@ -56,10 +56,11 @@ pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig, SslMode,
 };
 
-/// Delegated Agent persistence (Phase F.1).
+/// Delegated Agent persistence (Phase F.1 + F.4).
 pub use delegated_agents::{
-    DelegatedAgentPatch, DelegatedAgentsStore, ListAgentsFilter, NewDelegatedAgent,
-    NewWorkspaceTemplate, WorkspaceTemplatePatch,
+    AUDIT_LOG_DEFAULT_LIMIT, AUDIT_LOG_MAX_LIMIT, AuditLogFilter, AuditLogPage,
+    DelegatedAgentPatch, DelegatedAgentsStore, ListAgentsFilter, NewAuditLogEntry,
+    NewDelegatedAgent, NewDelegatedAgentSession, NewWorkspaceTemplate, WorkspaceTemplatePatch,
 };
 
 /// Executor capability advertisement persistence (M8.d).

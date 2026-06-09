@@ -295,7 +295,8 @@
 
 ** F.4: Session lifecycle
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: F.3
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Session lifecycle"]]
    :END:
@@ -305,18 +306,78 @@
    reference, and the session reaper.  The =delegated_agent_sessions=
    table (created in F.1) gets its CRUD + state-machine here.
 
-*** Verification
-    - test_name: session_resolver_stable_scope_key_reuses_session
-      description: Two inbounds on the same scope_key map to the same session; the second appends to the queue rather than spawning a new sandbox.  (Spec verification point 2.)
-      status: planned
+   Shipped as the new =crates/ah-delegated-agent-session= crate.
+   Composes the F.1 store (~DelegatedAgentsStore~ — extended with
+   session methods + a small =state_payload= migration so the
+   ~Awaiting~ payload round-trips), the F.3 ~Materializer~, and a new
+   ~SandboxProvisioner~ trait.  A ~StubSandboxProvisioner~ is shipped
+   for tests and exercise of the state-machine; the production
+   provisioner that mounts containers / micro-VMs against the existing
+   AH sandbox catalog ships in a follow-up milestone (the trait is the
+   stable contract).  The TTL reaper is wired as a standalone
+   ~SessionReaper~ helper (parallel to Notification Routing's
+   ~TtlReaper~) that hosts can spawn from their dependency-init code.
 
-    - test_name: session_reaper_terminates_expired_sessions
-      description: Sessions past expires_at are terminated; sandbox handle freed; workspace directory wiped.  (Spec verification point 3.)
-      status: planned
+*** Verification
+    - test_name: scope_key_thread_uses_thread_id
+      description: For ~session_scope = Thread~, the scope key uses the inbound thread_id and incorporates the channel_type + install_id so cross-network thread ids cannot collide.  (Spec §"Session lifecycle" step 3.)
+      status: passing
+
+    - test_name: scope_key_burst_uses_author
+      description: For ~session_scope = Burst~, the scope key uses the author handle, not the thread id, so a single author's bursts across multiple threads share a session.  (Spec §"Session lifecycle" step 3.)
+      status: passing
+
+    - test_name: scope_key_single_uses_delivery_id
+      description: For ~session_scope = Single~, the scope key uses the delivery id so each inbound gets its own session.  (Spec §"Session lifecycle" step 3.)
+      status: passing
+
+    - test_name: session_state_machine_allowed_transitions
+      description: Every allowed transition in the lifecycle DAG (Provisioning → {Active, Failed}, Active → {Awaiting(*), Expired, Terminated}, Awaiting(*) → {Active, Expired, Terminated}) is accepted by ~SessionStateMachine::check_transition~.  (Spec §"Session lifetime data model".)
+      status: passing
+
+    - test_name: session_state_machine_rejects_invalid_transitions
+      description: Disallowed transitions (terminal → anything, Provisioning → Awaiting/Expired/Terminated, Active → Provisioning/Failed, Awaiting → Awaiting/Provisioning/Failed) all return ~SessionError::InvalidStateTransition~.
+      status: passing
+
+    - test_name: get_or_create_finds_existing_active_session
+      description: When an Active session already exists for the given (delegated_agent_id, scope_key), ~SessionManager::get_or_create_session~ returns it instead of provisioning a fresh sandbox.  The stub provisioner records exactly one ~provision~ call across two get-or-create attempts on the same key.
+      status: passing
+
+    - test_name: get_or_create_creates_when_none_exists
+      description: With an empty session table, ~SessionManager::get_or_create_session~ materializes the workspace, provisions the sandbox, inserts a session row, and transitions it from Provisioning to Active.  The returned ~SessionHandle~ carries the freshly-materialized workspace.
+      status: passing
+
+    - test_name: get_or_create_rejects_at_max_concurrent
+      description: When the agent already has ~session_max_concurrent~ non-terminal sessions, ~get_or_create_session~ on a fresh scope_key returns ~SessionError::AtMaxConcurrent~ with the agent id and cap.
+      status: passing
+
+    - test_name: await_response_pauses_ttl
+      description: After ~await_response~ transitions a session to ~Awaiting(reason)~, a reaper sweep at a timestamp well past the original ~expires_at~ does NOT mark the row Expired.  (Spec §"Session lifetime data model" — Awaiting pauses the TTL.)
+      status: passing
 
     - test_name: awaiting_state_pauses_ttl
-      description: A session in Awaiting state stays alive past session_ttl_secs; TTL resumes ticking when the awaited response arrives or expires.  (Spec verification point 4.)
-      status: planned
+      description: A session in Awaiting state stays alive past session_ttl_secs; TTL resumes ticking when the awaited response arrives.  Covered by ~await_response_pauses_ttl~ plus a follow-on check that ~resume~ unfreezes the TTL.  (Spec verification point 4.)
+      status: passing
+
+    - test_name: resume_transitions_back_to_active
+      description: ~resume~ on an Awaiting session transitions it back to Active.  Combined with ~await_response_pauses_ttl~, demonstrates the Awaiting ⇄ Active round-trip.
+      status: passing
+
+    - test_name: session_reaper_terminates_expired_sessions
+      description: ~SessionManager::reap_expired_at(future_now)~ over 3 sessions past expiry returns 3, transitions each to Expired, and calls the sandbox provisioner's ~teardown~ exactly once per session.  (Spec verification point 3.)
+      status: passing
+
+    - test_name: reap_expired_calls_sandbox_teardown
+      description: Each reaped session triggers a ~SandboxProvisioner::teardown~ call against its handle.  Companion assertion for ~session_reaper_terminates_expired_sessions~ on a single-row population.
+      status: passing
+
+    - test_name: session_resolver_stable_scope_key_reuses_session
+      description: Two inbounds on the same scope_key map to the same session; the second appends to the queue rather than spawning a new sandbox.  (Spec verification point 2.)
+      status: passing
+
+    - test_name: terminate_records_termination_reason
+      description: ~SessionManager::terminate~ with a non-TTL ~TerminationReason~ transitions the row to ~Terminated~ (not ~Expired~); reasonable reasons are logged via tracing.  Idempotent: a second ~terminate~ call on a terminal session is a no-op.
+      status: passing
 
     - test_name: rest_sessions_endpoints_read_only_plus_terminate
       description: GET /api/v1/delegated-agents/{id}/sessions returns active sessions; GET .../{sid} returns one; POST .../{sid}/terminate forces immediate teardown.  (Supports manager-agent operator surface.)

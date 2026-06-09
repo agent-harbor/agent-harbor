@@ -1347,6 +1347,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-delegated-agent-session"
+version = "0.2.0"
+dependencies = [
+ "ah-delegated-agent-session",
+ "ah-delegated-agent-workspace",
+ "ah-domain-types",
+ "ah-local-db",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ah-delegated-agent-workspace"
 version = "0.2.0"
 dependencies = [
@@ -1715,6 +1735,7 @@ dependencies = [
  "ah-connectivity",
  "ah-domain-types",
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "dashmap 6.1.0",
  "semver 1.0.27",
@@ -2136,6 +2157,8 @@ dependencies = [
  "ah-command-trace-proto",
  "ah-config-types",
  "ah-core",
+ "ah-delegated-agent-session",
+ "ah-delegated-agent-workspace",
  "ah-domain-types",
  "ah-followerd",
  "ah-fs-snapshots",
@@ -2193,6 +2216,7 @@ dependencies = [
  "serde_yaml",
  "serial_test",
  "slog",
+ "sqlx",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

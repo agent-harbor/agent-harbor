@@ -2119,6 +2119,17 @@ pub struct AppState {
     /// `GET /api/v1/chat-installs/{install_id}/placement-info`
     /// endpoint via [`ah_ampa_placement::InstallPlacementService`].
     pub ampa_manifest_store: ah_ampa_placement::ManifestStore,
+
+    /// Delegated Agent Layer (Phase F.4) — session manager that drives
+    /// the operator-surface terminate endpoint.  `None` at boot in
+    /// production until the F-track work wires a real
+    /// `SandboxProvisioner`; the F.4 sessions REST endpoints surface
+    /// `503 Service Unavailable` when the runtime is `None`.  Tests
+    /// populate this field with a manager backed by the in-tree
+    /// `StubSandboxProvisioner` so the terminate path can drive the
+    /// state machine.
+    pub delegated_agent_session_runtime:
+        Option<std::sync::Arc<ah_delegated_agent_session::SessionManager>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the
