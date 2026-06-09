@@ -254,12 +254,77 @@ checks completeness.
 
   These feed forward to CV13 (adapter protocol design).
 
-## CV5 — Hetzner Cloud — **Pending**
+## CV5 — Hetzner Cloud — **Completed (2026-06-09)**
 
-- **Goal**: `specs/Research/Cloud-VM-Hetzner.md`.
-- **Coverage**: Hetzner Cloud API; server creation; snapshot/image
-  creation; auth (API token); pricing simplicity; lack of
-  marketplace.
+- **Deliverable**: `specs/Research/Cloud-VM-Hetzner.md` (~3915 words;
+  smallest CV1–CV5 doc by design — Hetzner's API surface is the
+  smallest in the set and many sections are short because the
+  corresponding cloud features simply don't exist; absences are flagged
+  explicitly so CV13 doesn't waste capability bits).
+- **Coverage**: All 10 brief sections present — Hetzner Cloud server
+  lifecycle (`POST /v1/servers` with `name`, `server_type`, `image`,
+  `location`, `ssh_keys` as resource ids not inline, `user_data`,
+  `labels`, `public_net.enable_ipv4: false` to save €0.50/mo; shallowest
+  state graph in CV1–CV5; **stopped servers continue to accrue full
+  hourly rate** — no "pause billing" state, so `DELETE` is the right
+  session-end default; no native delete-after-N mechanism — only `in_vm`
+  or `daemon_reaper`), image build (whole-server `create_image` with
+  `type=snapshot`, `type=backup` requires +20% Backups feature; no
+  `POST /v1/images` from-blob — community `hcloud-upload-image` boots
+  rescue + `dd`s remote raw; **no marketplace at all** — snapshots are
+  project-private with no `shared=public` flag), in-VM metadata
+  (`http://169.254.169.254/hetzner/v1/metadata` with **no auth header
+  required** — unlike AWS/GCE/Azure/OCI; **no native identity-token
+  endpoint** — neither OIDC nor X.509 cert chain; labels not exposed via
+  metadata), auth (**exactly one auth shape**: project-scoped API token
+  as `Authorization: Bearer`; no federation/SSO/OIDC/role-assumption/
+  tag-conditions — by far the simplest in the campaign), cost (per-hour
+  with **published monthly cap** — a hard upper bound, a property no
+  other cloud offers; `GET /v1/pricing` returns entire ~20 KB catalog
+  with `{net, gross}` Euro strings; **no Cost-Explorer-style historical
+  API** but the adapter's figure is **authoritative**, not estimated),
+  snapshot+restore (whole-server only, volume snapshots not GA;
+  in-place `actions/rebuild` — second cloud after Azure with a clean
+  in-place restore, *one* API call vs Azure's three-step disk-swap),
+  mocking (no first-party emulator; community `hcloud-mock` partial; the
+  big lever is real-cloud CI at **~€0.001 per full create→snapshot→
+  restore→delete run** — by far the cheapest real-cloud CI lane in
+  CV1–CV5), adapter binary (**recommends official `hcloud` CLI in a
+  shell-script adapter for v0 — diverges from CV1/CV2/CV3 Rust SDK and
+  CV4 Python SDK** because the CLI is first-party, the API is small
+  enough that CLI surface covers AH without gaps, and ~100 ms cold
+  start vanishes in the ~5–10 s provision time; migrate to Rust +
+  community `hcloud-rust` once stable), gotchas (no spot tier — no
+  interruption to handle; **3600 req/h/token rate limit** — very low,
+  requires bounded poll frequency; SSH keys must be uploaded as
+  Hetzner-side resources first; primary IPv4 charges accrue
+  independently of server; `ah/session_id` not `ah:session_id` because
+  label keys cannot contain `:`), and a full op-by-op protocol mapping
+  for all 8 draft ops.
+- **Protocol feedback for CV13** (additive to CV1+CV2+CV3+CV4 — all
+  five CV1 issues, all GCP-1..GCP-5, AZ-1..AZ-5, OCI-1..OCI-5 apply
+  with Hetzner-flavored answers; **only three Hetzner-specific
+  additions**, the shortest list yet, reflecting that Hetzner is mostly
+  a strict subset of the prior clouds):
+  1. **HC-1: No in-VM cloud-signed identity.** Hetzner metadata cannot
+     mint a cloud-signed credential. The in-VM-agent handshake needs
+     `auth: {kind: "shared_secret", value: <opaque>}` injected via
+     `user_data` as a documented fallback. Adapters that cannot produce
+     a signed token (Hetzner today; likely DigitalOcean, OVH) set
+     `auth.kind = "shared_secret"` in `provision` so the daemon does not
+     attempt cert/JWT validation. Cross-cuts CV6+CV7.
+  2. **HC-2: No cloud-side billing pause.** Stopping a Hetzner server
+     does not pause billing. The per-cloud capability report needs
+     `stop_pauses_billing: bool`; Hetzner returns `false`. AWS, GCE,
+     Azure (deallocate, not stop), OCI return `true`. The daemon uses
+     this to avoid silently degrading UX on Hetzner-class clouds.
+  3. **HC-3: Pricing is authoritative, not estimated.** Hetzner catalog
+     price equals charged price (with a hard monthly cap). The
+     cost-report response needs an `is_authoritative: bool` bit, `true`
+     for Hetzner, `false` for the four prior clouds. The daemon can skip
+     the "reconcile later" background job for Hetzner sessions.
+
+  These feed forward to CV13 (adapter protocol design).
 
 ## CV6 — OVH (Public + Private Cloud) — **Pending**
 
