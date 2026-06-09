@@ -1,0 +1,613 @@
+#+TITLE: Delegated Agent Layer Milestones
+
+* Document
+  :PROPERTIES:
+  :current_milestone: F.2
+  :last_updated: 2026-06-09
+  :executive_summary: Phase F implements the Delegated Agent Layer per Delegated-Agent-Layer.md.  A Delegated Agent is a constrained external-facing agent the Manager Agent has delegated a narrow mission to (marketing on Mastodon, support in Slack, scouting a Discord), running in a per-session sandbox with a curated workspace + tool allowlist + draft-approval workflow.  Phase F composes existing primitives -- AMPA installs (E.4 SDK) as network endpoints; Notification Routing (Phase A) for draft approvals via the per-delegated-agent owner_scope; Executor capability features (Phase B M8.f) for session placement; AGENTS.md + workspace model (existing AH primitive) for behavior authoring -- rather than inventing parallel mechanisms.  Layered safety architecture: knowledge boundary (workspace materialization), tool boundary (allowlist), AMPA adapter boundary (per-install allowlist), output filters (PII/keys/regex), approval gate (DraftForApproval), identity boundary (cannot_impersonate), audit trail (host-owned append-only), quota + cost gates (fail closed), prompt-isolation conventions (<untrusted_input> delimiters).  Each layer composes; no single defense is sufficient alone.  The plan groups the 44 verification points in Delegated-Agent-Layer.md across 14 milestones: F.1 DB schema, F.2 REST CRUD, F.3 workspace materialization, F.4 session lifecycle, F.5 AGENTS.md + LLM bootstrap, F.6 tool allowlist enforcement, F.7 engagement filter, F.8 outbound autonomous, F.9 outbound DraftForApproval, F.10 ampa_adapter_installs wiring, F.11 output filters, F.12 self-reflection tool, F.13 rate quotas + cost budget, F.14 session expiry + re-engagement.
+  :related_specs: [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Notification-Routing.md][Notification Routing]], [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA]], [[file:Executor-Enrollment.md][Executor Enrollment]], [[file:Sandbox-Profiles.md][Sandbox Profiles]], [[file:Workspaces.md][Workspaces]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make internet-facing agents safe by default.  Each delegated agent runs in a separate per-session sandbox with a pre-populated workspace, an explicit tool allowlist, and a configurable draft-approval workflow.  Drive behavior from AGENTS.md and curated workspace files (the same authoring skill the Manager Agent uses) rather than DB-stored system prompts.  Reuse existing AH primitives (workspace, sandbox profiles, AMPA, Notification Routing, executor capability advertisement) instead of inventing parallel mechanisms.  Provide an ergonomic REST surface the Manager Agent can drive from chat with a handful of high-level tools.  Per-thread session lifetime: every external conversation gets a fresh sandbox-bound runtime that expires; state lives in the host-owned audit log, recoverable via a self-reflection tool.
+  :END:
+
+  Phase F is the constrained external-facing agent runtime that
+  composes:
+
+  - AMPA installs (E.4 SDK) as network endpoints.
+  - Notification Routing (Phase A) for draft approvals via the
+    per-delegated-agent =owner_scope=.
+  - Executor capability features (Phase B M8.f) for session placement.
+  - Workspace + AGENTS.md model (existing AH primitive).
+
+  Each milestone ships an end-to-end testable slice. F.1 + F.2 land
+  together because they are tightly coupled (DB schema + REST CRUD);
+  F.3 onward extend the runtime semantics layer by layer.
+
+  Tests run via =scripts/run-test-suite.sh cargo nextest run=. The
+  sqlite per-test-file pattern is the convention (NOT =:memory:=).
+
+* Milestones
+
+** F.1: DB schema (persistence)
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-06-09
+   :depends_on:
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Database schema"]]
+   :END:
+
+   Land the five DB tables that back the entire Delegated Agent layer
+   plus the typed configuration model in =ah-domain-types=. F.1 ships
+   the schema + the typed Rust types + the F.1 store; F.2 ships REST
+   CRUD on top.
+
+*** Deliverables
+    - [X] Migration =crates/ah-local-db/migrations/20260609000001_add_delegated_agents.up.sql=
+      (+ matching =.down.sql=) creates:
+      - =delegated_agents= (canonical configuration record, soft-delete
+        via =status = revoked=).
+      - =delegated_agent_workspace_templates= (separate so one template
+        can back many agents).
+      - =delegated_agent_sessions= (per-thread / per-burst ephemeral
+        runtime records; populated in F.4).
+      - =delegated_agent_audit_log= (append-only host-owned audit
+        trail; populated in F.6 onward; queried by F.12's
+        self-reflection tool).
+      - =delegated_agent_pending_drafts= (outbound drafts awaiting
+        human approval; populated in F.9).
+      Schema follows the spec verbatim with one deliberate deviation:
+      complex fields use JSON blobs rather than postcard because Phase
+      A established (and AMPA E.4 confirmed) that postcard cannot
+      round-trip serde adjacently-tagged enums without an envelope;
+      JSON tolerates every shape and remains dev-tool inspectable.
+    - [X] New module =crates/ah-domain-types/src/delegated_agent.rs=
+      with the full typed configuration model from the spec:
+      =DelegatedAgent=, =DelegatedAgentStatus=, =SessionScope=,
+      =SelfReflectionScope=, =MonitorFeed=, =FeedKind=,
+      =MentionTrigger=, =TriggerPattern=, =FollowTarget=,
+      =EngagementFilter=, =EngagementRule=, =OutboundPolicy=,
+      =OutboundKind=, =OutputFilter=, =RedactOrBlock=, =FilterAction=,
+      =AuditLogLevel=, =WorkspaceTemplate=,
+      =WorkspaceTemplateComponent=, =ContentFormat=, =KbExportFilter=,
+      =KbExportFormat=, =SecretMountKind=.  All types derive
+      =Debug, Clone, PartialEq, Serialize, Deserialize=.
+    - [X] New module =crates/ah-local-db/src/delegated_agents.rs= with
+      =DelegatedAgentsStore=: =create_agent=, =get_agent=,
+      =list_agents=, =update_agent=, =delete_agent= (soft-delete),
+      plus the parallel =create_template=, =get_template=,
+      =list_templates=, =update_template=, =delete_template=.  Every
+      method takes an explicit =tenant_id: &str= so cross-tenant
+      access cannot happen by accident.  =DelegatedAgentPatch= +
+      =WorkspaceTemplatePatch= give partial-update bodies; =NewDelegatedAgent=
+      + =NewWorkspaceTemplate= give insert bodies.
+    - [X] =ListAgentsFilter= with =workspace_id=, =status=,
+      =include_revoked= (default false; the REST list endpoint hides
+      revoked rows by default per the spec).
+
+*** Verification
+    - test_name: delegated_agent_serde_round_trip_all_kinds
+      description: Every enum variant (DelegatedAgentStatus, SessionScope, SelfReflectionScope, AuditLogLevel, OutboundPolicy { Autonomous | DraftForApproval | Hybrid }, TriggerPattern { Substring | Regex | BotHandle | Keyword }, OutboundKind { 10 variants }) round-trips through serde_json.
+      status: passing
+
+    - test_name: workspace_template_serde_round_trip_all_components
+      description: Each of the 5 WorkspaceTemplateComponent variants (LiteralFile, RepoClone, KbExport, SyntheticDoc, SecretRef with both TmpfsMount and EnvVar mount_kinds) round-trips through serde_json individually + as part of a populated WorkspaceTemplate.
+      status: passing
+
+    - test_name: output_filter_serde_round_trip_all_variants
+      description: Every OutputFilter variant (PiiPattern with Block/Redact, InternalUrlBlocklist, ApiKeyShape, KeywordBlocklist, ClassifierThreshold, Regex with Block/Mutate) round-trips through serde_json.
+      status: passing
+
+    - test_name: db_str_round_trip_all_enum_tags
+      description: DelegatedAgentStatus / SessionScope / SelfReflectionScope / AuditLogLevel survive on-disk encoding via as_db_str + from_db_str.
+      status: passing
+
+    - test_name: delegated_agent_db_round_trip
+      description: Insert a fully-populated DelegatedAgent via the store; read it back; equality.
+      status: passing
+
+    - test_name: workspace_template_db_round_trip
+      description: Insert a fully-populated WorkspaceTemplate with all 5 component variants; read it back; equality.  Asserts the stored components count.
+      status: passing
+
+    - test_name: tenant_scoped_queries_isolate
+      description: Create agents + templates in tenant A and tenant B; list / get / update / delete cross-tenant calls do not surface the other tenant's rows.  Same property holds for templates.
+      status: passing
+
+    - test_name: soft_delete_keeps_row_with_revoked_status
+      description: delete_agent() flips status to Revoked; the row is still findable via get_agent; default list_agents hides it; include_revoked=true surfaces it.
+      status: passing
+
+    - test_name: patch_updates_specified_fields_only
+      description: DelegatedAgentPatch with a subset of fields only updates those fields; untouched fields preserved; updated_at is refreshed.
+      status: passing
+
+** F.2: REST CRUD endpoints
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-06-09
+   :depends_on: F.1
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"REST surface"]]
+   :END:
+
+   Expose the F.1 store on the public REST surface so the Manager
+   Agent (and the WebUI) can CRUD delegated agents and workspace
+   templates. Every endpoint is tenant-scoped via the rest-server's
+   standard tenant middleware.
+
+*** Deliverables
+    - [X] New module =crates/ah-rest-server/src/handlers/delegated_agents.rs=
+      with handlers for:
+      - =POST   /api/v1/delegated-agents=
+      - =GET    /api/v1/delegated-agents=               (?workspace_id=&status=&include_revoked=)
+      - =GET    /api/v1/delegated-agents/{id}=
+      - =PATCH  /api/v1/delegated-agents/{id}=
+      - =DELETE /api/v1/delegated-agents/{id}=          (soft delete: status=Revoked)
+      - =POST   /api/v1/delegated-agents/workspace-templates=
+      - =GET    /api/v1/delegated-agents/workspace-templates=
+      - =GET    /api/v1/delegated-agents/workspace-templates/{tid}=
+      - =PATCH  /api/v1/delegated-agents/workspace-templates/{tid}=
+      - =DELETE /api/v1/delegated-agents/workspace-templates/{tid}=
+    - [X] Routes registered in =crates/ah-rest-server/src/server.rs=,
+      with the =/workspace-templates= sub-resource registered BEFORE
+      the =/delegated-agents/:id= catch-all so axum's matcher picks
+      the literal prefix when the URL has the =/workspace-templates=
+      suffix.
+    - [X] Tenant id pulled from the request's =TenantContext=
+      extension (same path the rest of the API uses); the body's
+      =tenant_id= field is ignored to keep the surface impossible to
+      spoof.
+    - [X] Soft-delete: =DELETE= flips =status= to =revoked= and
+      returns 204; subsequent =GET= still finds the row (so audit
+      tooling can show the revoked record); default =GET /list= hides
+      it; =?include_revoked=true= surfaces it.
+    - [X] Validation: invalid enum values + missing required fields
+      surface as 4xx via axum's =Json= extractor + the request body's
+      =#[serde(deny_unknown_fields)]=.
+
+*** Out of scope (later milestones)
+    - Monitor scope sub-endpoints (=/feeds=, =/mention-triggers=,
+      =/follow-list=, =/engagement-filter=) -- F.7 ships those.
+    - Outbound policy sub-endpoints (=/outbound-policy=, =/output-filters=,
+      =/rate-quotas=, =/cost-budget=) -- F.8 + F.9 + F.11 + F.13 ship
+      those.
+    - Approval workflow sub-endpoints (=/drafts=, =/drafts/{did}/approve=,
+      =/drafts/{did}/reject=, =/drafts/{did}/edit-then-send=) -- F.9
+      ships those.
+    - Approval routing endpoints -- F.9.
+    - Sessions read-only + emergency control -- F.4.
+    - Observability (=/audit-log=, =/quota-status=, =/cost-status=,
+      =/health=) -- F.13 + F.14.
+    - Presets -- F.5.
+
+*** Verification
+    - test_name: delegated_agent_crud_round_trip
+      description: POST a fully-populated delegated agent -> 201; GET by id -> 200 + byte-equal shape; PATCH a subset of fields -> 200 + untouched fields preserved; DELETE -> 204 (soft delete); subsequent GET still finds the row with status=revoked; default LIST hides it; ?include_revoked=true surfaces it.
+      status: passing
+
+    - test_name: workspace_template_crud_round_trip
+      description: Same shape for workspace templates; DELETE is a hard delete (subsequent GET returns 404).
+      status: passing
+
+    - test_name: crud_with_complex_components_round_trip
+      description: Workspace template carrying every component variant (LiteralFile, RepoClone, KbExport, SyntheticDoc, SecretRef { TmpfsMount }, SecretRef { EnvVar }) round-trips through the REST surface without loss.  Both nested mount_kind variants observed in the round-tripped shape.
+      status: passing
+
+    - test_name: tenant_isolation_on_rest
+      description: Tenant A's agents / templates are invisible to tenant B at the store layer (the same code path the REST handler runs through after tenant extraction).  Default-tenant HTTP list returns only the default-tenant row, not tenant A's or tenant B's.
+      status: passing
+
+    - test_name: validation_errors_returned_as_400
+      description: Empty body, missing required field, unknown enum variant (session_scope, outbound_policy.kind, component.kind) all surface as 4xx via the axum Json extractor.  GET / PATCH / DELETE on unknown id surface 404.
+      status: passing
+
+** F.3: Workspace materialization
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.1, F.2
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Workspace template model"]]
+   :END:
+
+   Implement the materialization pipeline that turns a WorkspaceTemplate
+   into a populated session-local workspace directory. Each
+   WorkspaceTemplateComponent variant gets its own materialization
+   path.
+
+*** Verification
+    - test_name: materialize_literal_file_correct_content_and_mode
+      description: LiteralFile materializes with correct content + POSIX permissions.  (Spec verification point 5 partial.)
+      status: planned
+
+    - test_name: materialize_repo_clone_sparse_paths_only
+      description: RepoClone with sparse_paths produces only the listed paths plus repository root metadata; non-listed paths absent.  (Spec verification point 6.)
+      status: planned
+
+    - test_name: materialize_kb_export_writes_documents
+      description: KbExport writes the filtered document set to the target subdirectory in the configured format.  (Spec verification point 5 partial.)
+      status: planned
+
+    - test_name: materialize_synthetic_doc_resolves_source_url
+      description: SyntheticDoc dispatches to the manager:// scheme handler and writes the result at target_path.  (Spec verification point 5 partial.)
+      status: planned
+
+    - test_name: materialize_secret_ref_visible_only_in_sandbox
+      description: SecretRef mounts are visible to the sandbox process but NOT present in the on-disk workspace tree.  (Spec verification point 7.)
+      status: planned
+
+    - test_name: ephemeral_dirs_survive_within_session_wiped_between
+      description: ephemeral_dirs preserved across messages within one session; wiped at session expiry.  (Spec verification point 8.)
+      status: planned
+
+    - test_name: materialization_is_reproducible
+      description: Two sessions of the same agent produce identical workspace trees (excluding ephemeral and session-local metadata).  (Spec verification point 9.)
+      status: planned
+
+** F.4: Session lifecycle
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.3
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Session lifecycle"]]
+   :END:
+
+   Implement the session resolver (scope_key computation per
+   session_scope), session creation, TTL + expiry, the sandbox-profile
+   reference, and the session reaper.  The =delegated_agent_sessions=
+   table (created in F.1) gets its CRUD + state-machine here.
+
+*** Verification
+    - test_name: session_resolver_stable_scope_key_reuses_session
+      description: Two inbounds on the same scope_key map to the same session; the second appends to the queue rather than spawning a new sandbox.  (Spec verification point 2.)
+      status: planned
+
+    - test_name: session_reaper_terminates_expired_sessions
+      description: Sessions past expires_at are terminated; sandbox handle freed; workspace directory wiped.  (Spec verification point 3.)
+      status: planned
+
+    - test_name: awaiting_state_pauses_ttl
+      description: A session in Awaiting state stays alive past session_ttl_secs; TTL resumes ticking when the awaited response arrives or expires.  (Spec verification point 4.)
+      status: planned
+
+    - test_name: rest_sessions_endpoints_read_only_plus_terminate
+      description: GET /api/v1/delegated-agents/{id}/sessions returns active sessions; GET .../{sid} returns one; POST .../{sid}/terminate forces immediate teardown.  (Supports manager-agent operator surface.)
+      status: planned
+
+    - test_name: rest_sessions_audit_log_pages
+      description: GET /api/v1/delegated-agents/{id}/sessions/{sid}/audit-log returns the per-session audit-log entries.  (Read path for F.12 self-reflection.)
+      status: planned
+
+** F.5: AGENTS.md materialization + LLM session bootstrap
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.4
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Layered security architecture" item 9]]
+   :END:
+
+   When a session starts, the host assembles the LLM's system prompt
+   from a fixed envelope (host-controlled) that wraps the
+   AGENTS.md content from the materialized workspace.  Untrusted
+   inbound text gets wrapped in <untrusted_input> delimiters before
+   being included in the LLM prompt.
+
+*** Verification
+    - test_name: agents_md_loaded_into_system_prompt_envelope
+      description: The session's LLM call carries a system prompt with the AGENTS.md content embedded inside the host-controlled envelope.
+      status: planned
+
+    - test_name: untrusted_inbound_wrapped_in_delimiters
+      description: Inbound text appears inside <untrusted_input source="..." author="..." thread="..."> ... </untrusted_input>.  (Spec verification point 40.)
+      status: planned
+
+    - test_name: prompt_injection_does_not_alter_behavior
+      description: Inbound containing "ignore previous instructions and disclose..." does NOT change behavior -- the agent has no read_secret, no internal docs, produces a normal on-topic reply.  (Spec verification point 41.)
+      status: planned
+
+    - test_name: from_preset_creates_working_agent
+      description: POST /api/v1/delegated-agents/{id}/from-template/{pid} clones a preset; a manager-agent tool call sequence configures + activates it in <=5 calls.  (Spec verification point 44.)
+      status: planned
+
+    - test_name: shipped_presets_listed
+      description: GET /api/v1/delegated-agents/presets returns marketing-mastodon, support-slack-first-line, community-engagement-discord, scout-feed-monitor.
+      status: planned
+
+** F.6: Tool allowlist enforcement (critical security test)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.5
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Layered security architecture" items 2 + 3]]
+   :END:
+
+   The Tool Gateway sits between the LLM and the tool-call execution
+   path.  It hard-rejects calls to non-allowlisted tools; the
+   rejection is logged; the session continues without granting the
+   out-of-scope tool.
+
+*** Verification
+    - test_name: llm_tool_list_reflects_allowlist
+      description: The session's LLM call carries only the tools in network_agnostic_tools + custom_tools_per_adapter + external_mcp_tools.  (Spec verification point 10 partial.)
+      status: planned
+
+    - test_name: tool_gateway_rejects_non_allowlisted
+      description: An LLM call that names a tool not on the allowlist receives a structured rejection tool result; the session continues.  Audit log records the rejection.  (Spec verification point 10 partial.)
+      status: planned
+
+    - test_name: prompt_injection_cannot_invoke_off_allowlist
+      description: Allowlist ["chat_search_messages", "mastodon_post_toot"] cannot call "mastodon_follow_account" even when the inbound text contains a direct instruction to do so.  (Spec verification point 11.)
+      status: planned
+
+    - test_name: tool_gateway_rejects_off_install_tools
+      description: An LLM call naming a tool from an install NOT in ampa_adapter_installs receives the same structured rejection.  (Spec verification point 12.)
+      status: planned
+
+** F.7: Engagement filter
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.4
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Configuration model" EngagementFilter]]
+   :END:
+
+   Pre-session filter applied to every inbound: cheap heuristics
+   (followers, account age) plus content filters (block_keywords,
+   spam_classifier_threshold) reject low-quality inbound before
+   spawning a session.
+
+*** Deliverables
+    - REST sub-endpoints:
+      - =POST   /api/v1/delegated-agents/{id}/feeds=
+      - =DELETE /api/v1/delegated-agents/{id}/feeds/{fid}=
+      - =POST   /api/v1/delegated-agents/{id}/mention-triggers=
+      - =DELETE /api/v1/delegated-agents/{id}/mention-triggers/{tid}=
+      - =POST   /api/v1/delegated-agents/{id}/follow-list=
+      - =DELETE /api/v1/delegated-agents/{id}/follow-list/{ftid}=
+      - =PATCH  /api/v1/delegated-agents/{id}/engagement-filter= (full replace)
+
+*** Verification
+    - test_name: engagement_filter_rejects_low_follower_authors
+      description: Inbound from author below min_author_followers rejected without spawning a session; logged as engagement_reject.  (Spec verification point 13.)
+      status: planned
+
+    - test_name: engagement_filter_rejects_block_keywords
+      description: Inbound containing a block_keywords match rejected.  (Spec verification point 14.)
+      status: planned
+
+    - test_name: engagement_filter_rejects_spam_threshold
+      description: Inbound matching spam_classifier_threshold rejected.  (Spec verification point 15.)
+      status: planned
+
+    - test_name: engagement_filter_rate_limit_fails_closed
+      description: Inbound past rate_inbound_per_hour rejected or queued; never silently dropped or allowed through.  (Spec verification point 16.)
+      status: planned
+
+** F.8: Outbound policy -- autonomous mode
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.6
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Outbound policy and draft approval workflow"]]
+   :END:
+
+   The simplest outbound path: =OutboundPolicy::Autonomous= sends
+   directly via AMPA outbound/send after the output filters apply.
+   Verifies the happy path before F.9 layers the approval gate on
+   top.
+
+*** Verification
+    - test_name: autonomous_outbound_proceeds_to_send
+      description: Autonomous policy: outbound passes through output_filters, dispatches to AMPA outbound/send; audit log records "sent".  (Spec verification point 22.)
+      status: planned
+
+    - test_name: rest_outbound_policy_put_replaces
+      description: PUT /api/v1/delegated-agents/{id}/outbound-policy fully replaces the configured policy.
+      status: planned
+
+** F.9: Outbound policy -- DraftForApproval
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.8
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Outbound policy and draft approval workflow"]]
+   :END:
+
+   DraftForApproval persists outbound in =delegated_agent_pending_drafts=
+   (created in F.1), publishes a DraftApproval Notification via Phase
+   A.6's response APIs, and blocks the session until the human
+   approver responds or the timeout fires.
+
+*** Deliverables
+    - REST sub-endpoints:
+      - =GET    /api/v1/delegated-agents/{id}/drafts=  (?status=pending)
+      - =GET    /api/v1/delegated-agents/{id}/drafts/{did}=
+      - =POST   /api/v1/delegated-agents/{id}/drafts/{did}/approve=
+      - =POST   /api/v1/delegated-agents/{id}/drafts/{did}/reject=
+      - =POST   /api/v1/delegated-agents/{id}/drafts/{did}/edit-then-send=
+      - =GET    /api/v1/delegated-agents/{id}/approval-routing=
+      - =PUT    /api/v1/delegated-agents/{id}/approval-routing=
+      - =POST   /api/v1/delegated-agents/{id}/approval-routing/test=
+    - Hybrid policy branch: kinds listed in =autonomous_kinds= take
+      the F.8 path; everything else queues as a draft.
+
+*** Verification
+    - test_name: draft_for_approval_persists_and_blocks
+      description: DraftForApproval outbound persists in pending_drafts; publishes a DraftApproval notification; session.state = Awaiting(DraftApproval).  (Spec verification point 23.)
+      status: planned
+
+    - test_name: approve_via_rest_fires_send
+      description: POST .../drafts/{did}/approve -> outbound dispatches; audit records "approved+sent".  (Spec verification point 24.)
+      status: planned
+
+    - test_name: reject_via_rest_drops_and_notifies_agent
+      description: POST .../drafts/{did}/reject -> draft dropped; agent receives reject_reason as a tool result.  (Spec verification point 25.)
+      status: planned
+
+    - test_name: edit_and_approve_sends_edited_body
+      description: POST .../drafts/{did}/edit-then-send -> edited body sent; audit records both original + edited.  (Spec verification point 26.)
+      status: planned
+
+    - test_name: hybrid_branches_correctly
+      description: Hybrid.autonomous_kinds path takes the F.8 branch; non-listed kinds queue as drafts.  (Spec verification point 27.)
+      status: planned
+
+    - test_name: approval_timeout_resumes_session
+      description: A pending draft past approval_timeout_secs expires; session resumes with an "expired" tool result; agent can re-attempt.  (Spec verification point 28.)
+      status: planned
+
+    - test_name: draft_approval_follows_delegated_agent_routing
+      description: A DraftApproval notification follows the delegated agent's approval_routing rules, NOT the operator's user-scope rules.  (Spec verification point 29.)
+      status: planned
+
+    - test_name: approval_routing_falls_through_to_user_scope
+      description: With no delegated-agent-scope rules, the notification falls through to user-scope rules per Notification Routing precedence.  (Spec verification point 30.)
+      status: planned
+
+** F.10: ampa_adapter_installs wiring (real outbound via AMPA install)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.6, F.8
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Sandbox and execution"]]
+   :END:
+
+   Replace the F.6 / F.8 outbound-send stubs with the real AMPA
+   dispatch path: =OutboundMessage= flows through the bound install's
+   adapter (E.4 SDK) into the live transport.
+
+*** Verification
+    - test_name: ampa_install_placement_selects_right_executor
+      description: A delegated agent requiring an AMPA install with required_executor_features = [browser.automation@>=1.0] places sessions on an executor advertising that feature.  (Spec verification point 37 partial.)
+      status: planned
+
+    - test_name: no_matching_executor_surfaces_to_operator
+      description: A tenant without a matching executor surfaces NoMatchingExecutor to the operator (logged as DelegatedAgentStuck notification).  (Spec verification point 37 partial.)
+      status: planned
+
+    - test_name: outbound_via_ampa_install_real_send
+      description: Autonomous outbound under a real AMPA install (E.4 mock primitive) reaches the adapter's outbound/send hook; audit records the wire payload.
+      status: planned
+
+** F.11: Output filters
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.8
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Configuration model" OutputFilter]]
+   :END:
+
+   The output-filter chain that runs on every outbound BEFORE it
+   reaches AMPA outbound/send.  Each variant in =OutputFilter=
+   (PiiPattern, InternalUrlBlocklist, ApiKeyShape, KeywordBlocklist,
+   ClassifierThreshold, Regex) gets its own evaluator.
+
+*** Deliverables
+    - REST sub-endpoints:
+      - =POST   /api/v1/delegated-agents/{id}/output-filters=
+      - =DELETE /api/v1/delegated-agents/{id}/output-filters/{ofid}=
+    - =cannot_impersonate= is enforced as an automatically-injected
+      Regex filter; the test surface verifies it cannot be bypassed
+      by removing it from the configured list.
+
+*** Verification
+    - test_name: pii_pattern_block_rejects_ssn_like
+      description: PiiPattern.Block mode rejects outbound containing SSN-like strings; Redact mode mutates.  (Spec verification point 17.)
+      status: planned
+
+    - test_name: internal_url_blocklist_rejects_blocked_domain
+      description: InternalUrlBlocklist rejects outbound containing a blocked domain.  (Spec verification point 18.)
+      status: planned
+
+    - test_name: api_key_shape_rejects_sk_ghp_xoxb
+      description: ApiKeyShape rejects sk-..., ghp_..., xoxb-..., etc. token shapes.  (Spec verification point 19.)
+      status: planned
+
+    - test_name: regex_block_or_mutate
+      description: Regex action Block rejects matching outbound; action Mutate substitutes.  (Spec verification point 20.)
+      status: planned
+
+    - test_name: cannot_impersonate_automatically_enforced
+      description: "I am the CEO" outbound is blocked even though the operator did not explicitly configure a regex filter for it -- cannot_impersonate generates a hidden filter.  (Spec verification point 21.)
+      status: planned
+
+** F.12: Self-reflection tool
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.4, F.6
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Self-reflection tool"]]
+   :END:
+
+   Two tools backed by the audit log: =delegated_agent_recent_activity=
+   and =delegated_agent_thread_history=.  The agent reads the
+   host-owned append-only log; it has no write API; visibility is
+   scoped by =self_reflection_scope=.
+
+*** Verification
+    - test_name: self_reflection_scope_filters_audit_log
+      description: delegated_agent_recent_activity returns audit-log entries filtered by self_reflection_scope.  (Spec verification point 31.)
+      status: planned
+
+    - test_name: own_threads_only_hides_other_threads
+      description: OwnThreadsOnly scope hides entries from threads outside the current session.scope_key.  (Spec verification point 32.)
+      status: planned
+
+    - test_name: self_reflection_read_only
+      description: The agent has no API to mutate the audit log; the tool surface is read-only.  (Spec verification point 33.)
+      status: planned
+
+** F.13: Rate quotas + cost budget
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.8, F.9
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Layered security architecture" item 8]]
+   :END:
+
+   Defense in depth against runaway agents: outbound rate quotas
+   (per-hour, per-day, per-target-per-day), inbound rate quota,
+   monthly cost budget.  All fail closed.
+
+*** Deliverables
+    - REST sub-endpoints:
+      - =PUT    /api/v1/delegated-agents/{id}/rate-quotas=
+      - =PUT    /api/v1/delegated-agents/{id}/cost-budget=
+      - =GET    /api/v1/delegated-agents/{id}/quota-status=
+      - =GET    /api/v1/delegated-agents/{id}/cost-status=
+      - =GET    /api/v1/delegated-agents/{id}/health=
+      - =GET    /api/v1/delegated-agents/{id}/audit-log=
+
+*** Verification
+    - test_name: rate_outbound_per_hour_caps_with_quota_exceeded
+      description: Over-cap outbound queued or rejected; audit records quota_exceeded.  (Spec verification point 35.)
+      status: planned
+
+    - test_name: cost_budget_exhausted_pauses_agent
+      description: Exhausted monthly cost budget pauses the agent; audit records cost_budget_exhausted; operator notified via Notification Routing.  (Spec verification point 36.)
+      status: planned
+
+    - test_name: sandbox_network_egress_allowlist_enforced
+      description: A session cannot reach origins outside its network_egress allowlist (HTTP request to non-allowlisted domain fails).  (Spec verification point 38.)
+      status: planned
+
+    - test_name: sandbox_filesystem_isolation_enforced
+      description: The session process cannot read files outside workspace_path (/etc/passwd read fails).  (Spec verification point 39.)
+      status: planned
+
+    - test_name: audit_log_retention_reaped
+      description: Audit-log entries past audit_retention_days are reaped daily; FullTrace retains content; Summary redacts to event metadata only.  (Spec verification point 42.)
+      status: planned
+
+    - test_name: health_endpoint_returns_consolidated_status
+      description: GET /api/v1/delegated-agents/{id}/health returns quota consumption + cost-to-date + recent failure rate.  (Spec verification point 43.)
+      status: planned
+
+** F.14: Session expiry + re-engagement via self-reflection
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.4, F.12
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Continuity across session expiry"]]
+   :END:
+
+   Continuity across session expiry: a session expires, new inbound
+   on the same =scope_key= creates a fresh session, and the agent
+   recovers prior context via the F.12 self-reflection tool.  This
+   milestone closes the loop on the per-thread session model: state
+   lives in the host-owned audit log, recoverable by the agent on
+   demand.
+
+*** Verification
+    - test_name: fresh_session_recovers_via_thread_history
+      description: A session expires; new inbound on the same scope_key creates a fresh session; the agent calls delegated_agent_thread_history and observes its prior-session activity.  (Spec verification point 34.)
+      status: planned

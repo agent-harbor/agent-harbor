@@ -7,6 +7,7 @@
 //! and other local state using SQLite as the backing database.
 
 pub mod connection;
+pub mod delegated_agents;
 pub mod executor_features;
 pub mod migrations;
 pub mod models;
@@ -53,6 +54,12 @@ impl Error {
 /// Database connection and management.
 pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig, SslMode,
+};
+
+/// Delegated Agent persistence (Phase F.1).
+pub use delegated_agents::{
+    DelegatedAgentPatch, DelegatedAgentsStore, ListAgentsFilter, NewDelegatedAgent,
+    NewWorkspaceTemplate, WorkspaceTemplatePatch,
 };
 
 /// Executor capability advertisement persistence (M8.d).

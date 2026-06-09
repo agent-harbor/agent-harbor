@@ -13,6 +13,7 @@
 pub mod agent;
 pub mod browser_profile;
 pub mod cli;
+pub mod delegated_agent;
 pub mod desktop_artifacts;
 pub mod desktop_cadence;
 pub mod desktop_protocol;

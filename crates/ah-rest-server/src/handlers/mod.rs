@@ -16,6 +16,7 @@ pub mod chat_test;
 pub mod chat_tools;
 pub mod chat_webhook;
 pub mod context_files;
+pub mod delegated_agents;
 pub mod delta;
 pub mod drafts;
 pub mod editor_support;

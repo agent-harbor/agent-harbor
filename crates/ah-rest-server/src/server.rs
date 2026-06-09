@@ -912,6 +912,52 @@ impl Server {
             .route("/drafts/:id", get(handlers::drafts::get_draft))
             .route("/drafts/:id", put(handlers::drafts::update_draft))
             .route("/drafts/:id", delete(handlers::drafts::delete_draft))
+            // Delegated Agent Layer (Phase F.2): workspace-templates
+            // sub-resource must be registered BEFORE the
+            // /delegated-agents/:id catch-all so axum's matcher picks
+            // the literal prefix when the URL has the
+            // /workspace-templates suffix.
+            .route(
+                "/delegated-agents/workspace-templates",
+                post(handlers::delegated_agents::create_workspace_template),
+            )
+            .route(
+                "/delegated-agents/workspace-templates",
+                get(handlers::delegated_agents::list_workspace_templates),
+            )
+            .route(
+                "/delegated-agents/workspace-templates/:id",
+                get(handlers::delegated_agents::get_workspace_template),
+            )
+            .route(
+                "/delegated-agents/workspace-templates/:id",
+                axum::routing::patch(handlers::delegated_agents::update_workspace_template),
+            )
+            .route(
+                "/delegated-agents/workspace-templates/:id",
+                delete(handlers::delegated_agents::delete_workspace_template),
+            )
+            // Delegated agents themselves.
+            .route(
+                "/delegated-agents",
+                post(handlers::delegated_agents::create_delegated_agent),
+            )
+            .route(
+                "/delegated-agents",
+                get(handlers::delegated_agents::list_delegated_agents),
+            )
+            .route(
+                "/delegated-agents/:id",
+                get(handlers::delegated_agents::get_delegated_agent),
+            )
+            .route(
+                "/delegated-agents/:id",
+                axum::routing::patch(handlers::delegated_agents::update_delegated_agent),
+            )
+            .route(
+                "/delegated-agents/:id",
+                delete(handlers::delegated_agents::delete_delegated_agent),
+            )
             // Semantic search (workspace-local documentation index)
             .route("/semantic-search", post(handlers::semantic_search::search))
             .route(
