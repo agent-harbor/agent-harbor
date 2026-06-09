@@ -1018,13 +1018,81 @@ checks completeness.
     per-adapter milestone work; `VmAdapter` exists now so each
     adapter just implements the trait.
 
-## CV15 — Base-image distribution conventions — **Pending**
+## CV15 — Base-image distribution conventions — **Completed (2026-06-10)**
 
 - **Goal**: Document how AH publishes per-cloud base images.
   Per-cloud image names follow `agent-harbor-base-<arch>-<version>`;
   publishing mechanism per cloud (AWS Marketplace listing, GCP custom
   image, KubeVirt OCI registry, etc.) documented. Goes in
   `metacraft/ah-vm-image-templates/docs/cloud-image-distribution.md`.
+
+- **Deliverables (2026-06-10)**:
+  - `specs/Public/Cloud-VM-Base-Images.md` (NEW) — AH-side spec.
+    Sections: (1) naming convention `agent-harbor-base-<arch>-<version>`
+    uniform across clouds + family/alias semantics; (2) lifecycle
+    with `edge`/`stable`/`lts` channels, supersession, deprecation,
+    retention `N=3`; (3) base-image contents pinned to Layer 2 of
+    `layered-image-architecture.md` (ah CLI, agent user, agentic
+    toolchain via Nix profile, ZFS userland, macOS-only FSKit
+    extension); (4) per-cloud distribution table for all 10 clouds
+    covering storage primitive, publishing tool, discovery mechanism,
+    cross-region replication, sharing model; (5) `build_image` op
+    contract with three usage patterns (URL-import / per-tenant
+    helper / pre-published only); (6) canonical OCI fallback at
+    `ghcr.io/agent-harbor/cloud-vm-base-<arch>:<version>`; (7) per-cloud
+    publishing pipeline skeleton; (8) multi-region defaults per cloud;
+    (9) cost-accounting model (per-GB-mo storage figures × top-3
+    regions); (10) future work (per-PR images, signing, attestation).
+  - `metacraft/ah-vm-image-templates/docs/cloud-image-distribution.md`
+    (NEW) — metacraft-side counterpart. Sections: (1) pipeline
+    overview + new `scripts/cloud-publish/` layout; (2) per-cloud
+    script template with uniform inputs/outputs/failure-modes; (3)
+    credentials handling in CI (GitHub Actions secrets per cloud +
+    sops for self-hosted forks); (4) release-cadence integration
+    (tag-triggered fan-out, partial-success allowed, rollback via
+    alias re-pointing); (5) local-dev `make cloud-publish CLOUD=…
+    LOCAL_AH_VERSION=…` flow with four guard-rails (local- prefix,
+    no alias promote, no retention sweep, `ah-channel=local`).
+
+- **Cross-cloud distribution challenges surfaced**:
+  1. **No uniform sharing model.** Hetzner has *no* cross-tenant
+     image sharing at all — every user account must re-import via
+     `hcloud-upload-image`. AWS/GCP/Azure/OCI all have public
+     visibility but with different RBAC. K8s and Nomad need none of
+     this (public registry/CDN handles it). The §6 OCI fallback is
+     the great unifier: every cloud either consumes it directly
+     (K8s, Nomad) or has a per-tenant import path that pulls from it
+     (Hetzner, OVH, DO).
+  2. **Marketplace listings have non-trivial onboarding.** AWS,
+     Azure, GCP, OCI marketplaces all require seller accounts +
+     listing review. Deferred to Phase 4; Phase 3 uses community
+     AMIs / shared Image Families / per-account custom-image upload.
+  3. **Per-region cost asymmetry.** GCP images are global (no
+     per-region cost); AWS/Azure/OCI bill per-region; Hetzner and OVH
+     bill per-tenant (so AH pays nothing — the user pays). The cost
+     report has to surface both AH-side aggregate cost and per-tenant
+     cost separately. Solved via `is_authoritative_cost` field on the
+     `probe` op response.
+
+- **Open questions surfaced for Phase 3 (CV16+)**:
+  - How does the in-VM `ah-agent` perform content-attestation against
+    the cloud-side manifest, given that each cloud surfaces image
+    metadata differently? (CV15 specifies the manifest format; the
+    verification protocol is a Phase 3 per-adapter design.)
+  - Should the `build_image` op's `replicate_to_regions` block until
+    replication completes, or return immediately with `replicated_to:
+    []` and surface progress via `watch_events`? Default chosen here
+    is "block until complete" but AWS's per-region copy can take
+    10–30 minutes — may need an async variant via `wait_operation`.
+  - When `cloud-publish/<cloud>.sh` returns exit code 4 (partial:
+    upload OK, replication or alias-promote failed), should the alias
+    remain at the previous version? CV15 says yes; per-adapter teams
+    in CV16+ may need to revisit if a cloud's replication is so
+    chronically flaky that the policy forces stale aliases.
+
+- **No code/test deliverables.** This is a docs-only milestone.
+  Phase 3 per-adapter milestones (CV16+) will implement
+  `scripts/cloud-publish/<cloud>.sh` against each cloud's API.
 
 # Phase 3 — Per-adapter implementation (CV16+)
 
