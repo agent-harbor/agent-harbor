@@ -40,15 +40,81 @@ before commit.
     `--vm-orchestrator auto` returns a Tart orchestrator when Tart is
     available, falls back to Lima otherwise.
 
-## M2 — `ah_daemon::current_port()` primitive — **Pending**
+## M2 — `ah_daemon::current_port()` primitive — **Completed (2026-06-09)**
 
 - **Goal**: Programmatic accessor that returns the per-user AH
   daemon's REST port. Spawns the daemon if absent (per
   Auto-Daemonization.md lazy-start rules).
+- **State (2026-06-09)**:
+  - [x] `crates/ah-daemon/src/port.rs` adds `current_port()`,
+        `current_port_with_options()`, the `CurrentPortOptions` struct
+        (paths + spawn argv/env + timeout), and a `#[doc(hidden)]`
+        `current_port_with_options_for_tests()` entry that swaps the
+        fork+exec spawn for an in-process closure. The primitive is a
+        thin layer over the existing
+        `ah_daemon::client::ensure_daemon_running` (same discovery loop,
+        same per-PID-file advisory lock that already converges
+        concurrent spawns) plus a final PID-file → REST-port projection.
+        `from_env()` builds the standard `ah daemon serve
+        --daemon-child` argv from `std::env::current_exe()`, matching
+        the existing `acp.rs::ensure_unified_daemon` and
+        `webui.rs::run_thin` call sites so no other crate (e.g.
+        `ah-logging`) needs to be pulled into `ah-daemon`.
+  - [x] `crates/ah-daemon/src/lib.rs` exposes the new module and
+        re-exports `current_port`, `current_port_with_options`,
+        `CurrentPortOptions` at the crate root, so M4's `run_vm_task`
+        can call `ah_daemon::current_port()` as planned in the status
+        file's M2 wording.
+  - [x] `crates/ah-daemon/tests/current_port.rs` (4 tests, all PASS in
+        the targeted nextest run below):
+        - `cold_start_spawns_daemon_and_returns_port` — no PID file →
+          one spawn → PID file written at the configured path → port
+          returned matches `pid.rest.port` and the recorded pid matches
+          the in-proc spawner's `std::process::id()`.
+        - `warm_hit_returns_same_port_without_respawn` — second call
+          reuses the existing daemon (spawn count stays at 1, returned
+          port and recorded pid are unchanged).
+        - `stale_pid_file_triggers_respawn` — plants a PID file
+          pointing at `u32::MAX - 1` (dead pid) and a bogus stale REST
+          port; primitive detects stale, cleans up, spawns once, and
+          returns a fresh non-stale port.
+        - `concurrent_callers_converge_on_single_spawn` — two
+          `tokio::join!`ed callers under the same options observe the
+          same port; exactly one spawn occurred (file-lock semantics
+          inherited from `ensure_daemon_running`).
+  - [x] No new tests are `#[ignore]`d or env-gated; each test sets up
+        its own tempdir + in-proc spawner and produces real PASS/FAIL
+        based on the primitive's observable behaviour.
 - **Verification**:
-  - Unit test: with daemon stopped, `current_port()` spawns + returns
-    a port; second call returns the same port.
-  - Unit test: with stale PID file, recovers cleanly.
+  - `cargo nextest run -p ah-daemon --test current_port` →
+    `Summary [   0.243s] 4 tests run: 4 passed, 0 skipped`.
+  - `cargo nextest run -p ah-daemon` (full daemon-crate regression) →
+    `Summary [   1.328s] 36 tests run: 36 passed (1 leaky), 0 skipped`.
+  - Targeted `cargo nextest run -p ah-cli -p ah-vm` regression →
+    `Summary [ 248.143s] 1573 tests run: 1550 passed, 23 failed, 7
+    skipped` — exactly the documented 23-failure baseline (env-setup
+    and pre-existing Interpose/ACP issues; none in `ah-daemon` or
+    introduced by M2).
+  - Review re-run (2026-06-09, review-agent-M2):
+    `cargo nextest run -p ah-daemon --no-fail-fast cold_start_… warm_hit_…
+    stale_pid_file_… concurrent_callers_…` → `Summary [   0.247s] 4
+    tests run: 4 passed, 32 skipped`; full `-p ah-daemon` → `Summary
+    [   1.346s] 36 tests run: 36 passed, 0 skipped`; full `-p ah-cli -p
+    ah-vm` → `Summary [ 250.740s] 1573 tests run: 1550 passed, 23
+    failed, 7 skipped` (same 23-failure baseline, no new categories).
+- **Notes for M3/M4**:
+  - The primitive uses the existing `EnsureDaemonOptions` shape
+    unchanged; any future flag the daemon learns (`--rest-port`,
+    `--idle-timeout`, `--remote-server`) can be threaded by callers
+    via `CurrentPortOptions::spawn_args` without touching `port.rs`.
+  - The spawn target binary in production is the same `ah` executable
+    re-invoking itself as `ah daemon serve --daemon-child`; the test
+    harness substitutes an in-process closure that binds the control
+    UDS and writes a PID file carrying an ephemeral TCP port. When
+    `ah daemon serve` grows further M3/M4 functionality, the
+    in-process scaffold remains the right test substrate — it
+    exercises the primitive's I/O surface (PID file + control sock +
+    REST port) without depending on the full daemon's startup time.
 
 ## M3 — AHR streaming endpoints in `ah-rest-server` — **Pending**
 

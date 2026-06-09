@@ -11,9 +11,11 @@ pub mod client;
 pub mod lifecycle;
 pub mod paths;
 pub mod pidfile;
+pub mod port;
 pub mod recorder;
 pub mod rpc;
 pub mod spawn;
 pub mod uploader;
 
 pub use client::{EnsureDaemonOptions, ensure_daemon_running};
+pub use port::{CurrentPortOptions, current_port, current_port_with_options};
