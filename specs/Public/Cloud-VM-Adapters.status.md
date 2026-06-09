@@ -395,11 +395,70 @@ checks completeness.
   confirms the roadmap's sequencing: **CV10 before CV52+**, with
   `ah-cloud-ovh` as a thin flavored wrapper around the shared lib.
 
-## CV7 — DigitalOcean — **Pending**
+## CV7 — DigitalOcean — **Completed (2026-06-09)**
 
-- **Goal**: `specs/Research/Cloud-VM-DigitalOcean.md`.
-- **Coverage**: Droplet API; user-data; snapshots & images; auth (PAT
-  vs OAuth); marketplace integration; pricing.
+- **Deliverable**: `specs/Research/Cloud-VM-DigitalOcean.md` (~3484 words).
+- **Coverage**: DigitalOcean Droplets plus adjacent products a VM
+  adapter touches (Volumes, Reserved IPs, Spaces, Marketplace
+  1-Click apps). Ten sections matching CV1–CV6: droplet lifecycle
+  (`POST /v2/droplets`, action-poll model, billing trap on
+  `power_off`/`shutdown`), image build + distribution (snapshots,
+  first-party `POST /v2/images` URL upload, Marketplace 1-Click,
+  per-region replication), link-local metadata service (no auth,
+  exposes tags), auth (PAT + scoped-PAT preview; no
+  federation/OIDC/IAM), cost signals (per-hour with monthly cap,
+  `GET /v2/sizes` for pricing), snapshot/restore including
+  single-call in-place `restore` action, mocking via `godo` httptest
+  mux + httpmock against OpenAPI, adapter binary recommendation
+  (`doctl` v0 → Rust + thin custom client for the stabilised
+  adapter), and protocol-mapping table for all 8 AH ops.
+- **Protocol feedback for CV13** (additive to CV1+CV2+CV3+CV4+CV5+CV6
+  — all five CV1 issues, GCP-1..GCP-5, AZ-1..AZ-5, OCI-1..OCI-5,
+  HC-1..HC-3, and OVH-1..OVH-5 apply with the same shape; DO is HC-1's
+  second canonical setter. DigitalOcean-specific additions:
+  1. **DO-1 (snapshot-disrupts-uptime)**: droplet snapshots require a
+     60–180 s power-off cycle; volume snapshots do not. CV13 needs
+     capability bit `snapshot_disrupts_uptime: bool` — `true` for DO
+     `snapshot_vm`, `false` for DO `snapshot_volume`, `false` for
+     AWS/GCE/Azure, `true` (briefer) for Hetzner.
+  2. **DO-2 (no billing pause on stop, restates HC-2)**: identical
+     content to Hetzner's HC-2; noted locally so per-cloud capability
+     tables for DO can cite a DO-N id.
+  3. **DO-3 (custom-image upload from URL)**: unlike Hetzner, DO
+     accepts `POST /v2/images` from a public HTTPS URL. The
+     `build_image` op (CV1 protocol gap) should expose `from_url:
+     bool`; DO and AWS (`import-image`) `true`, Hetzner `false`. Lets
+     CV15 pick the cheapest publish path per cloud.
+  4. **DO-4 (per-region image replication is explicit and billed)**:
+     custom images + snapshots are region-bound; cross-region requires
+     `POST /v2/images/{id}/actions` `type: "transfer"` at per-region
+     per-GB-month rates. Capability bit `images_are_region_scoped:
+     bool` — `true` for DO/AWS/GCE/Azure, `false` for Hetzner.
+  5. **DO-5 (tags are flat strings; one-tag server filter)**: not
+     key/value; AH encodes KV via `:` separator. Server-side filtering
+     supports **one tag** per query. Capability bit
+     `tag_query_max_predicates: int` — `1` for DO, effectively
+     unbounded for Hetzner. Forces adapter-side fan-out for multi-tag
+     list.
+  6. **DO-6 (tags exposed in metadata)**: in-VM agent reads
+     `/metadata/v1/tags` to discover its own AH session id without
+     parsing user-data. Capability bit `metadata_exposes_tags: bool`
+     lets CV6's in-VM agent prefer this path when present.
+
+  Six additions; two are extensions of prior Hetzner items (DO-2
+  restates HC-2; DO-1 generalises HC's snapshot downtime to a typed
+  capability bit). DO mostly mirrors Hetzner's shape; the new surface
+  comes from first-party URL upload, real volume snapshots, region
+  replication, marketplace, and tag-in-metadata.
+- **First implementation target verdict**: **confirm Hetzner first,
+  DigitalOcean a strong second.** The two are uncannily similar (one
+  auth shape, no cloud-enforced TTL, no billing-pause on stop, no
+  in-VM identity token, single global endpoint, shallow state
+  machine, real-cloud CI under €/¢ per run, in-place restore in one
+  call). Hetzner narrowly wins v0 simplicity (smaller surface, no
+  region-replication bookkeeping, briefer snapshot downtime); DO
+  wins CV15 image publishing (first-party URL upload vs Hetzner's
+  rescue-mode community tool). Roadmap stays as planned.
 
 ## CV8 — Kubernetes (KubeVirt or kubevirt-VirtualMachine) — **Pending**
 
