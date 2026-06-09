@@ -1,0 +1,177 @@
+<!-- Copyright 2026 Schelling Point Labs Inc -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
+---
+title: Cloud-VM-Adapters — Implementation status
+last_updated: 2026-06-09
+---
+
+Status of each milestone defined in
+[Cloud-VM-Adapters.md](Cloud-VM-Adapters.md). Implementation agents
+update their milestone's section when work lands; review agents
+verify before commit.
+
+# Phase 1 — Research (CV1–CV12)
+
+Each research milestone produces a single Markdown document under
+`specs/Research/` covering: ecosystem overview, image-build path, API
+shape relevant to the adapter contract, authentication model, cost
+signal availability, snapshot/restore semantics, common gotchas, and
+candidate libraries/CLIs. Each document is ~1500–3000 words. The
+review agent verifies factual claims against linked sources and
+checks completeness.
+
+## CV1 — AWS (EC2 + AMI ecosystem) — **Pending**
+
+- **Goal**: Research document at `specs/Research/Cloud-VM-AWS.md`.
+- **Coverage**:
+  - EC2 instance lifecycle (run-instances, stop, terminate, with
+    TTL/spot-cancellation semantics).
+  - AMI build (Packer with `amazon-ebs` builder, or aws-cli
+    `create-image`), AMI sharing/marketplace.
+  - IMDS v2 for in-VM identity.
+  - Auth: IAM users, IAM roles, SSO. Recommended profile for
+    third-party adapter use.
+  - Cost signal: EC2 pricing API + per-instance billing tags.
+  - Snapshot/restore: EBS snapshots + image creation.
+  - Mocking: LocalStack Pro (paid) vs LocalStack Community vs moto vs
+    aws-sdk-rust + httpmock; coverage gaps each has.
+
+## CV2 — GCP (GCE + image families) — **Pending**
+
+- **Goal**: `specs/Research/Cloud-VM-GCP.md`.
+- **Coverage**: GCE instance lifecycle; custom image creation; image
+  families; metadata server; service accounts; gcloud emulator
+  availability; Compute Engine pricing; persistent-disk snapshots.
+
+## CV3 — Azure (VM + image gallery) — **Pending**
+
+- **Goal**: `specs/Research/Cloud-VM-Azure.md`.
+- **Coverage**: Azure VM creation; managed image vs shared image
+  gallery; Azure CLI vs azure-sdk-rust; managed identities; Azure VM
+  pricing; OS-disk snapshots.
+
+## CV4 — Oracle Cloud (OCI Compute) — **Pending**
+
+- **Goal**: `specs/Research/Cloud-VM-Oracle.md`.
+- **Coverage**: OCI compute instances; custom image creation; OCI CLI
+  vs oci-sdk; instance principals; pricing; block-volume backups.
+
+## CV5 — Hetzner Cloud — **Pending**
+
+- **Goal**: `specs/Research/Cloud-VM-Hetzner.md`.
+- **Coverage**: Hetzner Cloud API; server creation; snapshot/image
+  creation; auth (API token); pricing simplicity; lack of
+  marketplace.
+
+## CV6 — OVH (Public + Private Cloud) — **Pending**
+
+- **Goal**: `specs/Research/Cloud-VM-OVH.md`.
+- **Coverage**: OVH Public Cloud (OpenStack-based) vs Private Cloud
+  (VMware-based); OVH API auth (application key + secret + consumer
+  key); image management; pricing.
+
+## CV7 — DigitalOcean — **Pending**
+
+- **Goal**: `specs/Research/Cloud-VM-DigitalOcean.md`.
+- **Coverage**: Droplet API; user-data; snapshots & images; auth (PAT
+  vs OAuth); marketplace integration; pricing.
+
+## CV8 — Kubernetes (KubeVirt or kubevirt-VirtualMachine) — **Pending**
+
+- **Goal**: `specs/Research/Cloud-VM-Kubernetes.md`.
+- **Coverage**: KubeVirt CRDs (`VirtualMachine`,
+  `VirtualMachineInstance`); kubectl vs k8s-openapi; image distribution
+  via containerized DataVolumes; service-account auth; namespace
+  isolation; integration with K8s storage classes.
+
+## CV9 — Nomad (with qemu / firecracker drivers) — **Pending**
+
+- **Goal**: `specs/Research/Cloud-VM-Nomad.md`.
+- **Coverage**: Nomad job submission; qemu driver; firecracker driver
+  via task-driver-plugin; image distribution; ACL tokens; job
+  lifecycle hooks for cleanup.
+
+## CV10 — OpenStack (Nova + Glance) — **Pending**
+
+- **Goal**: `specs/Research/Cloud-VM-OpenStack.md`.
+- **Coverage**: Nova instance lifecycle; Glance image upload; Heat
+  templates; auth (Keystone tokens, application credentials); image
+  formats; volume snapshots.
+
+## CV11 — Public-cloud mocking strategies — **Pending**
+
+- **Goal**: `specs/Research/Cloud-VM-Public-Cloud-Mocks.md`.
+- **Coverage**: LocalStack (open vs Pro), moto, gcloud emulator suite,
+  Azurite (Azure Storage emulator), httpmock-based custom mocks,
+  cloud-vendor-provided sandboxes (AWS Free Tier programmatic
+  acquisition?), record-and-replay tools (VCR-style). For each: what
+  it covers, what it doesn't, license, maintenance level.
+
+## CV12 — Incus integration test harness — **Pending**
+
+- **Goal**: `specs/Research/Cloud-VM-Incus-Test-Harness.md`.
+- **Coverage**: Incus container/VM creation from CI; running a
+  single-node Kubernetes (k3s/k0s/kind) inside Incus; running
+  OpenStack DevStack inside Incus; running Nomad+qemu inside Incus;
+  resource budget and test runtime targets; Incus profile templates;
+  artifact retention.
+
+# Phase 2 — Design (CV13–CV15)
+
+## CV13 — Adapter protocol design — **Pending**
+
+- **Goal**: Specify the JSON protocol over stdin/stdout. Lives in a
+  new spec file `specs/Public/Cloud-VM-Adapter-Protocol.md`. New
+  crate `crates/ah-cloud-adapter-proto/` defines the wire types,
+  versioning policy, contract-test battery.
+- **Verification**:
+  - Protocol-version negotiation works.
+  - Round-trip JSON for every operation.
+  - A reference no-op adapter at
+    `crates/ah-cloud-adapter-noop/` passes the contract battery.
+
+## CV14 — VM lifecycle persistence + crash recovery — **Pending**
+
+- **Goal**: New SQLite tables `vm_provisioning_attempts` and
+  `vm_lifecycle_events`. On every cloud-side mutation, AH writes a
+  row BEFORE the API call and updates it AFTER. On daemon restart,
+  AH walks unfinalized rows + reconciles with the adapter
+  (`adapter list` op + `destroy` if orphan). **Applies to LOCAL VMs
+  too** (Tart, Lima, etc.) — fixes the orphan-Tart-VM issue.
+- **Verification**:
+  - Integration test: kill daemon mid-provision (after row insert,
+    before adapter `provision` call returns); restart; assert orphan
+    is destroyed.
+  - Integration test: simulate adapter crash; daemon retries with
+    backoff; eventual success or permanent-error mark.
+
+## CV15 — Base-image distribution conventions — **Pending**
+
+- **Goal**: Document how AH publishes per-cloud base images.
+  Per-cloud image names follow `agent-harbor-base-<arch>-<version>`;
+  publishing mechanism per cloud (AWS Marketplace listing, GCP custom
+  image, KubeVirt OCI registry, etc.) documented. Goes in
+  `metacraft/ah-vm-image-templates/docs/cloud-image-distribution.md`.
+
+# Phase 3 — Per-adapter implementation (CV16+)
+
+Each adapter gets its own milestone-set: implementation spec →
+adapter binary → base-image recipe → publishing pipeline →
+integration verification. Numbering allocated when Phase 2 ships.
+
+Tentative order of implementation (prioritizing the highest-value
+combinations first):
+
+| Order | Adapter | Notes |
+|-------|---------|-------|
+| CV16+ | **Hetzner** | Simplest public cloud API; no marketplace overhead; good first public-cloud target. |
+| CV20+ | **Kubernetes (KubeVirt)** | Highest leverage for self-hosted users; can be tested with Incus. |
+| CV24+ | **DigitalOcean** | Simple API, well-documented. |
+| CV28+ | **AWS** | Highest market share; most complex auth + image flow. |
+| CV32+ | **GCP** | Second-highest market share. |
+| CV36+ | **Azure** | Third public-cloud target. |
+| CV40+ | **Nomad** | Self-hosted alternative. |
+| CV44+ | **OpenStack** | Larger surface than Kubernetes but well-specified. |
+| CV48+ | **Oracle** | Smaller market but free-tier is attractive. |
+| CV52+ | **OVH** | Public-cloud is OpenStack-based; share code with CV44. |
