@@ -850,17 +850,73 @@ checks completeness.
 
 # Phase 2 — Design (CV13–CV15)
 
-## CV13 — Adapter protocol design — **Pending**
+## CV13 — Adapter protocol design — **Completed (2026-06-10)**
 
-- **Goal**: Specify the JSON protocol over stdin/stdout. Lives in a
-  new spec file `specs/Public/Cloud-VM-Adapter-Protocol.md`. New
-  crate `crates/ah-cloud-adapter-proto/` defines the wire types,
-  versioning policy, contract-test battery.
-- **Verification**:
-  - Protocol-version negotiation works.
-  - Round-trip JSON for every operation.
-  - A reference no-op adapter at
-    `crates/ah-cloud-adapter-noop/` passes the contract battery.
+- **Spec deliverable**: `specs/Public/Cloud-VM-Adapter-Protocol.md`
+  (~3500 words + JSON-schema-style request/response shapes for every
+  op + a per-research-item mapping table). Synthesises all 55
+  numbered items from CV1–CV10 (CV1: 5, GCP: 5, AZ: 5, OCI: 5, HC: 3,
+  OVH: 5, DO: 6, KS: 9, NM: 7, OS: 5) into a single versioned JSON
+  protocol over stdin/stdout. Only deferral is **KS-1 streaming-mode
+  `provision`** (event-stream variant) → protocol_version 2.
+- **Crate deliverables**:
+  - `crates/ah-cloud-adapter-proto/` — wire types + contract-test
+    battery (`battery.rs`). Module layout: `version`, `provision`,
+    `lifecycle`, `image`, `snapshot`, `restore`, `console`, `watch`,
+    `error`, `capabilities`, `auth`, `locality`, `battery`.
+    Top-level `Request` enum is `#[serde(tag = "op")]` so the JSON
+    discriminator round-trips. 13 mandatory ops:
+    `version`, `probe`, `provision`, `destroy`, `list`,
+    `attach_disk`, `snapshot_volume`, `snapshot_vm`, `restore`,
+    `get_console`, `watch_events`, `build_image`, `wait_operation`.
+  - `crates/ah-cloud-adapter-noop/` — reference adapter
+    (`ah-cloud-noop` binary) returning canned responses for every op.
+- **Capability bits** (24): `ttl_enforcement`, `stop_pauses_billing`,
+  `is_authoritative_cost`, `cost_api_available`,
+  `snapshot_disrupts_uptime`, `snapshot_vm_destructive_only`,
+  `in_place_restore`, `from_url`, `images_are_region_scoped`,
+  `image_visibility_states`, `tag_query_max_predicates`,
+  `metadata_exposes_tags`, `hot_plug_disk`, `in_vm_identity`,
+  `bootstrap_requires_human_consent`, `auth_surfaces`,
+  `network_kinds`, `session_group_destroy`, `async_supported_ops`,
+  `watch_events_kinds`, `runtime_probed`, `per_driver_capabilities`,
+  `microversion`, `ext`.
+- **Error vocabulary** (17 canonical codes + `vendor_*` extension):
+  `quota_exceeded`, `capacity_unavailable`, `auth_failed`,
+  `permission_denied`, `not_found`, `conflict`, `transient`,
+  `throttled`, `not_supported`, `network_kind_unsupported`,
+  `not_supported_for_existing_vm`, `license_acceptance_required`,
+  `protocol_error`, `protocol_version_unsupported`,
+  `bootstrap_consent_required`, `adapter_misconfigured`,
+  `internal_error`.
+- **Verification (Deliverable 3 + tests)**:
+  - 62 tests run via `cargo nextest run -p ah-cloud-adapter-proto -p
+    ah-cloud-adapter-noop --no-fail-fast` —
+    **`Summary [0.852s] 62 tests run: 62 passed, 0 skipped`**.
+  - 61 unit tests cover JSON round-trip for every request/response
+    type, the `Request` discriminator, the error-code enum, all 8
+    TTL enforcement values, all `NetworkSpec` variants, all `DiskSpec`
+    variants, `RestoreResponse` for both `Vm` and `Disk` shapes,
+    `Capabilities::noop` round-trip, and negative cases (empty
+    request, unknown op).
+  - 1 cross-crate integration test
+    (`crates/ah-cloud-adapter-noop/tests/battery.rs`,
+    `noop_adapter_passes_full_contract_battery`) spawns the
+    `ah-cloud-noop` binary 14 times — once per canonical op plus a
+    negative "unknown op → protocol_error" probe — and asserts every
+    op-row passes (`ContractTestReport::all_passed`).
+  - `pub fn contract_test_battery(adapter_binary: &Path) ->
+    ContractTestReport` is the public entry point CV14+/per-adapter
+    M's will reuse.
+- **Deferred**:
+  - **KS-1 streaming `provision`** → protocol_version 2.
+  - **`probe`-time auth-shape negotiation reuse** (caching the probe
+    result across adapter invocations) → CV14 (lifecycle persistence
+    is the natural owner of the probe cache).
+  - **JSON-Schema-file artefacts** for downstream tooling
+    (TypeScript clients, OpenAPI gateways): the Rust types are the
+    source of truth; emitting JSON Schema is a CV15+ concern if/when
+    a non-Rust adapter author needs it.
 
 ## CV14 — VM lifecycle persistence + crash recovery — **Pending**
 

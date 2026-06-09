@@ -1057,6 +1057,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-cloud-adapter-noop"
+version = "0.2.0"
+dependencies = [
+ "ah-cloud-adapter-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ah-cloud-adapter-proto"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-command-trace-client"
 version = "0.2.0"
 dependencies = [
