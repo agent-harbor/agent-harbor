@@ -619,12 +619,91 @@ checks completeness.
   per concurrent Nomad lane — **smaller than CV8**, so K8s and Nomad
   lanes can co-exist in one CI VM.
 
-## CV10 — OpenStack (Nova + Glance) — **Pending**
+## CV10 — OpenStack (Nova + Glance) — **Completed (2026-06-09)**
 
-- **Goal**: `specs/Research/Cloud-VM-OpenStack.md`.
-- **Coverage**: Nova instance lifecycle; Glance image upload; Heat
-  templates; auth (Keystone tokens, application credentials); image
-  formats; volume snapshots.
+- **Deliverable**: `specs/Research/Cloud-VM-OpenStack.md` (~5057 words).
+- **Summary**: Third "user controls the substrate" target after CV8
+  (KubeVirt) and CV9 (Nomad), with two distinguishing properties: (1)
+  OpenStack is the **canonical "cloud-shape" cloud** — HTTP RPC with a
+  flat one-object-per-VM model where Nova servers behave like EC2
+  instances, Glance images like AMIs, Cinder volumes like EBS, Keystone
+  tokens like IAM Identity Center; every CV1–CV7 mental model
+  transfers without adjustment. (2) **Largest intra-cloud variance in
+  the campaign** — Mitaka (2016) through Flamingo (2025.2) all live in
+  production, so `probe` is mandatory and microversion-aware. Nova's
+  `(status, task_state)` two-axis state machine is the **prototype
+  that Azure and KubeVirt imitate** (invented circa 2010). `rebuild`
+  is the **oldest in-place re-image primitive in any cloud** —
+  preserves UUID, ports, floating IPs, MAC, SSH host keys — maps
+  cleanly to AZ-2 `restore.target_vm_id`. Image distribution via
+  Glance with **four-state visibility** (`private | shared |
+  community | public`), Packer-OpenStack as cross-cloud build path.
+  Auth is Keystone v3 with four shapes (password / application
+  credential / token re-scope / federation); recommended adapter
+  profile is **application credentials with optional `access_rules`**
+  (Train+) — closest analog of OVH's three-token `accessRules` but
+  without the interactive consent step (OVH-4 explicitly does not
+  apply). **No standard cost API**: Ceilometer deprecated, Gnocchi
+  unmaintained, Panko removed, CloudKitty niche — `cost: null` is the
+  default response; operator-supplied price map is the portable path.
+  Boot-from-volume is the AH default (unlocks Cinder snapshot/restore
+  + live migration). Mocking is the **richest in the campaign**:
+  DevStack inside Incus with nested KVM (~8 GB RAM, ~40 GB disk, ~30
+  min first boot, ~3 min per battery) is the CV12 primary integration
+  backend; cassette-based `responses`/`vcr.py` for fast unit tests.
+  Shell + `openstack` CLI v0 (~700–900 LoC), migration to a shared
+  `ah-cloud-openstack-lib` Python package consumed by both
+  `ah-cloud-openstack` and `ah-cloud-ovh`. **OpenStack is the only
+  CV1–CV10 cloud where the official Python SDK is unambiguously the
+  right runtime** (AWS/GCE/Azure/OCI all have strong Rust stories).
+  Sequencing: CV44+ before OVH at CV52+ confirmed; **85% code-share
+  with OVH re-confirmed**, with OVH's remaining ~15% being three-token
+  signing (~150 LoC), bootstrap TUI (~200 LoC), `GET /cloud/price`
+  (~50 LoC), and wrapper niceties.
+- **Protocol issues raised** — all CV1 issues apply (no async event
+  channel, narrow console field, `snapshot_vm`/`snapshot_volume`
+  split, exit-code-1 lumping, `attach_disk.mount_path` polymorphism).
+  OpenStack-specific additions (five — small count because OpenStack
+  is the *prototype* several prior items copied; distinctiveness is
+  intra-cloud variance, not new capability surface):
+  1. **OS-1 (shared-secret in-VM auth)**: restates HC-1 / OVH-1 — no
+     cloud-signed in-VM identity (Nova metadata mints neither JWTs nor
+     X.509). Cross-cuts CV5, CV6, CV7, CV10.
+  2. **OS-2 (`achieved_enforcement: heat_stack`)**: extends KS-3
+     (`cluster_cronjob`). When Heat is present, AH packages the
+     session as a Heat stack with a wall-clock-alarm-triggered
+     auto-delete; cascades the entire session's resources. Durability
+     comparable to `cloud_delete` without cloud-side native TTL.
+  3. **OS-3 (microversion-pinning probe)**: strong extension of KS-9.
+     The `probe` op should accept an optional target microversion and
+     return a `(snapshot, microversion)` tuple, re-probable at lower
+     microversion to widen compatibility. Same shape will help any
+     multi-version REST cloud — not OpenStack-only.
+  4. **OS-4 (AZ enters resource-scoping)**: Cinder volumes are
+     project+AZ-scoped (attach fails on AZ mismatch); networks
+     project+region; floating IPs project+network. The GCP-4 locality
+     bundle should attach `availability_zone` as a **first-class**
+     field. Cross-cuts CV1 (AWS AZ) and CV2 (GCE zone).
+  5. **OS-5 (four-state image visibility)**: DO-4 captured "images
+     are region-scoped"; OpenStack adds the `private | shared |
+     community | public` visibility axis. CV13's
+     `build_image`/`publish_image` op needs a `visibility` enum;
+     AWS/GCP/Azure map to a subset; OpenStack populates all four.
+- **CV12 (Incus harness) notes**: DevStack-in-Incus is the flagship
+  integration lane. Incus VM with `raw.qemu: "-cpu host"` (nested
+  KVM), ~4 vCPU, ~8 GB RAM, ~40 GB disk; cloud-init installs `git` +
+  Python, creates the `stack` user with passwordless sudo, writes
+  `/opt/stack/local.conf` (admin/db/rabbit/service passwords + enabled
+  services), clones `opendev.org/openstack/devstack`, runs
+  `./stack.sh`. First boot ~30–45 min; cache the booted DevStack
+  image as an Incus snapshot for re-use across runs (~3 min per
+  subsequent provision-snapshot-restore-destroy battery). Heavier
+  than CV9 Nomad (~2–3 GB) and CV8 KubeVirt (~3–5 GB) — **Apple
+  Silicon and stock GH-Actions runners cannot host this lane**;
+  Linux CI with nested KVM only. MicroStack (~4 GB RAM, snap-based,
+  no Heat/Octavia by default) is the resource-constrained alternative;
+  Kolla-Ansible all-in-one (~12 GB RAM) is useful for CV15 image-build
+  pipeline testing.
 
 ## CV11 — Public-cloud mocking strategies — **Pending**
 
