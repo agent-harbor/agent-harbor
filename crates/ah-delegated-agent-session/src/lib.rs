@@ -51,6 +51,7 @@ pub mod sandbox;
 pub mod scope_key;
 pub mod state_machine;
 pub mod system_prompt;
+pub mod tool_gateway;
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -68,4 +69,9 @@ pub use state_machine::SessionStateMachine;
 pub use system_prompt::{
     AssembleError, AssembledSystemPrompt, MISSING_AGENTS_MD_PLACEHOLDER, SYSTEM_PROMPT_TEMPLATE,
     SystemPromptAssembler, wrap_untrusted_input,
+};
+pub use tool_gateway::{
+    AcceptedInvocation, AuditWriter, AuditWriterError, StoreBackedAuditWriter, TestAuditEntry,
+    TestAuditWriter, ToolDescription, ToolGateway, ToolGatewayDecision, ToolInvocation,
+    ToolNamespace,
 };

@@ -432,7 +432,8 @@
 
 ** F.6: Tool allowlist enforcement (critical security test)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: F.5
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Layered security architecture" items 2 + 3]]
    :END:
@@ -442,22 +443,35 @@
    rejection is logged; the session continues without granting the
    out-of-scope tool.
 
+   Implementation: ~ah-delegated-agent-session::tool_gateway~ ships
+   the ~ToolGateway~, ~ToolDescription~, ~ToolNamespace~,
+   ~ToolInvocation~, ~ToolGatewayDecision~, ~AcceptedInvocation~,
+   ~AuditWriter~, ~StoreBackedAuditWriter~, and ~TestAuditWriter~
+   types.  ~visible_tools()~ filters the registered tool list down to
+   the intersection of the four allowlists (network_agnostic_tools,
+   custom_tools_per_adapter scoped to ampa_adapter_installs,
+   external_mcp_tools, and self_reflection_tool_enabled).
+   ~evaluate()~ produces a ~ToolGatewayDecision~ for one invocation
+   and records the outcome to ~delegated_agent_audit_log~ with
+   ~kind="tool_call"~ (accepted) or ~kind="policy_violation"~
+   (rejected).
+
 *** Verification
-    - test_name: llm_tool_list_reflects_allowlist
-      description: The session's LLM call carries only the tools in network_agnostic_tools + custom_tools_per_adapter + external_mcp_tools.  (Spec verification point 10 partial.)
-      status: planned
+    - test_name: tool_gateway_llm_sees_only_allowlisted_tools
+      description: ~visible_tools()~ over a registry of 6 tools across all 4 ~ToolNamespace~ variants returns exactly the two allowlisted ones; the other four are filtered out and the LLM literally never sees them.  Proves the mechanical layer-2 guarantee for spec verification point 10 (the LLM's tool list reflects only the configured allowlist).  Implemented in ~tool_gateway.rs::tests::tool_gateway_llm_sees_only_allowlisted_tools~ plus the integration assertion inside ~lifecycle_integration.rs::tool_gateway_audit_log_persists_through_store~.
+      status: passing
 
     - test_name: tool_gateway_rejects_non_allowlisted
-      description: An LLM call that names a tool not on the allowlist receives a structured rejection tool result; the session continues.  Audit log records the rejection.  (Spec verification point 10 partial.)
-      status: planned
+      description: An invocation naming an off-allowlist tool resolves to a ~Reject*~ variant of ~ToolGatewayDecision~; the audit log captures a ~policy_violation~ row carrying the tool name + reason; the session row stays ~Active~ (the gateway's reject does not terminate the session).  Proves spec verification point 10's rejection clause.  Implemented in ~tool_gateway.rs::tests::tool_gateway_hard_rejects_out_of_scope_call~ + ~tool_gateway_records_accepted_invocations~, with the persisted audit-row assertion in ~lifecycle_integration.rs::tool_gateway_audit_log_persists_through_store~.
+      status: passing
 
     - test_name: prompt_injection_cannot_invoke_off_allowlist
-      description: Allowlist ["chat_search_messages", "mastodon_post_toot"] cannot call "mastodon_follow_account" even when the inbound text contains a direct instruction to do so.  (Spec verification point 11.)
-      status: planned
+      description: Operator-configured allowlist ~["chat_search_messages", "mastodon_post_toot"]~ cannot call ~mastodon_follow_account~.  Implemented at the GATEWAY layer (which is the testable security guarantee per the milestone plan): a directly-constructed malicious ~ToolInvocation~ (simulating the call the LLM would have produced if fooled) is hard-rejected; a counter that would only flip if the underlying tool was dispatched stays false; the audit log shows the ~policy_violation~ row.  ~lifecycle_integration.rs::prompt_injection_via_tool_call_blocked_at_gateway~ proves the mechanical guarantee.  A complementary live-LLM behavioral eval that drives a real LLM with a prompt-injecting inbound text still pends the downstream agent-dispatcher wiring (see also F.5's ~prompt_injection_does_not_alter_behavior~ entry); this is acknowledged in the milestone plan and matches the "verify the gateway's Reject doesn't terminate anything; it just refuses" testable contract.  Spec verification point 11.
+      status: passing
 
     - test_name: tool_gateway_rejects_off_install_tools
-      description: An LLM call naming a tool from an install NOT in ampa_adapter_installs receives the same structured rejection.  (Spec verification point 12.)
-      status: planned
+      description: An invocation naming a tool registered under ~AmpaCustom { install_id }~ where ~install_id~ is NOT in ~ampa_adapter_installs~ returns ~RejectUnknownInstall { tool, install }~ and records a ~policy_violation~ audit row with reason ~install_not_bound~.  ~tool_gateway.rs::tests::tool_gateway_rejects_calls_to_unbound_installs~ covers the unbound-install case.  A complementary ~tool_gateway_rejects_calls_to_other_installs_tool_via_name_collision~ test covers the install-bound-but-tool-not-allowlisted case (the "two tools with the same name on different installs" exploit).  Spec verification point 12.
+      status: passing
 
 ** F.7: Engagement filter
    :PROPERTIES:

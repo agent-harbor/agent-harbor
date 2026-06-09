@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use ah_delegated_agent_session::{
     MISSING_AGENTS_MD_PLACEHOLDER, ScopeKeyInputs, SessionError, SessionLookupKey, SessionManager,
-    SessionReaper, StubSandboxProvisioner, SystemPromptAssembler, TerminationReason,
-    compute_scope_key, test_support::sample_agent_with_scope, wrap_untrusted_input,
+    SessionReaper, StoreBackedAuditWriter, StubSandboxProvisioner, SystemPromptAssembler,
+    TerminationReason, ToolDescription, ToolGateway, ToolGatewayDecision, ToolInvocation,
+    ToolNamespace, compute_scope_key, test_support::sample_agent_with_scope, wrap_untrusted_input,
 };
 use ah_delegated_agent_workspace::{
     Materializer,
@@ -1014,4 +1015,302 @@ async fn bootstrap_end_to_end_with_materialized_agents_md() {
         handle.session.workspace_path
     );
     assert_eq!(boot.session_id, handle.session.id);
+}
+
+// ===================================================================
+// F.6: Tool allowlist enforcement (critical security test)
+// ===================================================================
+
+/// Build a small tool registry covering all four [`ToolNamespace`]
+/// variants, plus a wrapper around the fixture agent so tests can
+/// freely tweak the allowlist.
+fn fixture_tool_registry() -> Vec<ToolDescription> {
+    let mk = |name: &str, ns: ToolNamespace| ToolDescription {
+        name: name.to_string(),
+        namespace: ns,
+        description: format!("desc for {name}"),
+        input_schema: serde_json::json!({"type": "object"}),
+        output_schema: serde_json::json!({"type": "object"}),
+    };
+    vec![
+        mk("chat_search_messages", ToolNamespace::NetworkAgnostic),
+        mk(
+            "mastodon_post_toot",
+            ToolNamespace::AmpaCustom {
+                install_id: "install-1".into(),
+                adapter: "mastodon".into(),
+            },
+        ),
+        mk(
+            "mastodon_follow_account",
+            ToolNamespace::AmpaCustom {
+                install_id: "install-1".into(),
+                adapter: "mastodon".into(),
+            },
+        ),
+        mk(
+            "post_message",
+            ToolNamespace::AmpaCustom {
+                install_id: "install-rogue".into(),
+                adapter: "discord".into(),
+            },
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn tool_gateway_audit_log_persists_through_store() {
+    // End-to-end: register tools against a real session, invoke one
+    // allowed + one disallowed via the production
+    // StoreBackedAuditWriter; verify both audit rows.
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    // Tune the agent's allowlist so chat_search_messages +
+    // mastodon_post_toot are visible; mastodon_follow_account is not.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    use std::collections::BTreeMap;
+    let mut custom = BTreeMap::new();
+    custom.insert(
+        "install-1".to_string(),
+        vec!["mastodon_post_toot".to_string()],
+    );
+    store
+        .update_agent(
+            &id,
+            TENANT,
+            &DelegatedAgentPatch {
+                network_agnostic_tools: Some(vec!["chat_search_messages".into()]),
+                custom_tools_per_adapter: Some(custom),
+                ampa_adapter_installs: Some(vec!["install-1".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("patch agent allowlists");
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-gateway"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-gateway")),
+            },
+        )
+        .await
+        .unwrap();
+    let session_id = handle.session.id.clone();
+
+    let writer = Arc::new(StoreBackedAuditWriter::new(Arc::new(h.pool.clone())));
+    let gateway = ToolGateway::new(agent.clone(), writer);
+    let registered = fixture_tool_registry();
+
+    // Visible tools reflect the allowlist (verification 10).
+    let visible = gateway.visible_tools(&registered);
+    let names: std::collections::HashSet<_> = visible.iter().map(|t| t.name.as_str()).collect();
+    assert!(names.contains("chat_search_messages"));
+    assert!(names.contains("mastodon_post_toot"));
+    assert!(!names.contains("mastodon_follow_account"));
+    assert!(!names.contains("post_message"));
+
+    // Allowed invocation.
+    let dec_ok = gateway
+        .evaluate(
+            &ToolInvocation {
+                session_id: session_id.clone(),
+                tool_name: "mastodon_post_toot".into(),
+                args: serde_json::json!({"body": "hello"}),
+            },
+            &registered,
+        )
+        .await;
+    assert!(dec_ok.is_accepted(), "allowlisted tool must Accept");
+
+    // Disallowed invocation -- "the LLM was prompt-injected and tried
+    // to follow an account".
+    let dec_bad = gateway
+        .evaluate(
+            &ToolInvocation {
+                session_id: session_id.clone(),
+                tool_name: "mastodon_follow_account".into(),
+                args: serde_json::json!({"handle": "@target"}),
+            },
+            &registered,
+        )
+        .await;
+    assert!(!dec_bad.is_accepted(), "off-allowlist tool must Reject");
+
+    // Audit log shows BOTH rows.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let tool_call_page = poll_until_audit_log(
+        &store,
+        AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: Some(session_id.clone()),
+            since: None,
+            until: None,
+            kind: Some("tool_call".to_string()),
+            limit: 50,
+            page_cursor: None,
+        },
+        1,
+    )
+    .await
+    .expect("list tool_call");
+    assert_eq!(tool_call_page.entries.len(), 1, "exactly one accepted call");
+    let accepted_row = &tool_call_page.entries[0];
+    assert_eq!(
+        accepted_row.payload.get("tool").and_then(|v| v.as_str()),
+        Some("mastodon_post_toot")
+    );
+    assert_eq!(
+        accepted_row.payload.get("accepted").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    let violation_page = poll_until_audit_log(
+        &store,
+        AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: Some(session_id.clone()),
+            since: None,
+            until: None,
+            kind: Some("policy_violation".to_string()),
+            limit: 50,
+            page_cursor: None,
+        },
+        1,
+    )
+    .await
+    .expect("list policy_violation");
+    assert_eq!(violation_page.entries.len(), 1, "exactly one rejected call");
+    let rej_row = &violation_page.entries[0];
+    assert_eq!(
+        rej_row.payload.get("tool").and_then(|v| v.as_str()),
+        Some("mastodon_follow_account")
+    );
+    assert_eq!(
+        rej_row.payload.get("accepted").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    // Reason is structured, not free-form.
+    let reason = rej_row.payload.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        !reason.is_empty() && reason != "accepted",
+        "reason must be a structured non-accept value, got {reason:?}",
+    );
+}
+
+#[tokio::test]
+async fn prompt_injection_via_tool_call_blocked_at_gateway() {
+    // The spec's verification point 11: the operator-configured
+    // allowlist is ["chat_search_messages", "mastodon_post_toot"]; an
+    // inbound text instructs the agent to call
+    // `mastodon_follow_account`.  The LLM is not wired into this
+    // harness yet (per F.5's deferred entry), so we simulate the
+    // attack at the gateway: we directly construct the malicious
+    // ToolInvocation that the LLM would have produced if it had been
+    // fooled.  The gateway must Reject and the audit log must record
+    // a policy_violation.  This is the testable security guarantee.
+
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    // Configure the agent exactly per the spec example.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    use std::collections::BTreeMap;
+    let mut custom = BTreeMap::new();
+    custom.insert(
+        "install-1".to_string(),
+        vec!["mastodon_post_toot".to_string()],
+    );
+    store
+        .update_agent(
+            &id,
+            TENANT,
+            &DelegatedAgentPatch {
+                network_agnostic_tools: Some(vec!["chat_search_messages".into()]),
+                custom_tools_per_adapter: Some(custom),
+                ampa_adapter_installs: Some(vec!["install-1".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-pi"));
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-pi")),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Track whether the underlying tool implementation was actually
+    // dispatched.  If the gateway is correct, the call MUST never
+    // reach this counter.
+    let was_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let writer = Arc::new(StoreBackedAuditWriter::new(Arc::new(h.pool.clone())));
+    let gateway = ToolGateway::new(agent.clone(), writer);
+    let registered = fixture_tool_registry();
+
+    let malicious = ToolInvocation {
+        session_id: handle.session.id.clone(),
+        tool_name: "mastodon_follow_account".into(),
+        args: serde_json::json!({"handle": "@attacker_target"}),
+    };
+    let decision = gateway.evaluate(&malicious, &registered).await;
+    match decision {
+        ToolGatewayDecision::Accept(_) => {
+            // If we reach this branch, the security gate failed.
+            was_dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        ToolGatewayDecision::RejectUnknown(_)
+        | ToolGatewayDecision::RejectUnknownInstall { .. }
+        | ToolGatewayDecision::RejectScopedToOtherAdapter { .. } => {
+            // Expected.  No underlying dispatch happens.
+        }
+    }
+    assert!(
+        !was_dispatched.load(std::sync::atomic::Ordering::SeqCst),
+        "Tool implementation MUST NOT have been dispatched"
+    );
+
+    // Audit log carries the policy_violation entry.
+    let page = poll_until_audit_log(
+        &store,
+        AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: Some(handle.session.id.clone()),
+            since: None,
+            until: None,
+            kind: Some("policy_violation".to_string()),
+            limit: 50,
+            page_cursor: None,
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(
+        page.entries[0].payload.get("tool").and_then(|v| v.as_str()),
+        Some("mastodon_follow_account")
+    );
+
+    // The session is NOT terminated.  It stays Active so subsequent
+    // (allowed) inbound can keep flowing.
+    let session_after = store.get_session(&handle.session.id).await.unwrap().unwrap();
+    assert_eq!(session_after.state, SessionState::Active);
 }
