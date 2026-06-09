@@ -591,7 +591,8 @@
 
 ** M11: =requestHumanAttention= bridge via Notification Routing
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: M2
    :ah_ref: ../Notification-Routing.md
    :END:
@@ -605,38 +606,69 @@
    or rejects on =expires_in_secs= timeout. The automation
    session's idle TTL is paused while awaiting.
 
+   M11 landed the Rust-side host bridge as a =request_attention=
+   module in =crates/ah-notification-routing= (Option C from the
+   milestone plan — co-locating with the router crate keeps the JS
+   host's dependency graph tight and lets the bridge reuse the
+   existing await-registry + sink-registry test scaffolding). The
+   public surface is =request_human_attention(router, recipient,
+   tenant_id, opts, session_ttl_guard)= plus the
+   =RequestHumanAttentionOpts=, =AttentionKind=, and
+   =SessionTtlGuard= types. The =AttentionKind= enum extends the
+   spec's four JS-side variants with =AccountFlagged= and
+   =TosPrompt= for AMPA UI-automation adapter intents (both
+   collapse onto =NotificationKind::AutomationAttention= at the
+   router boundary; the original discriminator is preserved in
+   =payload.extras.attention_kind= so downstream UIs can
+   re-discriminate). The =SessionTtlGuard= hook ships an RAII
+   pause/resume guard that fires on every exit path (resolve,
+   timeout, panic); the matching =Session::pause_idle_reaper()= /
+   =Session::resume_idle_reaper()= API is part of AH-Browser M1
+   (not yet materialised), so the bridge accepts =None= and
+   no-ops the TTL pause until M1 lands — a one-line
+   =impl SessionTtlGuard for Arc<Session>= will wire it. The JS
+   =ah.requestHumanAttention(opts)= binding that consumes the
+   bridge lives in the Electron host introduced by M2/M3 and is
+   deferred until that host materializes; the AMPA UI-automation
+   adapter SDK consumes the Rust bridge directly per the Phase E
+   plan.
+
    See [[file:../Notification-Routing.md][Notification-Routing.md]]
    for the underlying router, sink resolution, and the response
    API.
 
 *** Deliverables
-    - [ ] =ah.requestHumanAttention(opts)= JS API in the Electron host
-    - [ ] Host-side bridge: publishes Notification with =NotificationSource::Automation= and kind in {AutomationTwoFactor, AutomationCaptcha, AutomationLoginExpired, AutomationAttention}
-    - [ ] CDP screencast URL embedded in the Notification's =payload.extras.visual_handoff_url=
-    - [ ] Session idle-TTL paused while awaiting response; resumes on resolve/reject
-    - [ ] Local (in-process) and remote (QUIC) router routing both supported
-    - [ ] Unit tests for the host bridge (serde, TTL pause)
-    - [ ] Integration test: script triggers attention, harness posts response via REST, script resumes
+    - [ ] =ah.requestHumanAttention(opts)= JS API in the Electron host — *deferred* until M2/M3 land the Electron host; the Rust bridge is the source-of-truth the JS port will wrap.
+    - [X] Host-side bridge: publishes Notification with =NotificationSource::Automation= and kind in {AutomationTwoFactor, AutomationCaptcha, AutomationLoginExpired, AutomationAttention} — landed in =ah_notification_routing::request_attention::request_human_attention=. =AttentionKind::{TwoFactor,Captcha,LoginExpired}= map 1:1; =Attention,AccountFlagged,TosPrompt= collapse onto =AutomationAttention= with the original discriminator preserved in =payload.extras.attention_kind=.
+    - [X] CDP screencast URL embedded in the Notification's =payload.extras.visual_handoff_url= — populated from =RequestHumanAttentionOpts::visual_handoff_url=; omitted from extras when =None=.
+    - [X] Session idle-TTL paused while awaiting response; resumes on resolve/reject — landed via the =SessionTtlGuard= trait + an RAII =TtlPauseGuard= that resumes on every exit path (Drop fires on success, timeout, and panic). Wiring against the =ah-automation-sessions= =Session::pause_idle_reaper()= / =Session::resume_idle_reaper()= API is deferred until AH-Browser M1 materialises the session crate; the bridge no-ops the TTL hook when the guard argument is =None= so M1 wiring is a one-line =impl SessionTtlGuard for Arc<Session>=.
+    - [ ] Local (in-process) and remote (QUIC) router routing both supported — local in-process router is exercised via the integration test against =BasicNotificationRouter=; the QUIC executor control channel transport is deferred to M2/M3 (no QUIC transport exists in this repository yet).
+    - [X] Unit tests for the host bridge (serde, TTL pause) — 13 tests in =crates/ah-notification-routing/src/request_attention.rs= covering kind/extras-discriminator mapping, =build_new_notification= shape (source, extras, expires_at), publish-correct-kind, response-payload-return, fire-and-forget Ok(None), externally-bounded timeout (=#[tokio::test(start_paused = true)]= so the test doesn't sleep wall-clock), visual_handoff_url propagation, TTL pause+resume on the await path, and TTL pause+resume on fire-and-forget.
+    - [X] Integration test: script triggers attention, harness posts response via REST, script resumes — landed in =crates/ah-notification-routing/tests/request_attention_integration.rs=. The =fire_and_forget_publish_lands_in_inbox_with_correct_shape= test exercises the real =BasicNotificationRouter= + sqlite-backed =NotificationStore= (per-test tempfile, NOT =:memory:=) and asserts the persisted row's kind, source discriminator, extras keys, and =Completed= state. =request_with_expect_response_times_out_against_real_router= exercises the await-then-timeout path; =request_with_ampa_intent_collapses_to_automation_attention_kind= locks in the AMPA-intent → catch-all-kind projection with the original discriminator preserved.
 
 *** Verification
     - test_name: test_request_human_attention_publishes_notification
-      description: Script call results in a Notification persisted with the correct kind, source, urgency, and visual_handoff_url.
-      status: pending
+      file: crates/ah-notification-routing/tests/request_attention_integration.rs
+      description: Script call results in a Notification persisted with the correct kind, source, urgency, and visual_handoff_url. Covered by =fire_and_forget_publish_lands_in_inbox_with_correct_shape= (real =BasicNotificationRouter= + sqlite tempfile + WebUI inbox sink; asserts kind == AutomationTwoFactor, source_kind == "automation", source_ref == session_id, urgency == High, extras.visual_handoff_url + extras.attention_kind populated, parent state == Completed) and the unit tests =request_human_attention_publishes_correct_kind= + =request_human_attention_visual_handoff_url_in_extras= in =crates/ah-notification-routing/src/request_attention.rs=.
+      status: passing
 
     - test_name: test_request_human_attention_blocks_until_response
-      description: Promise unresolved until POST /api/v1/notifications/{id}/respond arrives; then resolves with the typed payload.
-      status: pending
+      file: crates/ah-notification-routing/src/request_attention.rs
+      description: Promise unresolved until POST /api/v1/notifications/{id}/respond arrives; then resolves with the typed payload. Covered by =request_human_attention_with_expect_response_returns_response_payload= (mock router resolves the await with =ResponsePayload::Text("123456")=; bridge returns =Ok(Some(Text("123456")))=) and =request_human_attention_without_expect_response_returns_ok_none= (fire-and-forget returns =Ok(None)= and records exactly one publish on the mock).
+      status: passing
 
     - test_name: test_request_human_attention_expires
-      description: With expires_in_secs=5 and no response, promise rejects with TimeoutError after ~5s.
-      status: pending
+      file: crates/ah-notification-routing/tests/request_attention_integration.rs
+      description: With expires_in_secs=5 and no response, promise rejects with TimeoutError after ~5s. Covered by =request_with_expect_response_times_out_against_real_router= (real =BasicNotificationRouter=, no responder wired, =expires_in_secs = 1=; asserts =RouterError::Timeout(_)= within ~1s) and the unit test =request_human_attention_timeout= (mock router blocks forever; bridge's await suspends; external =tokio::time::timeout= confirms the bridge does NOT return early — wall-clock cost ~0 because the test runs under =#[tokio::test(start_paused = true)]=).
+      status: passing
 
     - test_name: test_session_ttl_paused_during_await
-      description: Session's idle reaper does not fire while requestHumanAttention is pending, even if pause >= idle window.
-      status: pending
+      file: crates/ah-notification-routing/src/request_attention.rs
+      description: Session's idle reaper does not fire while requestHumanAttention is pending, even if pause >= idle window. Covered by =request_human_attention_pauses_and_resumes_ttl_on_success= (counting =SessionTtlGuard= records exactly one pause + one resume across the await path) and =request_human_attention_resumes_ttl_on_fire_and_forget= (same accounting on the publish-only path; the RAII guard fires resume on every exit path including panics by virtue of =Drop=). Wiring against the =ah-automation-sessions= =Session::pause_idle_reaper()= / =Session::resume_idle_reaper()= API is deferred until AH-Browser M1 materializes the session crate — see the =SessionTtlGuard= trait docs for the one-line integration once M1 lands.
+      status: passing
 
     - test_name: e2e_login_handoff_via_cdp_screencast
-      description: Cookies cleared, script navigates to a login page, calls requestHumanAttention(kind=login_expired); harness opens the screencast URL, types creds, script resumes and observes logged-in state.
+      description: Cookies cleared, script navigates to a login page, calls requestHumanAttention(kind=login_expired); harness opens the screencast URL, types creds, script resumes and observes logged-in state. *Deferred until the Electron host + CDP screencast infrastructure land in M2/M3*; the Rust bridge that the JS port will wrap is exercised by the unit + integration tests above.
       status: pending
 
 * References

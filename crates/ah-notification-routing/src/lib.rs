@@ -32,6 +32,7 @@ pub mod handlers;
 pub mod model;
 pub mod publish_await;
 pub mod reaper;
+pub mod request_attention;
 pub mod resolver;
 pub mod router;
 pub mod sink;
@@ -55,6 +56,10 @@ pub use model::{
 };
 pub use publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
 pub use reaper::{DEFAULT_REAPER_INTERVAL, TtlReaper};
+pub use request_attention::{
+    AttentionKind, RequestHumanAttentionOpts, SessionTtlGuard, build_new_notification,
+    request_human_attention,
+};
 pub use resolver::{ResolverError, RouteResolver, match_filter};
 pub use router::{
     BasicNotificationRouter, DEFAULT_AWAIT_TIMEOUT, NotificationRouter, ResolvedNotification,
