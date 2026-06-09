@@ -241,9 +241,13 @@ pub struct CommonAgentFlags {
     #[arg(long, value_name = "URL")]
     pub llm_api_proxy_url: Option<String>,
 
-    /// VM orchestrator backend (auto, lima, qemu, hyperv, virtualbox)
+    /// VM orchestrator backend (auto, tart, lima, qemu, hyperv, virtualbox)
     #[arg(long, default_value = "auto")]
     pub vm_orchestrator: String,
+
+    /// Guest OS to target when picking a VM orchestrator (auto, macos, linux)
+    #[arg(long, default_value = "auto")]
+    pub vm_guest_os: String,
 
     /// Name of an existing VM to use for VM-based sandboxing
     #[arg(long)]
@@ -391,6 +395,7 @@ impl CommonAgentFlags {
             sandbox: sandbox_enabled,
             sandbox_type: self.sandbox_type,
             vm_orchestrator: self.vm_orchestrator,
+            vm_guest_os: self.vm_guest_os,
             vm_name: self.vm_name,
             allow_network: self.allow_network,
             allow_containers: self.allow_containers,
@@ -463,6 +468,7 @@ mod tests {
             agent_ui_style: AgentUiStyle::Native,
             llm_api_proxy_url: None,
             vm_orchestrator: "auto".to_string(),
+            vm_guest_os: "auto".to_string(),
             vm_name: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,

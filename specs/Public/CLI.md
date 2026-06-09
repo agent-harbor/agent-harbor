@@ -3087,12 +3087,13 @@ When `--sandbox-type vm` is specified together with `--sandbox`, the agent execu
 
 Additional CLI flags for VM sandbox mode:
 
-- `--vm-orchestrator <auto|lima|qemu|hyperv|virtualbox>`: Select the VM backend (default: `auto`). Auto-detection tries Lima on macOS, QEMU on Linux, Hyper-V on Windows.
+- `--vm-orchestrator <auto|tart|lima|qemu|hyperv|virtualbox>`: Select the VM backend (default: `auto`). Auto-detection on macOS prefers Tart for macOS guests (per [Dev-VM-Sessions.md](Dev-VM-Sessions.md)) and Lima for Linux guests; on Linux it tries QEMU, on Windows Hyper-V.
+- `--vm-guest-os <auto|macos|linux>`: Guest operating system to target (default: `auto`). On macOS hosts `auto` resolves to `macos` (so Tart wins under `--vm-orchestrator auto`); elsewhere it resolves to `linux`. Set explicitly to bias auto-detection or to select Tart's `tart-linux-arm` variant over the `tart-macos` variant.
 - `--vm-name <NAME>`: Use a specific existing VM instead of creating a temporary one. When omitted, a temporary VM is created and cleaned up after execution.
 
 Execution flow:
 
-1. **Select VM orchestrator**: Detects or creates the orchestrator backend based on `--vm-orchestrator`. Currently supported: Lima (macOS). Coming soon: QEMU/KVM (Linux), Hyper-V (Windows), VirtualBox (cross-platform).
+1. **Select VM orchestrator**: Detects or creates the orchestrator backend based on `--vm-orchestrator` and `--vm-guest-os`. Currently supported: Tart (macOS host; macOS or Linux-ARM guest) and Lima (macOS host; Linux guests). Coming soon: QEMU/KVM (Linux), Hyper-V (Windows), VirtualBox (cross-platform).
 
 2. **Get or create VM**: If `--vm-name` is specified, uses the named VM (starting it if stopped). Otherwise, creates a temporary VM from the default image and starts it.
 

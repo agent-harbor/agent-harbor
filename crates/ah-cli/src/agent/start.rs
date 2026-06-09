@@ -350,9 +350,15 @@ pub struct AgentStartArgs {
     ///
     /// Controls which hypervisor or VM management tool is used for VM-based
     /// sandboxing. Supported values:
-    /// - `auto`: Auto-detect the best available backend (default). Tries Lima on
-    ///   macOS, QEMU on Linux, Hyper-V on Windows.
-    /// - `lima`: Use Lima (macOS only, requires `limactl` in PATH).
+    /// - `auto`: Auto-detect the best available backend (default). On macOS,
+    ///   prefers Tart for macOS guests (per Dev-VM-Sessions.md) and falls back
+    ///   to Lima for Linux guests. On Linux, QEMU is preferred; on Windows,
+    ///   Hyper-V.
+    /// - `tart`: Use Tart (macOS only, requires `tart` and `sshpass` in PATH).
+    ///   Supports both macOS and Linux-ARM guests; the guest is selected via
+    ///   `--vm-guest-os`.
+    /// - `lima`: Use Lima (macOS only, requires `limactl` in PATH). Linux
+    ///   guests only.
     /// - `qemu`: Use QEMU/KVM (Linux; not yet implemented).
     /// - `hyperv`: Use Hyper-V (Windows; not yet implemented).
     /// - `virtualbox`: Use VirtualBox (cross-platform; not yet implemented).
@@ -362,6 +368,22 @@ pub struct AgentStartArgs {
     /// [VM Orchestration spec]: https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/VM-Orchestration/VM-Orchestration-Overview.md
     #[arg(long, default_value = "auto")]
     pub vm_orchestrator: String,
+
+    /// Guest operating system to target when selecting a VM orchestrator.
+    ///
+    /// Influences auto-detection and the Tart backend's golden-image choice:
+    /// - `auto` (default): pick the natural guest for the host — `macos` on
+    ///   macOS hosts (so `--vm-orchestrator auto` prefers Tart), `linux`
+    ///   elsewhere.
+    /// - `macos`: macOS guest. Only Tart supports this today.
+    /// - `linux`: Linux guest. Lima (macOS), QEMU (Linux), or Tart's Linux-ARM
+    ///   variant.
+    ///
+    /// When `--vm-orchestrator` names a backend explicitly the orchestrator
+    /// honours this flag to pick its guest-specific variant where it has one
+    /// (e.g. Tart-macOS vs. Tart-Linux-ARM).
+    #[arg(long, default_value = "auto")]
+    pub vm_guest_os: String,
 
     /// Name of an existing VM to use for VM-based sandboxing.
     ///
@@ -2433,11 +2455,21 @@ impl AgentStartArgs {
             // Validate VM orchestrator flag when using VM sandbox type.
             if self.sandbox_type == "vm" {
                 match self.vm_orchestrator.as_str() {
-                    "auto" | "lima" | "qemu" | "hyperv" | "virtualbox" => {}
+                    "auto" | "tart" | "lima" | "qemu" | "hyperv" | "virtualbox" => {}
                     other => {
                         return Err(anyhow::anyhow!(
                             "Unsupported --vm-orchestrator '{}'. \
-                             Supported values: auto, lima, qemu, hyperv, virtualbox",
+                             Supported values: auto, tart, lima, qemu, hyperv, virtualbox",
+                            other
+                        ));
+                    }
+                }
+                match self.vm_guest_os.as_str() {
+                    "auto" | "macos" | "linux" => {}
+                    other => {
+                        return Err(anyhow::anyhow!(
+                            "Unsupported --vm-guest-os '{}'. \
+                             Supported values: auto, macos, linux",
                             other
                         ));
                     }
@@ -4520,15 +4552,78 @@ impl AgentStartArgs {
     /// Returns an error if no suitable orchestrator is available on this system,
     /// or if the requested backend is not yet implemented.
     pub fn create_vm_orchestrator(&self) -> anyhow::Result<Box<dyn VmOrchestrator>> {
+        // Resolve the requested guest OS. `auto` means "natural guest for the
+        // host" — macOS on macOS, linux elsewhere. This lets auto-detection
+        // prefer Tart (the only macOS-guest orchestrator today) on macOS
+        // hosts without forcing every caller to pass `--vm-guest-os macos`.
+        let requested_guest = self.vm_guest_os.as_str();
+        let effective_guest: &str = match requested_guest {
+            "auto" => {
+                if cfg!(target_os = "macos") {
+                    "macos"
+                } else {
+                    "linux"
+                }
+            }
+            other => other,
+        };
+
         match self.vm_orchestrator.as_str() {
             "auto" => {
-                // Try backends in platform-preference order.
+                // Try backends in platform-preference order, biased by the
+                // requested guest OS.
                 #[cfg(target_os = "macos")]
                 {
+                    // For macOS guests, prefer Tart (per Dev-VM-Sessions.md).
+                    if effective_guest == "macos" {
+                        if let Ok(tart) = ah_vm::backends::tart::TartOrchestrator::new_macos() {
+                            if tart.is_available() {
+                                tracing::info!(
+                                    "auto-detected Tart VM orchestrator (macOS guest)"
+                                );
+                                return Ok(Box::new(tart));
+                            }
+                        }
+                    }
+                    // For Linux guests, Lima is the natural choice on macOS.
+                    if effective_guest == "linux" {
+                        if let Ok(lima) = ah_vm::backends::lima::LimaOrchestrator::new() {
+                            if lima.is_available() {
+                                tracing::info!(
+                                    "auto-detected Lima VM orchestrator (Linux guest)"
+                                );
+                                return Ok(Box::new(lima));
+                            }
+                        }
+                        // Tart also supports Linux-ARM guests as a fallback.
+                        if let Ok(tart) =
+                            ah_vm::backends::tart::TartOrchestrator::new_linux_arm()
+                        {
+                            if tart.is_available() {
+                                tracing::info!(
+                                    "auto-detected Tart VM orchestrator (Linux-ARM guest)"
+                                );
+                                return Ok(Box::new(tart));
+                            }
+                        }
+                    }
+                    // Last-resort fall-throughs in case the guest-specific
+                    // preference is unavailable: try the other backend
+                    // before giving up.
                     if let Ok(lima) = ah_vm::backends::lima::LimaOrchestrator::new() {
                         if lima.is_available() {
-                            tracing::info!("auto-detected Lima VM orchestrator");
+                            tracing::info!(
+                                "auto-detected Lima VM orchestrator (fallback)"
+                            );
                             return Ok(Box::new(lima));
+                        }
+                    }
+                    if let Ok(tart) = ah_vm::backends::tart::TartOrchestrator::new_macos() {
+                        if tart.is_available() {
+                            tracing::info!(
+                                "auto-detected Tart VM orchestrator (fallback)"
+                            );
+                            return Ok(Box::new(tart));
                         }
                     }
                 }
@@ -4538,9 +4633,28 @@ impl AgentStartArgs {
 
                 anyhow::bail!(
                     "no VM orchestrator available on this platform. \
-                     Install Lima (macOS) or specify a backend with --vm-orchestrator. \
-                     Supported: lima (macOS). Coming soon: qemu (Linux), hyperv (Windows)."
+                     Install Tart or Lima (macOS) or specify a backend with --vm-orchestrator. \
+                     Supported: tart (macOS), lima (macOS). \
+                     Coming soon: qemu (Linux), hyperv (Windows)."
                 )
+            }
+            "tart" => {
+                // Pick the Tart variant matching the requested guest OS.
+                let tart = match effective_guest {
+                    "linux" => ah_vm::backends::tart::TartOrchestrator::new_linux_arm(),
+                    // macOS guest (default) — also catches any unexpected
+                    // value defended-against above by validate_args.
+                    _ => ah_vm::backends::tart::TartOrchestrator::new_macos(),
+                }
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Tart orchestrator not available: {}. \
+                         Install Tart with: brew install cirruslabs/cli/tart \
+                         (and `brew install hudochenkov/sshpass/sshpass` for full lifecycle)",
+                        e
+                    )
+                })?;
+                Ok(Box::new(tart))
             }
             "lima" => {
                 let lima = ah_vm::backends::lima::LimaOrchestrator::new().map_err(|e| {
@@ -4555,25 +4669,28 @@ impl AgentStartArgs {
             "qemu" => {
                 anyhow::bail!(
                     "QEMU orchestrator is not yet implemented. \
-                     Use --vm-orchestrator auto or --vm-orchestrator lima (macOS)."
+                     Use --vm-orchestrator auto, --vm-orchestrator tart, \
+                     or --vm-orchestrator lima (macOS)."
                 )
             }
             "hyperv" => {
                 anyhow::bail!(
                     "Hyper-V orchestrator is not yet implemented. \
-                     Use --vm-orchestrator auto or --vm-orchestrator lima (macOS)."
+                     Use --vm-orchestrator auto, --vm-orchestrator tart, \
+                     or --vm-orchestrator lima (macOS)."
                 )
             }
             "virtualbox" => {
                 anyhow::bail!(
                     "VirtualBox orchestrator is not yet implemented. \
-                     Use --vm-orchestrator auto or --vm-orchestrator lima (macOS)."
+                     Use --vm-orchestrator auto, --vm-orchestrator tart, \
+                     or --vm-orchestrator lima (macOS)."
                 )
             }
             other => {
                 anyhow::bail!(
                     "unknown VM orchestrator '{}'. \
-                     Supported: auto, lima, qemu, hyperv, virtualbox",
+                     Supported: auto, tart, lima, qemu, hyperv, virtualbox",
                     other
                 )
             }
@@ -7405,6 +7522,7 @@ mod tests {
             task_executor: TaskExecutorEngine::Native,
             nodejs_interpreter: "auto".to_string(),
             vm_orchestrator: "auto".to_string(),
+            vm_guest_os: "auto".to_string(),
             vm_name: None,
             with_desktop: None,
             allow_desktop_sharing: false,
@@ -7509,6 +7627,7 @@ mod tests {
             task_executor: TaskExecutorEngine::Native,
             nodejs_interpreter: "auto".to_string(),
             vm_orchestrator: "auto".to_string(),
+            vm_guest_os: "auto".to_string(),
             vm_name: None,
             with_desktop: None,
             allow_desktop_sharing: false,
@@ -8439,5 +8558,441 @@ mod tests {
             Some(specific_id.to_string()),
             "--starting-point <id> should pass through the ID verbatim"
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // VM orchestrator selection (Dev-VM-Sessions.md M1)
+    // ---------------------------------------------------------------------------
+
+    /// Build a minimal `AgentStartArgs` for orchestrator-selection tests.
+    ///
+    /// We need a fully-populated value because `AgentStartArgs` has dozens of
+    /// fields without `Default`. We only override the orchestrator-related
+    /// fields per call; everything else is set to safe placeholders that
+    /// don't affect `create_vm_orchestrator` or `validate_args`.
+    fn vm_orch_test_args(
+        sandbox_type: &str,
+        vm_orchestrator: &str,
+        vm_guest_os: &str,
+    ) -> AgentStartArgs {
+        AgentStartArgs {
+            agent: AgentSoftware::Claude,
+            account: None,
+            accounts_strategy: None,
+            non_interactive: false,
+            output_format: OutputFormat::Text,
+            agent_ui_style: AgentUiStyle::Native,
+            strict_output_spec: false,
+            llm_api: None,
+            llm_api_key: None,
+            llm_api_proxy_url: None,
+            working_copy: WorkingCopyMode::Isolated,
+            fs_snapshots: FsSnapshotsType::Auto,
+            home_isolation: HomeIsolationMode::Isolated,
+            cwd: None,
+            acp_agent_cmd: None,
+            from_snapshot: None,
+            starting_point: None,
+            sandbox: sandbox_type != "local",
+            sandbox_type: sandbox_type.to_string(),
+            allow_network: None,
+            allow_containers: None,
+            allow_vms: None,
+            allow_kvm: None,
+            seccomp: None,
+            seccomp_debug: None,
+            allow_web_search: false,
+            model: None,
+            codex_model: None,
+            copilot_model: None,
+            claude_model: None,
+            gemini_model: None,
+            mount_rw: vec![],
+            overlay: vec![],
+            prompt: Some("test".to_string()),
+            agent_flags: None,
+            mcp_config: None,
+            task_manager_socket: None,
+            session_id: None,
+            task_executor: TaskExecutorEngine::Native,
+            nodejs_interpreter: "auto".to_string(),
+            vm_orchestrator: vm_orchestrator.to_string(),
+            vm_guest_os: vm_guest_os.to_string(),
+            vm_name: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            use_desktop_skill: false,
+            ah_lib: ah_lib_loader::AhLib::default(),
+            extra_mcp_servers: vec![],
+            no_record: true,
+            no_monitoring: false,
+            no_viewer: false,
+        }
+    }
+
+    /// Probe the host for a `tart` binary on PATH. Used to decide whether to
+    /// expect a successful Tart construction or an error from
+    /// `create_vm_orchestrator`.
+    fn host_has_tart() -> bool {
+        std::process::Command::new("tart")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Probe the host for a `limactl` binary on PATH.
+    fn host_has_lima() -> bool {
+        std::process::Command::new("limactl")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// `--vm-orchestrator` validation accepts the new `tart` value and
+    /// rejects unknown ones.
+    #[test]
+    fn test_vm_orchestrator_validate_accepts_tart() {
+        let args = vm_orch_test_args("vm", "tart", "auto");
+        args.validate_args()
+            .expect("--vm-orchestrator tart must be accepted by validate_args");
+
+        let args = vm_orch_test_args("vm", "lima", "auto");
+        args.validate_args()
+            .expect("--vm-orchestrator lima must still be accepted");
+
+        let args = vm_orch_test_args("vm", "auto", "auto");
+        args.validate_args()
+            .expect("--vm-orchestrator auto must still be accepted");
+
+        let args = vm_orch_test_args("vm", "definitely-not-a-backend", "auto");
+        let err = args
+            .validate_args()
+            .expect_err("unknown --vm-orchestrator value must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Unsupported --vm-orchestrator"),
+            "unexpected error message: {msg}"
+        );
+        assert!(
+            msg.contains("tart"),
+            "rejection message must advertise tart as a supported value: {msg}"
+        );
+    }
+
+    /// `--vm-guest-os` validation accepts `auto`, `macos`, `linux` and rejects
+    /// anything else.
+    #[test]
+    fn test_vm_guest_os_validate_accepts_supported_values() {
+        for guest in ["auto", "macos", "linux"] {
+            let args = vm_orch_test_args("vm", "tart", guest);
+            args.validate_args().unwrap_or_else(|e| {
+                panic!("--vm-guest-os {guest} must be accepted: {e}");
+            });
+        }
+
+        let args = vm_orch_test_args("vm", "tart", "freebsd");
+        let err = args
+            .validate_args()
+            .expect_err("unknown --vm-guest-os value must be rejected");
+        assert!(
+            err.to_string().contains("Unsupported --vm-guest-os"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Explicit `--vm-orchestrator tart`: when Tart is installed the
+    /// orchestrator must be returned with a `tart-*` id; when Tart is not
+    /// installed the call must fail with a Tart-specific error message. No
+    /// other outcome is permitted.
+    #[test]
+    fn test_create_vm_orchestrator_explicit_tart_macos_guest() {
+        let args = vm_orch_test_args("vm", "tart", "macos");
+        let result = args.create_vm_orchestrator();
+        if host_has_tart() {
+            match result {
+                Ok(orch) => {
+                    assert_eq!(
+                        orch.id(),
+                        "tart-macos",
+                        "--vm-orchestrator tart --vm-guest-os macos must select the \
+                         macOS-guest Tart variant"
+                    );
+                }
+                Err(e) => panic!(
+                    "create_vm_orchestrator must succeed when --vm-orchestrator tart \
+                     is requested and `tart` is on PATH: {}",
+                    e
+                ),
+            }
+        } else {
+            match result {
+                Err(e) => {
+                    let msg = e.to_string();
+                    assert!(
+                        msg.contains("Tart"),
+                        "error must mention Tart so the user knows what is missing: {msg}"
+                    );
+                }
+                Ok(orch) => panic!(
+                    "create_vm_orchestrator must fail when --vm-orchestrator tart \
+                     is requested but `tart` is not on PATH; got orchestrator id={}",
+                    orch.id()
+                ),
+            }
+        }
+    }
+
+    /// Explicit `--vm-orchestrator tart --vm-guest-os linux`: must produce the
+    /// Linux-ARM Tart variant when Tart is installed.
+    #[test]
+    fn test_create_vm_orchestrator_explicit_tart_linux_guest() {
+        let args = vm_orch_test_args("vm", "tart", "linux");
+        let result = args.create_vm_orchestrator();
+        if host_has_tart() {
+            match result {
+                Ok(orch) => {
+                    assert_eq!(
+                        orch.id(),
+                        "tart-linux-arm",
+                        "--vm-orchestrator tart --vm-guest-os linux must select the \
+                         Linux-ARM Tart variant"
+                    );
+                }
+                Err(e) => panic!(
+                    "create_vm_orchestrator must succeed when --vm-orchestrator tart \
+                     + --vm-guest-os linux are requested and `tart` is on PATH: {}",
+                    e
+                ),
+            }
+        } else {
+            match result {
+                Err(e) => {
+                    let msg = e.to_string();
+                    assert!(
+                        msg.contains("Tart"),
+                        "error must mention Tart: {msg}"
+                    );
+                }
+                Ok(orch) => panic!(
+                    "create_vm_orchestrator must fail when `tart` is not on PATH; \
+                     got orchestrator id={}",
+                    orch.id()
+                ),
+            }
+        }
+    }
+
+    /// `--vm-orchestrator auto`: on macOS hosts with Tart available, the
+    /// macOS-guest auto path must prefer Tart over Lima (Dev-VM-Sessions.md
+    /// M1 — the only orchestrator that supports a macOS guest today). On
+    /// non-macOS hosts Tart's `is_available()` is always false; auto is
+    /// expected to fall through to other backends, so we instead assert
+    /// "if a tart-* orchestrator was returned, then we're on macOS with
+    /// tart available" — i.e. Tart is never returned where it shouldn't be.
+    #[test]
+    fn test_create_vm_orchestrator_auto_prefers_tart_for_macos_guest() {
+        let args = vm_orch_test_args("vm", "auto", "macos");
+        let result = args.create_vm_orchestrator();
+
+        #[cfg(target_os = "macos")]
+        {
+            if host_has_tart() {
+                // sshpass is also required for `is_available()` to return
+                // true; without it Tart's auto-detect probe declines and we
+                // fall back to Lima. So the assertion is:
+                //   - if both tart + sshpass present → must select tart
+                //   - else if lima present → must select lima
+                //   - else → must error (no backend available)
+                let sshpass_ok = std::process::Command::new("sshpass")
+                    .arg("-V")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok();
+                if sshpass_ok {
+                    match result {
+                        Ok(orch) => {
+                            assert!(
+                                orch.id().starts_with("tart"),
+                                "auto + macOS guest on macOS must prefer Tart over \
+                                 Lima when Tart is available; got id={}",
+                                orch.id()
+                            );
+                        }
+                        Err(e) => panic!(
+                            "auto + macOS guest on macOS with tart+sshpass must \
+                             succeed: {}",
+                            e
+                        ),
+                    }
+                } else if host_has_lima() {
+                    // Tart's `is_available()` will return false without
+                    // sshpass; auto must fall back to Lima.
+                    match result {
+                        Ok(orch) => {
+                            assert_eq!(
+                                orch.id(),
+                                "lima",
+                                "fallback must be Lima; got id={}",
+                                orch.id()
+                            );
+                        }
+                        Err(e) => panic!(
+                            "auto on macOS must fall back to Lima when Tart is \
+                             not fully available (sshpass missing): {}",
+                            e
+                        ),
+                    }
+                }
+            } else if host_has_lima() {
+                match result {
+                    Ok(orch) => {
+                        assert_eq!(
+                            orch.id(),
+                            "lima",
+                            "without Tart the fallback must be Lima; got id={}",
+                            orch.id()
+                        );
+                    }
+                    Err(e) => panic!(
+                        "auto on macOS without Tart must succeed when Lima is \
+                         installed (fallback path): {}",
+                        e
+                    ),
+                }
+            } else {
+                // Neither orchestrator is installed — auto must report so.
+                match result {
+                    Err(e) => {
+                        let msg = e.to_string();
+                        assert!(
+                            msg.contains("no VM orchestrator available"),
+                            "unexpected error: {msg}"
+                        );
+                    }
+                    Ok(orch) => panic!(
+                        "auto must fail when no VM orchestrator is installed; \
+                         got orchestrator id={}",
+                        orch.id()
+                    ),
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            // On non-macOS hosts neither Tart nor Lima is available; auto
+            // must surface the "no VM orchestrator" error.
+            match result {
+                Err(e) => {
+                    let msg = e.to_string();
+                    assert!(
+                        msg.contains("no VM orchestrator available"),
+                        "unexpected error: {msg}"
+                    );
+                }
+                Ok(orch) => panic!(
+                    "auto must fail off-macOS where no backend is wired in; \
+                     got orchestrator id={}",
+                    orch.id()
+                ),
+            }
+        }
+    }
+
+    /// `--vm-orchestrator auto --vm-guest-os linux` on macOS must continue to
+    /// pick Lima first (per the spec's "Lima still wins for Linux guests on
+    /// macOS hosts" caveat), only falling through to Tart's Linux-ARM
+    /// variant if Lima is absent.
+    #[test]
+    fn test_create_vm_orchestrator_auto_prefers_lima_for_linux_guest_on_macos() {
+        let args = vm_orch_test_args("vm", "auto", "linux");
+        let result = args.create_vm_orchestrator();
+
+        #[cfg(target_os = "macos")]
+        {
+            if host_has_lima() {
+                match result {
+                    Ok(orch) => {
+                        assert_eq!(
+                            orch.id(),
+                            "lima",
+                            "auto + linux guest on macOS must prefer Lima; got id={}",
+                            orch.id()
+                        );
+                    }
+                    Err(e) => panic!(
+                        "auto + linux guest on macOS must succeed when Lima is \
+                         installed: {}",
+                        e
+                    ),
+                }
+            } else if host_has_tart() {
+                // Lima missing → fall back to Tart's Linux-ARM variant if
+                // available.
+                let sshpass_ok = std::process::Command::new("sshpass")
+                    .arg("-V")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok();
+                if sshpass_ok {
+                    match result {
+                        Ok(orch) => {
+                            assert_eq!(
+                                orch.id(),
+                                "tart-linux-arm",
+                                "fallback must be Tart Linux-ARM; got id={}",
+                                orch.id()
+                            );
+                        }
+                        Err(e) => panic!(
+                            "auto + linux guest must fall back to Tart Linux-ARM \
+                             when Lima is missing and Tart is fully installed: {}",
+                            e
+                        ),
+                    }
+                }
+            } else {
+                match result {
+                    Err(e) => {
+                        let msg = e.to_string();
+                        assert!(
+                            msg.contains("no VM orchestrator available"),
+                            "unexpected error: {msg}"
+                        );
+                    }
+                    Ok(orch) => panic!(
+                        "auto must fail when neither Lima nor Tart is installed; \
+                         got orchestrator id={}",
+                        orch.id()
+                    ),
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            match result {
+                Err(e) => {
+                    let msg = e.to_string();
+                    assert!(
+                        msg.contains("no VM orchestrator available"),
+                        "unexpected error: {msg}"
+                    );
+                }
+                Ok(orch) => panic!(
+                    "auto must fail off-macOS where no backend is wired in; \
+                     got orchestrator id={}",
+                    orch.id()
+                ),
+            }
+        }
     }
 }

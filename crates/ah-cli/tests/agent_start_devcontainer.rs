@@ -77,6 +77,7 @@ fn test_args() -> ah_cli::agent::start::AgentStartArgs {
         task_executor: ah_domain_types::TaskExecutorEngine::Native,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
+        vm_guest_os: "auto".to_string(),
         vm_name: None,
         account: None,
         accounts_strategy: None,
