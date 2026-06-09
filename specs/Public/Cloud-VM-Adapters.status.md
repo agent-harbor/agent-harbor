@@ -534,12 +534,90 @@ checks completeness.
   concurrent K8s lane. Install Longhorn or `csi-driver-host-path` for
   snapshot tests; without it the `snapshot` op family is unverifiable.
 
-## CV9 — Nomad (with qemu / firecracker drivers) — **Pending**
+## CV9 — Nomad (with qemu / firecracker drivers) — **Completed (2026-06-09)**
 
-- **Goal**: `specs/Research/Cloud-VM-Nomad.md`.
-- **Coverage**: Nomad job submission; qemu driver; firecracker driver
-  via task-driver-plugin; image distribution; ACL tokens; job
-  lifecycle hooks for cleanup.
+- **Deliverable**: `specs/Research/Cloud-VM-Nomad.md` (~3808 words).
+- **Summary**: Second "user controls the substrate" cloud target,
+  paired with CV8 (Kubernetes) as the "local cloud" lane. Nomad is
+  RPC-flavoured with async-completion (Wait-Index long-poll), shape
+  closer to CV1 than CV8 — KS-1's declarative-watch inversion does not
+  apply. Lifecycle decomposes into a four-layer hierarchy
+  (Job → TaskGroup → Allocation → Task) that the adapter must
+  consolidate; the "VM" lives at the Task. The `qemu` driver is
+  built-in to every Nomad agent, but `firecracker-task-driver` is a
+  community plugin installed per-client-node — capabilities are
+  per-driver and per-node, not cluster-wide. No image registry: both
+  drivers fetch artifacts (qcow2 / kernel+rootfs) via the `artifact`
+  stanza from HTTPS+sha256 (GHCR-as-blob or R2 recommended, same
+  substrate as CV8). No native cost API; no in-guest IMDS (cloud-init
+  NoCloud ISO + `template` stanza fill the gap). TTL via `stop_after`
+  (≥1.7) or a periodic-dispatch sysbatch reaper (NM-3). Snapshot is
+  the sharpest divergence: qemu has no native snapshot (degrade unless
+  CSI volume attached), firecracker has a first-class `CreateSnapshot`
+  API with <1 s capture — **the best snapshot story in any
+  local-cloud target**, but `restore` is always to a new job (NM-7).
+  Auth is rich (ACL token + mTLS + OIDC + JWT-login); per-namespace +
+  per-job-glob ACL is coarser than K8s RBAC but finer than Hetzner.
+  Mocking is plausible in CI: `nomad agent -dev` boots in ~3 s; CV12
+  uses single-node `nomad agent -dev` inside an Incus VM with nested
+  KVM, smaller footprint than CV8 (~2–3 GB RAM). Shell+CLI v0 lands at
+  CV5's tempo (~600–900 lines), Rust port ~1200–1800 lines (smaller
+  than CV8 because the API surface is tighter and the watch-loop is
+  one long-poll endpoint). Ordering: good second local-cloud
+  implementation after K8s, validating the KS-9 → NM-1 extension;
+  could ship third or fourth overall, ahead of OpenStack (CV10).
+- **Protocol issues raised** — all CV1–CV8 issues apply with Nomad
+  twists; KS-1, KS-5, KS-7 and KS-9 apply verbatim. Nomad-specific
+  additions (seven, fewer than KubeVirt's nine):
+  1. **NM-1 (per-driver, per-node capabilities)**: unlike KubeVirt's
+     uniform cluster runtime, Nomad clusters can have qemu on every
+     client but firecracker on only some. `probe` returns
+     `drivers: {<name>: {available_on_n_nodes, version, capabilities}}`.
+     Extends KS-9 with per-node and per-driver axes. Same shape will
+     help future `libvirt` and Incus-as-cloud adapters — not a
+     Nomad-only investment.
+  2. **NM-2 (four-layer object hierarchy)**: Job → TaskGroup →
+     Allocation → Task is deeper than KubeVirt's VM/VMI. Adapter
+     consolidates internally; AH's outward state stays
+     `creating | running | stopped | destroyed`. Contract battery
+     should include "job running, zero allocations placed" and
+     "allocation lost, rescheduling" edge cases.
+  3. **NM-3 (`achieved_enforcement: nomad_periodic`)**: a fifth value
+     alongside `cloud_delete | cloud_deallocate | in_vm |
+     daemon_reaper | cluster_cronjob`. CV13 should accept periodic-
+     dispatch as a first-class TTL mechanism.
+  4. **NM-4 (Nomad Workload Identity)**: extends KS-4 with
+     `auth: {kind: "nomad_workload_identity", audience}`. Distinct
+     from K8s projected SA tokens — Nomad's WI is per-task (renewed
+     on task restart), not continuously refreshable. The in-VM agent
+     must handle short-lived tokens.
+  5. **NM-5 (per-driver snapshot/hot-plug)**: qemu has no native
+     snapshot; firecracker has first-class snapshot. Same cluster,
+     two answers. `snapshot: {qemu: false, firecracker: true}`. Hot-
+     plug bit (KS-8) follows the same shape, currently `false` for
+     both drivers (cold-plug only).
+  6. **NM-6 (IP changes on eviction)**: same protocol implication as
+     KS-6 (out-of-band IP updates), different trigger — scheduler
+     eviction rather than planned live migration.
+  7. **NM-7 (restore-is-new)**: neither driver supports in-place
+     restore. CV13's `restore` response must support
+     `new_vm_id != original_vm_id` as a normal outcome, not an
+     AZ-2/KubeVirt special case.
+- **CV12 (Incus harness) notes**: single-node `nomad agent -dev`
+  inside an Incus VM with nested KVM as the default lane; share the
+  K8s lane's profile where possible (`-cpu host`, ~3–5 GB RAM, ~10 GB
+  disk). Pre-install the `firecracker-task-driver` plugin under
+  `/opt/nomad/plugins/` plus the `firecracker` binary via the
+  profile's cloud-init. Provide a `tcg` qemu fallback profile for the
+  no-KVM case (~25 min for the qemu battery; firecracker has **no TCG
+  mode** so its lane is KVM-only, period). Pre-stage a small qcow2
+  (~1 GB Alpine + `ah agent`) and matching firecracker `vmlinux` +
+  ext4 rootfs in a profile-local HTTP server so artifact fetches do
+  not need external network. Optional: pre-deploy a CSI host-path
+  plugin job for the qemu snapshot lane; otherwise `snapshot` returns
+  `not_supported` on the qemu side. Budget ~2–3 GB RAM, ~5–8 GB disk
+  per concurrent Nomad lane — **smaller than CV8**, so K8s and Nomad
+  lanes can co-exist in one CI VM.
 
 ## CV10 — OpenStack (Nova + Glance) — **Pending**
 
