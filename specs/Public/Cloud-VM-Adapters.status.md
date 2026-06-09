@@ -111,12 +111,76 @@ checks completeness.
 
   These feed forward to CV13 (adapter protocol design).
 
-## CV3 — Azure (VM + image gallery) — **Pending**
+## CV3 — Azure (VM + image gallery) — **Completed (2026-06-09)**
 
-- **Goal**: `specs/Research/Cloud-VM-Azure.md`.
-- **Coverage**: Azure VM creation; managed image vs shared image
-  gallery; Azure CLI vs azure-sdk-rust; managed identities; Azure VM
-  pricing; OS-disk snapshots.
+- **Deliverable**: `specs/Research/Cloud-VM-Azure.md` (~3895 words;
+  overage is code blocks, the custom-role JSON, and the §10
+  protocol-mapping table, all explicitly allowed by the brief — same
+  shape as CV1+CV2. Azure has a denser auth surface (5 credential
+  shapes) and ARM resource-group semantics that justify the additional
+  density vs CV2.)
+- **Coverage**: All 10 brief sections present — Azure VM lifecycle
+  (`Microsoft.Compute/virtualMachines` PUT, provisioning-state vs
+  power-state two-axis model, async LROs via `Azure-AsyncOperation` /
+  `Location` headers, stop-vs-deallocate-vs-delete billing trap, four
+  TTL paths headed by DevTest-Labs Auto-shutdown), image build (Packer
+  `azure-arm` builder, Managed Image legacy vs Azure Compute Gallery
+  (formerly Shared Image Gallery) current, `latest` as the image-family
+  analog, ACG `2026-03-03` deletion-protection defaults, RBAC + direct
+  + community + Marketplace sharing, cross-region replication at
+  version-create time), IMDS (`169.254.169.254` with mandatory
+  `Metadata: true` header, no PUT-token dance, managed-identity OAuth2
+  endpoint, attested-document endpoint, scheduledevents for Spot),
+  auth (5 shapes: interactive `az login`, SP-with-secret,
+  SP-with-certificate, Managed Identity, Workload Identity Federation;
+  per-RG scoping pattern + custom-role JSON), cost (Retail Prices API
+  + Cost Management API + Azure Monitor; tag inheritance is opt-in;
+  Azure tags are `:`-friendly so `ah:session_id` passes through),
+  snapshot/restore (managed disk snapshots with `incremental: true`,
+  VM-as-image capture, Azure Backup; in-place disk-swap as the
+  restore-into-existing-VM primitive; no first-class snapshot
+  lifecycle policy), mocking (Azurite is storage-only; **no
+  first-party Compute emulator**, biggest mocking gap; record-replay
+  via wiremock/httpmock/responses/VCR.py; Project Vera; real-cloud
+  smoke), adapter binary (Rust + `azure_core` + `azure_identity` +
+  auto-generated `azure_mgmt_compute` recommended), gotchas (RG as
+  lifecycle unit, auto-NSG opening port 22, stop vs deallocate billing,
+  vCPU quotas per-region per-subscription per-family, Spot 30 s notice,
+  ephemeral OS disks, Entra propagation lag), and a full op-by-op
+  protocol mapping for all 8 draft ops.
+- **Protocol feedback for CV13** (additive to CV1+CV2 — all five CV1
+  issues and all five GCP-1..GCP-5 issues apply with Azure-flavored
+  answers; five Azure-specific additions):
+  1. **AZ-1: TTL enforcement is a per-cloud capability, not a binary.**
+     GCE delivers `cloud_delete`; Azure delivers only `cloud_deallocate`
+     natively; AWS delivers none. The `ttl` shape should let callers
+     request an enforcement level and adapters report the achieved
+     level (`{seconds, requested_enforcement, achieved_enforcement,
+     reason}`).
+  2. **AZ-2: Restore-into-existing-VM is a first-class Azure flow.**
+     Disk swap (`deallocate` → `update --os-disk <new>` → `start`)
+     preserves VM identity (NIC, IP, MI, SSH host keys). Neither AWS
+     nor GCE has an equally clean in-place pattern. `restore` should
+     accept an optional `target_vm_id`; AWS/GCE adapters return
+     `not_supported_for_existing_vm` until a workaround lands.
+  3. **AZ-3: Resource-group as a lifecycle unit.** Azure RG
+     cascade-deletes all child resources. Expose `session_group_id` on
+     `provision`; adapters that support it (Azure RG, GCP project, AWS
+     CFN stack) tear down by group id. Solves orphan-NIC /
+     orphan-public-IP bugs that CV1's `DeleteOnTermination=true` walk
+     only partially addresses.
+  4. **AZ-4: Console artifacts are URL-typed with finite TTL.**
+     `retrieveBootDiagnosticsData` returns SAS URLs (text + PNG) that
+     expire. Protocol console responses should carry per-artifact
+     `expires_at`.
+  5. **AZ-5: "Generalize" is destructive for snapshot-as-image.**
+     AWS/GCE image-from-running-VM is non-destructive; Azure VM-as-image
+     requires `generalize`, destroying the source VM. `snapshot_vm`
+     should distinguish `{nondestructive, destructive}`; the Azure
+     destructive path is the only route to a reusable ACG image
+     version.
+
+  These feed forward to CV13 (adapter protocol design).
 
 ## CV4 — Oracle Cloud (OCI Compute) — **Pending**
 
