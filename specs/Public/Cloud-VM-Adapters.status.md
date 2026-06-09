@@ -54,12 +54,62 @@ checks completeness.
 
   These feed forward to CV13 (adapter protocol design).
 
-## CV2 — GCP (GCE + image families) — **Pending**
+## CV2 — GCP (GCE + image families) — **Completed (2026-06-09)**
 
-- **Goal**: `specs/Research/Cloud-VM-GCP.md`.
-- **Coverage**: GCE instance lifecycle; custom image creation; image
-  families; metadata server; service accounts; gcloud emulator
-  availability; Compute Engine pricing; persistent-disk snapshots.
+- **Deliverable**: `specs/Research/Cloud-VM-GCP.md` (~3495 words;
+  overage is code blocks, the custom-role YAML, and the §10
+  protocol-mapping table, all explicitly allowed by the brief — same
+  shape as CV1).
+- **Coverage**: All 10 brief sections present — GCE lifecycle
+  (`instances.insert`, zonal scoping, stop/suspend/reset/delete,
+  async Operations + waiters, four TTL paths headed by
+  `scheduling.maxRunDuration` + `instanceTerminationAction=DELETE`),
+  custom image build (Packer `googlecompute`, `gcloud compute images
+  create`, image families as rolling pointers, cross-project IAM +
+  global image distribution), metadata server (`Metadata-Flavor:
+  Google` header, OIDC ID token via
+  `service-accounts/default/identity?audience=…`, Spot
+  `instance/preempted`), auth (ADC, SA key files (discouraged), SA
+  impersonation, Workload Identity Federation; minimal project-scoped
+  custom role), cost (Billing Catalog + BigQuery export + Billing
+  Budgets; lowercase label normalization), snapshot/restore (PD
+  snapshot vs image vs machine image; restore paths; resource
+  policies), mocking (no first-party GCE emulator — biggest contrast
+  with CV1; Project Vera, httpreplay/httpmock, real-cloud smoke;
+  free-tier reality check), adapter binary (Rust +
+  `google-cloud-compute-v1` recommended), gotchas (project+zone
+  context, per-region quotas, OS Login vs metadata SSH keys, Spot 30 s
+  notice, scopes vs IAM, image-family mutability), and a full
+  op-by-op protocol mapping for all 8 draft ops.
+- **Protocol feedback for CV13** (additive to CV1 — all five CV1
+  issues apply unchanged):
+  1. **GCP-1: Cloud-enforced TTL.** GCE's `maxRunDuration` +
+     `instanceTerminationAction=DELETE` lets the cloud itself enforce
+     the TTL even if the adapter and daemon both die. Protocol should
+     distinguish *daemon-enforced* TTL from *cloud-enforced* TTL so
+     the daemon can prefer the latter where available.
+  2. **GCP-2: Async-by-default operations.** Every GCE mutation
+     returns an Operation handle. An optional `async: true` request
+     returning `{operation_handle}` plus a `wait_operation` op would
+     let the daemon stream progress and serve the CV1 "no callback
+     channel" gap.
+  3. **GCP-3: Workload-identity-style in-VM auth.** GCE's
+     `service-accounts/default/identity?audience=…` produces a
+     Google-signed JWT identifying the VM. Expose this in the in-VM
+     agent → daemon handshake as an alternative to per-session shared
+     secrets; equivalent constructs exist on AWS and Azure, so the
+     generic modelling pays off across CV2–CV4.
+  4. **GCP-4: Zonal/regional/global locality bundle.** The protocol's
+     `region` field is too coarse — GCE needs `zone`; networks are
+     global, subnets regional, instances zonal. A `{region, zone,
+     network_uri, subnet_uri}` bundle is more faithful (Azure/OCI
+     have similar nested locality).
+  5. **GCP-5: Image family vs concrete image.** `image_ref` should
+     carry a resolution mode (`"family"` vs `"concrete"`) **and** the
+     resolved concrete id in the `provision` response, so `restore`
+     is deterministic across image-family rolls.
+
+  These feed forward to CV13 (adapter protocol design).
 
 ## CV3 — Azure (VM + image gallery) — **Pending**
 
