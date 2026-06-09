@@ -821,13 +821,18 @@ async fn test_recording_append_and_finalize_are_scoped_to_authenticated_tenant()
         ..Default::default()
     };
 
-    let (base_url, handle, _state) = spawn_server_with_ahr_event_writers(config).await;
+    let (base_url, handle, state) = spawn_server_with_ahr_event_writers(config).await;
     let client = Client::new();
     let token_a = create_jwt_token(Some(tenant_a));
     let token_b = create_jwt_token(Some(tenant_b));
     let (_task_a, session_a) =
         create_tenant_session(&client, &base_url, tenant_a, "tenant A recording owner").await;
     let events_path = events_ahr_path(&recordings_dir, &session_a);
+    // Dev-VM-Sessions M3 dropped the `events.finalized` sidecar marker
+    // (the SQLite `recordings_index` row IS the index entry now).  We
+    // keep the legacy `marker_path` only to assert the sidecar is
+    // *not* recreated; the canonical post-finalize check is on the
+    // `recordings_index` row below.
     let marker_path = events_path.with_extension("finalized");
     log.record(format!(
         "tenant_a_session={session_a} events_path={}",
@@ -919,9 +924,19 @@ async fn test_recording_append_and_finalize_are_scoped_to_authenticated_tenant()
         200,
         "tenant A should finalize its own recording"
     );
+    // M3: finalize state lives in the `recordings_index` SQLite row,
+    // not in an `events.finalized` sidecar.
+    let recordings_idx = ah_local_db::RecordingsIndexStore::new(state.db.pool());
+    let row = recordings_idx
+        .get(&session_a)
+        .await
+        .expect("query recordings_index")
+        .expect("recordings_index row must exist after finalize");
+    assert!(row.finalized, "row.finalized must be true after finalize");
+    assert_eq!(row.final_event_seq, Some(2));
     assert!(
-        marker_path.exists(),
-        "tenant A finalize should write marker"
+        !marker_path.exists(),
+        "M3 dropped the events.finalized sidecar — it must not be recreated"
     );
 
     handle.abort();

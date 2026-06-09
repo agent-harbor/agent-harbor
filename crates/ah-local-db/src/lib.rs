@@ -95,8 +95,12 @@ pub use models::{
     FsSnapshotRecord,
     FsSnapshotStore,
     KvStore,
+    // Recordings index (Dev-VM-Sessions M3 AHR streaming HWM + finalize state)
+    RecordingsIndexRecord,
+    RecordingsIndexStore,
     RepoRecord,
     RepoStore,
+    test_insert_minimal_session_row,
     // Repository catalog types (multi-repository support)
     RepositoryCatalogRecord,
     RepositoryCatalogStore,

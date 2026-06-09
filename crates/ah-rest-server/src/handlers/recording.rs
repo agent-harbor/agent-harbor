@@ -1,22 +1,36 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! M10 — AHR upstream-streaming endpoints.
+//! Dev-VM-Sessions M3 — AHR upstream-streaming endpoints.
 //!
 //! `POST /api/v1/sessions/{id}/recording/append` accepts a batch of
 //! length-prefixed AHR record frames produced by a daemon-side uploader
 //! and persists them verbatim to the per-session `events.ahr` via the
 //! existing [`AhrEventWriterRegistry`].
 //!
-//! `POST /api/v1/sessions/{id}/recording/finalize` writes a sidecar
-//! `events.finalized` marker containing an RFC-3339 timestamp.
+//! `POST /api/v1/sessions/{id}/recording/finalize` marks the recording
+//! complete in the `recordings_index` SQLite table (the row replaces
+//! the legacy `events.finalized` sidecar marker file).
+//!
+//! Both endpoints share the same gate:
+//!   1. The `sessions` row must exist (404 in both `SingleUser` and
+//!      `MultiTenant` modes — see [`require_recording_session`]).
+//!   2. The `recordings_index` row carries the server-side
+//!      high-water-mark used for idempotent diff-recovery on retransmits.
+//!
+//! Diff-recovery semantics (per Auto-Daemonization.md "AHR streaming
+//! upstream"): the server tracks `acknowledged_seq` per session; on
+//! `append` we drop any incoming record whose `event_idx <=
+//! acknowledged_seq` before persisting it, then bump the high-water-mark
+//! to the max `event_idx` actually written.  Re-posting an overlapping
+//! batch is therefore a no-op (200 OK + unchanged `acknowledged_seq`).
 
 use crate::ServerResult;
 use crate::ahr_events::events_ahr_path;
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
 use crate::state::AppState;
-use ah_local_db::TenantContext;
+use ah_local_db::{RecordingsIndexStore, TenantContext};
 use ah_recorder::format::Record;
 use ah_rest_api_contract::{
     RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse,
@@ -25,10 +39,12 @@ use axum::{
     Extension, Json,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, header::CONTENT_TYPE},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use std::io::Write;
+use serde_json::json;
+use std::path::PathBuf;
 use tracing::{debug, warn};
 
 const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
@@ -36,97 +52,252 @@ const JSON_CONTENT_TYPE: &str = "application/json";
 const HEADER_LAST_EVENT_SEQ: &str = "x-ah-last-event-seq";
 const HEADER_FRAME_COUNT: &str = "x-ah-frame-count";
 
-async fn require_tenant_recording_session(
+/// Enforce that the session exists before touching the recording
+/// state. The check runs in **both** `SingleUser` and `MultiTenant`
+/// deployment modes — per the Dev-VM-Sessions M3 spec, the recording
+/// endpoints must 404 on an unknown session id regardless of auth
+/// mode. Tenant scoping is applied on top in `MultiTenant`.
+async fn require_recording_session(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<()> {
-    if matches!(state.config.deployment_mode, DeploymentMode::SingleUser) {
-        return Ok(());
+    let exists = match state.config.deployment_mode {
+        DeploymentMode::SingleUser => state
+            .session_store
+            .get_session(session_id)
+            .await
+            .map_err(|e| ServerError::Internal(format!("failed to look up session: {e}")))?
+            .is_some(),
+        DeploymentMode::MultiTenant => state
+            .session_store
+            .get_session_for_tenant(session_id, tenant_ctx.tenant_id().as_ref(), false)
+            .await
+            .map_err(|e| ServerError::Internal(format!("failed to look up session: {e}")))?
+            .is_some(),
+    };
+    if !exists {
+        return Err(ServerError::SessionNotFound(session_id.to_string()));
     }
-
-    state
-        .session_store
-        .get_session_for_tenant(session_id, tenant_ctx.tenant_id().as_ref(), false)
-        .await
-        .map_err(|e| ServerError::Internal(format!("failed to look up session: {e}")))?
-        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
     Ok(())
+}
+
+/// Look up the session's recordings_index row (or create a fresh one
+/// at the canonical `events.ahr` path) and return the canonical state.
+async fn ensure_recordings_index_row(
+    state: &AppState,
+    session_id: &str,
+) -> ServerResult<(PathBuf, ah_local_db::RecordingsIndexRecord)> {
+    let recordings_dir = state.config.recordings_dir.as_ref().ok_or_else(|| {
+        ServerError::NotImplemented("recordings_dir not configured on this server".into())
+    })?;
+    let events_path = events_ahr_path(recordings_dir, session_id);
+    let store = RecordingsIndexStore::new(state.db.pool());
+    let row = store
+        .ensure_row(session_id, &events_path.to_string_lossy())
+        .await
+        .map_err(|e| ServerError::Internal(format!("recordings_index ensure_row: {e}")))?;
+    Ok((events_path, row))
 }
 
 /// Append a batch of length-prefixed AHR record frames to the session's
 /// `events.ahr` file.
+///
+/// Implements the server-side HWM diff-recovery contract: incoming
+/// records whose `event_idx <= acknowledged_seq` are silently dropped
+/// (idempotent re-post); the HWM is bumped to the max `event_idx`
+/// actually written.  Returns 409 if the recording is already
+/// finalized.
 pub async fn append_recording(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
-) -> ServerResult<Json<RecordingAppendResponse>> {
-    require_tenant_recording_session(&state, &tenant_ctx, &session_id).await?;
+) -> Result<Json<RecordingAppendResponse>, Response> {
+    require_recording_session(&state, &tenant_ctx, &session_id)
+        .await
+        .map_err(IntoResponse::into_response)?;
 
-    let registry = state.ahr_event_writers.as_ref().ok_or_else(|| {
-        ServerError::NotImplemented("AHR event writer not configured on this server".into())
-    })?;
+    let registry = state
+        .ahr_event_writers
+        .as_ref()
+        .ok_or_else(|| {
+            ServerError::NotImplemented("AHR event writer not configured on this server".into())
+                .into_response()
+        })?;
 
-    let request = parse_append_request(&headers, &body)?;
+    // Parse + validate the wire body first.  We want 400-class errors
+    // (bad framing, header mismatches) to take precedence over
+    // index-row state — and we don't want to materialize a
+    // recordings_index row on garbage input.
+    let request = parse_append_request(&headers, &body).map_err(IntoResponse::into_response)?;
     let batch = validate_length_prefixed_frames(
         &request.frames,
         request.expected_frame_count,
         request.expected_last_event_seq,
     )
-    .map_err(|e| ServerError::BadRequest(format!("invalid frame buffer: {e}")))?;
-    let acknowledged_seq = request.expected_last_event_seq.or(batch.last_event_seq).unwrap_or(0);
+    .map_err(|e| {
+        ServerError::BadRequest(format!("invalid frame buffer: {e}")).into_response()
+    })?;
 
+    // Resolve the recordings_index row (creating it on the very first
+    // valid append for a session).  The HWM lives in this row.
+    let (_events_path, row) = ensure_recordings_index_row(&state, &session_id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+
+    // Gap 4 — reject post-finalize appends with a structured 409 body
+    // carrying the current `acknowledged_seq` so the daemon can stop
+    // resending.  We deliberately bypass the generic ProblemDetails
+    // shape here because the daemon contract specifies a small JSON
+    // object with `error` + `acknowledged_seq`.
+    if row.finalized {
+        let body = json!({
+            "error": "session finalized",
+            "acknowledged_seq": row.acknowledged_seq as u64,
+        });
+        return Err((StatusCode::CONFLICT, Json(body)).into_response());
+    }
+
+    // Gap 1 — server-side HWM filter.  Drop any record whose
+    // `event_idx <= acknowledged_seq`; persist the survivors; bump the
+    // HWM.  Non-AgentEvent records (e.g. PTY data, manifests) carry no
+    // event_idx so they always go through — but the daemon should not
+    // be re-streaming those, the diff-recovery suffix is the AgentEvent
+    // stream.
+    let hwm: u64 = row.acknowledged_seq.max(0) as u64;
+    let mut written_count: usize = 0;
+    let mut max_written_seq: u64 = hwm;
     for record in batch.records {
+        let event_seq: Option<u64> = if let Record::AgentEvent(ref ev) = record {
+            Some(ev.event_idx as u64)
+        } else {
+            None
+        };
+        if let Some(ev_seq) = event_seq {
+            if ev_seq <= hwm {
+                trace_skip(&session_id, ev_seq, hwm);
+                continue;
+            }
+            max_written_seq = max_written_seq.max(ev_seq);
+        }
         registry.write_raw_record(&session_id, record).map_err(|e| {
             warn!(
                 session_id = %session_id,
                 error = %e,
                 "recording append: failed to persist frame"
             );
-            ServerError::Internal(format!("persisting AHR frame failed: {e}"))
+            ServerError::Internal(format!("persisting AHR frame failed: {e}")).into_response()
         })?;
+        written_count += 1;
+    }
+
+    // Bump the HWM if we made forward progress.  `bump_acknowledged_seq`
+    // is idempotent — it skips writes that would lower the watermark.
+    if max_written_seq > hwm {
+        let store = RecordingsIndexStore::new(state.db.pool());
+        store
+            .bump_acknowledged_seq(&session_id, max_written_seq as i64)
+            .await
+            .map_err(|e| {
+                ServerError::Internal(format!("recordings_index bump_acknowledged_seq: {e}"))
+                    .into_response()
+            })?;
     }
 
     debug!(
         session_id = %session_id,
-        last_event_seq = acknowledged_seq,
+        acknowledged_seq = max_written_seq,
+        written = written_count,
         frame_count = batch.frame_count,
+        previous_hwm = hwm,
         "recording append: persisted batch"
     );
 
-    Ok(Json(RecordingAppendResponse { acknowledged_seq }))
+    Ok(Json(RecordingAppendResponse {
+        acknowledged_seq: max_written_seq,
+    }))
 }
 
-/// Mark the session's recording as finalized by writing a sidecar
-/// `events.finalized` file containing the RFC-3339 timestamp.
+#[inline]
+fn trace_skip(session_id: &str, ev_seq: u64, hwm: u64) {
+    debug!(
+        session_id = %session_id,
+        event_idx = ev_seq,
+        acknowledged_seq = hwm,
+        "recording append: dropping retransmit (event_idx <= HWM)"
+    );
+}
+
+/// Mark the session's recording as finalized by updating the
+/// `recordings_index` row.
+///
+/// The legacy `events.finalized` sidecar marker is **no longer
+/// written**; consumers should query the SQLite table (existing
+/// sidecars on disk remain readable for backward compatibility).
+///
+/// Returns 409 if the daemon's reported `final_event_seq` does not
+/// match the server-side HWM (`acknowledged_seq`) — meaning records
+/// were lost in transit and finalization is premature.
 pub async fn finalize_recording(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-    Json(_body): Json<RecordingFinalizeRequest>,
-) -> ServerResult<Json<RecordingFinalizeResponse>> {
-    require_tenant_recording_session(&state, &tenant_ctx, &session_id).await?;
+    Json(body): Json<RecordingFinalizeRequest>,
+) -> Result<Json<RecordingFinalizeResponse>, Response> {
+    require_recording_session(&state, &tenant_ctx, &session_id)
+        .await
+        .map_err(IntoResponse::into_response)?;
 
-    let recordings_dir = state.config.recordings_dir.as_ref().ok_or_else(|| {
-        ServerError::NotImplemented("recordings_dir not configured on this server".into())
-    })?;
+    let (_events_path, row) = ensure_recordings_index_row(&state, &session_id)
+        .await
+        .map_err(IntoResponse::into_response)?;
 
-    let events_path = events_ahr_path(recordings_dir, &session_id);
-    let marker_path = events_path.with_extension("finalized");
-    if let Some(parent) = marker_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| ServerError::Internal(format!("creating finalize parent dir: {e}")))?;
+    // Already finalized — return the existing finalized_at idempotently
+    // when the daemon repeats the request with the same final_event_seq;
+    // otherwise reject.
+    if row.finalized {
+        let existing_final = row.final_event_seq.unwrap_or(0) as u64;
+        if existing_final == body.final_event_seq {
+            return Ok(Json(RecordingFinalizeResponse {
+                finalized_at: row.finalized_at.clone().unwrap_or_default(),
+            }));
+        }
+        let problem = json!({
+            "error": "session already finalized",
+            "acknowledged_seq": row.acknowledged_seq as u64,
+            "existing_final_event_seq": existing_final,
+            "received_final_event_seq": body.final_event_seq,
+        });
+        return Err((StatusCode::CONFLICT, Json(problem)).into_response());
     }
 
-    let now = chrono::Utc::now().to_rfc3339();
-    write_atomic(&marker_path, now.as_bytes())
-        .map_err(|e| ServerError::Internal(format!("writing finalize marker: {e}")))?;
+    let hwm = row.acknowledged_seq.max(0) as u64;
+    if body.final_event_seq != hwm {
+        let problem = json!({
+            "error": "final_event_seq does not match server acknowledged_seq",
+            "acknowledged_seq": hwm,
+            "received_final_event_seq": body.final_event_seq,
+        });
+        return Err((StatusCode::CONFLICT, Json(problem)).into_response());
+    }
 
+    // Flush any buffered events to disk before recording the
+    // finalization timestamp; readers that hit the index row should
+    // see a fully-flushed file.
     if let Some(registry) = state.ahr_event_writers.as_ref() {
         registry.flush_session(&session_id);
     }
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let store = RecordingsIndexStore::new(state.db.pool());
+    store
+        .mark_finalized(&session_id, body.final_event_seq as i64, &now)
+        .await
+        .map_err(|e| {
+            ServerError::Internal(format!("recordings_index mark_finalized: {e}")).into_response()
+        })?;
 
     Ok(Json(RecordingFinalizeResponse { finalized_at: now }))
 }
@@ -310,16 +481,6 @@ pub(crate) fn validate_length_prefixed_frames(
         records,
         last_event_seq,
     })
-}
-
-fn write_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("finalized.tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(contents)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]

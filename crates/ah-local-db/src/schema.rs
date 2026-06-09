@@ -16,7 +16,8 @@
 /// Version 11: Added repository_id to drafts table.
 /// Version 12: Added branch_catalog table for branch metadata storage.
 /// Version 13: Added session DAG and snapshot-backed branch fork metadata.
-pub const SCHEMA_VERSION: u32 = 13;
+/// Version 14: Added recordings_index table for Dev-VM-Sessions M3 AHR streaming.
+pub const SCHEMA_VERSION: u32 = 14;
 
 // Table names
 pub const TABLE_SCHEMA_MIGRATIONS: &str = "schema_migrations";
@@ -35,6 +36,7 @@ pub const TABLE_AUDIT_EVENTS: &str = "audit_events";
 pub const TABLE_REPOSITORY_CATALOG: &str = "repository_catalog";
 pub const TABLE_REPOSITORY_METADATA: &str = "repository_metadata";
 pub const TABLE_BRANCH_CATALOG: &str = "branch_catalog";
+pub const TABLE_RECORDINGS_INDEX: &str = "recordings_index";
 
 // Column names for repos table
 pub mod repos {
@@ -186,6 +188,35 @@ pub mod feedback_requests {
     pub const UPDATED_AT: &str = "updated_at";
     /// Optional expiration timestamp
     pub const EXPIRES_AT: &str = "expires_at";
+}
+
+// Column names for recordings_index table.
+//
+// Tracks per-session AHR recording state for the Dev-VM-Sessions M3
+// streaming endpoints (`POST /api/v1/sessions/{id}/recording/append`
+// and `.../finalize`). The row IS the index entry for a finalized
+// recording (replaces the legacy `events.finalized` sidecar) and the
+// canonical home for the server-side high-water-mark used by the
+// idempotent diff-recovery contract.
+pub mod recordings_index {
+    /// Session id (UUID); primary key.
+    pub const SESSION_ID: &str = "session_id";
+    /// Absolute (or recordings_dir-relative) path to the `events.ahr`
+    /// file the server is appending to for this session.
+    pub const EVENTS_AHR_PATH: &str = "events_ahr_path";
+    /// Server-side high-water-mark — the max `event_idx` that has been
+    /// durably appended for this session. Used to filter incoming
+    /// retransmits so re-posts at the same offset are idempotent.
+    pub const ACKNOWLEDGED_SEQ: &str = "acknowledged_seq";
+    /// 0 = recording still accepting appends; 1 = finalized and any
+    /// further append yields 409.
+    pub const FINALIZED: &str = "finalized";
+    /// `final_event_seq` reported by the daemon at finalize time
+    /// (must equal `acknowledged_seq`); NULL until finalize succeeds.
+    pub const FINAL_EVENT_SEQ: &str = "final_event_seq";
+    /// RFC-3339 timestamp the finalize succeeded at; NULL until
+    /// finalize succeeds.
+    pub const FINALIZED_AT: &str = "finalized_at";
 }
 
 // Column names for audit_events table

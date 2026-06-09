@@ -6,9 +6,11 @@ use std::{
     io::Write,
     net::TcpListener,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
+use ah_local_db::{Database, test_insert_minimal_session_row};
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_rest_server::{
     Server, ServerConfig, ahr_events::events_ahr_path, dependencies::DefaultServerDependencies,
@@ -59,7 +61,9 @@ impl Drop for TestLog {
     }
 }
 
-async fn spawn_recording_server(recordings_dir: &Path) -> (String, JoinHandle<()>) {
+async fn spawn_recording_server(
+    recordings_dir: &Path,
+) -> (String, Arc<Database>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     drop(listener);
@@ -73,6 +77,7 @@ async fn spawn_recording_server(recordings_dir: &Path) -> (String, JoinHandle<()
         .await
         .expect("server deps");
     let (state, mut abort_handles) = deps.into_state_with_abort_handles();
+    let db = state.db.clone();
     let server = Server::with_state(config, state).await.expect("server");
     let base_url = format!("http://{addr}");
     let handle = tokio::spawn(async move {
@@ -82,7 +87,22 @@ async fn spawn_recording_server(recordings_dir: &Path) -> (String, JoinHandle<()
         }
     });
     wait_for_health(&base_url).await;
-    (base_url, handle)
+    (base_url, db, handle)
+}
+
+/// Insert a minimal `sessions` row directly via SQL so the M3 recording
+/// endpoints' "session must exist" gate is satisfied.  Production code
+/// would create the session via `POST /api/v1/sessions`; tests that
+/// only exercise the recording endpoints bypass that path.
+pub(crate) async fn register_session_for_recording(db: &Database, session_id: &str) {
+    // Default tenant matches `TenantContext::default()` used in SingleUser mode.
+    test_insert_minimal_session_row(
+        db.pool(),
+        session_id,
+        "00000000-0000-0000-0000-000000000000",
+    )
+    .await
+    .expect("register session row for recording test");
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -152,7 +172,11 @@ async fn post_binary(
 async fn test_recording_append_binary_and_json_are_byte_equivalent() {
     let mut log = TestLog::new("binary-json-equivalent");
     let tmp = TempDir::new().expect("tempdir");
-    let (base_url, handle) = spawn_recording_server(tmp.path()).await;
+    let (base_url, db, handle) = spawn_recording_server(tmp.path()).await;
+    // M3 gate: 404 on unknown session id. Register the two sessions
+    // this test posts to so the gate lets us through.
+    register_session_for_recording(&db, "binary-session").await;
+    register_session_for_recording(&db, "json-session").await;
     let client = Client::new();
     let records = vec![agent_record(1, b"first"), agent_record(2, b"second")];
     let frames = encode_frames(&records);
@@ -196,9 +220,10 @@ async fn test_recording_append_binary_and_json_are_byte_equivalent() {
 async fn test_recording_append_rejects_malformed_binary_headers() {
     let mut log = TestLog::new("rejects-malformed");
     let tmp = TempDir::new().expect("tempdir");
-    let (base_url, handle) = spawn_recording_server(tmp.path()).await;
+    let (base_url, db, handle) = spawn_recording_server(tmp.path()).await;
     let client = Client::new();
     let session_id = "reject-session";
+    register_session_for_recording(&db, session_id).await;
     let events_path = events_ahr_path(tmp.path(), session_id);
 
     let baseline_status = post_binary(

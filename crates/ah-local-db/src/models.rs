@@ -988,6 +988,186 @@ impl<'a> SessionStore<'a> {
     }
 }
 
+/// Per-session AHR recording index row.
+///
+/// Tracks the server-side high-water-mark and finalization state for
+/// the Dev-VM-Sessions M3 streaming endpoints
+/// (`POST /api/v1/sessions/{id}/recording/{append,finalize}`).
+/// See `specs/Public/Dev-VM-Sessions.md` and the
+/// `recordings_index` table schema in `schema.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingsIndexRecord {
+    pub session_id: String,
+    pub events_ahr_path: String,
+    /// Max `event_idx` durably appended so far.  `0` means no records
+    /// have been accepted yet.
+    pub acknowledged_seq: i64,
+    /// `false` until `finalize` succeeds.
+    pub finalized: bool,
+    /// `Some(n)` after finalize succeeds (`n == acknowledged_seq`).
+    pub final_event_seq: Option<i64>,
+    /// RFC-3339 timestamp the finalize succeeded at.
+    pub finalized_at: Option<String>,
+}
+
+/// Test-only helper: insert a minimal `sessions` row with the given
+/// id under the default tenant.  Used by REST integration tests that
+/// exercise the recording endpoints without going through the
+/// `POST /api/v1/sessions` task flow.  Idempotent (`INSERT OR IGNORE`).
+///
+/// Not gated behind `#[cfg(test)]` because the call site lives in a
+/// different crate's tests.  Production code MUST NOT use this — go
+/// through `SessionStore::create_session` instead.
+pub async fn test_insert_minimal_session_row(
+    pool: &AnyPool,
+    session_id: &str,
+    tenant_id: &str,
+) -> crate::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO sessions
+            (id, tenant_id, status, started_at)
+        VALUES
+            (?, ?, 'running', strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        ON CONFLICT(id) DO NOTHING
+        "#,
+    )
+    .bind(session_id)
+    .bind(tenant_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Database operations for the `recordings_index` table.
+///
+/// This store is intentionally **not** tenant-scoped at the DB layer:
+/// the REST handler enforces tenant authorization via the
+/// `SessionStore` trait before consulting this table. Session ids are
+/// UUIDs and thus globally unique.
+pub struct RecordingsIndexStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> RecordingsIndexStore<'a> {
+    /// Create a new RecordingsIndexStore over the given connection pool.
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Look up a session's recording index row, if any.
+    pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT session_id, events_ahr_path, acknowledged_seq,
+                   finalized, final_event_seq, finalized_at
+            FROM recordings_index
+            WHERE session_id = ?
+            "#,
+        )
+        .bind(session_id)
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(RecordingsIndexRecord {
+                session_id: row.try_get(0)?,
+                events_ahr_path: row.try_get(1)?,
+                acknowledged_seq: row.try_get(2)?,
+                finalized: {
+                    let raw: i64 = row.try_get(3)?;
+                    raw != 0
+                },
+                final_event_seq: row.try_get(4)?,
+                finalized_at: row.try_get(5)?,
+            })),
+        }
+    }
+
+    /// Insert a fresh index row for a session (idempotent).  Used by
+    /// the REST `recording/append` handler on the first batch and by
+    /// tests that need to pre-register the recording.  If a row
+    /// already exists it is left untouched (other than updating the
+    /// `events_ahr_path` which is the same in normal operation).
+    pub async fn ensure_row(
+        &self,
+        session_id: &str,
+        events_ahr_path: &str,
+    ) -> crate::Result<RecordingsIndexRecord> {
+        sqlx::query(
+            r#"
+            INSERT INTO recordings_index
+                (session_id, events_ahr_path, acknowledged_seq, finalized,
+                 final_event_seq, finalized_at)
+            VALUES (?, ?, 0, 0, NULL, NULL)
+            ON CONFLICT(session_id) DO NOTHING
+            "#,
+        )
+        .bind(session_id)
+        .bind(events_ahr_path)
+        .execute(self.pool)
+        .await?;
+
+        // Re-read to return the canonical state (which may already have
+        // been finalized by a concurrent caller).
+        self.get(session_id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("recordings_index row missing after insert"))
+    }
+
+    /// Bump the high-water-mark for a session.  Skipped silently if
+    /// the new value is not greater than the existing one (which makes
+    /// the call idempotent under re-posts of overlapping batches).
+    pub async fn bump_acknowledged_seq(
+        &self,
+        session_id: &str,
+        new_seq: i64,
+    ) -> crate::Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE recordings_index
+            SET acknowledged_seq = ?
+            WHERE session_id = ? AND acknowledged_seq < ?
+            "#,
+        )
+        .bind(new_seq)
+        .bind(session_id)
+        .bind(new_seq)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Mark a session's recording as finalized.
+    ///
+    /// The caller is responsible for verifying that
+    /// `final_event_seq == acknowledged_seq` first (and returning 409
+    /// if they disagree).  This method just writes the state.
+    pub async fn mark_finalized(
+        &self,
+        session_id: &str,
+        final_event_seq: i64,
+        finalized_at_rfc3339: &str,
+    ) -> crate::Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE recordings_index
+            SET finalized = 1,
+                final_event_seq = ?,
+                finalized_at = ?
+            WHERE session_id = ?
+            "#,
+        )
+        .bind(final_event_seq)
+        .bind(finalized_at_rfc3339)
+        .bind(session_id)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
 /// Database operations for task launch parameters (legacy).
 pub struct TaskLaunchParamsStore<'a> {
     pool: &'a AnyPool,

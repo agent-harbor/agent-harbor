@@ -116,19 +116,111 @@ before commit.
     exercises the primitive's I/O surface (PID file + control sock +
     REST port) without depending on the full daemon's startup time.
 
-## M3 — AHR streaming endpoints in `ah-rest-server` — **Pending**
+## M3 — AHR streaming endpoints in `ah-rest-server` — **Completed (2026-06-09)**
 
 - **Goal**: Implement `POST /api/v1/sessions/{id}/recording/append`
   and `POST /api/v1/sessions/{id}/recording/finalize` per
   Auto-Daemonization.md §AHR-streaming-upstream. Optionally the WS
   variant.
+- **State (2026-06-09)**:
+  - [x] Added `recordings_index` SQLite table (migration
+        `20260609000001_add_recordings_index`, schema version bumped
+        to 14) with columns `session_id PK`, `events_ahr_path`,
+        `acknowledged_seq`, `finalized`, `final_event_seq`,
+        `finalized_at`.  Exposed via `ah_local_db::RecordingsIndexStore`
+        (`get`, `ensure_row`, `bump_acknowledged_seq`,
+        `mark_finalized`) and the value type
+        `ah_local_db::RecordingsIndexRecord`.
+  - [x] **Gap 1 — Server-side HWM filter.**
+        `crates/ah-rest-server/src/handlers/recording.rs::append_recording`
+        now looks up `acknowledged_seq` from `recordings_index`, drops
+        records whose `event_idx <= HWM` (silently, debug-logged),
+        persists the survivors via `AhrEventWriterRegistry::write_raw_record`,
+        and bumps the HWM to the max `event_idx` written.  Response
+        body's `acknowledged_seq` reflects the post-batch HWM.  This
+        makes overlapping re-posts idempotent without coordination at
+        the daemon.
+  - [x] **Gap 2 — 404 on unknown session id in both deployment modes.**
+        `require_recording_session` (formerly `require_tenant_recording_session`)
+        now performs the existence check uniformly: `SingleUser` uses
+        `SessionStore::get_session`; `MultiTenant` uses
+        `get_session_for_tenant` for tenant scoping.  A missing
+        session yields 404 + the standard `SessionNotFound`
+        problem-details body in both modes, with no `events.ahr`
+        created.
+  - [x] **Gap 3 — Finalize records state in `recordings_index`.**
+        `finalize_recording` now sets `finalized=1`, `final_event_seq`,
+        `finalized_at` on the row and stops writing the
+        `events.finalized` sidecar marker file.  The handler verifies
+        `final_event_seq == acknowledged_seq` and 409s on mismatch
+        (with `acknowledged_seq` + `received_final_event_seq` in the
+        body).  Repeating finalize with the same `final_event_seq` is
+        idempotent (returns the original `finalized_at`).
+  - [x] **Gap 4 — Post-finalize appends are rejected with 409.**
+        Append checks `row.finalized` after validating the request
+        body and returns
+        `{"error":"session finalized","acknowledged_seq":N}` with
+        HTTP 409.  The `events.ahr` file is not mutated.
+  - [x] Tests: new file
+        `crates/ah-rest-server/tests/recording_m3_contract.rs`
+        (9 tests, all PASS):
+        - `recording_append_persists_to_events_ahr_at_expected_path`
+        - `recording_repost_at_same_offset_is_idempotent_with_hwm`
+        - `recording_partial_resume_appends_only_new_suffix`
+        - `recording_unknown_session_id_returns_404_in_singleuser_mode`
+        - `recording_unknown_session_id_returns_404_in_multitenant_mode`
+        - `recording_bad_framing_returns_400`
+        - `recording_finalize_updates_index_row_and_blocks_further_appends`
+        - `recording_finalize_with_mismatched_final_event_seq_returns_409`
+        - `recording_finalize_unknown_session_returns_404`
+        No test is `#[ignore]`d or env-gated; each test sets up its
+        own tempdir + ephemeral server.
+  - [x] Pre-existing tests updated to match the new contract (no
+        weakening of assertions):
+        - `crates/ah-rest-server/tests/recording_append_m4.rs` —
+          existing `test_recording_append_binary_and_json_are_byte_equivalent`
+          and `test_recording_append_rejects_malformed_binary_headers`
+          now `register_session_for_recording(&db, …)` (via
+          `ah_local_db::test_insert_minimal_session_row`) before
+          POSTing so the new "session must exist" gate lets the
+          baseline traffic through.  The 400-rejection assertions on
+          malformed framing are unchanged.
+        - `crates/ah-rest-server/tests/tenant_isolation.rs::test_recording_append_and_finalize_are_scoped_to_authenticated_tenant`
+          now asserts on the `recordings_index` row (`finalized=true`,
+          `final_event_seq=Some(2)`) and explicitly asserts the
+          legacy `events.finalized` sidecar is NOT recreated.  The
+          tenant-isolation gates (tenant B → 4xx, tenant A → 200) are
+          unchanged.
+  - [x] `crates/ah-local-db` exposes the new types
+        (`RecordingsIndexRecord`, `RecordingsIndexStore`) and a
+        deliberately namespaced test helper
+        (`test_insert_minimal_session_row`) for REST integration
+        tests that need to satisfy the M3 session-existence gate
+        without going through the `POST /api/v1/sessions` task flow.
 - **Verification**:
-  - REST contract tests: POST with valid SSZ-framed batch persists to
-    `recordings_dir/{id}/events.ahr`. Finalize marks index entry
-    complete.
-  - Idempotency: re-posting the same offset succeeds (per spec's
-    "diff-recovery").
-  - Failure modes: bad framing → 400; unknown session id → 404.
+  - `cargo build -p ah-rest-server --tests` → green.
+  - `cargo nextest run -p ah-rest-server --no-fail-fast recording` →
+    `Summary [  10.654s] 16 tests run: 16 passed, 767 skipped`
+    (9 new M3 contract tests + 2 existing M4 framing tests + 4
+    in-crate decoder unit tests + 1 updated tenant_isolation
+    recording test).
+- **Notes for M4 / future iterations**:
+  - The `recordings_index` row IS the canonical post-finalize index
+    entry.  Consumers should query
+    `RecordingsIndexStore::get(session_id)` rather than stat-ing the
+    sidecar.  Legacy `events.finalized` files on disk remain readable
+    but the server no longer writes them.
+  - The handler's append-time `event_idx <= HWM` filter only applies
+    to `Record::AgentEvent` frames — PTY data / resize / snapshot
+    records carry no logical event index and are always persisted.
+    The daemon-side uploader is expected to use AgentEvent as the
+    diff-recovery suffix anchor.
+  - The next iteration of the spec should clarify whether the daemon
+    is allowed to omit `X-AH-Last-Event-Seq` / `X-AH-Frame-Count`
+    headers on retransmits (today both endpoints accept them as
+    optional but validate them strictly when present), and whether
+    the WebSocket variant should mirror the same HWM filter inline
+    or rely on a one-shot resume handshake.
 
 ## M4 — Rewrite `run_vm_task` to host-daemon model — **Pending**
 

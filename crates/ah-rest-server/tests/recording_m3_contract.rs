@@ -1,0 +1,585 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Dev-VM-Sessions M3 — AHR streaming REST contract tests.
+//!
+//! Covers the four behavioural gaps the M3 audit identified on the
+//! `POST /api/v1/sessions/{id}/recording/{append,finalize}` endpoints:
+//!
+//! 1. Server-side high-water-mark filter for idempotent diff-recovery.
+//! 2. 404 on unknown session id in **both** `SingleUser` and
+//!    `MultiTenant` deployment modes.
+//! 3. Finalize updates the SQLite `recordings_index` row (replacing the
+//!    legacy `events.finalized` sidecar marker file).
+//! 4. Post-finalize appends are rejected with 409 + a JSON body
+//!    carrying the current `acknowledged_seq`.
+//!
+//! These tests intentionally live in a dedicated file so spec ↔
+//! test-name mapping is unambiguous and so the existing
+//! `recording_append_m4.rs` "binary/JSON" + "rejects-malformed" suite
+//! remains focused on its original framing contract.
+
+use std::{
+    net::TcpListener,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use ah_local_db::{
+    Database, DEFAULT_TENANT_ID, RecordingsIndexStore, test_insert_minimal_session_row,
+};
+use ah_recorder::{
+    ahr_events::AhrEvent,
+    format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record},
+    reader::AhrReader,
+};
+use ah_rest_server::{
+    DeploymentMode, Server, ServerConfig, ahr_events::events_ahr_path,
+    dependencies::DefaultServerDependencies,
+};
+use jsonwebtoken::{EncodingKey, Header, encode};
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::task::JoinHandle;
+
+const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
+const TEST_JWT_SECRET: &str = "test-secret-key-for-jwt-signing-do-not-use-in-production";
+
+// =============================================================================
+// Test harness
+// =============================================================================
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Claims {
+    sub: String,
+    exp: usize,
+    tenant_id: Option<String>,
+    project_id: Option<String>,
+    roles: Vec<String>,
+}
+
+fn create_jwt_token(tenant_id: &str) -> String {
+    let claims = Claims {
+        sub: "test-user".to_string(),
+        exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
+        tenant_id: Some(tenant_id.to_string()),
+        project_id: None,
+        roles: vec!["user".to_string()],
+    };
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+    )
+    .expect("encode JWT")
+}
+
+struct Harness {
+    base_url: String,
+    db: Arc<Database>,
+    recordings_dir: PathBuf,
+    handle: JoinHandle<()>,
+    deployment_mode: DeploymentMode,
+}
+
+impl Harness {
+    fn client(&self) -> Client {
+        Client::new()
+    }
+
+    async fn shutdown(self) {
+        self.handle.abort();
+    }
+}
+
+async fn spawn_server(
+    deployment_mode: DeploymentMode,
+    recordings_dir: &Path,
+) -> Harness {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    drop(listener);
+
+    let config = ServerConfig {
+        bind_addr: addr,
+        recordings_dir: Some(recordings_dir.to_path_buf()),
+        deployment_mode,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        ..Default::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config.clone())
+        .await
+        .expect("default server deps");
+    let (state, mut abort_handles) = deps.into_state_with_abort_handles();
+    let db = state.db.clone();
+    let server = Server::with_state(config, state).await.expect("server build");
+    let base_url = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        server.run().await.expect("server run");
+        for abort in abort_handles.drain(..) {
+            abort.abort();
+        }
+    });
+    wait_for_health(&base_url).await;
+    Harness {
+        base_url,
+        db,
+        recordings_dir: recordings_dir.to_path_buf(),
+        handle,
+        deployment_mode,
+    }
+}
+
+async fn wait_for_health(base_url: &str) {
+    let client = Client::new();
+    let healthz = format!("{base_url}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(response) = client.get(&healthz).send().await {
+            if response.status().is_success() {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become healthy at {healthz}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// =============================================================================
+// Frame encoding / decoding helpers
+// =============================================================================
+
+fn agent_record(seq: u32, payload: &[u8]) -> Record {
+    Record::AgentEvent(RecAgentEvent::new(
+        1_000_000 + seq as u64,
+        seq,
+        EVENT_TAG_AGENT_MESSAGE,
+        payload.to_vec(),
+    ))
+}
+
+fn encode_frame(record: &Record) -> Vec<u8> {
+    let mut body = Vec::new();
+    record.write_to(&mut body).expect("serialize record");
+    let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(&body);
+    frame
+}
+
+fn encode_frames(records: &[Record]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r in records {
+        out.extend_from_slice(&encode_frame(r));
+    }
+    out
+}
+
+fn agent_seqs(seqs: std::ops::RangeInclusive<u32>) -> Vec<Record> {
+    seqs.map(|s| agent_record(s, format!("payload-{s}").as_bytes()))
+        .collect()
+}
+
+fn read_agent_event_indices(events_path: &Path) -> Vec<u32> {
+    let mut reader = AhrReader::new(events_path).expect("open events.ahr");
+    let events = reader.read_all_events().expect("read_all_events");
+    events
+        .into_iter()
+        .filter_map(|e| match e {
+            AhrEvent::AgentEvent { event_idx, .. } => Some(event_idx),
+            _ => None,
+        })
+        .collect()
+}
+
+// =============================================================================
+// HTTP helpers
+// =============================================================================
+
+async fn post_append(
+    client: &Client,
+    harness: &Harness,
+    session_id: &str,
+    records: &[Record],
+) -> reqwest::Response {
+    let body = encode_frames(records);
+    let frame_count = records.len();
+    let last_seq = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::AgentEvent(ev) => Some(ev.event_idx),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let mut req = client
+        .post(format!(
+            "{}/api/v1/sessions/{}/recording/append",
+            harness.base_url, session_id
+        ))
+        .header("Content-Type", AHR_FRAMES_CONTENT_TYPE)
+        .header("X-AH-Frame-Count", frame_count.to_string())
+        .header("X-AH-Last-Event-Seq", last_seq.to_string())
+        .body(body);
+    if matches!(harness.deployment_mode, DeploymentMode::MultiTenant) {
+        req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
+    }
+    req.send().await.expect("send append")
+}
+
+async fn post_append_no_session_check(
+    client: &Client,
+    harness: &Harness,
+    session_id: &str,
+    body: Vec<u8>,
+    frame_count: usize,
+    last_seq: u32,
+) -> reqwest::Response {
+    let mut req = client
+        .post(format!(
+            "{}/api/v1/sessions/{}/recording/append",
+            harness.base_url, session_id
+        ))
+        .header("Content-Type", AHR_FRAMES_CONTENT_TYPE)
+        .header("X-AH-Frame-Count", frame_count.to_string())
+        .header("X-AH-Last-Event-Seq", last_seq.to_string())
+        .body(body);
+    if matches!(harness.deployment_mode, DeploymentMode::MultiTenant) {
+        req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
+    }
+    req.send().await.expect("send append")
+}
+
+async fn post_finalize(
+    client: &Client,
+    harness: &Harness,
+    session_id: &str,
+    final_event_seq: u64,
+) -> reqwest::Response {
+    let mut req = client
+        .post(format!(
+            "{}/api/v1/sessions/{}/recording/finalize",
+            harness.base_url, session_id
+        ))
+        .json(&serde_json::json!({ "final_event_seq": final_event_seq }));
+    if matches!(harness.deployment_mode, DeploymentMode::MultiTenant) {
+        req = req.bearer_auth(create_jwt_token(DEFAULT_TENANT_ID));
+    }
+    req.send().await.expect("send finalize")
+}
+
+async fn register_session(harness: &Harness, session_id: &str) {
+    test_insert_minimal_session_row(harness.db.pool(), session_id, DEFAULT_TENANT_ID)
+        .await
+        .expect("register session row");
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+/// Round-trips a posted batch through `events.ahr` and asserts the
+/// reader observes the same `event_idx` sequence we sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_append_persists_to_events_ahr_at_expected_path() {
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    register_session(&harness, "s-roundtrip").await;
+    let client = harness.client();
+
+    let records = agent_seqs(1..=3);
+    let resp = post_append(&client, &harness, "s-roundtrip", &records).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["acknowledged_seq"], 3);
+
+    let events_path = events_ahr_path(&harness.recordings_dir, "s-roundtrip");
+    assert!(events_path.exists(), "events.ahr should be created at {events_path:?}");
+    let seqs = read_agent_event_indices(&events_path);
+    assert_eq!(seqs, vec![1, 2, 3]);
+
+    harness.shutdown().await;
+}
+
+/// Re-posting an identical batch at the same offset is a no-op: same
+/// 200 OK, same `acknowledged_seq`, same on-disk file size, same
+/// record count when read back.
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_repost_at_same_offset_is_idempotent_with_hwm() {
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    register_session(&harness, "s-idem").await;
+    let client = harness.client();
+
+    let batch = agent_seqs(1..=3);
+    let resp = post_append(&client, &harness, "s-idem", &batch).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first: Value = resp.json().await.unwrap();
+    let first_ack = first["acknowledged_seq"].as_u64().unwrap();
+    assert_eq!(first_ack, 3);
+
+    let events_path = events_ahr_path(&harness.recordings_dir, "s-idem");
+    let first_size = std::fs::metadata(&events_path).unwrap().len();
+    let first_seqs = read_agent_event_indices(&events_path);
+    assert_eq!(first_seqs, vec![1, 2, 3]);
+
+    // Re-post the same batch.
+    let resp2 = post_append(&client, &harness, "s-idem", &batch).await;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let second: Value = resp2.json().await.unwrap();
+    assert_eq!(
+        second["acknowledged_seq"].as_u64().unwrap(),
+        first_ack,
+        "acknowledged_seq must not advance on identical re-post"
+    );
+    let second_size = std::fs::metadata(&events_path).unwrap().len();
+    assert_eq!(
+        first_size, second_size,
+        "events.ahr file size must not grow on re-post (got {first_size} -> {second_size})"
+    );
+    let second_seqs = read_agent_event_indices(&events_path);
+    assert_eq!(
+        second_seqs,
+        vec![1, 2, 3],
+        "reader must see exactly the original sequence after re-post"
+    );
+
+    harness.shutdown().await;
+}
+
+/// Resuming with an overlapping window (`seqs 1..=3` then `seqs 2..=5`)
+/// must append only the new suffix.  The reader sees `1..=5` with no
+/// duplicates; the server's HWM ends at 5.
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_partial_resume_appends_only_new_suffix() {
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    register_session(&harness, "s-resume").await;
+    let client = harness.client();
+
+    let resp = post_append(&client, &harness, "s-resume", &agent_seqs(1..=3)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first: Value = resp.json().await.unwrap();
+    assert_eq!(first["acknowledged_seq"], 3);
+
+    let resp2 = post_append(&client, &harness, "s-resume", &agent_seqs(2..=5)).await;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let second: Value = resp2.json().await.unwrap();
+    assert_eq!(second["acknowledged_seq"], 5);
+
+    let events_path = events_ahr_path(&harness.recordings_dir, "s-resume");
+    let seqs = read_agent_event_indices(&events_path);
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3, 4, 5],
+        "reader must see exactly seqs 1..=5 with no duplicates"
+    );
+
+    harness.shutdown().await;
+}
+
+/// In SingleUser mode an unknown session id must yield 404, and no
+/// `events.ahr` file should be created on disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_unknown_session_id_returns_404_in_singleuser_mode() {
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    let client = harness.client();
+
+    let resp = post_append(
+        &client,
+        &harness,
+        "does-not-exist",
+        &agent_seqs(1..=1),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "SingleUser must 404 on unknown session id"
+    );
+
+    let events_path = events_ahr_path(&harness.recordings_dir, "does-not-exist");
+    assert!(
+        !events_path.exists(),
+        "404 path must not materialize events.ahr"
+    );
+
+    harness.shutdown().await;
+}
+
+/// Same gate in MultiTenant mode — sanity check that the existence
+/// check is run uniformly across deployment modes.
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_unknown_session_id_returns_404_in_multitenant_mode() {
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::MultiTenant, tmp.path()).await;
+    let client = harness.client();
+
+    let resp = post_append(
+        &client,
+        &harness,
+        "does-not-exist-mt",
+        &agent_seqs(1..=1),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "MultiTenant must 404 on unknown session id"
+    );
+
+    let events_path = events_ahr_path(&harness.recordings_dir, "does-not-exist-mt");
+    assert!(
+        !events_path.exists(),
+        "404 path must not materialize events.ahr"
+    );
+
+    harness.shutdown().await;
+}
+
+/// Bad framing (declared length > body) returns 400 and does not
+/// create any AHR file on disk.  This mirrors the existing m4
+/// "truncated frame body" case but lives here so the M3 spec → test
+/// mapping covers the framing failure mode end-to-end.
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_bad_framing_returns_400() {
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    register_session(&harness, "s-badframe").await;
+    let client = harness.client();
+
+    // Declared 10 bytes, body has 3.
+    let mut bad = 10u32.to_le_bytes().to_vec();
+    bad.extend_from_slice(&[1u8, 2, 3]);
+    let resp = post_append_no_session_check(
+        &client,
+        &harness,
+        "s-badframe",
+        bad,
+        /* frame_count */ 1,
+        /* last_seq */ 0,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let events_path = events_ahr_path(&harness.recordings_dir, "s-badframe");
+    assert!(
+        !events_path.exists(),
+        "events.ahr must not be created on 400"
+    );
+
+    harness.shutdown().await;
+}
+
+/// Finalize updates the SQLite index row (replacing the legacy
+/// `events.finalized` sidecar) and blocks further appends with a
+/// structured 409 body.
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_finalize_updates_index_row_and_blocks_further_appends() {
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    register_session(&harness, "s-final").await;
+    let client = harness.client();
+
+    let resp = post_append(&client, &harness, "s-final", &agent_seqs(1..=3)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = post_finalize(&client, &harness, "s-final", 3).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert!(
+        body["finalized_at"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
+        "response must carry an RFC-3339 finalized_at timestamp"
+    );
+
+    // Inspect the SQLite recordings_index row directly.
+    let store = RecordingsIndexStore::new(harness.db.pool());
+    let row = store
+        .get("s-final")
+        .await
+        .expect("query recordings_index")
+        .expect("row must exist");
+    assert!(row.finalized, "row.finalized must be true after finalize");
+    assert_eq!(row.final_event_seq, Some(3));
+    assert!(
+        row.finalized_at.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+        "row.finalized_at must be set"
+    );
+
+    // Capture file state for the post-finalize append check.
+    let events_path = events_ahr_path(&harness.recordings_dir, "s-final");
+    let pre_size = std::fs::metadata(&events_path).unwrap().len();
+    let pre_seqs = read_agent_event_indices(&events_path);
+
+    let resp = post_append(&client, &harness, "s-final", &agent_seqs(4..=4)).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "post-finalize append must 409"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["acknowledged_seq"].as_u64(),
+        Some(3),
+        "409 body must carry the current acknowledged_seq"
+    );
+    assert_eq!(
+        body["error"].as_str(),
+        Some("session finalized"),
+        "409 body must carry the structured error message"
+    );
+
+    let post_size = std::fs::metadata(&events_path).unwrap().len();
+    assert_eq!(pre_size, post_size, "post-finalize append must not grow events.ahr");
+    let post_seqs = read_agent_event_indices(&events_path);
+    assert_eq!(pre_seqs, post_seqs, "events.ahr contents must be unchanged");
+
+    harness.shutdown().await;
+}
+
+/// Mismatched `final_event_seq` is a daemon bug: the server's HWM is
+/// 3 but the daemon claims final_event_seq=5 (i.e., 4 and 5 were
+/// never received).  Server returns 409.
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_finalize_with_mismatched_final_event_seq_returns_409() {
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    register_session(&harness, "s-mismatch").await;
+    let client = harness.client();
+
+    let resp = post_append(&client, &harness, "s-mismatch", &agent_seqs(1..=3)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = post_finalize(&client, &harness, "s-mismatch", 5).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["acknowledged_seq"].as_u64(), Some(3));
+    assert_eq!(body["received_final_event_seq"].as_u64(), Some(5));
+
+    // Row must remain non-finalized so a corrected daemon can retry.
+    let store = RecordingsIndexStore::new(harness.db.pool());
+    let row = store.get("s-mismatch").await.unwrap().unwrap();
+    assert!(!row.finalized);
+    assert_eq!(row.final_event_seq, None);
+
+    harness.shutdown().await;
+}
+
+/// Finalizing a session that has no `sessions` row must 404.
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_finalize_unknown_session_returns_404() {
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    let client = harness.client();
+
+    let resp = post_finalize(&client, &harness, "never-existed", 0).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    harness.shutdown().await;
+}
