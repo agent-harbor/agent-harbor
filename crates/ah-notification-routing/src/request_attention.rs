@@ -505,6 +505,310 @@ pub async fn desktop_request_human_attention(
     request_human_attention(router, recipient, tenant_id, inner, session_ttl_guard).await
 }
 
+// ---------------------------------------------------------------------------
+// AMPA adapter-side bridge (AMPA v1.1 Milestone E.3)
+// ---------------------------------------------------------------------------
+
+/// Caller-supplied options for [`ampa_request_human_attention`].
+///
+/// AMPA v1.1 **Milestone E.3** — the adapter-side cousin of
+/// [`RequestHumanAttentionOpts`]. The shape differs in two structural
+/// ways:
+///
+///   1. Source identity: instead of an automation session_id + script
+///      pair, AMPA adapters publish under
+///      [`NotificationSource::AmpaAdapter`] keyed by the
+///      [`Self::install_id`] (the `ChatOrgInstallId` stringified) and
+///      the channel type ([`Self::adapter`]).  The inbox UI attributes
+///      the request to the AMPA install rather than to an automation
+///      session.
+///
+///   2. Kind mapping: [`AttentionKind`] projects onto AMPA-specific
+///      [`NotificationKind`] variants via
+///      [`AttentionKind::to_ampa_notification_kind`] —
+///      [`AttentionKind::AccountFlagged`] maps to
+///      [`NotificationKind::AmpaAccountFlagged`] (a distinct kind
+///      because it may affect platform standing); every other variant
+///      collapses onto [`NotificationKind::AmpaAttention`].  The
+///      original discriminator is preserved in
+///      `payload.extras.attention_kind` so downstream UIs can
+///      re-discriminate.
+///
+/// See `specs/Public/Agent-Messaging-and-Presence-Adapters.md` § 5.2
+/// (`inbound/human_attention` row) for the wire contract and
+/// `specs/Public/Notification-Routing.md` § "Per-Sink Configuration
+/// Reference" for the AMPA notification kinds.
+#[derive(Debug, Clone)]
+pub struct AmpaAttentionOpts {
+    /// `ChatOrgInstallId` stringified — the unique identifier of the
+    /// AMPA install on this host.  Populates
+    /// [`NotificationSource::AmpaAdapter::install_id`].
+    pub install_id: String,
+    /// The adapter's channel type (e.g. `"twitter"`, `"mastodon"`,
+    /// `"discord"`).  Populates
+    /// [`NotificationSource::AmpaAdapter::adapter`] so the inbox UI can
+    /// surface a per-adapter icon / label.
+    pub adapter: String,
+    /// Kind of attention being requested.  Maps to a
+    /// [`NotificationKind`] via
+    /// [`AttentionKind::to_ampa_notification_kind`].
+    pub kind: AttentionKind,
+    /// Human-readable title (always present).
+    pub title: String,
+    /// Optional body in the source's preferred format.
+    pub body: Option<String>,
+    /// Body content type — drives sink rendering.
+    pub body_format: ContentFormat,
+    /// Urgency — drives quiet-hours overrides and `FanoutMode` defaults.
+    pub urgency: Urgency,
+    /// When `true`, the bridge awaits the response via
+    /// [`NotificationRouter::publish_and_await`] and returns
+    /// `Ok(Some(payload))`; when `false`, the bridge fires-and-forgets
+    /// via [`NotificationRouter::publish`] and returns `Ok(None)`.
+    pub expect_response: bool,
+    /// Optional JSON Schema the response payload must validate against.
+    /// Only meaningful when `expect_response == true`.
+    pub response_schema: Option<serde_json::Value>,
+    /// Optional caller-supplied TTL, in seconds.  When `Some(n)` the
+    /// bridge passes `expires_at = now + n seconds` into the publish
+    /// body so `publish_and_await` bounds the wait by that window (and
+    /// the TTL reaper expires the row even on the fire-and-forget
+    /// path).  When `None`, the router's default await window applies.
+    pub expires_in_secs: Option<u32>,
+    /// Optional URL the host renders into the notification so sinks
+    /// that surface interactive viewports can show the adapter's
+    /// current UI state (typically the bound browser profile's
+    /// CDP-screencast or VNC view).  Surfaces in
+    /// `payload.extras.visual_handoff_url`.
+    pub visual_handoff_url: Option<String>,
+}
+
+impl AttentionKind {
+    /// Project this kind onto an AMPA-side [`NotificationKind`].
+    ///
+    /// [`AttentionKind::AccountFlagged`] is the only variant that maps
+    /// to its own distinct kind ([`NotificationKind::AmpaAccountFlagged`])
+    /// because it may affect the operator's platform standing
+    /// (shadow-ban, content review) and operators routinely route it
+    /// through escalated sinks (paging, SMS) while letting the rest of
+    /// the AMPA attention bucket flow through the inbox.  Every other
+    /// variant collapses onto [`NotificationKind::AmpaAttention`]; the
+    /// original discriminator is preserved verbatim in
+    /// `payload.extras.attention_kind` (see
+    /// [`AttentionKind::as_extras_str`]) so downstream UIs can
+    /// re-discriminate without inventing a new kind.
+    pub fn to_ampa_notification_kind(self) -> NotificationKind {
+        match self {
+            Self::AccountFlagged => NotificationKind::AmpaAccountFlagged,
+            Self::TwoFactor
+            | Self::Captcha
+            | Self::LoginExpired
+            | Self::Attention
+            | Self::TosPrompt => NotificationKind::AmpaAttention,
+        }
+    }
+}
+
+/// Build the [`NewNotification`] body the router consumes from an
+/// [`AmpaAttentionOpts`].  Pulled out so tests can assert the exact
+/// shape without round-tripping through a router.
+pub fn build_ampa_new_notification(
+    recipient: &NotificationRecipient,
+    opts: &AmpaAttentionOpts,
+) -> NewNotification {
+    let mut extras = serde_json::Map::new();
+    extras.insert(
+        "attention_kind".to_string(),
+        serde_json::Value::String(opts.kind.as_extras_str().to_string()),
+    );
+    if let Some(url) = &opts.visual_handoff_url {
+        extras.insert(
+            "visual_handoff_url".to_string(),
+            serde_json::Value::String(url.clone()),
+        );
+    }
+    let extras = serde_json::Value::Object(extras);
+
+    let payload = NotificationPayload {
+        title: opts.title.clone(),
+        body: opts.body.clone(),
+        body_format: opts.body_format,
+        attachments: Vec::new(),
+        extras,
+    };
+
+    let expires_at = opts.expires_in_secs.and_then(|secs| {
+        let secs = i64::from(secs);
+        Utc::now().checked_add_signed(chrono::Duration::seconds(secs))
+    });
+
+    NewNotification {
+        recipient: recipient.clone(),
+        kind: opts.kind.to_ampa_notification_kind(),
+        urgency: opts.urgency,
+        source: NotificationSource::AmpaAdapter {
+            install_id: opts.install_id.clone(),
+            adapter: opts.adapter.clone(),
+        },
+        payload,
+        expect_response: opts.expect_response,
+        response_schema: opts.response_schema.clone(),
+        expires_at,
+        correlation_id: None,
+        idempotency_key: None,
+    }
+}
+
+/// AMPA adapter-side bridge for `inbound/human_attention` — publishes
+/// a [`Notification`](crate::model::Notification) carrying
+/// [`NotificationSource::AmpaAdapter`] and the appropriate
+/// AMPA-specific [`NotificationKind`], then (when
+/// [`AmpaAttentionOpts::expect_response`] is `true`) awaits the typed
+/// [`ResponsePayload`].
+///
+/// This is the AMPA cousin of [`request_human_attention`]: it reuses
+/// the same router surface but populates a different source identity +
+/// kind mapping per AMPA v1.1 Milestone E.3 (see the AMPA spec § 5.2,
+/// `specs/Public/Agent-Messaging-and-Presence-Adapters.md`).
+///
+/// Returns:
+///   * `Ok(Some(payload))` when `expect_response == true` and a
+///     response arrives within the `expires_in_secs` window.
+///   * `Ok(None)` when `expect_response == false`; the publish is
+///     fire-and-forget.
+///   * `Err(RouterError::Timeout(notification_id))` when the wait
+///     window elapsed without a response.
+///   * `Err(other RouterError)` on transport / store / sink errors.
+///
+/// Unlike [`request_human_attention`], this surface does **not** take
+/// a [`SessionTtlGuard`] hook — AMPA UI-automation adapters that bind
+/// to a browser / desktop session should call the helper
+/// [`request_human_attention`] directly (with their session id +
+/// guard) when they want the underlying automation session's idle TTL
+/// paused.  This helper is the simpler bridge for adapters that
+/// publish notifications without a bound automation session (e.g.
+/// chat-only AMPA adapters that surface rate-limit warnings or
+/// account-flagged alerts).
+pub async fn ampa_request_human_attention<R: NotificationRouter>(
+    router: &R,
+    recipient: NotificationRecipient,
+    tenant_id: String,
+    opts: AmpaAttentionOpts,
+) -> Result<Option<ResponsePayload>, RouterError> {
+    // `tenant_id` is currently informational; the trait-based router
+    // pins it at construction.  Touch the binding so clippy doesn't
+    // flag the unused-parameter warning, keeping the surface
+    // forward-compatible with multi-tenant routers.
+    let _ = tenant_id;
+
+    let body = build_ampa_new_notification(&recipient, &opts);
+    let expect_response = opts.expect_response;
+
+    if expect_response {
+        let resolved = router.publish_and_await(body).await?;
+        Ok(Some(resolved.response))
+    } else {
+        let _ = router.publish(body).await?;
+        Ok(None)
+    }
+}
+
+/// Caller-supplied options for [`ampa_publish_rate_limit`].
+///
+/// AMPA v1.1 Milestone E.3 — a companion to [`AmpaAttentionOpts`] for
+/// the [`NotificationKind::AmpaRateLimit`] kind, which adapters emit
+/// when the upstream platform has rate-limited the install (e.g.
+/// Twitter API quota exhausted, Mastodon instance throttle).  Unlike
+/// the attention surface, this is strictly fire-and-forget: the
+/// operator sees the warning in their inbox, but the adapter is not
+/// blocked waiting for a response — the rate limit clears on its own
+/// or the operator escalates manually.
+#[derive(Debug, Clone)]
+pub struct AmpaRateLimitOpts {
+    /// `ChatOrgInstallId` stringified — see
+    /// [`AmpaAttentionOpts::install_id`].
+    pub install_id: String,
+    /// The adapter's channel type — see
+    /// [`AmpaAttentionOpts::adapter`].
+    pub adapter: String,
+    /// Human-readable title (always present).
+    pub title: String,
+    /// Optional body — typically describes which API surface was rate
+    /// limited and any retry-after hint surfaced by the platform.
+    pub body: Option<String>,
+    /// Urgency.  Defaults at the spec level to `Low` for transient
+    /// limits and `Medium` when the limit blocks user-visible work.
+    pub urgency: Urgency,
+    /// Optional carrier-side rate-limit clearance time, surfaced in
+    /// `payload.extras.current_rate_limited_until` (RFC 3339).  Sinks
+    /// that render countdowns can use it; sinks that don't ignore it.
+    pub current_rate_limited_until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Build the [`NewNotification`] body the router consumes from an
+/// [`AmpaRateLimitOpts`].  Pulled out so tests can assert the exact
+/// shape without round-tripping through a router.
+pub fn build_ampa_rate_limit_notification(
+    recipient: &NotificationRecipient,
+    opts: &AmpaRateLimitOpts,
+) -> NewNotification {
+    let mut extras = serde_json::Map::new();
+    if let Some(ts) = opts.current_rate_limited_until {
+        extras.insert(
+            "current_rate_limited_until".to_string(),
+            serde_json::Value::String(ts.to_rfc3339()),
+        );
+    }
+    let extras = serde_json::Value::Object(extras);
+
+    let payload = NotificationPayload {
+        title: opts.title.clone(),
+        body: opts.body.clone(),
+        body_format: ContentFormat::Text,
+        attachments: Vec::new(),
+        extras,
+    };
+
+    NewNotification {
+        recipient: recipient.clone(),
+        kind: NotificationKind::AmpaRateLimit,
+        urgency: opts.urgency,
+        source: NotificationSource::AmpaAdapter {
+            install_id: opts.install_id.clone(),
+            adapter: opts.adapter.clone(),
+        },
+        payload,
+        expect_response: false,
+        response_schema: None,
+        expires_at: None,
+        correlation_id: None,
+        idempotency_key: None,
+    }
+}
+
+/// AMPA adapter-side bridge for rate-limit warnings.  Publishes a
+/// fire-and-forget [`Notification`](crate::model::Notification)
+/// carrying [`NotificationKind::AmpaRateLimit`] and
+/// [`NotificationSource::AmpaAdapter`].
+///
+/// The notification surfaces in the operator's inbox; the adapter is
+/// not blocked on a response (the upstream rate limit clears on its
+/// own).  See `specs/Public/Notification-Routing.md` §
+/// "Per-Sink Configuration Reference" for the AMPA rate-limit kind.
+pub async fn ampa_publish_rate_limit<R: NotificationRouter>(
+    router: &R,
+    recipient: NotificationRecipient,
+    tenant_id: String,
+    opts: AmpaRateLimitOpts,
+) -> Result<(), RouterError> {
+    // `tenant_id` informational; see [`ampa_request_human_attention`].
+    let _ = tenant_id;
+
+    let body = build_ampa_rate_limit_notification(&recipient, &opts);
+    let _ = router.publish(body).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,5 +1433,283 @@ mod tests {
         assert_eq!(guard.resumes(), 1);
         let recorded = router.recorded();
         assert!(!recorded[0].expect_response);
+    }
+
+    // ---- AMPA v1.1 E.3: AMPA adapter-side bridge tests ---------------
+
+    fn ampa_sample_opts() -> AmpaAttentionOpts {
+        AmpaAttentionOpts {
+            install_id: "test-install".to_string(),
+            adapter: "test-adapter".to_string(),
+            kind: AttentionKind::TwoFactor,
+            title: "Twitter 2FA code".to_string(),
+            body: Some("Enter the code sent to your trusted device".to_string()),
+            body_format: ContentFormat::Markdown,
+            urgency: Urgency::High,
+            expect_response: true,
+            response_schema: None,
+            expires_in_secs: Some(120),
+            visual_handoff_url: None,
+        }
+    }
+
+    #[test]
+    fn ampa_attention_kind_maps_account_flagged_to_ampa_account_flagged() {
+        // AccountFlagged is the only AttentionKind that promotes to a
+        // distinct AMPA kind — it may affect platform standing
+        // (shadow-ban, content review) so operators may route it
+        // through escalated sinks separately from the inbox bucket.
+        assert_eq!(
+            AttentionKind::AccountFlagged.to_ampa_notification_kind(),
+            NotificationKind::AmpaAccountFlagged,
+        );
+    }
+
+    #[test]
+    fn ampa_attention_kind_maps_other_to_ampa_attention() {
+        // Every other AttentionKind variant collapses onto the catch-
+        // all AmpaAttention; the original discriminator is preserved
+        // in `payload.extras.attention_kind` so downstream UIs can
+        // re-discriminate.
+        use AttentionKind::*;
+        for k in [TwoFactor, Captcha, LoginExpired, Attention, TosPrompt] {
+            assert_eq!(
+                k.to_ampa_notification_kind(),
+                NotificationKind::AmpaAttention,
+                "{k:?} should map to AmpaAttention",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ampa_request_human_attention_publishes_correct_source() {
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Acknowledge));
+        let _ = ampa_request_human_attention(
+            &router,
+            sample_recipient(),
+            "tenant-A".to_string(),
+            ampa_sample_opts(),
+        )
+        .await
+        .expect("ampa_request_human_attention");
+        let recorded = router.recorded();
+        assert_eq!(recorded.len(), 1, "exactly one publish");
+        let body = &recorded[0];
+        match &body.source {
+            NotificationSource::AmpaAdapter {
+                install_id,
+                adapter,
+            } => {
+                assert_eq!(install_id, "test-install");
+                assert_eq!(adapter, "test-adapter");
+            }
+            other => panic!("expected AmpaAdapter source, got {other:?}"),
+        }
+        assert_eq!(body.source.kind_str(), "ampa_adapter");
+        assert_eq!(body.source.ref_str().as_deref(), Some("test-install"));
+        // TwoFactor → AmpaAttention (collapse path).
+        assert_eq!(body.kind, NotificationKind::AmpaAttention);
+    }
+
+    #[tokio::test]
+    async fn ampa_request_human_attention_preserves_original_attention_kind_in_extras() {
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Acknowledge));
+        let mut opts = ampa_sample_opts();
+        opts.kind = AttentionKind::Captcha;
+        let _ =
+            ampa_request_human_attention(&router, sample_recipient(), "tenant-A".to_string(), opts)
+                .await
+                .expect("ampa_request_human_attention");
+        let recorded = router.recorded();
+        let body = &recorded[0];
+        // The router-level kind collapses to AmpaAttention but the
+        // extras preserve the original discriminator.
+        assert_eq!(body.kind, NotificationKind::AmpaAttention);
+        let kind = body
+            .payload
+            .extras
+            .get("attention_kind")
+            .and_then(|v| v.as_str())
+            .expect("attention_kind present");
+        assert_eq!(kind, "captcha");
+    }
+
+    #[tokio::test]
+    async fn ampa_request_human_attention_with_visual_handoff_url() {
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Acknowledge));
+        let mut opts = ampa_sample_opts();
+        opts.visual_handoff_url =
+            Some("https://host.example/screencast/ampa-install-xyz".to_string());
+        let _ =
+            ampa_request_human_attention(&router, sample_recipient(), "tenant-A".to_string(), opts)
+                .await
+                .expect("ampa_request_human_attention");
+        let recorded = router.recorded();
+        let body = &recorded[0];
+        let url = body
+            .payload
+            .extras
+            .get("visual_handoff_url")
+            .and_then(|v| v.as_str())
+            .expect("visual_handoff_url present");
+        assert_eq!(url, "https://host.example/screencast/ampa-install-xyz");
+    }
+
+    #[tokio::test]
+    async fn ampa_request_human_attention_with_expect_response_returns_response() {
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Text {
+            value: "654321".to_string(),
+        }));
+        let out = ampa_request_human_attention(
+            &router,
+            sample_recipient(),
+            "tenant-A".to_string(),
+            ampa_sample_opts(),
+        )
+        .await
+        .expect("ampa_request_human_attention");
+        assert_eq!(
+            out,
+            Some(ResponsePayload::Text {
+                value: "654321".to_string()
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn ampa_request_human_attention_without_expect_response_returns_ok_none() {
+        let router = MockNotificationRouter::new(None);
+        let mut opts = ampa_sample_opts();
+        opts.expect_response = false;
+        let out =
+            ampa_request_human_attention(&router, sample_recipient(), "tenant-A".to_string(), opts)
+                .await
+                .expect("ampa_request_human_attention");
+        assert_eq!(out, None);
+        let recorded = router.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert!(!recorded[0].expect_response);
+    }
+
+    #[tokio::test]
+    async fn ampa_request_human_attention_account_flagged_routes_to_distinct_kind() {
+        // End-to-end check that AttentionKind::AccountFlagged surfaces
+        // as NotificationKind::AmpaAccountFlagged at the router boundary
+        // (not the AmpaAttention bucket every other variant collapses
+        // to).  Operators rely on this split to route account-standing
+        // alerts through escalated sinks.
+        let router = MockNotificationRouter::new(Some(ResponsePayload::Acknowledge));
+        let mut opts = ampa_sample_opts();
+        opts.kind = AttentionKind::AccountFlagged;
+        let _ =
+            ampa_request_human_attention(&router, sample_recipient(), "tenant-A".to_string(), opts)
+                .await
+                .expect("ampa_request_human_attention");
+        let recorded = router.recorded();
+        let body = &recorded[0];
+        assert_eq!(body.kind, NotificationKind::AmpaAccountFlagged);
+        let kind = body
+            .payload
+            .extras
+            .get("attention_kind")
+            .and_then(|v| v.as_str())
+            .expect("attention_kind present");
+        assert_eq!(kind, "account_flagged");
+    }
+
+    fn ampa_rate_limit_sample_opts() -> AmpaRateLimitOpts {
+        AmpaRateLimitOpts {
+            install_id: "test-install".to_string(),
+            adapter: "test-adapter".to_string(),
+            title: "Twitter API rate limit reached".to_string(),
+            body: Some("Quota exhausted; retry after 15 minutes.".to_string()),
+            urgency: Urgency::Medium,
+            current_rate_limited_until: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ampa_publish_rate_limit_emits_ampa_rate_limit_kind() {
+        let router = MockNotificationRouter::new(None);
+        ampa_publish_rate_limit(
+            &router,
+            sample_recipient(),
+            "tenant-A".to_string(),
+            ampa_rate_limit_sample_opts(),
+        )
+        .await
+        .expect("ampa_publish_rate_limit");
+        let recorded = router.recorded();
+        assert_eq!(recorded.len(), 1, "exactly one publish");
+        let body = &recorded[0];
+        assert_eq!(body.kind, NotificationKind::AmpaRateLimit);
+        assert_eq!(body.urgency, Urgency::Medium);
+        assert!(
+            !body.expect_response,
+            "rate-limit notifications are fire-and-forget",
+        );
+        match &body.source {
+            NotificationSource::AmpaAdapter {
+                install_id,
+                adapter,
+            } => {
+                assert_eq!(install_id, "test-install");
+                assert_eq!(adapter, "test-adapter");
+            }
+            other => panic!("expected AmpaAdapter source, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ampa_publish_rate_limit_includes_rate_limited_until_in_extras() {
+        let router = MockNotificationRouter::new(None);
+        let until = chrono::Utc::now() + chrono::Duration::minutes(15);
+        let mut opts = ampa_rate_limit_sample_opts();
+        opts.current_rate_limited_until = Some(until);
+        ampa_publish_rate_limit(&router, sample_recipient(), "tenant-A".to_string(), opts)
+            .await
+            .expect("ampa_publish_rate_limit");
+        let recorded = router.recorded();
+        let body = &recorded[0];
+        let raw = body
+            .payload
+            .extras
+            .get("current_rate_limited_until")
+            .and_then(|v| v.as_str())
+            .expect("current_rate_limited_until present");
+        let parsed = chrono::DateTime::parse_from_rfc3339(raw)
+            .expect("RFC 3339 timestamp")
+            .with_timezone(&chrono::Utc);
+        // Round-trip through RFC 3339 may lose sub-second precision —
+        // allow a 1ms window.
+        let diff = (parsed - until).num_milliseconds().abs();
+        assert!(diff <= 1, "round-trip diff {diff}ms > 1ms");
+    }
+
+    #[test]
+    fn build_ampa_new_notification_populates_source_kind_and_extras() {
+        let opts = ampa_sample_opts();
+        let body = build_ampa_new_notification(&sample_recipient(), &opts);
+        // TwoFactor collapses to AmpaAttention; extras preserve the
+        // discriminator.
+        assert_eq!(body.kind, NotificationKind::AmpaAttention);
+        assert_eq!(body.urgency, Urgency::High);
+        match &body.source {
+            NotificationSource::AmpaAdapter {
+                install_id,
+                adapter,
+            } => {
+                assert_eq!(install_id, "test-install");
+                assert_eq!(adapter, "test-adapter");
+            }
+            other => panic!("expected AmpaAdapter source, got {other:?}"),
+        }
+        assert_eq!(
+            body.payload.extras.get("attention_kind").and_then(|v| v.as_str()),
+            Some("two_factor"),
+        );
+        // expires_at populated when expires_in_secs is Some.
+        assert!(body.expires_at.is_some());
+        assert!(body.expect_response);
     }
 }

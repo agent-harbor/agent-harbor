@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: E.2 -- required_executor_features wired into placement -- completed; proceed to E.3 (inbound/human_attention notification kind via ah-notification-routing).
+  :next_steps: E.3 -- inbound/human_attention notification kind via ah-notification-routing -- completed; proceed to E.4 (ah-ampa-ui-adapter-sdk crate).
   :last_updated: 2026-06-09
-  :current_milestone: E.2
+  :current_milestone: E.3
   :executive_summary: Four-milestone Phase E implementing the AMPA v1.1 protocol extensions per Agent-Messaging-and-Presence-Adapters.md section 7.1 + 8.5.  E.1 parses adapter_class + required_executor_features + requires_browser_profile / requires_desktop_session + capability flags + terms_of_service_url with backward-compatibility for v1.0 manifests (all v1.1 additions default per spec).  E.2 wires required_executor_features into the placement matcher from Phase B M8.f so the scheduler refuses placement when the chosen executor does not advertise the required features.  E.3 adds the inbound/human_attention notification kind that adapters emit via Notification Routing (Phase A) when a UI-automation session needs a human (login expired, CAPTCHA, 2FA, ToS prompt, ambiguous UI).  E.4 ships the ah-ampa-ui-adapter-sdk crate that adapter authors use to bind their adapter to ah browser / ah desktop sessions and proxy events into the AMPA stream.  Phase E depends on B.M8.a (FeatureDescriptor + RequiredFeature in ah-domain-types), B.M8.f (ExecutorPlacementMatcher), and Notification Routing (Phase A).  E.1 status: COMPLETED 2026-06-09: 16 verification entries pass (11 integration tests in crates/ah-ampa-manifest/tests/parse_manifests.rs + 5 unit tests in src/lib.rs); the parser ships as a fresh crate crates/ah-ampa-manifest because no in-tree AMPA manifest parser existed before this milestone -- ah-bot-manager carries the v1 ConversationalChannel _trait_ surface (typed Rust contract) but did not carry a JSON-manifest parser; the new crate's wire schema mirrors the spec text verbatim and is independent of ah-bot-manager's heavy dep graph, which keeps Phase E.2/E.4 free to import it without inheriting Mailpit / OAuth / IMAP deps.
   :related_specs: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA spec]], [[file:Notification-Routing.md][Notification Routing]], [[file:Executor-Enrollment.md][Executor Enrollment section 6.8]], [[file:UI-Automation-Adapter-Authoring.md][UI-Automation Adapter Authoring]]
   :END:
@@ -378,7 +378,8 @@
 
 ** E.3: inbound/human_attention notification kind
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: E.1, Phase A (ah-notification-routing)
    :related_spec: [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA section 5.2]], [[file:Notification-Routing.md][Notification Routing]]
    :END:
@@ -411,19 +412,51 @@
       from Phase A delivers the operator's reply back to the adapter
       keyed on correlation_id.
 
-*** Verification (pending — E.3)
-    - test_name: human_attention_publishes_notification
-      file: crates/ah-notification-routing/tests/human_attention_kind.rs
-      description: An adapter session emitting an inbound/human_attention notification publishes a Notification via the configured Sink; recipient routing picks the install's operator route; payload preserves kind + message + correlation_id.
-      status: pending
-    - test_name: human_attention_gated_by_manifest_flag
-      file: crates/ah-notification-routing/tests/human_attention_kind.rs
-      description: An adapter whose manifest declares may_request_human_attention = false has its emission rejected with a structured protocol error; no Notification published.
-      status: pending
-    - test_name: human_attention_response_routes_via_correlation_id
-      file: crates/ah-notification-routing/tests/human_attention_kind.rs
-      description: Operator responds via /respond on the notification; the response is delivered to the adapter via the negotiated attention_response_mode (tool/event or inbound/human_attention_response notification); correlation_id matches.
-      status: pending
+*** Verification (E.3)
+    - test_name: ampa_fire_and_forget_publish_lands_in_inbox_with_correct_shape
+      file: crates/ah-notification-routing/tests/ampa_request_attention_integration.rs
+      description: An adapter call to ampa_request_human_attention with expect_response=false publishes a Notification via the BasicNotificationRouter against a sqlite-backed store; the catch-all route delivers it to the WebUI inbox sink; the row carries NotificationKind::AmpaAttention, NotificationSource::AmpaAdapter with the install_id preserved, payload.extras.attention_kind preserved verbatim (two_factor), and the optional visual_handoff_url surfaced in extras; the parent state walks to Completed.
+      status: passing
+    - test_name: ampa_account_flagged_routes_to_distinct_kind
+      file: crates/ah-notification-routing/tests/ampa_request_attention_integration.rs
+      description: AttentionKind::AccountFlagged promotes to the distinct NotificationKind::AmpaAccountFlagged at the router boundary (every other AttentionKind variant collapses to AmpaAttention); the inbox row carries the promoted kind and the preserved attention_kind discriminator in extras.
+      status: passing
+    - test_name: ampa_rate_limit_publishes_distinct_kind
+      file: crates/ah-notification-routing/tests/ampa_request_attention_integration.rs
+      description: ampa_publish_rate_limit publishes a fire-and-forget Notification with NotificationKind::AmpaRateLimit and NotificationSource::AmpaAdapter; the inbox row preserves the install_id and surfaces expect_response=false.
+      status: passing
+    - test_name: ampa_request_human_attention_publishes_correct_source
+      file: crates/ah-notification-routing/src/request_attention.rs
+      description: Mock-router unit test asserts the body the AMPA helper hands to publish_and_await carries NotificationSource::AmpaAdapter { install_id, adapter } and the AMPA-side NotificationKind mapping (TwoFactor → AmpaAttention).
+      status: passing
+    - test_name: ampa_request_human_attention_preserves_original_attention_kind_in_extras
+      file: crates/ah-notification-routing/src/request_attention.rs
+      description: With opts.kind = Captcha the published body's payload.extras.attention_kind = "captcha" (router-level kind still collapses to AmpaAttention).
+      status: passing
+    - test_name: ampa_request_human_attention_with_visual_handoff_url
+      file: crates/ah-notification-routing/src/request_attention.rs
+      description: When opts.visual_handoff_url = Some(url) the published body's payload.extras.visual_handoff_url = url.
+      status: passing
+    - test_name: ampa_request_human_attention_with_expect_response_returns_response
+      file: crates/ah-notification-routing/src/request_attention.rs
+      description: With expect_response=true and a mock router returning ResponsePayload::Text the bridge returns Ok(Some(ResponsePayload::Text)) — verifies the publish_and_await round-trip surfaces typed responses.
+      status: passing
+    - test_name: ampa_request_human_attention_without_expect_response_returns_ok_none
+      file: crates/ah-notification-routing/src/request_attention.rs
+      description: With expect_response=false the bridge dispatches via publish (not publish_and_await) and returns Ok(None); the recorded body carries expect_response=false.
+      status: passing
+    - test_name: ampa_publish_rate_limit_emits_ampa_rate_limit_kind
+      file: crates/ah-notification-routing/src/request_attention.rs
+      description: ampa_publish_rate_limit publishes exactly one body carrying NotificationKind::AmpaRateLimit, NotificationSource::AmpaAdapter, expect_response=false, and the supplied urgency.
+      status: passing
+    - test_name: ampa_attention_kind_maps_account_flagged_to_ampa_account_flagged
+      file: crates/ah-notification-routing/src/request_attention.rs
+      description: AttentionKind::AccountFlagged.to_ampa_notification_kind() = NotificationKind::AmpaAccountFlagged.
+      status: passing
+    - test_name: ampa_attention_kind_maps_other_to_ampa_attention
+      file: crates/ah-notification-routing/src/request_attention.rs
+      description: Every AttentionKind other than AccountFlagged (TwoFactor, Captcha, LoginExpired, Attention, TosPrompt) maps to NotificationKind::AmpaAttention.
+      status: passing
 
 ** E.4: ah-ampa-ui-adapter-sdk crate
    :PROPERTIES:

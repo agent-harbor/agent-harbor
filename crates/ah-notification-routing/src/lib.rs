@@ -57,9 +57,10 @@ pub use model::{
 pub use publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
 pub use reaper::{DEFAULT_REAPER_INTERVAL, TtlReaper};
 pub use request_attention::{
-    AttentionKind, DesktopAttentionOpts, DesktopHandoffUrlResolver, RequestHumanAttentionOpts,
-    SessionTtlGuard, build_new_notification, desktop_request_human_attention,
-    request_human_attention,
+    AmpaAttentionOpts, AmpaRateLimitOpts, AttentionKind, DesktopAttentionOpts,
+    DesktopHandoffUrlResolver, RequestHumanAttentionOpts, SessionTtlGuard, ampa_publish_rate_limit,
+    ampa_request_human_attention, build_ampa_new_notification, build_ampa_rate_limit_notification,
+    build_new_notification, desktop_request_human_attention, request_human_attention,
 };
 pub use resolver::{ResolverError, RouteResolver, match_filter};
 pub use router::{
