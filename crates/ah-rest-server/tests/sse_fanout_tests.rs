@@ -203,6 +203,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         notification_awaiters: std::sync::Arc::new(
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),
+        ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

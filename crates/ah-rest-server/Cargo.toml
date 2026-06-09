@@ -32,6 +32,10 @@ agentfs-core = { workspace = true }
 # API contracts
 ah-acp-bridge = { workspace = true }
 
+# AMPA install placement service (Phase E.2 of AMPA v1.1).  Resolves
+# the required_executor_features set from the bound install's adapter
+# manifest and feeds them through the ExecutorPlacementMatcher.
+ah-ampa-placement = { workspace = true }
 # Multi-tenant bot/channel manager (M1 of Telegram-Chat initiative)
 ah-bot-manager = { workspace = true }
 
@@ -174,6 +178,9 @@ validator = { workspace = true }
 [dev-dependencies]
 agent-client-protocol-schema = { workspace = true }
 ah-access-pointd = { workspace = true }
+# Phase E.2 integration test for the placement-info REST endpoint
+# constructs a fake adapter manifest via ah-ampa-manifest.
+ah-ampa-manifest = { workspace = true }
 ah-cli = { workspace = true }
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }

@@ -39,6 +39,8 @@ members = [
   "crates/ah-agents",
   # AMPA Adapter Manifest parser (Phase E.1 of AMPA v1.1)
   "crates/ah-ampa-manifest",
+  # AMPA install placement service (Phase E.2 of AMPA v1.1)
+  "crates/ah-ampa-placement",
   # Human-cadence sampling (typing/idle pacing) for ah browser + AMPA adapters
   "crates/ah-automation-pacing",
   # Interactive background process management for agent systems
@@ -251,6 +253,7 @@ ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
 ah-agents = { path = "./crates/ah-agents" }
 ah-ampa-manifest = { path = "./crates/ah-ampa-manifest" }
+ah-ampa-placement = { path = "./crates/ah-ampa-placement" }
 ah-automation-pacing = { path = "./crates/ah-automation-pacing" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }

@@ -845,6 +845,13 @@ impl Server {
                 "/executor-features/placement-dryrun",
                 post(handlers::executor_features::placement_dryrun),
             )
+            // AMPA v1.1 E.2: per-install placement-info.  Resolves
+            // the bound adapter manifest's required_executor_features
+            // and answers "can this install actually be placed?".
+            .route(
+                "/chat-installs/:install_id/placement-info",
+                get(handlers::chat_install_placement::get_install_placement_info),
+            )
             // Capability inventory endpoints (M8.g).  See
             // `handlers::executor_features` module docs for the
             // tenant-scoping gap and the reannounce dispatch gap.

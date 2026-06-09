@@ -615,7 +615,20 @@ impl DefaultServerDependencies {
             // Notification-Routing A.6 — shared awaiters registry
             // threaded through every per-request router.
             notification_awaiters,
+            // AMPA v1.1 E.2 — manifest store starts empty.  The
+            // discovery loader (E.4) will populate it at startup;
+            // until then in-tree adapters fall through to the v1
+            // default ("no required executor features"), which is
+            // the answer the placement-info endpoint returns.
+            ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
         };
+
+        // Best-effort: pick up adapter manifests from
+        // $AH_AMPA_MANIFEST_DIR when set so operators can drop
+        // external-adapter manifests onto disk without rebuilding.
+        if let Err(e) = state.ampa_manifest_store.load_from_env() {
+            tracing::warn!(error = %e, "AMPA manifest discovery (env) failed");
+        }
 
         Ok(Self {
             state,

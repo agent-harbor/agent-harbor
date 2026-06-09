@@ -228,6 +228,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         notification_awaiters: std::sync::Arc::new(
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),
+        ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
     };
 
     let server = Server::with_state(config, state).await?;

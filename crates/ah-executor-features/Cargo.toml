@@ -31,6 +31,15 @@ tracing = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
+# Phase E.2 wires required_executor_features into the placement matcher
+# (`ah-local-db::placement::ExecutorPlacementMatcher`).  The integration
+# test in `tests/placement_with_required_features.rs` opens a fresh
+# on-disk SQLite database per test, populates the
+# `executor_features` table via `ExecutorFeaturesStore`, and exercises
+# the matcher end-to-end.
+ah-local-db = { workspace = true }
+semver = { version = "1", features = ["serde"] }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [
   "macros",

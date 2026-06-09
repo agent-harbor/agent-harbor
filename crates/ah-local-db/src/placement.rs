@@ -65,7 +65,7 @@
 use std::sync::Arc;
 
 use ah_domain_types::executor_features::{
-    FeatureHealth, FeatureName, FeatureScope, RequiredFeature,
+    FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope, RequiredFeature,
 };
 use dashmap::DashMap;
 use sqlx::Row;
@@ -111,6 +111,143 @@ pub struct UnmetFeatureReason {
     /// * `"scope shape mismatch"`
     /// * `"scope PerSessionAccount capacity exhausted"`
     pub reason: String,
+}
+
+/// Phase E.2: typed placement request consumed by the session-launch
+/// path.
+///
+/// Today the matcher takes a bare `&[RequiredFeature]`.  E.2 adds a
+/// typed request wrapper so callers (the REST server's session-launch
+/// handler, the daemon's adapter-spawn path) populate it from the
+/// bound install's manifest capabilities (parsed by E.1's
+/// `ah-ampa-manifest`) and feed it through the same matcher entry
+/// point.  The struct stays open for future fields (resource hints,
+/// tenant scoping) without breaking the existing
+/// [`ExecutorPlacementMatcher::find_candidates`] signature.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SessionPlacementRequest {
+    /// The required executor features pulled from the bound adapter
+    /// manifest's `capabilities.required_executor_features` block (E.1
+    /// of AMPA v1.1).  Empty for adapters with no constraints (the v1
+    /// default).
+    #[serde(default)]
+    pub required_executor_features: Vec<RequiredFeature>,
+}
+
+impl SessionPlacementRequest {
+    /// Build a request from the parsed required-feature list.
+    pub fn new(required_executor_features: Vec<RequiredFeature>) -> Self {
+        Self {
+            required_executor_features,
+        }
+    }
+
+    /// Trivial constraint set — every executor with any advertised
+    /// inventory satisfies the request.
+    pub fn is_unconstrained(&self) -> bool {
+        self.required_executor_features.is_empty()
+    }
+}
+
+/// Phase E.2: typed unmet-constraint kind.
+///
+/// The legacy [`UnmetFeatureReason`] embeds the failure as a
+/// human-readable English sentence; the operator UI needs a typed
+/// discriminant so it can render structured error messages (red
+/// chip for "not advertised", yellow for "version mismatch", etc.)
+/// without parsing the sentence.  The two are emitted side by side:
+/// E.2 keeps [`UnmetFeatureReason`] (the M8.f wire shape) AND adds
+/// the typed [`UnmetConstraint`] so consumers can pick either.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum UnmetConstraintKind {
+    /// No executor advertises a feature with the required name.
+    NotAdvertised,
+    /// The advertised version does not satisfy the required range.
+    VersionMismatch {
+        /// The version the executor advertised.
+        advertised: String,
+        /// The version range the requirement asked for, rendered as a
+        /// human-readable string (e.g. `">=1.0, <2.0"`).
+        required: String,
+    },
+    /// One or more attribute constraints failed against the
+    /// candidate's attribute bag.
+    AttributeConstraintFailed {
+        /// The attribute key the constraint targeted.
+        key: String,
+    },
+    /// The advertised scope shape does not satisfy the requirement.
+    /// (e.g. requirement asked for `Singleton` but the candidate
+    /// advertises `PerSessionAccount`.)
+    ScopeMismatch,
+    /// The advertised health is not `Available` (Degraded or
+    /// Unavailable, with the variant-supplied reason embedded).
+    HealthUnavailable {
+        /// `"degraded"` or `"unavailable"`.
+        status: String,
+        /// The reason string carried by the variant (or empty if
+        /// not supplied).
+        reason: String,
+    },
+}
+
+/// Phase E.2: typed unmet-constraint entry.
+///
+/// Each `UnmetConstraint` pairs the feature name with a typed
+/// [`UnmetConstraintKind`] so the operator UI / CLI can render the
+/// failure without sentence parsing.  See [`explain_unmet_constraints`]
+/// for how these aggregate into a per-executor breakdown.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct UnmetConstraint {
+    /// Feature name the requirement targeted.
+    pub feature_name: FeatureName,
+    /// Typed failure kind.
+    pub kind: UnmetConstraintKind,
+}
+
+/// Phase E.2: per-executor breakdown of typed unmet constraints.
+///
+/// Returned by [`ExecutorPlacementMatcher::explain_unmet_constraints`]
+/// and consumed by the WebUI's executor-diagnose pane + the CLI's
+/// `ah executors diagnose` subcommand.  Every connected executor is
+/// listed; executors that satisfy every constraint appear with an
+/// empty `unmet` vector so the renderer can show a checkmark.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExecutorUnmetReport {
+    /// Identifier of the executor that was evaluated.
+    pub executor_id: String,
+    /// Typed constraints this executor failed.  Empty when the
+    /// executor would have been a viable candidate.
+    pub unmet: Vec<UnmetConstraint>,
+}
+
+/// Phase E.2: full diagnostic report.
+///
+/// Lists every connected executor and which (if any) constraints it
+/// failed.  Stable order: by `executor_id` ascending.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExplainUnmetReport {
+    /// Per-executor breakdown.  Stable order by `executor_id` ascending.
+    pub executors: Vec<ExecutorUnmetReport>,
+}
+
+impl ExplainUnmetReport {
+    /// Returns the IDs of executors that satisfy every constraint
+    /// (their `unmet` vector is empty).
+    pub fn viable_executor_ids(&self) -> Vec<String> {
+        self.executors
+            .iter()
+            .filter(|e| e.unmet.is_empty())
+            .map(|e| e.executor_id.clone())
+            .collect()
+    }
+
+    /// Returns `true` when no executor satisfies every constraint
+    /// (the placement would fail).
+    pub fn placement_would_fail(&self) -> bool {
+        self.viable_executor_ids().is_empty()
+    }
 }
 
 /// Errors surfaced by [`ExecutorPlacementMatcher::find_candidates`].
@@ -313,6 +450,60 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
         Ok(candidates)
     }
 
+    /// Phase E.2: typed wrapper around [`Self::find_candidates`] that
+    /// accepts a [`SessionPlacementRequest`].
+    ///
+    /// Same semantics as the bare-slice entry point — the wrapper is
+    /// the API the install-time placement service / session-launch
+    /// path call so the typed request struct flows end-to-end.
+    pub async fn find_candidates_for_request(
+        &self,
+        request: &SessionPlacementRequest,
+    ) -> std::result::Result<Vec<PlacementCandidate>, PlacementError> {
+        self.find_candidates(&request.required_executor_features).await
+    }
+
+    /// Phase E.2: per-executor diagnostic report.
+    ///
+    /// Returns the typed [`ExplainUnmetReport`] enumerating every
+    /// connected executor and the constraints (if any) it failed.
+    /// Consumed by the WebUI's "why can't this install be placed?"
+    /// pane and the CLI's `ah executors diagnose` subcommand.
+    ///
+    /// Unlike [`Self::find_candidates`], this method never fails with
+    /// `NoMatchingExecutor` — even when no executor matches, the
+    /// report itself is the answer (every executor listed with its
+    /// failures).  Store-level IO errors still propagate as
+    /// [`PlacementError::StoreError`].
+    pub async fn explain_unmet_constraints(
+        &self,
+        request: &SessionPlacementRequest,
+    ) -> std::result::Result<ExplainUnmetReport, PlacementError> {
+        let executor_ids = self.list_executor_ids().await?;
+        let mut executors: Vec<ExecutorUnmetReport> = Vec::with_capacity(executor_ids.len());
+
+        for executor_id in executor_ids {
+            let advertised = self.store.list_for_executor(&executor_id).await?;
+            let mut unmet: Vec<UnmetConstraint> = Vec::new();
+            for required in &request.required_executor_features {
+                if let Some(kind) = evaluate_requirement_typed(
+                    &executor_id,
+                    required,
+                    &advertised,
+                    self.in_flight_counts.as_deref(),
+                ) {
+                    unmet.push(UnmetConstraint {
+                        feature_name: required.name.clone(),
+                        kind,
+                    });
+                }
+            }
+            executors.push(ExecutorUnmetReport { executor_id, unmet });
+        }
+
+        Ok(ExplainUnmetReport { executors })
+    }
+
     /// Enumerate every executor that currently has at least one row
     /// in `executor_features`. Returns IDs in ascending order for
     /// deterministic candidate enumeration.
@@ -429,6 +620,85 @@ fn evaluate_requirement(
                         used, max_concurrent
                     ),
                 });
+            }
+        }
+    }
+
+    None
+}
+
+/// Phase E.2: typed counterpart to [`evaluate_requirement`].
+///
+/// Returns the typed [`UnmetConstraintKind`] (the discriminant the
+/// WebUI / CLI renderer consumes) instead of a free-form English
+/// sentence.  The two evaluators share semantics — the mismatch is
+/// only in the return type — so a future refactor could collapse them.
+/// For E.2 we ship both so the existing M8.f wire shape
+/// (`UnmetFeatureReason` string sentences) and the new typed shape
+/// stay in lockstep.
+fn evaluate_requirement_typed(
+    executor_id: &str,
+    required: &RequiredFeature,
+    advertised: &[FeatureDescriptor],
+    in_flight: Option<&InFlightSessionCounts>,
+) -> Option<UnmetConstraintKind> {
+    let Some(feature) = advertised.iter().find(|f| f.name == required.name) else {
+        return Some(UnmetConstraintKind::NotAdvertised);
+    };
+
+    match semver::Version::parse(&feature.version) {
+        Ok(v) => {
+            if !required.version_req.matches(&v) {
+                return Some(UnmetConstraintKind::VersionMismatch {
+                    advertised: feature.version.clone(),
+                    required: required.version_req.to_string(),
+                });
+            }
+        }
+        Err(_) => {
+            // Treat a non-semver advertised version as a version
+            // mismatch — the matcher can't reason about it.
+            return Some(UnmetConstraintKind::VersionMismatch {
+                advertised: feature.version.clone(),
+                required: required.version_req.to_string(),
+            });
+        }
+    }
+
+    for constraint in &required.attribute_constraints {
+        if !constraint_matches(constraint, &feature.attributes) {
+            return Some(UnmetConstraintKind::AttributeConstraintFailed {
+                key: constraint_key(constraint).to_string(),
+            });
+        }
+    }
+
+    match &feature.health {
+        FeatureHealth::Available => {}
+        FeatureHealth::Degraded { reason } => {
+            return Some(UnmetConstraintKind::HealthUnavailable {
+                status: "degraded".to_string(),
+                reason: reason.clone(),
+            });
+        }
+        FeatureHealth::Unavailable { reason } => {
+            return Some(UnmetConstraintKind::HealthUnavailable {
+                status: "unavailable".to_string(),
+                reason: reason.clone(),
+            });
+        }
+    }
+
+    if let Some(required_scope) = &required.scope_required {
+        if !scope_shape_compatible(&feature.scope, required_scope) {
+            return Some(UnmetConstraintKind::ScopeMismatch);
+        }
+    }
+    if let FeatureScope::PerSessionAccount { max_concurrent } = &feature.scope {
+        if let Some(counter) = in_flight {
+            let used = counter.count(executor_id, &feature.name);
+            if used >= u32::from(*max_concurrent) {
+                return Some(UnmetConstraintKind::ScopeMismatch);
             }
         }
     }

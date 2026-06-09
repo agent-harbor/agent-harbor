@@ -1,0 +1,39 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-ampa-placement"
+description = "Phase E.2 of AMPA v1.1: install-time placement service that resolves required_executor_features from the bound adapter manifest and feeds them into the executor placement matcher."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# E.1 manifest parser supplies AdapterManifest + AdapterCapabilities +
+# required_executor_features.
+ah-ampa-manifest = { workspace = true }
+# RequiredFeature lives in ah-domain-types::executor_features.
+ah-domain-types = { workspace = true }
+# The placement matcher + SessionPlacementRequest + ExplainUnmetReport
+# live in ah-local-db::placement (Phase B M8.f + E.2 typed surface).
+ah-local-db = { workspace = true }
+
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+# sqlx for the AnyPool type the matcher reads from (no schema usage
+# inside the service itself — the pool is just plumbed through).
+sqlx = { version = "0.8", default-features = false, features = ["any"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+semver = { version = "1", features = ["serde"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "test-util",
+] }

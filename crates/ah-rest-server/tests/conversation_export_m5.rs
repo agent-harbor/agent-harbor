@@ -197,6 +197,7 @@ async fn spawn_export_server(
         notification_awaiters: std::sync::Arc::new(
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),
+        ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
     };
 
     let server = Server::with_state(config, state).await?;

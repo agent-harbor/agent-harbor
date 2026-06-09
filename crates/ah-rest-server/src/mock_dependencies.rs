@@ -403,6 +403,10 @@ impl MockServerDependencies {
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),
+            // AMPA v1.1 E.2 — empty manifest store; tests can
+            // register fake manifests via
+            // `state.ampa_manifest_store.register(...)`.
+            ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
         };
 
         Ok(Self {
@@ -1738,6 +1742,8 @@ impl RealAgentDependencies {
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),
+            // AMPA v1.1 E.2 — empty manifest store for ACP-flavor mock deps.
+            ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
         };
 
         Ok(Self {

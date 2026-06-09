@@ -6,6 +6,7 @@
 pub mod agentfs;
 pub mod branches;
 pub mod capabilities;
+pub mod chat_install_placement;
 pub mod chat_onboarding;
 pub mod chat_projects;
 pub mod chat_rbac;

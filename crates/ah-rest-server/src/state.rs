@@ -2111,6 +2111,14 @@ pub struct AppState {
     /// still register awaiters; the REST `/respond` handler would surface
     /// 503 in that case anyway because the store lookup fails first.
     pub notification_awaiters: std::sync::Arc<ah_notification_routing::PendingAwaitRegistry>,
+
+    /// AMPA v1.1 E.2: registry of parsed adapter manifests, keyed by
+    /// `channel_type`.  Empty at boot — populated by the discovery
+    /// loader (E.4) when external-process adapters land, or by tests
+    /// that register a fake manifest.  Consumed by the
+    /// `GET /api/v1/chat-installs/{install_id}/placement-info`
+    /// endpoint via [`ah_ampa_placement::InstallPlacementService`].
+    pub ampa_manifest_store: ah_ampa_placement::ManifestStore,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

@@ -58,10 +58,11 @@ pub use connection::{
 /// Executor capability advertisement persistence (M8.d).
 pub use executor_features::ExecutorFeaturesStore;
 
-/// Capability-aware placement matcher (M8.f).
+/// Capability-aware placement matcher (M8.f) + Phase E.2 wiring.
 pub use placement::{
-    ExecutorPlacementMatcher, InFlightSessionCounts, PlacementCandidate, PlacementError,
-    UnmetFeatureReason,
+    ExecutorPlacementMatcher, ExecutorUnmetReport, ExplainUnmetReport, InFlightSessionCounts,
+    PlacementCandidate, PlacementError, SessionPlacementRequest, UnmetConstraint,
+    UnmetConstraintKind, UnmetFeatureReason,
 };
 
 /// Database models and operations.
