@@ -329,6 +329,7 @@ mod tests {
                 origins: vec!["https://chatgpt.com".into()],
                 username: Some("alice@example.com".into()),
             }],
+            ..ProfileMetadata::default()
         };
         let metadata_path = default_dir.join(METADATA_FILE_NAME);
         std::fs::write(

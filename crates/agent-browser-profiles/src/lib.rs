@@ -7,12 +7,27 @@
 //! `specs/Public/Agent-Browsers/Agent-Browser-Profiles.md`. It provides:
 //! - Base directory resolution with environment variable overrides.
 //! - Profile name validation and default profile handling.
-//! - Metadata loading/parsing (schema v1) with validation of origins and usernames.
+//! - Metadata loading/parsing (schemas v1 and v2) with validation of origins and usernames.
+//! - In-place v1 -> v2 migration with conservative defaults (idempotent).
 //! - Discovery helpers to locate profiles by login expectations (origin + username).
+//!
+//! ## Schema versioning
+//!
+//! - v1 files are accepted unchanged. When read into memory the v2 fields are
+//!   populated with their defaults (empty maps / vectors / `None`).
+//! - v2 files may populate any of the additional fields documented in
+//!   `Agent-Browser-Profiles.md` § Schema v2.
+//! - Files written via [`ProfileMetadata::write_to`] always emit
+//!   `schemaVersion: 2`.
+//! - Unknown top-level fields encountered when reading (including those from
+//!   future schema versions such as v3) are preserved verbatim through a
+//!   `#[serde(flatten)]` catch-all so that round-tripping through this crate
+//!   never silently drops them.
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -87,15 +102,174 @@ pub struct LoginExpectation {
     pub username: Option<String>,
 }
 
-/// Parsed metadata stored in `<profile>/metadata.json`.
+/// Latest persisted schema version emitted by [`ProfileMetadata::write_to`].
+pub const CURRENT_SCHEMA_VERSION: u8 = 2;
+
+/// Authentication method recorded for an origin in `authenticatedOrigins`.
+///
+/// Serialized as kebab-case to match the
+/// `cookie-session` / `oauth-refresh` / `mfa-cached` values in the spec.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthMethod {
+    /// Authentication is held in browser cookies (typical web sign-in).
+    CookieSession,
+    /// Authentication uses an OAuth refresh token rotation.
+    OauthRefresh,
+    /// Multi-factor authentication has been recently completed and is cached.
+    MfaCached,
+}
+
+/// Record of the last successful authentication against an origin.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct AuthenticatedOrigin {
+    /// Wall-clock timestamp of the most recent successful authentication.
+    pub last_authenticated_at: DateTime<Utc>,
+    /// Method used to authenticate.
+    pub method: AuthMethod,
+    /// Best-effort hint about when the authentication may expire. Not a security boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_hint: Option<DateTime<Utc>>,
+}
+
+/// Identifies which third-party platform/account this profile represents.
+///
+/// Used by the Delegated Agent Layer and AMPA UI-automation adapters
+/// to select a profile for a given platform binding.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformBinding {
+    /// Platform key, e.g. `"mastodon"`, `"bluesky"`, `"imessage"`.
+    pub platform: String,
+    /// For federated platforms, the home instance (e.g. `"mastodon.social"`).
+    /// `None` for non-federated platforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// Stable account identifier (handle, username, DID, ...).
+    pub account_identifier: String,
+    /// Optional human-readable display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// Browser viewport dimensions (CSS pixels).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Viewport {
+    /// Width in CSS pixels.
+    pub width: u32,
+    /// Height in CSS pixels.
+    pub height: u32,
+}
+
+/// Stable per-profile browser identity. Values should persist across
+/// automation invocations; randomly varying them is a strong bot signal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Fingerprint {
+    /// User-Agent header value reported to web servers.
+    pub user_agent: String,
+    /// Viewport dimensions.
+    pub viewport: Viewport,
+    /// Device scale factor (e.g. 1.0, 2.0 for HiDPI).
+    #[serde(default = "default_device_scale_factor")]
+    pub device_scale_factor: f32,
+    /// Locale (BCP-47), e.g. `"en-US"`.
+    pub locale: String,
+    /// IANA timezone identifier, e.g. `"Europe/Berlin"`.
+    pub timezone: String,
+    /// `Accept-Language` header value.
+    #[serde(default)]
+    pub accept_language: String,
+    /// `navigator.platform` value, e.g. `"Linux x86_64"`.
+    pub platform: String,
+}
+
+fn default_device_scale_factor() -> f32 {
+    1.0
+}
+
+/// Default human-cadence settings applied when a script omits per-call
+/// options for `ah.type` / `ah.click` and the like.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HumanCadenceDefaults {
+    /// Defaults for keyboard typing pacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typing: Option<TypingCadenceOpts>,
+    /// Defaults for mouse motion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse: Option<MouseMotionOpts>,
+}
+
+/// Serialization-level shape for typing cadence options stored in
+/// `metadata.json`. Fields are optional so profile authors only populate
+/// what they wish to override. This is not the runtime
+/// `TypingCadence` consumed by the Electron host — a conversion lives
+/// elsewhere.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct TypingCadenceOpts {
+    /// Preset name: `"thoughtful"` | `"quick"` | `"texting"` | `"careful"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// Target words per minute.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "targetWpm")]
+    pub target_wpm: Option<f64>,
+    /// Per-keystroke jitter as a fraction (0.0–1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<f64>,
+    /// Probability of inserting a thinking pause between words.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "pauseProbability"
+    )]
+    pub pause_probability: Option<f64>,
+    /// Mean duration of a thinking pause (milliseconds).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "pauseDurationMs"
+    )]
+    pub pause_duration_ms: Option<f64>,
+}
+
+/// Serialization-level shape for mouse motion options stored in
+/// `metadata.json`. Optional fields mirror those of the runtime mouse
+/// motion primitive.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct MouseMotionOpts {
+    /// Motion curve: `"bezier"` | `"linear"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<String>,
+    /// Probability that a move overshoots and corrects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overshoot_rate: Option<f64>,
+    /// Approximate move duration (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<f64>,
+    /// Per-segment jitter as a fraction (0.0–1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<f64>,
+}
+
+/// Parsed metadata stored in `<profile>/metadata.json`.
+///
+/// The in-memory representation always carries the full v2 surface, even
+/// when read from a v1 file (the v2 fields default to empty / `None`).
+/// Unknown top-level fields (e.g. from a future v3 file) are kept in
+/// [`ProfileMetadata::extra`] and round-tripped on write.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct ProfileMetadata {
-    /// Schema version (must be 1 for this implementation).
+    /// Schema version. v1 (1) is accepted on read; writes always emit
+    /// [`CURRENT_SCHEMA_VERSION`]. Higher versions are also accepted on
+    /// read for forward compatibility (unknown fields are preserved).
     pub schema_version: u8,
     /// Redundant profile name stored for human inspection.
     pub profile_name: String,
     /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Creation timestamp (RFC3339).
     pub created_at: DateTime<Utc>,
@@ -106,15 +280,59 @@ pub struct ProfileMetadata {
     /// Login expectations used for discovery.
     #[serde(default)]
     pub login_expectations: Vec<LoginExpectation>,
+
+    // --- v2 additions ---
+    /// Tracks the last successful authentication per origin. Empty for
+    /// v1-sourced metadata until populated by automation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub authenticated_origins: BTreeMap<String, AuthenticatedOrigin>,
+    /// Which third-party platform(s) and account(s) this profile represents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platform_bindings: Vec<PlatformBinding>,
+    /// Stable per-profile browser identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<Fingerprint>,
+    /// Default human-cadence options applied when scripts omit per-call options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_cadence_defaults: Option<HumanCadenceDefaults>,
+
+    /// Catch-all for unknown top-level fields encountered on read.
+    /// Preserved on write so future schema versions round-trip cleanly.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for ProfileMetadata {
+    fn default() -> Self {
+        let now = Utc::now();
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            profile_name: String::new(),
+            description: None,
+            created_at: now,
+            updated_at: now,
+            created_by: Vec::new(),
+            login_expectations: Vec::new(),
+            authenticated_origins: BTreeMap::new(),
+            platform_bindings: Vec::new(),
+            fingerprint: None,
+            human_cadence_defaults: None,
+            extra: BTreeMap::new(),
+        }
+    }
 }
 
 impl ProfileMetadata {
-    /// Validate the metadata structure against the v1 schema and naming rules.
+    /// Validate the metadata structure against the v1/v2 schema and naming rules.
+    ///
+    /// Higher schema versions (>= [`CURRENT_SCHEMA_VERSION`]) are accepted for
+    /// forward compatibility — unknown fields are kept in
+    /// [`ProfileMetadata::extra`].
     pub fn validate(&self, path: impl AsRef<Path>) -> Result<(), ProfileError> {
-        if self.schema_version != 1 {
+        if self.schema_version == 0 {
             return Err(ProfileError::MetadataInvalid {
                 path: path.as_ref().to_path_buf(),
-                reason: "unsupported schemaVersion (expected 1)".into(),
+                reason: "schemaVersion must be >= 1".into(),
             });
         }
 
@@ -144,6 +362,60 @@ impl ProfileMetadata {
         Ok(())
     }
 
+    /// Read metadata from a path.
+    ///
+    /// Accepts v1 files unchanged (the v2 fields are populated with their
+    /// defaults in memory) and v2/future-version files (forward compatible).
+    /// The returned value is validated.
+    pub fn read_from(path: impl AsRef<Path>) -> Result<Self, ProfileError> {
+        load_metadata(path)
+    }
+
+    /// Write metadata to a path. Always emits `schemaVersion: 2` plus any
+    /// preserved unknown fields in [`ProfileMetadata::extra`].
+    ///
+    /// Internally bumps `schema_version` to [`CURRENT_SCHEMA_VERSION`] when it
+    /// is below v2, leaving higher versions untouched (so a file at v3 round-
+    /// trips as v3).
+    pub fn write_to(&self, path: impl AsRef<Path>) -> Result<(), ProfileError> {
+        let mut out = self.clone();
+        if out.schema_version < CURRENT_SCHEMA_VERSION {
+            out.schema_version = CURRENT_SCHEMA_VERSION;
+        }
+        let json =
+            serde_json::to_string_pretty(&out).map_err(|source| ProfileError::MetadataParse {
+                path: path.as_ref().to_path_buf(),
+                source,
+            })?;
+        fs::write(path.as_ref(), json).map_err(|source| ProfileError::MetadataIo {
+            path: path.as_ref().to_path_buf(),
+            source,
+        })
+    }
+
+    /// In-place v1 -> v2 migration. Idempotent.
+    ///
+    /// - Bumps `schema_version` to [`CURRENT_SCHEMA_VERSION`] (only when it is
+    ///   below v2, so re-running on a v2+ value is a no-op).
+    /// - Leaves `authenticated_origins` empty (a cookie-jar heuristic is not
+    ///   implementable from metadata alone; automation that authenticates can
+    ///   populate this dictionary directly).
+    /// - Leaves `platform_bindings` empty.
+    /// - Synthesizes a conservative Linux default [`Fingerprint`] **only**
+    ///   when no fingerprint is present (so a v1 file that already carried a
+    ///   fingerprint preserves it).
+    /// - Leaves `human_cadence_defaults` as `None` (consumers fall back to
+    ///   built-in defaults).
+    pub fn migrate_v1_to_v2(&mut self) {
+        if self.schema_version < CURRENT_SCHEMA_VERSION {
+            self.schema_version = CURRENT_SCHEMA_VERSION;
+        }
+        if self.fingerprint.is_none() {
+            self.fingerprint = Some(synthesize_default_fingerprint());
+        }
+        // authenticated_origins, platform_bindings, human_cadence_defaults: left as-is.
+    }
+
     /// Return true if this metadata declares a login expectation matching the origin (and optional username).
     pub fn matches_login(&self, origin: &Url, username: Option<&str>) -> bool {
         self.login_expectations.iter().any(|expectation| {
@@ -163,7 +435,7 @@ impl ProfileMetadata {
 }
 
 /// A discovered profile with its resolved path and parsed metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredProfile {
     /// Profile name (validated).
     pub name: String,
@@ -322,6 +594,28 @@ pub fn discover_profiles(
     Ok(matches)
 }
 
+/// Conservative Linux default fingerprint used by the v1 -> v2 migration
+/// when the source v1 file has no fingerprint. Chosen to be a plausible
+/// boring desktop browser; callers are expected to override these values
+/// when they have better information (e.g. by inspecting the launched
+/// Chromium profile).
+pub fn synthesize_default_fingerprint() -> Fingerprint {
+    Fingerprint {
+        user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+                     Chrome/124.0.0.0 Safari/537.36"
+            .to_string(),
+        viewport: Viewport {
+            width: 1280,
+            height: 800,
+        },
+        device_scale_factor: 1.0,
+        locale: "en-US".to_string(),
+        timezone: "UTC".to_string(),
+        accept_language: "en-US,en;q=0.9".to_string(),
+        platform: "Linux x86_64".to_string(),
+    }
+}
+
 fn load_metadata(path: impl AsRef<Path>) -> Result<ProfileMetadata, ProfileError> {
     let path = path.as_ref();
     if !path.exists() {
@@ -407,6 +701,7 @@ mod tests {
                 origins: vec![origin.to_string()],
                 username: Some(username.to_string()),
             }],
+            ..ProfileMetadata::default()
         }
     }
 
@@ -609,5 +904,350 @@ mod tests {
         let loaded = load_profile(&profile_dir).unwrap();
         assert_eq!(loaded.name, "default");
         assert_eq!(loaded.metadata.profile_name, "default");
+    }
+
+    // ----------------------------------------------------------------------
+    // M10: schema v2 + migration tests
+    // ----------------------------------------------------------------------
+
+    fn fixture_v1_metadata_json() -> String {
+        // A minimal v1 metadata.json shaped like what an older writer would
+        // emit (schemaVersion=1, no v2 fields present).
+        r#"{
+  "schemaVersion": 1,
+  "profileName": "legacy-profile",
+  "description": "Sample v1 profile",
+  "createdAt": "2024-01-02T03:04:05Z",
+  "updatedAt": "2024-01-02T03:04:05Z",
+  "createdBy": ["legacy-writer", "v0.1.0"],
+  "loginExpectations": [
+    {
+      "origins": ["https://chatgpt.com"],
+      "username": "alice@example.com"
+    }
+  ]
+}"#
+        .to_string()
+    }
+
+    fn v2_sample() -> ProfileMetadata {
+        let now: DateTime<Utc> = "2026-06-07T12:00:00Z".parse().unwrap();
+        let mut authenticated_origins = BTreeMap::new();
+        authenticated_origins.insert(
+            "https://mastodon.social".to_string(),
+            AuthenticatedOrigin {
+                last_authenticated_at: now,
+                method: AuthMethod::CookieSession,
+                expires_hint: Some(now),
+            },
+        );
+        ProfileMetadata {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            profile_name: "marketing-bot-mastodon".to_string(),
+            description: Some("Sample v2 profile".to_string()),
+            created_at: now,
+            updated_at: now,
+            created_by: vec!["ah-bot-manager".to_string(), "v0.4.0".to_string()],
+            login_expectations: vec![LoginExpectation {
+                origins: vec!["https://mastodon.social".to_string()],
+                username: Some("@acme_growth".to_string()),
+            }],
+            authenticated_origins,
+            platform_bindings: vec![PlatformBinding {
+                platform: "mastodon".to_string(),
+                instance: Some("mastodon.social".to_string()),
+                account_identifier: "@acme_growth".to_string(),
+                display_name: Some("Acme Growth".to_string()),
+            }],
+            fingerprint: Some(Fingerprint {
+                user_agent: "Mozilla/5.0 (X11; Linux x86_64) Test/1.0".to_string(),
+                viewport: Viewport {
+                    width: 1280,
+                    height: 800,
+                },
+                device_scale_factor: 1.0,
+                locale: "en-US".to_string(),
+                timezone: "Europe/Berlin".to_string(),
+                accept_language: "en-US,en;q=0.9".to_string(),
+                platform: "Linux x86_64".to_string(),
+            }),
+            human_cadence_defaults: Some(HumanCadenceDefaults {
+                typing: Some(TypingCadenceOpts {
+                    preset: Some("thoughtful".to_string()),
+                    target_wpm: Some(65.0),
+                    jitter: Some(0.25),
+                    pause_probability: None,
+                    pause_duration_ms: None,
+                }),
+                mouse: Some(MouseMotionOpts {
+                    curve: Some("bezier".to_string()),
+                    overshoot_rate: Some(0.05),
+                    duration_ms: None,
+                    jitter: None,
+                }),
+            }),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// A v1 metadata.json reads successfully and surfaces all v2 fields with default values.
+    #[test]
+    fn test_read_v1_returns_normalized_v2() {
+        let _log_path = write_log("test_read_v1_returns_normalized_v2");
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("metadata.json");
+        std::fs::write(&path, fixture_v1_metadata_json()).unwrap();
+
+        let meta = ProfileMetadata::read_from(&path).unwrap();
+        // v1 schemaVersion is preserved in memory (writer bumps it on next write).
+        assert_eq!(meta.schema_version, 1);
+        assert_eq!(meta.profile_name, "legacy-profile");
+        // v2 fields default to empty / None.
+        assert!(meta.authenticated_origins.is_empty());
+        assert!(meta.platform_bindings.is_empty());
+        assert!(meta.fingerprint.is_none());
+        assert!(meta.human_cadence_defaults.is_none());
+        // No unknown fields in fixture, so extra is empty.
+        assert!(meta.extra.is_empty());
+    }
+
+    /// Constructed v2 metadata round-trips through write_to / read_from with full fidelity.
+    #[test]
+    fn test_write_v2_round_trips() {
+        let _log_path = write_log("test_write_v2_round_trips");
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("metadata.json");
+        let original = v2_sample();
+        original.write_to(&path).unwrap();
+        let read_back = ProfileMetadata::read_from(&path).unwrap();
+        assert_eq!(read_back, original);
+        // Writing the round-tripped value again produces an identical file.
+        let path2 = temp.path().join("metadata-2.json");
+        read_back.write_to(&path2).unwrap();
+        let bytes1 = std::fs::read(&path).unwrap();
+        let bytes2 = std::fs::read(&path2).unwrap();
+        assert_eq!(bytes1, bytes2, "second write must be byte-identical");
+    }
+
+    /// Running the v1 -> v2 migration twice produces the same result.
+    #[test]
+    fn test_v1_to_v2_migration_idempotent() {
+        let _log_path = write_log("test_v1_to_v2_migration_idempotent");
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("metadata.json");
+        std::fs::write(&path, fixture_v1_metadata_json()).unwrap();
+
+        let mut meta = ProfileMetadata::read_from(&path).unwrap();
+        meta.migrate_v1_to_v2();
+        let after_first = meta.clone();
+        meta.migrate_v1_to_v2();
+        let after_second = meta;
+        assert_eq!(after_first, after_second);
+        // The migration bumped schema_version to v2.
+        assert_eq!(after_first.schema_version, CURRENT_SCHEMA_VERSION);
+        // The migration synthesized a default fingerprint.
+        assert!(after_first.fingerprint.is_some());
+        // authenticated_origins / platform_bindings remain empty per the
+        // conservative-defaults policy.
+        assert!(after_first.authenticated_origins.is_empty());
+        assert!(after_first.platform_bindings.is_empty());
+        // human_cadence_defaults remain None.
+        assert!(after_first.human_cadence_defaults.is_none());
+    }
+
+    /// The migration preserves a fingerprint that is already present.
+    #[test]
+    fn test_migration_preserves_existing_fingerprint() {
+        let _log_path = write_log("test_migration_preserves_existing_fingerprint");
+        let mut meta = v2_sample();
+        meta.schema_version = 1;
+        let before = meta.fingerprint.clone();
+        meta.migrate_v1_to_v2();
+        assert_eq!(meta.fingerprint, before);
+        assert_eq!(meta.schema_version, CURRENT_SCHEMA_VERSION);
+    }
+
+    /// A file with schemaVersion=3 and unknown extra fields parses successfully,
+    /// and unknown top-level fields are preserved on write.
+    #[test]
+    fn test_unknown_v3_fields_ignored() {
+        let _log_path = write_log("test_unknown_v3_fields_ignored");
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("metadata.json");
+        let v3_json = r#"{
+  "schemaVersion": 3,
+  "profileName": "future-profile",
+  "createdAt": "2027-01-01T00:00:00Z",
+  "updatedAt": "2027-01-01T00:00:00Z",
+  "createdBy": ["future-writer"],
+  "loginExpectations": [],
+  "futureField": { "nested": "ok" },
+  "anotherFutureField": 42
+}"#;
+        std::fs::write(&path, v3_json).unwrap();
+
+        let meta = ProfileMetadata::read_from(&path).unwrap();
+        assert_eq!(meta.schema_version, 3);
+        assert_eq!(meta.profile_name, "future-profile");
+        // Unknown fields are captured in `extra`.
+        assert!(meta.extra.contains_key("futureField"));
+        assert!(meta.extra.contains_key("anotherFutureField"));
+
+        // Write back and verify unknown fields are preserved.
+        let out = temp.path().join("metadata-out.json");
+        meta.write_to(&out).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        // Version was already >= 2 so write_to leaves schemaVersion at 3.
+        assert_eq!(written["schemaVersion"], 3);
+        assert_eq!(written["futureField"]["nested"], "ok");
+        assert_eq!(written["anotherFutureField"], 42);
+    }
+
+    /// An `authenticatedOrigins` entry survives a write/read round trip.
+    #[test]
+    fn test_authenticated_origins_round_trip() {
+        let _log_path = write_log("test_authenticated_origins_round_trip");
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("metadata.json");
+        let mut meta = v2_sample();
+        meta.authenticated_origins.clear();
+        let ts: DateTime<Utc> = "2026-06-07T08:23:11Z".parse().unwrap();
+        meta.authenticated_origins.insert(
+            "https://example.test".to_string(),
+            AuthenticatedOrigin {
+                last_authenticated_at: ts,
+                method: AuthMethod::OauthRefresh,
+                expires_hint: None,
+            },
+        );
+        meta.write_to(&path).unwrap();
+        let read_back = ProfileMetadata::read_from(&path).unwrap();
+        assert_eq!(read_back.authenticated_origins.len(), 1);
+        let entry = &read_back.authenticated_origins["https://example.test"];
+        assert_eq!(entry.last_authenticated_at, ts);
+        assert_eq!(entry.method, AuthMethod::OauthRefresh);
+        assert!(entry.expires_hint.is_none());
+    }
+
+    /// Two `platformBindings` entries survive a write/read round trip.
+    #[test]
+    fn test_platform_bindings_round_trip() {
+        let _log_path = write_log("test_platform_bindings_round_trip");
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("metadata.json");
+        let mut meta = v2_sample();
+        meta.platform_bindings = vec![
+            PlatformBinding {
+                platform: "mastodon".to_string(),
+                instance: Some("mastodon.social".to_string()),
+                account_identifier: "@one".to_string(),
+                display_name: None,
+            },
+            PlatformBinding {
+                platform: "bluesky".to_string(),
+                instance: None,
+                account_identifier: "did:plc:abc123".to_string(),
+                display_name: Some("Two".to_string()),
+            },
+        ];
+        meta.write_to(&path).unwrap();
+        let read_back = ProfileMetadata::read_from(&path).unwrap();
+        assert_eq!(read_back.platform_bindings.len(), 2);
+        assert_eq!(read_back.platform_bindings[0].platform, "mastodon");
+        assert_eq!(
+            read_back.platform_bindings[0].instance.as_deref(),
+            Some("mastodon.social")
+        );
+        assert_eq!(read_back.platform_bindings[1].platform, "bluesky");
+        assert!(read_back.platform_bindings[1].instance.is_none());
+        assert_eq!(
+            read_back.platform_bindings[1].account_identifier,
+            "did:plc:abc123"
+        );
+    }
+
+    /// A `fingerprint` (with viewport) survives a write/read round trip.
+    #[test]
+    fn test_fingerprint_with_viewport_round_trip() {
+        let _log_path = write_log("test_fingerprint_with_viewport_round_trip");
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("metadata.json");
+        let mut meta = v2_sample();
+        meta.fingerprint = Some(Fingerprint {
+            user_agent: "Mozilla/5.0 (X11; Linux x86_64) RoundTrip/1.0".to_string(),
+            viewport: Viewport {
+                width: 1920,
+                height: 1080,
+            },
+            device_scale_factor: 2.0,
+            locale: "de-DE".to_string(),
+            timezone: "Europe/Berlin".to_string(),
+            accept_language: "de-DE,de;q=0.9,en;q=0.8".to_string(),
+            platform: "Linux x86_64".to_string(),
+        });
+        meta.write_to(&path).unwrap();
+        let read_back = ProfileMetadata::read_from(&path).unwrap();
+        let fp = read_back.fingerprint.expect("fingerprint preserved");
+        assert_eq!(fp.viewport.width, 1920);
+        assert_eq!(fp.viewport.height, 1080);
+        assert!((fp.device_scale_factor - 2.0).abs() < f32::EPSILON);
+        assert_eq!(fp.locale, "de-DE");
+        assert_eq!(fp.timezone, "Europe/Berlin");
+        assert_eq!(fp.platform, "Linux x86_64");
+    }
+
+    /// `humanCadenceDefaults` with only the typing field round-trips correctly.
+    #[test]
+    fn test_human_cadence_defaults_typing_only() {
+        let _log_path = write_log("test_human_cadence_defaults_typing_only");
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("metadata.json");
+        let mut meta = v2_sample();
+        meta.human_cadence_defaults = Some(HumanCadenceDefaults {
+            typing: Some(TypingCadenceOpts {
+                preset: Some("texting".to_string()),
+                target_wpm: Some(40.0),
+                jitter: Some(0.4),
+                pause_probability: Some(0.1),
+                pause_duration_ms: Some(800.0),
+            }),
+            mouse: None,
+        });
+        meta.write_to(&path).unwrap();
+        let read_back = ProfileMetadata::read_from(&path).unwrap();
+        let hc = read_back.human_cadence_defaults.clone().expect("preserved");
+        let typing = hc.typing.expect("typing preserved");
+        assert_eq!(typing.preset.as_deref(), Some("texting"));
+        assert_eq!(typing.target_wpm, Some(40.0));
+        assert_eq!(typing.jitter, Some(0.4));
+        assert_eq!(typing.pause_probability, Some(0.1));
+        assert_eq!(typing.pause_duration_ms, Some(800.0));
+        assert!(hc.mouse.is_none());
+
+        // Round-tripping again must be idempotent at the file level.
+        let path2 = temp.path().join("metadata-2.json");
+        read_back.write_to(&path2).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            std::fs::read(&path2).unwrap()
+        );
+    }
+
+    /// A v1 file read, migrated, and written produces a v2 file on disk.
+    #[test]
+    fn test_v1_file_migrated_and_written_is_v2_on_disk() {
+        let _log_path = write_log("test_v1_file_migrated_and_written_is_v2_on_disk");
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("metadata.json");
+        std::fs::write(&path, fixture_v1_metadata_json()).unwrap();
+        let mut meta = ProfileMetadata::read_from(&path).unwrap();
+        assert_eq!(meta.schema_version, 1);
+        meta.migrate_v1_to_v2();
+        meta.write_to(&path).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json["schemaVersion"], 2);
+        assert!(json.get("fingerprint").is_some());
     }
 }

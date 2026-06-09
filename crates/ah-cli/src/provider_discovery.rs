@@ -17,9 +17,13 @@ use tracing::{debug, warn};
 #[derive(Debug, Clone)]
 pub(crate) enum Provider {
     /// A browser-automated chat service with a profile.
+    ///
+    /// `profile` is boxed because [`DiscoveredProfile`] embeds the full v2
+    /// metadata payload (which is significantly larger than the [`Agent`]
+    /// variant), so we keep the enum stack footprint small.
     ChatService {
         service: ChatService,
-        profile: DiscoveredProfile,
+        profile: Box<DiscoveredProfile>,
     },
     /// A local agent CLI (e.g., claude, codex).
     Agent { name: String },
@@ -223,7 +227,7 @@ pub(crate) fn select_providers(
             if let Some((_, profile)) = chat_services.iter().find(|(s, _)| s == service) {
                 providers.push(Provider::ChatService {
                     service: *service,
-                    profile: profile.clone(),
+                    profile: Box::new(profile.clone()),
                 });
             } else {
                 warn!(service = %service, "Requested service not available in browser profile");
@@ -236,7 +240,7 @@ pub(crate) fn select_providers(
                 if let Some((_, profile)) = chat_services.iter().find(|(s, _)| *s == chat_service) {
                     providers.push(Provider::ChatService {
                         service: chat_service,
-                        profile: profile.clone(),
+                        profile: Box::new(profile.clone()),
                     });
                     break;
                 }
@@ -258,7 +262,7 @@ pub(crate) fn select_providers(
                 if let Some((_, profile)) = chat_services.iter().find(|(s, _)| *s == chat_service) {
                     providers.push(Provider::ChatService {
                         service: chat_service,
-                        profile: profile.clone(),
+                        profile: Box::new(profile.clone()),
                     });
                 }
             }

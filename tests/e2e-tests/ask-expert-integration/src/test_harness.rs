@@ -289,6 +289,7 @@ fn create_test_metadata(profile_name: &str, services: &[String]) -> ProfileMetad
         updated_at: Utc::now(),
         created_by: vec!["test-harness".to_string(), "v0".to_string()],
         login_expectations,
+        ..ProfileMetadata::default()
     }
 }
 

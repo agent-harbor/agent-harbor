@@ -2488,6 +2488,7 @@ mod profile_resolution_tests {
                 origins: vec![origin.to_string()],
                 username: Some(username.to_string()),
             }],
+            ..ProfileMetadata::default()
         }
     }
 

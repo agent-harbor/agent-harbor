@@ -280,11 +280,16 @@ fn cmd_show(name: &str, json_output: bool) -> Result<()> {
             serde_json::to_string_pretty(&json!({
                 "name": profile.name,
                 "path": profile.path.display().to_string(),
+                "schema_version": profile.metadata.schema_version,
                 "created_at": profile.metadata.created_at.to_rfc3339(),
                 "updated_at": profile.metadata.updated_at.to_rfc3339(),
                 "description": profile.metadata.description,
                 "created_by": profile.metadata.created_by,
                 "login_expectations": profile.metadata.login_expectations,
+                "authenticated_origins": profile.metadata.authenticated_origins,
+                "platform_bindings": profile.metadata.platform_bindings,
+                "fingerprint": profile.metadata.fingerprint,
+                "human_cadence_defaults": profile.metadata.human_cadence_defaults,
                 "services": services,
             }))?
         );
@@ -293,12 +298,68 @@ fn cmd_show(name: &str, json_output: bool) -> Result<()> {
 
     println!("Profile: {}", profile.name.as_str().green());
     println!("Path:    {}", profile.path.display());
+    println!("Schema:  v{}", profile.metadata.schema_version);
     println!(
         "Created: {}",
         profile.metadata.created_at.format("%Y-%m-%dT%H:%M:%SZ")
     );
     if let Some(desc) = &profile.metadata.description {
         println!("Desc:    {}", desc);
+    }
+
+    if !profile.metadata.platform_bindings.is_empty() {
+        println!();
+        println!("Platform bindings:");
+        for binding in &profile.metadata.platform_bindings {
+            let instance = binding.instance.as_deref().unwrap_or("-");
+            let display = binding.display_name.as_deref().unwrap_or("");
+            println!(
+                "  {:<12} {:<24} {} {}",
+                binding.platform, instance, binding.account_identifier, display
+            );
+        }
+    }
+
+    if !profile.metadata.authenticated_origins.is_empty() {
+        println!();
+        println!("Authenticated origins:");
+        for (origin, info) in &profile.metadata.authenticated_origins {
+            println!(
+                "  {:<40} {:?} at {}",
+                origin,
+                info.method,
+                info.last_authenticated_at.format("%Y-%m-%dT%H:%M:%SZ")
+            );
+        }
+    }
+
+    if let Some(fp) = &profile.metadata.fingerprint {
+        println!();
+        println!("Fingerprint:");
+        println!("  user-agent: {}", fp.user_agent);
+        println!("  viewport:   {}x{}", fp.viewport.width, fp.viewport.height);
+        println!("  locale:     {}", fp.locale);
+        println!("  timezone:   {}", fp.timezone);
+        println!("  platform:   {}", fp.platform);
+    }
+
+    if let Some(hc) = &profile.metadata.human_cadence_defaults {
+        println!();
+        println!("Human cadence defaults:");
+        if let Some(typing) = &hc.typing {
+            let preset = typing.preset.as_deref().unwrap_or("-");
+            println!(
+                "  typing: preset={} target_wpm={:?} jitter={:?}",
+                preset, typing.target_wpm, typing.jitter
+            );
+        }
+        if let Some(mouse) = &hc.mouse {
+            let curve = mouse.curve.as_deref().unwrap_or("-");
+            println!(
+                "  mouse:  curve={} overshoot_rate={:?}",
+                curve, mouse.overshoot_rate
+            );
+        }
     }
 
     println!();
@@ -342,19 +403,25 @@ fn cmd_create(name: &str, import_from: Option<&str>, json_output: bool) -> Resul
     let chromium_dir = profile_dir.join("browsers").join("chromium").join("Default");
     std::fs::create_dir_all(&chromium_dir)?;
 
-    // Write metadata
+    // Write metadata (v2 schema for new profiles).
     let now = Utc::now();
     let metadata = ProfileMetadata {
-        schema_version: 1,
+        schema_version: agent_browser_profiles::CURRENT_SCHEMA_VERSION,
         profile_name: name.to_string(),
         description: None,
         created_at: now,
         updated_at: now,
         created_by: vec!["ah-cli".to_string(), env!("CARGO_PKG_VERSION").to_string()],
         login_expectations: Vec::new(),
+        ..ProfileMetadata::default()
     };
     let metadata_path = profile_dir.join("metadata.json");
-    std::fs::write(&metadata_path, serde_json::to_string_pretty(&metadata)?)?;
+    metadata.write_to(&metadata_path).with_context(|| {
+        format!(
+            "Failed to write profile metadata at {}",
+            metadata_path.display()
+        )
+    })?;
 
     if json_output {
         println!(

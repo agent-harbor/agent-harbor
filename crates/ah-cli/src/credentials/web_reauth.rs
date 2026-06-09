@@ -147,6 +147,7 @@ fn ensure_browser_profile(profile: &str, provider: &ProviderLogin) -> Result<Pat
                 origins: provider.login_origins.iter().map(|origin| origin.to_string()).collect(),
                 username: None,
             }],
+            ..ProfileMetadata::default()
         };
         std::fs::write(&metadata_path, serde_json::to_string_pretty(&metadata)?)
             .with_context(|| format!("Failed to write {}", metadata_path.display()))?;
