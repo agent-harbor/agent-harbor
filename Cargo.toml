@@ -66,6 +66,8 @@ members = [
   "crates/ah-credentials",
   "crates/ah-credentials-tests",
   "crates/ah-daemon",
+  # Workspace template materialization for delegated agents (Phase F.3)
+  "crates/ah-delegated-agent-workspace",
   "crates/ah-devcontainer",
   "crates/ah-domain-types",
   "crates/ah-executor-features",
@@ -276,6 +278,7 @@ ah-core = { path = "./crates/ah-core" }
 ah-credentials = { path = "./crates/ah-credentials" }
 ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
 ah-daemon = { path = "./crates/ah-daemon" }
+ah-delegated-agent-workspace = { path = "./crates/ah-delegated-agent-workspace" }
 ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-executor-features = { path = "./crates/ah-executor-features" }

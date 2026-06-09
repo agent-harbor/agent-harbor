@@ -1,0 +1,37 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-delegated-agent-workspace"
+description = "Workspace template materialization for delegated agents. Phase F.3 of the Delegated Agent Layer: turns a WorkspaceTemplate into a populated per-session directory (literal files, sparse git clones, KB exports, synthetic docs, and secret refs)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# WorkspaceTemplate + WorkspaceTemplateComponent lives in ah-domain-types.
+ah-domain-types = { workspace = true }
+
+# Trait objects for SecretResolver / KbResolver / GitRunner / HttpFetcher.
+async-trait = { workspace = true }
+
+# tokio for async runtime + process spawning (RealGitRunner).
+tokio = { workspace = true }
+
+# Real HTTP fetcher uses reqwest. The trait is generic, so a project
+# wiring up a different client can swap it; we ship a reqwest-backed
+# default for production use.
+reqwest = { workspace = true }
+
+# Error helpers.
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Sample WorkspaceTemplates carry chrono timestamps.
+chrono = { workspace = true }
+# Per-test temp directories.
+tempfile = { workspace = true }
+# Test runtime.
+tokio = { workspace = true }

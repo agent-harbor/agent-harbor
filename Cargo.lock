@@ -1347,6 +1347,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-delegated-agent-workspace"
+version = "0.2.0"
+dependencies = [
+ "ah-domain-types",
+ "async-trait",
+ "chrono",
+ "reqwest 0.12.28",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "ah-devcontainer"
 version = "0.2.0"
 dependencies = [

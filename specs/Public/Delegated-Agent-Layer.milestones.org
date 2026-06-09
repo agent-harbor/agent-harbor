@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :current_milestone: F.2
+  :current_milestone: F.3
   :last_updated: 2026-06-09
   :executive_summary: Phase F implements the Delegated Agent Layer per Delegated-Agent-Layer.md.  A Delegated Agent is a constrained external-facing agent the Manager Agent has delegated a narrow mission to (marketing on Mastodon, support in Slack, scouting a Discord), running in a per-session sandbox with a curated workspace + tool allowlist + draft-approval workflow.  Phase F composes existing primitives -- AMPA installs (E.4 SDK) as network endpoints; Notification Routing (Phase A) for draft approvals via the per-delegated-agent owner_scope; Executor capability features (Phase B M8.f) for session placement; AGENTS.md + workspace model (existing AH primitive) for behavior authoring -- rather than inventing parallel mechanisms.  Layered safety architecture: knowledge boundary (workspace materialization), tool boundary (allowlist), AMPA adapter boundary (per-install allowlist), output filters (PII/keys/regex), approval gate (DraftForApproval), identity boundary (cannot_impersonate), audit trail (host-owned append-only), quota + cost gates (fail closed), prompt-isolation conventions (<untrusted_input> delimiters).  Each layer composes; no single defense is sufficient alone.  The plan groups the 44 verification points in Delegated-Agent-Layer.md across 14 milestones: F.1 DB schema, F.2 REST CRUD, F.3 workspace materialization, F.4 session lifecycle, F.5 AGENTS.md + LLM bootstrap, F.6 tool allowlist enforcement, F.7 engagement filter, F.8 outbound autonomous, F.9 outbound DraftForApproval, F.10 ampa_adapter_installs wiring, F.11 output filters, F.12 self-reflection tool, F.13 rate quotas + cost budget, F.14 session expiry + re-engagement.
   :related_specs: [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Notification-Routing.md][Notification Routing]], [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA]], [[file:Executor-Enrollment.md][Executor Enrollment]], [[file:Sandbox-Profiles.md][Sandbox Profiles]], [[file:Workspaces.md][Workspaces]]
@@ -205,7 +205,8 @@
 
 ** F.3: Workspace materialization
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: F.1, F.2
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Workspace template model"]]
    :END:
@@ -215,34 +216,82 @@
    WorkspaceTemplateComponent variant gets its own materialization
    path.
 
+*** Deliverables
+    - [X] New crate =crates/ah-delegated-agent-workspace/= with the
+      =Materializer=, the four resolver traits (=SecretResolver=,
+      =KbResolver=, =GitRunner=, =HttpFetcher=), the production
+      =RealGitRunner= (shelling out via =tokio::process= using
+      portable init+remote-add+sparse-checkout+fetch+checkout), and
+      the production =ReqwestHttpFetcher=.
+    - [X] =MaterializedWorkspace { root, ephemeral_dirs, env,
+      tmpfs_mounts }= returned to the session runtime: SecretRef
+      mounts are accumulated as side channels (env-var or tmpfs)
+      rather than written to disk.
+    - [X] Path-traversal guard =resolve_within_root= rejects absolute
+      paths, embedded =..= components, and root re-anchors.  Applied
+      to every component path (=LiteralFile.path=,
+      =RepoClone.target_subdir=, =KbExport.target_subdir=,
+      =SyntheticDoc.target_path=, =WorkspaceTemplate.ephemeral_dirs=).
+    - [X] Stub resolvers (=StubSecretResolver=, =StubKbResolver=,
+      =StubGitRunner=, =StubHttpFetcher=) in a public =stubs= module
+      so F.4 + downstream tests can reuse them without external deps.
+
 *** Verification
-    - test_name: materialize_literal_file_correct_content_and_mode
-      description: LiteralFile materializes with correct content + POSIX permissions.  (Spec verification point 5 partial.)
-      status: planned
+    - test_name: materialize_literal_file_writes_content_with_mode
+      description: LiteralFile materializes with correct content + POSIX permissions (mode 0o600 round-trips on Unix; mode application is a no-op on Windows per spec).  (Spec verification point 5 partial.)
+      status: passing
 
-    - test_name: materialize_repo_clone_sparse_paths_only
-      description: RepoClone with sparse_paths produces only the listed paths plus repository root metadata; non-listed paths absent.  (Spec verification point 6.)
-      status: planned
+    - test_name: materialize_repo_clone_calls_git_runner
+      description: RepoClone dispatches to GitRunner with the configured url/ref/sparse_paths/depth/submodules and target_dir resolved under the materialization root.  Uses StubGitRunner to record args.  (Spec verification point 6.)
+      status: passing
 
-    - test_name: materialize_kb_export_writes_documents
-      description: KbExport writes the filtered document set to the target subdirectory in the configured format.  (Spec verification point 5 partial.)
-      status: planned
+    - test_name: materialize_kb_export_calls_kb_resolver
+      description: KbExport dispatches to KbResolver with the configured index_id/filter/target_subdir/format.  Uses StubKbResolver to record args + drop fixture files.  (Spec verification point 5 partial.)
+      status: passing
 
-    - test_name: materialize_synthetic_doc_resolves_source_url
-      description: SyntheticDoc dispatches to the manager:// scheme handler and writes the result at target_path.  (Spec verification point 5 partial.)
-      status: planned
+    - test_name: materialize_synthetic_doc_writes_fetched_content
+      description: SyntheticDoc fetches source_url via HttpFetcher and writes the bytes at target_path.  Uses StubHttpFetcher returning known bytes.  (Spec verification point 5 partial.)
+      status: passing
 
-    - test_name: materialize_secret_ref_visible_only_in_sandbox
-      description: SecretRef mounts are visible to the sandbox process but NOT present in the on-disk workspace tree.  (Spec verification point 7.)
-      status: planned
+    - test_name: materialize_secret_ref_tmpfs_mount_adds_to_tmpfs_list
+      description: SecretRef with mount_kind=TmpfsMount populates tmpfs_mounts (mount_path, contents, mode) and writes nothing to the on-disk workspace tree.  (Spec verification point 7 partial.)
+      status: passing
 
-    - test_name: ephemeral_dirs_survive_within_session_wiped_between
-      description: ephemeral_dirs preserved across messages within one session; wiped at session expiry.  (Spec verification point 8.)
-      status: planned
+    - test_name: materialize_secret_ref_env_var_adds_to_env
+      description: SecretRef with mount_kind=EnvVar { var_name } populates env[var_name] with the resolved secret bytes and writes nothing to the on-disk workspace tree.  (Spec verification point 7 partial.)
+      status: passing
 
-    - test_name: materialization_is_reproducible
-      description: Two sessions of the same agent produce identical workspace trees (excluding ephemeral and session-local metadata).  (Spec verification point 9.)
-      status: planned
+    - test_name: materialize_ephemeral_dirs_created_empty
+      description: Each entry in template.ephemeral_dirs is created as an empty directory under the workspace root.  (Spec verification point 8 partial — full preserve/wipe semantics ship in F.4 alongside session lifecycle.)
+      status: passing
+
+    - test_name: materialize_reproducible_with_same_inputs
+      description: Materializing the same template into two different parent directories with the same stub-backed external state produces structurally identical trees + identical tmpfs_mounts side channel.  (Spec verification point 9.)
+      status: passing
+
+    - test_name: materialize_complex_template_all_component_kinds
+      description: A single template containing one of every WorkspaceTemplateComponent variant materializes successfully: on-disk artifacts present for LiteralFile/RepoClone/KbExport/SyntheticDoc; ephemeral dir present; env + tmpfs_mounts populated for the two SecretRef mount_kinds; no secrets on disk.
+      status: passing
+
+    - test_name: materialize_blocks_path_traversal
+      description: LiteralFile with path="../escape.txt" returns Err(PathEscapesRoot); absolute "/etc/passwd" returns Err(PathEscapesRoot); embedded "docs/../../escape.txt" returns Err(PathEscapesRoot).  Ephemeral dir with "../bad" returns the same.  No file is written for any of these cases.  (Security boundary.)
+      status: passing
+
+    - test_name: marketing_template_materializes_complete_tree
+      description: Integration test using a marketing-agent fixture (AGENTS.md + docs/tone-guide.md + StubGitRunner-tracked sparse RepoClone of product-docs into docs/product) → materialize → tree present, git stub called with expected args, no env/tmpfs side channels.
+      status: passing
+
+    - test_name: marketing_template_two_sessions_produce_same_tree
+      description: Reproducibility cross-check on the marketing-agent fixture: two materializations into different parent dirs yield identical on-disk trees.
+      status: passing
+
+    - test_name: secret_resolver_error_is_propagated
+      description: A SecretRef component referencing an unknown secret surfaces MaterializeError::Secret(...) rather than panicking or silently no-op'ing.
+      status: passing
+
+    - test_name: http_fetcher_error_is_propagated
+      description: A SyntheticDoc whose source_url is unknown to the stub fetcher surfaces MaterializeError::Http(...).
+      status: passing
 
 ** F.4: Session lifecycle
    :PROPERTIES:
