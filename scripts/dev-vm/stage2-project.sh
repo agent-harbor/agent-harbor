@@ -51,17 +51,6 @@ vm_ssh "$IP" "cd \$HOME/agent-harbor
   git config submodule.platform.url '/Volumes/My Shared Files/$SHARE_NAME/platform'
   git -c protocol.file.allow=always submodule update --init --recursive platform 2>&1 | tail -3"
 
-# ── 2.2b Clone agent-harbor/nixpkgs fork at ~/nixpkgs ───────────────────
-# The `nixpkgs_package_exports_same_activation_contract` test in ah-cli
-# needs the agent-harbor fork of nixpkgs checked out at the repo's
-# parent (~/nixpkgs by convention). Shallow clone of the agent-harbor
-# branch is enough — the test reads package metadata, not full history.
-vm_ssh "$IP" 'if [[ ! -d "$HOME/nixpkgs/.git" ]]; then
-  echo ">>> Cloning agent-harbor/nixpkgs fork (~50k files; takes ~60s)..."
-  git clone --depth=10 --branch=agent-harbor \
-    https://github.com/agent-harbor/nixpkgs.git "$HOME/nixpkgs" 2>&1 | tail -3
-fi'
-
 # ── 2.3 Pre-warm `nix develop` ───────────────────────────────────────────
 # First run rebuilds codex (~20-30 min if not cached) and downloads
 # the full dev-shell closure. Subsequent stages benefit from the warm
@@ -219,9 +208,7 @@ test -f ~/agent-harbor/node_modules/.yarn-state.yml || { echo "FAIL: yarn instal
 test -x ~/agent-harbor/target/debug/agentfs-e2e-test-helper || { echo "FAIL: no agentfs-e2e-test-helper"; exit 1; }
 test -x ~/agent-harbor/target/debug/mock-tui-dashboard || { echo "FAIL: no mock-tui-dashboard"; exit 1; }
 # 6. ah-fs-snapshots-daemon is running
-# The ah-fs-snapshots-daemon is launched via sudo from the start script,
-# not as a launchctl service. Probe for the process directly.
-pgrep -f "ah-fs-snapshots-daemon --socket-path" >/dev/null || { echo "FAIL: snapshots daemon not running"; exit 1; }
+launchctl list | grep -q ah-fs-snapshots-daemon || { echo "FAIL: snapshots daemon not running"; exit 1; }
 echo "Stage 2 verification PASSED"' ||
   {
     echo "Stage 2 verification FAILED; not snapshotting" >&2
