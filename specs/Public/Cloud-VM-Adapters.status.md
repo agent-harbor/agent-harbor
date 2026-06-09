@@ -182,11 +182,77 @@ checks completeness.
 
   These feed forward to CV13 (adapter protocol design).
 
-## CV4 — Oracle Cloud (OCI Compute) — **Pending**
+## CV4 — Oracle Cloud (OCI Compute) — **Completed (2026-06-09)**
 
-- **Goal**: `specs/Research/Cloud-VM-Oracle.md`.
-- **Coverage**: OCI compute instances; custom image creation; OCI CLI
-  vs oci-sdk; instance principals; pricing; block-volume backups.
+- **Deliverable**: `specs/Research/Cloud-VM-Oracle.md` (~3455 words;
+  overage is code blocks, IAM policy statements, and the §10
+  protocol-mapping table, all explicitly allowed by the brief — same
+  shape as CV1+CV2+CV3).
+- **Coverage**: All 10 brief sections present — OCI Compute lifecycle
+  (`LaunchInstance` with mandatory `compartmentId` + `availabilityDomain`,
+  flex shapes, work requests with `opc-work-request-id` +
+  `percentComplete`, stop vs reset vs terminate billing model closer to
+  GCE than Azure, three TTL paths headed by in-VM self-terminate via
+  instance principal + Resource Scheduler backstop), custom image build
+  (`oci compute image create` non-destructive, Packer `oracle-oci`,
+  cross-region export/import via Object Storage, no global image
+  abstraction), IMDSv2 (`http://169.254.169.254/opc/v2/` with literal
+  `Authorization: Bearer Oracle` header — fixed token, not per-session;
+  X.509 cert chain at `/opc/v2/identity/cert.pem` rotating every ~24 h),
+  auth (4 shapes: user API key, session token, instance principal,
+  resource principal; no OCI Workload-Identity-Federation analog as of
+  2026-06; policy-statement DSL with per-compartment scoping pattern),
+  cost (Cost Analysis API + Budgets + Price List API; per-OCPU vs
+  per-vCPU pricing trap on ARM/AMD Flex shapes; memory billed
+  separately), snapshot/restore (`bootVolumeBackups.create` incremental,
+  `volumeBackups.create`, `images.create --instance-id` non-destructive;
+  no clean in-place disk-swap equivalent to Azure AZ-2; volume backup
+  policies for lifecycle), mocking (**Always Free tier large enough
+  that real-account CI is cheaper than mocking** — strict reversal vs
+  CV1/CV2/CV3; httpmock/VCR.py for unit tests), adapter binary
+  (**Python + official `oci` SDK recommended — diverges from
+  CV1/CV2/CV3's Rust-first answer** because `oci-sdk-rust` is community
+  0.5.x and lags first-party SDKs ~6 months), gotchas (mandatory
+  hierarchical compartments, sparse availability domains, shape
+  compatibility per image, `--preserve-boot-volume true` CLI default
+  foot-cannon, no auto-VCN for post-2024 tenancies, Always Free A1
+  oversubscription, instance-principal eventual consistency), and a
+  full op-by-op protocol mapping for all 8 draft ops.
+- **Protocol feedback for CV13** (additive to CV1+CV2+CV3 — all five
+  CV1 issues, all five GCP-1..GCP-5 issues, and all five AZ-1..AZ-5
+  issues apply with OCI-flavored answers; five OCI-specific additions):
+  1. **OCI-1: TTL enforcement is per-cloud, no native `delete-after-N`.**
+     Same shape as AZ-1: OCI offers `resource_scheduler` (heavyweight)
+     and `in_vm` (cheap, fragile), no `cloud_delete` primitive.
+     Adapters report achieved enforcement level so the daemon knows
+     whether to maintain its own reaper.
+  2. **OCI-2: Work requests carry `percentComplete`.** Every mutating
+     Compute/Block/VCN call returns `opc-work-request-id` with a
+     `percentComplete: f32`. The GCP/Azure `{operation_handle}` shape
+     generalises cleanly, but the protocol should also expose
+     `percent_complete` for progress streaming — richer than GCE
+     Operation's enum-only `status` and Azure's opaque LRO.
+  3. **OCI-3: Console access is interactive SSH, not captured text.**
+     `instanceConsoleConnections.create` returns an SSH-tunneled
+     console; no `GetConsoleOutput`-style text dump or screenshot.
+     `get_console` response needs an extra variant
+     (`{console_ssh_command?, console_text?, console_image?,
+     console_url?}`); OCI populates `console_ssh_command` only.
+  4. **OCI-4: In-VM identity is X.509-cert-based, not OIDC.** GCE/Azure
+     (and AWS via STS) expose an OIDC-style signed JWT; OCI exposes a
+     cert chain at `/opc/v2/identity/cert.pem`. The GCP-3 handshake
+     shape should allow `auth: {kind: "x509_chain", chain: […]}`
+     alongside `auth: {kind: "oidc", …}`; daemons accepting OCI VMs
+     must trust the OCI intermediate CA.
+  5. **OCI-5: Compartment is a first-class IAM scope.** AWS has no
+     analog; GCP projects are flat under an org; Azure RGs are flat
+     under a subscription. The locality bundle (GCP-4) must include
+     `compartment_ocid`, and `provision` should accept an optional
+     `session_compartment_id` for per-session scoping (analog of
+     Azure's per-session RG, AZ-3). When omitted, adapter falls back
+     to default.
+
+  These feed forward to CV13 (adapter protocol design).
 
 ## CV5 — Hetzner Cloud — **Pending**
 
