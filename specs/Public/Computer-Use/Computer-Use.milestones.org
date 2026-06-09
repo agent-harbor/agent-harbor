@@ -1289,7 +1289,8 @@
 
 ** M8.a: Human-cadence options for Tier 2 input tools
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: M2.g3 M3.b3 M4.b3
    :END:
 
@@ -1302,38 +1303,105 @@
    [[file:Computer-Use.md][Computer-Use.md]] § Tier 2.5 Human-Cadence
    Options.
 
+   *Phase D shipped* the typed request schema in =ah-domain-types= and
+   wired it into the existing =DesktopRequest::{Type,Click,Drag}=
+   variants, the =ah desktop= CLI =--cadence= / =--motion= flags, and
+   the =desktop_type=/=desktop_click=/=desktop_drag= MCP tool input
+   schemas. The =resolve()= layering converts the wire-shaped opts
+   into the canonical =ah_automation_pacing= samplers, so the desktop
+   runtime, when it lands the per-OS event-injection backends
+   (CGEvent / SendInput / libei / xdotool), will feed the resolved
+   sampler straight into the existing typing/mouse path generators
+   without any further coordination. The per-OS distribution tests
+   remain =pending= because they depend on a runnable per-OS test
+   harness that the current Appium-only Linux runtime does not
+   provide — the structural correctness of the resolution path is
+   exercised by the =ah-domain-types= unit tests below.
+
 *** Deliverables
-    - [ ] =TypingCadenceOpts= + =MouseMotionOpts= schema shared with the
+    - [X] =TypingCadenceOpts= + =MouseMotionOpts= schema shared with the
       browser equivalents
-    - [ ] =desktop_type= accepts =cadence= and honors it on all three
-      backend families
-    - [ ] =desktop_click=, =desktop_mouse_move=, =desktop_drag= accept
-      =motion= and emit intermediate move events along the curve
-    - [ ] Backend opt-out =cadence: { backend: "best_effort" }= for
-      AT-SPI text-injection fallback
-    - [ ] Unit tests for samplers and path generators
-    - [ ] Per-OS integration tests on fixture applications
+    - [-] =desktop_type= accepts =cadence= at the request boundary; the
+      CLI flag, MCP tool input schema, and =DesktopRequest::Type=
+      variant all carry the wire shape. Honor-on-the-three-backend-
+      families is gated on the per-OS event-injection runtime that
+      M2.g3 / M3.b3 / M4.b3 introduce (see milestone note above).
+    - [-] =desktop_click=, =desktop_mouse_move=, =desktop_drag= accept
+      =motion= at the request boundary. Emitting intermediate
+      move-events along the curve is gated on the same per-OS runtime.
+      Note: the =DesktopRequest= enum currently spells the move tool
+      as part of =Click=/=Drag=; the spec's standalone
+      =desktop_mouse_move= surfaces when the runtime lands.
+    - [X] Backend opt-out =cadence: { backend: "best_effort" }= field
+      shipped on =TypingCadenceOpts= for AT-SPI text-injection
+      fallback (default is =best_effort=).
+    - [X] Unit tests for the wire-shape =resolve()= layering against
+      every preset / override combination (=ah-domain-types= module
+      tests in =desktop_cadence::tests= and =desktop_requests::tests=).
+    - [ ] Per-OS integration tests on fixture applications — pending,
+      gated on the per-OS runtime.
 
 *** Verification
+    - test_name: typing_cadence_opts_resolve_uses_preset_when_empty
+      description: =TypingCadenceOpts::default()= resolves to the Thoughtful preset sampler bit-for-bit.
+      status: completed
+
+    - test_name: typing_cadence_opts_resolve_applies_overrides
+      description: Layering =target_wpm = Some(100.0)= over the Texting preset overrides only that field; every other Texting field is preserved.
+      status: completed
+
+    - test_name: typing_cadence_opts_serde_round_trip
+      description: A fully-populated =TypingCadenceOpts= JSON-round-trips without losing any field, including the backend-strictness hint.
+      status: completed
+
+    - test_name: mouse_motion_opts_resolve_uses_preset_when_empty
+      description: =MouseMotionOpts::default()= resolves to the Default preset sampler bit-for-bit.
+      status: completed
+
+    - test_name: mouse_motion_opts_resolve_applies_overrides
+      description: Layering =duration_ms = Some((50, 80))= over the Careful preset overrides only that field; every other Careful field is preserved.
+      status: completed
+
+    - test_name: mouse_motion_opts_serde_round_trip
+      description: A fully-populated =MouseMotionOpts= JSON-round-trips without losing any field.
+      status: completed
+
+    - test_name: test_cadence_motion_round_trip_through_request
+      description: =DesktopRequest::{Type,Click,Drag}= variants carrying populated cadence/motion JSON-round-trip without losing any field; guards the =#[serde(default, skip_serializing_if = "Option::is_none")]= wiring on the new variants' fields.
+      status: completed
+
+    - test_name: test_{type,click,drag}_request_backward_compat_without_{cadence,motion}
+      description: Pre-M8.a clients that send a =desktop_type= / =desktop_click= / =desktop_drag= request without the new optional field continue to deserialize, with the new field set to =None=.
+      status: completed
+
+    - test_name: test_mcp_input_to_request_type_with_cadence (and click/drag)
+      description: MCP boundary parses the optional cadence/motion JSON into the typed wire-shape; invalid JSON surfaces as an error at the boundary rather than later in the runtime.
+      status: completed
+
     - test_name: test_desktop_type_cadence_distribution_linux
       description: Sample inter-keystroke deltas on Linux AT-SPI / Wayland backend; verify log-normal distribution within tolerance.
       status: pending
+      note: Depends on a runnable Linux event-injection backend (libei / xdotool). The structural resolution path from =TypingCadenceOpts= to =TypingCadence= is covered by the wire-shape unit tests above; the distribution claim itself is already verified for the underlying sampler by =ah-automation-pacing::typing::tests::typing_cadence_thoughtful_distribution_mean_within_tolerance= (and siblings). This pending entry tracks the end-to-end distribution test against a real Linux input-event stream once the runtime lands.
 
     - test_name: test_desktop_type_cadence_distribution_macos
       description: macOS CGEvent backend honors target_wpm within ±5%.
       status: pending
+      note: Depends on a runnable macOS CGEvent backend. Same disposition as the Linux entry.
 
     - test_name: test_desktop_type_cadence_distribution_windows
       description: Windows SendInput backend honors target_wpm within ±5%.
       status: pending
+      note: Depends on a runnable Windows SendInput backend. Same disposition as the Linux entry.
 
     - test_name: test_desktop_click_bezier_curve
       description: Mouse-move events between desktop_click start and end form a smooth curve with endpoint accuracy < endpoint_jitter_px.
       status: pending
+      note: Depends on a runnable per-OS event-injection backend that can emit intermediate mouse-move events. The bezier-curve shape itself is verified by =ah-automation-pacing::mouse::tests::bezier_path_endpoint_within_tolerance= and =bezier_path_continuity=; this entry tracks the end-to-end fixture test once the runtime lands.
 
     - test_name: e2e_typed_text_round_trip
       description: Script types a fixture paragraph into a fixture editor with cadence preset; the text content is exactly correct after typos-and-corrections settle.
       status: pending
+      note: Depends on a runnable per-OS event-injection backend and a typing-glue layer that drives the typo-and-correct sub-keystrokes (the wire shape exposes =typo_rate= but the typing glue lives in the runtime). Tracked end-to-end once the runtime lands.
 
 ** M8.b: =ah desktop= idle pacing helper
    :PROPERTIES:

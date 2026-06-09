@@ -7,7 +7,34 @@
 //! suitable for inclusion in an MCP `tools/list` response.
 
 use ah_domain_types::desktop_requests::DesktopRequest;
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+
+/// Shared JSON-Schema fragment for the optional `motion` field on
+/// `desktop_click` and `desktop_drag`. See
+/// `ah-domain-types::desktop_cadence::MouseMotionOpts` for the
+/// authoritative Rust type. Centralised here so the click and drag
+/// schemas stay in lock-step. (Computer-Use M8.a, Phase D.)
+static MOUSE_MOTION_SCHEMA: Lazy<serde_json::Value> = Lazy::new(|| {
+    serde_json::json!({
+        "type": "object",
+        "description": "Optional bezier-curve mouse-motion options.",
+        "properties": {
+            "preset": { "type": "string", "enum": ["default", "quick", "careful"] },
+            "curve": { "type": "string", "enum": ["bezier", "linear"] },
+            "duration_ms": {
+                "type": "array",
+                "items": { "type": "integer" },
+                "minItems": 2,
+                "maxItems": 2,
+                "description": "[min_ms, max_ms] total transit time"
+            },
+            "overshoot_rate": { "type": "number", "description": "Probability of overshoot-and-correct (0.0..1.0)" },
+            "overshoot_max_px": { "type": "integer", "description": "Maximum overshoot distance past target (px)" },
+            "endpoint_jitter_px": { "type": "integer", "description": "Gaussian sigma for endpoint jitter (px)" }
+        }
+    })
+});
 
 /// An MCP tool definition with JSON Schema input.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -100,7 +127,42 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string", "description": "Text to type" }
+                    "text": { "type": "string", "description": "Text to type" },
+                    // Computer-Use M8.a (Phase D) — see TypingCadenceOpts
+                    // in ah-domain-types/src/desktop_cadence.rs for the
+                    // full schema. We document the wire shape inline so
+                    // an MCP client can construct a valid request from
+                    // the tool description alone, without re-deriving
+                    // it from the spec.
+                    "cadence": {
+                        "type": "object",
+                        "description": "Optional human-cadence options for typing rhythm.",
+                        "properties": {
+                            "preset": { "type": "string", "enum": ["thoughtful", "quick", "texting", "careful"] },
+                            "target_wpm": { "type": "number", "description": "Target words per minute" },
+                            "jitter": { "type": "number", "description": "Standard-deviation-as-fraction-of-target (0.0..1.0)" },
+                            "typo_rate": { "type": "number", "description": "Per-keystroke typo probability" },
+                            "punctuation_pause_ms": {
+                                "type": "array",
+                                "items": { "type": "integer" },
+                                "minItems": 2,
+                                "maxItems": 2,
+                                "description": "[min_ms, max_ms] extra pause after punctuation"
+                            },
+                            "inter_word_pause_ms": {
+                                "type": "array",
+                                "items": { "type": "integer" },
+                                "minItems": 2,
+                                "maxItems": 2,
+                                "description": "[min_ms, max_ms] extra pause between words"
+                            },
+                            "backend": {
+                                "type": "string",
+                                "enum": ["strict", "best_effort"],
+                                "description": "Backend-strictness hint (default: best_effort)"
+                            }
+                        }
+                    }
                 },
                 "required": ["text"]
             }),
@@ -125,7 +187,9 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
                     "x": { "type": "number", "description": "X coordinate" },
                     "y": { "type": "number", "description": "Y coordinate" },
                     "button": { "type": "string", "description": "Mouse button (left, right, middle, double)" },
-                    "modifiers": { "type": "string", "description": "Modifier keys (e.g., ctrl+shift)" }
+                    "modifiers": { "type": "string", "description": "Modifier keys (e.g., ctrl+shift)" },
+                    // Computer-Use M8.a (Phase D) — see MouseMotionOpts.
+                    "motion": MOUSE_MOTION_SCHEMA.clone()
                 },
                 "required": ["x", "y"]
             }),
@@ -163,7 +227,9 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
                         "minItems": 2,
                         "maxItems": 2,
                         "description": "End coordinates [x, y]"
-                    }
+                    },
+                    // Computer-Use M8.a (Phase D).
+                    "motion": MOUSE_MOTION_SCHEMA.clone()
                 },
                 "required": ["from", "to"]
             }),
@@ -424,8 +490,23 @@ pub fn mcp_input_to_request(
         }
         "desktop_type" => {
             let text = input["text"].as_str().ok_or("missing required field: text")?;
+            // Computer-Use M8.a (Phase D): optional human-cadence opts.
+            // We round-trip through the canonical typed wire-shape so
+            // that an invalid `cadence` value surfaces as an error
+            // here, in the MCP boundary, rather than later in the
+            // runtime — matching the existing pattern for the other
+            // optional fields on this tool.
+            let cadence = if input["cadence"].is_null() {
+                None
+            } else {
+                Some(
+                    serde_json::from_value(input["cadence"].clone())
+                        .map_err(|e| format!("invalid cadence: {e}"))?,
+                )
+            };
             Ok(DesktopRequest::Type {
                 text: text.to_string(),
+                cadence,
             })
         }
         "desktop_key" => {
@@ -437,11 +518,21 @@ pub fn mcp_input_to_request(
         "desktop_click" => {
             let x = input["x"].as_f64().ok_or("missing required field: x")?;
             let y = input["y"].as_f64().ok_or("missing required field: y")?;
+            // Computer-Use M8.a (Phase D): optional bezier-curve motion.
+            let motion = if input["motion"].is_null() {
+                None
+            } else {
+                Some(
+                    serde_json::from_value(input["motion"].clone())
+                        .map_err(|e| format!("invalid motion: {e}"))?,
+                )
+            };
             Ok(DesktopRequest::Click {
                 x,
                 y,
                 button: input["button"].as_str().map(|s| s.to_string()),
                 modifiers: input["modifiers"].as_str().map(|s| s.to_string()),
+                motion,
             })
         }
         "desktop_scroll" => {
@@ -461,6 +552,15 @@ pub fn mcp_input_to_request(
             if from.len() != 2 || to.len() != 2 {
                 return Err("from and to must each have exactly 2 elements".into());
             }
+            // Computer-Use M8.a (Phase D): optional bezier-curve motion.
+            let motion = if input["motion"].is_null() {
+                None
+            } else {
+                Some(
+                    serde_json::from_value(input["motion"].clone())
+                        .map_err(|e| format!("invalid motion: {e}"))?,
+                )
+            };
             Ok(DesktopRequest::Drag {
                 from: [
                     from[0].as_f64().ok_or("from[0] must be a number")?,
@@ -470,6 +570,7 @@ pub fn mcp_input_to_request(
                     to[0].as_f64().ok_or("to[0] must be a number")?,
                     to[1].as_f64().ok_or("to[1] must be a number")?,
                 ],
+                motion,
             })
         }
         "desktop_run_script" => {
@@ -675,6 +776,7 @@ mod tests {
                 y: 200.0,
                 button: Some("right".into()),
                 modifiers: None,
+                motion: None,
             }
         );
     }
@@ -722,6 +824,7 @@ mod tests {
             DesktopRequest::Drag {
                 from: [10.0, 20.0],
                 to: [300.0, 400.0],
+                motion: None,
             }
         );
     }
@@ -781,5 +884,114 @@ mod tests {
                 tool_name
             );
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Computer-Use M8.a (Phase D) — MCP-side parsing of cadence/motion.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn test_mcp_input_to_request_type_with_cadence() {
+        use ah_domain_types::desktop_cadence::{TypingBackend, TypingPreset};
+
+        let input = serde_json::json!({
+            "text": "hi",
+            "cadence": {
+                "preset": "texting",
+                "target_wpm": 50.0,
+                "backend": "best_effort",
+            },
+        });
+        let req = mcp_input_to_request("desktop_type", &input).unwrap();
+        match req {
+            DesktopRequest::Type {
+                text,
+                cadence: Some(c),
+            } => {
+                assert_eq!(text, "hi");
+                assert_eq!(c.preset, Some(TypingPreset::Texting));
+                assert_eq!(c.target_wpm, Some(50.0));
+                assert_eq!(c.backend, Some(TypingBackend::BestEffort));
+            }
+            other => panic!("expected Type with cadence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_type_without_cadence_stays_none() {
+        // Backward compatibility: a `desktop_type` call without the
+        // `cadence` field must continue to work and produce
+        // `cadence: None` so the runtime takes the fast-path.
+        let input = serde_json::json!({"text": "hi"});
+        let req = mcp_input_to_request("desktop_type", &input).unwrap();
+        match req {
+            DesktopRequest::Type { cadence, .. } => assert!(cadence.is_none()),
+            other => panic!("expected Type, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_type_invalid_cadence_errors() {
+        // Garbage in the cadence field must produce an error, not a
+        // silent fallback — the spec is explicit that the cadence
+        // schema is structured.
+        let input = serde_json::json!({"text": "hi", "cadence": "garbage"});
+        let res = mcp_input_to_request("desktop_type", &input);
+        assert!(res.is_err(), "expected error, got {res:?}");
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_click_with_motion() {
+        use ah_domain_types::desktop_cadence::MousePreset;
+
+        let input = serde_json::json!({
+            "x": 100.0,
+            "y": 200.0,
+            "motion": {
+                "preset": "careful",
+                "overshoot_rate": 0.15,
+            },
+        });
+        let req = mcp_input_to_request("desktop_click", &input).unwrap();
+        match req {
+            DesktopRequest::Click {
+                motion: Some(m), ..
+            } => {
+                assert_eq!(m.preset, Some(MousePreset::Careful));
+                assert_eq!(m.overshoot_rate, Some(0.15));
+            }
+            other => panic!("expected Click with motion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_drag_with_motion() {
+        use ah_domain_types::desktop_cadence::MouseCurve;
+
+        let input = serde_json::json!({
+            "from": [0, 0],
+            "to": [200, 100],
+            "motion": {
+                "curve": "linear",
+                "duration_ms": [100, 200],
+            },
+        });
+        let req = mcp_input_to_request("desktop_drag", &input).unwrap();
+        match req {
+            DesktopRequest::Drag {
+                motion: Some(m), ..
+            } => {
+                assert_eq!(m.curve, Some(MouseCurve::Linear));
+                assert_eq!(m.duration_ms, Some((100, 200)));
+            }
+            other => panic!("expected Drag with motion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_click_invalid_motion_errors() {
+        let input = serde_json::json!({"x": 0, "y": 0, "motion": "garbage"});
+        let res = mcp_input_to_request("desktop_click", &input);
+        assert!(res.is_err(), "expected error, got {res:?}");
     }
 }

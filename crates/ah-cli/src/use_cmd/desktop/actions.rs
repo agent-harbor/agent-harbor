@@ -75,6 +75,14 @@ pub struct TypeArgs {
     /// Appium server endpoint
     #[arg(long, default_value = "http://127.0.0.1:4723")]
     pub endpoint: String,
+
+    /// Optional human-cadence options as a JSON object (Computer-Use
+    /// M8.a, Phase D). Example: `--cadence '{"preset":"texting"}'`. See
+    /// `ah-domain-types::desktop_cadence::TypingCadenceOpts` for the
+    /// full schema. When omitted, the runtime uses the platform's
+    /// untimed `sendKeys` fast-path.
+    #[arg(long)]
+    pub cadence: Option<String>,
 }
 
 /// Press a key combination (e.g., "ctrl+s", "alt+F4", "Return")

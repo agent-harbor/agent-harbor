@@ -14,6 +14,7 @@ pub mod agent;
 pub mod browser_profile;
 pub mod cli;
 pub mod desktop_artifacts;
+pub mod desktop_cadence;
 pub mod desktop_protocol;
 pub mod desktop_requests;
 pub mod desktop_session;

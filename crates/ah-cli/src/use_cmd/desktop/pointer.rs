@@ -41,6 +41,15 @@ pub struct ClickArgs {
     /// Appium server endpoint
     #[arg(long, default_value = "http://127.0.0.1:4723")]
     pub endpoint: String,
+
+    /// Optional bezier-curve mouse-motion options as a JSON object
+    /// (Computer-Use M8.a, Phase D). Example:
+    /// `--motion '{"preset":"careful"}'`. See
+    /// `ah-domain-types::desktop_cadence::MouseMotionOpts` for the
+    /// full schema. When omitted, the runtime jumps the cursor
+    /// directly to `(x, y)`.
+    #[arg(long)]
+    pub motion: Option<String>,
 }
 
 /// Scroll at screen coordinates
@@ -97,6 +106,15 @@ pub struct DragArgs {
     /// Appium server endpoint
     #[arg(long, default_value = "http://127.0.0.1:4723")]
     pub endpoint: String,
+
+    /// Optional bezier-curve mouse-motion options as a JSON object
+    /// (Computer-Use M8.a, Phase D). Example:
+    /// `--motion '{"preset":"default"}'`. See
+    /// `ah-domain-types::desktop_cadence::MouseMotionOpts` for the
+    /// full schema. When omitted, the runtime uses a straight-line
+    /// drag.
+    #[arg(long)]
+    pub motion: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

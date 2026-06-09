@@ -9,6 +9,7 @@
 //! two entry points always accept the same parameters and produce the
 //! same results.
 
+use crate::desktop_cadence::{MouseMotionOpts, TypingCadenceOpts};
 use serde::{Deserialize, Serialize};
 
 /// A desktop automation request.
@@ -73,6 +74,13 @@ pub enum DesktopRequest {
     Type {
         /// Text to type.
         text: String,
+        /// Optional human-cadence options for the typing rhythm. When
+        /// `None`, the runtime defaults to the platform's untimed
+        /// `sendKeys` fast-path. See [`TypingCadenceOpts`] for the
+        /// preset/override layering rules and the backend-strictness
+        /// hint. (Computer-Use M8.a, Phase D.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cadence: Option<TypingCadenceOpts>,
     },
 
     /// Press a key combination (`desktop_key`).
@@ -89,6 +97,11 @@ pub enum DesktopRequest {
         button: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         modifiers: Option<String>,
+        /// Optional human-cadence options for the cursor's path to the
+        /// click point. When `None`, the runtime jumps the cursor
+        /// directly to `(x, y)`. (Computer-Use M8.a, Phase D.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        motion: Option<MouseMotionOpts>,
     },
 
     /// Scroll at screen coordinates (`desktop_scroll`).
@@ -109,6 +122,11 @@ pub enum DesktopRequest {
         from: [f64; 2],
         /// End coordinates `[x, y]`.
         to: [f64; 2],
+        /// Optional human-cadence options for the drag path. When
+        /// `None`, the runtime uses a straight-line drag. (Computer-Use
+        /// M8.a, Phase D.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        motion: Option<MouseMotionOpts>,
     },
 
     /// Execute a desktop automation script (`desktop_run_script`).
@@ -296,7 +314,7 @@ impl DesktopRequest {
                 cmd
             }
             Self::Focus { path } => format!("ah desktop focus {} --json", path),
-            Self::Type { text } => format!("ah desktop type {} --json", text),
+            Self::Type { text, .. } => format!("ah desktop type {} --json", text),
             Self::Key { key } => format!("ah desktop key {} --json", key),
             Self::Click { x, y, .. } => format!("ah desktop click {} {} --json", x, y),
             Self::Scroll {
@@ -307,7 +325,7 @@ impl DesktopRequest {
                     direction, amount
                 )
             }
-            Self::Drag { from, to } => format!(
+            Self::Drag { from, to, .. } => format!(
                 "ah desktop drag --from {},{} --to {},{} --json",
                 from[0], from[1], to[0], to[1]
             ),
@@ -408,6 +426,7 @@ mod tests {
             },
             DesktopRequest::Type {
                 text: "hello world".into(),
+                cadence: None,
             },
             DesktopRequest::Key {
                 key: "ctrl+s".into(),
@@ -417,6 +436,7 @@ mod tests {
                 y: 200.0,
                 button: Some("left".into()),
                 modifiers: None,
+                motion: None,
             },
             DesktopRequest::Scroll {
                 x: Some(50.0),
@@ -427,6 +447,7 @@ mod tests {
             DesktopRequest::Drag {
                 from: [10.0, 20.0],
                 to: [300.0, 400.0],
+                motion: None,
             },
             DesktopRequest::RunScript {
                 script: "return await desktop.getTree();".into(),
@@ -514,6 +535,7 @@ mod tests {
             },
             DesktopRequest::Type {
                 text: String::new(),
+                cadence: None,
             },
             DesktopRequest::Key { key: String::new() },
             DesktopRequest::Click {
@@ -521,6 +543,7 @@ mod tests {
                 y: 0.0,
                 button: None,
                 modifiers: None,
+                motion: None,
             },
             DesktopRequest::Scroll {
                 x: None,
@@ -531,6 +554,7 @@ mod tests {
             DesktopRequest::Drag {
                 from: [0.0, 0.0],
                 to: [0.0, 0.0],
+                motion: None,
             },
             DesktopRequest::RunScript {
                 script: String::new(),
@@ -624,10 +648,12 @@ mod tests {
                 y,
                 button,
                 modifiers,
+                motion,
             } => {
                 assert!((x - 150.5).abs() < f64::EPSILON);
                 assert!((y - 200.0).abs() < f64::EPSILON);
                 assert!(button.is_none());
+                assert!(motion.is_none());
                 assert!(modifiers.is_none());
             }
             _ => panic!("expected Click variant"),
@@ -699,6 +725,7 @@ mod tests {
             },
             DesktopRequest::Type {
                 text: String::new(),
+                cadence: None,
             },
             DesktopRequest::Key { key: String::new() },
             DesktopRequest::Click {
@@ -706,6 +733,7 @@ mod tests {
                 y: 0.0,
                 button: None,
                 modifiers: None,
+                motion: None,
             },
             DesktopRequest::Scroll {
                 x: None,
@@ -716,6 +744,7 @@ mod tests {
             DesktopRequest::Drag {
                 from: [0.0, 0.0],
                 to: [0.0, 0.0],
+                motion: None,
             },
             DesktopRequest::RunScript {
                 script: String::new(),
@@ -764,5 +793,211 @@ mod tests {
         for tool in &expected_tools {
             assert!(actual_names.contains(tool), "missing spec tool: {}", tool);
         }
+    }
+
+    // ---------------------------------------------------------------
+    // Computer-Use M8.a (Phase D) — cadence/motion wire fields.
+    //
+    // The deserialization tests below verify that:
+    //
+    // 1. Existing clients that don't send `cadence`/`motion` continue
+    //    to work (backward compatibility — `#[serde(default)]` on the
+    //    new fields).
+    // 2. The wire shape accepts JSON that mirrors the spec — a bare
+    //    `preset` string, a full overrides object, and the
+    //    backend-strictness hint.
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn test_type_request_backward_compat_without_cadence() {
+        // Pre-M8.a clients send just `{ "command": "type", "text": ... }`;
+        // the new `cadence` field is `#[serde(default)]` so this must
+        // still deserialize.
+        let json = r#"{"command":"type","text":"hello"}"#;
+        let req: DesktopRequest = serde_json::from_str(json).unwrap();
+        match req {
+            DesktopRequest::Type { text, cadence } => {
+                assert_eq!(text, "hello");
+                assert!(cadence.is_none(), "missing field must deserialize to None");
+            }
+            _ => panic!("expected Type variant"),
+        }
+    }
+
+    #[test]
+    fn test_type_request_with_cadence_preset() {
+        // The simplest cadence is a single preset selector.
+        let json = r#"{"command":"type","text":"hi","cadence":{"preset":"texting"}}"#;
+        let req: DesktopRequest = serde_json::from_str(json).unwrap();
+        match req {
+            DesktopRequest::Type {
+                text,
+                cadence: Some(c),
+            } => {
+                assert_eq!(text, "hi");
+                assert_eq!(
+                    c.preset,
+                    Some(crate::desktop_cadence::TypingPreset::Texting)
+                );
+                assert!(c.target_wpm.is_none());
+            }
+            _ => panic!("expected Type variant with cadence"),
+        }
+    }
+
+    #[test]
+    fn test_type_request_with_cadence_overrides_and_backend() {
+        // The full wire shape: preset, overrides, and the backend hint.
+        let json = r#"{"command":"type","text":"hi","cadence":{"preset":"quick","target_wpm":120.0,"backend":"best_effort"}}"#;
+        let req: DesktopRequest = serde_json::from_str(json).unwrap();
+        match req {
+            DesktopRequest::Type {
+                cadence: Some(c), ..
+            } => {
+                assert_eq!(c.preset, Some(crate::desktop_cadence::TypingPreset::Quick));
+                assert_eq!(c.target_wpm, Some(120.0));
+                assert_eq!(
+                    c.backend,
+                    Some(crate::desktop_cadence::TypingBackend::BestEffort)
+                );
+            }
+            _ => panic!("expected Type variant with cadence"),
+        }
+    }
+
+    #[test]
+    fn test_click_request_backward_compat_without_motion() {
+        // Backward compat: pre-M8.a click without `motion`.
+        let json = r#"{"command":"click","x":10.0,"y":20.0}"#;
+        let req: DesktopRequest = serde_json::from_str(json).unwrap();
+        match req {
+            DesktopRequest::Click { motion, .. } => {
+                assert!(motion.is_none());
+            }
+            _ => panic!("expected Click variant"),
+        }
+    }
+
+    #[test]
+    fn test_click_request_with_motion() {
+        let json = r#"{"command":"click","x":10.0,"y":20.0,"motion":{"preset":"careful","duration_ms":[500,1200]}}"#;
+        let req: DesktopRequest = serde_json::from_str(json).unwrap();
+        match req {
+            DesktopRequest::Click {
+                motion: Some(m), ..
+            } => {
+                assert_eq!(m.preset, Some(crate::desktop_cadence::MousePreset::Careful));
+                assert_eq!(m.duration_ms, Some((500, 1200)));
+            }
+            _ => panic!("expected Click variant with motion"),
+        }
+    }
+
+    #[test]
+    fn test_drag_request_backward_compat_without_motion() {
+        let json = r#"{"command":"drag","from":[0.0,0.0],"to":[100.0,100.0]}"#;
+        let req: DesktopRequest = serde_json::from_str(json).unwrap();
+        match req {
+            DesktopRequest::Drag { motion, .. } => {
+                assert!(motion.is_none());
+            }
+            _ => panic!("expected Drag variant"),
+        }
+    }
+
+    #[test]
+    fn test_drag_request_with_motion() {
+        let json =
+            r#"{"command":"drag","from":[0.0,0.0],"to":[100.0,100.0],"motion":{"curve":"linear"}}"#;
+        let req: DesktopRequest = serde_json::from_str(json).unwrap();
+        match req {
+            DesktopRequest::Drag {
+                motion: Some(m), ..
+            } => {
+                assert_eq!(m.curve, Some(crate::desktop_cadence::MouseCurve::Linear));
+            }
+            _ => panic!("expected Drag variant with motion"),
+        }
+    }
+
+    #[test]
+    fn test_cadence_motion_round_trip_through_request() {
+        // End-to-end: a populated cadence+motion request must round-trip
+        // through JSON without losing any field. This guards against
+        // accidental `skip_serializing_if` drift on either the request
+        // type or the cadence/motion structs.
+        use crate::desktop_cadence::{
+            MouseCurve, MouseMotionOpts, MousePreset, TypingBackend, TypingCadenceOpts,
+            TypingPreset,
+        };
+
+        let requests = vec![
+            DesktopRequest::Type {
+                text: "hi".into(),
+                cadence: Some(TypingCadenceOpts {
+                    preset: Some(TypingPreset::Careful),
+                    target_wpm: Some(40.0),
+                    jitter: Some(0.1),
+                    typo_rate: Some(0.0),
+                    punctuation_pause_ms: Some((100, 200)),
+                    inter_word_pause_ms: Some((50, 150)),
+                    backend: Some(TypingBackend::Strict),
+                }),
+            },
+            DesktopRequest::Click {
+                x: 1.0,
+                y: 2.0,
+                button: None,
+                modifiers: None,
+                motion: Some(MouseMotionOpts {
+                    preset: Some(MousePreset::Quick),
+                    curve: Some(MouseCurve::Bezier),
+                    duration_ms: Some((150, 350)),
+                    overshoot_rate: Some(0.02),
+                    overshoot_max_px: Some(10),
+                    endpoint_jitter_px: Some(1),
+                }),
+            },
+            DesktopRequest::Drag {
+                from: [0.0, 0.0],
+                to: [1.0, 1.0],
+                motion: Some(MouseMotionOpts {
+                    preset: Some(MousePreset::Default),
+                    ..Default::default()
+                }),
+            },
+        ];
+        for req in &requests {
+            let json = serde_json::to_string(req).unwrap();
+            let parsed: DesktopRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(req, &parsed, "round-trip failed for {}", json);
+        }
+    }
+
+    #[test]
+    fn test_type_request_serializes_without_cadence_when_none() {
+        // The new field is `#[serde(default, skip_serializing_if = ...)]`
+        // — when `None` it must not appear in the JSON, preserving the
+        // exact pre-M8.a wire shape.
+        let req = DesktopRequest::Type {
+            text: "hi".into(),
+            cadence: None,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(!json.contains("cadence"), "json: {}", json);
+        assert!(json.contains("\"type\""), "json: {}", json);
+    }
+
+    #[test]
+    fn test_click_request_serializes_without_motion_when_none() {
+        let req = DesktopRequest::Click {
+            x: 0.0,
+            y: 0.0,
+            button: None,
+            modifiers: None,
+            motion: None,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(!json.contains("motion"), "json: {}", json);
     }
 }

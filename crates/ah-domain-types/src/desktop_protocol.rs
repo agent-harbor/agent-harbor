@@ -6,6 +6,20 @@
 //!
 //! These types define the wire format shared between CLI output,
 //! MCP tool results, and internal automation services.
+//!
+//! ## Human-cadence options (Computer-Use M8.a, Phase D)
+//!
+//! The Tier 2 input tools — `desktop_type`, `desktop_click`, and
+//! `desktop_drag` — accept optional human-cadence parameters that
+//! produce realistic timing and motion. See the
+//! [`crate::desktop_cadence`] module for the wire-shaped option
+//! structs ([`crate::desktop_cadence::TypingCadenceOpts`] and
+//! [`crate::desktop_cadence::MouseMotionOpts`]) and the
+//! preset → sampler resolution they layer over. The fields land on
+//! the relevant variants of [`crate::desktop_requests::DesktopRequest`]
+//! (`Type::cadence`, `Click::motion`, `Drag::motion`) with
+//! `#[serde(default, skip_serializing_if = "Option::is_none")]` so
+//! pre-M8.a clients continue to round-trip unchanged.
 
 use serde::{Deserialize, Serialize};
 
