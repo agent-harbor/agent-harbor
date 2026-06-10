@@ -119,16 +119,24 @@ mod crypto_tests {
     /// Tests that cached keys expire after TTL and are cleared properly.
     #[test]
     fn test_key_cache_timeout_and_refresh() {
-        let mut cache = KeyCache::with_ttl(Duration::from_millis(50));
         let key = Zeroizing::new(vec![9u8; 32]);
-        cache.store_key("acct".into(), key.clone());
 
-        // First fetch succeeds
-        assert!(cache.get_key("acct").is_some());
+        // A freshly stored key is retrievable. Use a generous TTL so the fetch
+        // can't race expiry: with a tiny TTL the test thread can be descheduled
+        // past it before the get under heavy load, which is a scheduling
+        // artifact, not cache behavior.
+        let mut fresh = KeyCache::with_ttl(Duration::from_secs(30));
+        fresh.store_key("acct".into(), key.clone());
+        assert!(fresh.get_key("acct").is_some());
 
-        // After TTL expires, key should be evicted
-        std::thread::sleep(Duration::from_millis(60));
-        cache.clear_expired_keys();
-        assert!(cache.get_key("acct").is_none());
+        // A key past its TTL is evicted. Wait well beyond the (short) TTL so the
+        // eviction is observed even when the host is heavily loaded — sleeping
+        // longer than the TTL can only ever leave the key more expired, never
+        // less.
+        let mut expiring = KeyCache::with_ttl(Duration::from_millis(50));
+        expiring.store_key("acct".into(), key.clone());
+        std::thread::sleep(Duration::from_millis(300));
+        expiring.clear_expired_keys();
+        assert!(expiring.get_key("acct").is_none());
     }
 }

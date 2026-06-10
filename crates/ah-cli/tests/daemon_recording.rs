@@ -255,10 +255,20 @@ async fn per_event_count_matches_scenario() {
     stream.shutdown().await.ok();
     drop(stream);
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
+    // Poll until the daemon has flushed all 5 events to the recording, rather
+    // than assuming a fixed 150ms is enough — the daemon's recording writer runs
+    // asynchronously and lags under heavy load, so a fixed sleep can read the
+    // file mid-flush (e.g. 2 of 5 events). The deadline still fails loudly if the
+    // events never all arrive.
     let path = events_ahr_path(&env.recordings_dir, session_id);
-    let out = reconstruct_session_events(&path).expect("read");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let out = loop {
+        let out = reconstruct_session_events(&path).unwrap_or_default();
+        if out.len() >= 5 || Instant::now() >= deadline {
+            break out;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(out.len(), 5, "expected 5 events, got {}", out.len());
 
     handle.abort();
