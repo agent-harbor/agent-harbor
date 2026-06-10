@@ -58,12 +58,18 @@ pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig, SslMode,
 };
 
-/// Delegated Agent persistence (Phase F.1 + F.4).
+/// Delegated Agent persistence (Phase F.1 + F.4 + F.12).
 pub use delegated_agents::{
     AUDIT_LOG_DEFAULT_LIMIT, AUDIT_LOG_MAX_LIMIT, AuditLogFilter, AuditLogPage,
     DelegatedAgentPatch, DelegatedAgentsStore, ListAgentsFilter, NewAuditLogEntry,
     NewDelegatedAgent, NewDelegatedAgentSession, NewWorkspaceTemplate, WorkspaceTemplatePatch,
 };
+
+/// Delegated Agent audit-log row (re-exported from the domain-types
+/// crate where the canonical definition lives; surfaced here so
+/// downstream crates can name it without depending on
+/// `ah-domain-types::delegated_agent::AuditLogEntry` directly).
+pub use ah_domain_types::delegated_agent::AuditLogEntry;
 
 /// Delegated Agent pending-draft persistence (Phase F.9).
 pub use pending_drafts::{

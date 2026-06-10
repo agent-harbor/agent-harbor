@@ -1294,6 +1294,247 @@ impl<'a> DelegatedAgentsStore<'a> {
             next_page_cursor,
         })
     }
+
+    // -----------------------------------------------------------------
+    // delegated_agent_audit_log (Phase F.12 self-reflection read paths)
+    // -----------------------------------------------------------------
+
+    /// Read-only audit-log view scoped per the agent's
+    /// `self_reflection_scope` config.  Returns most-recent-first.
+    ///
+    /// Visibility rules (one switch on [`SelfReflectionScope`]):
+    /// - [`SelfReflectionScope::OwnActivity`] → no scope filter beyond
+    ///   `(tenant_id, delegated_agent_id)`; the agent sees every audit
+    ///   entry it has ever produced inside its tenant.
+    /// - [`SelfReflectionScope::OwnThreadsOnly`] → restricted to the
+    ///   current session's entries (`session_id = current_session_id`).
+    ///   When the caller is OUTSIDE a live session
+    ///   (`current_session_id = None`), returns an empty `Vec` because
+    ///   the agent has no thread context to anchor visibility to.  This
+    ///   is the strict per-session view called for by verification
+    ///   point 32: an agent with `OwnThreadsOnly` cannot see entries
+    ///   from any thread other than its current one.
+    /// - [`SelfReflectionScope::OwnTenantHistory`] → tenant-wide
+    ///   visibility for marketing agents that opt in.  All audit rows
+    ///   belonging to any delegated agent in the same tenant.
+    ///
+    /// Tenant isolation is enforced at the SQL layer: every WHERE
+    /// includes `da.tenant_id = ?`.
+    ///
+    /// Ordering: most-recent first (`ts DESC, id DESC`).
+    pub async fn read_audit_log_for_self_reflection(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        scope: SelfReflectionScope,
+        current_session_id: Option<&str>,
+        current_scope_key: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<AuditLogEntry>> {
+        validate_tenant_id(tenant_id)?;
+        let limit = clamp_audit_limit(limit);
+        // `current_scope_key` is only meaningful when the caller asks
+        // for thread-scoped visibility; we still accept it here so the
+        // surface mirrors the spec, but it does not affect the SQL.
+        let _ = current_scope_key;
+
+        match scope {
+            SelfReflectionScope::OwnActivity => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
+                           al.kind, al.payload, al.redactions_applied
+                    FROM delegated_agent_audit_log al
+                    JOIN delegated_agents da ON da.id = al.delegated_agent_id
+                    WHERE da.tenant_id = ?
+                      AND al.delegated_agent_id = ?
+                    ORDER BY al.ts DESC, al.id DESC
+                    LIMIT ?
+                    "#,
+                )
+                .bind(tenant_id)
+                .bind(agent_id)
+                .bind(limit as i64)
+                .fetch_all(self.pool)
+                .await?;
+                rows.iter().map(map_audit_log_row).collect()
+            }
+            SelfReflectionScope::OwnThreadsOnly => {
+                // The agent sees rows whose `session_id` belongs to one
+                // of its own sessions (i.e. one of its scope_keys), AND
+                // — when the caller is inside a live session — the
+                // session must be the current one.  When
+                // `current_session_id` is `None`, return empty: the
+                // agent has no session context.
+                let Some(session_id) = current_session_id else {
+                    return Ok(Vec::new());
+                };
+                let rows = sqlx::query(
+                    r#"
+                    SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
+                           al.kind, al.payload, al.redactions_applied
+                    FROM delegated_agent_audit_log al
+                    JOIN delegated_agents da ON da.id = al.delegated_agent_id
+                    WHERE da.tenant_id = ?
+                      AND al.delegated_agent_id = ?
+                      AND al.session_id = ?
+                    ORDER BY al.ts DESC, al.id DESC
+                    LIMIT ?
+                    "#,
+                )
+                .bind(tenant_id)
+                .bind(agent_id)
+                .bind(session_id)
+                .bind(limit as i64)
+                .fetch_all(self.pool)
+                .await?;
+                rows.iter().map(map_audit_log_row).collect()
+            }
+            SelfReflectionScope::OwnTenantHistory => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
+                           al.kind, al.payload, al.redactions_applied
+                    FROM delegated_agent_audit_log al
+                    JOIN delegated_agents da ON da.id = al.delegated_agent_id
+                    WHERE da.tenant_id = ?
+                    ORDER BY al.ts DESC, al.id DESC
+                    LIMIT ?
+                    "#,
+                )
+                .bind(tenant_id)
+                .bind(limit as i64)
+                .fetch_all(self.pool)
+                .await?;
+                rows.iter().map(map_audit_log_row).collect()
+            }
+        }
+    }
+
+    /// Read-only audit-log view scoped to a specific thread
+    /// (`scope_key`), subject to the agent's
+    /// [`SelfReflectionScope`] visibility.
+    ///
+    /// Returns most-recent-first.
+    ///
+    /// Visibility rules:
+    /// - [`SelfReflectionScope::OwnActivity`] → no additional gating;
+    ///   the agent may read any thread it has audited inside its tenant.
+    /// - [`SelfReflectionScope::OwnThreadsOnly`] → `target_scope_key`
+    ///   must exist in [`delegated_agent_sessions`] for `agent_id`;
+    ///   otherwise the result is empty.
+    /// - [`SelfReflectionScope::OwnTenantHistory`] → no additional
+    ///   gating; the agent may read any thread under any other agent
+    ///   in its tenant.
+    ///
+    /// When the caller supplies `current_scope_key` AND the agent is in
+    /// [`SelfReflectionScope::OwnThreadsOnly`], an additional guardrail
+    /// requires `target_scope_key == current_scope_key`; if they
+    /// disagree the result is empty.  This is the strict "session-only"
+    /// semantics the spec calls for: an agent in a live session must not
+    /// page through *other* threads, even ones it owns.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_audit_log_for_thread(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        scope: SelfReflectionScope,
+        current_session_id: Option<&str>,
+        current_scope_key: Option<&str>,
+        target_scope_key: &str,
+        limit: u32,
+    ) -> Result<Vec<AuditLogEntry>> {
+        validate_tenant_id(tenant_id)?;
+        let _ = current_session_id;
+        let limit = clamp_audit_limit(limit);
+
+        // Gate by visibility *before* SQL.
+        match scope {
+            SelfReflectionScope::OwnActivity | SelfReflectionScope::OwnTenantHistory => {
+                // No additional scope_key gating beyond the
+                // target_scope_key filter applied in SQL below.
+            }
+            SelfReflectionScope::OwnThreadsOnly => {
+                // Strict per-session enforcement when the caller is in a
+                // live session: only the *current* thread is visible.
+                if let Some(current) = current_scope_key {
+                    if current != target_scope_key {
+                        return Ok(Vec::new());
+                    }
+                }
+                // Otherwise (no current session context, OR caller asked
+                // for one of the agent's own past threads), require the
+                // thread to belong to one of the agent's sessions.
+                let exists: Option<i64> = sqlx::query_scalar(
+                    r#"
+                    SELECT 1
+                    FROM delegated_agent_sessions
+                    WHERE delegated_agent_id = ?
+                      AND scope_key = ?
+                    LIMIT 1
+                    "#,
+                )
+                .bind(agent_id)
+                .bind(target_scope_key)
+                .fetch_optional(self.pool)
+                .await?;
+                if exists.is_none() {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+
+        // Restrict by `target_scope_key` via the sessions join — the
+        // audit log carries `session_id`, not `scope_key`, so we resolve
+        // sessions whose `scope_key` matches.  Two visibility flavours:
+        //  - `OwnActivity` / `OwnThreadsOnly` restrict to the named agent.
+        //  - `OwnTenantHistory` opens up to any agent in the tenant.
+        let rows = match scope {
+            SelfReflectionScope::OwnTenantHistory => {
+                sqlx::query(
+                    r#"
+                    SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
+                           al.kind, al.payload, al.redactions_applied
+                    FROM delegated_agent_audit_log al
+                    JOIN delegated_agents da ON da.id = al.delegated_agent_id
+                    JOIN delegated_agent_sessions s ON s.id = al.session_id
+                    WHERE da.tenant_id = ?
+                      AND s.scope_key = ?
+                    ORDER BY al.ts DESC, al.id DESC
+                    LIMIT ?
+                    "#,
+                )
+                .bind(tenant_id)
+                .bind(target_scope_key)
+                .bind(limit as i64)
+                .fetch_all(self.pool)
+                .await?
+            }
+            SelfReflectionScope::OwnActivity | SelfReflectionScope::OwnThreadsOnly => {
+                sqlx::query(
+                    r#"
+                    SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
+                           al.kind, al.payload, al.redactions_applied
+                    FROM delegated_agent_audit_log al
+                    JOIN delegated_agents da ON da.id = al.delegated_agent_id
+                    JOIN delegated_agent_sessions s ON s.id = al.session_id
+                    WHERE da.tenant_id = ?
+                      AND al.delegated_agent_id = ?
+                      AND s.scope_key = ?
+                    ORDER BY al.ts DESC, al.id DESC
+                    LIMIT ?
+                    "#,
+                )
+                .bind(tenant_id)
+                .bind(agent_id)
+                .bind(target_scope_key)
+                .bind(limit as i64)
+                .fetch_all(self.pool)
+                .await?
+            }
+        };
+        rows.iter().map(map_audit_log_row).collect()
+    }
 }
 
 // ---------------------------------------------------------------------

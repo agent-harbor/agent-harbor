@@ -997,7 +997,8 @@
 
 ** F.12: Self-reflection tool
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-10
    :depends_on: F.4, F.6
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Self-reflection tool"]]
    :END:
@@ -1007,18 +1008,79 @@
    host-owned append-only log; it has no write API; visibility is
    scoped by =self_reflection_scope=.
 
+*** Deliverables
+    - =crates/ah-local-db/src/delegated_agents.rs= --
+      =DelegatedAgentsStore::read_audit_log_for_self_reflection= and
+      =DelegatedAgentsStore::read_audit_log_for_thread=: the two new
+      read-only audit-log views.  Tenant isolation is enforced via a
+      SQL JOIN against =delegated_agents.tenant_id=.  Ordering is
+      most-recent-first.  Visibility branches on
+      =SelfReflectionScope=:
+      - =OwnActivity= -- agent sees every audit row it owns inside its
+        tenant.
+      - =OwnThreadsOnly= -- restricted to the current session;
+        returns empty when invoked outside a live session
+        (=current_session_id = None=).  =read_audit_log_for_thread=
+        further enforces =target_scope_key == current_scope_key=.
+      - =OwnTenantHistory= -- tenant-wide visibility for marketing
+        agents that opt in.
+    - =crates/ah-local-db/src/lib.rs= -- re-exports =AuditLogEntry= so
+      downstream crates can name the row type without depending on
+      =ah-domain-types::delegated_agent::AuditLogEntry= directly.
+    - =crates/ah-delegated-agent-session/src/self_reflection.rs= -- new
+      module exposing:
+      - =SelfReflectionTool<R>= -- bound to one
+        =(tenant_id, agent_id, scope)=; plus optional
+        =current_session_id= + =current_scope_key= when invoked inside
+        a live session.  Two public methods:
+        =recent_activity(limit)= and =thread_history(scope_key, limit)=.
+        No =record_*= / =insert_*= / =delete_*= / =mutate_*= surface.
+      - =AuditReader= -- the read-only trait =SelfReflectionTool=
+        depends on.
+      - =StoreBackedAuditReader= -- production impl over
+        =DelegatedAgentsStore=, mirroring the F.6 =StoreBackedAuditWriter=
+        pattern.
+      - =SelfReflectionError= -- single-variant storage-error type.
+    - =crates/ah-delegated-agent-session/src/lib.rs= -- registers the
+      new module + re-exports the public surface (=SelfReflectionTool=,
+      =SelfReflectionError=, =AuditReader=, =StoreBackedAuditReader=).
+    - =crates/ah-delegated-agent-session/tests/self_reflection_integration.rs=
+      -- 8 integration tests against an on-disk SQLite database
+      covering spec verification points 31-33 plus tenant isolation,
+      limit clamping, and session-context edge cases.
+
 *** Verification
     - test_name: self_reflection_scope_filters_audit_log
-      description: delegated_agent_recent_activity returns audit-log entries filtered by self_reflection_scope.  (Spec verification point 31.)
-      status: planned
+      description: delegated_agent_recent_activity returns audit-log entries filtered by self_reflection_scope.  Two agents in the same tenant, each producing audit rows; agent A's =recent_activity= returns only its own entries, never agent B's.  (Spec verification point 31.)  Proven by =self_reflection_scope_filters_audit_log= (integration: =self_reflection_integration=).
+      status: passing
 
     - test_name: own_threads_only_hides_other_threads
-      description: OwnThreadsOnly scope hides entries from threads outside the current session.scope_key.  (Spec verification point 32.)
-      status: planned
+      description: OwnThreadsOnly scope hides entries from threads outside the current session.scope_key.  Single agent + two sessions with distinct scope_keys; =thread_history(other_scope_key)= returns empty even though the row exists.  The current thread is still visible.  (Spec verification point 32.)  Proven by =own_threads_only_hides_other_threads= (integration: =self_reflection_integration=).
+      status: passing
 
     - test_name: self_reflection_read_only
-      description: The agent has no API to mutate the audit log; the tool surface is read-only.  (Spec verification point 33.)
-      status: planned
+      description: The agent has no API to mutate the audit log; the tool surface is read-only.  Asserted two ways -- (a) =AuditReader= trait + =SelfReflectionTool= struct expose only =recent_activity= and =thread_history= (no =record_*= / =insert_*= / =delete_*= / =mutate_*= method), proven mechanically by the unit test =self_reflection::tests::self_reflection_read_only= in the source module; (b) at runtime, after exercising both public methods, the audit log carries exactly the rows we manually inserted -- no side effects -- proven by the integration test =self_reflection_read_only=.  (Spec verification point 33.)
+      status: passing
+
+    - test_name: session_only_scope_returns_empty_outside_session
+      description: With =SelfReflectionScope::OwnThreadsOnly= and =current_session_id = None=, =recent_activity= returns an empty Vec -- the agent has no thread context to anchor visibility to.  Proven by =session_only_scope_returns_empty_outside_session= (integration: =self_reflection_integration=).
+      status: passing
+
+    - test_name: session_only_scope_returns_session_rows
+      description: With =SelfReflectionScope::OwnThreadsOnly= and a non-None =current_session_id=, =recent_activity= returns only the current session's rows -- entries from sibling sessions of the same agent stay hidden.  Proven by =session_only_scope_returns_session_rows= (integration: =self_reflection_integration=).
+      status: passing
+
+    - test_name: recent_activity_respects_limit
+      description: =recent_activity(limit=2)= returns at most 2 entries even when 5 are available.  Proven by =recent_activity_respects_limit= (integration: =self_reflection_integration=).
+      status: passing
+
+    - test_name: thread_history_returns_entries_for_target_scope
+      description: =thread_history(scope_key)= returns audit entries for that thread under =OwnActivity=; cross-thread visibility is allowed when the agent opts in.  Proven by =thread_history_returns_entries_for_target_scope= (integration: =self_reflection_integration=).
+      status: passing
+
+    - test_name: tenant_isolation_prevents_cross_tenant_read
+      description: Tenant isolation is enforced at the SQL layer -- agent A in tenant T1 cannot see entries owned by an agent in tenant T2, and a cross-tenant query (asking for a tenant-T2 agent_id from a tenant-T1 tool) returns empty.  Proven by =tenant_isolation_prevents_cross_tenant_read= (integration: =self_reflection_integration=).
+      status: passing
 
 ** F.13: Rate quotas + cost budget
    :PROPERTIES:

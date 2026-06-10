@@ -53,6 +53,7 @@ pub mod output_filter;
 pub mod reaper;
 pub mod sandbox;
 pub mod scope_key;
+pub mod self_reflection;
 pub mod state_machine;
 pub mod system_prompt;
 pub mod tool_gateway;
@@ -92,6 +93,9 @@ pub use sandbox::{
     TeardownCall,
 };
 pub use scope_key::{ScopeKeyInputs, compute_scope_key};
+pub use self_reflection::{
+    AuditReader, SelfReflectionError, SelfReflectionTool, StoreBackedAuditReader,
+};
 pub use state_machine::SessionStateMachine;
 pub use system_prompt::{
     AssembleError, AssembledSystemPrompt, MISSING_AGENTS_MD_PLACEHOLDER, SYSTEM_PROMPT_TEMPLATE,
