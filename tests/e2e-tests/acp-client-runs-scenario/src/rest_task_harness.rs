@@ -325,6 +325,38 @@ impl IsolatedAgentHarborEnv {
     }
 }
 
+impl Drop for IsolatedAgentHarborEnv {
+    fn drop(&mut self) {
+        // `ah`'s auto-daemonization path will spawn a background `ah daemon
+        // serve --daemon-child` under the harness's tempdir-scoped AH_HOME
+        // (writing its PID to `<AH_HOME>/daemon.pid`).  The tempdir cleanup
+        // would otherwise leak that daemon — observed as 100+ orphaned
+        // daemons consuming ~200 MB each (and pushing the host into swap)
+        // after a `just test-rust` run.  Reap any daemon whose PID we find
+        // in the AH_HOME PID file.
+        let pid_file = self.ah_home.join("daemon.pid");
+        let Ok(raw) = std::fs::read_to_string(&pid_file) else {
+            return;
+        };
+        let Some(pid_str) = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+            .map(|p| p.to_string())
+        else {
+            return;
+        };
+        let _ = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(&pid_str)
+            .status();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let _ = std::process::Command::new("kill")
+            .arg("-KILL")
+            .arg(&pid_str)
+            .status();
+    }
+}
+
 impl std::fmt::Debug for RestTaskHarness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RestTaskHarness")
