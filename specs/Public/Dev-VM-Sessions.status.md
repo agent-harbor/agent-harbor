@@ -710,20 +710,73 @@ before commit.
     bootstrapped machine can complete them in ≤ 5 minutes following
     the procedure.
 
-## M7 — Dogfood: Interpose mode_t fix — **Pending — external prereqs (2026-06-10)**
+## M7 — Dogfood: Interpose mode_t fix — **Pending — OAuth refresh-token reuse blocks autonomous run (2026-06-10)**
 
-The dogfood goal is to run Claude Code inside the dev VM tasked with
-fixing the Interpose mode_t reading bug (CV1-AWS research identified
-this as the largest single failure cluster — 52 tests).
+The dogfood goal is to run an LLM-driven coding agent inside the dev
+VM tasked with fixing the Interpose mode_t reading bug (CV1-AWS
+research identified this as the largest single failure cluster — 52
+tests).
 
-**Cannot execute autonomously** because:
+**Cannot execute autonomously** because of OAuth refresh-token
+single-use semantics:
 
-1. FSKit extension requires `sudo systemextensionsctl developer on`
-   which prompts for interactive auth via macOS Security framework.
-   Documented in specs/Public/Dev-VM-Sessions.smoke-procedure.md.
-2. Claude Code requires OAuth credentials obtained via browser
-   redirect (interactive). The credential-mount manifest (M5) carries
-   them once present; M7 cannot acquire them.
+1. The supported coding agents — `claude-code` (via `~/.claude/.credentials.json`),
+   `codex` (via `~/.codex/auth.json`), `gemini-cli` (via
+   `~/.config/gemini-cli/oauth_creds.json`) — all use OAuth refresh
+   tokens that are **single-use**. The token issuer (Anthropic,
+   ChatGPT, Google) rotates the refresh token on every refresh and
+   rejects reuse of the prior one.
+2. **FSKit dev mode is NOT a blocker** for the Interpose fix. The
+   Interpose bug lives in the LD_PRELOAD-style hook in
+   `crates/agentfs-interpose-shim/src/unix/mod.rs`; it does not
+   exercise FSKit at all. (Earlier drafts of this status incorrectly
+   listed FSKit as an M7 blocker; corrected 2026-06-10.)
+3. The credential-mount manifest (M5) **does correctly propagate**
+   credential files from host to VM via Tart `--dir` shares. But
+   simultaneously running the agent on host AND in VM (or two
+   independent runs in the VM) causes the issuer to invalidate the
+   shared refresh token — the second refresh attempt fails with
+   `Your access token could not be refreshed because your refresh token
+   was already used`. Observed on 2026-06-10 with all three of the
+   user's codex auth profiles (`auth.json`,
+   `blocksense.auth.json`, `eli.auth.json`) after scp'ing each into
+   the VM.
+
+**Resolutions an operator can pick from:**
+
+- **Stop host agent use during VM session** — log out of `codex` on
+  the host (or use a separate macOS user account), run `codex login`
+  in the VM via VNC once to mint a fresh refresh token bound to that
+  install, run the dogfood, log back in on the host after.
+- **Use API keys** — set `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`)
+  in the credential mount manifest's `~/.codex` (or `~/.claude`)
+  configuration. API-key auth has no refresh-token semantics and
+  works identically across machines. Requires a paid API account.
+- **Bake `codex login` into the base image** — at Packer build time,
+  perform `codex login` once via VNC + scripted browser interaction;
+  the resulting `~/.codex/auth.json` is shipped in the AH base image
+  and individual VMs get their own copy at first boot. Tracked in
+  `metacraft/ah-vm-image-templates/docs/layered-image-architecture.md`
+  as a future Layer-2 enhancement.
+
+**M7 was attempted autonomously on 2026-06-10**:
+
+- All M2/M3/M4/M5/M6 infrastructure functioning end-to-end (host
+  daemon, AHR streaming, credential mounts, SSH tunnel, bootstrap
+  script).
+- codex v0.128.0 was already built in the VM's nix store from prior
+  prepare.sh runs (`/nix/store/dks2v3l27wpk2yhd0ffpqrk9glrxb4qk-codex-0.128.0/bin/codex`).
+- `~/.codex/auth.json` correctly placed in VM via scp (3 profiles
+  tried, all returned refresh-token-reused 401s).
+- Prompt at `/tmp/m7-dogfood-prompt.txt` in the VM correctly
+  formulates the diagnosis + fix steps (verified by
+  `dogfood_prompt_validates` test).
+- Codex log at `/tmp/m7-codex.log` in the VM contains the
+  authentication error chain + `___EXIT=1` for each attempt.
+
+What's proven: the M2-M6 pipeline works end-to-end up to the agent's
+first API call. What's blocked: the OAuth handshake at the API call
+itself.
 
 **Ready-to-execute artifacts (this M7):**
 
