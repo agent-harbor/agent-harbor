@@ -127,8 +127,14 @@ We welcome contributions! Please see [CONTRIBUTING.md](./CONTRIBUTING.md) for de
 
 ## License
 
-Copyright (c) 2025-2026 Schelling Point Labs Inc. All rights reserved.
+Copyright (c) 2025-2026 Schelling Point Labs Inc.
 
-This software is proprietary and confidential. See the [LICENSE](./LICENSE) file for details.
+Agent Harbor uses a split licensing model:
 
-The `ah-lib` standard library files are provided under a permissive license to allow customization and redistribution of agent prompts and skill files. See individual files for their specific license terms.
+- **The Agent Harbor product** (binaries, server, and everything covered by the root
+  [LICENSE](./LICENSE)) is **proprietary and confidential**. All rights reserved.
+- **The integration surface is licensed under [Apache-2.0](http://www.apache.org/licenses/LICENSE-2.0)**
+  so third parties can freely build against it:
+  - the machine-readable OpenAPI spec (`api/openapi.json`),
+  - the TypeScript REST client SDK (`packages/rest-client/`, see its `LICENSE`), and
+  - the `ah-lib` standard library of agent prompts and skills (`ah-lib/`, see `ah-lib/LICENSE`).

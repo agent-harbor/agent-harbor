@@ -1,0 +1,29 @@
+Agent Harbor Documentation — Licensing
+=======================================
+
+This directory contains the Agent Harbor documentation site. It is dual-licensed
+by content type:
+
+1. Documentation CONTENT — all Markdown and MDX pages (`*.md`, `*.mdx`) and media
+   assets (images, icons) in this directory — is licensed under the
+   Creative Commons Attribution 4.0 International License (CC-BY-4.0).
+
+       Copyright (c) 2025-2026 Schelling Point Labs Inc.
+
+       This documentation content is licensed under a Creative Commons
+       Attribution 4.0 International License. You are free to share and adapt
+       the material for any purpose, even commercially, provided you give
+       appropriate credit.
+
+       To view a copy of this license, visit:
+           https://creativecommons.org/licenses/by/4.0/
+       or the full legal code at:
+           https://creativecommons.org/licenses/by/4.0/legalcode
+
+2. Site CODE — all source files (`*.ts`, `*.tsx`, `*.mjs`, `*.js`), including the
+   Nextra theme configuration, components, and `_meta` navigation files — is
+   licensed under the Apache License, Version 2.0. See `LICENSE-CODE` in this
+   directory for the full text. Individual code files carry an
+   `SPDX-License-Identifier: Apache-2.0` header.
+
+SPDX-License-Identifier: CC-BY-4.0 AND Apache-2.0

@@ -253,7 +253,34 @@ repos:
           ' --
         language: system
         files: \.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|ts|tsx|yml|yaml|toml)$
-        exclude: (\.yarn|next-env\.d\.ts|^third_party/)
+        # The public integration surface ships under Apache-2.0 (see
+        # spdx-addlicense-apache below), so keep the AGPL stamper away from it.
+        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^ah-lib/|^apps/docs\.agent-harbor\.com/)
+        types: [file]
+
+      - id: spdx-addlicense-apache
+        name: SPDX headers — Apache-2.0 (public integration surface)
+        entry: |
+          bash -c '
+          set -euo pipefail
+          # Public integration surface (REST client SDK, public-repo CI/config, docs
+          # site harness code) is published under Apache-2.0 so third parties can build
+          # against it. Markdown-only areas are covered by a directory LICENSE, not
+          # per-file headers: ah-lib (ah-lib/LICENSE) and docs CONTENT (*.md/*.mdx,
+          # CC-BY-4.0 via apps/docs.agent-harbor.com/LICENSE) — those extensions are
+          # intentionally absent from the file pattern below.
+          addlicense -l Apache-2.0 -s=only -c "Schelling Point Labs Inc" "$@"
+
+          if ! git diff --exit-code -- "$@"; then
+            echo
+            echo "addlicense inserted Apache-2.0 SPDX headers in the files above."
+            echo "Please review, stage the changes, and re-run your commit."
+            exit 1
+          fi
+          ' --
+        language: system
+        files: ^(public-repo/|js-libs/rest-client/|ah-lib/|apps/docs\.agent-harbor\.com/).*\.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|mjs|ts|tsx|yml|yaml|toml)$
+        exclude: (\.yarn|next-env\.d\.ts|/dist/|/node_modules/|/\.next/)
         types: [file]
 
       # ========================================================================

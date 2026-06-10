@@ -25,7 +25,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
     use utoipa::OpenApi;
     #[derive(OpenApi)]
     #[openapi(
-        info(title = "Agent Harbor REST API"),
+        info(title = "Agent Harbor REST API", license(name = "Apache-2.0")),
         paths(),
         components(schemas(
             SessionStatus,

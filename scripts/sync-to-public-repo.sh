@@ -80,6 +80,23 @@ copy_file() {
 log "=== Syncing ah-lib ==="
 copy_dir "$REPO_ROOT/ah-lib" "$TARGET/ah-lib"
 
+# --- Documentation site ---
+# Content (*.md/*.mdx, assets) is CC-BY-4.0; site harness code (*.ts/*.tsx/*.mjs) is
+# Apache-2.0. Build artifacts and dependencies are excluded.
+log "=== Syncing documentation site ==="
+if $DRY_RUN; then
+  log "DRY-RUN: would sync apps/docs.agent-harbor.com -> docs (excluding node_modules, .next)"
+else
+  log "Syncing apps/docs.agent-harbor.com -> docs"
+  mkdir -p "$TARGET/docs"
+  rsync -av --delete \
+    --exclude='.git' \
+    --exclude='node_modules' \
+    --exclude='.next' \
+    --exclude='next-env.d.ts' \
+    "$REPO_ROOT/apps/docs.agent-harbor.com/" "$TARGET/docs/"
+fi
+
 # --- TypeScript REST client ---
 log "=== Syncing TypeScript REST client ==="
 # Copy source files, package.json, tsconfig — but not node_modules or dist
