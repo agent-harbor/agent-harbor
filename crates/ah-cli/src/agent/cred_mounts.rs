@@ -39,7 +39,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ah_vm::orchestrator::{VmMountMode, VmOrchestrator};
+use ah_vm::orchestrator::{VmMount, VmMountMode, VmOrchestrator};
 use anyhow::{Result, anyhow};
 
 /// One row in the credential-mount manifest. Owned (not `&'a`) so the
@@ -252,6 +252,37 @@ pub async fn ensure_credential_mounts(
     Ok(EnsureCredentialMountsReport { present, missing })
 }
 
+/// Borrow each [`CredentialMount`] row in `entries` as a [`VmMount<'_>`]
+/// suitable for [`ah_vm::VmCreateOptions::mounts`].
+///
+/// The returned vector borrows its `name`/`host_path`/`guest_path` slices
+/// from the caller-provided `entries`, so the input slice must outlive
+/// any use of the returned [`VmMount`] values. This is the M6 wiring
+/// helper that lets `run_in_vm` (in
+/// [`crate::agent::start`]) construct
+/// `VmCreateOptions { mounts: credential_mounts_as_vm_mounts(&present), … }`
+/// without allocating a second copy of every path.
+///
+/// Typical use:
+///
+/// ```ignore
+/// let manifest = standard_credential_manifest();
+/// let (present, missing) = filter_present(&manifest);
+/// let mounts = credential_mounts_as_vm_mounts(&present);
+/// let opts = VmCreateOptions { mounts, /* … */ };
+/// ```
+pub fn credential_mounts_as_vm_mounts(entries: &[CredentialMount]) -> Vec<VmMount<'_>> {
+    entries
+        .iter()
+        .map(|e| VmMount {
+            name: e.guest_mount_name.as_str(),
+            host_path: e.host_path.as_path(),
+            guest_path: e.guest_canonical_path.as_str(),
+            mode: e.mode,
+        })
+        .collect()
+}
+
 /// Report returned by [`ensure_credential_mounts`].
 ///
 /// Distinguishes "this mount was requested AND its host path exists" from
@@ -269,6 +300,45 @@ pub struct EnsureCredentialMountsReport {
     /// machine (e.g. they don't use a particular agent). These are
     /// intentionally skipped, not failed.
     pub missing: Vec<CredentialMount>,
+}
+
+/// Emit a WARN-level log if a *named* VM may have been created without
+/// the credential mounts that the M5 manifest wires in at create-time.
+///
+/// This is the M6 behaviour for the "existing-VM" branch of
+/// [`crate::agent::start::AgentStartArgs::run_in_vm`]: Tart (and the
+/// other supported backends) do not allow adding `--dir` shares to an
+/// already-running VM, and [`ah_vm::VmInfo`] does not surface a mount
+/// list, so we cannot verify the mounts are present without a remote
+/// probe over SSH. Instead of failing, we log a single WARN line listing
+/// each present-on-host manifest entry so the operator can decide whether
+/// to recreate the VM.
+///
+/// `present` should be the `EnsureCredentialMountsReport::present` set —
+/// these are the mounts the M5 helper would have published at create
+/// time if the VM had been a temporary one.
+///
+/// The function is a no-op when `present` is empty (the operator has no
+/// credential homes on the host, so nothing to warn about).
+pub fn warn_if_named_vm_may_lack_credential_mounts(
+    vm_name: &str,
+    present: &[CredentialMount],
+) {
+    if present.is_empty() {
+        return;
+    }
+    let names: Vec<&str> =
+        present.iter().map(|m| m.guest_mount_name.as_str()).collect();
+    tracing::warn!(
+        vm_name = %vm_name,
+        manifest_entries = ?names,
+        "named VM is being reused as-is: agent-harbor cannot verify that the M5 \
+         credential mounts ({names:?}) were wired at VM create time. If the \
+         in-VM agent reports missing credentials, recreate the VM via the \
+         create-time `prepare.sh` flow so the host's credential homes are \
+         exposed at /Volumes/My Shared Files/<name>. See \
+         specs/Public/Dev-VM-Sessions.md M5 + M6 for details."
+    );
 }
 
 // ---------------------------------------------------------------------------

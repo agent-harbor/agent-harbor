@@ -4406,6 +4406,40 @@ impl AgentStartArgs {
             "using VM orchestrator"
         );
 
+        // M6 (Dev-VM-Sessions.md): resolve the credential-mount manifest
+        // ONCE for this `run_in_vm` invocation so both the named-VM and
+        // the temporary-VM branches see the same view of which host paths
+        // exist. The `present` set is what would be passed to
+        // `VmCreateOptions::mounts` at create time; the M5 helper logs
+        // each missing entry at WARN already (via `ensure_credential_mounts`
+        // semantics), but `filter_present` is the cheap pure-function
+        // variant we use here so we don't depend on the orchestrator
+        // surface yet.
+        let cred_manifest = crate::agent::cred_mounts::standard_credential_manifest();
+        let (cred_present, cred_missing) =
+            crate::agent::cred_mounts::filter_present(&cred_manifest);
+        for m in &cred_missing {
+            tracing::info!(
+                host_path = %m.host_path.display(),
+                guest_mount_name = %m.guest_mount_name,
+                "skipping credential mount: host path does not exist \
+                 (user likely doesn't use this agent)"
+            );
+        }
+        for m in &cred_present {
+            tracing::info!(
+                host_path = %m.host_path.display(),
+                guest_mount_name = %m.guest_mount_name,
+                mode = ?m.mode,
+                "credential mount will be wired into VmCreateOptions::mounts"
+            );
+        }
+        // Build the borrowed VmMount slice once. `cred_present` outlives
+        // the `opts` value below because both live to the end of this
+        // `run_in_vm` method scope.
+        let cred_vm_mounts =
+            crate::agent::cred_mounts::credential_mounts_as_vm_mounts(&cred_present);
+
         // Step 2: Get or create the VM.
         // Track whether we created a temporary VM so we can clean it up later.
         let (vm_id, is_temporary) = if let Some(ref name) = self.vm_name {
@@ -4420,6 +4454,20 @@ impl AgentStartArgs {
                 "using existing VM"
             );
 
+            // M6: a named VM was created by an out-of-band flow
+            // (`prepare.sh`, `tart` directly). The orchestrator surface
+            // does not let us inspect its existing mounts, so we cannot
+            // verify the M5 manifest is wired in. Emit a single WARN
+            // line listing the present-on-host entries so the operator
+            // can spot the case where the VM was created before the M5
+            // table existed. The agent invocation continues — credential
+            // failures will surface from inside the VM if the mounts are
+            // genuinely absent.
+            crate::agent::cred_mounts::warn_if_named_vm_may_lack_credential_mounts(
+                name,
+                &cred_present,
+            );
+
             // Start the VM if it is not already running.
             if vm_info.state != VmState::Running {
                 tracing::info!(vm_id = %name, "starting stopped VM");
@@ -4432,15 +4480,24 @@ impl AgentStartArgs {
         } else {
             // Create a temporary VM for this agent session.
             let vm_name = format!("ah-agent-{}", uuid::Uuid::new_v4().as_simple());
-            tracing::info!(vm_name = %vm_name, "creating temporary VM");
+            tracing::info!(
+                vm_name = %vm_name,
+                credential_mount_count = cred_vm_mounts.len(),
+                "creating temporary VM with M5 credential mounts"
+            );
 
+            // M6: thread the M5 credential-mount manifest through
+            // `VmCreateOptions::mounts`. For temporary VMs this is the
+            // canonical wiring path — the per-orchestrator backend
+            // translates each `VmMount` into a Tart `--dir <name>:<path>`,
+            // a libvirt 9p tag, or a Hyper-V SMB share at boot time.
             let opts = VmCreateOptions {
                 name: Some(&vm_name),
                 image: "default",
                 cpus: None,
                 memory_mb: None,
                 disk_gb: None,
-                mounts: vec![],
+                mounts: cred_vm_mounts.clone(),
                 cloud_init: None,
             };
 
