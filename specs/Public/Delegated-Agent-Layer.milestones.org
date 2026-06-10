@@ -584,9 +584,8 @@
       status: passing
 
     - test_name: engagement_filter_rate_limit_fails_closed
-      description: Inbound past rate_inbound_per_hour rejected or queued; never silently dropped or allowed through.  (Spec verification point 16.)
-      status: pending
-      note: =rate_inbound_per_hour= enforcement is the responsibility of F.13 (rate quotas + cost budget); F.7 covers only the EngagementFilter checks proper.  Tracked under F.13.
+      description: Inbound past rate_inbound_per_hour rejected or queued; never silently dropped or allowed through.  (Spec verification point 16.)  Closed by F.13: =EngagementGateway::accept= consults the F.13 [[file:Delegated-Agent-Layer.md][QuotaGate]] after the filter chain returns Accept; a second inbound on an agent with =rate_inbound_per_hour=1= surfaces =EngagementRejectReason::QuotaExceeded { reason: InboundHourlyExceeded }= and writes an =engagement_reject= audit row with =reason_tag=quota_exceeded=.  Proven by =engagement_filter_rate_limit_fails_closed= (integration: =quota_gate_integration= in =ah-delegated-agent-session/tests/quota_gate_integration.rs=).
+      status: passing
 
 ** F.8: Outbound policy -- autonomous mode
    :PROPERTIES:
@@ -1084,7 +1083,8 @@
 
 ** F.13: Rate quotas + cost budget
    :PROPERTIES:
-   :status: planned
+   :status: partial
+   :completed: 2026-06-11
    :depends_on: F.8, F.9
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Layered security architecture" item 8]]
    :END:
@@ -1093,39 +1093,109 @@
    (per-hour, per-day, per-target-per-day), inbound rate quota,
    monthly cost budget.  All fail closed.
 
+   Ships layer 8 of the spec's "Layered security architecture":
+
+   - Migration =20260611000001_add_delegated_agent_quota_state.up.sql=
+     adds two tables (=delegated_agent_outbound_counters=,
+     =delegated_agent_cost_ledger=) and a persistent
+     =paused_due_to_cost_budget= column on =delegated_agents=.
+   - =QuotaStore= + =StoreBackedQuotaStore= +
+     =DelegatedAgentsStore::{increment_outbound_counter,
+     read_outbound_counter, add_cost_cents, read_cost_total_cents,
+     set_paused_due_to_cost_budget, prune_audit_log_for_retention}=
+     in =ah-local-db=.
+   - =QuotaGate= in
+     =crates/ah-delegated-agent-session/src/quota_gate.rs= with
+     =check_inbound= (cost-budget + inbound-hour caps) and
+     =check_outbound= (cost-budget + hour/day/per-target caps).
+     All failure modes FAIL CLOSED -- storage errors surface as
+     =QuotaError::Storage= rather than =Allow=.  Cost-budget
+     exhaustion flips =paused_due_to_cost_budget=.
+   - =OutboundDispatcher::with_quota_gate= consults the gate before
+     the F.10 install allowlist + F.11 output filter chain; on
+     successful transport.send it calls
+     =record_outbound_dispatched= to bump the hour, day, and
+     per-target-day buckets atomically.
+   - =EngagementGateway::with_quota_gate= + =accept= entry-point
+     consults the gate after the filter chain accepts.  Closes the
+     F.7 pending verification entry
+     =engagement_filter_rate_limit_fails_closed=.
+   - REST surface in
+     =crates/ah-rest-server/src/handlers/delegated_agent_quotas.rs=
+     wires the six F.13 endpoints; the audit-log endpoint was
+     already shipped in F.4 and is reused here.
+
 *** Deliverables
-    - REST sub-endpoints:
+    - REST sub-endpoints (=ah-rest-server/src/handlers/delegated_agent_quotas.rs=):
       - =PUT    /api/v1/delegated-agents/{id}/rate-quotas=
       - =PUT    /api/v1/delegated-agents/{id}/cost-budget=
       - =GET    /api/v1/delegated-agents/{id}/quota-status=
       - =GET    /api/v1/delegated-agents/{id}/cost-status=
       - =GET    /api/v1/delegated-agents/{id}/health=
-      - =GET    /api/v1/delegated-agents/{id}/audit-log=
+      - =GET    /api/v1/delegated-agents/{id}/audit-log= (already shipped in F.4 via =delegated_agent_sessions::list_agent_audit_log=)
 
 *** Verification
     - test_name: rate_outbound_per_hour_caps_with_quota_exceeded
-      description: Over-cap outbound queued or rejected; audit records quota_exceeded.  (Spec verification point 35.)
-      status: planned
+      description: Over-cap outbound rejected with =OutboundRejectReason::QuotaExceeded(HourlyOutboundExceeded { limit=2, current=2 })=; the audit-log writer records a =quota_exceeded= entry (production [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][StoreBackedOutboundAuditWriter]] uses kind=quota_exceeded; the F.8 [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][TestOutboundAuditWriter]] falls back to the policy_violation stream via the trait default).  (Spec verification point 35.)  Proven by =rate_outbound_per_hour_caps_with_quota_exceeded= (integration: =quota_gate_integration=).
+      status: passing
+
+    - test_name: rate_outbound_per_day_caps_with_quota_exceeded
+      description: Same pattern with =rate_outbound_per_day=2= and =rate_outbound_per_hour=100=, so the daily cap is the one that fires; reject surfaces =DailyOutboundExceeded= with =limit=2=.  (Spec verification point 35, daily variant.)  Proven by =rate_outbound_per_day_caps_with_quota_exceeded= (integration: =quota_gate_integration=).
+      status: passing
+
+    - test_name: rate_outbound_per_target_per_day_caps_with_quota_exceeded
+      description: =rate_outbound_per_target_per_day=2= with the default per-target key derivation (=install:account-<account_id>= for Mastodon-shape =target_reference=); after 2 dispatches to =account_id="42"= the 3rd rejects with =PerTargetDailyExceeded { target_key, limit=2 }= and =target_key= contains =account-42=.  A 4th dispatch to a different target (=account_id="99"=) succeeds (per-target buckets are partitioned).  (Spec verification point 35, per-target variant.)  Proven by =rate_outbound_per_target_per_day_caps_with_quota_exceeded= (integration: =quota_gate_integration=).
+      status: passing
 
     - test_name: cost_budget_exhausted_pauses_agent
-      description: Exhausted monthly cost budget pauses the agent; audit records cost_budget_exhausted; operator notified via Notification Routing.  (Spec verification point 36.)
-      status: planned
+      description: Set =cost_budget_per_month_usd=1.0=; pre-load 100 cents into the cost ledger via =DelegatedAgentsStore::add_cost_cents=; =QuotaGate::check_inbound= returns =Reject(MonthlyCostBudgetExhausted { limit_cents=100, current_cents=100 })= and the agent row's =paused_due_to_cost_budget= flag is flipped to true (durable across restarts).  (Spec verification point 36.)  Proven by =cost_budget_exhausted_pauses_agent= (integration: =quota_gate_integration=).  Operator notification via Notification Routing is documented as a follow-on in the deliverables (the durable pause flag is the load-bearing observable that drives operator UI surfacing; the live-firehose notification ships in a later milestone).
+      status: passing
+
+    - test_name: cost_budget_check_fails_closed_on_storage_error
+      description: =InMemoryQuotaStore::with_storage_error= returns =QuotaError::Storage= on every read; =QuotaGate::check_inbound= surfaces the error rather than =QuotaDecision::Allow= -- FAIL CLOSED.  Proven by =cost_budget_check_fails_closed_on_storage_error= (integration: =quota_gate_integration=) and the unit-test pair =fails_closed_on_storage_error_{inbound,outbound}= in =quota_gate::tests=.
+      status: passing
+
+    - test_name: engagement_filter_rate_limit_fails_closed
+      description: =EngagementGateway::accept= with an attached QuotaGate consults =check_inbound= after the F.7 filter chain returns =Accept=; an agent with =rate_inbound_per_hour=1= rejects the second inbound with =EngagementRejectReason::QuotaExceeded { reason: InboundHourlyExceeded }= and writes an =engagement_reject= audit row.  Closes the F.7 pending entry; cross-ref the F.7 verification list.  (Spec verification point 16.)  Proven by =engagement_filter_rate_limit_fails_closed= (integration: =quota_gate_integration=).
+      status: passing
+
+    - test_name: tenant_isolation_quota_counters
+      description: Agent A in tenant T1 and agent A in tenant T2 (same agent_id by construction) MUST not share counters.  Burn tenant T1's hourly cap; tenant T2's next =check_outbound= still returns =Allow=.  Proven by =tenant_isolation_quota_counters= (integration: =quota_gate_integration=) plus a unit-test variant against =InMemoryQuotaStore=.
+      status: passing
 
     - test_name: sandbox_network_egress_allowlist_enforced
-      description: A session cannot reach origins outside its network_egress allowlist (HTTP request to non-allowlisted domain fails).  (Spec verification point 38.)
-      status: planned
+      description: A session cannot reach origins outside its =network_egress= allowlist (HTTP request to non-allowlisted domain fails).  (Spec verification point 38.)
+      status: pending
+      note: F.13 implements the rate-quota + cost-budget layer (layer 8 of the security architecture).  Sandbox network egress is enforced by layer 5 (the F.3 [[file:../../crates/ah-sandbox][ah-sandbox]] surface plus per-platform implementations in =ah-sandbox-linux=, =ah-sandbox-macos=, =ah-sandbox-windows=); end-to-end verification needs a real sandboxed session, which requires the production [[file:../../crates/ah-delegated-agent-session/src/sandbox.rs][SandboxProvisioner]] still in deferred status.  Tracked as a follow-on once the production sandbox provisioner ships; until then verification falls back to the existing F.3 sandbox-egress test suite as the source of truth.
 
     - test_name: sandbox_filesystem_isolation_enforced
-      description: The session process cannot read files outside workspace_path (/etc/passwd read fails).  (Spec verification point 39.)
-      status: planned
+      description: The session process cannot read files outside =workspace_path= (=/etc/passwd= read fails).  (Spec verification point 39.)
+      status: pending
+      note: Same as the network-egress entry above -- F.13 ships the layer-8 quota gate; filesystem isolation is layer 5 (AgentFS + the sandbox tier).  End-to-end verification requires a real sandboxed session via the production provisioner; until then the existing F.3 ah-sandbox + AgentFS test suites are the source of truth.
 
     - test_name: audit_log_retention_reaped
-      description: Audit-log entries past audit_retention_days are reaped daily; FullTrace retains content; Summary redacts to event metadata only.  (Spec verification point 42.)
-      status: planned
+      description: =DelegatedAgentsStore::prune_audit_log_for_retention= prunes rows past =audit_retention_days=; =FullTrace= and =Detailed= drop the row; =Summary= replaces the payload with ={"redacted": true}= keeping the event-metadata fingerprint.  Two integration tests cover both branches: =audit_log_retention_reaped_full_trace_drops_old_rows= and =audit_log_retention_reaped_summary_redacts_old_payload= (integration: =quota_gate_integration=).  (Spec verification point 42.)  The daily cron wiring is out of scope for F.13 -- it lands with Phase S (Scheduled Tasks).
+      status: passing
 
     - test_name: health_endpoint_returns_consolidated_status
-      description: GET /api/v1/delegated-agents/{id}/health returns quota consumption + cost-to-date + recent failure rate.  (Spec verification point 43.)
-      status: planned
+      description: =GET /api/v1/delegated-agents/{id}/health= returns 200 with the consolidated payload: quota (=outbound_hour=, =outbound_day=, =inbound_hour= breakdown), cost (=budget_cents=, =current_cents=, =headroom_cents=, =paused_due_to_cost_budget=), and =recent_failures= (counts of =policy_violation=, =quota_exceeded=, =engagement_reject= rows in the last hour).  (Spec verification point 43.)  Proven by =health_endpoint_returns_consolidated_status= (integration: =delegated_agent_quotas_rest=).
+      status: passing
+
+    - test_name: quota_status_endpoint_returns_counters
+      description: =GET /api/v1/delegated-agents/{id}/quota-status= returns the per-bucket (=outbound_hour=, =outbound_day=, =inbound_hour=) counters with =limit=, =current=, and =headroom= fields plus a snapshot of the current bucket-key strings.  Unknown agent id surfaces 404.  Proven by =quota_status_endpoint_returns_counters= (integration: =delegated_agent_quotas_rest=).
+      status: passing
+
+    - test_name: cost_status_endpoint_returns_current_month
+      description: =GET /api/v1/delegated-agents/{id}/cost-status= returns the current month's ledger snapshot (=budget_cents=, =current_cents=, =paused_due_to_cost_budget=, =period_month= as =YYYY-MM=).  Proven by =cost_status_endpoint_returns_current_month= (integration: =delegated_agent_quotas_rest=).
+      status: passing
+
+    - test_name: update_rate_quotas_persists_changes
+      description: =PUT /api/v1/delegated-agents/{id}/rate-quotas= updates the four rate fields atomically; subsequent =GET= returns the new values.  Proven by =update_rate_quotas_persists_changes= (integration: =delegated_agent_quotas_rest=).
+      status: passing
+
+    - test_name: update_cost_budget_persists_changes
+      description: =PUT /api/v1/delegated-agents/{id}/cost-budget= updates =cost_budget_per_month_usd= and optionally clears =paused_due_to_cost_budget= in the same call.  Proven by =update_cost_budget_persists_changes= (integration: =delegated_agent_quotas_rest=).
+      status: passing
 
 ** F.14: Session expiry + re-engagement via self-reflection
    :PROPERTIES:

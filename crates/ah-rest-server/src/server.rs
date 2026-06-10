@@ -994,6 +994,29 @@ impl Server {
                 "/delegated-agents/:agent_id/drafts/:draft_id/edit-then-send",
                 post(handlers::delegated_agent_drafts::edit_then_send_draft),
             )
+            // Phase F.13 rate-quota + cost-budget sub-resources.
+            // Registered BEFORE the `/delegated-agents/:id` CRUD
+            // verbs so axum's matcher picks the longer literal suffix.
+            .route(
+                "/delegated-agents/:id/rate-quotas",
+                axum::routing::put(handlers::delegated_agent_quotas::update_rate_quotas),
+            )
+            .route(
+                "/delegated-agents/:id/cost-budget",
+                axum::routing::put(handlers::delegated_agent_quotas::update_cost_budget),
+            )
+            .route(
+                "/delegated-agents/:id/quota-status",
+                get(handlers::delegated_agent_quotas::quota_status),
+            )
+            .route(
+                "/delegated-agents/:id/cost-status",
+                get(handlers::delegated_agent_quotas::cost_status),
+            )
+            .route(
+                "/delegated-agents/:id/health",
+                get(handlers::delegated_agent_quotas::health),
+            )
             .route(
                 "/delegated-agents/:id",
                 get(handlers::delegated_agents::get_delegated_agent),

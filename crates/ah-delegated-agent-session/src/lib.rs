@@ -50,6 +50,7 @@ pub mod error;
 pub mod manager;
 pub mod outbound;
 pub mod output_filter;
+pub mod quota_gate;
 pub mod reaper;
 pub mod sandbox;
 pub mod scope_key;
@@ -86,6 +87,11 @@ pub use outbound::{
 pub use output_filter::{
     CompileError as OutputFilterCompileError, FilterDecision, FilteredBody, MutationRecord,
     OutputFilterChain, REDACTED_PLACEHOLDER,
+};
+pub use quota_gate::{
+    BucketKind, InMemoryQuotaStore, QuotaDecision, QuotaError, QuotaGate, QuotaRejectReason,
+    QuotaStore, StoreBackedQuotaStore, day_bucket_key, hour_bucket_key, month_bucket_key,
+    per_target_day_bucket_key,
 };
 pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper};
 pub use sandbox::{

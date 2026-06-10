@@ -58,6 +58,7 @@ use chrono::{DateTime, Utc};
 use sqlx::AnyPool;
 
 use crate::output_filter::{FilterDecision, MutationRecord, OutputFilterChain};
+use crate::quota_gate::{QuotaDecision, QuotaError, QuotaGate, QuotaRejectReason, QuotaStore};
 use crate::tool_gateway::AuditWriterError;
 
 // =====================================================================
@@ -222,6 +223,20 @@ pub enum OutboundRejectReason {
         /// Diagnostic from the filter compiler.
         message: String,
     },
+    /// F.13 rate-quota or cost-budget reject.  Carries the structured
+    /// [`QuotaRejectReason`] so the audit row + caller can render a
+    /// useful diagnostic.
+    QuotaExceeded {
+        /// Why the QuotaGate rejected this outbound.
+        reason: QuotaRejectReason,
+    },
+    /// F.13 quota-store error.  The QuotaGate failed closed: a storage
+    /// error MUST block dispatch rather than silently letting the
+    /// outbound through unmetered.
+    QuotaStorageError {
+        /// Diagnostic from the QuotaStore.
+        message: String,
+    },
 }
 
 impl OutboundRejectReason {
@@ -240,6 +255,8 @@ impl OutboundRejectReason {
             OutboundRejectReason::OutputFilterCompileFailed { .. } => {
                 "output_filter_compile_failed"
             }
+            OutboundRejectReason::QuotaExceeded { .. } => "quota_exceeded",
+            OutboundRejectReason::QuotaStorageError { .. } => "quota_storage_error",
         }
     }
 }
@@ -956,6 +973,27 @@ pub trait OutboundAuditWriter: Send + Sync {
         draft_id: &str,
         mutations: &[MutationRecord],
     ) -> Result<(), AuditWriterError>;
+
+    /// F.13: Record a quota-rejected outbound.  Persisted with
+    /// `kind = "quota_exceeded"` and a payload carrying the
+    /// structured [`QuotaRejectReason`].  Default impl falls back to
+    /// the [`Self::record_outbound_rejected`] path so existing test
+    /// writers continue to capture the entry under the
+    /// `policy_violation` rejected stream; the production writer
+    /// overrides to write the dedicated `quota_exceeded` kind.
+    async fn record_outbound_quota_rejected(
+        &self,
+        session_id: &str,
+        delegated_agent_id: &str,
+        kind: OutboundKind,
+        reason: &QuotaRejectReason,
+    ) -> Result<(), AuditWriterError> {
+        let reject = OutboundRejectReason::QuotaExceeded {
+            reason: reason.clone(),
+        };
+        self.record_outbound_rejected(session_id, delegated_agent_id, kind, &reject)
+            .await
+    }
 }
 
 /// Production [`OutboundAuditWriter`] backed by
@@ -1095,6 +1133,78 @@ impl OutboundAuditWriter for StoreBackedOutboundAuditWriter {
             .map_err(|e| AuditWriterError::Store(e.to_string()))?;
         Ok(())
     }
+
+    async fn record_outbound_quota_rejected(
+        &self,
+        session_id: &str,
+        delegated_agent_id: &str,
+        kind: OutboundKind,
+        reason: &QuotaRejectReason,
+    ) -> Result<(), AuditWriterError> {
+        let store = DelegatedAgentsStore::new(self.pool.as_ref());
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "outbound_kind".into(),
+            serde_json::Value::String(outbound_kind_tag(kind).to_string()),
+        );
+        payload.insert("quota".into(), reason.audit_payload());
+        store
+            .record_audit_log(&NewAuditLogEntry {
+                delegated_agent_id: delegated_agent_id.to_string(),
+                session_id: Some(session_id.to_string()),
+                ts: Utc::now(),
+                kind: "quota_exceeded".to_string(),
+                payload: serde_json::Value::Object(payload),
+                redactions_applied: None,
+            })
+            .await
+            .map_err(|e| AuditWriterError::Store(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// F.13: default per-target quota key derivation.  Combines the
+/// install id (channel-class prefix) with the strongest stable
+/// identifier we can pull from `target_reference`.
+///
+/// Examples:
+/// - Mastodon target `{ "account_id": "42" }` -> `"install-1:account-42"`.
+/// - Slack target `{ "user_id": "U12345" }` -> `"install-2:user-U12345"`.
+/// - Discord target `{ "guild_id": "g1", "user_id": "u1" }` ->
+///   `"install-3:guild-g1/user-u1"`.
+///
+/// Anything we can't decode falls back to `"<install_id>:thread-<thread_id>"`
+/// or finally `<install_id>:<sha256-of-json>` so we always produce a
+/// stable key per-target.
+pub fn default_quota_target_key(outbound: &PendingOutbound) -> String {
+    let install = &outbound.target_install_id;
+    let r = &outbound.target_reference;
+    fn s(v: Option<&serde_json::Value>) -> Option<String> {
+        v.and_then(|x| x.as_str()).map(|s| s.to_string())
+    }
+    if let Some(uid) = s(r.get("user_id")) {
+        if let Some(gid) = s(r.get("guild_id")) {
+            return format!("{install}:guild-{gid}/user-{uid}");
+        }
+        return format!("{install}:user-{uid}");
+    }
+    if let Some(aid) = s(r.get("account_id")) {
+        return format!("{install}:account-{aid}");
+    }
+    if let Some(cid) = s(r.get("channel_id")) {
+        return format!("{install}:channel-{cid}");
+    }
+    if let Some(tid) = s(r.get("thread_id")) {
+        return format!("{install}:thread-{tid}");
+    }
+    if let Some(sid) = s(r.get("status_id")) {
+        return format!("{install}:status-{sid}");
+    }
+    // Fallback: install id alone (no per-target subdivision).  Empty
+    // string would silently skip the gate; we want SOME locality so
+    // a misconfigured target_reference still consumes against ONE
+    // bucket.
+    install.clone()
 }
 
 /// Encode the F.11 output-filter mutations as a JSON array suitable
@@ -1181,6 +1291,12 @@ fn reject_payload(kind: OutboundKind, reason: &OutboundRejectReason) -> serde_js
             obj.insert("filter_reason".into(), serde_json::Value::String(r.clone()));
         }
         OutboundRejectReason::OutputFilterCompileFailed { message } => {
+            obj.insert("message".into(), serde_json::Value::String(message.clone()));
+        }
+        OutboundRejectReason::QuotaExceeded { reason } => {
+            obj.insert("quota".into(), reason.audit_payload());
+        }
+        OutboundRejectReason::QuotaStorageError { message } => {
             obj.insert("message".into(), serde_json::Value::String(message.clone()));
         }
     }
@@ -1433,6 +1549,106 @@ pub struct OutboundDispatcher {
     audit_writer: Arc<dyn OutboundAuditWriter>,
     transport: Arc<dyn OutboundTransport>,
     draft_enqueuer: Option<Arc<dyn DraftEnqueuer>>,
+    /// F.13: optional QuotaGate.  When wired, the dispatcher runs the
+    /// cost-budget short-circuit before the install allowlist check
+    /// and the rate-quota check before the F.11 output-filter chain.
+    /// When `None`, the dispatcher skips the quota path -- existing
+    /// tests + deployments that have not yet wired the gate keep
+    /// working without behavioural changes.
+    quota_gate: Option<Arc<dyn QuotaGateLike>>,
+    /// Per-dispatch impersonation target key for the per-target-day
+    /// counter; derived by the caller from the outbound's target
+    /// install id + target reference.  Empty string skips the
+    /// per-target gate.
+    quota_target_key_fn: Option<Arc<QuotaTargetKeyFn>>,
+}
+
+/// Closure type used by the dispatcher to derive a per-target quota
+/// key for an outbound.  Pulled out so the type complexity stays
+/// behind one name; callers don't need to write the full type when
+/// composing a dispatcher.
+pub type QuotaTargetKeyFn = dyn Fn(&PendingOutbound) -> String + Send + Sync;
+
+/// Object-safe shim around [`QuotaGate`] so the dispatcher can hold a
+/// `Arc<dyn QuotaGateLike>` without leaking the generic
+/// [`QuotaStore`] parameter through every consumer.  The blanket impl
+/// below covers every `QuotaGate<S>`.
+#[async_trait::async_trait]
+pub trait QuotaGateLike: Send + Sync {
+    /// See [`QuotaGate::check_inbound`].
+    async fn check_inbound(
+        &self,
+        agent: &DelegatedAgent,
+        tenant_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<QuotaDecision, QuotaError>;
+
+    /// See [`QuotaGate::check_outbound`].
+    async fn check_outbound(
+        &self,
+        agent: &DelegatedAgent,
+        tenant_id: &str,
+        target_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<QuotaDecision, QuotaError>;
+
+    /// See [`QuotaGate::record_outbound_dispatched`].
+    async fn record_outbound_dispatched(
+        &self,
+        agent: &DelegatedAgent,
+        tenant_id: &str,
+        target_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), QuotaError>;
+
+    /// See [`QuotaGate::record_inbound_accepted`].
+    async fn record_inbound_accepted(
+        &self,
+        agent: &DelegatedAgent,
+        tenant_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), QuotaError>;
+}
+
+#[async_trait::async_trait]
+impl<S: QuotaStore + 'static> QuotaGateLike for QuotaGate<S> {
+    async fn check_inbound(
+        &self,
+        agent: &DelegatedAgent,
+        tenant_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<QuotaDecision, QuotaError> {
+        QuotaGate::check_inbound(self, agent, tenant_id, now).await
+    }
+
+    async fn check_outbound(
+        &self,
+        agent: &DelegatedAgent,
+        tenant_id: &str,
+        target_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<QuotaDecision, QuotaError> {
+        QuotaGate::check_outbound(self, agent, tenant_id, target_key, now).await
+    }
+
+    async fn record_outbound_dispatched(
+        &self,
+        agent: &DelegatedAgent,
+        tenant_id: &str,
+        target_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), QuotaError> {
+        QuotaGate::record_outbound_dispatched(self, agent, tenant_id, target_key, now).await
+    }
+
+    async fn record_inbound_accepted(
+        &self,
+        agent: &DelegatedAgent,
+        tenant_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), QuotaError> {
+        QuotaGate::record_inbound_accepted(self, agent, tenant_id, now).await
+    }
 }
 
 impl OutboundDispatcher {
@@ -1452,7 +1668,32 @@ impl OutboundDispatcher {
             audit_writer,
             transport,
             draft_enqueuer: None,
+            quota_gate: None,
+            quota_target_key_fn: None,
         }
+    }
+
+    /// Builder-style: install a [`QuotaGate`] on an existing
+    /// dispatcher.  F.13 callers compose the dispatcher via
+    /// `Dispatcher::new(...).with_quota_gate(gate)` so existing F.8
+    /// tests + deployments keep their unaltered constructor surface.
+    pub fn with_quota_gate<G: QuotaGateLike + 'static>(mut self, gate: Arc<G>) -> Self {
+        self.quota_gate = Some(gate);
+        self
+    }
+
+    /// Builder-style: install a custom impersonation-target-key
+    /// derivation closure for the per-target-day quota bucket.  The
+    /// default derives a stable key from `target_install_id` +
+    /// best-effort parse of `target_reference.thread_id` /
+    /// `target_reference.user_id` / `target_reference.channel_id`;
+    /// callers with richer target taxonomies override here.
+    pub fn with_quota_target_key_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&PendingOutbound) -> String + Send + Sync + 'static,
+    {
+        self.quota_target_key_fn = Some(Arc::new(f));
+        self
     }
 
     /// Build a dispatcher with full F.9 wiring (session snapshot +
@@ -1473,6 +1714,8 @@ impl OutboundDispatcher {
             audit_writer,
             transport,
             draft_enqueuer,
+            quota_gate: None,
+            quota_target_key_fn: None,
         }
     }
 
@@ -1497,16 +1740,10 @@ impl OutboundDispatcher {
     /// row payload as `output_filter_mutations` so an auditor can
     /// replay what was rewritten.
     pub async fn dispatch(&self, mut outbound: PendingOutbound) -> OutboundDecision {
-        // Step 1: install allowlist.
-        if !self.delegated_agent.ampa_adapter_installs.contains(&outbound.target_install_id) {
-            let reason = OutboundRejectReason::InstallNotInAllowlist {
-                install_id: outbound.target_install_id.clone(),
-            };
-            self.record_reject(&outbound, &reason).await;
-            return OutboundDecision::Rejected(reason);
-        }
-
-        // Step 2: identity boundary (F.8 pre-dispatch detector).
+        // F.8 Step 1: identity boundary (cannot_impersonate).  Per the
+        // F.13 spec ordering this lives before every other gate -- the
+        // identity-boundary check is the cheapest pre-LLM defense
+        // against impersonation regardless of any downstream gating.
         if let Some(handle) =
             detect_impersonation(&outbound.body, &self.delegated_agent.cannot_impersonate)
         {
@@ -1517,7 +1754,46 @@ impl OutboundDispatcher {
             return OutboundDecision::Rejected(reason);
         }
 
-        // Step 3: F.11 output filter chain (layer 4 of the security
+        // F.13 Step 2: cost-budget short-circuit + outbound rate
+        // quota.  Cost budget runs first because if the agent's
+        // budget is exhausted the dispatch shouldn't proceed at all.
+        let target_key = self.quota_target_key(&outbound);
+        if let Some(gate) = &self.quota_gate {
+            match gate
+                .check_outbound(
+                    self.delegated_agent.as_ref(),
+                    &self.delegated_agent.tenant_id,
+                    &target_key,
+                    Utc::now(),
+                )
+                .await
+            {
+                Ok(QuotaDecision::Allow) => {}
+                Ok(QuotaDecision::Reject { reason }) => {
+                    let r = OutboundRejectReason::QuotaExceeded { reason };
+                    self.record_quota_reject(&outbound, &r).await;
+                    return OutboundDecision::Rejected(r);
+                }
+                Err(err) => {
+                    let r = OutboundRejectReason::QuotaStorageError {
+                        message: err.to_string(),
+                    };
+                    self.record_reject(&outbound, &r).await;
+                    return OutboundDecision::Rejected(r);
+                }
+            }
+        }
+
+        // F.10 Step 3: install allowlist.
+        if !self.delegated_agent.ampa_adapter_installs.contains(&outbound.target_install_id) {
+            let reason = OutboundRejectReason::InstallNotInAllowlist {
+                install_id: outbound.target_install_id.clone(),
+            };
+            self.record_reject(&outbound, &reason).await;
+            return OutboundDecision::Rejected(reason);
+        }
+
+        // F.11 Step 4: output filter chain (layer 4 of the security
         // architecture). Build the chain from the agent snapshot,
         // then run it against the outbound body. Blocks abort the
         // dispatch; mutations rewrite the body before it reaches
@@ -1645,6 +1921,10 @@ impl OutboundDispatcher {
         match self.transport.send(&outbound.target_install_id, &outbound).await {
             Ok(receipt) => {
                 self.record_sent(&outbound, &receipt, &mutations).await;
+                // F.13: post-dispatch counter increment.  Errors are
+                // surfaced as warnings only; the send already
+                // happened.
+                self.record_quota_post_dispatch(&outbound).await;
                 OutboundDecision::Sent(receipt)
             }
             Err(err) => {
@@ -1654,6 +1934,72 @@ impl OutboundDispatcher {
                 self.record_reject(&outbound, &reason).await;
                 OutboundDecision::Rejected(reason)
             }
+        }
+    }
+
+    /// F.13: derive the per-target quota key for an outbound.  Uses
+    /// the caller-supplied closure when present; otherwise falls
+    /// back to a stable best-effort encoding of the install id +
+    /// target reference.
+    fn quota_target_key(&self, outbound: &PendingOutbound) -> String {
+        if let Some(f) = &self.quota_target_key_fn {
+            return f(outbound);
+        }
+        default_quota_target_key(outbound)
+    }
+
+    async fn record_quota_post_dispatch(&self, outbound: &PendingOutbound) {
+        let Some(gate) = &self.quota_gate else {
+            return;
+        };
+        let target_key = self.quota_target_key(outbound);
+        if let Err(err) = gate
+            .record_outbound_dispatched(
+                self.delegated_agent.as_ref(),
+                &self.delegated_agent.tenant_id,
+                &target_key,
+                Utc::now(),
+            )
+            .await
+        {
+            tracing::warn!(
+                target: "ah_delegated_agent_session::outbound",
+                error = %err,
+                session_id = %outbound.session_id,
+                "post-dispatch quota counter increment failed",
+            );
+        }
+    }
+
+    async fn record_quota_reject(&self, outbound: &PendingOutbound, reason: &OutboundRejectReason) {
+        // Persist the quota-exceeded audit row using the dedicated
+        // `quota_exceeded` event kind when the parent reason is a
+        // QuotaExceeded variant.  Other reasons fall back to the
+        // standard policy_violation path via record_reject.
+        if let OutboundRejectReason::QuotaExceeded {
+            reason: quota_reason,
+        } = reason
+        {
+            if let Err(err) = self
+                .audit_writer
+                .record_outbound_quota_rejected(
+                    &outbound.session_id,
+                    &self.delegated_agent.id,
+                    outbound.kind,
+                    quota_reason,
+                )
+                .await
+            {
+                tracing::error!(
+                    target: "ah_delegated_agent_session::outbound",
+                    error = %err,
+                    session_id = %outbound.session_id,
+                    reason = %reason.reason_tag(),
+                    "failed to record quota-exceeded audit entry",
+                );
+            }
+        } else {
+            self.record_reject(outbound, reason).await;
         }
     }
 
@@ -1710,6 +2056,7 @@ impl OutboundDispatcher {
         match self.transport.send(&outbound.target_install_id, &outbound).await {
             Ok(receipt) => {
                 self.record_sent(&outbound, &receipt, &mutations).await;
+                self.record_quota_post_dispatch(&outbound).await;
                 Ok(receipt)
             }
             Err(err) => {

@@ -17,6 +17,7 @@ pub mod chat_tools;
 pub mod chat_webhook;
 pub mod context_files;
 pub mod delegated_agent_drafts;
+pub mod delegated_agent_quotas;
 pub mod delegated_agent_sessions;
 pub mod delegated_agents;
 pub mod delta;

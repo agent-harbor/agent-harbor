@@ -139,6 +139,15 @@ pub struct DelegatedAgent {
     /// true). Default false; opt-in only.
     #[serde(default)]
     pub allow_wildcard_egress: bool,
+
+    /// F.13: persistent flag set when the QuotaGate observes the
+    /// monthly cost budget has been exhausted.  Causes inbound
+    /// engagement + outbound dispatch to short-circuit until an
+    /// operator clears the flag (the un-pause workflow ships in a
+    /// later milestone; F.13 only sets the bit and emits an operator
+    /// notification).
+    #[serde(default)]
+    pub paused_due_to_cost_budget: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -835,6 +844,7 @@ mod tests {
             audit_retention_days: 365,
             allow_lower_tier_sandbox: false,
             allow_wildcard_egress: false,
+            paused_due_to_cost_budget: false,
         }
     }
 
