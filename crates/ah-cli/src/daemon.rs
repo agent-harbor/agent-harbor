@@ -36,7 +36,13 @@ pub use ah_daemon::pidfile::{
 const DEFAULT_REST_PORT: u16 = 3001;
 /// Maximum number of sequential ports to try before giving up.
 const MAX_REST_PORT_ATTEMPTS: u16 = 100;
-const ACTIVATION_SUCCESSOR_READY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Budget for the hot-upgrade successor daemon to become ready. This is a full
+/// daemon cold start (migrations + socket bind), which under heavy load takes
+/// tens of seconds while still making progress, so it must be generous — a
+/// tight budget aborts an upgrade that would otherwise succeed. Same class as
+/// the client discovery budget.
+const ACTIVATION_SUCCESSOR_READY_TIMEOUT: Duration =
+    ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
 const ACTIVATION_FAULT_AFTER_SUCCESSOR_BEFORE_PUBLICATION: &str =
     "after-successor-before-publication";
 
