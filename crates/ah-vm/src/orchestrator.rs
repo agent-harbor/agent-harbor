@@ -161,21 +161,71 @@ pub struct VmCreateOptions<'a> {
     pub cloud_init: Option<&'a Path>,
 }
 
+/// Access mode for a [`VmMount`].
+///
+/// Determines whether the guest may write to the mounted directory. Backends
+/// translate this to their native flag:
+///
+/// - **Tart**: `--dir <name>:<host_path>[:ro]` — `:ro` suffix when read-only.
+/// - **libvirt/QEMU 9p**: `mount tag <name> with readonly=true|false`.
+/// - **Hyper-V SMB**: SMB share with the right ACL set.
+///
+/// The third deliverable of M5 of `specs/Public/Dev-VM-Sessions.md` requires
+/// this distinction so credential mounts (which need to flow OAuth token
+/// refreshes back to the host) can be writable while strictly-read-only
+/// mounts (e.g. `~/.config/github-copilot/hosts.json`) stay read-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VmMountMode {
+    /// Guest may read but not write the mount. Maps to Tart's `:ro`.
+    ReadOnly,
+
+    /// Guest may read and write the mount. Writes propagate back to the
+    /// host path. This is the default for credential mounts that need
+    /// to persist OAuth refresh-token updates.
+    ReadWrite,
+}
+
+impl VmMountMode {
+    /// Convenience: `true` when the mode allows writes from the guest.
+    pub fn is_writable(self) -> bool {
+        matches!(self, VmMountMode::ReadWrite)
+    }
+}
+
 /// A directory mount mapping a host path into the guest filesystem.
 ///
 /// Used in [`VmCreateOptions::mounts`] to configure shared directories between
 /// the host and the VM.
+///
+/// # Mount-tag conventions (M5 of Dev-VM-Sessions.md)
+///
+/// `name` is the orchestrator-specific mount tag. For Tart on macOS guests it
+/// becomes the directory under `/Volumes/My Shared Files/<name>`. For libvirt
+/// it's the 9P mount tag passed to `mount -t 9p <name> <guest_path>`. For
+/// Hyper-V it's the SMB share name. `guest_path` is the canonical mount point
+/// inside the VM where the bootstrap script (or backend driver) ultimately
+/// surfaces the data; backends that cannot mount at an arbitrary in-guest
+/// path (Tart) may ignore `guest_path` and rely on the M5
+/// `ah-vm-cred-bootstrap` script to symlink `/Volumes/My Shared Files/<name>`
+/// to `guest_path`.
 #[derive(Clone, Debug)]
 pub struct VmMount<'a> {
+    /// Orchestrator-specific mount tag (Tart `--dir <name>:…`, 9p tag,
+    /// SMB share name). Must be a stable, ASCII-only identifier. See the
+    /// type-level docs for backend interpretation.
+    pub name: &'a str,
+
     /// Path on the host to share with the guest.
     pub host_path: &'a Path,
 
-    /// Mount point inside the guest (e.g., `"/workspace"`).
+    /// Canonical mount point inside the guest (e.g., `"/workspace"`). For
+    /// backends like Tart that cannot mount at an arbitrary in-guest path,
+    /// this is treated as advisory — the M5 in-VM `ah-vm-cred-bootstrap`
+    /// shell script normalises `name` → `guest_path` via symlinks.
     pub guest_path: &'a str,
 
-    /// Whether the guest can write to this mount. When `false`, the mount is
-    /// read-only inside the guest.
-    pub writable: bool,
+    /// Access mode (ReadOnly / ReadWrite). See [`VmMountMode`].
+    pub mode: VmMountMode,
 }
 
 /// Options for executing a command inside a running VM.
@@ -620,11 +670,31 @@ mod tests {
 
         // 6. VmMount: construction.
         let mount = VmMount {
+            name: "workspace",
             host_path: Path::new("/host/workspace"),
             guest_path: "/workspace",
-            writable: true,
+            mode: VmMountMode::ReadWrite,
         };
         let _mount2 = mount.clone();
+        assert!(mount.mode.is_writable());
+
+        // VmMountMode: ReadOnly variant.
+        let ro_mount = VmMount {
+            name: "copilot-config",
+            host_path: Path::new("/host/.config/github-copilot"),
+            guest_path: "/Users/admin/.config/github-copilot",
+            mode: VmMountMode::ReadOnly,
+        };
+        assert!(!ro_mount.mode.is_writable());
+        assert_eq!(ro_mount.mode, VmMountMode::ReadOnly);
+        assert_ne!(ro_mount.mode, VmMountMode::ReadWrite);
+
+        // VmMountMode: serde round-trip.
+        let json = serde_json::to_string(&VmMountMode::ReadWrite)
+            .expect("VmMountMode should serialize");
+        let deser: VmMountMode =
+            serde_json::from_str(&json).expect("VmMountMode should deserialize");
+        assert_eq!(deser, VmMountMode::ReadWrite);
 
         // 7. VmCreateOptions: construction (no Default because `image` is required).
         let _opts = VmCreateOptions {

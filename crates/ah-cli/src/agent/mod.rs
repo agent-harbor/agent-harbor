@@ -6,6 +6,7 @@ pub mod account_resolution;
 pub mod agentfs_helpers;
 pub mod audit;
 pub mod branch;
+pub mod cred_mounts;
 pub mod credential_selection;
 pub mod enroll;
 pub mod followers;

@@ -360,7 +360,7 @@ before commit.
     run; they are covered by the lib-test invocation in the full
     regression and pass cleanly there.
 
-## M5 — Mount manifest + `ah-vm-cred-bootstrap` — **Pending**
+## M5 — Mount manifest + `ah-vm-cred-bootstrap` — **Completed (2026-06-10)**
 
 - **Goal**:
   - Extend `VmCreateOptions::mounts` with the manifest entries from
@@ -372,12 +372,171 @@ before commit.
     `crates/ah-cli/scripts/` and gets copied into the base image via
     the metacraft Packer pipeline (or to a temp path + scp'd at VM
     start if the base image is not yet updated).
-- **Verification**:
-  - Integration test mounts a test-credentials dir into a stub VM,
-    runs the bootstrap, asserts `~/.codex/` etc. are symlinks to the
-    mount target.
-  - End-to-end: launching an agent in the VM reads the host's
-    accounts.toml and resolves to the correct account.
+- **State (2026-06-10)**:
+  - [x] **Extended** `crates/ah-vm/src/orchestrator.rs`:
+    - New `VmMountMode { ReadOnly, ReadWrite }` enum (serde+Copy)
+      with `is_writable()` helper.
+    - `VmMount<'a>` gained two fields: `name: &'a str` (the
+      orchestrator-specific mount tag — `--dir <name>:…` for Tart,
+      9P tag for libvirt, SMB share name for Hyper-V) and `mode:
+      VmMountMode` (replaces the old `writable: bool`). The single
+      pre-existing test in `orchestrator.rs` was updated to construct
+      the new shape and additionally pins both `VmMountMode` variants,
+      `is_writable()`, and serde round-trip. All in-crate
+      `mounts: vec![]` / `Vec::new()` call sites are unaffected (no
+      callers were constructing `VmMount` directly).
+  - [x] **Added** `crates/ah-cli/src/agent/cred_mounts.rs` (~290 LOC):
+    - `pub struct CredentialMount { host_path, guest_mount_name,
+      guest_canonical_path, mode }`.
+    - `pub struct CredentialMountManifest { entries:
+      Vec<CredentialMount> }` with `len`/`is_empty`/`find`.
+    - `pub fn standard_credential_manifest_with_home(home: &Path)`
+      and `pub fn standard_credential_manifest()` — the canonical M5
+      table:
+      | Host path | Guest mount name | Mode |
+      |---|---|---|
+      | `$HOME/.config/agent-harbor` | `ah-config` | rw |
+      | `$HOME/.config/agent-harbor/agent-homes` | `agent-homes` | rw |
+      | `$HOME/.codex` | `codex-home` | rw |
+      | `$HOME/.claude` | `claude-home` | rw |
+      | `$HOME/.config/gemini-cli` | `gemini-config` | rw |
+      | `$HOME/.config/github-copilot` | `copilot-config` | ro |
+    - `pub fn filter_present` and `pub async fn ensure_credential_mounts(
+      orchestrator, vm_id, manifest)` — the latter validates the VM
+      exists via `get_vm`, partitions the manifest into `present` /
+      `missing`, logs each (INFO for present, WARN for missing —
+      "user doesn't use this agent" case), and returns the
+      `EnsureCredentialMountsReport`. Hot-mount is intentionally NOT
+      attempted (Tart doesn't support it); the doc comment points
+      callers at the create-time `prepare.sh` flow.
+    - `pub const BOOTSTRAP_SCRIPT_SOURCE` (embedded via
+      `include_str!("../../scripts/ah-vm-cred-bootstrap")`) and
+      `pub const REMOTE_BOOTSTRAP_PATH = "/tmp/ah-vm-cred-bootstrap"`.
+    - 4 unit tests inside the file (lib target):
+      `standard_credential_manifest_lists_six_entries`,
+      `ensure_credential_mounts_preserves_read_only_for_copilot`,
+      `ensure_credential_mounts_skips_missing_host_paths`,
+      `bootstrap_script_source_carries_all_six_mount_links`.
+  - [x] **Added** `crates/ah-cli/scripts/ah-vm-cred-bootstrap` (POSIX
+    `/bin/sh`, mode 0755): symlinks `$SHARE/<mount-name>` →
+    `$HOME/<canonical-path>` for all six rows, idempotent (`rm -f`
+    before `ln -s`), silently skips missing entries. Honours
+    `AH_VM_MOUNT_BASE` env override (defaults to Tart's
+    `/Volumes/My Shared Files`) so the M5 shell test (and future
+    libvirt/Hyper-V) can repoint `$SHARE` to a tempdir.
+  - [x] **Extended** `crates/ah-cli/src/agent/in_vm_tunnel.rs`:
+    - `pub fn build_scp_upload_args(ssh, local_source, remote_path)`
+      — builds the `scp` argv (capital `-P` for the port, matching
+      `ssh`'s `-p`, plus the standard host-key / log-level / identity
+      policy already used by the agent-exec argv).
+    - `pub async fn upload_bootstrap_script(ssh)` — writes
+      `BOOTSTRAP_SCRIPT_SOURCE` to a `tempfile::NamedTempFile` on
+      the host, scp's it into the VM at `REMOTE_BOOTSTRAP_PATH`,
+      and returns the temp-file handle so it lives until scp
+      finishes.
+    - `build_remote_agent_command` was modified to prepend the
+      bootstrap step: `chmod +x <path> && <path> && export
+      AH_DAEMON_URL=… && exec ah agent start …`. The bootstrap MUST
+      run before `AH_DAEMON_URL` is exported and before `ah` is
+      `exec`'d so credentials are visible at agent startup.
+    - `run_vm_task_via_host_daemon` now calls
+      `upload_bootstrap_script(&ssh).await?` between the SSH
+      reverse-tunnel spawn and the agent invocation (the temp file
+      is held in `_bootstrap_local` for the lifetime of the call).
+  - [x] **Added** `crates/ah-cli/tests/agent_cred_mounts.rs` (~480 LOC),
+    6 integration tests (5 mandated by M5 + 1 env-resolution sanity):
+    1. `standard_credential_manifest_lists_six_entries` — pins the
+       6-row M5 table (host_path, guest_mount_name, mode) in
+       lexical/spec order; also maps each row through `VmMount<'_>`
+       to confirm the new `name` + `mode` fields round-trip.
+    2. `ensure_credential_mounts_skips_missing_host_paths` — uses a
+       `tempfile::tempdir()` fake `$HOME` with only 2 of 6 source
+       paths created (`~/.claude` + `~/.codex`); drives a
+       `StubOrchestrator` through `ensure_credential_mounts`; asserts
+       `report.present.len() == 2`, `report.missing.len() == 4`,
+       names match the manifest, and the present rows map to a
+       2-element `VmMount` vec that would land in
+       `VmCreateOptions::mounts`.
+    3. `ensure_credential_mounts_preserves_read_only_for_copilot` —
+       creates ALL 6 source paths, runs `ensure_credential_mounts`,
+       asserts the resulting `VmMount` for `copilot-config` has
+       `VmMountMode::ReadOnly` and every other entry has
+       `VmMountMode::ReadWrite`.
+    4. `bootstrap_script_symlinks_idempotently` — shell-level test
+       that writes `BOOTSTRAP_SCRIPT_SOURCE` to a tempfile (mode
+       0755), creates `$FAKE_SHARE/ah-config/` +
+       `$FAKE_SHARE/claude-home/` with marker files, invokes
+       `/bin/sh ah-vm-cred-bootstrap` with `HOME=$FAKE_HOME` and
+       `AH_VM_MOUNT_BASE=$FAKE_SHARE`, asserts the symlinks point at
+       the right targets, runs the script AGAIN (idempotent), then
+       runs it a THIRD time with a different `AH_VM_MOUNT_BASE` and
+       asserts the symlink is repointed. Also pins that missing
+       mounts (`codex-home`, `gemini-config`, `copilot-config`) do
+       NOT create dangling targets in `$HOME`.
+    5. `run_vm_task_invokes_bootstrap_before_agent_start` — pure-
+       function inspection of (a) the scp argv from
+       `build_scp_upload_args` (`-P` port, identity, `user@host:path`
+       destination) and (b) the remote shell command from
+       `build_remote_agent_command` (chmod → bootstrap → AH_DAEMON_URL
+       → `exec ah agent start`, with strict ordering assertions on
+       every transition).
+    6. `standard_credential_manifest_reads_home_from_env` —
+       sanity-checks that `standard_credential_manifest_with_home`
+       reads `$HOME` (guarded by a module-level Mutex so the
+       env-var mutation doesn't race the other tests in the same
+       binary).
+- **Verification (2026-06-10, impl agent)**:
+  - `nix develop --command cargo build -p ah-cli -p ah-vm --tests`
+    → green (one `non_snake_case` warning on the existing
+    `*_AH_DAEMON_URL_*` M4 test name, plus an `unused import` warning
+    on `AsyncWriteExt` in the doc-hidden helper — non-blocking).
+  - `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
+    cargo nextest run -p ah-cli --no-fail-fast cred_mounts manifest
+    bootstrap'` →
+    `Summary [   1.724s] 16 tests run: 16 passed, 1445 skipped`
+    (the 16 = 5 new integration tests + 1 sanity integration test +
+    4 unit tests inside `cred_mounts.rs` + 2 M4 regression tests
+    that the substring filter caught (`run_vm_task_does_not_bootstrap_in_vm_webui`,
+    `old_bootstrap_helpers_are_deleted`) + 4 pre-existing tests
+    whose names contain `manifest` or `bootstrap` (`review::tests::*manifest*`,
+    `use_cmd::desktop::*manifest*`); zero failures and zero skipped
+    among the 10 M5-introduced tests).
+  - `nix develop --command cargo nextest run -p ah-cli --no-fail-fast
+    --test agent_start_vm_host_daemon` →
+    `Summary [   0.421s] 5 tests run: 5 passed, 0 skipped`
+    (M4 contract unchanged: the bootstrap-prefix insertion did not
+    break `run_vm_task_sets_AH_DAEMON_URL_in_remote_env` or
+    `run_vm_task_does_not_bootstrap_in_vm_webui`).
+  - `nix develop --command cargo nextest run -p ah-cli --no-fail-fast
+    --test agent_start_vm` →
+    `Summary [   0.129s] 3 tests run: 3 passed, 0 skipped`
+    (M4 wrapper still works; `VmCreateOptions::mounts: vec![]` call
+    sites unaffected).
+  - `nix develop --command cargo nextest run -p ah-vm` →
+    `Summary [ 185.092s] 129 tests run: 129 passed, 0 skipped`
+    (the `VmMount` field-set change with no remaining callers
+    constructing `VmMount` directly outside the in-orchestrator unit
+    test caused zero regressions).
+- **Deferred to M6 / future work**:
+  - The actual wiring of `ensure_credential_mounts` and
+    `standard_credential_manifest()` into the `run_in_vm` /
+    `VmCreateOptions::mounts` construction in `start.rs:4437` is
+    deferred to M6 (smoke test) because today the VM is created with
+    `mounts: vec![]` and an existing VM has no hot-mount support
+    on Tart. M5 ships the helpers, the in-VM bootstrap, and the
+    runner-side scp wiring; M6 will trigger them and validate the
+    end-to-end credential flow.
+  - "Credentials actually used by agent" verification (the
+    end-to-end "agent in VM reads host's `accounts.toml` and resolves
+    to the correct account" check from the original M5 verification
+    bullet) is deferred to M6 because it requires a real Tart VM with
+    SSH access, which the M5 unit/integration suite intentionally
+    does not depend on.
+  - Per-orchestrator `$SHARE` defaults beyond Tart's
+    `/Volumes/My Shared Files` (libvirt `/mnt/<name>`, Hyper-V
+    `\\tsclient\<name>`) are deferred until those orchestrators ship.
+    The bootstrap script's `AH_VM_MOUNT_BASE` override lets future
+    work point at the right base without rewriting the script.
 
 ## M6 — Smoke test — **Pending**
 
