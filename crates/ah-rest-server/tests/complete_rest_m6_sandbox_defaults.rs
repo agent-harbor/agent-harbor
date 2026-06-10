@@ -115,6 +115,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
             ah_rest_server::state::StartingPointOwnershipRegistry::new(),
         ),
         host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
+        enrollment_service: None,
         sandbox_host_capacity: Arc::new(FixedSandboxHostCapacityProvider {
             capacity: SandboxHostCapacity {
                 physical_memory_bytes: Some(host_memory_bytes),

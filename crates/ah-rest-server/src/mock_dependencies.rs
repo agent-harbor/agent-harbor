@@ -280,6 +280,9 @@ impl MockServerDependencies {
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
+            enrollment_service: Some(crate::enrollment::EnrollmentService::new_for_tests(
+                Arc::clone(&db_for_m2),
+            )),
             sandbox_host_capacity: Arc::new(
                 crate::sandbox_defaults::SystemSandboxHostCapacityProvider,
             ),
@@ -1623,6 +1626,9 @@ impl RealAgentDependencies {
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
+            enrollment_service: Some(crate::enrollment::EnrollmentService::new_for_tests(
+                Arc::clone(&db_for_m2),
+            )),
             sandbox_host_capacity: Arc::new(
                 crate::sandbox_defaults::SystemSandboxHostCapacityProvider,
             ),

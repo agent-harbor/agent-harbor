@@ -838,6 +838,17 @@ impl Server {
                 "/executors/summary",
                 get(handlers::executors::get_executor_summary),
             )
+            // Cloud-VM enrollment (M13).  Token-or-IID → SVID and the
+            // second-stage bootstrap-payload pickup.  See
+            // `handlers::executor_enrollment` and `crate::enrollment`.
+            .route(
+                "/executors/enroll",
+                post(handlers::executor_enrollment::enroll),
+            )
+            .route(
+                "/executors/bootstrap-pickup/:vm_id",
+                post(handlers::executor_enrollment::bootstrap_pickup),
+            )
             // Capability-aware placement dry-run (M8.f).  Runs the
             // ExecutorPlacementMatcher against the current
             // `executor_features` table without launching a session.

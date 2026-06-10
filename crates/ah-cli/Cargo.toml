@@ -285,6 +285,9 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client"] }
+# M13 access-point handshake test parses the SVID PEMs returned by
+# the rest-server's `/enroll` endpoint.
+pem = "3"
 prost = "0.14"
 prost-types = "0.14"
 serde_yaml = "0.9"

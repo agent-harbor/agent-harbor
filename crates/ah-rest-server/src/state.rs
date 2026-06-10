@@ -1587,6 +1587,17 @@ pub struct AppState {
     /// Pre-populated with standard multi-OS hosts for backwards compatibility.
     pub host_registry: Arc<DynamicHostRegistry>,
 
+    /// Cloud-VM enrollment service (M13).
+    ///
+    /// Holds the in-process bootstrap-token signer + SVID CA used by
+    /// `POST /api/v1/executors/enroll` and the staging store backing
+    /// `POST /api/v1/executors/bootstrap-pickup/{vm_id}`. `None`
+    /// disables the endpoints; the default dependency builders wire
+    /// an ephemeral service so the routes are live out-of-the-box.
+    /// The struct is internally `Arc`-shared, so cloning the `Option`
+    /// is cheap.
+    pub enrollment_service: Option<crate::enrollment::EnrollmentService>,
+
     /// Provider for executor-host capacity used by sandbox default resolution.
     ///
     /// Production uses the local system provider. Tests can inject fixed

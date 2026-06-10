@@ -1,0 +1,372 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Cloud-VM enrollment persistence (Milestone M13).
+//!
+//! Backs two tables introduced by
+//! `20260611000001_add_enrollment_tokens.up.sql`:
+//!
+//! 1. `enrollment_jtis` — single-use replay-prevention store for the
+//!    per-VM bootstrap-token JWTs minted by the server. Insertion is
+//!    the consume step: a duplicate `jti` fails with a UNIQUE
+//!    violation, which the REST handler maps to
+//!    `409 token_already_used`. A best-effort prune is invoked lazily
+//!    by the handler to delete rows whose `exp` is more than 24 h in
+//!    the past, keeping the table bounded without a separate
+//!    background task.
+//!
+//! 2. `bootstrap_pickups` — per-`vm_id` staging row for the
+//!    second-stage fetch flow (Cloud-VM-Bootstrap-Wire.md §5). The
+//!    full bootstrap payload is stashed here when the rendered first
+//!    stage exceeds the platform's user-data ceiling; the in-guest
+//!    enroller POSTs the pickup token to fetch it.
+//!
+//! Both stores are stateless wrappers over the shared `sqlx::AnyPool`;
+//! callers construct them per logical operation. All methods are
+//! `async fn (&self)`.
+
+use sqlx::{AnyPool, Row};
+
+use crate::{Error, Result};
+
+// =============================================================================
+// enrollment_jtis: bootstrap-token replay store
+// =============================================================================
+
+/// Bootstrap-token `jti` consume + cleanup operations.
+pub struct EnrollmentJtiStore<'a> {
+    pool: &'a AnyPool,
+}
+
+/// Result of attempting to consume a jti.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsumeJtiOutcome {
+    /// First consumption — the row was inserted.
+    Consumed,
+    /// The jti was already present — the caller MUST reject the
+    /// redemption with `409 token_already_used`.
+    AlreadyConsumed,
+}
+
+impl<'a> EnrollmentJtiStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Atomically record that `jti` has been redeemed for `vm_id`.
+    ///
+    /// Returns [`ConsumeJtiOutcome::Consumed`] on first redemption and
+    /// [`ConsumeJtiOutcome::AlreadyConsumed`] on any subsequent attempt.
+    /// `exp_unix` and `consumed_at_unix` are stored verbatim; the
+    /// handler is responsible for providing wall-clock time.
+    pub async fn consume(
+        &self,
+        jti: &str,
+        exp_unix: i64,
+        consumed_at_unix: i64,
+        vm_id: &str,
+    ) -> Result<ConsumeJtiOutcome> {
+        // `INSERT OR IGNORE` is portable across sqlite and any other
+        // backend that respects PRIMARY KEY uniqueness; we then check
+        // rows_affected to distinguish the two outcomes.
+        let res = sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO enrollment_jtis (jti, exp, consumed_at, vm_id)
+            VALUES (?, ?, ?, ?)
+            "#,
+        )
+        .bind(jti)
+        .bind(exp_unix)
+        .bind(consumed_at_unix)
+        .bind(vm_id)
+        .execute(self.pool)
+        .await?;
+
+        if res.rows_affected() == 0 {
+            Ok(ConsumeJtiOutcome::AlreadyConsumed)
+        } else {
+            Ok(ConsumeJtiOutcome::Consumed)
+        }
+    }
+
+    /// Test-only helper: read back a consumed jti row.
+    pub async fn exists(&self, jti: &str) -> Result<bool> {
+        let row = sqlx::query("SELECT 1 FROM enrollment_jtis WHERE jti = ?")
+            .bind(jti)
+            .fetch_optional(self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    /// Delete rows whose `exp` is older than `cutoff_unix`.
+    ///
+    /// The handler invokes this opportunistically on ~1% of
+    /// `consume` calls so the table stays bounded without a
+    /// dedicated background task. Returns the number of rows deleted.
+    pub async fn prune_expired(&self, cutoff_unix: i64) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM enrollment_jtis WHERE exp < ?")
+            .bind(cutoff_unix)
+            .execute(self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+}
+
+// =============================================================================
+// bootstrap_pickups: second-stage payload staging
+// =============================================================================
+
+/// One row in the `bootstrap_pickups` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapPickupRow {
+    pub vm_id: String,
+    pub pickup_token: String,
+    pub pickup_token_jti: String,
+    pub pickup_token_exp: i64,
+    pub full_payload: Vec<u8>,
+    pub consumed_at: Option<i64>,
+    pub created_at: i64,
+}
+
+/// Outcome of a pickup-redeem attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickupRedeemOutcome {
+    /// First redemption — returns the staged payload.
+    Delivered(Vec<u8>),
+    /// The pickup row exists but its token has already been consumed.
+    AlreadyConsumed,
+    /// The token expired before redemption.
+    Expired,
+    /// The token did not match the row's expected pickup_token.
+    TokenMismatch,
+    /// No row exists for the given vm_id.
+    VmUnknown,
+}
+
+/// CRUD for `bootstrap_pickups`.
+pub struct BootstrapPickupStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> BootstrapPickupStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Insert (or replace) a pickup row for `vm_id`.
+    ///
+    /// Operators can re-stage a payload (e.g. when the VM provisioner
+    /// retries); we use `INSERT OR REPLACE` so the latest call wins.
+    pub async fn stage(
+        &self,
+        vm_id: &str,
+        pickup_token: &str,
+        pickup_token_jti: &str,
+        pickup_token_exp_unix: i64,
+        full_payload: &[u8],
+        created_at_unix: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT OR REPLACE INTO bootstrap_pickups (
+                vm_id, pickup_token, pickup_token_jti, pickup_token_exp,
+                full_payload, consumed_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, ?)
+            "#,
+        )
+        .bind(vm_id)
+        .bind(pickup_token)
+        .bind(pickup_token_jti)
+        .bind(pickup_token_exp_unix)
+        .bind(full_payload)
+        .bind(created_at_unix)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Atomic redeem: check row, validate token + expiry, mark consumed,
+    /// return payload.
+    ///
+    /// Runs inside a transaction so two concurrent redemptions cannot
+    /// both succeed. The `now_unix` parameter is the wall-clock the
+    /// handler used for expiry comparison; we pass it explicitly so
+    /// tests can drive deterministic outcomes.
+    pub async fn redeem(
+        &self,
+        vm_id: &str,
+        presented_token: &str,
+        now_unix: i64,
+    ) -> Result<PickupRedeemOutcome> {
+        let mut tx = self.pool.begin().await?;
+
+        let row_opt = sqlx::query(
+            r#"
+            SELECT pickup_token, pickup_token_exp, full_payload, consumed_at
+            FROM bootstrap_pickups
+            WHERE vm_id = ?
+            "#,
+        )
+        .bind(vm_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row_opt else {
+            tx.commit().await?;
+            return Ok(PickupRedeemOutcome::VmUnknown);
+        };
+
+        let stored_token: String = row.try_get("pickup_token").map_err(Error::Database)?;
+        let exp: i64 = row.try_get("pickup_token_exp").map_err(Error::Database)?;
+        let payload: Vec<u8> = row.try_get("full_payload").map_err(Error::Database)?;
+        let consumed_at: Option<i64> = row.try_get("consumed_at").map_err(Error::Database)?;
+
+        if consumed_at.is_some() {
+            tx.commit().await?;
+            return Ok(PickupRedeemOutcome::AlreadyConsumed);
+        }
+        if stored_token != presented_token {
+            // We deliberately do NOT touch `consumed_at` on a token
+            // mismatch — a wrong token from a probe shouldn't lock the
+            // legitimate enroller out of its own pickup. The handler
+            // surfaces this as 401 token_expired to avoid leaking the
+            // existence of a row to an attacker (the rate-limit
+            // middleware does the heavy lifting against probing).
+            tx.commit().await?;
+            return Ok(PickupRedeemOutcome::TokenMismatch);
+        }
+        if exp < now_unix {
+            tx.commit().await?;
+            return Ok(PickupRedeemOutcome::Expired);
+        }
+
+        // Mark consumed and commit.
+        sqlx::query("UPDATE bootstrap_pickups SET consumed_at = ? WHERE vm_id = ?")
+            .bind(now_unix)
+            .bind(vm_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(PickupRedeemOutcome::Delivered(payload))
+    }
+
+    /// Test-only helper: fetch the raw row.
+    pub async fn get_row(&self, vm_id: &str) -> Result<Option<BootstrapPickupRow>> {
+        let row_opt = sqlx::query(
+            r#"
+            SELECT vm_id, pickup_token, pickup_token_jti, pickup_token_exp,
+                   full_payload, consumed_at, created_at
+            FROM bootstrap_pickups
+            WHERE vm_id = ?
+            "#,
+        )
+        .bind(vm_id)
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row_opt {
+            None => Ok(None),
+            Some(r) => Ok(Some(BootstrapPickupRow {
+                vm_id: r.try_get("vm_id").map_err(Error::Database)?,
+                pickup_token: r.try_get("pickup_token").map_err(Error::Database)?,
+                pickup_token_jti: r.try_get("pickup_token_jti").map_err(Error::Database)?,
+                pickup_token_exp: r.try_get("pickup_token_exp").map_err(Error::Database)?,
+                full_payload: r.try_get("full_payload").map_err(Error::Database)?,
+                consumed_at: r.try_get("consumed_at").map_err(Error::Database)?,
+                created_at: r.try_get("created_at").map_err(Error::Database)?,
+            })),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::Database;
+
+    async fn open_db() -> Database {
+        Database::open_in_memory().await.expect("open in-memory db")
+    }
+
+    #[tokio::test]
+    async fn jti_first_consume_succeeds_second_returns_already_consumed() {
+        let db = open_db().await;
+        let store = EnrollmentJtiStore::new(db.pool());
+
+        let outcome = store.consume("jti-1", 1_000_000, 999_000, "vm-1").await.expect("consume");
+        assert_eq!(outcome, ConsumeJtiOutcome::Consumed);
+
+        let outcome = store.consume("jti-1", 1_000_000, 999_001, "vm-1").await.expect("consume");
+        assert_eq!(outcome, ConsumeJtiOutcome::AlreadyConsumed);
+
+        assert!(store.exists("jti-1").await.expect("exists"));
+    }
+
+    #[tokio::test]
+    async fn jti_prune_deletes_expired_rows_only() {
+        let db = open_db().await;
+        let store = EnrollmentJtiStore::new(db.pool());
+
+        store.consume("old", 100, 99, "vm-a").await.expect("consume old");
+        store.consume("fresh", 1_000_000_000, 999, "vm-b").await.expect("consume fresh");
+
+        let deleted = store.prune_expired(200).await.expect("prune");
+        assert_eq!(deleted, 1);
+        assert!(!store.exists("old").await.expect("exists"));
+        assert!(store.exists("fresh").await.expect("exists"));
+    }
+
+    #[tokio::test]
+    async fn pickup_redeem_flow_single_use() {
+        let db = open_db().await;
+        let store = BootstrapPickupStore::new(db.pool());
+
+        let payload = br#"{"vm_id":"vm-1"}"#.to_vec();
+        store
+            .stage("vm-1", "tok", "tok-jti", 1_000_000, &payload, 0)
+            .await
+            .expect("stage");
+
+        let first = store.redeem("vm-1", "tok", 500_000).await.expect("redeem");
+        assert_eq!(first, PickupRedeemOutcome::Delivered(payload));
+
+        let second = store.redeem("vm-1", "tok", 500_001).await.expect("redeem");
+        assert_eq!(second, PickupRedeemOutcome::AlreadyConsumed);
+    }
+
+    #[tokio::test]
+    async fn pickup_redeem_unknown_vm() {
+        let db = open_db().await;
+        let store = BootstrapPickupStore::new(db.pool());
+
+        let out = store.redeem("nope", "x", 0).await.expect("redeem");
+        assert_eq!(out, PickupRedeemOutcome::VmUnknown);
+    }
+
+    #[tokio::test]
+    async fn pickup_redeem_token_mismatch_does_not_consume() {
+        let db = open_db().await;
+        let store = BootstrapPickupStore::new(db.pool());
+
+        store.stage("vm-1", "tok", "tok-jti", 1_000_000, b"x", 0).await.expect("stage");
+
+        let bad = store.redeem("vm-1", "wrong", 100).await.expect("redeem");
+        assert_eq!(bad, PickupRedeemOutcome::TokenMismatch);
+
+        // Legit token still works after a bad probe.
+        let good = store.redeem("vm-1", "tok", 100).await.expect("redeem");
+        assert_eq!(good, PickupRedeemOutcome::Delivered(b"x".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn pickup_redeem_expired() {
+        let db = open_db().await;
+        let store = BootstrapPickupStore::new(db.pool());
+
+        store.stage("vm-1", "tok", "tok-jti", 100, b"x", 0).await.expect("stage");
+
+        let out = store.redeem("vm-1", "tok", 200).await.expect("redeem");
+        assert_eq!(out, PickupRedeemOutcome::Expired);
+    }
+}

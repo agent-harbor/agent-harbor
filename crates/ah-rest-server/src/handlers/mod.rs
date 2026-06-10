@@ -23,6 +23,7 @@ pub mod drafts;
 pub mod editor_support;
 pub mod email_oauth;
 pub mod email_relay;
+pub mod executor_enrollment;
 pub mod executor_features;
 pub mod executors;
 pub mod feedback;

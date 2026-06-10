@@ -430,6 +430,7 @@ impl DefaultServerDependencies {
             ));
 
         let github_per_install_concurrency = config.github_per_install_concurrency;
+        let db_for_enrollment = Arc::clone(&db);
         let state = AppState {
             db,
             config,
@@ -443,6 +444,9 @@ impl DefaultServerDependencies {
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
+            enrollment_service: Some(crate::enrollment::EnrollmentService::new_for_tests(
+                db_for_enrollment,
+            )),
             sandbox_host_capacity: Arc::new(
                 crate::sandbox_defaults::SystemSandboxHostCapacityProvider,
             ),

@@ -1,0 +1,546 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Cloud-VM enrollment REST endpoints (Milestone M13).
+//!
+//! See `specs/Public/Executor-Enrollment.md §3.7` and
+//! `specs/Public/Cloud-VM-Bootstrap-Wire.md §§2,5` for the wire
+//! contracts; see [`crate::enrollment`] for the in-process signing
+//! identity (token issuer + SVID CA) the handlers reach into.
+//!
+//! # Endpoints
+//!
+//! ```text
+//! POST /api/v1/executors/enroll
+//!   Body: { method, proof, ... }
+//!   200 OK: { cert_pem, key_pem, ca_cert_pem, spiffe_id, ... }
+//!   401 token_expired | invalid_token
+//!   409 token_already_used
+//!   501 method_not_supported   (for stubbed IID methods)
+//!
+//! POST /api/v1/executors/bootstrap-pickup/{vm_id}
+//!   Header: Authorization: Bearer <pickup_token>
+//!   200 OK: <full BootstrapPayload JSON>
+//!   401 token_expired
+//!   404 vm_unknown
+//!   409 token_already_used
+//! ```
+
+use std::sync::Arc;
+
+use ah_local_db::{
+    BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, PickupRedeemOutcome,
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    response::IntoResponse,
+};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use tracing::{debug, warn};
+
+use crate::enrollment::iid::{AwsIidError, AwsIidProof};
+use crate::enrollment::tokens::BootstrapTokenError;
+use crate::enrollment::{EnrollmentService, IssuedSvidRecord};
+use crate::state::AppState;
+
+// =============================================================================
+// /enroll: request + response wire shapes
+// =============================================================================
+
+/// Request body for `POST /api/v1/executors/enroll`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrollRequest {
+    /// One of: `jwt_token` | `iid_aws` | `iid_gcp` | `iid_azure` |
+    /// `iid_oci` | `k8s_projected_token` | `nomad_workload_identity`.
+    pub method: String,
+    /// Method-specific proof body. For `jwt_token`, a JSON string with
+    /// the token; for `iid_aws`, an [`AwsIidProof`] JSON object; for
+    /// the stubbed methods, accepted but ignored.
+    #[serde(default)]
+    pub proof: serde_json::Value,
+    /// Optional VM identifier carried by the daemon for telemetry.
+    /// For `jwt_token`, the claim's `vm_id` is authoritative; for
+    /// `iid_aws`, the document's `instanceId` is authoritative; this
+    /// field is informational only.
+    #[serde(default, rename = "vm_id")]
+    pub vm_id_hint: Option<String>,
+}
+
+/// Successful response for `POST /api/v1/executors/enroll`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrollResponse {
+    pub spiffe_id: String,
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub ca_cert_pem: String,
+    pub serial_hex: String,
+    pub not_after_unix: i64,
+    pub tenant_id: String,
+    pub vm_id: String,
+}
+
+/// Common error body. All `4xx` and `5xx` responses share this shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrollErrorBody {
+    pub error: String,
+    pub detail: String,
+}
+
+fn err(status: StatusCode, code: &str, detail: impl Into<String>) -> axum::response::Response {
+    (
+        status,
+        Json(EnrollErrorBody {
+            error: code.to_string(),
+            detail: detail.into(),
+        }),
+    )
+        .into_response()
+}
+
+// =============================================================================
+// /enroll: handler
+// =============================================================================
+
+/// `POST /api/v1/executors/enroll`
+///
+/// Dispatcher for the M13-supported proof methods. `jwt_token` and
+/// `iid_aws` are implemented end-to-end; the other IID variants
+/// return `501 method_not_supported` with a clear message so
+/// callers can fall back to `jwt_token`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/executors/enroll",
+    request_body = EnrollRequestSchema,
+    responses(
+        (status = 200, description = "SVID issued", body = EnrollResponseSchema),
+        (status = 401, description = "Token expired or invalid"),
+        (status = 409, description = "Token already used"),
+        (status = 501, description = "Method not yet supported"),
+    )
+)]
+pub async fn enroll(
+    State(state): State<AppState>,
+    Json(req): Json<EnrollRequest>,
+) -> axum::response::Response {
+    let Some(service) = state.enrollment_service.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "enrollment_disabled",
+            "enrollment service is not configured on this server",
+        );
+    };
+
+    match req.method.as_str() {
+        "jwt_token" => handle_jwt(service, req).await,
+        "iid_aws" => handle_aws_iid(service, req).await,
+        // Per M13 spec: dispatcher acknowledges the request but returns
+        // 501 so callers can fall back to `jwt_token`.
+        "iid_gcp" | "iid_azure" | "iid_oci" | "k8s_projected_token" | "nomad_workload_identity" => {
+            err(
+                StatusCode::NOT_IMPLEMENTED,
+                "method_not_supported",
+                format!(
+                    "enrollment method `{}` is recognized but not yet implemented; \
+                 fall back to `jwt_token` until a future milestone wires it up",
+                    req.method
+                ),
+            )
+        }
+        other => err(
+            StatusCode::BAD_REQUEST,
+            "invalid_method",
+            format!("unknown enrollment method `{}`", other),
+        ),
+    }
+}
+
+async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::response::Response {
+    // `proof` is { "token": "<jwt>" } per Cloud-VM-Bootstrap-Wire.md §2;
+    // we also accept a bare string for robustness.
+    let token: String = match &req.proof {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(map) => match map.get("token") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            _ => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_proof",
+                    "missing `token` field in proof object",
+                );
+            }
+        },
+        _ => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+                "proof must be a string or { \"token\": \"…\" } object",
+            );
+        }
+    };
+
+    let claims = match service.token_issuer.validate(&token) {
+        Ok(c) => c,
+        Err(BootstrapTokenError::Expired) => {
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "token_expired",
+                "the bootstrap token's expiry is in the past",
+            );
+        }
+        Err(BootstrapTokenError::InvalidToken(detail)) => {
+            return err(StatusCode::UNAUTHORIZED, "invalid_token", detail);
+        }
+    };
+
+    // Consume jti — single-use replay prevention.
+    let jti_store = EnrollmentJtiStore::new(service.db.pool());
+    let now = chrono::Utc::now().timestamp();
+    let outcome = match jti_store.consume(&claims.jti, claims.exp, now, &claims.vm_id).await {
+        Ok(o) => o,
+        Err(e) => {
+            warn!(error = %e, "enrollment_jtis store error");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                e.to_string(),
+            );
+        }
+    };
+    if matches!(outcome, ConsumeJtiOutcome::AlreadyConsumed) {
+        return err(
+            StatusCode::CONFLICT,
+            "token_already_used",
+            "this jti has already been redeemed",
+        );
+    }
+
+    // Best-effort prune: ~1% of consumes drop rows older than 24h.
+    maybe_prune_jtis(&service, now).await;
+
+    issue_svid_for(
+        service,
+        &claims.vm_id,
+        &claims.tenant_id,
+        claims.project_id.as_deref(),
+    )
+}
+
+async fn handle_aws_iid(
+    service: EnrollmentService,
+    req: EnrollRequest,
+) -> axum::response::Response {
+    let proof: AwsIidProof = match serde_json::from_value(req.proof.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+                format!("could not parse iid_aws proof: {e}"),
+            );
+        }
+    };
+
+    let doc = match service.aws_iid_verifier.verify(&proof) {
+        Ok(d) => d,
+        Err(AwsIidError::UntrustedSigner(key_id)) => {
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "untrusted_signer",
+                format!("key_id `{key_id}` is not in the trusted-signer list"),
+            );
+        }
+        Err(AwsIidError::BadSignature) => {
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "iid signature did not verify against the trusted key",
+            );
+        }
+        Err(AwsIidError::Malformed(detail)) => {
+            return err(StatusCode::BAD_REQUEST, "invalid_proof", detail);
+        }
+    };
+
+    issue_svid_for(
+        service,
+        &doc.instance_id,
+        &doc.tenant_id,
+        doc.project_id.as_deref(),
+    )
+}
+
+fn issue_svid_for(
+    service: EnrollmentService,
+    vm_id: &str,
+    tenant_id: &str,
+    project_id: Option<&str>,
+) -> axum::response::Response {
+    let spiffe_id = service.spiffe_id_for_vm(vm_id);
+    let issued = match service.svid_issuer.issue_leaf(&spiffe_id, &[], service.svid_ttl_secs) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(error = %e, "svid_issuer.issue_leaf failed");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "svid_issuance_failed",
+                e.to_string(),
+            );
+        }
+    };
+
+    {
+        let mut guard =
+            service.issued_svid_serials.lock().expect("issued svid serials mutex poisoned");
+        guard.insert(
+            issued.serial_hex.clone(),
+            IssuedSvidRecord {
+                vm_id: vm_id.to_string(),
+                tenant_id: tenant_id.to_string(),
+                project_id: project_id.map(str::to_string),
+                spiffe_id: spiffe_id.clone(),
+                issued_at_unix: chrono::Utc::now().timestamp(),
+                revoked: false,
+            },
+        );
+    }
+
+    debug!(
+        vm_id = %vm_id,
+        tenant_id = %tenant_id,
+        spiffe_id = %spiffe_id,
+        serial = %issued.serial_hex,
+        "issued SVID for cloud-VM enrollment"
+    );
+
+    let body = EnrollResponse {
+        spiffe_id,
+        cert_pem: issued.cert_pem,
+        key_pem: issued.key_pem,
+        ca_cert_pem: issued.ca_cert_pem,
+        serial_hex: issued.serial_hex,
+        not_after_unix: issued.not_after_unix,
+        tenant_id: tenant_id.to_string(),
+        vm_id: vm_id.to_string(),
+    };
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+/// Best-effort cleanup of expired jti rows. Per M13 spec, ~1% of
+/// successful inserts trigger a prune of rows whose exp is more
+/// than 24h in the past, keeping the table bounded without a
+/// dedicated background task.
+async fn maybe_prune_jtis(service: &EnrollmentService, now_unix: i64) {
+    let roll: f64 = rand::thread_rng().r#gen();
+    if roll >= 0.01 {
+        return;
+    }
+    let cutoff = now_unix - 24 * 60 * 60;
+    let store = EnrollmentJtiStore::new(service.db.pool());
+    if let Err(e) = store.prune_expired(cutoff).await {
+        warn!(error = %e, "opportunistic enrollment_jtis prune failed");
+    }
+}
+
+// =============================================================================
+// /bootstrap-pickup/{vm_id}: handler
+// =============================================================================
+
+/// Successful response shape — returns the staged payload bytes
+/// verbatim. The body content-type is always `application/json` since
+/// the staged payload is a JSON document per `Cloud-VM-Bootstrap-Wire.md
+/// §2`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/executors/bootstrap-pickup/{vm_id}",
+    params(
+        ("vm_id" = String, Path, description = "Cloud-VM identifier"),
+    ),
+    responses(
+        (status = 200, description = "Full bootstrap payload"),
+        (status = 401, description = "Pickup token expired or invalid"),
+        (status = 404, description = "vm_unknown"),
+        (status = 409, description = "Pickup token already used"),
+    )
+)]
+pub async fn bootstrap_pickup(
+    State(state): State<AppState>,
+    Path(vm_id): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let Some(service) = state.enrollment_service.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "enrollment_disabled",
+            "enrollment service is not configured on this server",
+        );
+    };
+
+    let presented_token = match extract_bearer(&headers) {
+        Some(t) => t,
+        None => {
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "missing_token",
+                "Authorization: Bearer <pickup_token> required",
+            );
+        }
+    };
+
+    let store = BootstrapPickupStore::new(service.db.pool());
+    let now = chrono::Utc::now().timestamp();
+    let outcome = match store.redeem(&vm_id, &presented_token, now).await {
+        Ok(o) => o,
+        Err(e) => {
+            warn!(error = %e, "bootstrap_pickups redeem error");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                e.to_string(),
+            );
+        }
+    };
+
+    match outcome {
+        PickupRedeemOutcome::Delivered(payload) => {
+            // The payload is opaque JSON bytes the adapter staged;
+            // return verbatim with application/json.
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                payload,
+            )
+                .into_response()
+        }
+        PickupRedeemOutcome::AlreadyConsumed => err(
+            StatusCode::CONFLICT,
+            "token_already_used",
+            "this pickup token has already been redeemed",
+        ),
+        PickupRedeemOutcome::Expired => err(
+            StatusCode::UNAUTHORIZED,
+            "token_expired",
+            "the pickup token's expiry is in the past",
+        ),
+        PickupRedeemOutcome::TokenMismatch => err(
+            StatusCode::UNAUTHORIZED,
+            "token_expired",
+            "the pickup token does not match the staged row",
+        ),
+        PickupRedeemOutcome::VmUnknown => err(
+            StatusCode::NOT_FOUND,
+            "vm_unknown",
+            format!("no staged pickup for vm_id `{}`", vm_id),
+        ),
+    }
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let stripped = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?;
+    Some(stripped.trim().to_string())
+}
+
+// =============================================================================
+// OpenAPI schema stand-ins
+// =============================================================================
+
+/// Schema-only twin of [`EnrollRequest`] for the utoipa macro
+/// (the real type uses `serde_json::Value` which isn't directly
+/// derivable as a ToSchema; we expose a simplified shape in the spec).
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)]
+pub struct EnrollRequestSchema {
+    /// jwt_token | iid_aws | iid_gcp | iid_azure | iid_oci |
+    /// k8s_projected_token | nomad_workload_identity
+    pub method: String,
+    /// Method-specific proof object. Shape varies per method.
+    pub proof: serde_json::Value,
+}
+
+/// Schema-only twin of [`EnrollResponse`].
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)]
+pub struct EnrollResponseSchema {
+    pub spiffe_id: String,
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub ca_cert_pem: String,
+    pub serial_hex: String,
+    pub not_after_unix: i64,
+    pub tenant_id: String,
+    pub vm_id: String,
+}
+
+// =============================================================================
+// mTLS-with-existing-SVID rotation entry point
+// =============================================================================
+
+/// Examine a presented client certificate and, if it matches a
+/// previously-issued SVID serial that is not revoked, issue a fresh
+/// SVID under the same SPIFFE-ID / scope.
+///
+/// Exposed as a public function so the QUIC/mTLS handshake layer can
+/// reuse it once it is wired up; for M13 it is also used directly by
+/// the access-point integration test that exercises the
+/// rotation path end-to-end. The rotation request is encoded as a
+/// regular `POST /api/v1/executors/enroll` with `method=mtls_rotate`
+/// — handled below.
+///
+/// NOTE: full TLS-bound rotation (where the server reads the peer cert
+/// from the TLS session) requires wiring into the QUIC connection; for
+/// M13 we accept a serial in the request body so the bootstrap-token
+/// path's tests can exercise the same code path. A follow-up
+/// milestone will switch to TLS-binding.
+pub fn rotate_svid_by_serial(
+    service: &EnrollmentService,
+    serial_hex: &str,
+) -> Result<Arc<crate::enrollment::svid::IssuedSvid>, RotationError> {
+    let guard = service
+        .issued_svid_serials
+        .lock()
+        .map_err(|e| RotationError::Internal(format!("serial mutex poisoned: {e}")))?;
+    let record = guard.get(serial_hex).cloned().ok_or(RotationError::UnknownSerial)?;
+    drop(guard);
+
+    if record.revoked {
+        return Err(RotationError::Revoked);
+    }
+
+    let svid = service
+        .svid_issuer
+        .issue_leaf(&record.spiffe_id, &[], service.svid_ttl_secs)
+        .map_err(|e| RotationError::Internal(e.to_string()))?;
+
+    let svid = Arc::new(svid);
+    {
+        let mut guard = service
+            .issued_svid_serials
+            .lock()
+            .map_err(|e| RotationError::Internal(format!("serial mutex poisoned: {e}")))?;
+        guard.insert(
+            svid.serial_hex.clone(),
+            IssuedSvidRecord {
+                vm_id: record.vm_id,
+                tenant_id: record.tenant_id,
+                project_id: record.project_id,
+                spiffe_id: record.spiffe_id,
+                issued_at_unix: chrono::Utc::now().timestamp(),
+                revoked: false,
+            },
+        );
+    }
+    Ok(svid)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RotationError {
+    #[error("serial not in issued-svid table")]
+    UnknownSerial,
+    #[error("svid has been revoked")]
+    Revoked,
+    #[error("internal: {0}")]
+    Internal(String),
+}

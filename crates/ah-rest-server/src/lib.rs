@@ -22,6 +22,7 @@ pub mod conversation_export;
 pub mod dependencies;
 pub mod editor_retarget;
 pub mod email_inbound;
+pub mod enrollment;
 pub mod error;
 pub mod executor;
 pub mod fleet_assignment;

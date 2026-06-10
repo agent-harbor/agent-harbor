@@ -1598,6 +1598,286 @@ async fn e2e_mutual_spiffe_auth() -> Result<()> {
 }
 
 // =============================================================================
+// M13: bootstrap-token enrollment → SVID → QUIC handshake
+// =============================================================================
+
+/// END-TO-END TEST covering the M13 verification entry
+/// `access_point_handshake_accepts_bootstrap_jwt`.
+///
+/// Flow:
+/// 1. Spin up an in-process ah-rest-server with its EnrollmentService
+///    configured to use a known CA (which we can re-use on the
+///    access-point side).
+/// 2. Mint a bootstrap-token JWT against the same token issuer.
+/// 3. POST `/api/v1/executors/enroll` and pluck the issued SVID PEM
+///    out of the JSON response.
+/// 4. Build TLS materials from that SVID and stand up a QUIC server
+///    (the "access point") whose trust root is the rest-server's CA.
+/// 5. Open a QUIC connection from the executor to the access point;
+///    assert the handshake succeeds and the executor's peer-cert
+///    SPIFFE-URI matches what the bootstrap token requested.
+#[tokio::test(flavor = "multi_thread")]
+async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    use ah_rest_server::enrollment::EnrollmentService;
+    use ah_rest_server::enrollment::iid::AwsIidVerifier;
+    use ah_rest_server::enrollment::svid::SvidIssuer;
+    use ah_rest_server::enrollment::tokens::{BootstrapTokenIssuer, BootstrapTokenScope};
+    use ah_rest_server::mock_dependencies::MockServerDependencies;
+    use ah_rest_server::{DeploymentMode, Server, ServerConfig};
+
+    install_default_crypto_provider();
+
+    let (log, log_path, _log_file) =
+        create_log_file("access_point_handshake_accepts_bootstrap_jwt")?;
+    log_line(&log, "starting M13 bootstrap-jwt → SVID → handshake test");
+
+    if let Err(err) = UdpSocket::bind("127.0.0.1:0") {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            log_line(
+                &log,
+                &format!("skipping test: UDP bind not permitted: {err}"),
+            );
+            return Ok(());
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Step 1: stand up the rest-server with a known EnrollmentService.
+    // -----------------------------------------------------------------
+    let listener = TcpListener::bind("127.0.0.1:0").context("bind ephemeral rest port")?;
+    let rest_addr = listener.local_addr().context("read rest addr")?;
+    drop(listener);
+    log_line(&log, &format!("rest-server addr: {rest_addr}"));
+
+    let rest_config = ServerConfig {
+        bind_addr: rest_addr,
+        deployment_mode: DeploymentMode::SingleUser,
+        enable_cors: true,
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(rest_config.clone()).await.expect("mock deps");
+    let mut state = deps.into_state();
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        b"m13-handshake-test-secret".to_vec(),
+    ));
+    let svid_issuer = Arc::new(SvidIssuer::new_self_signed_ca("M13 Handshake Test CA"));
+    let aws_iid_verifier = Arc::new(AwsIidVerifier::new());
+    let trust_domain = "ah.local".to_string();
+
+    let enrollment = EnrollmentService {
+        token_issuer: token_issuer.clone(),
+        svid_issuer: svid_issuer.clone(),
+        aws_iid_verifier,
+        db: Arc::clone(&state.db),
+        trust_domain: trust_domain.clone(),
+        svid_ttl_secs: ah_rest_server::enrollment::DEFAULT_SVID_TTL_SECS,
+        issued_svid_serials: Arc::new(Mutex::new(std::collections::HashMap::new())),
+    };
+    state.enrollment_service = Some(enrollment.clone());
+
+    let rest_server = Server::with_state(rest_config, state).await.context("rest server")?;
+    let rest_handle = tokio::spawn(async move {
+        let _ = rest_server.run().await;
+    });
+
+    // Wait for health.
+    let http_client = reqwest::Client::new();
+    let healthz = format!("http://{}/api/v1/healthz", rest_addr);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(r) = http_client.get(&healthz).send().await {
+            if r.status().is_success() {
+                break;
+            }
+        }
+        if tokio::time::Instant::now() > deadline {
+            anyhow::bail!("rest server did not become healthy: {healthz}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    log_line(&log, "rest-server is healthy");
+
+    // -----------------------------------------------------------------
+    // Step 2: mint a bootstrap JWT against the same token issuer.
+    // -----------------------------------------------------------------
+    let vm_id = "vm-handshake-1";
+    let tenant_id = "tenant-handshake";
+    let minted = token_issuer
+        .mint(BootstrapTokenScope {
+            vm_id: vm_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            project_id: None,
+            feature_set_hint: vec![],
+            expires_at: None,
+        })
+        .context("mint bootstrap token")?;
+    log_line(&log, &format!("minted bootstrap JWT jti={}", minted.jti));
+
+    // -----------------------------------------------------------------
+    // Step 3: POST /enroll → pluck out the issued SVID.
+    // -----------------------------------------------------------------
+    let resp = http_client
+        .post(format!("http://{}/api/v1/executors/enroll", rest_addr))
+        .json(&serde_json::json!({
+            "method": "jwt_token",
+            "proof": { "token": minted.token },
+        }))
+        .send()
+        .await
+        .context("POST /enroll")?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.context("/enroll response json")?;
+    assert!(
+        status.is_success(),
+        "/enroll should return 2xx, got {status} body={body}"
+    );
+    let executor_cert_pem = body["cert_pem"].as_str().context("cert_pem present")?;
+    let executor_key_pem = body["key_pem"].as_str().context("key_pem present")?;
+    let issued_spiffe_id = body["spiffe_id"].as_str().context("spiffe_id present")?;
+    log_line(
+        &log,
+        &format!("issued SVID for spiffe_id={issued_spiffe_id}"),
+    );
+    let expected_spiffe = format!("spiffe://{}/ah/executor/{}", trust_domain, vm_id);
+    assert_eq!(issued_spiffe_id, expected_spiffe);
+
+    // Parse the PEMs into DER for rustls.
+    let executor_cert_der = ::pem::parse(executor_cert_pem).context("parse cert pem")?;
+    let executor_cert_der = executor_cert_der.contents().to_vec();
+    let executor_key_der = ::pem::parse(executor_key_pem).context("parse key pem")?;
+    let executor_key_der = executor_key_der.contents().to_vec();
+
+    // -----------------------------------------------------------------
+    // Step 4: stand up an access-point QUIC server whose trust root is
+    // the rest-server's CA (i.e. the CA that signed the issued SVID).
+    // -----------------------------------------------------------------
+    let access_point_spiffe_id = "spiffe://ah.local/ah/access-point";
+    // We mint the access-point's own server SVID off the SAME CA so
+    // both sides share a trust bundle.
+    let ap_svid = svid_issuer
+        .issue_leaf(access_point_spiffe_id, &["localhost".to_string()], 3600)
+        .context("mint AP server svid")?;
+    let ap_cert_der = ap_svid.cert_der.clone();
+    let ap_key_der = ::pem::parse(&ap_svid.key_pem).context("parse ap key pem")?;
+    let ap_key_der = ap_key_der.contents().to_vec();
+    let ca_cert_der = svid_issuer.ca_cert_der();
+
+    let mut ca_roots = RootCertStore::empty();
+    ca_roots
+        .add(rustls::pki_types::CertificateDer::from(ca_cert_der.clone()))
+        .context("add CA to trust store")?;
+
+    let ap_materials = TlsMaterials {
+        cert_chain: vec![rustls::pki_types::CertificateDer::from(ap_cert_der.clone())],
+        key: rustls::pki_types::PrivateKeyDer::try_from(ap_key_der.clone())
+            .map_err(|e| anyhow::anyhow!("AP key DER: {e}"))?,
+        ca_roots: ca_roots.clone(),
+        peer_policy: PeerPolicy::SanAllowlist {
+            allowed_dns: Vec::new(),
+            allowed_uris: vec!["spiffe://ah.local/ah/executor/*".to_string()],
+        },
+    };
+
+    let server_config = build_test_quic_server_config(&ap_materials, &ap_materials.peer_policy)
+        .context("AP server config")?;
+    let server_endpoint = Endpoint::server(server_config, "127.0.0.1:0".parse().expect("parse"))
+        .context("bind AP")?;
+    let server_addr = server_endpoint.local_addr().context("AP local addr")?;
+    log_line(&log, &format!("access point bound to {server_addr}"));
+
+    let (ap_conn_tx, mut ap_conn_rx) = tokio::sync::mpsc::channel::<quinn::Connection>(4);
+    let server_endpoint_clone = server_endpoint.clone();
+    let ap_accept_handle = tokio::spawn({
+        let log = log.clone();
+        async move {
+            while let Some(incoming) = server_endpoint_clone.accept().await {
+                match incoming.await {
+                    Ok(conn) => {
+                        log_line(&log, &format!("AP accepted conn id={:?}", conn.stable_id()));
+                        let _ = ap_conn_tx.send(conn).await;
+                    }
+                    Err(e) => log_line(&log, &format!("AP accept error: {e}")),
+                }
+            }
+        }
+    });
+
+    // -----------------------------------------------------------------
+    // Step 5: build the executor's QUIC client using the issued SVID.
+    // -----------------------------------------------------------------
+    let mut exec_roots = RootCertStore::empty();
+    exec_roots
+        .add(rustls::pki_types::CertificateDer::from(ca_cert_der.clone()))
+        .context("add CA to executor trust store")?;
+    let executor_chain = vec![rustls::pki_types::CertificateDer::from(
+        executor_cert_der.clone(),
+    )];
+    let executor_key = rustls::pki_types::PrivateKeyDer::try_from(executor_key_der.clone())
+        .map_err(|e| anyhow::anyhow!("exec key DER: {e}"))?;
+
+    let mut executor_tls = rustls::ClientConfig::builder()
+        .with_root_certificates(exec_roots)
+        .with_client_auth_cert(executor_chain, executor_key)
+        .context("executor TLS config")?;
+    executor_tls.alpn_protocols = vec![b"hq-29".to_vec()];
+
+    let exec_quic =
+        quinn::crypto::rustls::QuicClientConfig::try_from(executor_tls).context("exec QUIC")?;
+    let exec_client_config = quinn::ClientConfig::new(Arc::new(exec_quic));
+
+    let mut exec_endpoint =
+        Endpoint::client("127.0.0.1:0".parse().expect("parse")).context("bind exec")?;
+    exec_endpoint.set_default_client_config(exec_client_config);
+
+    log_line(&log, "executor initiating handshake against access point");
+    let connecting = exec_endpoint
+        .connect(server_addr, "localhost")
+        .context("exec connect initiation")?;
+    let exec_conn = tokio::time::timeout(Duration::from_secs(5), connecting)
+        .await
+        .context("exec connect timeout")?
+        .context("exec TLS handshake")?;
+    log_line(&log, "executor handshake complete");
+
+    // Confirm the access point saw the executor's SPIFFE ID.
+    let ap_conn = tokio::time::timeout(Duration::from_secs(5), ap_conn_rx.recv())
+        .await
+        .context("AP accept timeout")?
+        .context("AP accept channel closed")?;
+
+    let exec_peer = ap_conn.peer_identity().context("AP should see executor identity")?;
+    let exec_certs = exec_peer
+        .downcast_ref::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+        .context("peer identity should be cert list")?;
+    let exec_observed_spiffe = extract_spiffe_id_from_cert(exec_certs[0].as_ref())
+        .context("extract executor SPIFFE id from peer cert")?;
+    assert_eq!(
+        exec_observed_spiffe, expected_spiffe,
+        "AP must see the bootstrap-token-issued SPIFFE ID"
+    );
+    log_line(
+        &log,
+        &format!("AP validated executor SPIFFE id: {exec_observed_spiffe}"),
+    );
+
+    // Cleanup.
+    exec_conn.close(0u32.into(), b"done");
+    ap_conn.close(0u32.into(), b"done");
+    exec_endpoint.close(0u32.into(), b"shutdown");
+    server_endpoint.close(0u32.into(), b"shutdown");
+    ap_accept_handle.abort();
+    rest_handle.abort();
+
+    log_line(&log, "M13 bootstrap-jwt handshake test PASSED");
+    log_line(&log, &format!("log captured at {}", log_path.display()));
+    Ok(())
+}
+
+// =============================================================================
 // SPIFFE ID Verification Note
 // =============================================================================
 //

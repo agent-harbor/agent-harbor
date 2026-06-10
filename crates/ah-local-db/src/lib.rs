@@ -8,6 +8,7 @@
 
 pub mod connection;
 pub mod delegated_agents;
+pub mod enrollment;
 pub mod executor_features;
 pub mod migrations;
 pub mod models;
@@ -62,6 +63,13 @@ pub use delegated_agents::{
     AUDIT_LOG_DEFAULT_LIMIT, AUDIT_LOG_MAX_LIMIT, AuditLogFilter, AuditLogPage,
     DelegatedAgentPatch, DelegatedAgentsStore, ListAgentsFilter, NewAuditLogEntry,
     NewDelegatedAgent, NewDelegatedAgentSession, NewWorkspaceTemplate, WorkspaceTemplatePatch,
+};
+
+/// Cloud-VM enrollment persistence (M13): bootstrap-token jti store
+/// and second-stage pickup staging.
+pub use enrollment::{
+    BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore,
+    PickupRedeemOutcome,
 };
 
 /// Executor capability advertisement persistence (M8.d).

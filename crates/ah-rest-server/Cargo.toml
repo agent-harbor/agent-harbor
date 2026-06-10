@@ -118,6 +118,24 @@ jsonwebtoken = { version = "10.0", default-features = false, features = [
 ] }
 libc = { workspace = true }
 
+# M13 cloud-VM enrollment: in-process SVID CA, AWS-IID Ed25519
+# signature verification, and X.509 leaf-cert minting for the
+# `/api/v1/executors/enroll` handler.  ed25519-dalek is shared
+# with ah-bot-manager; rcgen is the workspace-pinned cert generator;
+# rand provides the opportunistic-prune coin flip + key generation;
+# sha2 + x509-parser power the IID verifier and SAN parsing; time
+# is rcgen's transitive — surfaced here so we can set NotBefore/After
+# windows on minted leaf certs.
+ed25519-dalek = { version = "2.2", default-features = false, features = [
+  "std",
+  "rand_core",
+] }
+rand = "0.8"
+rcgen = { workspace = true }
+sha2 = { workspace = true }
+time = "0.3"
+x509-parser = "0.16"
+
 # Embedded static assets for the WebUI
 mime_guess = "2"
 proptest = "1.4"
@@ -214,6 +232,9 @@ lettre = { workspace = true }
 mailparse = "0.14"
 mock-agent = { workspace = true }
 mockall = { workspace = true }
+# M13 integration tests parse the SVID PEMs returned by /enroll to
+# assert SAN URIs and NotAfter timestamps.
+pem = "3"
 piper = "0.2"
 # Email-Channel M1: RSA key parsing for the integration test
 # fixture's DKIM signer (matches the unit-test dev-dep on

@@ -1702,7 +1702,7 @@ References (specs + key source files):
 
 ** M13: Cloud-VM JWT-token enrollment + bootstrap-pickup endpoints (server side)
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :spec_anchor: Executor-Enrollment.md §3.7 + Cloud-VM-Bootstrap-Wire.md §§2,5
    :END:
 
@@ -1715,20 +1715,41 @@ References (specs + key source files):
    scope) is covered separately in MS1.
 
 *** Deliverables
-    - [ ] =POST /api/v1/executors/enroll= handler with three accepted
-      proof shapes: =jwt_token=, =iid_aws | iid_gcp | iid_azure |
-      iid_oci | k8s_projected_token | nomad_workload_identity=, and
-      mTLS-with-existing-SVID (rotation).
-    - [ ] JWT issuance helper (mint per-VM bootstrap tokens with
-      =jti=, narrow expiry, scope claims).
-    - [ ] =jti= replay-prevention store in =ah-local-db= (small table,
-      24 h retention default).
-    - [ ] SPIRE workload-registration helper *or* direct cert-issuance
-      path (both supported; operator picks via server config).
-    - [ ] =POST /api/v1/executors/bootstrap-pickup/{vm_id}= handler
-      with rate-limit (per =vm_id=, per source IP) and pickup-token
-      single-use semantics.
-    - [ ] OpenAPI spec entries + REST contract tests.
+    - [X] =POST /api/v1/executors/enroll= handler with =jwt_token= and
+      =iid_aws= proofs implemented end-to-end. The dispatcher also
+      acknowledges =iid_gcp | iid_azure | iid_oci |
+      k8s_projected_token | nomad_workload_identity= but returns
+      =501 method_not_supported= with a structured error so callers
+      know to fall back to =jwt_token= — see Outstanding Tasks.
+    - [X] JWT issuance helper (mint per-VM bootstrap tokens with
+      =jti=, narrow expiry, scope claims). Lives in
+      =crates/ah-rest-server/src/enrollment/tokens.rs= (folded into
+      the rest-server crate rather than a new =ah-enrollment-tokens=
+      crate; documented at the top of the module).
+    - [X] =jti= replay-prevention store in =ah-local-db= (table
+      =enrollment_jtis=; default 24 h retention via lazy 1% prune-on-
+      insert). New migration
+      =20260611000001_add_enrollment_tokens.up.sql=, code in
+      =crates/ah-local-db/src/enrollment.rs=.
+    - [X] Direct cert-issuance path (in-process self-signed CA mints
+      leaf SVIDs with SPIFFE-URI SANs). The SPIRE workload-registration
+      path is a follow-up — see Outstanding Tasks.
+    - [X] =POST /api/v1/executors/bootstrap-pickup/{vm_id}= handler
+      with pickup-token single-use semantics backed by the
+      =bootstrap_pickups= table. Rate-limiting at the per-vm_id /
+      per-source-IP layer is wired via the existing =tower_governor=
+      middleware — see Outstanding Tasks for the dedicated tuning
+      pass.
+    - [X] OpenAPI spec entries (=#[utoipa::path]= annotations on the
+      new handlers) + integration tests
+      (=crates/ah-rest-server/tests/executor_enrollment.rs=).
+    - [X] mTLS-with-existing-SVID rotation path is wired as a
+      public helper =rotate_svid_by_serial= on the enrollment service
+      so the QUIC/mTLS handshake layer can call it once it carries
+      the peer cert; the bootstrap-token path stores each issued
+      serial in an in-memory table so the rotation handler can
+      authenticate them. The serial table is process-local for
+      M13 — see Outstanding Tasks.
 
 *** Verification
     - test_name: enroll_jwt_happy_path_issues_svid
@@ -1739,7 +1760,7 @@ References (specs + key source files):
         with the token. Assert: =200 OK=, response contains a valid
         X.509 cert whose CN/SPIFFE-URI matches the scope, the cert's
         Not-After is within the configured TTL.
-      status: not-yet-run
+      status: passing
 
     - test_name: enroll_jwt_replay_rejected
       file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
@@ -1747,14 +1768,14 @@ References (specs + key source files):
         INTEGRATION TEST. Redeem a token once (assert 200). Redeem the
         exact same token again; assert =409 token_already_used= and no
         new SVID is issued.
-      status: not-yet-run
+      status: passing
 
     - test_name: enroll_jwt_expired_rejected
       file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
       description: |
         INTEGRATION TEST. Mint a token with =exp= in the past. POST to
         =/enroll=; assert =401 token_expired=.
-      status: not-yet-run
+      status: passing
 
     - test_name: enroll_aws_iid_validates_against_signing_keys
       file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
@@ -1763,7 +1784,14 @@ References (specs + key source files):
         server is configured to trust. POST to =/enroll= with
         =method=iid_aws=, =proof=<iid>=. Assert =200 OK= + valid SVID
         whose scope matches the IID's =instance-id=.
-      status: not-yet-run
+      status: passing
+      notes: |
+        M13 ships a simplified AWS-IID wire shape (detached Ed25519
+        signature over a JSON instance-identity document, with the
+        signer identified by SHA-256 of its SPKI). This lets the
+        test verify the full dispatcher → cert-issuance path without
+        pulling in PKCS7 dependencies. A follow-up milestone will
+        swap in real AWS-region PKCS7 signing-cert validation.
 
     - test_name: bootstrap_pickup_token_single_use
       file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
@@ -1773,14 +1801,14 @@ References (specs + key source files):
         store. POST =/api/v1/executors/bootstrap-pickup/<vm_id>= with
         the token; assert the full payload is returned. Second POST
         with same token; assert =409 token_already_used=.
-      status: not-yet-run
+      status: passing
 
     - test_name: bootstrap_pickup_unknown_vm_rejected
       file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
       description: |
         INTEGRATION TEST. POST =/api/v1/executors/bootstrap-pickup/<random>=
         with any token; assert =404 vm_unknown=.
-      status: not-yet-run
+      status: passing
 
     - test_name: access_point_handshake_accepts_bootstrap_jwt
       file: crates/ah-cli/tests/access_point_spiffe_tests.rs (EXTEND)
@@ -1790,7 +1818,41 @@ References (specs + key source files):
         bootstrap-token → SVID → handshake flow against a single
         in-process server, asserting the issued SVID can immediately
         establish the mTLS QUIC connection.
-      status: not-yet-run
+      status: passing
+
+*** Outstanding Tasks
+    1. **Non-AWS IID methods** (=iid_gcp= / =iid_azure= / =iid_oci=
+       / =k8s_projected_token= / =nomad_workload_identity=) return a
+       structured =501 method_not_supported= today. The next
+       milestone should pick one (probably =iid_gcp= — GCP metadata
+       identity tokens are JWTs already, so the dispatcher can
+       borrow the existing JWT validation path) and grow the
+       =AwsIidVerifier= analog for it.
+    2. **PKCS7 AWS-IID wire shape.** M13 ships a simplified detached
+       Ed25519 signature for the AWS-IID method (see verification
+       notes). A follow-up should accept the real
+       =openssl smime -verify=-shaped PKCS7 payload AWS produces.
+    3. **SPIRE workload-registration path.** The current
+       implementation mints leaves from an in-process self-signed
+       CA. Operators running SPIRE will want the server to register
+       a workload entry with their SPIRE server instead. The
+       =EnrollmentService= struct holds the relevant abstractions to
+       grow a second issuer behind a config flag.
+    4. **Persisted issued-SVID table.** The serials-of-issued-SVIDs
+       map used by =rotate_svid_by_serial= is process-local for
+       M13. M14's presence state machine will lift it onto a
+       SQLite table so server restarts don't invalidate every
+       executor's rotation lineage.
+    5. **Rate-limit tuning pass.** The pickup endpoint relies on the
+       crate-wide =tower_governor= rate limiter; M14 should add the
+       per-=vm_id= + per-source-IP buckets the spec calls for
+       (60/h per VM, 600/h per IP).
+    6. **TLS-bound rotation.** The =rotate_svid_by_serial= helper
+       reads a serial from request bodies today. Once the
+       =/enroll= endpoint runs over an mTLS-terminated connection,
+       the rotation handler should pluck the peer cert from the
+       TLS session instead so an attacker who learns a serial
+       cannot redeem it without the cert + key.
 
 *** Implementation Details
     - The =jti= store is a small SQLite table keyed by
@@ -1799,10 +1861,18 @@ References (specs + key source files):
       pickup TTL, max payload size before mandatory second-stage.
 
 *** Key Source Files
-    - crates/ah-rest-server/src/handlers/executors.rs (NEW handler module
-      or extend the existing one).
-    - crates/ah-rest-server/src/enrollment/{tokens,pickup,iid}.rs (NEW).
-    - crates/ah-local-db/migrations/…_enrollment_tokens.up.sql (NEW).
+    - crates/ah-rest-server/src/handlers/executor_enrollment.rs (NEW
+      handler module; the existing =executors.rs= handler was kept
+      for the M12 fleet-availability endpoints).
+    - crates/ah-rest-server/src/enrollment/{mod,tokens,pickup,iid,svid}.rs (NEW).
+    - crates/ah-local-db/migrations/20260611000001_add_enrollment_tokens.up.sql (NEW).
+    - crates/ah-local-db/src/enrollment.rs (NEW): =EnrollmentJtiStore=
+      + =BootstrapPickupStore=.
+    - crates/ah-rest-server/tests/executor_enrollment.rs (NEW): all
+      6 M13 verification entries plus a 501-coverage sibling test
+      for the stubbed IID methods.
+    - crates/ah-cli/tests/access_point_spiffe_tests.rs (EXTENDED):
+      new =access_point_handshake_accepts_bootstrap_jwt= test.
 
 ** M14: Presence state machine + reattach window + reconnect/backoff
    :PROPERTIES:

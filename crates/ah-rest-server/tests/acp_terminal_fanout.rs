@@ -59,6 +59,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
             ah_rest_server::state::StartingPointOwnershipRegistry::new(),
         ),
         host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
+        enrollment_service: None,
         sandbox_host_capacity: Arc::new(
             ah_rest_server::sandbox_defaults::SystemSandboxHostCapacityProvider,
         ),
