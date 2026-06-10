@@ -267,6 +267,9 @@ pub struct RestTaskHarness {
     /// Session ID from launched task
     session_id: Option<String>,
 
+    /// Task ID from launched task
+    task_id: Option<String>,
+
     /// Accumulated events from all prompts
     all_events: Vec<TestEvent>,
 
@@ -406,6 +409,7 @@ impl RestTaskHarness {
             rest_client: None,
             task_manager: None,
             session_id: None,
+            task_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
             _isolated_agent_harbor: None,
@@ -443,6 +447,7 @@ impl RestTaskHarness {
             rest_client: None,
             task_manager: None,
             session_id: None,
+            task_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
             _isolated_agent_harbor: None,
@@ -713,6 +718,7 @@ impl RestTaskHarness {
         }
 
         let session_id = response.session_ids[0].clone();
+        let task_id = response.task_id.clone();
         info!("Task created successfully with session ID: {}", session_id);
 
         // Query the session to get the provisioned workspace path.
@@ -767,6 +773,7 @@ impl RestTaskHarness {
         }
 
         self.session_id = Some(session_id);
+        self.task_id = Some(task_id);
 
         Ok(())
     }
@@ -1183,6 +1190,11 @@ impl RestTaskHarness {
         self.session_id.as_deref()
     }
 
+    /// Get the launched task id, if the REST task has been created.
+    pub fn task_id(&self) -> Option<&str> {
+        self.task_id.as_deref()
+    }
+
     /// Get the REST client for the harness server, if it is still running.
     pub fn rest_client(&self) -> Option<&RestClient> {
         self.rest_client.as_ref()
@@ -1212,6 +1224,7 @@ impl RestTaskHarness {
         self.task_manager = None;
         self.rest_client = None;
         self.session_id = None;
+        self.task_id = None;
 
         for handle in self.abort_handles.drain(..) {
             handle.abort();
@@ -1572,6 +1585,7 @@ impl RestTaskHarnessBuilder {
                     rest_client: None,
                     task_manager: None,
                     session_id: None,
+                    task_id: None,
                     all_events: Vec::new(),
                     last_stop_reason: None,
                     _isolated_agent_harbor: None,
@@ -1607,6 +1621,7 @@ impl RestTaskHarnessBuilder {
                     rest_client: None,
                     task_manager: None,
                     session_id: None,
+                    task_id: None,
                     all_events: Vec::new(),
                     last_stop_reason: None,
                     _isolated_agent_harbor: None,

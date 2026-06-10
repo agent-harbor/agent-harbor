@@ -2533,9 +2533,21 @@ fn git_worktree_session_diff(session: &Session) -> ServerResult<GitWorktreeDiff>
     let workspace = git_worktree_workspace(session)?;
     let index = GitWorktreeDiffIndex::prepare(&workspace)?;
     let env = [("GIT_INDEX_FILE", index.path_str())];
-    let diff = run_git_with_env(&workspace, &["diff", "--binary", "HEAD"], &env)?;
-    let stat = run_git_with_env(&workspace, &["diff", "--stat", "HEAD"], &env)?;
-    let numstat = run_git_with_env(&workspace, &["diff", "--numstat", "HEAD"], &env)?;
+    let diff = run_git_with_env(
+        &workspace,
+        &["diff", "--find-renames=20%", "--binary", "HEAD"],
+        &env,
+    )?;
+    let stat = run_git_with_env(
+        &workspace,
+        &["diff", "--find-renames=20%", "--stat", "HEAD"],
+        &env,
+    )?;
+    let numstat = run_git_with_env(
+        &workspace,
+        &["diff", "--find-renames=20%", "--numstat", "HEAD"],
+        &env,
+    )?;
     let status = run_git_with_env(&workspace, &["status", "--porcelain=v1"], &env)?;
     let files = git_worktree_file_stats(&workspace, &status, &numstat)?;
 
@@ -2787,13 +2799,13 @@ fn git_worktree_file_stats(
         if parts.len() < 3 {
             continue;
         }
-        let path = parts[2].to_string();
+        let (path, old_path) = parse_git_numstat_path(parts[2]);
         let binary = parts[0] == "-" || parts[1] == "-";
         stats.insert(
             path.clone(),
             SnapshotDiffFileStat {
                 path,
-                old_path: None,
+                old_path,
                 status: "modified".to_string(),
                 lines_added: parts[0].parse().unwrap_or(0),
                 lines_removed: parts[1].parse().unwrap_or(0),
@@ -2840,6 +2852,14 @@ fn git_worktree_file_stats(
     let mut files = stats.into_values().collect::<Vec<_>>();
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
+}
+
+fn parse_git_numstat_path(raw_path: &str) -> (String, Option<String>) {
+    if let Some((old_path, new_path)) = raw_path.split_once(" => ") {
+        return (new_path.to_string(), Some(old_path.to_string()));
+    }
+
+    (raw_path.to_string(), None)
 }
 
 fn git_worktree_workspace(session: &Session) -> ServerResult<PathBuf> {

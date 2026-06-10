@@ -191,6 +191,15 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// Get parsed milestone progress for a task.
+    pub async fn get_task_milestones(
+        &self,
+        task_id: &str,
+    ) -> RestClientResult<MilestoneProgressResponse> {
+        let url = format!("/api/v1/tasks/{}/milestones", task_id);
+        self.get(&url).await
+    }
+
     /// Pause all actionable sessions belonging to a task.
     pub async fn pause_task(
         &self,

@@ -91,6 +91,69 @@ fn test_generated_openapi_output_validates_current_contract_types() {
 }
 
 #[test]
+fn test_codetracer_worktree_file_contract_openapi_fields() {
+    let openapi = serde_json::to_value(ah_rest_api_contract::openapi_schema())
+        .expect("serialize OpenAPI schema");
+    let schemas = openapi
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .expect("generated OpenAPI output must contain components.schemas");
+
+    for schema in [
+        "CreateTaskRequest",
+        "SessionInfoResponse",
+        "MilestoneProgressResponse",
+        "SessionDiffResponse",
+        "SnapshotDiffFileStat",
+        "ListSessionFilesQuery",
+        "SessionFileQuery",
+        "SessionFileDiffQuery",
+        "SessionFileMetadata",
+        "ListSessionFilesResponse",
+        "SessionFileDiffResponse",
+    ] {
+        assert!(
+            schemas.contains_key(schema),
+            "CodeTracer-required REST schema {schema} should be generated"
+        );
+    }
+
+    let create_task = &schemas["CreateTaskRequest"];
+    assert!(
+        serde_json::to_string(create_task)
+            .expect("serialize CreateTaskRequest schema")
+            .contains("working_copy_mode"),
+        "CreateTaskRequest schema must expose working_copy_mode for git_worktree sessions"
+    );
+
+    let file_metadata = serde_json::to_string(&schemas["SessionFileMetadata"])
+        .expect("serialize SessionFileMetadata schema");
+    for field in [
+        "path",
+        "oldPath",
+        "status",
+        "linesAdded",
+        "linesRemoved",
+        "binary",
+        "sizeBytes",
+        "contentType",
+        "sessionId",
+        "baseSnapshot",
+        "snapshot",
+    ] {
+        assert!(
+            file_metadata.contains(field),
+            "SessionFileMetadata schema should expose CodeTracer field {field}"
+        );
+    }
+
+    assert!(
+        !file_metadata.contains("agentFsOnly") && !file_metadata.contains("snapshotDaemon"),
+        "CodeTracer changed-file schema must not rely on AgentFS-only fields"
+    );
+}
+
+#[test]
 fn test_workspace_config_public_contract_omits_execution_host_id() {
     let workspace = WorkspaceConfig {
         snapshot_preference: vec!["zfs".to_string(), "btrfs".to_string()],

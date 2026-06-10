@@ -205,6 +205,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CreateSnapshotRequest,
             SnapshotReference,
             SnapshotMetadata,
+            SnapshotDiffFileStat,
             ListSnapshotsResponse,
             DeleteSnapshotResponse,
             SnapshotDiffQuery,
