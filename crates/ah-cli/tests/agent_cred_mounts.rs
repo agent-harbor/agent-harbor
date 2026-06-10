@@ -34,7 +34,7 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use ah_cli::agent::cred_mounts::{
-    BOOTSTRAP_SCRIPT_SOURCE, REMOTE_BOOTSTRAP_PATH, CredentialMountManifest,
+    BOOTSTRAP_SCRIPT_SOURCE, CredentialMountManifest, REMOTE_BOOTSTRAP_PATH,
     ensure_credential_mounts, filter_present, standard_credential_manifest_with_home,
 };
 use ah_cli::agent::in_vm_tunnel::{
@@ -137,7 +137,10 @@ impl StubOrchestrator {
             os: Some("macos".to_string()),
             ssh_endpoint: None,
         };
-        Self { vm_id: vm_id.to_string(), info }
+        Self {
+            vm_id: vm_id.to_string(),
+            info,
+        }
     }
 }
 
@@ -180,7 +183,11 @@ impl VmOrchestrator for StubOrchestrator {
         Ok(vec![self.info.clone()])
     }
     fn exec(&self, _vm: &VmId, _cmd: &[&str], _opts: &ExecOptions) -> Result<ExecResult, VmError> {
-        Ok(ExecResult { exit_code: 0, stdout: vec![], stderr: vec![] })
+        Ok(ExecResult {
+            exit_code: 0,
+            stdout: vec![],
+            stderr: vec![],
+        })
     }
     fn copy_to_vm(&self, _vm: &VmId, _host: &Path, _guest: &str) -> Result<(), VmError> {
         Ok(())
@@ -266,7 +273,10 @@ fn standard_credential_manifest_lists_six_entries() {
     for (i, (host, mount_name, mode)) in expected.iter().enumerate() {
         let entry = &manifest.entries[i];
         assert_eq!(entry.host_path, PathBuf::from(*host), "entry {i} host_path");
-        assert_eq!(entry.guest_mount_name, *mount_name, "entry {i} guest_mount_name");
+        assert_eq!(
+            entry.guest_mount_name, *mount_name,
+            "entry {i} guest_mount_name"
+        );
         assert_eq!(entry.mode, *mode, "entry {i} mode");
     }
 
@@ -278,7 +288,10 @@ fn standard_credential_manifest_lists_six_entries() {
         assert_eq!(vm_mount.name, entry.guest_mount_name);
         assert_eq!(vm_mount.host_path, entry.host_path.as_path());
         assert_eq!(vm_mount.mode, entry.mode);
-        assert_eq!(vm_mount.mode.is_writable(), entry.mode == VmMountMode::ReadWrite);
+        assert_eq!(
+            vm_mount.mode.is_writable(),
+            entry.mode == VmMountMode::ReadWrite
+        );
     }
 }
 
@@ -307,8 +320,16 @@ async fn ensure_credential_mounts_skips_missing_host_paths() {
         .expect("ensure_credential_mounts must succeed when VM exists");
 
     // 2 present, 4 missing.
-    assert_eq!(report.present.len(), 2, "exactly 2 mounts should be present");
-    assert_eq!(report.missing.len(), 4, "exactly 4 mounts should be missing");
+    assert_eq!(
+        report.present.len(),
+        2,
+        "exactly 2 mounts should be present"
+    );
+    assert_eq!(
+        report.missing.len(),
+        4,
+        "exactly 4 mounts should be missing"
+    );
 
     let present_names: Vec<&str> =
         report.present.iter().map(|m| m.guest_mount_name.as_str()).collect();
@@ -324,7 +345,12 @@ async fn ensure_credential_mounts_skips_missing_host_paths() {
     // The remaining 4 must all show up as missing.
     let missing_names: Vec<&str> =
         report.missing.iter().map(|m| m.guest_mount_name.as_str()).collect();
-    for n in ["ah-config", "agent-homes", "gemini-config", "copilot-config"] {
+    for n in [
+        "ah-config",
+        "agent-homes",
+        "gemini-config",
+        "copilot-config",
+    ] {
         assert!(
             missing_names.contains(&n),
             "{n} must be in missing, got {missing_names:?}"
@@ -334,9 +360,12 @@ async fn ensure_credential_mounts_skips_missing_host_paths() {
     // If we map the present rows through VmMount they would form the
     // VmCreateOptions::mounts vec — assert that conversion produces a
     // 2-element vec with the expected names + modes (the M5 outcome).
-    let vm_mounts: Vec<VmMount<'_>> =
-        report.present.iter().map(cred_mount_to_vm_mount).collect();
-    assert_eq!(vm_mounts.len(), 2, "VmCreateOptions::mounts must carry 2 entries");
+    let vm_mounts: Vec<VmMount<'_>> = report.present.iter().map(cred_mount_to_vm_mount).collect();
+    assert_eq!(
+        vm_mounts.len(),
+        2,
+        "VmCreateOptions::mounts must carry 2 entries"
+    );
     for vm_mount in &vm_mounts {
         assert!(
             vm_mount.mode == VmMountMode::ReadWrite,
@@ -384,8 +413,7 @@ async fn ensure_credential_mounts_preserves_read_only_for_copilot() {
     assert_eq!(report.present.len(), 6, "all 6 mounts must be present");
     assert!(report.missing.is_empty(), "no mounts should be missing");
 
-    let vm_mounts: Vec<VmMount<'_>> =
-        report.present.iter().map(cred_mount_to_vm_mount).collect();
+    let vm_mounts: Vec<VmMount<'_>> = report.present.iter().map(cred_mount_to_vm_mount).collect();
 
     let copilot = vm_mounts
         .iter()
@@ -529,7 +557,10 @@ fn bootstrap_script_symlinks_idempotently() {
     run_script("second run");
 
     let meta2 = fs::symlink_metadata(&link_ah).expect("ah-config symlink (run 2)");
-    assert!(meta2.file_type().is_symlink(), "still a symlink after re-run");
+    assert!(
+        meta2.file_type().is_symlink(),
+        "still a symlink after re-run"
+    );
     assert_eq!(
         fs::read_link(&link_ah).expect("read_link ah-config run 2"),
         share.join("ah-config"),
@@ -639,16 +670,14 @@ fn run_vm_task_invokes_bootstrap_before_agent_start() {
     // appears in two places: once inside `chmod +x` and once as a
     // standalone exec). The agent-start invocation must come after
     // BOTH.
-    let agent_pos = remote_cmd.find(agent_marker).unwrap_or_else(|| {
-        panic!("remote_cmd must invoke `ah agent start`, got: {remote_cmd}")
-    });
+    let agent_pos = remote_cmd
+        .find(agent_marker)
+        .unwrap_or_else(|| panic!("remote_cmd must invoke `ah agent start`, got: {remote_cmd}"));
     let bootstrap_exec_pos = remote_cmd[chmod_pos + chmod_marker.len()..]
         .find(&exec_marker)
         .map(|p| chmod_pos + chmod_marker.len() + p)
         .unwrap_or_else(|| {
-            panic!(
-                "remote_cmd must invoke the bootstrap script after chmod, got: {remote_cmd}"
-            )
+            panic!("remote_cmd must invoke the bootstrap script after chmod, got: {remote_cmd}")
         });
 
     assert!(
@@ -682,16 +711,33 @@ fn run_vm_task_invokes_bootstrap_before_agent_start() {
         remote_cmd_via_exec, remote_cmd,
         "build_ssh_agent_exec_argv must reuse build_remote_agent_command verbatim"
     );
-    let lc_idx = exec_argv
-        .iter()
-        .position(|s| s == OsStr::new("-lc"))
-        .expect("ssh argv must use `bash -lc <cmd>`");
-    assert_eq!(exec_argv[lc_idx - 1], OsStr::new("bash"));
-    assert_eq!(
-        exec_argv[lc_idx + 1].to_string_lossy(),
-        remote_cmd,
-        "the remote command appended to argv must match"
+    // The ssh argv ends with a single `bash -lc '<cmd>'` slot — see
+    // `build_ssh_agent_exec_argv` for the rationale (ssh joins trailing
+    // args with spaces, which would re-tokenize an unquoted command).
+    // The inner `<cmd>` is shell-quoted into the slot, so distinctive
+    // substrings show up with each `'` rewritten as `'\''`; we check
+    // unquoted markers that survive that escaping.
+    let last = exec_argv
+        .last()
+        .expect("ssh argv must end with `bash -lc <cmd>`")
+        .to_string_lossy();
+    assert!(
+        last.starts_with("bash -lc '") && last.ends_with('\''),
+        "ssh argv must end with a single `bash -lc '<cmd>'` slot, got: {last}"
     );
+    for marker in [
+        "chmod +x",
+        REMOTE_BOOTSTRAP_PATH,
+        "AH_DAEMON_URL=",
+        "ah agent start",
+        "--agent claude",
+    ] {
+        assert!(
+            last.contains(marker),
+            "wrapped remote command must contain {marker:?}, got: {last}"
+        );
+    }
+    let _ = remote_cmd;
 }
 
 // ---------------------------------------------------------------------------

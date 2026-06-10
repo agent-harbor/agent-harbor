@@ -33,9 +33,9 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
 
-use anyhow::{Context, Result, anyhow};
 use ah_domain_types::AgentSoftware;
 use ah_vm::orchestrator::SshEndpoint;
+use anyhow::{Context, Result, anyhow};
 use tokio::process::{Child, Command};
 
 use super::cred_mounts::{BOOTSTRAP_SCRIPT_SOURCE, REMOTE_BOOTSTRAP_PATH};
@@ -167,6 +167,20 @@ pub fn build_remote_agent_command(
         out.push_str(" --prompt ");
         out.push_str(&shell_quote(prompt));
     }
+    // Forward the snapshot provider so the in-VM `ah agent start` does
+    // not fall back to AgentFS (Linux/Windows-only) on macOS guests when
+    // the host operator already picked `git`. Without this, the in-VM
+    // invocation fails with "Provider 'agentfs' is only available on
+    // Linux/Windows".
+    out.push_str(" --fs-snapshots ");
+    out.push_str(args.fs_snapshots.as_config_str());
+    // Forward --cwd so callers can point the in-VM agent at a workspace
+    // path that exists inside the guest (the host's CWD is typically
+    // not valid inside the VM unless explicitly mounted).
+    if let Some(cwd) = args.cwd.as_ref() {
+        out.push_str(" --cwd ");
+        out.push_str(&shell_quote(&cwd.to_string_lossy()));
+    }
     out
 }
 
@@ -212,9 +226,15 @@ pub fn build_ssh_agent_exec_argv(
 ) -> (Vec<OsString>, String) {
     let mut argv = build_ssh_agent_exec_options(ssh);
     let remote_cmd = build_remote_agent_command(daemon_port, args, agent_software);
-    argv.push("bash".into());
-    argv.push("-lc".into());
-    argv.push(remote_cmd.clone().into());
+    // `ssh` joins all trailing argv elements with spaces before sending
+    // them to the remote shell, so `bash`, `-lc`, `<cmd>` would be
+    // concatenated *unquoted* and the remote shell would parse it as
+    // `bash -lc <first-word-of-cmd>` with subsequent tokens becoming
+    // positional parameters. Wrap the whole thing in a single argv slot
+    // with the script argument shell-quoted, so the remote shell sees
+    // `bash -lc '<cmd>'` verbatim.
+    let wrapped = format!("bash -lc {}", shell_quote(&remote_cmd));
+    argv.push(wrapped.into());
     (argv, remote_cmd)
 }
 
@@ -310,11 +330,7 @@ pub async fn upload_bootstrap_script(ssh: &SshEndpoint) -> Result<tempfile::Name
     if !output.status.success() {
         return Err(anyhow!(
             "scp upload of ah-vm-cred-bootstrap failed (exit {}): {}{}",
-            output
-                .status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "<signal>".into()),
+            output.status.code().map(|c| c.to_string()).unwrap_or_else(|| "<signal>".into()),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         ));
@@ -413,7 +429,10 @@ pub async fn spawn_ssh_reverse_tunnel(
             )
         })?;
 
-    Ok(SshReverseTunnel { child: Some(child), daemon_port })
+    Ok(SshReverseTunnel {
+        child: Some(child),
+        daemon_port,
+    })
 }
 
 /// Run `ah agent start [args]` inside the VM over SSH, foregrounded so
@@ -558,7 +577,11 @@ mod tests {
                 break;
             }
         }
-        assert!(found_R, "expected `-R 9911:127.0.0.1:9911` in argv, got {:?}", argv);
+        assert!(
+            found_R,
+            "expected `-R 9911:127.0.0.1:9911` in argv, got {:?}",
+            argv
+        );
     }
 
     #[test]

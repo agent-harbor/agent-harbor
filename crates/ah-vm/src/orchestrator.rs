@@ -690,8 +690,8 @@ mod tests {
         assert_ne!(ro_mount.mode, VmMountMode::ReadWrite);
 
         // VmMountMode: serde round-trip.
-        let json = serde_json::to_string(&VmMountMode::ReadWrite)
-            .expect("VmMountMode should serialize");
+        let json =
+            serde_json::to_string(&VmMountMode::ReadWrite).expect("VmMountMode should serialize");
         let deser: VmMountMode =
             serde_json::from_str(&json).expect("VmMountMode should deserialize");
         assert_eq!(deser, VmMountMode::ReadWrite);

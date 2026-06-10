@@ -1035,12 +1035,18 @@ impl AgentStartArgs {
             "Agent run starting"
         );
 
-        // Prepare isolated workspace if not in-place mode
-        let prepared_workspace = if self.working_copy != WorkingCopyMode::InPlace {
-            self.prepare_isolated_workspace().await?
-        } else {
-            None
-        };
+        // Prepare isolated workspace if not in-place mode. Skipped for
+        // `--sandbox-type vm` because the in-VM `ah` instance does its
+        // own workspace prep against the guest filesystem; any host-side
+        // path (e.g. `--cwd /Users/admin/workspace`) is unlikely to
+        // resolve on the host and would just fail here.
+        let skip_workspace_prep_for_vm = self.sandbox && self.sandbox_type == "vm";
+        let prepared_workspace =
+            if self.working_copy != WorkingCopyMode::InPlace && !skip_workspace_prep_for_vm {
+                self.prepare_isolated_workspace().await?
+            } else {
+                None
+            };
 
         tracing::info!(
             target: "ah::agent::phases",

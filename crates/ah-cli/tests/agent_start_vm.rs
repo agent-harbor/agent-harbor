@@ -633,7 +633,11 @@ fn e2e_vm_task_execution() {
         let remote_cmd =
             "export AH_DAEMON_URL=http://127.0.0.1:9911 && exec ah agent start --agent claude";
         let result = mock
-            .exec(&vm_id, &["bash", "-lc", remote_cmd], &ah_vm::ExecOptions::default())
+            .exec(
+                &vm_id,
+                &["bash", "-lc", remote_cmd],
+                &ah_vm::ExecOptions::default(),
+            )
             .expect("exec should succeed");
 
         assert_eq!(result.exit_code, 0);

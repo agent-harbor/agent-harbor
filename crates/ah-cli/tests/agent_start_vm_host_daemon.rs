@@ -161,10 +161,9 @@ fn inproc_spawner(
     last_spawn_pid: Arc<AtomicU32>,
 ) -> impl FnOnce(
     EnsureDaemonOptions,
-)
-    -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
-       + Send
-       + 'static {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
++ Send
++ 'static {
     move |opts: EnsureDaemonOptions| {
         let spawn_count = spawn_count.clone();
         let last_spawn_pid = last_spawn_pid.clone();
@@ -177,8 +176,7 @@ fn inproc_spawner(
 
             // Allocate an ephemeral REST port — the value the test
             // observes via `current_port_with_options_for_tests`.
-            let probe =
-                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
             let rest_port = probe.local_addr()?.port();
             drop(probe);
 
@@ -285,11 +283,12 @@ fn run_vm_task_constructs_ssh_reverse_tunnel_with_correct_port() {
             argv.last().expect("argv non-empty"),
             OsStr::new("admin@127.0.0.1")
         );
-        let p_idx = argv
-            .iter()
-            .position(|s| s == OsStr::new("-p"))
-            .expect("-p flag present");
-        assert_eq!(argv[p_idx + 1], OsStr::new("2222"), "SSH port must follow -p");
+        let p_idx = argv.iter().position(|s| s == OsStr::new("-p")).expect("-p flag present");
+        assert_eq!(
+            argv[p_idx + 1],
+            OsStr::new("2222"),
+            "SSH port must follow -p"
+        );
         assert!(
             argv.iter().any(|s| s == OsStr::new("/tmp/ah_test_key")),
             "identity file must be propagated"
@@ -311,8 +310,7 @@ fn run_vm_task_sets_AH_DAEMON_URL_in_remote_env() {
     let ssh = fixture_ssh();
     let args = test_agent_args("test prompt");
 
-    let (argv, remote_cmd) =
-        build_ssh_agent_exec_argv(&ssh, 9911, &args, AgentSoftware::Claude);
+    let (argv, remote_cmd) = build_ssh_agent_exec_argv(&ssh, 9911, &args, AgentSoftware::Claude);
 
     // The remote shell command must export AH_DAEMON_URL with the
     // exact host:port shape spelled out in Dev-VM-Sessions.md.
@@ -333,23 +331,29 @@ fn run_vm_task_sets_AH_DAEMON_URL_in_remote_env() {
         "remote command must forward the prompt, got: {remote_cmd}"
     );
 
-    // The ssh argv ends with `bash -lc <remote_cmd>` so the env-var is
-    // executed under a login shell on the VM.
-    let lc_idx = argv
-        .iter()
-        .position(|s| s == OsStr::new("-lc"))
-        .expect("ssh argv must use `bash -lc <cmd>`");
-    assert_eq!(argv[lc_idx - 1], OsStr::new("bash"), "shell must be bash");
-    assert_eq!(
-        argv[lc_idx + 1].to_string_lossy(),
-        remote_cmd,
-        "the remote command appended to argv must match what was reported"
+    // The ssh argv ends with a single `bash -lc '<cmd>'` arg so the
+    // env-var is executed under a login shell on the VM. The remote
+    // command must be shell-quoted into one slot — ssh joins all
+    // trailing args with spaces, so passing `bash`, `-lc`, `<cmd>` as
+    // three separate slots would re-tokenize the command on the remote
+    // side. Check distinctive substrings that survive single-quote
+    // escaping rather than the full quoted command.
+    let last = argv.last().expect("ssh argv must end with `bash -lc <cmd>`").to_string_lossy();
+    assert!(
+        last.starts_with("bash -lc '") && last.ends_with('\''),
+        "ssh argv must end with a single `bash -lc '<cmd>'` slot, got: {last}"
     );
+    for marker in ["ah agent start", "--agent claude", "AH_DAEMON_URL="] {
+        assert!(
+            last.contains(marker),
+            "wrapped remote command must contain {marker:?}, got: {last}"
+        );
+    }
+    let _ = remote_cmd;
 
     // Different daemon ports thread through correctly (regression
     // guard against accidentally hardcoding the port somewhere).
-    let (_, remote_cmd_alt) =
-        build_ssh_agent_exec_argv(&ssh, 51234, &args, AgentSoftware::Codex);
+    let (_, remote_cmd_alt) = build_ssh_agent_exec_argv(&ssh, 51234, &args, AgentSoftware::Codex);
     assert!(
         remote_cmd_alt.contains("AH_DAEMON_URL='http://127.0.0.1:51234'"),
         "remote command must use whatever daemon port the caller supplied, got: {remote_cmd_alt}"
@@ -434,7 +438,10 @@ fn old_bootstrap_helpers_are_deleted() {
     let banned: &[(&str, &[&str])] = &[
         (
             "bootstrap_vm_access_point",
-            &["fn bootstrap_vm_access_point", "pub fn bootstrap_vm_access_point"],
+            &[
+                "fn bootstrap_vm_access_point",
+                "pub fn bootstrap_vm_access_point",
+            ],
         ),
         (
             "create_task_via_rest_url",
@@ -492,11 +499,7 @@ fn find_definitions(root: &Path, prefixes: &[&str]) -> Vec<String> {
         }
         for prefix in prefixes {
             if trimmed.starts_with(prefix) {
-                hits.push(format!(
-                    "{}:{line_no}: {}",
-                    path.display(),
-                    line.trim_end()
-                ));
+                hits.push(format!("{}:{line_no}: {}", path.display(), line.trim_end()));
             }
         }
     });

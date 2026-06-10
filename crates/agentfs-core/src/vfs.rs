@@ -9617,11 +9617,11 @@ impl FsCore {
                     }
                     #[cfg(target_os = "macos")]
                     {
-                        attrs.times.atime = st.st_atime as i64;
+                        attrs.times.atime = st.st_atime;
                         attrs.times.atime_nsec = st.st_atime_nsec as u32;
-                        attrs.times.mtime = st.st_mtime as i64;
+                        attrs.times.mtime = st.st_mtime;
                         attrs.times.mtime_nsec = st.st_mtime_nsec as u32;
-                        attrs.times.ctime = st.st_ctime as i64;
+                        attrs.times.ctime = st.st_ctime;
                         attrs.times.ctime_nsec = st.st_ctime_nsec as u32;
                     }
                     return;

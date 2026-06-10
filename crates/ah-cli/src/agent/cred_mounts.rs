@@ -320,15 +320,11 @@ pub struct EnsureCredentialMountsReport {
 ///
 /// The function is a no-op when `present` is empty (the operator has no
 /// credential homes on the host, so nothing to warn about).
-pub fn warn_if_named_vm_may_lack_credential_mounts(
-    vm_name: &str,
-    present: &[CredentialMount],
-) {
+pub fn warn_if_named_vm_may_lack_credential_mounts(vm_name: &str, present: &[CredentialMount]) {
     if present.is_empty() {
         return;
     }
-    let names: Vec<&str> =
-        present.iter().map(|m| m.guest_mount_name.as_str()).collect();
+    let names: Vec<&str> = present.iter().map(|m| m.guest_mount_name.as_str()).collect();
     tracing::warn!(
         vm_name = %vm_name,
         manifest_entries = ?names,
@@ -354,8 +350,7 @@ pub fn warn_if_named_vm_may_lack_credential_mounts(
 /// the host (no source-tree access) can still bootstrap a VM. Mirrored
 /// in tests via [`BOOTSTRAP_SCRIPT_SOURCE`] so the shell-test fixture
 /// reads the exact same bytes.
-pub const BOOTSTRAP_SCRIPT_SOURCE: &str =
-    include_str!("../../scripts/ah-vm-cred-bootstrap");
+pub const BOOTSTRAP_SCRIPT_SOURCE: &str = include_str!("../../scripts/ah-vm-cred-bootstrap");
 
 /// Remote path the runner scp's the bootstrap script to before invoking
 /// it. Chosen as `/tmp` (not `~`) so it doesn't shadow a future
@@ -383,7 +378,11 @@ mod tests {
         let home = Path::new("/Users/test-operator");
         let manifest = standard_credential_manifest_with_home(home);
 
-        assert_eq!(manifest.len(), 6, "M5 spec requires exactly 6 mount entries");
+        assert_eq!(
+            manifest.len(),
+            6,
+            "M5 spec requires exactly 6 mount entries"
+        );
 
         // Pin the exact ordered triple (host_path, guest_mount_name, mode).
         let expected: &[(&str, &str, VmMountMode)] = &[
@@ -426,7 +425,10 @@ mod tests {
                 PathBuf::from(host),
                 "entry {i}: host_path mismatch"
             );
-            assert_eq!(entry.guest_mount_name, *name, "entry {i}: guest_mount_name mismatch");
+            assert_eq!(
+                entry.guest_mount_name, *name,
+                "entry {i}: guest_mount_name mismatch"
+            );
             assert_eq!(entry.mode, *mode, "entry {i}: mode mismatch");
         }
 
@@ -501,7 +503,12 @@ mod tests {
         // Missing ones must be the other four.
         let missing_names: Vec<&str> =
             missing.iter().map(|m| m.guest_mount_name.as_str()).collect();
-        for name in ["agent-homes", "codex-home", "gemini-config", "copilot-config"] {
+        for name in [
+            "agent-homes",
+            "codex-home",
+            "gemini-config",
+            "copilot-config",
+        ] {
             assert!(
                 missing_names.contains(&name),
                 "{name} should be in missing list, got {missing_names:?}"
@@ -532,10 +539,7 @@ mod tests {
                 src.contains(&needle_src),
                 "bootstrap script must reference SHARE/{name} (got: did not find {needle_src:?})"
             );
-            assert!(
-                src.contains(dst),
-                "bootstrap script must link into {dst}"
-            );
+            assert!(src.contains(dst), "bootstrap script must link into {dst}");
         }
         // Script must opt into the AH_VM_MOUNT_BASE override so tests
         // can redirect SHARE to a tempdir.
