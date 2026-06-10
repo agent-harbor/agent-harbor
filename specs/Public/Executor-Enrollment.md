@@ -4,7 +4,7 @@
 
 - **Client** — the user running the `ah task` command (and optionally opening an SSH session through the server).
 - **Server** — the central service running `ah server` (address supplied to clients/executors via the `remote-server` option).
-- **Executors** — machines executing `ah executor enroll` (also pointed at the same `remote-server`).
+- **Executors** — machines running `ah server enrollment-agent` (the enrollment-daemon, configured via `ah enroll install` to point at one or more `remote-server`s).
 
 ---
 
@@ -27,7 +27,11 @@ Out of scope here: observability/metrics. (We’ll add later.)
 
 ### 2.1 Components
 
-- **aw‑serve (server)**
+All three roles ship in the **single `ah` binary**; there is no
+separate `aw-serve` / `aw-agent` executable. Roles are
+distinguished by subcommand.
+
+- **Server role** — `ah server start`
   - Listens on **HTTPS :443**.
   - Terminates user auth (OIDC/JWT and/or mTLS) and exposes two ingress paths:
     - **HTTP CONNECT tunnel**: native SSH clients can tunnel to a specific executor's SSH.
@@ -36,16 +40,221 @@ Out of scope here: observability/metrics. (We’ll add later.)
   - Maintains a **long‑lived secure transport** to each executor.
   - Runs the **scheduler/placement** and **RPC control plane**.
 
-- **aw‑agent (executor)**
-  - Performs **workload attestation** and obtains a short‑lived **SPIFFE X.509 SVID**.
-  - Establishes a persistent **secure transport** to aw‑serve (egress only).
-  - Hosts an internal **SSH server** (system `sshd`) and executes tasks.
+- **Enrollment-daemon role** — `ah server enrollment-agent`
+  - **One** long-lived daemon process per executor host
+    (regardless of how many AH servers the executor is enrolled
+    with — see §2.2). On startup it reads its enrollment list from
+    a mutable on-disk config; for each entry it spins up an
+    independent internal connection. Add / remove / reconfigure
+    of enrollments at runtime is data-driven (§2.3) — no daemon
+    restart, no `nixos-rebuild switch`.
+  - On the first time each enrollment is encountered with no SVID
+    present, the daemon redeems the local bootstrap payload at
+    the server's enrollment endpoint per §3.7; thereafter holds
+    that enrollment's QUIC connection, rotates SVIDs, and mediates
+    between local agent processes targeting that enrollment and
+    its remote server (§3.9).
+  - Hosts an internal **SSH server** (system `sshd`) so the
+    server's HTTP-CONNECT tunnel can pipe SSH to the host.
+  - Conventionally wrapped by a _single_ OS-level service unit
+    installed by the OS package: `ah-enrollment-daemon.service`
+    (Linux) / `com.agent-harbor.enrollment-daemon.plist` (macOS) /
+    `AgentHarborEnrollmentDaemon` (Windows). The Nix package ships
+    this unit pre-installed but **dormant** (not enabled); the
+    operator activates it with `ah enroll daemon enable`, never
+    needs `nixos-rebuild switch` to add or change enrollments
+    after that.
 
-- **ah CLI (client)**
+- **Client role** — `ah ...` (most other subcommands)
   - For tasks: calls `ah server`'s [REST-Service/API.md](REST-Service/API.md) to submit work.
   - For SSH: either uses **HTTP CONNECT** via standard `ssh` `ProxyCommand`, or uses the **web UI** with a terminal emulator.
 
-### 2.2 Transports at a glance
+### 2.2 Multi-server enrollment per executor (multiplexed inside one daemon)
+
+A single executor host MAY enroll with multiple AH servers
+simultaneously — operator's primary cluster + staging cluster;
+developer's local workstation daemon + their employer's central
+server; cross-tenant hosts shared between projects.
+
+**All enrollments are multiplexed inside one enrollment-daemon
+process.** The daemon holds N parallel internal connections, one
+per enrollment, but exposes a unified surface to both sides:
+
+- **One** systemd unit / launchd plist / Windows service per host
+  (`ah-enrollment-daemon`). Adding a new enrollment does not add a
+  new unit; the same daemon picks it up after a hot reload.
+- **One** state directory (`$STATE/agent-harbor/enrollment-daemon/`)
+  that holds the enrollment registry (`enrollments.toml`),
+  per-enrollment subdirectories with X.509 identity material, and
+  per-enrollment uploader replay-buffers.
+- **One** set of local IPC sockets exposed to local agent processes
+  (`$RUNTIME/agent-harbor/task_manager.sock`,
+  `$RUNTIME/agent-harbor/notification.sock`); records carry an
+  `enrollment` selector that the daemon's router uses to pick the
+  outbound connection.
+- Per-enrollment internal state: one SVID, one IdentityProvider
+  context, one outbound QUIC connection, one set of session-state
+  rows. A compromised SVID for enrollment A still does not give
+  the attacker any reach into enrollment B's connection or state —
+  the daemon enforces strict per-enrollment isolation across its
+  internal connection pool.
+- One row in `ah enroll list` output per enrollment, keyed by the
+  operator-chosen `<name>` (defaults to the server URL's
+  hostname).
+
+A local agent process (`ah agent start`, `codex` CLI, etc.) targets
+a specific enrollment by either:
+
+- Passing `--enrollment <name>` explicitly, or
+- Setting the env var `AH_ENROLLMENT=<name>`, or
+- Falling back to the host-wide **default enrollment** declared in
+  `enrollments.toml` (set via `ah enroll set-default <name>`).
+
+Why one process and not N: the operational story is simpler
+(one unit to install, one process to monitor, one log to read),
+the resource footprint is bounded (one QUIC stack, one TLS arena,
+one tokio runtime), the multi-enrollment routing of records is
+trivially correct (records carry the enrollment selector; the
+daemon's router is a HashMap lookup), and — crucially for NixOS —
+the _configuration_ of enrollments is detached from the _Nix
+package_ of the daemon, so adding a server doesn't require
+recompiling a system generation.
+
+### 2.3 Data-driven enrollment management — `ah enroll`
+
+`ah enroll` is the user-facing command tree for managing the
+enrollment-daemon's enrollment list and the OS service that runs
+the daemon. All add / remove / reconfigure operations update
+`$STATE/agent-harbor/enrollment-daemon/enrollments.toml` and signal
+the running daemon to hot-reload its connection pool. None of
+them require the operator to write a systemd unit, edit a Nix
+expression, or reboot.
+
+```
+# OS-service lifecycle (one-time, per host)
+ah enroll daemon enable                    # systemctl enable + start the host's one ah-enrollment-daemon unit
+ah enroll daemon disable                   # stop + disable
+ah enroll daemon status                    # is the daemon running? for how long? since when?
+ah enroll daemon restart                   # forced restart (rare; hot-reload covers most cases)
+
+# Enrollment management (any time, any frequency, data-driven)
+ah enroll install --remote-server <url>
+                  [--name <id>]
+                  [--identity-provider spiffe|files|vault|exec]
+                  [--identity-spiffe-socket <path>]
+                  [--identity-cert <path> --identity-key <path>]
+                  [--default]
+ah enroll list                       # all enrollments + per-enrollment status + last connect
+ah enroll status [<name>]            # detail for one or all
+ah enroll pause <name>               # tell the daemon to disconnect this one but keep the config
+ah enroll resume <name>              # reconnect
+ah enroll set-default <name>         # mark which enrollment local sessions use by default
+ah enroll uninstall <name>           # remove from enrollments.toml + wipe identity materials
+ah enroll reload                     # force daemon to re-read enrollments.toml right now
+```
+
+Behaviour notes:
+
+- `install` writes a new entry into
+  `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` and
+  pokes the daemon's local control socket
+  (`$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock`) with a
+  `reload` message. The daemon diffs the current connection pool
+  against the new config, spins up new connections, tears down
+  removed ones, leaves unchanged ones alone. No restart, no
+  dropped sessions for unaffected enrollments.
+- `install` is **idempotent** keyed by `<name>`. Re-installing
+  with different flags updates the entry and triggers a per-
+  enrollment reconnect on the daemon side.
+- `uninstall` removes the entry, signals reload, and **wipes the
+  per-enrollment identity materials** under
+  `$STATE/agent-harbor/enrollment-daemon/<name>/`. Without the
+  identity wipe a leftover SVID could be picked up by a future
+  `install` with the same name and bind to the wrong cluster.
+- The OS service unit is installed by the OS package
+  (`pkgs.ah` on Nix; the platform-equivalent on Homebrew /
+  apt / dnf / Chocolatey). The unit is shipped in the **disabled**
+  state; `ah enroll daemon enable` is the activation point. This
+  is what makes the system NixOS-friendly: adding the package to
+  `environment.systemPackages` is a configuration change that
+  benignly does nothing until the operator runs `ah enroll daemon
+enable`, and afterwards all enrollment management happens
+  through `ah enroll {install,uninstall,…}` against the running
+  daemon's state directory — no further Nix generations.
+
+#### 2.3.1 Access control (Unix groups)
+
+The daemon's runtime sockets and on-disk state are group-owned:
+
+| Path                                                              | Owner       | Group              | Mode                 |
+| ----------------------------------------------------------------- | ----------- | ------------------ | -------------------- |
+| `$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock`                | `ah-enroll` | `ah-enroll-admin`  | `srw-rw----`         |
+| `$RUNTIME/agent-harbor/task_manager.sock`                         | `ah-enroll` | `ah-enroll-client` | `srw-rw----`         |
+| `$RUNTIME/agent-harbor/notification.sock`                         | `ah-enroll` | `ah-enroll-client` | `srw-rw----`         |
+| `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`          | `ah-enroll` | `ah-enroll-admin`  | `0640`               |
+| `$STATE/agent-harbor/enrollment-daemon/<name>/identity.{crt,key}` | `ah-enroll` | `ah-enroll`        | `0600` (daemon-only) |
+
+- **`ah-enroll-admin` group** — users in this group can run the
+  `ah enroll {install, uninstall, pause, resume, set-default,
+reload, daemon}` commands. These commands write to
+  `enrollments.toml` and signal the control socket.
+- **`ah-enroll-client` group** — users (and per-session UID
+  contexts) in this group can connect to the local IPC sockets
+  and submit AHR records / read session-event streams. This is
+  the group that `ah agent start` sessions, `codex` CLI, etc.,
+  need to belong to in order to use the daemon as their
+  mediator.
+- **`ah-enroll` user** — the daemon's own service account; the
+  only principal that can read identity material.
+
+The Nix package creates both groups; on non-Nix systems the OS
+package's postinstall scripts do likewise. The operator adds
+themselves and/or service users to the appropriate group(s) with
+the platform's normal user-management tools. No group membership
+changes are required to _re-enroll_ — only the initial
+post-install setup needs it.
+
+#### 2.3.2 NixOS-specific notes
+
+The Nix package ships:
+
+1. The `ah` binary in `pkgs.ah`.
+2. A systemd unit file pre-installed under the Nix store path the
+   package owns, wired via `services.agent-harbor.enrollment-daemon`
+   module attribute — but with `wantedBy = []` and an explicit
+   "dormant by default" comment.
+3. A NixOS module that creates the `ah-enroll`,
+   `ah-enroll-admin`, `ah-enroll-client` groups and the
+   `ah-enroll` user, all idempotent.
+
+Activation is a runtime concern, not a system-generation concern:
+
+```sh
+# After `nixos-rebuild switch` brings in the package:
+sudo ah enroll daemon enable
+ah enroll install --remote-server https://ap.example.com --name prod --default
+ah enroll install --remote-server https://ap-staging.example.com --name staging
+ah enroll list
+```
+
+A second AH server added six months later involves zero NixOS
+configuration churn:
+
+```sh
+ah enroll install --remote-server https://ap.new-cluster.example.com --name new
+# daemon hot-reloads; existing enrollments stay connected; new one comes up
+```
+
+The Cloud-VM-Bootstrap-Wire.md `ah-enrollment-daemon` unit
+described under
+[Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)
+is the same single-host daemon, started by `ah-bootstrap.service`
+on first boot after the bootstrap script seeds an initial entry
+into `enrollments.toml` from the cloud-init payload. Adding more
+enrollments to a live cloud VM later uses the same `ah enroll
+install` path as any other host.
+
+### 2.4 Transports at a glance
 
 - **Executor ↔ Server:** QUIC (UDP/443) via `quinn`, with **mTLS** using SPIFFE SVIDs. Multiplex **many independent streams** (control/RPC/tunnels) over one connection.
 - **Client ↔ Server:** HTTPS (TCP/443). Two modes:
@@ -117,10 +326,172 @@ Runtime behavior:
 
 - **AuthZ**: RBAC mapping `user → allowed executors/projects` and `verbs` (ssh, exec, read‑logs).
 
+### 3.7 Ephemeral cloud-VM enrollment (one-shot bootstrap token)
+
+The §3.5 IdentityProvider model assumes the executor is a long-lived
+host that can run `spire-agent` and obtain SVIDs via a stable node
+attestor (cloud IID, `x509pop`, or k8s). **Ephemeral cloud VMs**
+spawned per session by a Cloud-VM-Adapter (AWS/GCP/Azure/Oracle/
+Hetzner/OVH/DigitalOcean, KubeVirt, Nomad, OpenStack) and **local
+Tart/Lima/QEMU/UTM VMs** spawned by a developer's `ah` daemon
+follow a slightly different path: the per-VM identity is bootstrapped
+**at first boot** from a payload injected via the cloud's first-boot
+configuration channel (cloud-init user-data, virtio-fs share,
+NoCloud ISO, KubeVirt secret, fw_cfg blob).
+
+The end state is the same — an X.509 SVID in the VM's local SPIRE
+Workload API socket (or file-IDP path on macOS) — but the path to
+that SVID has to be image-recipe-friendly: **no long-lived secret
+may exist in the image content**, since public cloud images are
+shared artifacts.
+
+Two enrollment methods are supported:
+
+1. **`jwt_token`** — universal fallback. The server mints a
+   single-use, narrow-expiry (≤ 15 min) JWT scoped to a specific VM
+   id, tenant, and project. The provisioner embeds the token in the
+   VM's first-boot configuration. At first boot the in-VM
+   `ah enroll install --remote-server <url> --bootstrap /var/lib/ah/bootstrap.json` (image-baked) or, equivalently, the enrollment-daemon's startup Phase-2 redemption (per Cloud-VM-Bootstrap-Wire.md §9)
+   redeems it at `POST {server_url}/api/v1/executors/enroll`. The
+   server returns an X.509 SVID + trust bundle (directly or via
+   SPIRE workload registration) and records the token's `jti` to
+   prevent replay.
+
+2. **`iid_*` / cloud-native node attestation** — preferred where
+   available. The in-VM enroller fetches the cloud's native
+   instance identity document (AWS IMDSv2, GCP metadata identity
+   token, Azure managed identity, OCI instance principal,
+   Kubernetes projected ServiceAccount token, Nomad workload
+   identity token) and posts it as the auth proof. The server
+   validates against the cloud's signing keys. Removes the JWT
+   from the trust path entirely.
+
+Adapters declare which methods their images accept in
+`capabilities.bootstrap_enrollment_methods` (per
+[Cloud-VM-Adapter-Protocol.md §4.1](Cloud-VM-Adapter-Protocol.md#41-boolean--enum-capability-bits))
+and the daemon picks the most preferred method the adapter supports.
+
+The full payload shape, per-cloud wire mapping (which API field
+carries the bootstrap, what size limits apply, what canonical
+in-guest path the bootstrap script reads from), the
+payload-too-large fallback (second-stage pickup with a short-lived
+fetch token), and the IMDS-leak guards are all normative in
+[Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md).
+
+The bootstrap script and the long-lived enrollment-agent daemon have
+disjoint responsibilities and a single handoff point; see
+[Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)
+for the lifecycle table.
+
+### 3.8 Managed-agent-sandbox attach (third executor class)
+
+The §3.5 SPIFFE model and the §3.7 ephemeral-VM model both assume
+AH controls the executor's provisioning step — either via a
+long-lived enrollment ceremony (§3.5) or via a per-VM first-boot
+bootstrap (§3.7).
+
+**Managed agent sandboxes** (Codex Cloud, Google Jules, GitHub
+Coding Agent, Claude.ai Code's hosted sandbox, Cursor's hosted
+agents) do not give AH that control. The third-party provider owns
+the VM, owns its lifecycle, and runs the agent process inside it;
+AH can only persuade the agent (via the user's task prompt) to run
+an `ah agent inject-into-parent` command that hot-attaches instrumentation
+to the running agent process.
+
+The identity model is correspondingly different: a long-lived,
+per-user **attach token** stored in the sandbox's persistent cached
+environment plays the role the per-VM SVID plays for §3.7 executors.
+The `IdentityProvider` interface (§3.5) accepts this as a fifth
+built-in provider; the QUIC connection it authorizes uses bearer-
+token auth instead of mTLS-with-SVID, with the recording-coverage
+limitations the model implies.
+
+The full design — Stage-A persistent setup, Stage-B per-task
+injection mechanism, Stage-C teardown, server endpoints, per-provider
+templates, and recording-coverage caveats — lives in
+[Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md).
+
+### 3.9 Enrollment-agent daemon as per-(executor, server) multiplexer
+
+The enrollment-agent daemon — `ah server enrollment-agent
+--remote-server <url> --name <id>` per §2.1 — is **one process per
+`(executor, remote-server)` pair**, not one per session. A single
+executor host running multiple parallel enrollment-agent processes
+(one per server, per §2.2) has one such mediator per server. Each
+process mediates between the local agent processes targeting its
+enrollment and that enrollment's remote server:
+
+```
+┌──────────────────────────── executor (host or VM) ──────────────────────────┐
+│                                                                             │
+│  ah agent start (session 1) ─┐                                              │
+│  ah agent start (session 2) ─┼─→ UNIX socket (task_manager_sock)            │
+│  codex CLI         (sess 3) ─┘    + notification_socket                     │
+│                                       │                                     │
+│                                       ▼                                     │
+│                           ┌─────────────────────────────┐                   │
+│                           │  enrollment-agent daemon    │                   │
+│                           │  - holds the X.509 SVID     │                   │
+│                           │  - owns the QUIC connection │                   │
+│                           │  - batches AHR records      │                   │
+│                           │  - dispatches pull RPCs to  │                   │
+│                           │    the right local service  │                   │
+│                           └─────────────────────────────┘                   │
+│                                       │                                     │
+└───────────────────────────────────────┼─────────────────────────────────────┘
+                                        │
+                                        │  one egress QUIC connection,
+                                        │  mTLS-authenticated, multiplexed
+                                        │  per §4
+                                        ▼
+                              ┌──────────────────────┐
+                              │  ah serve (server)   │
+                              └──────────────────────┘
+```
+
+The mediator role yields several properties the per-session
+alternative would not:
+
+- **One identity per executor.** The SVID and its key material live
+  in one process, not N. Compromise blast radius and SVID-rotation
+  signaling both scale with executor count, not session count.
+- **One QUIC connection per executor.** Multiplexing is at the
+  stream layer (per §4.1), not the connection layer; per-session
+  setup latency is zero after the first session lands.
+- **Cross-session batching of AHR records.** The daemon's outbound
+  batcher can coalesce frames from multiple sessions, dedup
+  repeated metadata, and apply a single backpressure policy.
+- **Survives session crashes.** If a local `ah agent start` session
+  crashes, the daemon's on-disk buffer for that session's
+  unacknowledged AHR records remains; the next reconnect replays
+  from the last acknowledged offset (per
+  [Auto-Daemonization.md §AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream)).
+- **One presence-tracking subject.** The server tracks one heartbeat
+  stream per executor; per-session liveness comes from each
+  session's own status events on the same connection. The presence
+  state machine in §6.7.1 is per-executor, not per-session.
+
+The UNIX-socket protocol between local processes and the daemon is
+the same one Auto-Daemonization already specifies (`task_manager_sock`
+
+- `notification_socket`); no new local IPC is introduced for the
+  remote-server case. The daemon is the only component that knows about
+  QUIC, mTLS, SVIDs, or any of the
+  [REST-Service/API.md §"The enrollment channel"](REST-Service/API.md#the-enrollment-channel-server--executor)
+  machinery — local processes remain transport-naive.
+
+For **pull RPCs** (server-initiated reads of executor-resident data
+like `GetSessionDiff`, `ReadBranchFile`) the daemon dispatches the
+incoming RPC to the right local service: the AgentFS branch service
+for branch ops, the recorder for live-tail streams, the running
+session process for live status. Local services expose narrow
+in-process handlers that the daemon's RPC dispatcher invokes; they
+never need to think about the QUIC wire.
+
 ### 3.6 Credential scope (executor enrollment only)
 
 All "credentials" in this spec refer to **executor enrollment mTLS identity
-materials** used between **aw-agent** and **aw-serve** (SPIFFE X.509 SVIDs or
+materials** used between the enrollment-daemon (`ah server enrollment-agent`) and `ah server start` (SPIFFE X.509 SVIDs or
 equivalent PKI certs delivered by the IdentityProvider layer in §3.5). This
 work explicitly **does not** touch third-party agent credentials (Codex, Claude
 Code, or similar LLM service credentials). Those credentials are tracked in
@@ -371,6 +742,98 @@ Keep **control** traffic on its own stream (or a tiny control service) and invok
 
 - Server consumes the heartbeat stream to keep its resource graph current, then invokes `LaunchSession` when placing new work.
 
+#### 6.7.1 Presence state machine and connection-interrupt handling
+
+The executor is a long-lived daemon (`ah-enrollment-daemon.service`
+on every host — one process per executor, regardless of how many
+servers it's enrolled with per §2.2), started
+once enrollment completes per
+[Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)
+Phase 3). It owns the QUIC connection for the VM's full lifetime
+and is responsible for surviving transient network interruptions
+without re-running enrollment.
+
+State machine the server tracks per executor:
+
+```
+                     ┌────────────────┐
+   (Hello received)→ │   Available    │ ─── heartbeat 5s ──┐
+                     └────────────────┘                    │
+                            │                              │
+            ≥3 missed       │                              │
+            heartbeats      ▼                              │
+                     ┌────────────────┐                    │
+                     │   Degraded     │ ── heartbeat ─────┘
+                     │  (15s grace)   │   resumes
+                     └────────────────┘
+                            │
+            ≥6 missed       │
+            heartbeats      ▼
+                     ┌────────────────┐
+                     │      Lost      │ ── reattach within
+                     │  (30s default) │   reattach_window?
+                     └────────────────┘
+                       │             │
+                       │ yes         │ no
+                       ▼             ▼
+                 (Available)    ┌──────────┐
+                                │ Reaped   │ ── sessions failed
+                                │          │   per RestartPolicy
+                                └──────────┘
+```
+
+- **`Available`** — last Heartbeat within 5 s. Eligible for new
+  `LaunchSession` placement.
+- **`Degraded`** — between 3 and 6 missed heartbeats (15-30 s).
+  Existing sessions continue to be billed; no new placements; UI
+  surfaces "executor degraded". A heartbeat arriving in this
+  window restores `Available` without affecting running sessions.
+- **`Lost`** — 6+ missed heartbeats. Server stops trusting the
+  executor's "alive" claim but keeps the executor row and its
+  session graph in memory for the `reattach_window` (default
+  120 s). During this window the executor MAY reconnect (same QUIC
+  4-tuple, same SVID) and resume reporting; if it does, the server
+  re-emits any RPC-in-flight responses it buffered and resumes
+  Heartbeat counting.
+- **`Reaped`** — `reattach_window` expired. The server reschedules
+  the executor's running sessions per each session's
+  `RestartPolicy` (rerun-on-new-executor / hold-for-manual-recovery
+  / fail-task). The reaped executor's SVID is revoked so a stale
+  process resurfacing on the original host can't re-attach as the
+  same identity.
+
+Executor-side reconnect (the `ah-enrollment-daemon.service` unit):
+
+- QUIC's built-in connection migration handles short blips
+  (sub-RTT) transparently.
+- Loss longer than the QUIC idle timeout (default 30 s) tears down
+  the connection; the daemon enters an exponential-backoff
+  reconnect loop: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s (capped).
+- Each reconnect attempt uses the **current** SVID — the SPIRE
+  agent / file-IDP watcher rotates SVIDs in the background; the
+  daemon picks up new materials on the next reconnect without
+  re-running enrollment.
+- On reconnect the daemon sends `Hello` first to let the server
+  match it to its remembered executor row, then resumes Heartbeat.
+- If reconnect fails because the SVID was revoked (server reaped
+  the executor's identity) the daemon shuts down systemd-cleanly
+  (`exit 0` with a "svid revoked" reason); the unit's `Restart=`
+  policy applies.
+
+Boundary with Phase 1-2 (bootstrap/enroll): once the in-VM
+enrollment-agent daemon has its SVID, presence is the daemon's
+problem;
+the bootstrap and enroll services don't re-run on transient
+disconnects. Re-running them is only correct on a fresh image boot
+where `/var/lib/ah/bootstrap.json` doesn't yet exist (handled by
+the bootstrap script's idempotency check).
+
+This gives the operator three independent failure-domain signals:
+the bootstrap log (Phase 1, did the carrier deliver?), the enroll
+log (Phase 2, did the server accept the proof?), and the daemon
+log (Phase 3, did the QUIC link drop?). Each lives in its own
+systemd unit so post-mortem reading is straightforward.
+
 ### 6.8 Capability advertisement
 
 `ResourceCapacity` answers _how much_ an executor can do; the
@@ -384,7 +847,7 @@ not land on a headless server even if it has spare CPU.
 pub struct FeatureDescriptor {
     /// Namespaced canonical name, e.g. "browser.automation".
     pub name: FeatureName,
-    /// Semver of the capability surface (separate from ah-agent version).
+    /// Semver of the capability surface (separate from ah binary version).
     pub version: String,
     /// Optional attribute bag with kind-specific facts.
     pub attributes: BTreeMap<String, serde_json::Value>,
@@ -744,24 +1207,42 @@ in {
 { config, pkgs, lib, ... }:
 {
   services.openssh.enable = true;                 # executor's sshd (on 127.0.0.1:22 allowed)
-  services.spire-agent.enable = true;             # fetch SVID for ah-agent
+  services.spire-agent.enable = true;             # fetch SVID for the enrollment-agent daemon
 
-  systemd.services.ah-agent = {
+  systemd.services.ah-enrollment-prod = {
     wantedBy = [ "multi-user.target" ];
     after    = [ "network-online.target" "spire-agent.service" "sshd.service" ];
     serviceConfig = {
       Environment = [
         "SPIFFE_ENDPOINT_SOCKET=/run/spire/sockets/agent.sock"
-        "AH_REMOTE_SERVER=https://ap.example.com"  # used by enroll
       ];
-      ExecStart = "${pkgs.ah}/bin/ah executor enroll --remote-server ${config.environment.variables.AH_REMOTE_SERVER} --identity spiffe --spiffe-socket /run/spire/sockets/agent.sock --expected-server-id spiffe://example.org/ah/serve";
+      ExecStart = ''
+        ${pkgs.ah}/bin/ah server enrollment-agent \
+          --remote-server https://ap.example.com \
+          --name prod \
+          --identity-provider spiffe \
+          --identity-spiffe-socket /run/spire/sockets/agent.sock \
+          --expected-server-id spiffe://example.org/ah/serve
+      '';
       DynamicUser = true;
+      Restart = "always";
     };
   };
+
+  # For a second enrollment (e.g. a staging cluster) declare a second unit
+  # ah-enrollment-staging with its own --remote-server / --name. The two are
+  # fully independent per Executor-Enrollment.md §2.2.
 }
 ```
 
-> In SPIRE, define registration entries so that processes matching `ah-agent` and `ah-serve` receive the intended SPIFFE IDs. Choose appropriate node/workload attestors (e.g., `x509pop`, cloud IID, k8s) for your environment.
+> Equivalent imperative form: `ah enroll install --system
+--remote-server https://ap.example.com --name prod
+--identity-provider spiffe --start` — generates the same systemd
+> unit content as above. Use the declarative NixOS module on
+> Nix-managed hosts; use `ah enroll` on hosts where the operator
+> manages services imperatively.
+>
+> In SPIRE, define registration entries so that processes matching `ah server enrollment-agent` and `ah server start` receive the intended SPIFFE IDs. Choose appropriate node/workload attestors (e.g., `x509pop`, cloud IID, k8s) for your environment.
 
 ---
 

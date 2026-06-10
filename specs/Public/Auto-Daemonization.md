@@ -474,6 +474,18 @@ Upstream streaming is the next gap.
   bidirectional WebSocket at
   `WS /api/v1/sessions/{id}/recording`. Same framing.)
 
+> Note on wire transport for enrolled executors. The two endpoints
+> above describe the HTTP contract for the leader-agent → server
+> upload case. When the _uploader_ is the in-executor `ah-agent`
+> daemon for a session whose executor is enrolled per
+> [Executor-Enrollment.md](Executor-Enrollment.md), the frames
+> ride an executor → server QUIC stream on the long-lived
+> enrollment connection, not a fresh HTTPS POST. Same on-the-wire
+> framing, same server-side ingest handler (`AhrEventWriterRegistry`),
+> same `acknowledgedSeq` semantics — only the transport differs.
+> See [REST-Service/API.md §"The enrollment channel"](REST-Service/API.md#the-enrollment-channel-server--executor)
+> for which transport applies when.
+
 **Daemon behavior when remote-server is configured:**
 
 1. As `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize`

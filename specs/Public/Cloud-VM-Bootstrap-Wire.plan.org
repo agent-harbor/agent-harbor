@@ -1,0 +1,410 @@
+#+TITLE: Cloud-VM Bootstrap Wire — Implementation Plan
+
+* Document
+  :PROPERTIES:
+  :next_steps: BI1 (per-platform carrier renderer) is the natural starting point; BI2 (in-image bootstrap script) gates everything else and should run in parallel with BI1.
+  :last_updated: 2026-06-10
+  :current_milestone: BI1 (planned)
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement the per-platform credential-injection wire format defined in Cloud-VM-Bootstrap-Wire.md so cloud images can be public artifacts without baked-in secrets.
+  :related_specs: [[file:Cloud-VM-Bootstrap-Wire.md][Cloud-VM-Bootstrap-Wire.md]], [[file:Cloud-VM-Adapters.md][Cloud-VM-Adapters.md]], [[file:Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]], [[file:Executor-Enrollment.md][Executor-Enrollment.md]]
+  :END:
+
+  This initiative implements the **BI** track from the implementation
+  campaign in [[file:REST-Service/API.md][REST-Service/API.md]] §"Implementation
+  campaign". It turns the per-platform mapping table in
+  Cloud-VM-Bootstrap-Wire.md §3 into concrete renderers in the
+  daemon, image-baked components in the base images, and
+  CI guards that fail the image build if any baked-in credential
+  artifact survives.
+
+  BI **depends on** CB (the server-side
+  =POST /api/v1/executors/enroll= endpoint from
+  [[file:Executor-Enrollment.plan.org][Executor-Enrollment.plan.org]] M13) being
+  available so that in-image bootstrap can actually redeem the
+  payload.
+
+** Credential scope
+   Per-VM bootstrap payload (creator SSH pubkey, single-use
+   enrollment token / IID variant, pickup-token descriptor for
+   second-stage). Identity materials issued AFTER enrollment
+   (X.509 SVID + trust bundle) are out of scope here and live in
+   the Executor-Enrollment plan. Per-session secrets (LLM tokens,
+   git tokens) are out of scope here too — they ride the
+   =LaunchSession.session_secrets= payload covered in the LS track.
+
+* Milestones
+
+** BI1: Per-platform carrier renderer (daemon-side)
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Cloud-VM-Bootstrap-Wire.md §§2,3
+   :END:
+
+   For each platform in §3's table, implement a renderer that
+   converts the canonical =BootstrapPayload= into the cloud's native
+   first-boot configuration channel: =UserData= (AWS / GCP / Azure
+   etc.), virtio-fs share (Tart), NoCloud ISO (QEMU / Hyper-V),
+   =fw_cfg= blob (QEMU small payload), Kubernetes Secret
+   (KubeVirt), …  Respect each platform's size ceiling; auto-switch
+   to second-stage pickup (BI5) when needed.
+
+*** Deliverables
+    - [ ] =crates/ah-cloud-bootstrap/= (NEW) — payload type +
+      renderer trait + per-platform renderer impls.
+    - [ ] Each Cloud-VM-Adapter calls the renderer at =provision=
+      time and passes the rendered bytes to the cloud SDK.
+    - [ ] Tart backend renders to a per-VM tempdir + adds the
+      =--mount type=virtio-fs,tag=ah-bootstrap,…= argv.
+    - [ ] QEMU/UTM backend renders to =fw_cfg= for ≤32 KiB
+      payloads, NoCloud ISO otherwise.
+    - [ ] Lima backend renders into the YAML config's
+      =cloudInit.write_files= block.
+    - [ ] Hyper-V backend renders to a NoCloud DVD (Linux guest);
+      Windows-guest renderer deferred.
+    - [ ] Capability bits =bootstrap_carrier=,
+      =bootstrap_max_user_data_bytes=,
+      =bootstrap_user_data_mutable_in_vm=,
+      =bootstrap_user_data_imds_leakable=,
+      =bootstrap_enrollment_methods=,
+      =bootstrap_supports_second_stage= declared by each adapter.
+
+*** Verification
+    - test_name: renderer_round_trip_per_platform
+      file: crates/ah-cloud-bootstrap/tests/renderer.rs (NEW)
+      description: |
+        UNIT TEST. For each of the 17 platforms in
+        Cloud-VM-Bootstrap-Wire.md §3's table, construct a sample
+        =BootstrapPayload= and call the platform's renderer. Assert
+        the output is well-formed (base64 where required, valid
+        cloud-init YAML where required, valid NoCloud ISO9660
+        where required, virtio-fs share layout where required).
+        Round-trip through an in-process cloud-init parser
+        equivalent to verify the in-guest read path would recover
+        the same JSON.
+      status: not-yet-run
+
+    - test_name: aws_renderer_switches_to_second_stage_when_oversize
+      file: crates/ah-cloud-bootstrap/tests/renderer.rs (NEW)
+      description: |
+        UNIT TEST. Construct a payload whose serialized form
+        exceeds AWS's 16 KiB UserData ceiling. Call the AWS
+        renderer. Assert the rendered =UserData= is the
+        =second_stage= descriptor (=pickup_url=, =pickup_token=,
+        ≤1 KiB), not the full payload.
+      status: not-yet-run
+
+    - test_name: tart_provision_writes_bootstrap_share_dir
+      file: crates/ah-vm/src/backends/tart.rs (test in same crate)
+      description: |
+        INTEGRATION TEST. Call the Tart backend's =create_vm= with a
+        =VmCreateOptions= carrying a bootstrap payload. Without
+        actually booting a VM, assert: (1) the daemon creates a
+        per-VM tempdir, (2) =bootstrap.json= is written there with
+        mode 0444 (host-side; the share is read-only from the
+        guest's view), (3) the resulting tart argv contains
+        =--mount type=virtio-fs,tag=ah-bootstrap,source=<that-dir>,ro=true=.
+      status: not-yet-run
+
+    - test_name: adapter_capability_bits_declared_consistently
+      file: crates/ah-cloud-adapter-proto/tests/capabilities.rs (NEW or EXTEND)
+      description: |
+        CONTRACT TEST. For every adapter binary discovered on
+        =PATH=, run =probe= and assert all six new
+        =bootstrap_*= capability bits are present and have legal
+        enum values (per §4.1 of Cloud-VM-Adapter-Protocol.md).
+        Run against the same set of stub adapters CV13 already
+        ships for protocol-contract testing.
+      status: not-yet-run
+
+*** Key Source Files
+    - crates/ah-cloud-bootstrap/  (NEW crate; payload + renderers)
+    - crates/ah-vm/src/backends/{tart,lima,qemu,…}.rs (call into
+      ah-cloud-bootstrap at provision time)
+    - crates/ah-cloud-adapter-proto/  (extend capability schema)
+
+** BI2: In-image bootstrap script `ah-bootstrap.service`
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Cloud-VM-Bootstrap-Wire.md §§4,9
+   :END:
+
+   The Phase-1 oneshot service the base image ships: reads the
+   bootstrap payload from whichever carrier the cloud delivered,
+   validates =schema_version=, performs second-stage pickup if
+   needed (gated by BI5), writes the canonical payload to
+   =/var/lib/ah/bootstrap.json=, writes the creator pubkey to
+   =authorized_keys=, scrubs the carrier per BI3, seeds an entry
+   into =/var/lib/ah/enrollment-daemon/enrollments.toml=, and
+   triggers =ah-enrollment-daemon.service=.
+
+*** Deliverables
+    - [ ] =ah server bootstrap-from-carrier= subcommand (the binary
+      the systemd unit invokes). NOT a user-facing command — it's
+      the implementation of =ah-bootstrap.service='s =ExecStart=.
+    - [ ] Carrier-lookup loop per §4 (cloud-init user-data path →
+      =fw_cfg= sysfs path → macOS virtio-fs share mount).
+    - [ ] Idempotency check: skip Phase 1 if
+      =/var/lib/ah/bootstrap.json= already exists (snapshot-resume
+      semantics).
+    - [ ] =enrollments.toml= seeding: append a single entry keyed
+      by =enrollment.server_url='s hostname (or
+      =bootstrap.json::enrollment.name= if present).
+    - [ ] macOS LaunchDaemon equivalent for Tart guests.
+
+*** Verification
+    - test_name: bootstrap_reads_each_carrier
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs (NEW)
+      description: |
+        INTEGRATION TEST. For each carrier (cloud-init NoCloud
+        path, =fw_cfg= sysfs, virtio-fs share), set up a tempdir
+        with a known sentinel payload, point the bootstrap binary
+        at that tempdir via env-var overrides, run it as a child
+        process, assert: (1) =/var/lib/ah/bootstrap.json= is
+        written with mode 0600 owned by =ah-enroll=, (2)
+        =enrollments.toml= gains one entry, (3) the carrier source
+        is scrubbed.
+      status: not-yet-run
+
+    - test_name: bootstrap_idempotent_on_second_boot
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs (NEW)
+      description: |
+        INTEGRATION TEST. With =/var/lib/ah/bootstrap.json= already
+        present, run the bootstrap binary. Assert it exits 0 with
+        a log line "already provisioned" and makes no changes
+        (TOML mtime unchanged, authorized_keys unchanged).
+      status: not-yet-run
+
+    - test_name: bootstrap_refuses_unknown_schema_version
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs (NEW)
+      description: |
+        INTEGRATION TEST. Carrier holds a payload with
+        =schema_version: 2=. Bootstrap exits non-zero with
+        "unknown bootstrap schema version" on stderr; no files
+        written.
+      status: not-yet-run
+
+    - test_name: ubuntu_enrollment_dry_run_uses_new_bootstrap_chain
+      file: crates/ah-harness-vm/tests/ubuntu_enrollment.rs (EXTEND)
+      description: |
+        Existing test exercises the legacy enrollment path. Add
+        coverage: with the new =ah-bootstrap.service= +
+        =ah-enrollment-daemon.service= units installed in the
+        Ubuntu test image, validate the chain runs to completion
+        on first boot when fed a stub bootstrap payload via Lima's
+        cloud-init carrier.
+      status: not-yet-run
+
+*** Key Source Files
+    - crates/ah-cli/src/server/bootstrap_from_carrier.rs (NEW)
+    - packaging/systemd/ah-bootstrap.service (NEW)
+    - packaging/macos/com.agent-harbor.bootstrap.plist (NEW)
+
+** BI3: IMDS-leak guards (in-image)
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Cloud-VM-Bootstrap-Wire.md §6
+   :END:
+
+   Install host-firewall rules in the base image that block IMDS
+   (=169.254.169.254=, =fd00:ec2::254=) from every UID except
+   =ah-enroll= and =spire-agent=. For Azure, additionally scrub
+   =userData= via IMDS-PUT right after the bootstrap copy. macOS
+   guests have no IMDS but they DO have the virtio-fs share, which
+   gets unmounted post-read.
+
+*** Deliverables
+    - [ ] =scripts/install-imds-firewall.sh= for Linux base images
+      (iptables + ip6tables OWNER-match rules).
+    - [ ] Per-cloud Azure-only =scripts/scrub-azure-userdata.sh=
+      that runs from =ah-bootstrap.service= after the copy.
+    - [ ] macOS post-read share unmount baked into the
+      LaunchDaemon.
+    - [ ] Windows-firewall outbound rule scoped via service SID
+      (deferred to Windows-guest milestone).
+
+*** Verification
+    - test_name: bootstrap_leak_smoke
+      file: ah-vm-image-templates tests (NEW; lives in the image-templates repo)
+      description: |
+        INTEGRATION TEST. Provision a VM with a known sentinel
+        token in the bootstrap payload. After
+        =ah-enrollment-daemon.service= reports ready, drop a shell
+        as a non-=ah-enroll= UID. Attempt to read the sentinel via
+        every known leak path: (a) the cloud's user-data field via
+        IMDS, (b) =/var/lib/ah/bootstrap.json=, (c) the carrier's
+        on-disk location. Assert every read attempt fails. Failure
+        of any read means the test PASSES; success means the image
+        leaks credentials and the test FAILS the build.
+      status: not-yet-run
+
+    - test_name: azure_user_data_scrubbed_after_bootstrap
+      file: ah-vm-image-templates tests (NEW)
+      description: |
+        INTEGRATION TEST (Azure-specific). After Phase 1 completes
+        on an Azure VM, the in-VM IMDS query for =userData=
+        returns empty / zero-byte. Assert this from a non-privileged
+        shell.
+      status: not-yet-run
+
+*** Key Source Files
+    - ah-vm-image-templates/scripts/install-imds-firewall.sh (NEW)
+    - ah-vm-image-templates/scripts/scrub-azure-userdata.sh (NEW)
+    - crates/ah-cli/src/server/bootstrap_from_carrier.rs (call the
+      scrub at the right point)
+
+** BI4: Packer-time guard (no baked-in credentials)
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Cloud-VM-Bootstrap-Wire.md §10 (security properties)
+   :END:
+
+   Add a Packer post-processor that fails the image build if any
+   of the following survive into the final image: non-empty
+   =~admin/.ssh/authorized_keys=, set =admin= password (anything
+   other than =!= in =/etc/shadow=), a baked SSH host key, a
+   non-zero =/var/lib/ah/bootstrap.json=, an entry in
+   =enrollments.toml=, or any file under
+   =$STATE/agent-harbor/enrollment-daemon/<name>/identity.*=.
+
+*** Deliverables
+    - [ ] =ah-vm-image-templates/packer/post-processors/no-baked-credentials/=
+      (NEW) — Packer post-processor that mounts the produced image,
+      scans for the forbidden artifacts, fails the build on any
+      match with a structured error naming the offending path.
+    - [ ] Same enforcement for OCI container-disk images
+      (KubeVirt) via a sibling tool that scans the layer.
+    - [ ] CI integration: every nightly image build runs this
+      post-processor and fails red on regression.
+
+*** Verification
+    - test_name: guard_rejects_baked_authorized_keys
+      file: ah-vm-image-templates/packer/post-processors/no-baked-credentials/main_test.go (NEW)
+      description: |
+        UNIT TEST. Synthesize a small fixture image containing
+        =/root/.ssh/authorized_keys= with content. Run the
+        post-processor against it. Assert it exits non-zero with
+        =baked_credential_detected= and the offending path is
+        named in the error.
+      status: not-yet-run
+
+    - test_name: guard_passes_clean_image
+      file: ah-vm-image-templates/packer/post-processors/no-baked-credentials/main_test.go (NEW)
+      description: |
+        UNIT TEST. Synthesize an image with empty
+        =authorized_keys=, no password, regenerable host keys, no
+        bootstrap state. Post-processor exits 0.
+      status: not-yet-run
+
+*** Key Source Files
+    - ah-vm-image-templates/packer/post-processors/no-baked-credentials/  (NEW)
+    - ah-vm-image-templates/ci.yml (wire into the nightly build)
+
+** BI5: Second-stage pickup endpoint + in-guest client
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Cloud-VM-Bootstrap-Wire.md §5
+   :END:
+
+   Server-side endpoint and in-guest fetcher for the two-stage
+   delivery model needed when the cloud's user-data ceiling is too
+   tight for the full payload. The server endpoint
+   (=POST /api/v1/executors/bootstrap-pickup/{vm_id}=) is shared
+   with Executor-Enrollment M13's deliverables; this milestone is
+   the in-guest client side plus the integration tests that
+   exercise the full round-trip.
+
+*** Deliverables
+    - [ ] In-guest pickup client in
+      =crates/ah-cli/src/server/bootstrap_from_carrier.rs= (BI2)
+      that triggers when the carrier holds a =second_stage=
+      descriptor: TLS-pins to =server_tls_pin_sha256=, posts the
+      pickup token, validates the response shape, proceeds as if
+      the payload was in-band.
+    - [ ] Per-platform thresholds in the daemon-side renderer
+      (BI1) that auto-switch to second-stage above the
+      =bootstrap_max_user_data_bytes= capability.
+
+*** Verification
+    - test_name: second_stage_round_trip_aws
+      file: crates/ah-cloud-bootstrap/tests/second_stage.rs (NEW)
+      description: |
+        INTEGRATION TEST. Spin up a mock server's
+        =bootstrap-pickup= endpoint with a populated payload for a
+        known =vm_id=. Run the in-guest pickup client against it.
+        Assert the client validates the TLS pin, posts the pickup
+        token, and returns the same payload bytes the server has.
+      status: not-yet-run
+
+    - test_name: second_stage_tls_pin_mismatch_rejected
+      file: crates/ah-cloud-bootstrap/tests/second_stage.rs (NEW)
+      description: |
+        INTEGRATION TEST. Configure the mock server with a TLS
+        cert whose SHA-256 does NOT match the descriptor's pin.
+        Run the pickup client; assert it refuses to send the
+        token and exits with a "tls pin mismatch" error.
+      status: not-yet-run
+
+*** Key Source Files
+    - crates/ah-cli/src/server/bootstrap_from_carrier.rs (extend
+      with pickup-client logic)
+    - crates/ah-rest-server/src/handlers/executors.rs (the pickup
+      endpoint, also covered by Executor-Enrollment M13)
+
+** BI6: Per-cloud integration smoke tests
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Cloud-VM-Bootstrap-Wire.md §3 + §6
+   :END:
+
+   End-to-end smoke against each cloud's *real* API gate (behind
+   the existing =--real-cloud= flag from Cloud-VM-Adapters.md).
+   For each platform: provision a VM with a fresh
+   =BootstrapPayload=, wait for the in-VM enrollment-daemon to
+   reach =Available=, then destroy.
+
+   Each per-cloud smoke is its own sub-ticket. The first one to
+   land is the green-light for the per-cloud adapter Phase 3
+   implementation milestones in Cloud-VM-Adapters.md.
+
+*** Sub-tickets
+    - [ ] BI6.aws — AWS EC2 smoke
+    - [ ] BI6.gcp — GCP Compute Engine smoke
+    - [ ] BI6.azure — Azure VM smoke
+    - [ ] BI6.oci — Oracle OCI smoke
+    - [ ] BI6.hetzner — Hetzner Cloud smoke
+    - [ ] BI6.ovh — OVH OpenStack smoke
+    - [ ] BI6.do — DigitalOcean smoke
+    - [ ] BI6.openstack — OpenStack via DevStack smoke
+    - [ ] BI6.kubevirt — KubeVirt smoke (against the CV12 Incus harness)
+    - [ ] BI6.nomad — Nomad qemu driver smoke (against CV12 Incus)
+    - [ ] BI6.tart — Tart local smoke (existing macOS dev hosts)
+    - [ ] BI6.lima — Lima local smoke
+    - [ ] BI6.qemu — QEMU local smoke (both fw_cfg and NoCloud paths)
+    - [ ] BI6.hyperv — Hyper-V local smoke (Linux guest first)
+
+*** Verification (per sub-ticket)
+    - test_name: e2e_bootstrap_chain_<platform>
+      file: crates/ah-vm/tests/bootstrap_e2e_<platform>.rs (NEW per platform)
+      description: |
+        REAL-CLOUD INTEGRATION TEST. Gated by =--real-cloud=
+        + the platform's credentials env vars.  Provision a VM,
+        wait ≤120 s for the in-VM enrollment-daemon to enter
+        =Available= per the mock server's view, assert the VM
+        registered exactly one enrollment, =BI3='s leak smoke
+        finds no sentinel readable from a non-=ah-enroll= shell,
+        destroy the VM.
+      status: not-yet-run
+
+* References
+
+  - [[file:Cloud-VM-Bootstrap-Wire.md][Cloud-VM-Bootstrap-Wire.md]] — Main spec.
+  - [[file:Executor-Enrollment.plan.org][Executor-Enrollment.plan.org]] M13 — server-side enrollment endpoints
+    that BI1+BI2+BI5 redeem against.
+  - [[file:Cloud-VM-Adapters.md][Cloud-VM-Adapters.md]] / =Cloud-VM-Adapter-Protocol.md= — adapter
+    protocol BI1 extends with the new capability bits.
+  - [[file:Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]] §3 — image content checklist BI2-BI4
+    deliver.

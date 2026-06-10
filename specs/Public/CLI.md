@@ -79,7 +79,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - `--fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-winfsp|agentfs-interpose|agentfs-fskit|git|disable>`: Select snapshot strategy (default: `auto`). The `agentfs` value auto-selects the best AgentFS transport for the platform — **FSKit on macOS 15.4+, WinFSP on Windows, FUSE on Linux**. `agentfs-fuse` forces FUSE (Linux and macOS-via-macFUSE); `agentfs-winfsp` forces the Windows File System Proxy backend (Windows only); `agentfs-interpose` forces library injection (macOS and Linux); `agentfs-fskit` forces Apple FSKit (macOS 15.4+). On Windows, `agentfs-fuse` is accepted as a deprecated alias for `agentfs-winfsp` since the two share the AgentFS overlay code path. With `--fs-snapshots auto` on Windows, AgentFS/WinFSP is preferred over Git because the bench-nim measurements show it running at parity with vanilla wall-clock (vs. Git's worktree-copy cost).
   - `--overlay-materialization <lazy|eager>`: Control when files are copied from the base layer to the overlay layer (default: `lazy`). Only applies when `--fs-snapshots agentfs` is active. See [AgentFS Overlay Materialization](AgentFS/AgentFS.md#overlay-materialization-modes) for details on isolation guarantees. Use `lazy` in controlled environments (CI, containers); use `eager` on user machines where user or background activity may modify the base layer. `eager` automatically uses reflink/clonefile/block-clone when the backstore supports it and falls back to byte-copy otherwise.
   - `--working-copy <auto|cow-overlay|worktree|in-place>`: Select how the agent's workspace is presented (default: `auto`).
-  - `--experimental-features <gemini|copilot|cursor-cli|goose>`: Enable experimental features (can be specified multiple times). Currently supported: `gemini` (Google Gemini agent), `copilot` (GitHub Copilot CLI agent), `cursor-cli` (Cursor CLI agent), `goose` (Block's Goose agent).
+  - `--experimental-features <gemini|copilot|cursor-cli|goose|managed-sandbox>`: Enable experimental features (can be specified multiple times). Currently supported: `gemini` (Google Gemini agent), `copilot` (GitHub Copilot CLI agent), `cursor-cli` (Cursor CLI agent), `goose` (Block's Goose agent), `managed-sandbox` (gates the provisional `ah agent inject-into-parent` and `ah managed-sandbox …` commands; see [Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md)).
 
 ### Subcommands
 
@@ -3074,6 +3074,94 @@ This command enables safe experimentation with agent workflows while preserving 
 TODO: Verify that these align with everything described in [Sandbox-Profiles.md](Sandbox-Profiles.md)
 
 See also: Local-Sandboxing-on-Linux.md for detailed semantics.
+
+#### ah agent inject-into-parent — **Provisional**
+
+> **Status: provisional / unverified.** This command exists in the
+> spec only. The injection mechanisms it relies on (`ptrace`
+> syscall interpose, `LD_PRELOAD` re-exec, PATH-wrap shim) and the
+> per-provider permission posture (Codex Cloud / Jules / GitHub
+> Coding Agent / Claude.ai Code / Cursor) have not been validated
+> end-to-end against any real provider sandbox. Operators MUST
+> NOT depend on it for production observability of managed-agent
+> sessions until at least one per-provider PoC succeeds; see
+> [Managed-Agent-Sandbox-Executor.md §10](Managed-Agent-Sandbox-Executor.md#10-feasibility-caveat--poc-required-per-provider)
+> for the per-provider feasibility matrix and PoC requirements.
+> The command is documented here so the spec surface stays
+> coherent with the rest of `ah agent`; the implementation is
+> gated behind the `--experimental-features managed-sandbox`
+> global flag until a green PoC lands, after which the gate is
+> removed and the provisional status is lifted.
+
+```text
+ah agent inject-into-parent --task <TASK_ID>
+                            [--no-mitm-proxy]
+                            [--llm-api-only]
+                            [--config <PATH>]
+                            [--quiet | --verbose]
+
+DESCRIPTION
+  Hot-attaches AH command-trace + LLM MITM-proxy instrumentation
+  to the calling process's PARENT (the running agent process
+  resolved via getppid()) and arranges for that instrumentation
+  to outlive this command's exit. Oneshot: the persistent state
+  lives in the attached parent, not in this CLI.
+
+  Intended ONLY for invocation by agent processes running inside
+  a managed-agent sandbox (Class 3 executor; Codex Cloud / Jules
+  / GitHub Coding Agent / Claude.ai Code / Cursor hosted agents).
+  Humans operating the CLI directly should not invoke this — for
+  observing agent runs the user controls themselves, use
+  `ah agent start` instead.
+
+  The command reads ~/.config/agent-harbor/managed-sandbox.toml
+  (provisioned via the persistent-environment setup snippet in
+  Managed-Agent-Sandbox-Executor.md §6), posts to the server's
+  POST /api/v1/executors/sandbox-attach endpoint, starts an
+  in-process MITM proxy on a random loopback port, sets
+  HTTPS_PROXY in the parent's environment, hot-attaches the
+  interpose layer via the strongest available mechanism in the
+  fallback chain, and exits 0 with the instrumentation live in
+  the parent.
+
+OPTIONS
+  --task <TASK_ID>          The managed-sandbox session's task id;
+                            the AH preamble in the user's prompt
+                            supplies $AH_TASK_ID. Required.
+  --no-mitm-proxy           Skip the MITM proxy stage; record
+                            only shell-level command traces. Use
+                            when the per-provider PoC has shown
+                            the agent's HTTPS client does not
+                            honor HTTPS_PROXY.
+  --llm-api-only            Skip the shell-level interpose;
+                            record only LLM API calls via the
+                            MITM proxy. Use when the sandbox
+                            denies ptrace and LD_PRELOAD but
+                            permits HTTPS_PROXY.
+  --config <PATH>           Override the default config-file
+                            location (~/.config/agent-harbor/
+                            managed-sandbox.toml).
+  --quiet, --verbose        Logging level.
+
+EXIT STATUS
+  0   Instrumentation attached; recording is live in the parent.
+  1   Generic failure (config missing, attach-token rejected,
+      parent process not found, etc.). Detail on stderr.
+  2   injection_blocked: no mechanism in the fallback chain
+      worked. The preamble policy MUST instruct the agent to
+      STOP rather than proceed with no recording on this exit.
+```
+
+The companion provisional commands `ah managed-sandbox install-ca`
+(trust the AH MITM CA into the sandbox's system trust store at
+Stage A) and `ah managed-sandbox probe` (validate that the
+attach-token + injection-mechanism chain works before the agent
+ever runs) live under their own subcommand group; the same
+provisional gate (`--experimental-features managed-sandbox`)
+applies. Per-stage usage in
+[Managed-Agent-Sandbox-Executor.md §§3, 6](Managed-Agent-Sandbox-Executor.md#3-lifecycle);
+implementation notes in
+[Managed-Agent-Sandbox-Executor.md §8](Managed-Agent-Sandbox-Executor.md#8-implementation-surface).
 
 #### ah agent start
 

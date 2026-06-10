@@ -23,6 +23,410 @@
 - **Identity & Access**: API Keys, OIDC/JWT, optional mTLS; project‑scoped RBAC.
 - **Observability**: Structured logs, metrics, traces; per‑session logs streaming.
 
+#### Where session data lives — and how the server reaches it
+
+Sessions split into two locations of state, and clients should not
+need to know which is which:
+
+- **Server-owned state** — durable session metadata, recording events
+  (`events.ahr`), task DAG, branch registry, AgentFS snapshot CAS for
+  branches that were _captured_ server-side. Held in the API
+  server's database / blob store.
+- **Executor-owned state** — the live workspace filesystem, the
+  in-progress git working tree, AgentFS branches whose head is still
+  being mutated by the agent, command-trace / PTY streams that have
+  not yet been finalized. Held only on the executor that runs the
+  session.
+
+Two classes of requests cross this split, and they take _different
+routes over the same enrollment channel_ (see [§"The enrollment
+channel"](#the-enrollment-channel-server--executor) below):
+
+1. **Push (executor → server, low latency, write-only).** Events as
+   they happen — recording append, milestone updates, status
+   transitions, agent output frames. These are produced inside the
+   executor and pushed into the server's persistent log so they
+   survive executor restarts and are queryable after the session
+   ends. Push uses the long-lived enrollment connection; the executor
+   never accepts inbound connections from the server for this.
+2. **Pull (server → executor, on demand, read-mostly).** Queries that
+   must read the live workspace — `/sessions/{id}/diff`,
+   `/diff/{path}`, `/files/...`, branch status, branch diff, branch
+   file read/write, live log/event tails. These are issued by REST
+   clients against the server; the server forwards them as RPC calls
+   over the enrollment channel to the executor, awaits the response,
+   and serializes the reply into the standard REST shape.
+
+Endpoints under `/api/v1/sessions/{id}/...` MUST behave identically
+regardless of which side ultimately produces the answer. The server
+is responsible for the routing, not the client:
+
+1. If the answer is fully present in server-owned state (already
+   appended recording bytes, finalized snapshots, registered
+   branches), the server responds directly from its database.
+2. Otherwise the server forwards a pull RPC over the enrollment
+   channel and returns the executor's response, translated into the
+   REST shape.
+3. If the executor is unreachable (enrollment connection broken, VM
+   stopped, executor crashed), the server responds with `503 Service
+Unavailable` and a machine-readable
+   `{ "code": "executor_unreachable", "executor": ... }` body so
+   clients can distinguish a "not yet captured" from a "cannot reach
+   the live data" condition.
+
+This applies to (at minimum): `/sessions/{id}/diff`,
+`/sessions/{id}/diff/{path}`, `/sessions/{id}/files/...`,
+`/sessions/{id}/logs?live=true`, `/sessions/{id}/events` SSE (live
+tail), `/agentfs/branches/{id}/status`,
+`/agentfs/branches/{id}/diff`, `/agentfs/branches/{id}/files/...`,
+and any future endpoint whose data can be produced only by the live
+workspace.
+
+#### The enrollment channel (server ⇄ executor)
+
+The bidirectional channel between server and executor is **the
+enrollment connection** specified in
+[Executor-Enrollment.md](../Executor-Enrollment.md). It is the
+single authenticated transport for both push and pull traffic
+between the two — for every executor, including local
+Tart/Lima/QEMU/UTM VMs spawned by a developer's own `ah` daemon
+and the third-party managed sandboxes described under
+[§"Managed-agent-sandbox attach"](#managed-agent-sandbox-attach-the-third-executor-class)
+below (where the transport is the same but the identity is a
+long-lived attach token instead of a per-VM SVID). The REST API
+does not maintain a parallel "loopback shortcut": the
+operational overhead of the production path is dominated by
+process startup, not by the transport, and a second code path
+multiplies the attack surface that has to be reviewed for every
+endpoint touching executor-resident data. **One path, used
+everywhere.**
+
+In its standard form
+([Executor-Enrollment.md §4](../Executor-Enrollment.md#4-transport-layer-executor--server)):
+
+- The executor opens **one egress QUIC connection** to the server
+  on `udp/443`, mutually authenticated with SPIFFE SVIDs.
+- The connection multiplexes:
+  - a control stream (Hello, Heartbeat, feature set);
+  - **server → executor RPC streams** (`LaunchSession`,
+    `PauseSession`, `DispatchProcess`, …) defined under
+    `ExecutorControl`;
+  - **executor → server streams** for push traffic (recording
+    frames, status, log lines);
+  - **`OpenTcp` tunnel streams** for byte-pipe needs (SSH
+    pass-through today; reserved for any future port proxy).
+- Identity is SPIFFE-issued and rotated by the IdentityProvider
+  layer (`crates/ah-identity-provider/`); authorization on each
+  RPC uses the `authz_context` block validated by the server.
+
+`/recording/append` and `/recording/finalize` are HTTP-shaped
+contracts on the server side, but for enrolled executors the wire
+transport is this enrollment channel, not a fresh HTTPS connection.
+New work to add executor-resident endpoints (pull side) goes onto
+the same channel as new `ExecutorControl` RPC methods (see
+[Executor-Enrollment.md §6.3](../Executor-Enrollment.md#63-service-definition-pattern)
+for the service shape).
+
+##### Deployment topologies
+
+The same enrollment protocol covers two deployment shapes that look
+quite different from the operator's seat. Both shapes use the same
+on-the-wire bits, the same `IdentityProvider` interface, and the
+same per-executor enrollment-agent daemon described in
+[Executor-Enrollment.md §3.9](../Executor-Enrollment.md#39-enrollment-agent-daemon-as-per-executor-server-multiplexer).
+
+**Topology A — Remote `ah serve`** _(team / org deployment)._ A
+publicly reachable `ah serve` process on (say)
+`https://ap.example.com:443`. Executors live on cloud VMs, remote
+bare-metal hosts, or Kubernetes nodes. Each executor's
+`ah server enrollment-agent` daemon
+dials the public address over QUIC/UDP-443, authenticated with a
+SPIFFE SVID. Identity infrastructure: SPIRE server + per-host
+spire-agent (or Vault PKI / external CA per
+[Executor-Enrollment.md §3.5](../Executor-Enrollment.md#35-pluggable-identity-providers-spiffe-first)).
+Recording streams and pull RPCs ride this connection unchanged.
+
+**Topology B — Auto-daemon-as-server** _(single workstation, local
+VMs)._ The user has no remote `ah serve`. The auto-daemonized
+local `ah` daemon on their workstation
+([Auto-Daemonization.md](../Auto-Daemonization.md)) plays _both_
+the "ah serve" role AND the local executor's
+`ah server enrollment-agent` mediator role
+role. The same process:
+
+1. Listens for local UNIX-socket clients on
+   `$XDG_RUNTIME_DIR/agent-harbor/{task_manager.sock,
+notification.sock}` — sessions the user runs _directly on the
+   workstation_ (no VM) connect here, exactly like today.
+2. Listens for **QUIC enrollment connections** on a loopback-
+   reachable port (default: high port chosen at start, written to
+   the PID file alongside the REST port). Bound to `0.0.0.0` so
+   local VMs on a hypervisor-managed network can reach it; the
+   firewall stance is configurable but defaults to "host-local
+   network only".
+3. Mints **per-VM enrollment-token JWTs** for VMs it spawns and
+   embeds them in the bootstrap payload (per
+   [Cloud-VM-Bootstrap-Wire.md](../Cloud-VM-Bootstrap-Wire.md)).
+4. Hosts the `POST /api/v1/executors/enroll` endpoint that the
+   in-VM `ah-enrollment-daemon.service` (running `ah server
+enrollment-agent`) calls to redeem the JWT for a
+   short-lived X.509 cert.
+5. Hosts the `POST /api/v1/executors/sandbox-attach` endpoint for
+   the Class-3 managed-sandbox path.
+
+Identity infrastructure for Topology B is intentionally lightweight:
+the daemon's **file-based IdentityProvider** generates its own CA
+keypair the first time it's run, persists it in
+`$XDG_CONFIG_HOME/agent-harbor/server-identity.{crt,key}`, and issues
+short-lived leaf certs to every VM it enrolls. No SPIRE server, no
+spire-agent — the workstation runs neither. The QUIC peer policy on
+the executor side is `SanAllowlist` pinned to the daemon's CA, not
+SPIFFE.
+
+What does NOT change between topologies:
+
+- The bootstrap-payload shape and the per-VM `ah-bootstrap` →
+  `ah-bootstrap` → `ah-enrollment-daemon` lifecycle.
+- The QUIC stream multiplex (control + ExecutorControl RPC +
+  recording push + pull RPC + OpenTcp).
+- The `/sessions/{id}/{diff,files,...}` routing — server consults
+  the session's executor row, dispatches a pull RPC over the
+  enrollment connection.
+- The presence state machine (`Available` → `Degraded` → `Lost` →
+  `Reaped`) — same thresholds, same reconnect logic in the
+  in-VM `ah-enrollment-daemon`.
+
+The one practical thing that DOES change: in Topology B the
+**workstation auto-daemon serves two kinds of clients simultaneously**
+— local UNIX-socket sessions running directly on the workstation,
+AND remote (in-VM) executors over QUIC. Both kinds end up in the
+same session DB and the same WebUI session list; the executor
+column distinguishes them. There's no second daemon process to
+run; auto-daemonization already covers the single-process shape.
+
+A user that later starts using a remote `ah serve` (Topology A)
+keeps their workstation auto-daemon for local-workstation sessions
+and points `--remote-server` at the public address for cloud-VM
+sessions. The daemon is just a multi-mode client of remote `ah
+serve` in that case; the per-executor enrollment-daemon model is unchanged.
+
+#### Credential bootstrap for cloud VM images
+
+Cloud VM images (and the local VM images they derive from) are
+public artifacts: **the image content MUST NOT contain any
+long-lived secrets**. A baked-in SSH host key, server URL, or
+enrollment credential leaks to every VM ever spawned from that
+image, so any compromise of one image-derived VM compromises every
+other instance of the image.
+
+The provisioner therefore injects two credentials at first boot
+using the cloud's native per-instance configuration mechanism
+(`user-data` / cloud-init for most providers, the equivalent
+metadata channel for Tart/Lima/QEMU locally), and both credentials
+are scoped to the single VM they were issued for:
+
+1. **Creator-to-VM credential** (administrative back door for the
+   provisioner). The daemon — _not_ the human user — generates a
+   fresh ephemeral SSH keypair per VM, holds the private half in
+   memory or in `$XDG_RUNTIME_DIR` with `0600`, and emits the
+   public half into the VM's `user-data` so cloud-init writes it
+   to `~admin/.ssh/authorized_keys`. The keypair is discarded when
+   the VM is destroyed. This credential exists ONLY for break-glass
+   administrative actions (debugging stuck enrollment, force-
+   killing the in-VM `ah`, post-mortem capture). It is NOT used
+   for routine operation — routine operation is the QUIC RPC
+   channel. The VM's local policy MAY further restrict the
+   `authorized_keys` entry to a `from=` clause naming the
+   provisioner's address.
+
+2. **VM-to-server credential** (the executor's identity for the
+   enrollment channel). The server mints a short-lived
+   **enrollment token** — a JWT scoped to: server URL, server's
+   expected SPIFFE ID, tenant, project, allowed feature set,
+   one-time `jti`, narrow expiry (≤ 15 min) — and the daemon
+   embeds it in the same `user-data` payload at a well-known path
+   (e.g. `/var/lib/ah/enrollment.json`). At first boot,
+   `ah enroll install --bootstrap /var/lib/ah/bootstrap.json` (image-baked, run as part of `ah-bootstrap.service` seeding the enrollment registry; the running `ah-enrollment-daemon.service` then performs the JWT redemption)
+   posts the token to `POST /api/v1/executors/enroll` on the named
+   server. The server validates the JWT, MUST reject any replay
+   of the same `jti`, and either returns a fresh X.509 SVID +
+   trust bundle directly or registers a SPIRE workload entry that
+   the in-VM SPIRE agent then materializes via the Workload API.
+   Once the SVID is in hand, the in-VM `ah` opens the QUIC
+   connection and the enrollment token is no longer needed. **The
+   token does not grant any privilege after redemption.** A server
+   that has lost the enrolled VM (e.g. tenant rotation, daemon
+   crash with VM still alive) MAY revoke the executor's SPIFFE
+   registration; the next SVID rotation then fails and the
+   in-VM `ah` shuts down.
+
+Cloud providers with their own instance identity document (AWS
+IMDSv2, GCP metadata server, Azure managed identity) MAY substitute
+a SPIRE cloud-IID node attestor for the enrollment-token step. The
+IID is fetched at boot, presented to the server, and validated
+against the cloud's signing keys; the rest of the flow is
+unchanged. This is preferred where available because it removes
+the token-injection step from the trust path.
+
+Per-session credentials that the agent needs _after_ enrollment
+(third-party LLM tokens, the M5 "credential mount manifest", Git
+forge tokens) are delivered over the established QUIC channel as
+part of the `LaunchSession` payload — they ride the same mTLS-
+authenticated, tenant-scoped channel as every other RPC. They are
+not baked into the image and not exposed via filesystem mounts
+that a co-tenant process on the VM could enumerate.
+
+The same credential-bootstrap protocol applies to local
+Tart/Lima/QEMU VMs spawned by an `ah` daemon: the daemon plays the
+role of both provisioner and server, mints enrollment tokens for
+itself, and injects them via the local hypervisor's user-data
+mechanism (Tart `--mount tag=...`, Lima `cloud-init`, QEMU
+`-smbios` / `-fw_cfg`). There is no separate "local mode" in the
+trust model; only the network distance differs.
+
+> Note (implementation status, 2026-06): Dev-VM-Sessions M4-M6 currently
+> ship an interim transport that uses an SSH `-R` reverse tunnel plus a
+> Tart `--dir`-mounted "credential manifest" (see
+> [Dev-VM-Sessions.md](../Dev-VM-Sessions.md)). That predates this
+> single-path decision. It satisfies the developer-workstation case
+> functionally but does not meet the security model described here
+> (filesystem-mounted credentials, no enrollment token, no SVID
+> rotation). Treat it as a legacy path slated for replacement by the
+> enrollment-channel flow above; do not extend it to new endpoints.
+
+#### Managed-agent-sandbox attach (the third executor class)
+
+The two preceding sections assume AH (or its daemon) controls the
+executor's provisioning step — either via a long-lived SPIRE
+enrollment (Class 1, local workstation; Class 2 at the
+host-machine level) or via a per-VM first-boot bootstrap (Class 2,
+cloud VMs). A third class of executor — **managed agent sandboxes**
+such as Codex Cloud / ChatGPT Codex, Google Jules, GitHub Coding
+Agent, Claude.ai Code's hosted sandbox, Cursor's hosted agents —
+does not give AH that control:
+
+- The third-party provider owns the VM and its lifecycle.
+- The provider starts the agent process; AH does not.
+- AH cannot inject a bootstrap payload at boot, cannot mint a
+  per-VM SVID, cannot run a session-launch RPC.
+- What AH _can_ do is rely on the user's task prompt to instruct
+  the agent to invoke `ah agent inject-into-parent`, which hot-attaches
+  AH's instrumentation to the running agent process and then
+  opens the standard enrollment-channel connection.
+
+The identity model is correspondingly different — instead of a
+per-VM SVID rotated by SPIRE, the sandbox holds a **long-lived,
+per-user attach token** baked into its persistent cached
+environment. The QUIC enrollment channel authenticates with the
+token instead of with mTLS-and-SVID, but otherwise carries the
+same push (recording append) and pull (diff/files/branch) traffic
+as Classes 1 and 2.
+
+The full design — Stage-A persistent-environment setup, Stage-B
+per-task injection (with the mechanism fallback chain:
+`ptrace` → `LD_PRELOAD` → PATH-wrap shim), Stage-C teardown,
+MITM-proxy capture of LLM-API traffic, server endpoints
+(`POST /api/v1/executors/sandbox-attach`, the user-scoped
+attach-token CRUD), per-provider setup-snippet templates, and the
+recording-coverage banner the WebUI surfaces so missing-AHR-data
+isn't mistaken for inactivity — is normative in
+[Managed-Agent-Sandbox-Executor.md](../Managed-Agent-Sandbox-Executor.md).
+
+Recording-coverage caveat in one line: a Class-3 session's AHR
+timeline begins when the agent invokes `ah agent inject-into-parent`, not
+when the provider's agent process starts. Anything the agent did
+before the injection call is unrecorded; the WebUI surfaces this
+explicitly so missing data and inactivity are visually distinct.
+
+#### Implementation campaign — the five tracks that retire the interim path
+
+Implementing the single-path design above and retiring the interim
+SSH-tunnel transport is sequenced across six tracks. Per-track plan
+files (acceptance criteria, owning crates, exact existing tests
+to extend and new tests to add per milestone) live alongside the
+relevant spec docs:
+
+| Track | Plan file                                                                                                                                       |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| CB    | [Executor-Enrollment.plan.org](../Executor-Enrollment.plan.org) M13 — server-side =POST /api/v1/executors/enroll= + bootstrap-pickup            |
+| BI    | [Cloud-VM-Bootstrap-Wire.plan.org](../Cloud-VM-Bootstrap-Wire.plan.org) — per-platform renderer + in-image services + IMDS guards + Packer gate |
+| QC    | [Executor-Enrollment.plan.org](../Executor-Enrollment.plan.org) M15 — push + pull RPCs over the enrollment channel                              |
+| LS    | (track plan deferred — minor scope; covered ad-hoc inside QC)                                                                                   |
+| LR    | (track plan deferred — purely deletion work after CB+BI+QC+LS)                                                                                  |
+| MS    | [Managed-Agent-Sandbox-Executor.plan.org](../Managed-Agent-Sandbox-Executor.plan.org) — Class-3, gated on per-provider PoC                      |
+
+Track summaries:
+
+- **CB — Credential Bootstrap (server side).** Mint & redeem
+  enrollment-token JWTs; SPIRE workload-registration helper or
+  direct cert-issuance path; jti replay-prevention store;
+  revocation API; second-stage pickup endpoint
+  (`POST /api/v1/executors/bootstrap-pickup/{vm_id}`) per
+  [Cloud-VM-Bootstrap-Wire.md §5](../Cloud-VM-Bootstrap-Wire.md#5-payload-too-large-fallback-second-stage-fetch).
+
+- **BI — Base-Image bootstrap-aware.** Per-platform image-recipe
+  changes spelled out in
+  [Cloud-VM-Base-Images.md §3](../Cloud-VM-Base-Images.md#3-base-image-contents):
+  add `spire-agent`, `ah-bootstrap.service`, `ah-enrollment-daemon.service`,
+  IMDS firewall rules, macOS `ah-bootstrap` LaunchDaemon; remove
+  any baked-in `authorized_keys`, default passwords, or host keys;
+  Packer-time guard fails the build if a credential artifact
+  survives.
+
+- **QC — QUIC streams for push + pull.** New executor → server
+  "Recording" stream class on the enrollment connection feeding
+  the same `AhrEventWriterRegistry` as `/recording/append`;
+  in-VM recorder backend that writes frames over the stream;
+  `ExecutorControl` pull RPCs (`GetSessionDiff`,
+  `GetSessionDiffPath`, `ListBranches`, `BranchStatus`,
+  `ReadBranchFile`, `WriteBranchFile`, `GetSessionLogs`,
+  `StreamSessionEvents`); server REST handlers route to executor
+  when the session is executor-resident; `503 +
+executor_unreachable` error contract.
+
+- **LS — LaunchSession secrets.** Extend
+  `ExecutorControl.LaunchSession` with a `session_secrets` block;
+  in-VM session start materializes secrets to per-session tmpfs
+  with `0600`; cleanup on session end. Drops the Tart `--dir`
+  credential-mount manifest (M5).
+
+- **LR — Legacy Retirement.** Remove `in_vm_tunnel.rs` SSH-R +
+  bash-lc argv packing + `ah-vm-cred-bootstrap` shell script,
+  remove the M5 `--dir` cred-mount helpers, rewrite the
+  Dev-VM-Sessions smoke procedure, retire the interim status
+  banner once all replacement tracks land.
+
+- **MS — Managed-Agent-Sandbox attach** _(currently in `discovery`
+  substate)_. The third-executor-class track for Codex Cloud /
+  Jules / GitHub Coding Agent / Claude.ai Code / Cursor hosted
+  sandboxes. Per-user attach-token mint and revocation REST
+  endpoints; the `crates/ah-managed-sandbox/` runtime that ships
+  the `ah agent inject-into-parent` command (with the `ptrace` →
+  `LD_PRELOAD` → PATH-shim fallback chain) and the MITM-proxy that
+  captures LLM-API traffic; per-provider setup-snippet templates
+  served by the WebUI; WebUI coverage banner so missing data and
+  inactivity don't look identical. Detailed milestone breakdown
+  MS1–MS6 in
+  [Managed-Agent-Sandbox-Executor.md §9](../Managed-Agent-Sandbox-Executor.md#9-implementation-campaign--ms-track).
+  **None of the MS milestones ships user-visible feature work
+  until at least one provider's end-to-end PoC succeeds** — the
+  injection model is currently unvalidated against any real
+  managed sandbox; see
+  [Managed-Agent-Sandbox-Executor.md §10](../Managed-Agent-Sandbox-Executor.md#10-feasibility-caveat--poc-required-per-provider).
+  If every PoC fails the track is withdrawn and Class-3 falls
+  back to per-provider integration via the provider's own
+  recording API (a much weaker path that this campaign would not
+  cover).
+
+Track ordering: **CB and BI run in parallel** (server-side
+endpoint and image-side bootstrap are independent), gated by **QC**
+(transport on top of established enrollment) and then **LS**
+(per-session secrets over QUIC), with **LR** removing the legacy
+code last so a regression in any earlier track can fall back to
+the interim path during development. **MS** depends on QC (same
+transport, different identity provider) and can proceed in
+parallel with CB/BI/LS once QC lands.
+
 ### Core Concepts
 
 - **Task**: A user-entered prompt/request to perform some coding work.
@@ -986,7 +1390,28 @@ Query parameters for events endpoint:
 
 #### Session Recording Upstream (M10)
 
-Lets a leader agent stream Agent Harbor Recording (AHR) frames to the server in batches as it records — see [AHR-Event-Fusion](../AHR-Event-Fusion.md) for the recording format. Used to persist `events.ahr` server-side so it survives leader restarts and can be reconstructed after network loss.
+Lets a recording-producing process stream Agent Harbor Recording
+(AHR) frames to the server in batches as it records — see
+[AHR-Event-Fusion](../AHR-Event-Fusion.md) for the recording format.
+Used to persist `events.ahr` server-side so it survives producer
+restarts and can be reconstructed after network loss.
+
+Two recognized producers post to this endpoint and the server handles
+them identically:
+
+- The **leader agent** in a multi-OS task uploading frames to a
+  central `ah serve` deployment (the original M10 use case).
+- The **in-executor `ah` process** of any session whose recorder
+  runs on a different machine from the server (including local
+  Tart/Lima/QEMU VMs spawned by a developer's own daemon, and all
+  Cloud-VM-Adapters executors). The wire transport is the
+  enrollment channel described in
+  [§"The enrollment channel"](#the-enrollment-channel-server--executor)
+  — push frames travel as an executor → server QUIC stream that
+  terminates at the same server-side ingest handler as a direct
+  HTTPS POST. `/sessions/{id}` rows acquire AHR events only because
+  the executor pushes them; the server does not reach into the
+  executor to pull frames.
 
 - `POST /api/v1/sessions/{id}/recording/append`
 
@@ -1605,7 +2030,7 @@ Implemented Editor-Support M29 AgentFS sync endpoints:
 
 Implemented M9 session convenience endpoint:
 
-- `GET /api/v1/sessions/{id}/diff` — convenience that computes the diff between the session's starting snapshot and its ending snapshot (or the current head for sessions still running). Equivalent to `/snapshots/{start}/diff?against={end}` with the session's snapshot ids substituted.
+- `GET /api/v1/sessions/{id}/diff` — convenience that computes the diff between the session's starting snapshot and its ending snapshot (or the current head for sessions still running). Equivalent to `/snapshots/{start}/diff?against={end}` with the session's snapshot ids substituted. For sessions whose live workspace is on a remote executor (any enrolled executor — local Tart/Lima VMs included), the server forwards this request as a pull RPC over the executor's QUIC enrollment channel — see [§"Where session data lives"](#where-session-data-lives--and-how-the-server-reaches-it) for the routing contract and [§"The enrollment channel"](#the-enrollment-channel-server--executor) for the transport. Same treatment applies to `/sessions/{id}/diff/{path}`, `/agentfs/branches/{id}/diff`, `/agentfs/branches/{id}/status`, `/agentfs/branches/{id}/files/...`, and any other read endpoint backed by an executor-resident workspace.
 
 Implemented M10 session branching endpoint:
 

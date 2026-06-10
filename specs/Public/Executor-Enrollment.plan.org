@@ -1344,6 +1344,592 @@ References (specs + key source files):
       status: passing
       test_file: crates/ah-rest-server/tests/executor_features_catalog.rs::catalog_endpoint_returns_canonical_names
 
+** M9: =ah enroll= CLI surface + enrollments.toml registry + control-socket protocol
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Executor-Enrollment.md §2.3 (Data-driven enrollment management)
+   :END:
+
+   Introduce the user-facing =ah enroll= command tree and the data-driven
+   enrollment registry (=$STATE/agent-harbor/enrollment-daemon/enrollments.toml=)
+   that the daemon hot-reloads on a control-socket poke. Replaces the
+   one-time =ah agent enroll --remote-server <url>= ergonomic with
+   =ah enroll install --remote-server <url> --name <id>=, and adds
+   =list / status / pause / resume / set-default / uninstall / reload= plus
+   the =daemon enable/disable/restart/status= subgroup. Promotes the
+   enrollment-agent process from =ah executor enroll= to
+   =ah server enrollment-agent --state-dir <path>= (subcommand under
+   =ah server=, sibling of =ah server start=).
+
+   Credential scope: SPIFFE/PKI enrollment mTLS identity materials only.
+   Per-enrollment subdirectories under the state dir; nothing else.
+
+*** Deliverables
+    - [ ] New module =crates/ah-cli/src/enroll/= with subcommands listed in
+      Executor-Enrollment.md §2.3.
+    - [ ] =EnrollmentRegistry= type (read/write =enrollments.toml=, atomic
+      writes, schema migration).
+    - [ ] Control-socket protocol (length-prefixed JSON over Unix socket)
+      with verbs =reload=, =status=, =pause=, =resume=, =shutdown=.
+    - [ ] New subcommand =ah server enrollment-agent --state-dir <path>=
+      that opens the control socket and serves the protocol.
+    - [ ] Deprecate =ah executor enroll= as an alias that prints a
+      migration note and forwards to =ah enroll install --start=.
+    - [ ] Update CLI.md with synopsis blocks for the new tree.
+
+*** Verification
+    - test_name: ah_enroll_install_writes_toml_entry
+      file: crates/ah-cli/tests/ah_enroll_cli_tests.rs (NEW)
+      description: |
+        UNIT TEST. Run =ah enroll install --remote-server https://x.example --name x=
+        with a tempdir as =$XDG_STATE_HOME=. Assert =enrollments.toml= is created
+        with mode 0640 owned by the calling user, and contains exactly one entry
+        keyed by =name = "x"= with the URL field populated. Re-running with the
+        same name but different URL updates the entry in place (idempotency).
+      status: not-yet-run
+
+    - test_name: ah_enroll_uninstall_wipes_identity_materials
+      file: crates/ah-cli/tests/ah_enroll_cli_tests.rs (NEW)
+      description: |
+        UNIT TEST. After =install --name x=, write a sentinel file to
+        =$STATE/agent-harbor/enrollment-daemon/x/identity.crt=. Run
+        =ah enroll uninstall x= and assert (1) the TOML entry is gone,
+        (2) the per-enrollment subdirectory is fully removed (no leftover
+        sentinel), (3) other enrollments' subdirs are untouched.
+      status: not-yet-run
+
+    - test_name: control_socket_reload_picks_up_new_entries
+      file: crates/ah-cli/tests/enrollment_daemon_control_socket.rs (NEW)
+      description: |
+        INTEGRATION TEST. Start =ah server enrollment-agent --state-dir=
+        with an initially empty =enrollments.toml=. Connect to the control
+        socket and send =status= — expect zero enrollments. Append a new
+        entry to the TOML, send =reload= over the control socket, assert
+        the daemon spawns the new internal connection task within 1 s.
+        Append a second entry, =reload=, assert both internal tasks are
+        running while the first is unaffected.
+      status: not-yet-run
+
+    - test_name: control_socket_rejects_unauthenticated_pokes
+      file: crates/ah-cli/tests/enrollment_daemon_control_socket.rs (NEW)
+      description: |
+        INTEGRATION TEST. Bind the control socket with the production
+        permissions (=srw-rw---- root:ah-enroll-admin=). Drop privileges
+        to a non-=ah-enroll-admin= UID, attempt to connect, assert the
+        connection is closed before any verb is accepted.
+      status: not-yet-run
+
+    - test_name: legacy_ah_executor_enroll_forwards_with_warning
+      file: crates/ah-cli/tests/agent_enroll_tests.rs (EXTEND)
+      description: |
+        UNIT TEST. Existing parsing tests in this file continue to assert
+        the legacy flag layout works. Add: running =ah executor enroll
+        --remote-server <url>= prints a deprecation note to stderr
+        containing "use `ah enroll install`" and exits 0 with the
+        equivalent install side effect.
+      status: not-yet-run
+
+*** Implementation Details
+    - The control socket lives at =$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock=.
+    - The registry's TOML schema lives in =crates/ah-enroll-config= (NEW).
+    - The daemon exposes its current connection pool via an internal RPC
+      so =ah enroll status= and =list= return per-enrollment health.
+
+*** Key Source Files
+    - crates/ah-cli/src/enroll/  (NEW module)
+    - crates/ah-cli/src/lib.rs   (add =Enroll= subcommand to Commands enum,
+      add =enrollment-agent= under =server= subcommand)
+    - crates/ah-cli/src/agent/enroll.rs (mark legacy, keep parser for
+      compatibility-test coverage)
+    - crates/ah-enroll-config/   (NEW crate)
+
+*** Outstanding Tasks
+    - [ ] All deliverables above.
+
+** M10: Enrollment-daemon multi-connection multiplexer
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Executor-Enrollment.md §2.2 + §3.9
+   :END:
+
+   Refactor the per-process QUIC enrollment connection (today: one
+   =ah executor enroll= process per server) into a multiplexer that
+   holds N internal QUIC connections inside a single daemon process,
+   one per enrollment. Per-enrollment X.509 SVIDs are isolated;
+   per-enrollment IPC routing is keyed by the =enrollment= selector
+   on incoming socket records.
+
+   Replaces the "N processes / one per server" draft with the
+   data-driven "one process / N internal connections" model the user
+   asked for so NixOS doesn't need =nixos-rebuild switch= to add an
+   enrollment.
+
+*** Deliverables
+    - [ ] =EnrollmentPool= manager: owns N tokio tasks (one per
+      enrollment), spawns/teardowns on reload, exposes per-enrollment
+      handles for the routing layer.
+    - [ ] Per-enrollment =ConnectionContext= holding the IdentityProvider
+      handle, the current SVID, the QUIC =quinn::Connection=, the
+      AHR push uploader, and the pull-RPC dispatcher.
+    - [ ] Local IPC router: incoming records on =task_manager.sock= /
+      =notification.sock= carry an =enrollment= header; the router maps
+      to the right =ConnectionContext=.
+    - [ ] Default-enrollment fallback (read from =enrollments.toml='s
+      =default = "<name>"= field).
+    - [ ] Per-enrollment failure isolation: a panic / disconnect /
+      auth-failure in one enrollment does not affect the others.
+
+*** Verification
+    - test_name: pool_spins_up_one_connection_per_enrollment
+      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs (NEW)
+      description: |
+        INTEGRATION TEST. Start two mock QUIC access-point servers on
+        different ports. Configure =enrollments.toml= with two entries
+        (=alpha= → server A, =beta= → server B). Start
+        =ah server enrollment-agent=. Assert (1) both servers receive
+        the Hello message, (2) each gets a *distinct* X.509 SVID
+        SerialNumber, (3) heartbeat counters advance independently on
+        each side.
+      status: not-yet-run
+
+    - test_name: pool_isolates_disconnect_to_one_enrollment
+      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs (NEW)
+      description: |
+        INTEGRATION TEST. Same two-enrollment setup as above. Kill
+        server A. Assert: enrollment =alpha= enters Degraded then Lost
+        per Executor-Enrollment.md §6.7.1; enrollment =beta= continues
+        heartbeating uninterrupted; =ah enroll list= shows asymmetric
+        status (alpha=lost, beta=available).
+      status: not-yet-run
+
+    - test_name: routing_directs_records_to_named_enrollment
+      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs (NEW)
+      description: |
+        INTEGRATION TEST. Two enrollments running. Local test client
+        sends an AHR frame batch over =task_manager.sock= with header
+        =X-AH-Enrollment: alpha=. Assert the frames reach server A's
+        =/recording/append= handler and *not* server B's. Repeat with
+        =beta=, then with no header (default fallback). Wrong-enrollment
+        header returns 4xx-equivalent IPC error.
+      status: not-yet-run
+
+    - test_name: pool_hot_reload_diff_minimizes_churn
+      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs (NEW)
+      description: |
+        INTEGRATION TEST. Three enrollments running (alpha/beta/gamma).
+        Edit =enrollments.toml= to remove =beta=, add =delta=, leave
+        =alpha= and =gamma= unchanged. Send reload over the control
+        socket. Assert: (1) alpha and gamma's QUIC connection IDs are
+        unchanged (no reconnect), (2) beta's connection is torn down,
+        (3) delta's connection is brought up — all without process
+        restart.
+      status: not-yet-run
+
+*** Implementation Details
+    - Single tokio runtime; per-enrollment connection tasks under one
+      JoinSet so panics are caught and surfaced via =ah enroll status=.
+    - The routing layer is a HashMap<EnrollmentName, ConnectionContext>
+      wrapped in an Arc<RwLock<…>> so reload can swap entries atomically.
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/access_point.rs (or new
+      crates/ah-cli/src/server/enrollment_agent.rs) — the daemon's
+      pool + routing implementation.
+    - crates/ah-connectivity/src/lib.rs — extend =RealQuicBridge= to
+      accept a per-enrollment IdentityProvider, not just a single one.
+
+** M11: Group-based access control on IPC sockets and state dir
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Executor-Enrollment.md §2.3.1
+   :END:
+
+   Wire the =ah-enroll= / =ah-enroll-admin= / =ah-enroll-client= Unix
+   group model into the daemon's startup so the control socket, the
+   client sockets, =enrollments.toml=, and the per-enrollment
+   identity-material files are all owned/grouped/moded per the §2.3.1
+   table. Operators add themselves to the appropriate group(s) once;
+   re-enrollment requires no group changes.
+
+*** Deliverables
+    - [ ] Daemon resolves group GIDs at startup; refuses to start if
+      either =ah-enroll-admin= or =ah-enroll-client= group is missing
+      (clear error message instructing operator to run the postinstall
+      script or add to the NixOS module).
+    - [ ] Socket creation chmods/chowns to the §2.3.1 table.
+    - [ ] State-dir creation and per-enrollment subdir creation apply
+      the matching ownership/modes.
+    - [ ] Postinstall script for Linux distro packages (=deb=, =rpm=)
+      that creates the users and groups idempotently.
+    - [ ] macOS equivalent (since macOS dscl users + groups have
+      different semantics, document the launchd plist's =Users= /
+      =Groups= keys).
+    - [ ] Windows equivalent (Local SAM groups + service-account ACLs).
+
+*** Verification
+    - test_name: control_socket_perms_match_spec
+      file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
+      description: |
+        INTEGRATION TEST (Linux). Start the daemon as the =ah-enroll=
+        user with both groups present. =stat()= each socket and the
+        state-dir entries and assert the mode + owner + group exactly
+        match Executor-Enrollment.md §2.3.1's table.
+      status: not-yet-run
+
+    - test_name: admin_group_member_can_poke_control_socket
+      file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
+      description: |
+        INTEGRATION TEST (Linux). Spawn a child process running as a
+        UID in =ah-enroll-admin= group only (not =ah-enroll-client=).
+        Connect to the control socket and send =status=; assert
+        success. Same UID attempting to connect to =task_manager.sock=
+        gets =EACCES=.
+      status: not-yet-run
+
+    - test_name: client_group_member_can_post_ahr_records
+      file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
+      description: |
+        INTEGRATION TEST (Linux). UID in =ah-enroll-client= group only.
+        Open =task_manager.sock=, write a small AHR frame batch, assert
+        the daemon accepts. Same UID attempting to send =reload= to
+        the control socket gets =EACCES=.
+      status: not-yet-run
+
+    - test_name: daemon_user_only_can_read_identity_materials
+      file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
+      description: |
+        INTEGRATION TEST. Touch
+        =$STATE/agent-harbor/enrollment-daemon/<name>/identity.key=.
+        Verify any UID other than =ah-enroll= (including UIDs in
+        =ah-enroll-admin=) gets =EACCES= on =open(O_RDONLY)=. This is
+        the daemon-only invariant from §2.3.1.
+      status: not-yet-run
+
+*** Key Source Files
+    - crates/ah-cli/src/server/enrollment_agent.rs (NEW; perm setup at startup)
+    - packaging/ — distro postinstall scripts and the NixOS module
+      (already partly covered by M6 NixOS work; extend there).
+
+** M12: NixOS dormant-package module
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Executor-Enrollment.md §2.3.2
+   :END:
+
+   Ship a NixOS module that adds the enrollment-daemon systemd unit
+   pre-installed but disabled (=enable = false=), creates the three
+   groups + service user, but does not start the daemon until the
+   operator runs =ah enroll daemon enable=. After activation, all
+   enrollment management is runtime via =ah enroll {install,…}= —
+   no =nixos-rebuild switch= to add or change enrollments.
+
+*** Deliverables
+    - [ ] =services.agent-harbor.enrollment-daemon= module attribute.
+    - [ ] Module installs the systemd unit at a deterministic path
+      so =ah enroll daemon enable= can find it without searching.
+    - [ ] Module creates =ah-enroll=, =ah-enroll-admin=,
+      =ah-enroll-client= idempotently.
+    - [ ] Module is wired into the AH Nix flake so =pkgs.ah= alone
+      brings it in.
+    - [ ] Documented activation flow in the module's option docs.
+
+*** Verification
+    - test_name: nixos_module_evaluates_with_default_options
+      file: nix-shell-tests/enrollment-daemon-module.nix (NEW)
+      description: |
+        NIX EVAL TEST. =nix eval -f= a sample =configuration.nix= that
+        imports the module with =services.agent-harbor.enrollment-daemon = {};=.
+        Assert the eval succeeds; assert the produced systemd unit
+        has =wantedBy = []= (dormant), =ExecStart= referencing the
+        right =pkgs.ah= path.
+      status: not-yet-run
+
+    - test_name: nixos_vm_install_then_enable_then_enroll
+      file: crates/ah-harness-vm/tests/nixos_enrollment_activation.rs (NEW)
+      description: |
+        INTEGRATION TEST (NixOS VM via nixos-rebuild + Lima or QEMU).
+        Build a NixOS image with =services.agent-harbor.enrollment-daemon = {};=
+        but nothing else. Boot the VM. SSH in, run =ah enroll daemon enable= as
+        root, then =ah enroll install --remote-server https://stub.example
+        --name test --identity-provider files
+        --identity-cert <path> --identity-key <path>=. Assert: (1) the
+        systemd unit is now active, (2) the daemon's logs show one
+        enrollment attempt to the stub server, (3) no
+        =nixos-rebuild switch= was needed between install and enroll.
+      status: not-yet-run
+
+*** Key Source Files
+    - nix/modules/enrollment-daemon.nix (NEW)
+    - nix/overlays/ah.nix (wire module + create groups)
+
+** M13: Cloud-VM JWT-token enrollment + bootstrap-pickup endpoints (server side)
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Executor-Enrollment.md §3.7 + Cloud-VM-Bootstrap-Wire.md §§2,5
+   :END:
+
+   Implement the server-side endpoints that the in-VM enrollment-daemon
+   posts to during Phase-2 redemption: =POST /api/v1/executors/enroll=
+   (token-or-IID → SVID) and =POST /api/v1/executors/bootstrap-pickup/{vm_id}=
+   (second-stage fetch for payloads above the cloud's user-data ceiling).
+   Plus the user-facing =/api/v1/users/me/managed-sandbox-tokens= CRUD
+   for Class-3 attach tokens (sibling to bootstrap tokens, different
+   scope) is covered separately in MS1.
+
+*** Deliverables
+    - [ ] =POST /api/v1/executors/enroll= handler with three accepted
+      proof shapes: =jwt_token=, =iid_aws | iid_gcp | iid_azure |
+      iid_oci | k8s_projected_token | nomad_workload_identity=, and
+      mTLS-with-existing-SVID (rotation).
+    - [ ] JWT issuance helper (mint per-VM bootstrap tokens with
+      =jti=, narrow expiry, scope claims).
+    - [ ] =jti= replay-prevention store in =ah-local-db= (small table,
+      24 h retention default).
+    - [ ] SPIRE workload-registration helper *or* direct cert-issuance
+      path (both supported; operator picks via server config).
+    - [ ] =POST /api/v1/executors/bootstrap-pickup/{vm_id}= handler
+      with rate-limit (per =vm_id=, per source IP) and pickup-token
+      single-use semantics.
+    - [ ] OpenAPI spec entries + REST contract tests.
+
+*** Verification
+    - test_name: enroll_jwt_happy_path_issues_svid
+      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      description: |
+        INTEGRATION TEST. Mint a bootstrap-token JWT scoped to
+        (vm_id=foo, tenant=bar). POST to =/api/v1/executors/enroll=
+        with the token. Assert: =200 OK=, response contains a valid
+        X.509 cert whose CN/SPIFFE-URI matches the scope, the cert's
+        Not-After is within the configured TTL.
+      status: not-yet-run
+
+    - test_name: enroll_jwt_replay_rejected
+      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      description: |
+        INTEGRATION TEST. Redeem a token once (assert 200). Redeem the
+        exact same token again; assert =409 token_already_used= and no
+        new SVID is issued.
+      status: not-yet-run
+
+    - test_name: enroll_jwt_expired_rejected
+      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      description: |
+        INTEGRATION TEST. Mint a token with =exp= in the past. POST to
+        =/enroll=; assert =401 token_expired=.
+      status: not-yet-run
+
+    - test_name: enroll_aws_iid_validates_against_signing_keys
+      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      description: |
+        INTEGRATION TEST. Use a *test* AWS IID signed by a fixture CA the
+        server is configured to trust. POST to =/enroll= with
+        =method=iid_aws=, =proof=<iid>=. Assert =200 OK= + valid SVID
+        whose scope matches the IID's =instance-id=.
+      status: not-yet-run
+
+    - test_name: bootstrap_pickup_token_single_use
+      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      description: |
+        INTEGRATION TEST. Mint a pickup token for a known =vm_id=,
+        populate the full bootstrap payload in the server's pickup
+        store. POST =/api/v1/executors/bootstrap-pickup/<vm_id>= with
+        the token; assert the full payload is returned. Second POST
+        with same token; assert =409 token_already_used=.
+      status: not-yet-run
+
+    - test_name: bootstrap_pickup_unknown_vm_rejected
+      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      description: |
+        INTEGRATION TEST. POST =/api/v1/executors/bootstrap-pickup/<random>=
+        with any token; assert =404 vm_unknown=.
+      status: not-yet-run
+
+    - test_name: access_point_handshake_accepts_bootstrap_jwt
+      file: crates/ah-cli/tests/access_point_spiffe_tests.rs (EXTEND)
+      description: |
+        Existing tests verify the QUIC handshake with a pre-issued
+        SPIFFE SVID. Add a sibling test that exercises the full
+        bootstrap-token → SVID → handshake flow against a single
+        in-process server, asserting the issued SVID can immediately
+        establish the mTLS QUIC connection.
+      status: not-yet-run
+
+*** Implementation Details
+    - The =jti= store is a small SQLite table keyed by
+      (=jti=, =exp=) with =exp= used to opportunistically clean.
+    - Server config block under =[enrollment]= governs token TTLs,
+      pickup TTL, max payload size before mandatory second-stage.
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/executors.rs (NEW handler module
+      or extend the existing one).
+    - crates/ah-rest-server/src/enrollment/{tokens,pickup,iid}.rs (NEW).
+    - crates/ah-local-db/migrations/…_enrollment_tokens.up.sql (NEW).
+
+** M14: Presence state machine + reattach window + reconnect/backoff
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Executor-Enrollment.md §6.7.1
+   :END:
+
+   Implement the server-side presence state machine
+   (=Available= → =Degraded= (15 s grace) → =Lost= (30 s) →
+   =Reaped= (120 s reattach window)) and the executor-side reconnect
+   logic (QUIC connection-migration for sub-RTT blips, exponential
+   backoff 1-60 s for longer interruptions, current-SVID reuse on
+   each attempt, graceful shutdown on revoked SVID).
+
+*** Deliverables
+    - [ ] Server-side state machine in =crates/ah-rest-server= with
+      transitions driven by heartbeat arrival / timeout.
+    - [ ] =reattach_window= bookkeeping: keep the executor row +
+      session graph for the configured duration after =Lost=; allow
+      a reconnect with the same SVID to resume cleanly.
+    - [ ] =RestartPolicy= application on =Reaped=: reschedule running
+      sessions per their policy.
+    - [ ] Executor-side: extend the existing reconnect loop in
+      =ah-connectivity= with the exact backoff schedule from §6.7.1.
+    - [ ] Graceful-shutdown handler: detect revoked SVID, emit a
+      structured =systemd= exit reason ("svid revoked") and stop
+      retrying.
+    - [ ] Per-state metrics + log lines.
+
+*** Verification
+    - test_name: presence_transitions_through_degraded_to_lost
+      file: crates/ah-rest-server/tests/executor_presence_state_machine.rs (NEW)
+      description: |
+        INTEGRATION TEST. Establish a mock executor's QUIC connection.
+        Stop sending heartbeats. Assert the server transitions
+        =Available → Degraded= at ≥15 s of silence and
+        =Degraded → Lost= at ≥30 s. Resume heartbeating before the
+        =Lost= threshold; assert =Degraded → Available= transition
+        without affecting any session row.
+      status: not-yet-run
+
+    - test_name: reaped_executor_triggers_restart_policy
+      file: crates/ah-rest-server/tests/executor_presence_state_machine.rs (NEW)
+      description: |
+        INTEGRATION TEST. Same setup, but disconnect entirely. Wait
+        past the =reattach_window= (use a short test-only override).
+        Assert: (1) executor row marked =Reaped=, (2) per-session
+        =RestartPolicy::rerun_on_new_executor= sessions are
+        re-queued, (3) =RestartPolicy::hold_for_manual_recovery= sessions
+        are marked =needs_attention=.
+      status: not-yet-run
+
+    - test_name: executor_reconnects_with_same_svid_within_reattach_window
+      file: crates/ah-cli/tests/enrollment_daemon_reconnect.rs (NEW)
+      description: |
+        INTEGRATION TEST. Run a real
+        =ah server enrollment-agent= against a mock server. Inject a
+        network outage longer than the QUIC idle timeout (30 s) but
+        shorter than =reattach_window=. Assert the daemon's logs show
+        the backoff sequence (1, 2, 5, 10, 30 s as needed), the SVID
+        used on the successful reconnect matches the pre-outage
+        SerialNumber, and the server resumes session reporting
+        without a re-enrollment ceremony.
+      status: not-yet-run
+
+    - test_name: revoked_svid_causes_graceful_shutdown
+      file: crates/ah-cli/tests/enrollment_daemon_reconnect.rs (NEW)
+      description: |
+        INTEGRATION TEST. Same setup. Mid-session, revoke the
+        executor's SVID on the server side (e.g. delete its workload
+        registration). On the next SVID rotation, the daemon's
+        IdentityProvider returns an error. Assert: (1) the daemon
+        emits a structured log line "svid revoked", (2) the systemd
+        unit exits =0= (clean), (3) the unit's =Restart= policy
+        applies — if =on-failure=, the daemon stays stopped.
+      status: not-yet-run
+
+*** Key Source Files
+    - crates/ah-rest-server/src/executor_presence.rs (NEW)
+    - crates/ah-connectivity/src/lib.rs (extend reconnect loop)
+    - crates/ah-local-db/migrations/…_executor_presence.up.sql (NEW)
+
+** M15: Mediator pull-RPC dispatch (`GetSessionDiff` and friends over the enrollment channel)
+   :PROPERTIES:
+   :status: planned
+   :spec_anchor: Executor-Enrollment.md §3.9 + REST-Service/API.md §"Where session data lives"
+   :END:
+
+   Add the executor-resident pull RPCs on top of the existing
+   =ExecutorControl= service so server-side REST handlers like
+   =/sessions/{id}/diff= can forward to the enrollment-agent daemon
+   over QUIC and the daemon can dispatch to the right local service
+   (AgentFS branch service, recorder, session process).
+
+   Required for any session whose live workspace lives on a remote
+   executor; without this, those endpoints can only ever return
+   server-owned snapshot bytes.
+
+*** Deliverables
+    - [ ] New =ExecutorControl= RPC methods: =GetSessionDiff=,
+      =GetSessionDiffPath=, =ListBranches=, =BranchStatus=,
+      =BranchDiff=, =ReadBranchFile=, =WriteBranchFile=,
+      =GetSessionLogs= (live tail), =StreamSessionEvents=.
+    - [ ] Server-side REST handler routing: each REST handler checks
+      the session's executor row; if executor-resident, dispatches a
+      pull RPC; if server-resident, answers from local AgentFS state.
+    - [ ] =503 + executor_unreachable= error body when the
+      enrollment connection is in =Lost= state.
+    - [ ] In-daemon dispatcher: routes each pull RPC to the right
+      local in-process handler.
+    - [ ] In-daemon dispatchers expose narrow trait interfaces so
+      tests can swap with mocks.
+
+*** Verification
+    - test_name: session_diff_routes_to_executor_when_executor_resident
+      file: crates/ah-rest-server/tests/session_diff_executor_routing.rs (NEW)
+      description: |
+        INTEGRATION TEST. Create a fake session whose executor row
+        points at a mock enrolled executor (real QUIC connection,
+        stub dispatcher). GET =/api/v1/sessions/<id>/diff=; assert
+        the server's request handler issued a =GetSessionDiff= RPC
+        over the QUIC connection; the dispatcher's mock response is
+        echoed back into the REST response shape (=from=, =to=,
+        =diff=, =files=, etc. per the existing
+        =SessionDiffResponse=).
+      status: not-yet-run
+
+    - test_name: session_diff_returns_503_when_executor_lost
+      file: crates/ah-rest-server/tests/session_diff_executor_routing.rs (NEW)
+      description: |
+        INTEGRATION TEST. Same setup, but disconnect the executor and
+        wait for the server to mark it =Lost=. GET =/diff=; assert
+        =503= and body
+        ={"code":"executor_unreachable","executor":...}=.
+      status: not-yet-run
+
+    - test_name: branch_file_read_write_routes_to_executor
+      file: crates/ah-rest-server/tests/branch_file_executor_routing.rs (NEW)
+      description: |
+        INTEGRATION TEST. Same routing harness; exercise
+        =GET /branches/{id}/files/<path>= and
+        =PUT /branches/{id}/files/<path>= → assert pull/push RPCs
+        =ReadBranchFile= / =WriteBranchFile= ride the QUIC channel
+        and the mocked file contents round-trip.
+      status: not-yet-run
+
+    - test_name: ahr_recording_append_over_quic_stream
+      file: crates/ah-rest-server/tests/recording_append_m4.rs (EXTEND)
+      description: |
+        Existing tests cover =POST /recording/append= via HTTP. Add a
+        sibling that opens a Recording stream over the QUIC
+        enrollment channel from a mock executor and asserts the same
+        =AhrEventWriterRegistry= ingest path is hit, the same
+        =acknowledgedSeq= semantics apply, and a follow-up HTTP =GET
+        /events= returns the QUIC-delivered records identical to
+        HTTP-delivered ones.
+      status: not-yet-run
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/access_point.rs (RPC service extension)
+    - crates/ah-rest-server/src/handlers/sessions.rs (route to executor
+      when the session's executor row indicates remote-resident state)
+    - crates/ah-cli/src/server/enrollment_agent.rs (in-daemon dispatcher
+      for pull RPCs to local services)
+
 * References
 
   - [[file:Executor-Enrollment.md][Executor-Enrollment.md]] - Main specification

@@ -2,23 +2,52 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
 ---
+
 title: Dev-VM Sessions — Host-daemon-driven agents inside a sandboxed VM
-status: Draft, Needs-Implementation
-last_updated: 2026-06-09
+status: Legacy / Interim — slated for replacement by enrollment-channel flow
+last_updated: 2026-06-10
+
 ---
+
+> **Status banner (2026-06-10).** This document describes the M1–M7
+> interim transport for getting an in-VM agent to report to a host
+> AH daemon: an SSH `-R` reverse tunnel + Tart `--dir` shared
+> folders carrying a "credential mount manifest" + `AH_DAEMON_URL`
+> environment-variable injection. That design predates the
+> consolidated executor-channel decision.
+>
+> The current authoritative design is a single hardened path:
+> per-VM bootstrap payload (see
+> [Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md)),
+> first-boot enrollment to obtain an X.509 SVID (see
+> [Executor-Enrollment.md §3.7](Executor-Enrollment.md#37-ephemeral-cloud-vm-enrollment-one-shot-bootstrap-token)),
+> and a long-lived QUIC connection that carries both recording
+> push and pull-RPC traffic (see
+> [REST-Service/API.md §"The enrollment channel"](REST-Service/API.md#the-enrollment-channel-server--executor)).
+> The single path applies to every executor — cloud VMs _and_
+> local Tart/Lima/QEMU VMs spawned by a developer's own daemon.
+>
+> This document is retained as historical context for the
+> M1–M7 milestones already in `git log` (Tart backend addition,
+> `ah-vm-cred-bootstrap` script, in-VM tunnel command builder,
+> `chmod +x` argv-tokenization fix). New work MUST NOT extend
+> this transport; see the campaign breakdown in
+> [REST-Service/API.md §"Credential bootstrap"](REST-Service/API.md#credential-bootstrap-for-cloud-vm-images)
+> for the replacement milestones (CB / BI / QC / LS / LR tracks).
 
 ## Summary
 
 Evolves the existing `ah agent start --sandbox --sandbox-type vm` flow
 ([CLI.md §VM Sandbox](CLI.md)) from "bootstrap `ah webui` inside the VM
-+ poll for output" to a **host-daemon-driven** model: the per-user AH
-daemon stays on the host (per
-[Auto-Daemonization.md](Auto-Daemonization.md)), the VM-side agent
-process reports recording events back via the existing AHR streaming
-protocol (POST `/api/v1/sessions/{id}/recording/append`), and
-credential setup reuses the `ah-agents` per-session HOME mechanism
-([`crates/ah-agents/src/credentials.rs`](../../crates/ah-agents/src/credentials.rs))
-against host paths mounted into the VM.
+
+- poll for output" to a **host-daemon-driven** model: the per-user AH
+  daemon stays on the host (per
+  [Auto-Daemonization.md](Auto-Daemonization.md)), the VM-side agent
+  process reports recording events back via the existing AHR streaming
+  protocol (POST `/api/v1/sessions/{id}/recording/append`), and
+  credential setup reuses the `ah-agents` per-session HOME mechanism
+  ([`crates/ah-agents/src/credentials.rs`](../../crates/ah-agents/src/credentials.rs))
+  against host paths mounted into the VM.
 
 The user-facing CLI does not change. What changes is the implementation
 of `crates/ah-cli/src/agent/start.rs::run_vm_task`, which today
@@ -135,14 +164,14 @@ inside the VM at the standard ah-agents path; `symlink_files()`
 `VmCreateOptions::mounts` (extending `ah_vm::VmMount` to support
 read-write):
 
-| Host path | Guest mount name | Mode | Why |
-|---|---|---|---|
-| `~/.config/agent-harbor` | `ah-config` | rw | AH credentials store + accounts.toml (per Credentials-Management). RW so `last_used`/`status` updates from VM activity flow back. |
-| `~/.config/agent-harbor/agent-homes` | `agent-homes` | rw | Pre-existing AH-managed per-agent homes ([Credentials-Management M5](Credentials-Management.status.md)). |
-| `~/.codex` | `codex-home` | rw | Codex CLI per-user state; tokens refresh requires write. |
-| `~/.claude` | `claude-home` | rw | Claude Code per-user state; OAuth tokens refresh. |
-| `~/.config/gemini-cli` | `gemini-config` | rw | Google OAuth tokens refresh. |
-| `~/.config/github-copilot` | `copilot-config` | ro | hosts.json — read-only; refresh handled via separate device-code flow. |
+| Host path                            | Guest mount name | Mode | Why                                                                                                                               |
+| ------------------------------------ | ---------------- | ---- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `~/.config/agent-harbor`             | `ah-config`      | rw   | AH credentials store + accounts.toml (per Credentials-Management). RW so `last_used`/`status` updates from VM activity flow back. |
+| `~/.config/agent-harbor/agent-homes` | `agent-homes`    | rw   | Pre-existing AH-managed per-agent homes ([Credentials-Management M5](Credentials-Management.status.md)).                          |
+| `~/.codex`                           | `codex-home`     | rw   | Codex CLI per-user state; tokens refresh requires write.                                                                          |
+| `~/.claude`                          | `claude-home`    | rw   | Claude Code per-user state; OAuth tokens refresh.                                                                                 |
+| `~/.config/gemini-cli`               | `gemini-config`  | rw   | Google OAuth tokens refresh.                                                                                                      |
+| `~/.config/github-copilot`           | `copilot-config` | ro   | hosts.json — read-only; refresh handled via separate device-code flow.                                                            |
 
 The mount paths inside the VM are orchestrator-specific (Tart:
 `/Volumes/My Shared Files/<name>`; libvirt: `/mnt/<name>`;
@@ -270,15 +299,15 @@ mount paths to the standard ah-agents source paths.
    [Auto-Daemonization.md](Auto-Daemonization.md)). Without these the
    VM has nowhere to send records.
 4. **Rewrite `run_vm_task`** to the host-daemon model (SSH `-R` tunnel
-   + AH_DAEMON_URL + direct agent invocation). Remove the
-   bootstrap-webui-in-VM path.
+   - AH_DAEMON_URL + direct agent invocation). Remove the
+     bootstrap-webui-in-VM path.
 5. **Mount manifest + bootstrap script** —
    `ensure_credential_mounts` in `run_vm_task` + the in-VM
    `ah-vm-cred-bootstrap` shipped in the base image.
 6. **Smoke test** —
    `ah agent start --sandbox --sandbox-type vm --vm-orchestrator tart
-   --vm-name ah-test-runner-macos --agent claude-code --prompt
-   "echo hello > /tmp/hello"`. Verify the AHR file appears at
+--vm-name ah-test-runner-macos --agent claude-code --prompt
+"echo hello > /tmp/hello"`. Verify the AHR file appears at
    `~/Library/Caches/agent-harbor/sessions/<id>/events.ahr` on the
    host with PTY + LLM + cmd-trace + session-file events.
 7. **Dogfood scenario**: same flow but prompt = "fix the Interpose

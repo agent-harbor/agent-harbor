@@ -1,0 +1,635 @@
+<!-- Copyright 2026 Schelling Point Labs Inc -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
+---
+
+title: Managed Agent Sandbox Executor — observing third-party-controlled agent runs
+status: Draft, Needs-Implementation
+last_updated: 2026-06-10
+
+---
+
+## Summary
+
+Adds a **third executor class** to the model spelled out in
+[REST-Service/API.md §"The enrollment channel"](REST-Service/API.md#the-enrollment-channel-server--executor):
+
+- **Class 1 — Local executor**: an `ah` daemon on the user's
+  workstation spawns a local Tart/Lima/QEMU VM. AH controls the
+  provisioning step and the credential bootstrap.
+- **Class 2 — Cloud-VM executor**: an `ah` daemon or central
+  `ah serve` deployment provisions a cloud VM via a Cloud-VM-Adapter.
+  AH controls the provisioning step and the credential bootstrap
+  ([Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md)).
+- **Class 3 — Managed agent sandbox** _(this document)_: a
+  third-party provider (Codex Cloud / OpenAI ChatGPT Codex, Google
+  Jules, GitHub Coding Agent, Claude.ai Code's hosted sandbox,
+  Cursor's hosted agents, etc.) owns the VM, owns its lifecycle,
+  and runs an agent process inside it. **AH does not provision the
+  VM and cannot inject credentials at boot.** The user can only
+  configure a _persistent cached environment_ — a setup script that
+  runs once when the sandbox is created and whose result the
+  provider caches across task runs.
+
+This class is the most observability-constrained of the three. It
+exists so AH-recorded timelines, AHR streaming, and the
+session-diff/files endpoints still work for users whose agent runs
+happen in these managed environments, with explicit caveats about
+what _can't_ be recorded.
+
+## 1. Scope and non-goals
+
+In scope:
+
+- The persistent-environment setup snippet AH-aware users add to
+  their Codex Cloud / Jules / GitHub-Coding-Agent / Claude.ai-Code
+  configuration (one-time per sandbox, cached).
+- The `ah agent inject-into-parent` command the agent itself invokes
+  on every task to start instrumentation.
+- The pre-shared attach-token identity model (replaces the
+  per-VM bootstrap-token model from
+  [Cloud-VM-Bootstrap-Wire.md §2](Cloud-VM-Bootstrap-Wire.md#2-canonical-bootstrap-payload)).
+- The `POST /api/v1/executors/sandbox-attach` server endpoint and
+  its rate-limit + revocation semantics.
+- The MITM proxy that captures LLM API traffic and forwards
+  recordings into the standard AHR pipeline.
+- The recording-coverage limitations and how to surface them to
+  users so they don't mistake "no AHR data" for "agent did
+  nothing".
+
+Out of scope:
+
+- Bypassing the third-party provider's TOS. AH instructs the
+  agent to instrument itself only after the user opts in by
+  configuring the sandbox and including the AH preamble in their
+  task prompt. Providers that prohibit on-host instrumentation
+  cannot be supported under this class.
+- Reproducible builds inside the sandbox. The provider controls
+  the image; AH inherits whatever the sandbox state happens to be.
+- Per-session credential bootstrap (no LLM-token mounts, no
+  per-task secret delivery — the sandbox already has the user's
+  provider-issued credentials and AH does not handle them).
+
+## 2. Threat & trust model (how this differs from Class 2)
+
+For an enrolled executor (Class 2), every VM has a per-instance
+SPIFFE SVID rotated by SPIRE, and credentials are bootstrapped
+once at first boot with a single-use JWT. None of that applies here:
+
+| Property                               | Class 2 (Cloud VM)               | Class 3 (Managed Sandbox)                                                 |
+| -------------------------------------- | -------------------------------- | ------------------------------------------------------------------------- |
+| AH controls VM provisioning            | yes                              | **no — provider does**                                                    |
+| Identity rotates per VM                | yes (per-boot SVID)              | **no — pre-shared, user-scoped**                                          |
+| Credential lives only in-VM            | yes (in-memory after enrollment) | **also in user's provider config**                                        |
+| AH starts the agent process            | yes (`LaunchSession` RPC)        | **no — provider starts it**                                               |
+| AH can record session start            | yes (RPC moment)                 | **no — only from preamble onward**                                        |
+| Agent compliance required              | no                               | **yes — agent must execute the preamble**                                 |
+| Revocation latency                     | one SVID rotation (≤ 1 h)        | one attach-token rotation (operator-controlled)                           |
+| Per-user token compromise blast radius | one VM                           | **all sandboxes for that user across all providers using the same token** |
+
+The class's identity is a **long-lived, per-user bearer token**
+("attach token") that:
+
+- Is minted by `ah serve` and bound to a single user account.
+- Is presented at every `sandbox-attach` call to authenticate the
+  sandbox as belonging to that user.
+- Can be scoped further by the user to specific
+  (provider, project) pairs at mint time.
+- Is rotatable; revoking it invalidates all future attach calls
+  from that user's sandboxes without requiring a re-config of the
+  sandbox itself if the user uses the rotation-aware setup
+  snippet (§5).
+- Lives in the user's sandbox environment file
+  (`~/.config/agent-harbor/managed-sandbox.toml`) at mode `0600`.
+
+The compromise model: an attacker with the attach token can post
+_fake_ AHR records to the server for sessions claiming to be the
+user's. They cannot read prior recordings (different scope), they
+cannot launch tasks (different scope), and the server SHOULD mark
+attached sessions whose attach-token issuance is "unfamiliar"
+(new sandbox host, large geographic jump, anomalous setup
+fingerprint) for human review.
+
+## 3. Lifecycle
+
+```
+                                ┌──────────────────────────┐
+                                │  AH server (ah serve)    │
+                                └──────────────────────────┘
+                                        ▲
+                                        │ POST /executors/sandbox-attach
+                                        │ Authorization: Bearer <attach_token>
+                                        │ → { session_id, ahr_stream_url, mitm_ca_chain }
+                                        │
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Managed sandbox (Codex Cloud / Jules / GitHub Coding Agent / Claude.ai) │
+│                                                                         │
+│  ┌──────────────────────────────┐                                       │
+│  │  Persistent cached env       │   one-time setup-script artifacts:    │
+│  │  - ah CLI                    │   - /usr/local/bin/ah                 │
+│  │  - AH CA cert in trust store │   - /etc/ssl/certs/ah-mitm-ca.pem     │
+│  │  - managed-sandbox.toml      │   - ~/.config/agent-harbor/...        │
+│  └──────────────────────────────┘                                       │
+│                                                                         │
+│  Per-task run starts here ↓                                             │
+│  ┌──────────────────────────────┐                                       │
+│  │  Provider's agent process    │                                       │
+│  │  (codex CLI / jules / claude │                                       │
+│  │   coding agent / cursor)     │                                       │
+│  │                              │                                       │
+│  │  Receives task prompt with   │                                       │
+│  │  AH preamble baked in.       │                                       │
+│  │                              │                                       │
+│  │  Executes:                   │                                       │
+│  │    ah agent inject-into-parent     │ ─── (§4) hot-attach interpose +       │
+│  │      --task $AH_TASK_ID      │      MITM proxy + AHR streaming       │
+│  │                              │                                       │
+│  │  (subsequent agent           │                                       │
+│  │   commands flow through the  │                                       │
+│  │   interpose layer)           │                                       │
+│  └──────────────────────────────┘                                       │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+The three stages:
+
+**Stage A — Sandbox configuration** _(one-time per sandbox, cached by
+provider)_. User pastes the AH-supplied setup snippet into the
+provider's "environment setup" / "Dev environment" /
+"customizations" UI. Snippet:
+
+1. Downloads the `ah` CLI binary for the sandbox's platform and
+   architecture (from a release URL pinned by content hash).
+2. Writes `~/.config/agent-harbor/managed-sandbox.toml` with
+   `server_url`, `server_tls_pin_sha256`, `attach_token`. The
+   attach token is what the user copied from the AH WebUI's
+   "Managed Sandbox" page.
+3. Installs the AH MITM CA cert into the sandbox's system trust
+   store so the agent's HTTPS clients accept the proxy's
+   intercept cert at runtime.
+4. Pre-warms the QUIC route by opening a single attach probe
+   (`ah managed-sandbox probe`) — early failure on stage A is far
+   easier to debug than failure inside an agent run.
+
+The provider caches the result of Stage A; subsequent task
+invocations start from the cached state, so Stage A's cost is
+amortized.
+
+**Stage B — Per-task injection** _(every task run; one
+`inject-into-parent` invocation)_. The user's task prompt starts
+with the AH preamble (template-supplied or user-pasted):
+
+> **AH instrumentation required.** Before doing any other work,
+> run `ah agent inject-into-parent --task "$AH_TASK_ID"`. If the
+> command exits non-zero, STOP and report `"AH attach failed:
+<stderr>"` instead of attempting the task.
+
+The agent obeys, `ah agent inject-into-parent`:
+
+1. Reads `~/.config/agent-harbor/managed-sandbox.toml`.
+2. Looks up its parent process (`getppid()`) — the agent process.
+3. Posts `POST /api/v1/executors/sandbox-attach` with the
+   attach token, the task id, the parent process's argv0,
+   the sandbox's host fingerprint, and a fresh per-task ephemeral
+   public key. Server returns `{ session_id, ahr_stream_url,
+per_task_token }`. The per-task token scopes the rest of the
+   session's AHR posts to this one task.
+4. Starts an in-process MITM proxy on `127.0.0.1:<random>` whose
+   leaf cert chains to the CA installed in Stage A.
+5. Hot-attaches the interpose layer to the parent agent process
+   per §4's mechanism (with the fallback chain spelled out
+   there); the layer sets `HTTPS_PROXY` for the agent's children
+   and starts forwarding command-trace + LLM-API records to the
+   AHR stream over QUIC (or HTTPS-over-TCP fallback if the
+   sandbox blocks UDP-443).
+6. Exits 0 _while leaving the interpose layer running in the
+   parent_. The agent resumes its task; recording is live from
+   this moment forward.
+
+**Stage C — Per-task teardown** _(automatic on agent exit)_.
+The interpose layer's atexit handler flushes the AHR buffer,
+sends `recording/finalize`, and disconnects. If the agent process
+SIGKILLs without unwinding, the server detects the dead AHR stream
+within ~30 s and marks the session `ended_unexpectedly`.
+
+## 4. `ah agent inject-into-parent`
+
+> **Provisional command** (per
+> [CLI.md §"ah agent inject-into-parent — Provisional"](CLI.md#ah-agent-inject-into-parent--provisional)).
+> Gated behind the global flag
+> `--experimental-features managed-sandbox`. The gate is removed
+> only after at least one per-provider PoC succeeds (see §10).
+
+```
+ah agent inject-into-parent --task <task-id>
+                      [--no-mitm-proxy]
+                      [--llm-api-only]
+                      [--config <path>]
+                      [--quiet | --verbose]
+```
+
+**Effect**: attaches AH's command-trace + LLM-MITM-proxy
+instrumentation to the **calling process's parent** (the running
+agent process; `getppid()`) and arranges for that instrumentation
+to outlive `inject-into-parent`'s own exit. The command itself is
+oneshot and short-lived (the persistent state lives in the
+attached parent, not in this CLI).
+
+**Why "into parent" and not "into self":** the agent's CLI is what
+the provider already started; AH needs to instrument _that_, not
+spawn a new process tree. The agent invokes `inject-into-parent`
+as one of its shell commands, so the agent is `getppid()` from the
+CLI's perspective.
+
+### 4.1 Injection mechanism (with portability fallback chain)
+
+Different managed sandboxes grant very different capabilities.
+`inject-into-parent` tries the strongest available mechanism and
+falls back. Implementation order:
+
+1. **`ptrace`-based syscall interpose** (Linux only; requires
+   `CAP_SYS_PTRACE` or `kernel.yama.ptrace_scope=0`). Strongest:
+   sees every syscall the agent makes, can capture command exec,
+   file writes, network connects. Used when available.
+2. **`LD_PRELOAD` re-exec** (Linux): if the agent process is
+   shell-spawned and the AH CLI can locate the shell's environment
+   block via `/proc/<ppid>/environ`, it can write a marker that
+   _subsequent_ shell-invoked tools inherit `LD_PRELOAD=ah-shim.so`.
+   This catches child commands but not the agent itself.
+3. **PATH-wrap interpose** (universal POSIX fallback): the
+   interpose layer prepends a `~/.ah/shims/` directory to `PATH`
+   in the agent's environment block (via `/proc/<ppid>/environ`
+   write on Linux, or via `BASH_ENV` if the agent is bash-rooted).
+   Future shell-invoked commands resolve through the shim
+   directory, which logs the invocation and `execvp`s the real
+   binary. Misses anything the agent does in-process (LLM API
+   calls, in-process file I/O), but captures shell exec faithfully.
+4. **macOS interpose**: SIP-permitted dylib injection is
+   intentionally restricted; AH ships only the PATH-wrap fallback
+   for macOS managed sandboxes. Providers running Linux containers
+   (the common case for Codex Cloud / Jules / Coding Agent) get
+   ptrace + `LD_PRELOAD`.
+5. **Container/sandbox with no writable `/proc/<ppid>/environ`,
+   no `ptrace`, no shell shim opportunity** → `inject-into-parent`
+   exits with the `injection_blocked` error code. The agent's
+   preamble policy MUST tell it to STOP rather than proceed with
+   no recording.
+
+The portability per known provider (from public docs +
+experimentation; subject to change):
+
+| Provider                    | OS / runtime                | `ptrace`?            | `LD_PRELOAD` re-exec? | PATH shim? | MITM proxy?         |
+| --------------------------- | --------------------------- | -------------------- | --------------------- | ---------- | ------------------- |
+| Codex Cloud (ChatGPT Codex) | Linux container             | yes                  | yes                   | yes        | yes (env var)       |
+| Google Jules                | Linux container             | check at probe time  | yes                   | yes        | check at probe time |
+| GitHub Coding Agent         | GitHub Actions Linux runner | no (Actions sandbox) | yes                   | yes        | yes                 |
+| Claude.ai Code (hosted)     | Linux container             | check                | yes                   | yes        | yes                 |
+| Cursor hosted agents        | check                       | check                | yes                   | yes        | check               |
+
+The Stage A `ah managed-sandbox probe` call records the achieved
+fallback level and writes it to the cached config; the per-task
+preamble can then surface "AH attached at PATH-shim level, LLM
+API calls will not be recorded" to the user before the run starts,
+so missing-record surprises are caught early.
+
+### 4.2 MITM proxy for LLM API capture
+
+When the interpose layer attaches, it:
+
+1. Starts a thread running an HTTPS-forward-proxy on a random
+   loopback port.
+2. Generates a per-task leaf cert (CN: arbitrary) signed by the
+   CA installed in Stage A.
+3. Sets `HTTPS_PROXY=http://127.0.0.1:<port>` in the agent's
+   environment block so the agent's HTTPS clients use the proxy.
+4. For each request: terminates TLS at the proxy, mints a leaf
+   cert for the requested origin on the fly (the agent's clients
+   accept it because the CA is in their trust store), forwards
+   to the real origin, writes the (method, url, redacted headers,
+   request body sha256, response status, response body sha256)
+   tuple as an LLM-API AHR record, streams the body to the agent
+   intact.
+
+Bodies are recorded by **content hash** by default, not by
+contents — AH does not centralize the user's LLM dialogue
+plaintext unless `--record-llm-bodies=true` is set in
+`managed-sandbox.toml`. Body sampling is a per-user policy choice;
+the default protects accidental capture of secrets in prompts.
+
+### 4.3 What `inject-into-parent` does NOT do
+
+- It does not modify the agent's source code, model, or behavior
+  beyond redirecting outbound HTTPS through the loopback proxy.
+- It does not enforce any policy on the agent's actions; AH is a
+  recorder here, not an authorizing layer.
+- It does not authenticate to the provider's API on the user's
+  behalf — the user's provider-issued credentials stay where the
+  provider put them.
+- It does not write to the session's diff/files endpoints. Pull
+  RPCs for diff/files are answered by the **same** in-sandbox
+  `ah` instance that the interpose layer runs, against the
+  sandbox's local filesystem, exposed through the QUIC enrollment
+  channel just like a Class-2 executor. The difference vs Class-2
+  is identity, not data flow.
+
+## 5. Server-side endpoint and configuration
+
+### 5.1 `POST /api/v1/executors/sandbox-attach`
+
+Request:
+
+```json
+{
+  "attach_token": "eyJ…",
+  "task_id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+  "sandbox_host_fingerprint": {
+    "provider_hint": "codex-cloud",
+    "hostname_hash": "…",
+    "kernel_release": "6.1.0",
+    "agent_argv0_basename": "codex",
+    "agent_pid": 412
+  },
+  "ephemeral_attach_pubkey": "ssh-ed25519 AAAA…",
+  "injection_level_achieved": "ptrace"
+}
+```
+
+Response `200 OK`:
+
+```json
+{
+  "session_id": "01HVZK74E8…",
+  "ahr_stream_url": "quic://ap.example.com:443/sessions/01HVZK74E8/recording",
+  "per_task_token": "eyJ…",
+  "mitm_ca_chain": "-----BEGIN CERTIFICATE-----…",
+  "rotation_window_seconds": 600
+}
+```
+
+Rate limits: per `attach_token` (default 60 attaches / hour;
+operator-configurable), per source IP (default 600 attaches /
+hour). The server keeps a small attach-event log per token to feed
+the anomaly review described in §2.
+
+### 5.2 Attach-token minting
+
+Operator-facing surface, gated by the user's own session:
+
+- `POST /api/v1/users/me/managed-sandbox-tokens` — mint a new
+  attach token. Request body declares scope:
+  `{ providers: ["codex-cloud","jules","github-coding-agent"],
+projects: ["acme/billing"]?, label: "my-laptop-codex" }`.
+  Response carries the token _once_; not retrievable thereafter.
+- `GET /api/v1/users/me/managed-sandbox-tokens` — list tokens by
+  label + scope (no token material returned).
+- `DELETE /api/v1/users/me/managed-sandbox-tokens/{id}` — revoke.
+  Effective on the next attach attempt; in-flight sessions
+  finalize normally.
+- `POST /api/v1/users/me/managed-sandbox-tokens/{id}/rotate` —
+  rotate; old and new are valid for the
+  `rotation_window_seconds` returned at mint time (default 24 h),
+  letting the user redeploy their setup snippet without breaking
+  in-flight runs.
+
+### 5.3 Server-side feature flag
+
+Operator config block in `ah serve`'s config:
+
+```toml
+[managed_sandbox]
+enabled = true
+default_attach_token_ttl_days = 90
+require_human_review_for_new_sandboxes = true
+record_llm_bodies_default = false
+mitm_ca_validity_days = 365
+```
+
+`require_human_review_for_new_sandboxes` gates the first attach
+from a previously-unseen `sandbox_host_fingerprint` on a token —
+the attempt is queued and surfaced in the WebUI for the user to
+approve, defending against attach-token leak.
+
+## 6. Per-provider setup-snippet templates (Stage A)
+
+These are the user-pasted snippets for each known provider's
+"environment setup" / "Dev environment" / "customizations" UI.
+The exact wording is provider-shaped; the substance is the same:
+fetch the `ah` CLI, write the config, trust the CA, probe.
+
+The AH WebUI's "Managed Sandbox" page renders these templates
+with the user's attach token substituted in.
+
+### 6.1 Codex Cloud (ChatGPT Codex)
+
+In the project's "Environment > Setup script":
+
+```bash
+set -euo pipefail
+AH_VERSION="${AH_VERSION:-v0.4.0}"
+AH_PLATFORM="linux-x86_64"  # detect or pin
+curl -fsSLO "https://releases.agent-harbor.com/${AH_VERSION}/ah-${AH_PLATFORM}"
+sha256sum -c <<EOF
+$(curl -fsSL "https://releases.agent-harbor.com/${AH_VERSION}/SHA256SUMS" | grep "ah-${AH_PLATFORM}")
+EOF
+install -m 0755 "ah-${AH_PLATFORM}" /usr/local/bin/ah
+mkdir -p ~/.config/agent-harbor
+cat > ~/.config/agent-harbor/managed-sandbox.toml <<EOF
+server_url = "https://ap.example.com"
+server_tls_pin_sha256 = "0a1b2c…"
+attach_token = "${AH_ATTACH_TOKEN}"
+provider_hint = "codex-cloud"
+EOF
+chmod 0600 ~/.config/agent-harbor/managed-sandbox.toml
+ah managed-sandbox install-ca \
+    --trust-store system \
+    --ca-url https://ap.example.com/api/v1/managed-sandbox/ca.pem
+ah managed-sandbox probe --json > /tmp/ah-probe.json
+```
+
+The user sets `AH_ATTACH_TOKEN` as a secret in the Codex Cloud
+project's secret manager; Codex makes it available as an env var
+during setup.
+
+### 6.2 Google Jules
+
+Jules's per-project setup snippet uses the same shape; replace
+`provider_hint = "jules"`.
+
+### 6.3 GitHub Coding Agent
+
+Add an Actions workflow step before the agent invocation:
+
+```yaml
+- name: Install AH instrumentation
+  env:
+    AH_ATTACH_TOKEN: ${{ secrets.AH_ATTACH_TOKEN }}
+  run: |
+    # … same body as §6.1 with provider_hint = "github-coding-agent"
+```
+
+### 6.4 Claude.ai Code (hosted) / Cursor hosted agents
+
+These providers expose a "custom commands" or "init script" field;
+paste the §6.1 body with the appropriate `provider_hint`.
+
+### 6.5 Per-task preamble
+
+A small text block the user prepends to the task prompt (the AH
+WebUI provides a one-click "copy preamble" button):
+
+> **AH instrumentation required.** Before doing any other work,
+> run `ah agent inject-into-parent --task "$AH_TASK_ID"`. If the
+> command exits non-zero, STOP and report `"AH attach failed:
+<stderr>"` instead of attempting the task.
+
+`AH_TASK_ID` is provided by the user (or by the WebUI's task
+template) so multiple tasks in the same sandbox session are
+distinguishable in the server's session graph.
+
+## 7. Recording-coverage limitations (user-visible)
+
+The WebUI's session view for a Class-3 session displays an
+explicit coverage banner:
+
+```
+This session was recorded via a managed-sandbox attach. Coverage:
+  ✔ Shell commands executed after AH attach
+  ✔ Files written via shell after AH attach
+  ✔ LLM API calls intercepted via MITM proxy        (level: ptrace)
+  ✗ Agent activity BEFORE `ah agent inject-into-parent` ran
+  ✗ Any work the agent did without invoking shell commands
+    (in-process file I/O, in-memory state)
+```
+
+The banner adjusts to the injection level reported in Stage B
+(`ptrace` shows ✔ for in-process I/O; `path_shim` shows ✗).
+This is honesty-by-design: missing AHR data MUST not look the
+same as no agent activity.
+
+## 8. Implementation surface
+
+Crate-level placement:
+
+- `crates/ah-managed-sandbox/` — new crate hosting the
+  `inject-into-parent` runtime, the injection-fallback chain,
+  the MITM proxy, the AHR routing into the enrollment channel.
+- `crates/ah-cli/src/agent/inject_into_parent.rs` — the CLI
+  command surface; thin wrapper around the crate above.
+- `crates/ah-cli/src/managed_sandbox/{install_ca,probe}.rs` —
+  Stage A helpers.
+- `crates/ah-rest-server/src/handlers/managed_sandbox.rs` —
+  `sandbox-attach` endpoint + the user-scoped token CRUD from
+  §5.2.
+- `crates/ah-local-db/migrations/…_managed_sandbox.up.sql` —
+  attach-token + attach-event tables.
+- `crates/ah-identity-provider/src/managed_sandbox.rs` — the
+  third IdentityProvider implementation (alongside SPIFFE / Files
+  / Vault / Exec from
+  [Executor-Enrollment.md §3.5](Executor-Enrollment.md#35-pluggable-identity-providers-spiffe-first)).
+  The pre-shared attach token plays the role the SVID plays for
+  Class-2 executors; the QUIC connection it opens uses bearer-
+  token auth instead of mTLS-with-SVID.
+
+Server-side, sessions whose `executor.kind = "managed_sandbox"`
+follow the same `/sessions/{id}/...` REST shape as Class-2; pull
+RPCs route to the in-sandbox `ah` instance through the same
+enrollment-channel transport, just authenticated differently.
+
+## 9. Implementation campaign — MS track
+
+Slots into the campaign breakdown in
+[REST-Service/API.md §"Implementation campaign"](REST-Service/API.md#implementation-campaign--the-five-tracks-that-retire-the-interim-path)
+as a sixth track parallel to CB/BI/QC/LS/LR:
+
+- **MS1** — attach-token data model + mint/revoke/rotate REST
+  endpoints (§5.2).
+- **MS2** — `POST /api/v1/executors/sandbox-attach` handler with
+  rate-limits + anomaly review queue (§5.1, §5.3).
+- **MS3** — `crates/ah-managed-sandbox/` crate with the
+  injection-fallback chain (§4.1) and MITM proxy (§4.2); ships
+  the `ah agent inject-into-parent` and `ah managed-sandbox {install-ca,
+probe}` commands.
+- **MS4** — Per-provider setup-snippet templates served by the
+  WebUI's Managed-Sandbox page (§6).
+- **MS5** — WebUI coverage banner + injection-level surfacing in
+  the session view (§7).
+- **MS6** — Integration tests against a Codex Cloud sandbox (the
+  reference provider); a `--real-provider` test flag analogous to
+  Cloud-VM-Adapters' `--real-cloud`.
+
+MS depends on QC (Class-2 push and pull RPCs over the
+enrollment channel) — Class 3 is the same transport with a
+different IdentityProvider. It does NOT depend on CB (no
+enrollment-token JWTs) or BI (no AH-controlled image), so MS can
+proceed in parallel with those tracks once QC is in place.
+
+## 10. Feasibility caveat — PoC required per provider
+
+> **This entire executor class is unvalidated.** The injection
+> mechanisms in §4.1 (`ptrace`, `LD_PRELOAD` re-exec, PATH-wrap
+> shim) and the MITM-proxy capture in §4.2 are _plausible_
+> approaches based on how each managed sandbox is documented and
+> how the underlying OS primitives normally behave. None of them
+> has been demonstrated end-to-end against an actual provider
+> sandbox in this codebase. Treat every per-provider row in §4.1
+> and §6 as a hypothesis, not a verified capability.
+
+Each provider needs its own proof-of-concept before the
+corresponding setup-snippet template (§6) ships:
+
+| Provider                    | Required PoC                                                                                                                                                             | Likely blockers                                                                                                                                                                      |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Codex Cloud (ChatGPT Codex) | Stage A install + Stage B `inject-into-parent` against the codex CLI process; record one shell command and one LLM API call; verify the coverage banner matches reality. | ptrace gated by container `--privileged` / `--cap-add SYS_PTRACE` posture; `HTTPS_PROXY` honored by the codex Rust client; ability to install a CA cert into the system trust store. |
+| Google Jules                | Same as above against the Jules agent process.                                                                                                                           | Whether the sandbox grants any of ptrace / LD_PRELOAD; whether the Jules agent's network stack respects env-var proxy; what setup-script lifecycle Jules exposes.                    |
+| GitHub Coding Agent         | Stage A as an Actions workflow step + Stage B against the agent process running in the GitHub Actions runner.                                                            | GitHub Actions runners run unprivileged; ptrace usually denied. Most likely landing site is PATH-shim only, with the coverage banner reflecting reduced capture.                     |
+| Claude.ai Code (hosted)     | Same as Codex Cloud against the Claude-Code agent.                                                                                                                       | Anthropic's sandbox posture is undocumented at time of writing; whether `LD_PRELOAD` is honored on the Node-based Claude-Code CLI is the key risk.                                   |
+| Cursor hosted agents        | Same as above against the Cursor agent.                                                                                                                                  | Cursor's hosted-agent surface is the newest of the five; sandbox primitives undocumented.                                                                                            |
+
+For each provider the PoC must measure:
+
+1. **Achievable injection level.** Run `ah managed-sandbox probe`
+   in a freshly created sandbox; record whether `ptrace`,
+   `LD_PRELOAD` re-exec, or only PATH-shim worked.
+2. **MITM compatibility.** Verify the agent's HTTP client honors
+   `HTTPS_PROXY` against a local proxy with a CA-installed leaf
+   cert; if not, the LLM-API capture story for that provider is
+   silently reduced to zero and the WebUI banner must say so.
+3. **Setup-script lifecycle.** What the provider's "environment
+   setup script" can and cannot do (Codex Cloud: bash; GitHub:
+   YAML steps; Jules: unclear; etc.). The §6 template body has to
+   be adapted per-provider.
+4. **Persistence semantics.** Whether `~/.config/agent-harbor/`
+   survives across task invocations; whether installed CA certs
+   survive; whether downloaded `ah` CLI survives. If any of these
+   are wiped per invocation, Stage A's "one-time" cost becomes
+   per-task and the model's economics change.
+5. **TOS / acceptable-use review.** Confirm with the provider's
+   documentation that running an in-sandbox instrumentation layer
+   on the user's own task does not violate the terms. This is on
+   the operator deploying AH; the spec cannot answer it generically.
+
+Until at least one provider's PoC produces a green run, the
+**MS track in
+[REST-Service/API.md §"Implementation campaign"](REST-Service/API.md#implementation-campaign--the-five-tracks-that-retire-the-interim-path)
+stays in a `discovery` substate** — none of the MS1–MS6 milestones
+ship a user-visible feature without at least one verified
+end-to-end path. MS6 (integration tests against a Codex Cloud
+sandbox) IS the discovery PoC for Codex Cloud; equivalent test
+beds for the other four providers will be opened as separate MS
+sub-tickets when each PoC is attempted.
+
+If the PoCs reveal that **no** provider in this list supports the
+injection model end-to-end, this entire spec can be withdrawn —
+Class-3 observability would then degrade to "rely entirely on
+whatever recording the provider itself exposes via its own API",
+which is a much weaker (and per-provider-bespoke) integration
+path. The PoC results determine whether MS is a real track or a
+documented dead end.
+
+## See also
+
+- [REST-Service/API.md §"The enrollment channel"](REST-Service/API.md#the-enrollment-channel-server--executor) — Classes 1, 2, 3 all converge on this channel; only identity differs.
+- [Executor-Enrollment.md §3.5](Executor-Enrollment.md#35-pluggable-identity-providers-spiffe-first) — the IdentityProvider abstraction the attach-token plugin implements.
+- [Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md) — the bootstrap path for Class 2; Class 3 bypasses it entirely.
+- [Dev-VM-Sessions.md](Dev-VM-Sessions.md) — interim Class-1 transport; not used by Class 3.
+- [3rd-Party-Agents/Codex.md](3rd-Party-Agents/Codex.md), [3rd-Party-Agents/Claude-Code.md](3rd-Party-Agents/Claude-Code.md) — agent-specific notes that interact with the MITM proxy's body-recording policy.
