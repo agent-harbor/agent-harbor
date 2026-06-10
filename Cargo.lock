@@ -1735,7 +1735,9 @@ dependencies = [
 name = "ah-ipc"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "tokio",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

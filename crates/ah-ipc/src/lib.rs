@@ -5,6 +5,9 @@
 //!
 //! Unix uses Unix domain sockets. Windows uses named pipes.
 
+pub mod readiness;
+pub use readiness::{ReadinessChannel, ReadinessError, ReadinessNotifier, ReadinessWaiter};
+
 use std::io;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncRead, AsyncWrite};
