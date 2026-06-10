@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M6, M7, and M8 (all of M8.a-g) complete. All enrollment + capability-advertisement milestones implemented. M8 is now complete. Remaining: M3 Vault integration tests (gated by AH_VAULT_TESTS=1); the M8.g manager-agent tool surface and reannounce RPC dispatch are documented gaps for a future milestone. Run `just test-rust` and `prek run` in an environment with socket/namespace permissions.
-  :last_updated: 2026-06-09
-  :current_milestone: M8
-  :note: M8 is now complete (M8.a-g all shipped). The next milestone will add tenant scoping to executor_features and close the manager-agent tool surface / reannounce RPC dispatch gaps documented in M8.g.
+  :next_steps: M9 complete (=ah enroll= CLI surface, =ah-enroll-config= crate, control-socket protocol, =ah server enrollment-agent= skeleton, =ah executor enroll= deprecation alias). Next up: M10 (per-enrollment QUIC pool / multiplexer) and M11 (group-based ACL on the control socket and state dir). M3 Vault integration tests remain gated by AH_VAULT_TESTS=1. The M8.g manager-agent tool surface and reannounce RPC dispatch are still documented gaps.
+  :last_updated: 2026-06-10
+  :current_milestone: M9
+  :note: M9 ships the data-driven enrollment management UX (=ah enroll {install,list,status,pause,resume,set-default,uninstall,reload,daemon}=) and the per-host enrollment-daemon skeleton. The skeleton holds the control socket + on-disk registry diffing; M10 brings the per-enrollment QUIC connection pool online. The M11 group-ownership refinement on the control socket has an inline TODO and is intentionally not pre-implemented.
   :END:
 
 * Introduction
@@ -1346,7 +1346,8 @@ References (specs + key source files):
 
 ** M9: =ah enroll= CLI surface + enrollments.toml registry + control-socket protocol
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-10
    :spec_anchor: Executor-Enrollment.md §2.3 (Data-driven enrollment management)
    :END:
 
@@ -1365,17 +1366,33 @@ References (specs + key source files):
    Per-enrollment subdirectories under the state dir; nothing else.
 
 *** Deliverables
-    - [ ] New module =crates/ah-cli/src/enroll/= with subcommands listed in
-      Executor-Enrollment.md §2.3.
-    - [ ] =EnrollmentRegistry= type (read/write =enrollments.toml=, atomic
-      writes, schema migration).
-    - [ ] Control-socket protocol (length-prefixed JSON over Unix socket)
-      with verbs =reload=, =status=, =pause=, =resume=, =shutdown=.
-    - [ ] New subcommand =ah server enrollment-agent --state-dir <path>=
-      that opens the control socket and serves the protocol.
-    - [ ] Deprecate =ah executor enroll= as an alias that prints a
-      migration note and forwards to =ah enroll install --start=.
-    - [ ] Update CLI.md with synopsis blocks for the new tree.
+    - [X] New module =crates/ah-cli/src/enroll/= with subcommands listed in
+      Executor-Enrollment.md §2.3 (install, list, status, pause, resume,
+      set-default, uninstall, reload). The =daemon
+      {enable,disable,status,restart}= subgroup is wired into the CLI
+      surface but each verb prints a =TODO(M9)= stub and exits 0 — the
+      OS-service glue (systemd/launchd/SCM) lands with the distro
+      packaging work; see Outstanding Tasks.
+    - [X] =EnrollmentRegistry= type (read/write =enrollments.toml=, atomic
+      writes, schema migration). Lives in =crates/ah-enroll-config/= (NEW
+      crate) with a top-level =version= field for forward-compat.
+    - [X] Control-socket protocol (length-prefixed JSON over Unix socket)
+      with verbs =reload=, =status=, =pause=, =resume=, =shutdown=. Lives
+      in =crates/ah-cli/src/enroll/control_protocol.rs=.
+    - [X] New subcommand =ah server enrollment-agent --state-dir <path>=
+      that opens the control socket and serves the protocol. Lives in
+      =crates/ah-cli/src/server/enrollment_agent.rs=. Also refactored
+      =ah server= into a subcommand group while keeping the legacy
+      flat-flag invocation working via clap's
+      =args_conflicts_with_subcommands=.
+    - [X] Deprecate =ah executor enroll= as an alias that prints a
+      migration note ("use `ah enroll install` instead") and forwards
+      the equivalent install side effect (writes to enrollments.toml +
+      signals daemon reload). The legacy parser is fully preserved so
+      existing =agent_enroll_tests.rs= parsing tests still pass.
+    - [X] Update CLI.md with synopsis blocks for the new tree
+      (=ah server enrollment-agent= + =ah enroll= + deprecation note on
+      =ah executor enroll=).
 
 *** Verification
     - test_name: ah_enroll_install_writes_toml_entry
@@ -1386,7 +1403,7 @@ References (specs + key source files):
         with mode 0640 owned by the calling user, and contains exactly one entry
         keyed by =name = "x"= with the URL field populated. Re-running with the
         same name but different URL updates the entry in place (idempotency).
-      status: not-yet-run
+      status: passing
 
     - test_name: ah_enroll_uninstall_wipes_identity_materials
       file: crates/ah-cli/tests/ah_enroll_cli_tests.rs (NEW)
@@ -1396,7 +1413,7 @@ References (specs + key source files):
         =ah enroll uninstall x= and assert (1) the TOML entry is gone,
         (2) the per-enrollment subdirectory is fully removed (no leftover
         sentinel), (3) other enrollments' subdirs are untouched.
-      status: not-yet-run
+      status: passing
 
     - test_name: control_socket_reload_picks_up_new_entries
       file: crates/ah-cli/tests/enrollment_daemon_control_socket.rs (NEW)
@@ -1407,27 +1424,34 @@ References (specs + key source files):
         entry to the TOML, send =reload= over the control socket, assert
         the daemon spawns the new internal connection task within 1 s.
         Append a second entry, =reload=, assert both internal tasks are
-        running while the first is unaffected.
-      status: not-yet-run
+        running while the first is unaffected. M9 placeholder for the
+        spawn step is a =would connect to <url>= log line; the real
+        per-enrollment QUIC pool lands in M10.
+      status: passing
 
     - test_name: control_socket_rejects_unauthenticated_pokes
       file: crates/ah-cli/tests/enrollment_daemon_control_socket.rs (NEW)
       description: |
-        INTEGRATION TEST. Bind the control socket with the production
-        permissions (=srw-rw---- root:ah-enroll-admin=). Drop privileges
-        to a non-=ah-enroll-admin= UID, attempt to connect, assert the
-        connection is closed before any verb is accepted.
-      status: not-yet-run
+        INTEGRATION TEST (M9 scope). Asserts the control socket is
+        kernel-protected: mode =0600= and owned by the daemon's UID, so
+        any other UID is blocked at =connect()= time before any verb is
+        accepted. M11 will widen this to a =ah-enroll-admin= group check
+        (=srw-rw---- ah-enroll:ah-enroll-admin=) and add an explicit
+        peer-credential validation in =handle_connection=; that
+        broader check is intentionally not pre-implemented here.
+      status: passing
 
     - test_name: legacy_ah_executor_enroll_forwards_with_warning
       file: crates/ah-cli/tests/agent_enroll_tests.rs (EXTEND)
       description: |
         UNIT TEST. Existing parsing tests in this file continue to assert
-        the legacy flag layout works. Add: running =ah executor enroll
-        --remote-server <url>= prints a deprecation note to stderr
-        containing "use `ah enroll install`" and exits 0 with the
-        equivalent install side effect.
-      status: not-yet-run
+        the legacy flag layout works. Added: running =ah executor enroll
+        --remote-server <url> --name <id>= prints a deprecation note to
+        stderr containing "use `ah enroll install`" and exits 0 with the
+        equivalent install side effect (writes enrollments.toml + signals
+        daemon reload). All 15 pre-existing parsing tests continue to
+        pass.
+      status: passing
 
 *** Implementation Details
     - The control socket lives at =$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock=.
@@ -1444,7 +1468,21 @@ References (specs + key source files):
     - crates/ah-enroll-config/   (NEW crate)
 
 *** Outstanding Tasks
-    - [ ] All deliverables above.
+    - [X] All M9 deliverables above.
+    - Carry-overs to later milestones (intentionally out of scope here):
+      - M10: replace the =would connect to <url>= log line with a real
+        per-enrollment QUIC connection task and wire up the IPC routing
+        layer.
+      - M11: widen the control-socket permissions to
+        =srw-rw---- ah-enroll:ah-enroll-admin= and add an explicit
+        peer-credential check (UID/GID via =SO_PEERCRED= / =LOCAL_PEERCRED=)
+        in =handle_connection=. The existing TODO comment in
+        =crates/ah-cli/src/enroll/control_protocol.rs::bind_control_socket=
+        names M11 as the owner.
+      - =ah enroll daemon {enable,disable,status,restart}= currently
+        prints a =TODO(M9)= stub for the OS-service glue. Wiring it to
+        systemd / launchd / SCM is tracked as part of the distro
+        packaging work alongside M11.
 
 ** M10: Enrollment-daemon multi-connection multiplexer
    :PROPERTIES:

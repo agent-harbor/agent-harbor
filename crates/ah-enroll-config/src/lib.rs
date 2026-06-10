@@ -1,0 +1,367 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Enrollment registry persisted at
+//! `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`.
+//!
+//! This is the canonical on-disk representation of the enrollments the
+//! enrollment-daemon should connect to. The CLI (`ah enroll …`) writes
+//! into this file atomically; the daemon hot-reloads via the control
+//! socket protocol defined in `ah-cli` (M9).
+//!
+//! # Schema versioning
+//!
+//! The TOML file includes a top-level `version` field so future
+//! milestones can grow the schema without losing backwards compat.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Current schema version emitted by [`EnrollmentRegistry::save_atomic`].
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// Identity provider kinds accepted by `ah enroll install`.
+///
+/// Mirrors the CLI's `--identity-provider` enum. Stored as a lowercase
+/// string in TOML so the file stays human-editable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IdentityProviderKind {
+    #[default]
+    Spiffe,
+    Files,
+    Vault,
+    Exec,
+}
+
+impl IdentityProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IdentityProviderKind::Spiffe => "spiffe",
+            IdentityProviderKind::Files => "files",
+            IdentityProviderKind::Vault => "vault",
+            IdentityProviderKind::Exec => "exec",
+        }
+    }
+}
+
+/// Per-enrollment lifecycle state. `Active` means the daemon should try
+/// to maintain a connection; `Paused` means it should stay disconnected
+/// without dropping the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EnrollmentState {
+    #[default]
+    Active,
+    Paused,
+}
+
+/// A single enrollment row inside [`EnrollmentRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentEntry {
+    /// Unique, operator-chosen name. Used as the key for hot-reload
+    /// diffing and as the per-enrollment subdirectory under `$STATE`.
+    pub name: String,
+
+    /// QUIC access-point URL (e.g. `https://ap.example.com:4433`).
+    #[serde(rename = "remote-server")]
+    pub remote_server: String,
+
+    #[serde(default, rename = "identity-provider")]
+    pub identity_provider: IdentityProviderKind,
+
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "identity-spiffe-socket"
+    )]
+    pub identity_spiffe_socket: Option<PathBuf>,
+
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "identity-cert"
+    )]
+    pub identity_cert: Option<PathBuf>,
+
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "identity-key"
+    )]
+    pub identity_key: Option<PathBuf>,
+
+    #[serde(default)]
+    pub state: EnrollmentState,
+}
+
+impl EnrollmentEntry {
+    /// New active enrollment with defaults (SPIFFE provider, no extra
+    /// paths). Callers add the rest of the fields via the setter
+    /// methods or by direct mutation.
+    pub fn new(name: impl Into<String>, remote_server: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            remote_server: remote_server.into(),
+            identity_provider: IdentityProviderKind::default(),
+            identity_spiffe_socket: None,
+            identity_cert: None,
+            identity_key: None,
+            state: EnrollmentState::Active,
+        }
+    }
+}
+
+/// On-disk schema for `enrollments.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentRegistry {
+    /// Schema version. Bump alongside any breaking change so the
+    /// loader can refuse files written by a newer binary instead of
+    /// silently losing fields.
+    pub version: u32,
+
+    /// Name of the enrollment used by local sessions when no enrollment
+    /// is explicitly selected. Always references an existing entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+
+    #[serde(default, rename = "enrollment")]
+    pub enrollments: Vec<EnrollmentEntry>,
+}
+
+impl Default for EnrollmentRegistry {
+    fn default() -> Self {
+        Self {
+            version: CURRENT_SCHEMA_VERSION,
+            default: None,
+            enrollments: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum RegistryError {
+    #[error("io error on {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse enrollments.toml: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("failed to serialize enrollments.toml: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("unsupported schema version {found}; this binary supports up to {supported}")]
+    UnsupportedVersion { found: u32, supported: u32 },
+    #[error("enrollment '{0}' not found")]
+    NotFound(String),
+    #[error("default '{0}' references unknown enrollment")]
+    DefaultMissing(String),
+}
+
+impl EnrollmentRegistry {
+    /// Load the registry, returning [`EnrollmentRegistry::default`] if
+    /// the file does not exist (first-run case).
+    pub fn load_or_default(path: &Path) -> Result<Self, RegistryError> {
+        match fs::read_to_string(path) {
+            Ok(contents) => {
+                let registry: EnrollmentRegistry = toml::from_str(&contents)?;
+                if registry.version > CURRENT_SCHEMA_VERSION {
+                    return Err(RegistryError::UnsupportedVersion {
+                        found: registry.version,
+                        supported: CURRENT_SCHEMA_VERSION,
+                    });
+                }
+                Ok(registry)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Ok(EnrollmentRegistry::default())
+            }
+            Err(err) => Err(RegistryError::Io {
+                path: path.to_path_buf(),
+                source: err,
+            }),
+        }
+    }
+
+    /// Upsert an entry by `name`. Returns true if a previous entry was
+    /// replaced (idempotent update path).
+    pub fn upsert(&mut self, entry: EnrollmentEntry) -> bool {
+        if let Some(slot) = self.enrollments.iter_mut().find(|e| e.name == entry.name) {
+            *slot = entry;
+            true
+        } else {
+            self.enrollments.push(entry);
+            false
+        }
+    }
+
+    /// Remove a named enrollment. Returns the entry if it existed.
+    pub fn remove(&mut self, name: &str) -> Option<EnrollmentEntry> {
+        if let Some(idx) = self.enrollments.iter().position(|e| e.name == name) {
+            let removed = self.enrollments.remove(idx);
+            if self.default.as_deref() == Some(name) {
+                self.default = None;
+            }
+            Some(removed)
+        } else {
+            None
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&EnrollmentEntry> {
+        self.enrollments.iter().find(|e| e.name == name)
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut EnrollmentEntry> {
+        self.enrollments.iter_mut().find(|e| e.name == name)
+    }
+
+    /// Mark a named entry as default. Errors if no such entry exists.
+    pub fn set_default(&mut self, name: &str) -> Result<(), RegistryError> {
+        if self.get(name).is_none() {
+            return Err(RegistryError::NotFound(name.to_string()));
+        }
+        self.default = Some(name.to_string());
+        Ok(())
+    }
+
+    /// Atomic write: serialize, write to `<path>.tmp`, fsync, rename.
+    ///
+    /// On Unix the resulting file is mode `0640` (group-readable so
+    /// `ah-enroll-admin` members can audit, world-unreadable). M9
+    /// keeps ownership as the calling user; M11 will run the daemon
+    /// under `ah-enroll` and chgrp to `ah-enroll-admin`.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), RegistryError> {
+        if let Some(name) = &self.default {
+            if self.get(name).is_none() {
+                return Err(RegistryError::DefaultMissing(name.clone()));
+            }
+        }
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|source| RegistryError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+
+        let serialized = toml::to_string_pretty(self)?;
+
+        let mut tmp_path = path.as_os_str().to_owned();
+        tmp_path.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_path);
+
+        // Write + fsync + rename to make the swap atomic.
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|source| RegistryError::Io {
+                    path: tmp_path.clone(),
+                    source,
+                })?;
+            file.write_all(serialized.as_bytes()).map_err(|source| RegistryError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
+            file.sync_all().map_err(|source| RegistryError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = fs::Permissions::from_mode(0o640);
+            fs::set_permissions(&tmp_path, perms).map_err(|source| RegistryError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
+        }
+
+        fs::rename(&tmp_path, path).map_err(|source| RegistryError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn round_trip_empty_registry() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("enrollments.toml");
+        let registry = EnrollmentRegistry::default();
+        registry.save_atomic(&path).expect("save");
+
+        let loaded = EnrollmentRegistry::load_or_default(&path).expect("load");
+        assert_eq!(loaded.version, CURRENT_SCHEMA_VERSION);
+        assert!(loaded.enrollments.is_empty());
+    }
+
+    #[test]
+    fn missing_file_yields_default() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("missing.toml");
+        let loaded = EnrollmentRegistry::load_or_default(&path).expect("load");
+        assert_eq!(loaded.version, CURRENT_SCHEMA_VERSION);
+        assert!(loaded.enrollments.is_empty());
+    }
+
+    #[test]
+    fn upsert_replaces_existing_entry() {
+        let mut registry = EnrollmentRegistry::default();
+        registry.upsert(EnrollmentEntry::new("prod", "https://a.example"));
+        let replaced = registry.upsert(EnrollmentEntry::new("prod", "https://b.example"));
+        assert!(replaced);
+        assert_eq!(registry.enrollments.len(), 1);
+        assert_eq!(
+            registry.get("prod").unwrap().remote_server,
+            "https://b.example"
+        );
+    }
+
+    #[test]
+    fn remove_clears_default_when_removing_default_entry() {
+        let mut registry = EnrollmentRegistry::default();
+        registry.upsert(EnrollmentEntry::new("prod", "https://a.example"));
+        registry.set_default("prod").unwrap();
+        assert_eq!(registry.default.as_deref(), Some("prod"));
+        registry.remove("prod");
+        assert!(registry.default.is_none());
+    }
+
+    #[test]
+    fn set_default_rejects_unknown() {
+        let mut registry = EnrollmentRegistry::default();
+        let err = registry.set_default("ghost").unwrap_err();
+        assert!(matches!(err, RegistryError::NotFound(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_mode_0640() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("enrollments.toml");
+        let mut registry = EnrollmentRegistry::default();
+        registry.upsert(EnrollmentEntry::new("prod", "https://a.example"));
+        registry.save_atomic(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+    }
+}

@@ -50,9 +50,9 @@ members = [
   "crates/ah-bot-manager",
   "crates/ah-cli",
   "crates/ah-client-api",
+  "crates/ah-cloud-adapter-noop",
   # Cloud-VM adapter protocol (CV13 — Cloud-VM-Adapters campaign)
   "crates/ah-cloud-adapter-proto",
-  "crates/ah-cloud-adapter-noop",
   "crates/ah-command-trace-client",
   "crates/ah-command-trace-e2e-tests",
   # Command trace shim
@@ -75,6 +75,7 @@ members = [
   "crates/ah-delegated-agent-workspace",
   "crates/ah-devcontainer",
   "crates/ah-domain-types",
+  "crates/ah-enroll-config",
   "crates/ah-executor-features",
   "crates/ah-fleet-orchestrator",
   "crates/ah-fleetctl",
@@ -290,6 +291,7 @@ ah-delegated-agent-session = { path = "./crates/ah-delegated-agent-session" }
 ah-delegated-agent-workspace = { path = "./crates/ah-delegated-agent-workspace" }
 ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
+ah-enroll-config = { path = "./crates/ah-enroll-config" }
 ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }

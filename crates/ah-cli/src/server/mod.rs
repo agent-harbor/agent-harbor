@@ -1,0 +1,65 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah server` subcommand group.
+//!
+//! Wraps the existing access-point flat-args invocation (now reachable
+//! via `ah server start` or, for backwards compatibility, by passing
+//! the access-point flags directly to `ah server`) alongside the
+//! M9 `ah server enrollment-agent` subcommand that runs the enrollment-
+//! daemon on this host.
+
+pub mod enrollment_agent;
+
+use anyhow::Result;
+use clap::{Args, Subcommand};
+
+use crate::agent::access_point::AccessPointArgs;
+
+/// Top-level `ah server` arguments.
+///
+/// Two invocation modes are accepted:
+///
+/// 1. **Subcommand mode**: `ah server <subcommand>`. Subcommands are
+///    listed in [`ServerCommands`].
+/// 2. **Backwards-compatible flat mode**: `ah server <access-point-flags>`
+///    (no subcommand). This is the historical form documented in
+///    scripts and the E2E test design; it is equivalent to
+///    `ah server start <flags>`.
+#[derive(Debug, Clone, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct ServerArgs {
+    /// Optional subcommand selector. When omitted, all flat flags are
+    /// forwarded to the access-point (`start`) handler.
+    #[command(subcommand)]
+    pub command: Option<ServerCommands>,
+
+    /// Flat access-point flags (legacy form: `ah server --bind … --port …`).
+    #[command(flatten)]
+    pub access_point: AccessPointArgs,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ServerCommands {
+    /// Start the Agent Harbor access-point server (default invocation).
+    Start(AccessPointArgs),
+    /// Run the per-host enrollment-daemon (M9 skeleton).
+    ///
+    /// Reads `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`
+    /// and serves the control-socket protocol used by
+    /// `ah enroll {reload,status,pause,resume,…}`. The actual QUIC
+    /// connection pool lands in M10; M9 ships the CLI surface and
+    /// hot-reload plumbing.
+    #[command(name = "enrollment-agent")]
+    EnrollmentAgent(enrollment_agent::EnrollmentAgentArgs),
+}
+
+impl ServerArgs {
+    pub async fn run(self) -> Result<()> {
+        match self.command {
+            Some(ServerCommands::Start(args)) => args.run().await,
+            Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
+            None => self.access_point.run().await,
+        }
+    }
+}

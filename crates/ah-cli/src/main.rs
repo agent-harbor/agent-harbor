@@ -274,6 +274,7 @@ async fn main() -> Result<()> {
         }
         Commands::Server(args) => args.run().await,
         Commands::Executor(args) => args.run().await,
+        Commands::Enroll(args) => args.run().await,
         Commands::Editor(args) => args.run().await,
         Commands::EditorMux(args) => args.run().await,
         Commands::Gc(args) => args.run().await,

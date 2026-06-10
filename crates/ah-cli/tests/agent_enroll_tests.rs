@@ -9,6 +9,13 @@
 //! - Parity with `ah-followerd` behavior given the same arguments
 
 use ah_cli::{AgentCommands, Cli, Commands, Parser, agent::enroll::EnrollArgs};
+use std::path::PathBuf;
+use std::process::Command;
+use tempfile::tempdir;
+
+fn ah_bin() -> PathBuf {
+    PathBuf::from(assert_cmd::cargo::cargo_bin!("ah"))
+}
 
 // =============================================================================
 // CLI Parsing Tests
@@ -551,4 +558,76 @@ fn test_parity_execution_mode_determination() {
         },
         _ => panic!("Expected Agent command"),
     }
+}
+
+// =============================================================================
+// M9 Deprecation Test (`ah executor enroll` → `ah enroll install`)
+// =============================================================================
+
+/// `ah executor enroll --remote-server <url>` must:
+///   1. exit 0,
+///   2. print a deprecation note to stderr containing "use `ah enroll install`",
+///   3. write the equivalent entry into enrollments.toml (the install
+///      side effect, sans the long-running QUIC connection).
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn legacy_ah_executor_enroll_forwards_with_warning() {
+    let xdg_state = tempdir().expect("tempdir state");
+    let xdg_runtime = tempdir().expect("tempdir runtime");
+
+    let output = Command::new(ah_bin())
+        .args([
+            "executor",
+            "enroll",
+            "--remote-server",
+            "https://legacy.example",
+            "--name",
+            "legacy",
+            // Force files identity so the legacy code path does not try
+            // to dial a SPIFFE socket on this test machine. The
+            // forwarding path ignores the cert/key validation since it
+            // only writes to enrollments.toml — but the parser still
+            // requires both flags when --identity=files is set.
+            "--identity",
+            "files",
+            "--cert-file",
+            "/tmp/cert.pem",
+            "--key-file",
+            "/tmp/key.pem",
+        ])
+        .env("XDG_STATE_HOME", xdg_state.path())
+        .env("XDG_RUNTIME_DIR", xdg_runtime.path())
+        .output()
+        .expect("ah executor enroll must run");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "expected exit 0 from deprecated alias; got {:?}\nstderr={stderr}",
+        output.status
+    );
+    assert!(
+        stderr.contains("use `ah enroll install`"),
+        "missing deprecation note in stderr: {stderr}"
+    );
+
+    let toml_path = xdg_state
+        .path()
+        .join("agent-harbor")
+        .join("enrollment-daemon")
+        .join("enrollments.toml");
+    assert!(
+        toml_path.exists(),
+        "deprecation alias did not write enrollments.toml at {}",
+        toml_path.display()
+    );
+    let body = std::fs::read_to_string(&toml_path).expect("read toml");
+    assert!(
+        body.contains("name = \"legacy\""),
+        "missing legacy entry: {body}"
+    );
+    assert!(
+        body.contains("remote-server = \"https://legacy.example\""),
+        "missing legacy URL: {body}"
+    );
 }

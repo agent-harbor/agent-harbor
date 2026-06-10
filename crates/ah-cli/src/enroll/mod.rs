@@ -1,0 +1,435 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah enroll` — user-facing management of the enrollment-daemon's
+//! enrollment registry (M9). Mutating subcommands write
+//! `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` atomically
+//! and (best-effort) signal the running daemon's control socket so it
+//! hot-reloads its connection pool.
+//!
+//! The control-socket protocol itself lives in
+//! [`control_protocol`]; the daemon side is in
+//! `crate::server::enrollment_agent`.
+
+pub mod control_protocol;
+pub mod paths;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use tracing::warn;
+
+use ah_enroll_config::{
+    EnrollmentEntry, EnrollmentRegistry, EnrollmentState, IdentityProviderKind,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+#[value(rename_all = "lowercase")]
+pub enum CliIdentityProvider {
+    #[default]
+    Spiffe,
+    Files,
+    Vault,
+    Exec,
+}
+
+impl From<CliIdentityProvider> for IdentityProviderKind {
+    fn from(value: CliIdentityProvider) -> Self {
+        match value {
+            CliIdentityProvider::Spiffe => IdentityProviderKind::Spiffe,
+            CliIdentityProvider::Files => IdentityProviderKind::Files,
+            CliIdentityProvider::Vault => IdentityProviderKind::Vault,
+            CliIdentityProvider::Exec => IdentityProviderKind::Exec,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct EnrollArgs {
+    /// Override the state-directory root used by the registry +
+    /// per-enrollment subdirs. Defaults to
+    /// `$XDG_STATE_HOME/agent-harbor/enrollment-daemon`.
+    #[arg(long = "state-dir", global = true)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Override the daemon's control-socket path. Defaults to
+    /// `$XDG_RUNTIME_DIR/agent-harbor/enrollment-daemon.ctl.sock`.
+    #[arg(long = "control-socket", global = true)]
+    pub control_socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: EnrollCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum EnrollCommands {
+    /// Add or update an enrollment row in enrollments.toml.
+    Install(InstallArgs),
+    /// Print one row per enrollment with status + last connect.
+    List,
+    /// Detailed status for one or all enrollments.
+    Status(StatusArgs),
+    /// Pause an enrollment — keep config, disconnect.
+    Pause(PauseArgs),
+    /// Resume a paused enrollment.
+    Resume(ResumeArgs),
+    /// Mark which enrollment local sessions use by default.
+    SetDefault(SetDefaultArgs),
+    /// Remove an enrollment + wipe its identity material.
+    Uninstall(UninstallArgs),
+    /// Force the daemon to re-read enrollments.toml right now.
+    Reload,
+    /// OS-service lifecycle subgroup (`enable`, `disable`, `status`, `restart`).
+    Daemon(DaemonArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct InstallArgs {
+    #[arg(long)]
+    pub remote_server: String,
+
+    /// Logical name for this enrollment. Defaults to the URL host.
+    #[arg(long)]
+    pub name: Option<String>,
+
+    #[arg(long = "identity-provider", value_enum, default_value = "spiffe")]
+    pub identity_provider: CliIdentityProvider,
+
+    #[arg(long = "identity-spiffe-socket")]
+    pub identity_spiffe_socket: Option<PathBuf>,
+
+    #[arg(long = "identity-cert")]
+    pub identity_cert: Option<PathBuf>,
+
+    #[arg(long = "identity-key")]
+    pub identity_key: Option<PathBuf>,
+
+    /// Mark this enrollment as the default for local sessions.
+    #[arg(long)]
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct StatusArgs {
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct PauseArgs {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ResumeArgs {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SetDefaultArgs {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct UninstallArgs {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub command: DaemonCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum DaemonCommands {
+    /// Enable + start the per-host enrollment-daemon service (systemd / launchd / SCM).
+    Enable,
+    /// Stop + disable the per-host enrollment-daemon service.
+    Disable,
+    /// Print whether the daemon is running.
+    Status,
+    /// Force a restart (rare; reload covers most cases).
+    Restart,
+}
+
+impl EnrollArgs {
+    pub async fn run(self) -> Result<()> {
+        let paths = paths::EnrollmentPaths::resolve(
+            self.state_dir.as_deref(),
+            self.control_socket.as_deref(),
+        )
+        .context("resolve enrollment-daemon paths")?;
+
+        match self.command {
+            EnrollCommands::Install(args) => run_install(&paths, args).await,
+            EnrollCommands::List => run_list(&paths).await,
+            EnrollCommands::Status(args) => run_status(&paths, args).await,
+            EnrollCommands::Pause(args) => run_pause(&paths, args).await,
+            EnrollCommands::Resume(args) => run_resume(&paths, args).await,
+            EnrollCommands::SetDefault(args) => run_set_default(&paths, args).await,
+            EnrollCommands::Uninstall(args) => run_uninstall(&paths, args).await,
+            EnrollCommands::Reload => run_reload(&paths).await,
+            EnrollCommands::Daemon(args) => run_daemon(args).await,
+        }
+    }
+}
+
+async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Result<()> {
+    let name = derive_name(&args)?;
+    let mut registry =
+        EnrollmentRegistry::load_or_default(&paths.registry_path()).context("load registry")?;
+
+    let entry = EnrollmentEntry {
+        name: name.clone(),
+        remote_server: args.remote_server.clone(),
+        identity_provider: args.identity_provider.into(),
+        identity_spiffe_socket: args.identity_spiffe_socket.clone(),
+        identity_cert: args.identity_cert.clone(),
+        identity_key: args.identity_key.clone(),
+        state: EnrollmentState::Active,
+    };
+
+    let replaced = registry.upsert(entry);
+    if args.default {
+        registry.set_default(&name).expect("just inserted");
+    }
+    registry.save_atomic(&paths.registry_path()).context("save registry")?;
+
+    // Best-effort daemon poke; tolerate "no daemon running yet".
+    let _ = control_protocol::send_request(
+        &paths.control_socket,
+        &control_protocol::ControlRequest::Reload,
+    )
+    .await;
+
+    let action = if replaced { "updated" } else { "installed" };
+    println_line(&format!(
+        "enrollment '{}' {} (remote-server={})",
+        name, action, args.remote_server
+    ));
+    Ok(())
+}
+
+async fn run_list(paths: &paths::EnrollmentPaths) -> Result<()> {
+    // Prefer live daemon status; fall back to on-disk registry.
+    match control_protocol::send_request(
+        &paths.control_socket,
+        &control_protocol::ControlRequest::Status,
+    )
+    .await
+    {
+        Ok(control_protocol::ControlResponse::Status { enrollments }) => {
+            if enrollments.is_empty() {
+                println_line("(no enrollments registered)");
+            } else {
+                for st in enrollments {
+                    println_line(&format!(
+                        "{name:<24}  {state:?}  default={default}  {url}",
+                        name = st.name,
+                        state = st.state,
+                        default = st.is_default,
+                        url = st.remote_server,
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            let registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
+            if registry.enrollments.is_empty() {
+                println_line("(no enrollments registered)");
+            } else {
+                for e in &registry.enrollments {
+                    let default = registry.default.as_deref() == Some(&e.name);
+                    println_line(&format!(
+                        "{name:<24}  state={state:?}  default={default}  {url}  (daemon offline)",
+                        name = e.name,
+                        state = e.state,
+                        default = default,
+                        url = e.remote_server,
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn run_status(paths: &paths::EnrollmentPaths, args: StatusArgs) -> Result<()> {
+    let resp = control_protocol::send_request(
+        &paths.control_socket,
+        &control_protocol::ControlRequest::Status,
+    )
+    .await;
+    match resp {
+        Ok(control_protocol::ControlResponse::Status { enrollments }) => {
+            let filtered: Vec<_> = match args.name.as_deref() {
+                Some(filter) => enrollments.into_iter().filter(|e| e.name == filter).collect(),
+                None => enrollments,
+            };
+            for st in &filtered {
+                println_line(&format!(
+                    "{}: state={:?} remote-server={} default={} spawned-secs={}",
+                    st.name, st.state, st.remote_server, st.is_default, st.spawned_secs
+                ));
+            }
+            if filtered.is_empty() {
+                if let Some(name) = args.name {
+                    bail!("enrollment '{name}' not found");
+                }
+                println_line("(no enrollments registered)");
+            }
+            Ok(())
+        }
+        Ok(other) => bail!("unexpected daemon response: {:?}", other),
+        Err(err) => {
+            warn!(component = "ah-cli", error = %err, "daemon unreachable; falling back to on-disk registry");
+            run_list(paths).await
+        }
+    }
+}
+
+async fn run_pause(paths: &paths::EnrollmentPaths, args: PauseArgs) -> Result<()> {
+    let mut registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
+    let entry = registry
+        .get_mut(&args.name)
+        .with_context(|| format!("enrollment '{}' not found", args.name))?;
+    entry.state = EnrollmentState::Paused;
+    registry.save_atomic(&paths.registry_path())?;
+    let _ = control_protocol::send_request(
+        &paths.control_socket,
+        &control_protocol::ControlRequest::Pause {
+            name: args.name.clone(),
+        },
+    )
+    .await;
+    println_line(&format!("enrollment '{}' paused", args.name));
+    Ok(())
+}
+
+async fn run_resume(paths: &paths::EnrollmentPaths, args: ResumeArgs) -> Result<()> {
+    let mut registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
+    let entry = registry
+        .get_mut(&args.name)
+        .with_context(|| format!("enrollment '{}' not found", args.name))?;
+    entry.state = EnrollmentState::Active;
+    registry.save_atomic(&paths.registry_path())?;
+    let _ = control_protocol::send_request(
+        &paths.control_socket,
+        &control_protocol::ControlRequest::Resume {
+            name: args.name.clone(),
+        },
+    )
+    .await;
+    println_line(&format!("enrollment '{}' resumed", args.name));
+    Ok(())
+}
+
+async fn run_set_default(paths: &paths::EnrollmentPaths, args: SetDefaultArgs) -> Result<()> {
+    let mut registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
+    registry.set_default(&args.name)?;
+    registry.save_atomic(&paths.registry_path())?;
+    let _ = control_protocol::send_request(
+        &paths.control_socket,
+        &control_protocol::ControlRequest::Reload,
+    )
+    .await;
+    println_line(&format!("default enrollment set to '{}'", args.name));
+    Ok(())
+}
+
+async fn run_uninstall(paths: &paths::EnrollmentPaths, args: UninstallArgs) -> Result<()> {
+    let mut registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
+    if registry.remove(&args.name).is_none() {
+        bail!("enrollment '{}' not found", args.name);
+    }
+    registry.save_atomic(&paths.registry_path())?;
+
+    // Wipe the per-enrollment subdir so a future `install` with the
+    // same name can't inherit a stale SVID.
+    let per_dir = paths.per_enrollment_dir(&args.name);
+    if per_dir.exists() {
+        std::fs::remove_dir_all(&per_dir)
+            .with_context(|| format!("wipe per-enrollment dir {}", per_dir.display()))?;
+    }
+
+    let _ = control_protocol::send_request(
+        &paths.control_socket,
+        &control_protocol::ControlRequest::Reload,
+    )
+    .await;
+
+    println_line(&format!("enrollment '{}' uninstalled", args.name));
+    Ok(())
+}
+
+async fn run_reload(paths: &paths::EnrollmentPaths) -> Result<()> {
+    let resp = control_protocol::send_request(
+        &paths.control_socket,
+        &control_protocol::ControlRequest::Reload,
+    )
+    .await?;
+    match resp {
+        control_protocol::ControlResponse::Reloaded {
+            added,
+            removed,
+            updated,
+        } => {
+            println_line(&format!(
+                "reloaded: added={} removed={} updated={}",
+                added.len(),
+                removed.len(),
+                updated.len()
+            ));
+            Ok(())
+        }
+        other => bail!("unexpected daemon response: {:?}", other),
+    }
+}
+
+async fn run_daemon(args: DaemonArgs) -> Result<()> {
+    // M9 stub: the actual systemd/launchd glue lands alongside the
+    // distro packaging work. For now print a TODO and exit 0 so the
+    // CLI surface is usable in tests / dry-run docs.
+    match args.command {
+        DaemonCommands::Enable => {
+            println_line("TODO(M9): wire `ah enroll daemon enable` to systemd/launchd/SCM")
+        }
+        DaemonCommands::Disable => {
+            println_line("TODO(M9): wire `ah enroll daemon disable` to systemd/launchd/SCM")
+        }
+        DaemonCommands::Status => {
+            println_line("TODO(M9): query OS service manager for daemon status")
+        }
+        DaemonCommands::Restart => {
+            println_line("TODO(M9): wire `ah enroll daemon restart` to systemd/launchd/SCM")
+        }
+    }
+    Ok(())
+}
+
+fn derive_name(args: &InstallArgs) -> Result<String> {
+    if let Some(name) = &args.name {
+        if name.is_empty() {
+            bail!("--name must not be empty");
+        }
+        return Ok(name.clone());
+    }
+    let parsed = url::Url::parse(&args.remote_server)
+        .with_context(|| format!("--remote-server is not a valid URL: {}", args.remote_server))?;
+    let host = parsed
+        .host_str()
+        .with_context(|| format!("--remote-server has no host: {}", args.remote_server))?;
+    Ok(host.to_string())
+}
+
+/// User-facing line of output. Avoids `println!` directly so we can
+/// keep the CLI's overall stdout discipline (see `messages` module
+/// pattern in other subcommands).
+fn println_line(line: &str) {
+    #[allow(clippy::disallowed_methods)]
+    {
+        println!("{line}");
+    }
+}

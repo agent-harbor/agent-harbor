@@ -935,6 +935,7 @@ dependencies = [
  "ah-daemon",
  "ah-devcontainer",
  "ah-domain-types",
+ "ah-enroll-config",
  "ah-fleetctl",
  "ah-followerd",
  "ah-fs-snapshots",
@@ -1439,6 +1440,19 @@ dependencies = [
  "tracing",
  "utoipa",
  "validator 0.18.1",
+]
+
+[[package]]
+name = "ah-enroll-config"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "nix 0.30.1",
+ "serde",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]

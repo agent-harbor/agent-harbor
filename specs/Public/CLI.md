@@ -2917,7 +2917,104 @@ BEHAVIOR:
 NOTE: The following command is part of the same daemon code path; flags select
 identity provider and optional embedded REST API.
 
+#### ah server enrollment-agent
+
+```text
+ah server enrollment-agent [OPTIONS]
+
+DESCRIPTION
+  Run the per-host enrollment-daemon. The daemon reads
+  `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`, maintains one
+  internal QUIC connection per enrollment, and serves the control-socket
+  protocol that `ah enroll {reload,status,pause,resume,…}` uses to drive
+  hot-reload without restarting the daemon.
+
+OPTIONS
+  --state-dir <PATH>         Override `$STATE/agent-harbor/enrollment-daemon`
+                             (default: $XDG_STATE_HOME-derived).
+  --control-socket <PATH>    Override
+                             `$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock`
+                             (default: $XDG_RUNTIME_DIR-derived).
+```
+
+BEHAVIOR (M9 skeleton):
+
+- Reads `enrollments.toml` at startup and on every `reload` verb,
+  diffing the in-memory pool against the new file. Added entries spawn
+  a new internal task; removed entries are torn down; unchanged entries
+  keep their existing connection.
+- Binds the control socket at `$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock`.
+  M9 uses mode `0600` (daemon-only); M11 widens this to
+  `srw-rw---- ah-enroll:ah-enroll-admin`.
+- M9 logs `"would connect to <url>"` per entry; the real per-enrollment
+  QUIC multiplexer lands in M10.
+
+#### ah enroll
+
+```text
+ah enroll [GLOBAL OPTIONS] <SUBCOMMAND>
+
+DESCRIPTION
+  User-facing management of the per-host enrollment-daemon's enrollment
+  registry. All mutating subcommands write
+  `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` atomically
+  and signal the running daemon over its control socket so it
+  hot-reloads its connection pool. Reading subcommands prefer the live
+  daemon's status; if the daemon is offline they fall back to the
+  on-disk registry.
+
+GLOBAL OPTIONS
+  --state-dir <PATH>         Override the state-directory root
+                             (default: $XDG_STATE_HOME-derived).
+  --control-socket <PATH>    Override the daemon's control-socket path
+                             (default: $XDG_RUNTIME_DIR-derived).
+
+SUBCOMMANDS
+  install --remote-server <URL>
+          [--name <ID>]
+          [--identity-provider spiffe|files|vault|exec]
+          [--identity-spiffe-socket <PATH>]
+          [--identity-cert <PATH> --identity-key <PATH>]
+          [--default]
+                       Add or update an enrollment row. Idempotent keyed by
+                       --name (defaults to the URL host).
+
+  list                 Print one row per enrollment with state + remote-server.
+  status [<NAME>]      Detailed status for one or all enrollments.
+  pause <NAME>         Pause an enrollment — keep config, disconnect.
+  resume <NAME>        Resume a paused enrollment.
+  set-default <NAME>   Mark which enrollment local sessions use by default.
+  uninstall <NAME>     Remove the enrollment AND wipe its identity material
+                       under `$STATE/agent-harbor/enrollment-daemon/<NAME>/`.
+  reload               Force the daemon to re-read enrollments.toml now.
+
+  daemon enable        Enable + start the OS service unit (systemd/launchd/SCM).
+  daemon disable       Stop + disable the OS service unit.
+  daemon status        Print whether the daemon is running.
+  daemon restart       Force a restart (rare; reload covers most cases).
+```
+
+BEHAVIOR:
+
+- `install` writes to `enrollments.toml` (atomic temp + rename, mode 0640
+  owned by the calling user). After the write, it pokes the daemon's
+  control socket with a `reload` verb; if no daemon is running the install
+  still succeeds — the next `ah enroll daemon enable` will pick the entry
+  up at startup.
+- `uninstall` removes the entry from the TOML and recursively deletes
+  the per-enrollment subdirectory so a future `install` with the same
+  name cannot inherit a stale SVID.
+- See `Executor-Enrollment.md` §2.3 for the full semantics and the
+  underlying control-socket protocol.
+
 #### ah executor enroll
+
+> **Deprecated since M9.** Prefer `ah enroll install` for declarative
+> management and `ah server enrollment-agent` for the long-running
+> daemon. The legacy alias prints a deprecation note to stderr and
+> forwards the equivalent install side effect (writes to
+> `enrollments.toml` + signals the running daemon to reload). The
+> parser is preserved so existing integrations continue to work.
 
 ```text
 ah executor enroll [OPTIONS]

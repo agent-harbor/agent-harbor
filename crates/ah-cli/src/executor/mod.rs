@@ -30,6 +30,10 @@
 pub mod provision;
 
 use crate::agent;
+use crate::enroll::{control_protocol, paths::EnrollmentPaths};
+use ah_enroll_config::{
+    EnrollmentEntry, EnrollmentRegistry, EnrollmentState, IdentityProviderKind,
+};
 use clap::{Args, Subcommand};
 
 /// Executor management commands.
@@ -61,7 +65,66 @@ impl ExecutorArgs {
     pub async fn run(self) -> anyhow::Result<()> {
         match self.command {
             ExecutorCommands::Provision(args) => args.run().await,
-            ExecutorCommands::Enroll(args) => args.run().await,
+            ExecutorCommands::Enroll(args) => run_deprecated_enroll(*args).await,
         }
     }
+}
+
+/// Deprecated alias for `ah enroll install`. Prints a migration note to
+/// stderr and forwards the side-effect (write to enrollments.toml +
+/// signal the daemon to reload). The original long-running QUIC client
+/// behaviour from `ah agent enroll` is intentionally NOT triggered — M9
+/// promotes that responsibility to `ah server enrollment-agent`.
+async fn run_deprecated_enroll(args: agent::enroll::EnrollArgs) -> anyhow::Result<()> {
+    eprintln!(
+        "warning: `ah executor enroll` is deprecated; use `ah enroll install` instead.\n\
+         (forwarding equivalent install side effect)"
+    );
+
+    // Derive name from --name or URL host (same logic as `ah enroll install`).
+    let name = match args.name.as_deref() {
+        Some(n) if !n.is_empty() => n.to_string(),
+        _ => {
+            let parsed = url::Url::parse(&args.remote_server).map_err(|e| {
+                anyhow::anyhow!(
+                    "--remote-server is not a valid URL: {} ({e})",
+                    args.remote_server
+                )
+            })?;
+            parsed
+                .host_str()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("--remote-server has no host: {}", args.remote_server)
+                })?
+                .to_string()
+        }
+    };
+
+    let identity_provider = match args.identity {
+        agent::enroll::IdentityProvider::Spiffe => IdentityProviderKind::Spiffe,
+        agent::enroll::IdentityProvider::Files => IdentityProviderKind::Files,
+        agent::enroll::IdentityProvider::Vault => IdentityProviderKind::Vault,
+        agent::enroll::IdentityProvider::Exec => IdentityProviderKind::Exec,
+    };
+
+    let paths = EnrollmentPaths::resolve(None, None)?;
+    let mut registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
+    registry.upsert(EnrollmentEntry {
+        name: name.clone(),
+        remote_server: args.remote_server.clone(),
+        identity_provider,
+        identity_spiffe_socket: args.spiffe_socket.clone(),
+        identity_cert: args.cert_file.clone(),
+        identity_key: args.key_file.clone(),
+        state: EnrollmentState::Active,
+    });
+    registry.save_atomic(&paths.registry_path())?;
+
+    let _ = control_protocol::send_request(
+        &paths.control_socket,
+        &control_protocol::ControlRequest::Reload,
+    )
+    .await;
+
+    Ok(())
 }

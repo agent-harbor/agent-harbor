@@ -27,6 +27,7 @@ pub mod daemon_footprint;
 pub(crate) mod display_session;
 pub mod editor;
 pub mod editor_mux;
+pub mod enroll;
 pub mod executor;
 pub mod feedback_cmd;
 pub mod gc;
@@ -50,6 +51,7 @@ pub mod rest_cli;
 pub mod review;
 pub mod sandbox;
 pub mod search;
+pub mod server;
 pub mod session_cmd;
 pub mod show_execution;
 pub mod snapshot_cmd;
@@ -217,12 +219,15 @@ pub enum Commands {
     StartingPoints(starting_points::StartingPointsArgs),
     /// Run the Agent Harbor server
     ///
-    /// Starts the access-point server that accepts ACP connections and
-    /// dispatches them to agent processes. This is the canonical command;
-    /// `ah agent access-point` is a hidden backwards-compatibility alias.
-    Server(agent::access_point::AccessPointArgs),
+    /// Without a subcommand, starts the access-point server that accepts ACP
+    /// connections and dispatches them to agent processes (backwards-compatible
+    /// flat form). `ah server enrollment-agent` (M9) runs the per-host
+    /// enrollment-daemon. `ah agent access-point` is a hidden alias.
+    Server(server::ServerArgs),
     /// Executor management commands
     Executor(executor::ExecutorArgs),
+    /// Manage the per-host enrollment-daemon's enrollment registry (M9).
+    Enroll(enroll::EnrollArgs),
     /// Editor integration helpers
     #[command(name = "editor")]
     Editor(editor::EditorArgs),
@@ -421,6 +426,7 @@ impl Cli {
             Commands::Search(_) => {}
             Commands::Server(_) => {}
             Commands::Executor(_) => {}
+            Commands::Enroll(_) => {}
             Commands::Editor(_) => {}
             Commands::EditorMux(_) => {}
             Commands::Gc(_) => {}

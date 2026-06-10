@@ -1,0 +1,241 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Length-prefixed JSON control-socket protocol used by
+//! `ah server enrollment-agent` and the `ah enroll {reload,status,…}`
+//! client commands. M9 contract; M10 will extend the response shape
+//! for per-enrollment connection diagnostics.
+//!
+//! Frame format:
+//! - 4 bytes big-endian `u32` length of the JSON payload
+//! - JSON payload (UTF-8) of either [`ControlRequest`] or
+//!   [`ControlResponse`].
+//!
+//! Authentication for M9 is "the socket itself is mode 0600 and lives
+//! under the daemon's own runtime dir". M11 will tighten this to a
+//! group-ownership check (see Executor-Enrollment.md §2.3.1).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
+use tracing::{debug, info, warn};
+
+use ah_enroll_config::{EnrollmentRegistry, EnrollmentState};
+
+use crate::server::enrollment_agent::DaemonState;
+
+const MAX_FRAME_LEN: u32 = 1 << 20; // 1 MiB; M9 payloads are tiny.
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "verb", rename_all = "lowercase")]
+pub enum ControlRequest {
+    Reload,
+    Status,
+    Pause { name: String },
+    Resume { name: String },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ControlResponse {
+    Ok,
+    Reloaded {
+        added: Vec<String>,
+        removed: Vec<String>,
+        updated: Vec<String>,
+    },
+    Status {
+        enrollments: Vec<EnrollmentStatus>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrollmentStatus {
+    pub name: String,
+    pub remote_server: String,
+    pub state: EnrollmentStatusState,
+    pub spawned_secs: u64,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnrollmentStatusState {
+    Active,
+    Paused,
+}
+
+/// Bind the Unix-domain control socket with M9 permissions (`0600`,
+/// owned by the daemon's UID). M11 will widen the group ownership to
+/// `ah-enroll-admin`; for now the strictest workable check is
+/// "daemon-only" and we leave the M11 TODO inline.
+pub fn bind_control_socket(path: &Path) -> Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create runtime dir {}", parent.display()))?;
+    }
+    // Stale socket from a previous run.
+    let _ = std::fs::remove_file(path);
+
+    let listener = UnixListener::bind(path)
+        .with_context(|| format!("bind unix socket at {}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // TODO(M11): switch to `srw-rw---- ah-enroll:ah-enroll-admin`.
+        // M9's simpler model: daemon-UID-only.
+        let perms = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(path, perms)
+            .with_context(|| format!("chmod control socket {}", path.display()))?;
+    }
+    Ok(listener)
+}
+
+/// Daemon-side accept loop. Returns when `shutdown` is notified or the
+/// listener errors fatally.
+pub async fn serve(
+    listener: UnixListener,
+    state: Arc<DaemonState>,
+    registry_path: PathBuf,
+    shutdown: Arc<Notify>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.notified() => {
+                debug!(component = "ah-enrollment-daemon", "control-socket serve loop exiting on shutdown");
+                break;
+            }
+            accept = listener.accept() => {
+                match accept {
+                    Ok((stream, _)) => {
+                        let state = state.clone();
+                        let registry_path = registry_path.clone();
+                        let shutdown = shutdown.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) =
+                                handle_connection(stream, state, registry_path, shutdown).await
+                            {
+                                warn!(
+                                    component = "ah-enrollment-daemon",
+                                    error = %err,
+                                    "control-socket connection failed"
+                                );
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        warn!(component = "ah-enrollment-daemon", error = %err, "accept failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_connection(
+    mut stream: UnixStream,
+    state: Arc<DaemonState>,
+    registry_path: PathBuf,
+    shutdown: Arc<Notify>,
+) -> Result<()> {
+    // M11 will validate the peer's UID/GID here. M9 already enforces
+    // 0600 daemon-only at bind time, so reaching this point already
+    // means the peer is the same UID as the daemon (or root).
+    let request = read_frame::<ControlRequest>(&mut stream).await?;
+
+    let response = match request {
+        ControlRequest::Reload => {
+            let new_registry = match EnrollmentRegistry::load_or_default(&registry_path) {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = format!("reload: {err}");
+                    write_frame(&mut stream, &ControlResponse::Error { message: msg }).await?;
+                    return Ok(());
+                }
+            };
+            let (added, removed, updated) = state.reload(new_registry).await;
+            ControlResponse::Reloaded {
+                added,
+                removed,
+                updated,
+            }
+        }
+        ControlRequest::Status => {
+            let enrollments = state.snapshot_status().await;
+            ControlResponse::Status { enrollments }
+        }
+        ControlRequest::Pause { name } => {
+            if state.set_state(&name, EnrollmentState::Paused).await.is_none() {
+                ControlResponse::Error {
+                    message: format!("enrollment '{name}' not found"),
+                }
+            } else {
+                ControlResponse::Ok
+            }
+        }
+        ControlRequest::Resume { name } => {
+            if state.set_state(&name, EnrollmentState::Active).await.is_none() {
+                ControlResponse::Error {
+                    message: format!("enrollment '{name}' not found"),
+                }
+            } else {
+                ControlResponse::Ok
+            }
+        }
+        ControlRequest::Shutdown => {
+            info!(component = "ah-enrollment-daemon", "received shutdown verb");
+            shutdown.notify_waiters();
+            ControlResponse::Ok
+        }
+    };
+
+    write_frame(&mut stream, &response).await?;
+    Ok(())
+}
+
+/// Client-side single round-trip. Connects, sends the request, reads
+/// one response, closes. Returns an error if the daemon is not
+/// reachable (so callers can fall back to on-disk reads).
+pub async fn send_request(socket: &Path, request: &ControlRequest) -> Result<ControlResponse> {
+    let mut stream = UnixStream::connect(socket)
+        .await
+        .with_context(|| format!("connect to control socket {}", socket.display()))?;
+    write_frame(&mut stream, request).await?;
+    let resp: ControlResponse = read_frame(&mut stream).await?;
+    Ok(resp)
+}
+
+async fn write_frame<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<()> {
+    let payload = serde_json::to_vec(msg).context("serialize control frame")?;
+    let len = u32::try_from(payload.len()).context("control frame too large")?;
+    if len > MAX_FRAME_LEN {
+        bail!("control frame exceeds {} bytes", MAX_FRAME_LEN);
+    }
+    stream.write_all(&len.to_be_bytes()).await.context("write frame length")?;
+    stream.write_all(&payload).await.context("write frame payload")?;
+    stream.flush().await.context("flush frame")?;
+    Ok(())
+}
+
+async fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await.context("read frame length")?;
+    let len = u32::from_be_bytes(len_buf);
+    if len > MAX_FRAME_LEN {
+        bail!("incoming frame exceeds {} bytes", MAX_FRAME_LEN);
+    }
+    let mut payload = vec![0u8; len as usize];
+    stream.read_exact(&mut payload).await.context("read frame payload")?;
+    let parsed = serde_json::from_slice(&payload).context("parse control frame")?;
+    Ok(parsed)
+}
