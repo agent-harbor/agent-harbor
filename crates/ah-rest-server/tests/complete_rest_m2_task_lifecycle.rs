@@ -345,6 +345,8 @@ async fn spawn_m2_server() -> anyhow::Result<M2Server> {
         ),
         ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
         delegated_agent_session_runtime: None,
+        delegated_agent_outbound_transport: None,
+        delegated_agent_outbound_audit_writer: None,
     };
 
     let server = Server::with_state(config, state).await?;

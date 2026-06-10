@@ -38,9 +38,15 @@
 //! call the notification router here in F.9 so the REST surface stays
 //! decoupled from the router availability.
 
+use std::sync::Arc;
+
+use ah_delegated_agent_session::{
+    Attachment as DispatcherAttachment, OutboundDispatcher, OutboundRejectReason,
+    PendingOutbound as DispatcherOutbound, StoreBackedOutboundAuditWriter,
+};
 use ah_local_db::{
-    DelegatedAgentsStore, DraftDecision as DbDraftDecision, DraftStatus, ListDraftsFilter,
-    TenantContext,
+    DelegatedAgentsStore, DraftAttachment as DbDraftAttachment, DraftDecision as DbDraftDecision,
+    DraftStatus, ListDraftsFilter, PendingDraft, TenantContext,
 };
 use axum::{
     Json,
@@ -136,6 +142,198 @@ fn approver_id_from_ctx(tenant_ctx: &TenantContext) -> String {
     // via a follow-up middleware.
     let _ = tenant_ctx;
     "rest_caller".to_string()
+}
+
+// ---------------------------------------------------------------------
+// F.10 send-on-approve helpers
+// ---------------------------------------------------------------------
+
+/// Outcome of [`send_via_transport_if_wired`].
+enum SendOutcome {
+    /// No transport wired — the REST handler returns 200 OK with the
+    /// updated draft row; the agent runtime is responsible for
+    /// polling and sending later (legacy F.9 behavior).
+    NoTransport,
+    /// The transport is wired and reported a successful send. The
+    /// REST handler returns 200 OK with the updated draft row.
+    /// Boxed to keep the enum compact; `PendingDraft` is large.
+    Sent(Box<PendingDraft>),
+    /// The transport returned the documented "deferred follow-on"
+    /// error (stub-production sender). The REST handler returns 202
+    /// Accepted with a note: the draft is decided, but the actual
+    /// platform send is queued for a future deployment that wires
+    /// the real per-channel-type sender.
+    Deferred {
+        /// Diagnostic surfaced from the transport.
+        message: String,
+    },
+    /// The transport returned a hard error (network down, etc.). The
+    /// draft row stays decided but the REST handler surfaces a 502
+    /// so the operator knows the send didn't complete and can retry
+    /// via a follow-up endpoint (Phase G+ when introduced).
+    TransportError {
+        /// Adapter-supplied diagnostic.
+        message: String,
+    },
+}
+
+/// True when the transport-error message matches one of the
+/// documented "deferred follow-on" stubs. Used to map a stub-sender
+/// `TransportError` to 202 Accepted rather than 502 Bad Gateway.
+fn is_deferred_stub_error(message: &str) -> bool {
+    use ah_delegated_agent_session::{
+        STUB_API_NATIVE_DEFERRED_MESSAGE, STUB_UI_AUTOMATION_DEFERRED_MESSAGE,
+    };
+    message.contains(STUB_API_NATIVE_DEFERRED_MESSAGE)
+        || message.contains(STUB_UI_AUTOMATION_DEFERRED_MESSAGE)
+}
+
+/// Map a [`DbDraftAttachment`] to a dispatcher [`DispatcherAttachment`].
+fn map_attachments(atts: &[DbDraftAttachment]) -> Vec<DispatcherAttachment> {
+    atts.iter()
+        .map(|a| DispatcherAttachment {
+            source: a.source.clone(),
+            mime_type: a.mime_type.clone(),
+            alt_text: a.alt_text.clone(),
+        })
+        .collect()
+}
+
+/// Construct the [`DispatcherOutbound`] that the dispatcher will
+/// hand to the transport. `edit_and_approve` decisions substitute
+/// `edited_body` for the original body; other decisions pass the
+/// original body verbatim.
+fn outbound_from_draft(draft: &PendingDraft) -> DispatcherOutbound {
+    let body = match (draft.decision, draft.edited_body.as_deref()) {
+        (Some(ah_local_db::DraftDecision::EditAndApprove), Some(edited)) => edited.to_string(),
+        _ => draft.body.clone(),
+    };
+    DispatcherOutbound {
+        session_id: draft.session_id.clone(),
+        kind: draft.kind,
+        target_install_id: draft.target_install_id.clone(),
+        target_reference: draft.target_reference.clone(),
+        body,
+        body_format: draft.body_format,
+        rendering_hints: draft.rendering_hints.clone(),
+        attachments: map_attachments(&draft.attachments),
+        correlation_id: None,
+    }
+}
+
+/// If the AppState has an outbound transport wired, send the
+/// approved draft through it, mark the draft as sent, and return the
+/// updated row. Otherwise return [`SendOutcome::NoTransport`] so the
+/// REST handler falls through to the legacy "decide-only" reply.
+async fn send_via_transport_if_wired(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    decided: &PendingDraft,
+) -> SendOutcome {
+    let Some(transport) = state.delegated_agent_outbound_transport.clone() else {
+        return SendOutcome::NoTransport;
+    };
+    // Resolve the agent snapshot for the dispatcher.
+    let store = store(state);
+    let agent = match store
+        .get_agent(&decided.delegated_agent_id, tenant_ctx.tenant_id().as_str())
+        .await
+    {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            // Cross-tenant or vanished mid-request: report as transport
+            // error so the audit row is preserved.
+            return SendOutcome::TransportError {
+                message: "delegated agent vanished mid-approve".to_string(),
+            };
+        }
+        Err(e) => {
+            return SendOutcome::TransportError {
+                message: format!("agent lookup: {e}"),
+            };
+        }
+    };
+    // Resolve the audit writer. Default to a store-backed writer when
+    // the AppState slot is None so the audit trail is consistent.
+    let audit_writer = state.delegated_agent_outbound_audit_writer.clone().unwrap_or_else(|| {
+        Arc::new(StoreBackedOutboundAuditWriter::new(Arc::new(
+            state.db.pool().clone(),
+        )))
+    });
+    let dispatcher = OutboundDispatcher::new(agent, audit_writer, transport);
+    let outbound = outbound_from_draft(decided);
+    match dispatcher.send_for_draft(outbound).await {
+        Ok(receipt) => {
+            // Persist the receipt fields on the draft row.
+            match store
+                .mark_draft_sent(
+                    &decided.id,
+                    tenant_ctx.tenant_id().as_str(),
+                    receipt.sent_at,
+                    &receipt.platform_message_id,
+                    &receipt.adapter_extras,
+                )
+                .await
+            {
+                Ok(updated) => SendOutcome::Sent(Box::new(updated)),
+                Err(e) => {
+                    tracing::warn!(
+                        draft_id = %decided.id,
+                        error = %e,
+                        "mark_draft_sent failed after successful send"
+                    );
+                    SendOutcome::TransportError {
+                        message: format!("send succeeded but mark-sent failed: {e}"),
+                    }
+                }
+            }
+        }
+        Err(OutboundRejectReason::TransportError { message }) => {
+            if is_deferred_stub_error(&message) {
+                SendOutcome::Deferred { message }
+            } else {
+                SendOutcome::TransportError { message }
+            }
+        }
+        Err(other) => SendOutcome::TransportError {
+            message: format!("unexpected reject reason: {other:?}"),
+        },
+    }
+}
+
+/// Render the [`SendOutcome`] into an HTTP response. The default
+/// (no transport) returns 200 OK with `updated`; the Sent variant
+/// returns 200 OK with the post-mark-sent row; Deferred returns 202
+/// Accepted with a structured note; TransportError returns 502 Bad
+/// Gateway with the diagnostic.
+fn render_send_outcome(outcome: SendOutcome, decided: PendingDraft) -> axum::response::Response {
+    match outcome {
+        SendOutcome::NoTransport => {
+            (StatusCode::OK, Json(serde_json::to_value(decided).unwrap())).into_response()
+        }
+        SendOutcome::Sent(updated) => {
+            (StatusCode::OK, Json(serde_json::to_value(&*updated).unwrap())).into_response()
+        }
+        SendOutcome::Deferred { message } => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "draft": decided,
+                "send_status": "deferred",
+                "detail": message,
+                "note": "the draft is marked decided; the platform send is queued for a future deployment with real per-channel-type sender wiring",
+            })),
+        )
+            .into_response(),
+        SendOutcome::TransportError { message } => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "draft": decided,
+                "send_status": "transport_error",
+                "detail": message,
+            })),
+        )
+            .into_response(),
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -257,7 +455,11 @@ pub async fn approve_draft(
         .await
     {
         Ok(updated) => {
-            (StatusCode::OK, Json(serde_json::to_value(updated).unwrap())).into_response()
+            // F.10: send-on-approve. When a transport is wired, hand
+            // the approved draft to it; otherwise the legacy F.9
+            // decide-only response is preserved.
+            let outcome = send_via_transport_if_wired(&state, &tenant_ctx, &updated).await;
+            render_send_outcome(outcome, updated)
         }
         Err(e) => {
             let s = e.to_string();
@@ -378,7 +580,12 @@ pub async fn edit_then_send_draft(
         .await
     {
         Ok(updated) => {
-            (StatusCode::OK, Json(serde_json::to_value(updated).unwrap())).into_response()
+            // F.10: send-on-approve with edited body. The
+            // `outbound_from_draft` helper substitutes
+            // `edited_body` because the row's decision is
+            // `EditAndApprove`.
+            let outcome = send_via_transport_if_wired(&state, &tenant_ctx, &updated).await;
+            render_send_outcome(outcome, updated)
         }
         Err(e) => {
             let s = e.to_string();

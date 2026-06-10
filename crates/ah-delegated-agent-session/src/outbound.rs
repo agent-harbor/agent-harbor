@@ -303,13 +303,421 @@ impl OutboundTransport for TestOutboundTransport {
     }
 }
 
-/// Production stub [`OutboundTransport`] for F.8. Always returns a
-/// `TransportError` indicating the real AMPA install routing has not
-/// been wired yet. The real production transport ships in F.10
-/// (`ampa_adapter_installs` wiring); until then, deployment code that
-/// constructs an [`OutboundDispatcher`] for production must either
-/// pull a test transport in (no real network) or be gated behind a
-/// feature flag.
+/// Error returned from [`InstallResolver::resolve`].
+///
+/// Surfaced through [`ProductionOutboundTransport::send`] as a
+/// [`TransportError`] whose message captures the resolver diagnostic.
+/// The dispatcher records the resulting `policy_violation` audit row
+/// with a `transport_error` reason tag, same as a downstream sender
+/// failure.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InstallResolverError {
+    /// The supplied `install_id` does not exist in
+    /// `chat_org_installs` (or belongs to a different tenant). The
+    /// dispatcher cannot recover from this -- the agent is asking to
+    /// send through an install that is not visible to its tenant.
+    Unknown {
+        /// Install id that failed to resolve.
+        install_id: ChatOrgInstallId,
+        /// Tenant id the lookup was scoped to.
+        tenant_id: String,
+    },
+    /// The resolver hit a transient backend error (DB down, etc.).
+    /// Carried verbatim so the dispatcher can surface it to the agent
+    /// for retry.
+    Backend {
+        /// Resolver-supplied diagnostic.
+        message: String,
+    },
+}
+
+impl std::fmt::Display for InstallResolverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InstallResolverError::Unknown {
+                install_id,
+                tenant_id,
+            } => write!(
+                f,
+                "unknown AMPA install {install_id:?} in tenant {tenant_id:?}"
+            ),
+            InstallResolverError::Backend { message } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for InstallResolverError {}
+
+/// Channel-class taxonomy for an [`InstallEndpoint`]. Mirrors the
+/// AMPA manifest's `adapter_class` axis: api-native adapters (Telegram,
+/// Slack, GitHub, ...) reach the platform via the `ConversationalChannel`
+/// surface; ui-automation adapters reach it via the Phase E.4 SDK.
+#[derive(Clone)]
+pub enum InstallEndpoint {
+    /// API-native channel reachable via [`ApiNativeSender::send`]. The
+    /// `channel_type` is informational (`"telegram"`, `"slack"`, ...)
+    /// and surfaces in the audit row for log readers; the sender
+    /// handle is opaque to the dispatcher.
+    ApiNative {
+        /// Stable per-network identifier ("telegram", "slack", ...).
+        channel_type: String,
+        /// Sender that forwards the outbound to the in-tree
+        /// `ConversationalChannel` for `channel_type`.
+        sender: Arc<dyn ApiNativeSender>,
+    },
+    /// UI-automation channel reachable via the Phase E.4 AMPA SDK.
+    /// Currently routed through [`UiAutomationSender::send`]; until
+    /// the Electron host materializes, the underlying primitive
+    /// returns `PrimitiveError::NotAvailable` and the sender surfaces
+    /// that as a deferred [`TransportError`] (no silent fallback).
+    UiAutomation {
+        /// Stable per-adapter identifier (slugged manifest name).
+        channel_type: String,
+        /// SDK-backed sender for this install.
+        sdk_handle: Arc<dyn UiAutomationSender>,
+    },
+}
+
+/// Resolve an [`InstallEndpoint`] for an `install_id` in a tenant.
+///
+/// The dispatcher hands this trait the install id from the agent's
+/// outbound, plus the tenant the session runs in.  Production
+/// implementations read `chat_org_installs` for the install row +
+/// the AMPA manifest registry for the adapter class, then construct
+/// the right [`InstallEndpoint`] variant.
+///
+/// Tests use [`TestInstallResolver`] which returns a configured
+/// endpoint directly.
+#[async_trait::async_trait]
+pub trait InstallResolver: Send + Sync {
+    /// Look up the [`InstallEndpoint`] for `(install_id, tenant_id)`.
+    async fn resolve(
+        &self,
+        install_id: &ChatOrgInstallId,
+        tenant_id: &str,
+    ) -> Result<InstallEndpoint, InstallResolverError>;
+}
+
+/// Send an outbound through an api-native channel (Telegram, Slack,
+/// GitHub, etc.). Implementations call into the in-tree
+/// `ConversationalChannel` for the channel type.
+#[async_trait::async_trait]
+pub trait ApiNativeSender: Send + Sync {
+    /// Deliver the outbound. The implementation is responsible for
+    /// translating [`PendingOutbound`] into the
+    /// `ConversationalChannel::OutboundMessage` shape and invoking
+    /// the per-channel send path.
+    async fn send(&self, outbound: &PendingOutbound) -> Result<OutboundReceipt, TransportError>;
+}
+
+/// Send an outbound through a ui-automation adapter via the Phase
+/// E.4 AMPA SDK. Implementations drive the SDK's
+/// [`BrowserPrimitive`] / [`DesktopPrimitive`] to render the outbound
+/// onto the adapter's UI surface.
+#[async_trait::async_trait]
+pub trait UiAutomationSender: Send + Sync {
+    /// Deliver the outbound via the SDK-backed primitive.
+    async fn send(&self, outbound: &PendingOutbound) -> Result<OutboundReceipt, TransportError>;
+}
+
+/// Real [`OutboundTransport`] that routes through the AMPA install
+/// layer (F.10).
+///
+/// The transport delegates to an [`InstallResolver`] to map the
+/// `install_id` to an [`InstallEndpoint`], then forwards the outbound
+/// through the right per-class sender:
+///
+/// * `ApiNative`     → [`ApiNativeSender::send`]
+/// * `UiAutomation`  → [`UiAutomationSender::send`]
+///
+/// Either branch returns an [`OutboundReceipt`] for success or a
+/// [`TransportError`] for failure; the dispatcher records the
+/// outcome in the audit log via the existing F.8 path.
+pub struct ProductionOutboundTransport {
+    resolver: Arc<dyn InstallResolver>,
+    tenant_id: String,
+}
+
+impl ProductionOutboundTransport {
+    /// Build a transport over `resolver`, scoped to `tenant_id`. The
+    /// tenant scoping is required so cross-tenant lookups surface as
+    /// [`InstallResolverError::Unknown`] rather than leaking install
+    /// metadata across tenant boundaries.
+    pub fn new(resolver: Arc<dyn InstallResolver>, tenant_id: impl Into<String>) -> Self {
+        Self {
+            resolver,
+            tenant_id: tenant_id.into(),
+        }
+    }
+
+    /// Borrow the tenant id this transport is scoped to.
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboundTransport for ProductionOutboundTransport {
+    async fn send(
+        &self,
+        install_id: &ChatOrgInstallId,
+        outbound: &PendingOutbound,
+    ) -> Result<OutboundReceipt, TransportError> {
+        let endpoint = self.resolver.resolve(install_id, &self.tenant_id).await.map_err(|e| {
+            TransportError {
+                message: format!("install resolver: {e}"),
+            }
+        })?;
+        match endpoint {
+            InstallEndpoint::ApiNative { sender, .. } => sender.send(outbound).await,
+            InstallEndpoint::UiAutomation { sdk_handle, .. } => sdk_handle.send(outbound).await,
+        }
+    }
+}
+
+/// In-memory [`InstallResolver`] used by F.10 unit + integration
+/// tests. Configured at construction with the endpoint to return on
+/// every `resolve` call (or with an error to return on every call).
+pub struct TestInstallResolver {
+    result: Mutex<Result<InstallEndpoint, InstallResolverError>>,
+    calls: Mutex<Vec<(ChatOrgInstallId, String)>>,
+}
+
+impl TestInstallResolver {
+    /// Build a resolver that returns the supplied endpoint on every
+    /// `resolve` call.
+    pub fn with_endpoint(endpoint: InstallEndpoint) -> Self {
+        Self {
+            result: Mutex::new(Ok(endpoint)),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Build a resolver that returns the supplied error on every
+    /// `resolve` call.
+    pub fn with_error(err: InstallResolverError) -> Self {
+        Self {
+            result: Mutex::new(Err(err)),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Snapshot of every recorded `resolve` call as `(install_id,
+    /// tenant_id)` pairs.
+    pub fn calls(&self) -> Vec<(ChatOrgInstallId, String)> {
+        self.calls.lock().expect("test install resolver mutex").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl InstallResolver for TestInstallResolver {
+    async fn resolve(
+        &self,
+        install_id: &ChatOrgInstallId,
+        tenant_id: &str,
+    ) -> Result<InstallEndpoint, InstallResolverError> {
+        self.calls
+            .lock()
+            .expect("test install resolver mutex")
+            .push((install_id.clone(), tenant_id.to_string()));
+        self.result.lock().expect("test install resolver mutex").clone()
+    }
+}
+
+/// One recorded `send` call collected by [`TestApiNativeSender`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestApiNativeSendCall {
+    /// Outbound payload passed to `send`.
+    pub outbound: PendingOutbound,
+}
+
+/// In-memory [`ApiNativeSender`] for F.10 unit tests.
+pub struct TestApiNativeSender {
+    calls: Mutex<Vec<TestApiNativeSendCall>>,
+    result: Mutex<Result<OutboundReceipt, TransportError>>,
+}
+
+impl TestApiNativeSender {
+    /// Build a sender that returns the supplied receipt on every call.
+    pub fn with_receipt(receipt: OutboundReceipt) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            result: Mutex::new(Ok(receipt)),
+        }
+    }
+
+    /// Build a sender that returns the supplied error on every call.
+    pub fn with_error(err: TransportError) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            result: Mutex::new(Err(err)),
+        }
+    }
+
+    /// Snapshot of every recorded `send` call.
+    pub fn calls(&self) -> Vec<TestApiNativeSendCall> {
+        self.calls.lock().expect("test api native sender mutex").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ApiNativeSender for TestApiNativeSender {
+    async fn send(&self, outbound: &PendingOutbound) -> Result<OutboundReceipt, TransportError> {
+        self.calls
+            .lock()
+            .expect("test api native sender mutex")
+            .push(TestApiNativeSendCall {
+                outbound: outbound.clone(),
+            });
+        self.result.lock().expect("test api native sender mutex").clone()
+    }
+}
+
+/// One recorded `send` call collected by [`TestUiAutomationSender`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestUiAutomationSendCall {
+    /// Outbound payload passed to `send`.
+    pub outbound: PendingOutbound,
+}
+
+/// In-memory [`UiAutomationSender`] for F.10 unit tests.
+pub struct TestUiAutomationSender {
+    calls: Mutex<Vec<TestUiAutomationSendCall>>,
+    result: Mutex<Result<OutboundReceipt, TransportError>>,
+}
+
+impl TestUiAutomationSender {
+    /// Build a sender that returns the supplied receipt on every call.
+    pub fn with_receipt(receipt: OutboundReceipt) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            result: Mutex::new(Ok(receipt)),
+        }
+    }
+
+    /// Build a sender that returns the supplied error on every call.
+    pub fn with_error(err: TransportError) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            result: Mutex::new(Err(err)),
+        }
+    }
+
+    /// Snapshot of every recorded `send` call.
+    pub fn calls(&self) -> Vec<TestUiAutomationSendCall> {
+        self.calls.lock().expect("test ui automation sender mutex").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl UiAutomationSender for TestUiAutomationSender {
+    async fn send(&self, outbound: &PendingOutbound) -> Result<OutboundReceipt, TransportError> {
+        self.calls.lock().expect("test ui automation sender mutex").push(
+            TestUiAutomationSendCall {
+                outbound: outbound.clone(),
+            },
+        );
+        self.result.lock().expect("test ui automation sender mutex").clone()
+    }
+}
+
+/// Production [`ApiNativeSender`] for F.10 deployments that have not
+/// yet completed per-channel-type send-path wiring.
+///
+/// The dispatcher → AMPA-install → `ConversationalChannel::send`
+/// fan-out requires cross-cutting changes to `ah-bot-manager` (the
+/// trait itself does not currently expose a network-agnostic `send`
+/// method; each adapter ships its own per-channel client surface,
+/// e.g. `TelegramApiClient::send_message`).  Wiring those in is a
+/// per-platform follow-on that ships alongside the per-channel
+/// supervisor work (Phase G/H/J).  Until that lands, the stub
+/// returns a [`TransportError`] whose message documents the gap so
+/// the dispatcher records the right `policy_violation` audit row and
+/// the agent receives a deterministic error code rather than a
+/// silently-dropped outbound.
+pub struct StubProductionApiNativeSender;
+
+impl StubProductionApiNativeSender {
+    /// Build the stub.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for StubProductionApiNativeSender {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Diagnostic surfaced by [`StubProductionApiNativeSender`] (also
+/// re-exported so tests can assert against the exact text).
+pub const STUB_API_NATIVE_DEFERRED_MESSAGE: &str =
+    "production AMPA wiring requires per-channel-type send-path completion; deferred follow-on";
+
+#[async_trait::async_trait]
+impl ApiNativeSender for StubProductionApiNativeSender {
+    async fn send(&self, _outbound: &PendingOutbound) -> Result<OutboundReceipt, TransportError> {
+        Err(TransportError {
+            message: STUB_API_NATIVE_DEFERRED_MESSAGE.to_string(),
+        })
+    }
+}
+
+/// Production [`UiAutomationSender`] for F.10 deployments that route
+/// outbounds into the Phase E.4 AMPA SDK.
+///
+/// The SDK's current public surface (see
+/// `ah-ampa-ui-adapter-sdk::UiAdapter`) exposes
+/// [`BrowserPrimitive`] / [`DesktopPrimitive`] for navigation +
+/// typing + screenshots, plus `request_human_attention` for the
+/// approval-loop side. There is no `send_message` entry point yet
+/// because the per-adapter "compose then click send" sequence is
+/// owned by each adapter implementation, which in turn relies on
+/// primitives that return [`PrimitiveError::NotAvailable`] until the
+/// Electron host materializes. The stub surfaces this honestly so
+/// the dispatcher records the right error and the operator can see
+/// the SDK gap in the audit row rather than chasing a phantom
+/// "silently dropped" outbound.
+pub struct StubProductionUiAutomationSender;
+
+impl StubProductionUiAutomationSender {
+    /// Build the stub.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for StubProductionUiAutomationSender {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Diagnostic surfaced by [`StubProductionUiAutomationSender`] (also
+/// re-exported so tests can assert against the exact text).
+pub const STUB_UI_AUTOMATION_DEFERRED_MESSAGE: &str = "ui-automation send path requires the Phase E.4 SDK's UI primitives to materialize; \
+     deferred follow-on";
+
+#[async_trait::async_trait]
+impl UiAutomationSender for StubProductionUiAutomationSender {
+    async fn send(&self, _outbound: &PendingOutbound) -> Result<OutboundReceipt, TransportError> {
+        Err(TransportError {
+            message: STUB_UI_AUTOMATION_DEFERRED_MESSAGE.to_string(),
+        })
+    }
+}
+
+/// Production stub [`OutboundTransport`] retained for back-compat
+/// with F.8 tests + deployments that have not yet been migrated to
+/// the F.10 [`ProductionOutboundTransport`] surface.
+///
+/// Always returns a `TransportError` cross-referencing F.10.
+/// Equivalent to wiring a [`ProductionOutboundTransport`] over a
+/// [`TestInstallResolver`] whose endpoint forwards to either
+/// [`StubProductionApiNativeSender`] or
+/// [`StubProductionUiAutomationSender`]; this convenience flavour
+/// keeps the F.8 unit tests + their existing surface untouched.
 pub struct StubProductionOutboundTransport;
 
 impl StubProductionOutboundTransport {
@@ -1100,6 +1508,39 @@ impl OutboundDispatcher {
         }
     }
 
+    /// F.10 send-on-approve: deliver an approved draft through the
+    /// dispatcher's [`OutboundTransport`], bypassing the dispatch-time
+    /// policy gate (the draft already cleared the F.9 enqueue path +
+    /// the human approver flipped its decision).
+    ///
+    /// The caller constructs the [`PendingOutbound`] from the draft
+    /// row -- `EditAndApprove` decisions MUST pass the edited body in
+    /// `outbound.body`, the dispatcher takes the payload at face
+    /// value.  Records an `outbound` audit row on success and a
+    /// `policy_violation` row with `reason = transport_error` on
+    /// transport failure.
+    ///
+    /// Returns the [`OutboundReceipt`] on success so the caller can
+    /// update the draft row with `sent_at` + `platform_message_id`.
+    pub async fn send_for_draft(
+        &self,
+        outbound: PendingOutbound,
+    ) -> Result<OutboundReceipt, OutboundRejectReason> {
+        match self.transport.send(&outbound.target_install_id, &outbound).await {
+            Ok(receipt) => {
+                self.record_sent(&outbound, &receipt).await;
+                Ok(receipt)
+            }
+            Err(err) => {
+                let reason = OutboundRejectReason::TransportError {
+                    message: err.message.clone(),
+                };
+                self.record_reject(&outbound, &reason).await;
+                Err(reason)
+            }
+        }
+    }
+
     async fn record_sent(&self, outbound: &PendingOutbound, receipt: &OutboundReceipt) {
         if let Err(err) = self
             .audit_writer
@@ -1721,5 +2162,167 @@ mod tests {
             detect_impersonation("I am the CEO", &Vec::<String>::new()),
             None
         );
+    }
+
+    // =================================================================
+    // F.10 -- ProductionOutboundTransport routing tests
+    // =================================================================
+
+    fn sample_api_native_endpoint(sender: Arc<dyn ApiNativeSender>) -> InstallEndpoint {
+        InstallEndpoint::ApiNative {
+            channel_type: "telegram".into(),
+            sender,
+        }
+    }
+
+    fn sample_ui_automation_endpoint(sender: Arc<dyn UiAutomationSender>) -> InstallEndpoint {
+        InstallEndpoint::UiAutomation {
+            channel_type: "x-via-browser".into(),
+            sdk_handle: sender,
+        }
+    }
+
+    #[tokio::test]
+    async fn production_transport_routes_to_api_native_sender_for_api_class() {
+        let receipt = sample_receipt();
+        let sender = Arc::new(TestApiNativeSender::with_receipt(receipt.clone()));
+        let endpoint = sample_api_native_endpoint(sender.clone());
+        let resolver = Arc::new(TestInstallResolver::with_endpoint(endpoint));
+        let transport = ProductionOutboundTransport::new(resolver.clone(), "tenant-A");
+
+        let install: ChatOrgInstallId = "install-tg".into();
+        let outbound = sample_outbound(OutboundKind::Post, "install-tg", "via API native");
+        let r = transport.send(&install, &outbound).await.expect("send must succeed");
+        assert_eq!(r, receipt);
+
+        // Resolver was called with the right (install, tenant).
+        let resolver_calls = resolver.calls();
+        assert_eq!(resolver_calls.len(), 1);
+        assert_eq!(resolver_calls[0].0, "install-tg");
+        assert_eq!(resolver_calls[0].1, "tenant-A");
+
+        // ApiNative sender received the outbound verbatim.
+        let sends = sender.calls();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].outbound.body, "via API native");
+    }
+
+    #[tokio::test]
+    async fn production_transport_routes_to_ui_automation_sender_for_ui_class() {
+        let receipt = sample_receipt();
+        let sender = Arc::new(TestUiAutomationSender::with_receipt(receipt.clone()));
+        let endpoint = sample_ui_automation_endpoint(sender.clone());
+        let resolver = Arc::new(TestInstallResolver::with_endpoint(endpoint));
+        let transport = ProductionOutboundTransport::new(resolver, "tenant-X");
+
+        let install: ChatOrgInstallId = "install-x".into();
+        let outbound = sample_outbound(OutboundKind::Post, "install-x", "via UI automation");
+        let r = transport.send(&install, &outbound).await.expect("send must succeed");
+        assert_eq!(r, receipt);
+
+        let sends = sender.calls();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].outbound.body, "via UI automation");
+    }
+
+    #[tokio::test]
+    async fn production_transport_returns_resolver_error_for_unknown_install() {
+        let resolver = Arc::new(TestInstallResolver::with_error(
+            InstallResolverError::Unknown {
+                install_id: "install-ghost".into(),
+                tenant_id: "tenant-A".into(),
+            },
+        ));
+        let transport = ProductionOutboundTransport::new(resolver, "tenant-A");
+
+        let install: ChatOrgInstallId = "install-ghost".into();
+        let outbound = sample_outbound(OutboundKind::Post, "install-ghost", "x");
+        let err = transport.send(&install, &outbound).await.expect_err("must error");
+        assert!(
+            err.message.contains("unknown AMPA install"),
+            "transport error must carry resolver diagnostic, got {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("install-ghost") && err.message.contains("tenant-A"),
+            "transport error must include identifiers, got {:?}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn production_transport_stub_api_native_returns_deferred_error() {
+        let sender = Arc::new(StubProductionApiNativeSender::new());
+        let endpoint = sample_api_native_endpoint(sender);
+        let resolver = Arc::new(TestInstallResolver::with_endpoint(endpoint));
+        let transport = ProductionOutboundTransport::new(resolver, "tenant-A");
+
+        let install: ChatOrgInstallId = "install-tg".into();
+        let outbound = sample_outbound(OutboundKind::Post, "install-tg", "x");
+        let err = transport.send(&install, &outbound).await.expect_err("stub must defer");
+        assert_eq!(err.message, STUB_API_NATIVE_DEFERRED_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn production_transport_stub_ui_automation_returns_deferred_error() {
+        let sender = Arc::new(StubProductionUiAutomationSender::new());
+        let endpoint = sample_ui_automation_endpoint(sender);
+        let resolver = Arc::new(TestInstallResolver::with_endpoint(endpoint));
+        let transport = ProductionOutboundTransport::new(resolver, "tenant-A");
+
+        let install: ChatOrgInstallId = "install-x".into();
+        let outbound = sample_outbound(OutboundKind::Post, "install-x", "x");
+        let err = transport.send(&install, &outbound).await.expect_err("stub must defer");
+        assert_eq!(err.message, STUB_UI_AUTOMATION_DEFERRED_MESSAGE);
+    }
+
+    // =================================================================
+    // F.10 -- send_for_draft tests
+    // =================================================================
+
+    #[tokio::test]
+    async fn send_for_draft_succeeds_and_records_audit() {
+        let agent = autonomous_agent();
+        let writer = Arc::new(TestOutboundAuditWriter::new());
+        let receipt = sample_receipt();
+        let transport = Arc::new(TestOutboundTransport::with_receipt(receipt.clone()));
+        let dispatcher = OutboundDispatcher::new(agent, writer.clone(), transport.clone());
+
+        let outbound = sample_outbound(OutboundKind::Post, "install-A", "approved body");
+        let r = dispatcher.send_for_draft(outbound.clone()).await.expect("send-on-approve");
+        assert_eq!(r, receipt);
+
+        // Transport saw the outbound exactly once.
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].outbound.body, "approved body");
+
+        // Audit `outbound` row was recorded; no reject row.
+        let sent = writer.sent_entries();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].install_id, "install-A");
+        assert!(writer.rejected_entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_for_draft_surfaces_transport_error_and_records_reject() {
+        let agent = autonomous_agent();
+        let writer = Arc::new(TestOutboundAuditWriter::new());
+        let transport = Arc::new(TestOutboundTransport::with_error(TransportError {
+            message: "telegram 500".into(),
+        }));
+        let dispatcher = OutboundDispatcher::new(agent, writer.clone(), transport);
+
+        let outbound = sample_outbound(OutboundKind::Post, "install-A", "x");
+        let err = dispatcher.send_for_draft(outbound).await.expect_err("must error");
+        match err {
+            OutboundRejectReason::TransportError { message } => {
+                assert_eq!(message, "telegram 500");
+            }
+            other => panic!("expected TransportError, got {other:?}"),
+        }
+        let rejected = writer.rejected_entries();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].reason.reason_tag(), "transport_error");
     }
 }

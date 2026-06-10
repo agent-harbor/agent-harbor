@@ -411,6 +411,10 @@ impl MockServerDependencies {
             // Tests that need to drive the terminate path wire a
             // `SessionManager` via `AppState` mutation post-boot.
             delegated_agent_session_runtime: None,
+            // Phase F.10: outbound transport + audit writer are `None`
+            // in mock dependencies; tests inject as needed.
+            delegated_agent_outbound_transport: None,
+            delegated_agent_outbound_audit_writer: None,
         };
 
         Ok(Self {
@@ -1750,6 +1754,9 @@ impl RealAgentDependencies {
             ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
             // Phase F.4: session runtime is `None` in ACP-flavor mock deps.
             delegated_agent_session_runtime: None,
+            // Phase F.10: outbound transport + audit writer `None`.
+            delegated_agent_outbound_transport: None,
+            delegated_agent_outbound_audit_writer: None,
         };
 
         Ok(Self {

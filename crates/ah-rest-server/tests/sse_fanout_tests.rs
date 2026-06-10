@@ -205,6 +205,8 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         ),
         ampa_manifest_store: ah_ampa_placement::ManifestStore::new(),
         delegated_agent_session_runtime: None,
+        delegated_agent_outbound_transport: None,
+        delegated_agent_outbound_audit_writer: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

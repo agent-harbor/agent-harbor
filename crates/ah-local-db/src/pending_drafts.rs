@@ -161,6 +161,18 @@ pub struct PendingDraft {
     /// `tenant_id` column.  Used by the REST layer to guard cross-
     /// tenant queries.
     pub tenant_id: String,
+    /// F.10: timestamp the adapter committed the send; `None` until
+    /// `mark_draft_sent` runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<DateTime<Utc>>,
+    /// F.10: adapter-assigned platform-side message id (status id,
+    /// toot id, slack ts, ...); `None` until `mark_draft_sent` runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_message_id: Option<String>,
+    /// F.10: adapter-specific receipt fields preserved for audit + UI;
+    /// `None` until `mark_draft_sent` runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_extras: Option<serde_json::Value>,
 }
 
 /// Insert parameters for a new pending draft.  Server-managed fields
@@ -302,6 +314,7 @@ impl<'a> DelegatedAgentsStore<'a> {
                    d.rendering_hints, d.attachments,
                    d.created_at, d.expires_at, d.correlated_notification_id,
                    d.decision, d.decision_by, d.decision_at, d.edited_body, d.reject_reason,
+                   d.sent_at, d.platform_message_id, d.adapter_extras,
                    a.tenant_id AS tenant_id
             FROM delegated_agent_pending_drafts d
             JOIN delegated_agents a ON a.id = d.delegated_agent_id
@@ -404,6 +417,71 @@ impl<'a> DelegatedAgentsStore<'a> {
             .ok_or_else(|| Error::generic("pending draft disappeared mid-decision"))
     }
 
+    /// Record the adapter receipt on a draft (F.10 send-on-approve).
+    ///
+    /// The caller invokes this after `record_decision` flipped the draft
+    /// to `Decided` and the outbound dispatcher's `send_for_draft`
+    /// returned `Ok` from the AMPA install transport.  Persists the
+    /// `sent_at`, `platform_message_id`, and `adapter_extras` columns so
+    /// log readers can correlate the draft to the platform-side message.
+    ///
+    /// Errors when the draft does not exist or belongs to a different
+    /// tenant.  Idempotent only insofar as a second call overwrites the
+    /// previous receipt -- the dispatcher is responsible for never
+    /// invoking `send_for_draft` twice; concurrent races are caught at
+    /// the dispatcher layer, not at this column.
+    pub async fn mark_draft_sent(
+        &self,
+        draft_id: &str,
+        tenant_id: &str,
+        sent_at: DateTime<Utc>,
+        platform_message_id: &str,
+        adapter_extras: &serde_json::Value,
+    ) -> Result<PendingDraft> {
+        if tenant_id.is_empty() {
+            return Err(Error::generic(
+                "tenant_id must be non-empty; refusing cross-tenant query",
+            ));
+        }
+        // Tenant + existence guard before the UPDATE.  Cross-tenant
+        // attempts surface as `not found` so the existence of the row
+        // is not disclosed.
+        let _ = match self.get_draft(draft_id, tenant_id).await? {
+            Some(d) => d,
+            None => {
+                return Err(Error::generic(format!(
+                    "pending draft {draft_id} not found in tenant"
+                )));
+            }
+        };
+        let adapter_extras_bytes = serde_json::to_vec(adapter_extras)?;
+        let result = sqlx::query(
+            r#"
+            UPDATE delegated_agent_pending_drafts
+            SET sent_at = ?,
+                platform_message_id = ?,
+                adapter_extras = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(sent_at.to_rfc3339())
+        .bind(platform_message_id)
+        .bind(&adapter_extras_bytes)
+        .bind(draft_id)
+        .execute(self.pool())
+        .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(Error::generic(format!(
+                "pending draft {draft_id} disappeared during mark-sent"
+            )));
+        }
+
+        self.get_draft(draft_id, tenant_id)
+            .await?
+            .ok_or_else(|| Error::generic("pending draft disappeared mid-mark-sent"))
+    }
+
     /// Transition every pending draft whose `expires_at < now` to the
     /// `Expired` sentinel.  Returns the number of rows transitioned.
     pub async fn expire_drafts_past_deadline(&self, now: DateTime<Utc>) -> Result<u32> {
@@ -434,6 +512,7 @@ const SELECT_DRAFT_SQL: &str = r#"
            d.rendering_hints, d.attachments,
            d.created_at, d.expires_at, d.correlated_notification_id,
            d.decision, d.decision_by, d.decision_at, d.edited_body, d.reject_reason,
+           d.sent_at, d.platform_message_id, d.adapter_extras,
            a.tenant_id AS tenant_id
     FROM delegated_agent_pending_drafts d
     JOIN delegated_agents a ON a.id = d.delegated_agent_id
@@ -460,6 +539,9 @@ fn map_draft_row(row: &sqlx::any::AnyRow) -> Result<PendingDraft> {
     let decision_at_str: Option<String> = row.try_get("decision_at")?;
     let edited_body: Option<String> = row.try_get("edited_body")?;
     let reject_reason: Option<String> = row.try_get("reject_reason")?;
+    let sent_at_str: Option<String> = row.try_get("sent_at").ok().flatten();
+    let platform_message_id: Option<String> = row.try_get("platform_message_id").ok().flatten();
+    let adapter_extras_bytes: Option<Vec<u8>> = row.try_get("adapter_extras").ok().flatten();
     let tenant_id: String = row.try_get("tenant_id")?;
 
     let kind = outbound_kind_from_db_str(&kind_str).ok_or_else(|| {
@@ -493,6 +575,17 @@ fn map_draft_row(row: &sqlx::any::AnyRow) -> Result<PendingDraft> {
         Some(s) => Some(parse_rfc3339(&s)?),
         None => None,
     };
+    let sent_at = match sent_at_str {
+        Some(s) => Some(parse_rfc3339(&s)?),
+        None => None,
+    };
+    let adapter_extras = match adapter_extras_bytes {
+        Some(b) if !b.is_empty() => Some(
+            serde_json::from_slice::<serde_json::Value>(&b)
+                .map_err(|e| Error::generic(format!("invalid JSON in adapter_extras: {e}")))?,
+        ),
+        _ => None,
+    };
 
     Ok(PendingDraft {
         id,
@@ -518,6 +611,9 @@ fn map_draft_row(row: &sqlx::any::AnyRow) -> Result<PendingDraft> {
         reject_reason,
         status,
         tenant_id,
+        sent_at,
+        platform_message_id,
+        adapter_extras,
     })
 }
 
@@ -995,5 +1091,93 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not pending"));
+    }
+
+    // -----------------------------------------------------------------
+    // F.10 — mark_draft_sent
+    // -----------------------------------------------------------------
+
+    #[tokio::test]
+    async fn mark_draft_sent_persists_receipt_fields() {
+        let (db, _dir) = fresh_db().await;
+        let store = DelegatedAgentsStore::new(db.pool());
+        let agent = store.create_agent(&sample_new_agent(TENANT_A)).await.unwrap();
+        let session_id = make_session(&store, &agent.id).await;
+
+        let draft = store
+            .create_draft(&sample_new_draft(
+                &agent.id,
+                &session_id,
+                OutboundKind::Post,
+                "x",
+                Utc::now() + chrono::Duration::seconds(3600),
+            ))
+            .await
+            .unwrap();
+
+        // Approve + send.
+        store
+            .record_decision(
+                &draft.id,
+                TENANT_A,
+                DraftDecision::Approve,
+                "user-1",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let extras = serde_json::json!({"network": "telegram", "chat_id": "12345"});
+        let updated = store
+            .mark_draft_sent(&draft.id, TENANT_A, now, "platform-msg-1", &extras)
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.platform_message_id.as_deref(),
+            Some("platform-msg-1")
+        );
+        assert_eq!(updated.adapter_extras.as_ref(), Some(&extras));
+        assert!(updated.sent_at.is_some());
+
+        // Round-trips back through get_draft.
+        let fetched = store.get_draft(&draft.id, TENANT_A).await.unwrap().unwrap();
+        assert_eq!(
+            fetched.platform_message_id.as_deref(),
+            Some("platform-msg-1")
+        );
+        assert_eq!(fetched.adapter_extras.as_ref(), Some(&extras));
+        assert!(fetched.sent_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn mark_draft_sent_rejects_cross_tenant() {
+        let (db, _dir) = fresh_db().await;
+        let store = DelegatedAgentsStore::new(db.pool());
+        let agent = store.create_agent(&sample_new_agent(TENANT_A)).await.unwrap();
+        let session_id = make_session(&store, &agent.id).await;
+
+        let draft = store
+            .create_draft(&sample_new_draft(
+                &agent.id,
+                &session_id,
+                OutboundKind::Post,
+                "x",
+                Utc::now() + chrono::Duration::seconds(3600),
+            ))
+            .await
+            .unwrap();
+
+        let err = store
+            .mark_draft_sent(
+                &draft.id,
+                "tenant-b",
+                Utc::now(),
+                "msg-1",
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"));
     }
 }

@@ -2130,6 +2130,40 @@ pub struct AppState {
     /// state machine.
     pub delegated_agent_session_runtime:
         Option<std::sync::Arc<ah_delegated_agent_session::SessionManager>>,
+
+    /// Delegated Agent Layer (Phase F.10) — outbound transport used by
+    /// the `/drafts/{did}/approve` + `/edit-then-send` REST handlers
+    /// for send-on-approve completion. `None` falls back to "decide
+    /// only" semantics: the REST handler flips the draft row's
+    /// decision but does not invoke the AMPA install transport.
+    /// Tests inject a [`TestOutboundTransport`] to exercise the
+    /// transport-success / transport-failure / receipt-recording
+    /// paths end-to-end through HTTP.
+    ///
+    /// Production deployments wire a [`ProductionOutboundTransport`]
+    /// over a real [`InstallResolver`]; until the per-channel-type
+    /// sender wiring lands (Phase G/H/J), the resolver hands back
+    /// stub senders that surface a deferred-follow-on TransportError
+    /// so the REST handler returns 202 Accepted with a note.
+    ///
+    /// [`TestOutboundTransport`]:
+    /// ah_delegated_agent_session::TestOutboundTransport
+    /// [`ProductionOutboundTransport`]:
+    /// ah_delegated_agent_session::ProductionOutboundTransport
+    /// [`InstallResolver`]:
+    /// ah_delegated_agent_session::InstallResolver
+    pub delegated_agent_outbound_transport:
+        Option<std::sync::Arc<dyn ah_delegated_agent_session::OutboundTransport>>,
+
+    /// Delegated Agent Layer (Phase F.10) — outbound audit writer
+    /// paired with `delegated_agent_outbound_transport`. The
+    /// approve / edit-then-send handlers use this to record the
+    /// `outbound` audit row on success and the `policy_violation`
+    /// row on transport failure. `None` falls back to a store-backed
+    /// writer constructed lazily at handler time when the transport
+    /// is wired.
+    pub delegated_agent_outbound_audit_writer:
+        Option<std::sync::Arc<dyn ah_delegated_agent_session::OutboundAuditWriter>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

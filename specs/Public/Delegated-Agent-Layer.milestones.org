@@ -772,7 +772,8 @@
 
 ** F.10: ampa_adapter_installs wiring (real outbound via AMPA install)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-10
    :depends_on: F.6, F.8
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Sandbox and execution"]]
    :END:
@@ -781,18 +782,112 @@
    dispatch path: =OutboundMessage= flows through the bound install's
    adapter (E.4 SDK) into the live transport.
 
+   F.10 ships two halves: (a) the
+   =ProductionOutboundTransport= surface in
+   =ah-delegated-agent-session::outbound= (=InstallResolver= +
+   =InstallEndpoint::{ApiNative, UiAutomation}= +
+   =ApiNativeSender= / =UiAutomationSender= traits, with
+   matching test impls and =StubProductionApiNativeSender= /
+   =StubProductionUiAutomationSender= production stubs that return
+   the documented "deferred follow-on" =TransportError= until the
+   per-channel-type wiring lands), and (b) the send-on-approve
+   completion: =OutboundDispatcher::send_for_draft= is invoked from
+   the F.9 REST =approve= / =edit-then-send= handlers when
+   =AppState.delegated_agent_outbound_transport= is wired,
+   marking the =delegated_agent_pending_drafts= row with
+   =sent_at= + =platform_message_id= + =adapter_extras= via the
+   new migration =20260610000005_delegated_agent_drafts_sent=
+   and recording the =outbound= audit row through the existing
+   F.8 writer.
+
+   Honest gap: the in-tree =ConversationalChannel= trait does not
+   currently expose a network-agnostic =send= entry point; each
+   adapter ships its own per-channel client surface
+   (=TelegramApiClient::send_message=, etc.).  Wiring those
+   surfaces into the =ApiNativeSender= trait is a per-platform
+   follow-on that ships with the per-channel supervisor work
+   (Phase G/H/J).  Until then the
+   =StubProductionApiNativeSender= surfaces the documented
+   deferred-follow-on error and the REST handler returns
+   =202 Accepted= with a =send_status: deferred= note while the
+   draft row stays =decided=.  The Phase E.4 SDK's
+   =BrowserPrimitive= / =DesktopPrimitive= return
+   =PrimitiveError::NotAvailable= until the Electron host
+   materializes, so the UI-automation branch is gated by the
+   same stub.  The real-adapter end-to-end verification entries
+   (=ampa_install_placement_selects_right_executor=,
+   =no_matching_executor_surfaces_to_operator=,
+   =outbound_via_ampa_install_real_send=) stay =pending= until
+   those wirings land per the milestone discipline.
+
 *** Verification
     - test_name: ampa_install_placement_selects_right_executor
       description: A delegated agent requiring an AMPA install with required_executor_features = [browser.automation@>=1.0] places sessions on an executor advertising that feature.  (Spec verification point 37 partial.)
-      status: planned
+      status: pending
 
     - test_name: no_matching_executor_surfaces_to_operator
       description: A tenant without a matching executor surfaces NoMatchingExecutor to the operator (logged as DelegatedAgentStuck notification).  (Spec verification point 37 partial.)
-      status: planned
+      status: pending
 
     - test_name: outbound_via_ampa_install_real_send
-      description: Autonomous outbound under a real AMPA install (E.4 mock primitive) reaches the adapter's outbound/send hook; audit records the wire payload.
-      status: planned
+      description: Autonomous outbound under a real AMPA install (E.4 mock primitive) reaches the adapter's outbound/send hook; audit records the wire payload.  Pending: requires per-channel-type ApiNativeSender wiring (Phase G/H/J) and the Electron host materialization for the UI-automation branch.
+      status: pending
+
+    - test_name: production_transport_routes_to_api_native_sender_for_api_class
+      description: =ProductionOutboundTransport::send= resolves the install endpoint, classifies it as =InstallEndpoint::ApiNative=, and forwards the outbound to the =ApiNativeSender=; the receipt round-trips back to the dispatcher.  =production_transport_routes_to_api_native_sender_for_api_class= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: production_transport_routes_to_ui_automation_sender_for_ui_class
+      description: =ProductionOutboundTransport::send= routes a =UiAutomation= endpoint to the SDK-backed =UiAutomationSender=; receipt round-trips.  =production_transport_routes_to_ui_automation_sender_for_ui_class= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: production_transport_returns_resolver_error_for_unknown_install
+      description: An =InstallResolver::resolve= error surfaces verbatim as a =TransportError= with the resolver diagnostic, not silently dropped.  =production_transport_returns_resolver_error_for_unknown_install= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: production_transport_stub_api_native_returns_deferred_error
+      description: =StubProductionApiNativeSender= returns the documented "deferred follow-on" =TransportError=; the diagnostic surfaces verbatim through the transport.  =production_transport_stub_api_native_returns_deferred_error= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: production_transport_stub_ui_automation_returns_deferred_error
+      description: =StubProductionUiAutomationSender= returns the documented "deferred follow-on" =TransportError= for the UI-automation branch.  =production_transport_stub_ui_automation_returns_deferred_error= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: send_for_draft_succeeds_and_records_audit
+      description: =OutboundDispatcher::send_for_draft= invokes the transport, returns the receipt, and records an =outbound= audit row.  =send_for_draft_succeeds_and_records_audit= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: send_for_draft_surfaces_transport_error_and_records_reject
+      description: When the transport fails, =send_for_draft= surfaces the error as =OutboundRejectReason::TransportError= and records a =policy_violation= audit row with =transport_error= reason tag.  =send_for_draft_surfaces_transport_error_and_records_reject= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: draft_approve_with_transport_sends_and_records_receipt
+      description: REST approve handler invokes =send_for_draft=; transport is called once with the draft body; audit row written; draft row updated with =sent_at= + =platform_message_id=.  =draft_approve_with_transport_sends_and_records_receipt= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=).  (Spec verification point 24, send-via-transport half.)
+      status: passing
+
+    - test_name: draft_approve_with_edited_body_sends_edited_text
+      description: REST edit-then-send handler invokes =send_for_draft= with the edited body; the transport receives the rewrite, not the agent's original.  =draft_approve_with_edited_body_sends_edited_text= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=).  (Spec verification point 26, send-via-transport half.)
+      status: passing
+
+    - test_name: draft_reject_via_rest_does_not_send
+      description: REST reject handler flips the draft row but never invokes the transport; no =outbound= audit row written.  =draft_reject_via_rest_does_not_send= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=).
+      status: passing
+
+    - test_name: draft_approve_with_stub_transport_marks_decided_but_send_deferred
+      description: When the wired transport is the stub-production sender, the REST approve handler returns =202 Accepted= with =send_status: deferred=; the draft row stays =decided= and the audit log records the transport-deferred =policy_violation= row.  =draft_approve_with_stub_transport_marks_decided_but_send_deferred= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=).
+      status: passing
+
+    - test_name: draft_e2e_approve_sends_via_transport
+      description: Full HTTP round-trip: seed agent + session + draft; POST approve; verify (1) transport called once, (2) audit row written, (3) GET on the draft returns the post-mark-sent receipt fields.  =draft_e2e_approve_sends_via_transport= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=).
+      status: passing
+
+    - test_name: mark_draft_sent_persists_receipt_fields
+      description: =DelegatedAgentsStore::mark_draft_sent= persists =sent_at= + =platform_message_id= + =adapter_extras= on a decided draft row and round-trips them through =get_draft=.  =mark_draft_sent_persists_receipt_fields= (=crates/ah-local-db/src/pending_drafts.rs=).
+      status: passing
+
+    - test_name: mark_draft_sent_rejects_cross_tenant
+      description: =mark_draft_sent= surfaces =not found= for cross-tenant draft ids (tenant isolation preserved through the receipt-recording column).  =mark_draft_sent_rejects_cross_tenant= (=crates/ah-local-db/src/pending_drafts.rs=).
+      status: passing
 
 ** F.11: Output filters
    :PROPERTIES:

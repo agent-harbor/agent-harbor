@@ -345,15 +345,9 @@ impl Drop for IsolatedAgentHarborEnv {
         else {
             return;
         };
-        let _ = std::process::Command::new("kill")
-            .arg("-TERM")
-            .arg(&pid_str)
-            .status();
+        let _ = std::process::Command::new("kill").arg("-TERM").arg(&pid_str).status();
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let _ = std::process::Command::new("kill")
-            .arg("-KILL")
-            .arg(&pid_str)
-            .status();
+        let _ = std::process::Command::new("kill").arg("-KILL").arg(&pid_str).status();
     }
 }
 

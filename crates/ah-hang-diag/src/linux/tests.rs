@@ -115,6 +115,7 @@ fn test_linux_classify_stdin_cat() {
         BlockedCategory::WaitingForEvent,
     ];
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    #[allow(unused_assignments)] // diagnostic captured for panic-message context
     let mut last_observed = None;
     loop {
         match classifier.classify_quick(process.pid()) {

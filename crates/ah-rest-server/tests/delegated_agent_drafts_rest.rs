@@ -62,6 +62,16 @@ impl Drop for BootHarness {
 }
 
 async fn boot_server() -> BootHarness {
+    boot_server_with_transport(None, None).await
+}
+
+/// F.10: boot a server with the supplied outbound transport + audit
+/// writer wired into AppState. Tests pass `Some(TestOutboundTransport)`
+/// to exercise send-on-approve.
+async fn boot_server_with_transport(
+    transport: Option<std::sync::Arc<dyn ah_delegated_agent_session::OutboundTransport>>,
+    audit_writer: Option<std::sync::Arc<dyn ah_delegated_agent_session::OutboundAuditWriter>>,
+) -> BootHarness {
     let _ = tracing_subscriber::fmt::try_init();
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -90,6 +100,8 @@ async fn boot_server() -> BootHarness {
 
     let mut state = state;
     state.delegated_agent_session_runtime = Some(Arc::new(manager));
+    state.delegated_agent_outbound_transport = transport;
+    state.delegated_agent_outbound_audit_writer = audit_writer;
 
     let server = Server::with_state(config.clone(), state).await.expect("server");
     let bound = server.bind().await.expect("bind");
@@ -586,4 +598,301 @@ async fn draft_decision_via_rest_tenant_isolated() {
     assert_eq!(row.tenant_id, tenant_a);
     // And tenant_b can't see it.
     assert!(store.get_draft(&draft, tenant_b).await.unwrap().is_none());
+}
+
+// =====================================================================
+// F.10 — send-on-approve via the AppState-wired OutboundTransport
+// =====================================================================
+
+fn sample_receipt(platform_id: &str) -> ah_delegated_agent_session::OutboundReceipt {
+    ah_delegated_agent_session::OutboundReceipt {
+        platform_message_id: platform_id.into(),
+        sent_at: Utc::now(),
+        adapter_extras: json!({"network": "telegram"}),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_approve_with_transport_sends_and_records_receipt() {
+    let receipt = sample_receipt("msg-approve-1");
+    let transport = std::sync::Arc::new(
+        ah_delegated_agent_session::TestOutboundTransport::with_receipt(receipt.clone()),
+    );
+    let audit_writer =
+        std::sync::Arc::new(ah_delegated_agent_session::TestOutboundAuditWriter::new());
+    let h = boot_server_with_transport(Some(transport.clone()), Some(audit_writer.clone())).await;
+    let agent_id = seed_agent(&h.pool, DEFAULT_TENANT_ID).await;
+    let session_id = seed_session(&h.pool, &agent_id, "th-approve").await;
+    let draft_id = seed_draft(
+        &h.pool,
+        &agent_id,
+        &session_id,
+        "hello world",
+        Utc::now() + Duration::seconds(3600),
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+    let url = format!(
+        "http://{}/api/v1/delegated-agents/{}/drafts/{}/approve",
+        h.addr, agent_id, draft_id
+    );
+    let resp = http.post(&url).json(&json!({})).send().await.expect("approve");
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::OK,
+        "approve must succeed: {:?}",
+        resp
+    );
+    let body: Value = resp.json().await.expect("json");
+
+    // Draft row reflects the receipt.
+    assert_eq!(
+        body.get("decision").and_then(|v| v.as_str()),
+        Some("approve")
+    );
+    assert_eq!(
+        body.get("platform_message_id").and_then(|v| v.as_str()),
+        Some("msg-approve-1"),
+        "send-on-approve must populate platform_message_id on the draft row: {body:?}"
+    );
+    assert!(
+        body.get("sent_at").and_then(|v| v.as_str()).is_some(),
+        "sent_at must be populated: {body:?}"
+    );
+
+    // Transport was invoked once with the original body.
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].outbound.body, "hello world");
+    assert_eq!(calls[0].install_id, "install-1");
+
+    // Audit log records `outbound` row.
+    let sent = audit_writer.sent_entries();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].install_id, "install-1");
+    assert_eq!(sent[0].receipt.platform_message_id, "msg-approve-1");
+    assert!(audit_writer.rejected_entries().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_approve_with_edited_body_sends_edited_text() {
+    let receipt = sample_receipt("msg-edited-1");
+    let transport = std::sync::Arc::new(
+        ah_delegated_agent_session::TestOutboundTransport::with_receipt(receipt.clone()),
+    );
+    let audit_writer =
+        std::sync::Arc::new(ah_delegated_agent_session::TestOutboundAuditWriter::new());
+    let h = boot_server_with_transport(Some(transport.clone()), Some(audit_writer.clone())).await;
+    let agent_id = seed_agent(&h.pool, DEFAULT_TENANT_ID).await;
+    let session_id = seed_session(&h.pool, &agent_id, "th-edited").await;
+    let draft_id = seed_draft(
+        &h.pool,
+        &agent_id,
+        &session_id,
+        "agent original",
+        Utc::now() + Duration::seconds(3600),
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+    let url = format!(
+        "http://{}/api/v1/delegated-agents/{}/drafts/{}/edit-then-send",
+        h.addr, agent_id, draft_id
+    );
+    let resp = http
+        .post(&url)
+        .json(&json!({"edited_body": "approver rewrite"}))
+        .send()
+        .await
+        .expect("edit-then-send");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(
+        body.get("decision").and_then(|v| v.as_str()),
+        Some("edit_and_approve")
+    );
+    assert_eq!(
+        body.get("edited_body").and_then(|v| v.as_str()),
+        Some("approver rewrite")
+    );
+
+    // Transport saw the EDITED body, not the original.
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].outbound.body, "approver rewrite",
+        "edit-then-send must send the edited body, not the original: {calls:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_reject_via_rest_does_not_send() {
+    let receipt = sample_receipt("never-used");
+    let transport = std::sync::Arc::new(
+        ah_delegated_agent_session::TestOutboundTransport::with_receipt(receipt),
+    );
+    let audit_writer =
+        std::sync::Arc::new(ah_delegated_agent_session::TestOutboundAuditWriter::new());
+    let h = boot_server_with_transport(Some(transport.clone()), Some(audit_writer.clone())).await;
+    let agent_id = seed_agent(&h.pool, DEFAULT_TENANT_ID).await;
+    let session_id = seed_session(&h.pool, &agent_id, "th-reject").await;
+    let draft_id = seed_draft(
+        &h.pool,
+        &agent_id,
+        &session_id,
+        "to reject",
+        Utc::now() + Duration::seconds(3600),
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+    let url = format!(
+        "http://{}/api/v1/delegated-agents/{}/drafts/{}/reject",
+        h.addr, agent_id, draft_id
+    );
+    let resp = http
+        .post(&url)
+        .json(&json!({"reason": "off-topic"}))
+        .send()
+        .await
+        .expect("reject");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // Transport was NOT invoked on reject.
+    assert!(
+        transport.calls().is_empty(),
+        "reject must not invoke the transport: {:?}",
+        transport.calls()
+    );
+    assert!(audit_writer.sent_entries().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_approve_with_stub_transport_marks_decided_but_send_deferred() {
+    // Build a ProductionOutboundTransport over an InstallEndpoint
+    // whose api-native sender is the stub-production sender that
+    // returns the documented "deferred follow-on" TransportError.
+    // The REST handler must return 202 Accepted with a structured
+    // note while the draft row stays decided.
+    let sender =
+        std::sync::Arc::new(ah_delegated_agent_session::StubProductionApiNativeSender::new());
+    let endpoint = ah_delegated_agent_session::InstallEndpoint::ApiNative {
+        channel_type: "telegram".into(),
+        sender,
+    };
+    let resolver = std::sync::Arc::new(
+        ah_delegated_agent_session::TestInstallResolver::with_endpoint(endpoint),
+    );
+    let transport = std::sync::Arc::new(
+        ah_delegated_agent_session::ProductionOutboundTransport::new(resolver, DEFAULT_TENANT_ID),
+    );
+    let audit_writer =
+        std::sync::Arc::new(ah_delegated_agent_session::TestOutboundAuditWriter::new());
+    let h = boot_server_with_transport(Some(transport), Some(audit_writer.clone())).await;
+    let agent_id = seed_agent(&h.pool, DEFAULT_TENANT_ID).await;
+    let session_id = seed_session(&h.pool, &agent_id, "th-deferred").await;
+    let draft_id = seed_draft(
+        &h.pool,
+        &agent_id,
+        &session_id,
+        "send via deferred stub",
+        Utc::now() + Duration::seconds(3600),
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+    let url = format!(
+        "http://{}/api/v1/delegated-agents/{}/drafts/{}/approve",
+        h.addr, agent_id, draft_id
+    );
+    let resp = http.post(&url).json(&json!({})).send().await.expect("approve");
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::ACCEPTED,
+        "deferred-stub send must return 202 Accepted"
+    );
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(
+        body.get("send_status").and_then(|v| v.as_str()),
+        Some("deferred"),
+        "body must carry send_status=deferred: {body:?}"
+    );
+    let detail = body.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        detail.contains("per-channel-type"),
+        "detail must explain the stub: {detail:?}"
+    );
+
+    // Draft row stays decided: the embedded draft within the body
+    // must report decision=approve.
+    let inner = body.get("draft").expect("draft field");
+    assert_eq!(
+        inner.get("decision").and_then(|v| v.as_str()),
+        Some("approve")
+    );
+    // platform_message_id stays unset because the stub did not send.
+    assert!(
+        inner.get("platform_message_id").map(|v| v.is_null()).unwrap_or(true)
+            || inner.get("platform_message_id").is_none(),
+        "platform_message_id must NOT be set when stub defers: {inner:?}"
+    );
+
+    // Audit log records the failure via the transport-error path.
+    let rejected = audit_writer.rejected_entries();
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].reason.reason_tag(), "transport_error");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_e2e_approve_sends_via_transport() {
+    // Wider E2E flow: spin up the server, seed agent+session+draft,
+    // approve via HTTP, verify the wire-level effects: transport
+    // called once, audit row written, draft updated with receipt.
+    let receipt = sample_receipt("e2e-msg-1");
+    let transport = std::sync::Arc::new(
+        ah_delegated_agent_session::TestOutboundTransport::with_receipt(receipt.clone()),
+    );
+    let audit_writer =
+        std::sync::Arc::new(ah_delegated_agent_session::TestOutboundAuditWriter::new());
+    let h = boot_server_with_transport(Some(transport.clone()), Some(audit_writer.clone())).await;
+    let agent_id = seed_agent(&h.pool, DEFAULT_TENANT_ID).await;
+    let session_id = seed_session(&h.pool, &agent_id, "th-e2e").await;
+    let draft_id = seed_draft(
+        &h.pool,
+        &agent_id,
+        &session_id,
+        "e2e body",
+        Utc::now() + Duration::seconds(3600),
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+    let url = format!(
+        "http://{}/api/v1/delegated-agents/{}/drafts/{}/approve",
+        h.addr, agent_id, draft_id
+    );
+    let resp = http.post(&url).json(&json!({})).send().await.expect("approve");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // (1) transport called exactly once.
+    assert_eq!(transport.calls().len(), 1);
+
+    // (2) audit row written.
+    assert_eq!(audit_writer.sent_entries().len(), 1);
+
+    // (3) draft row updated -- fetch via GET to re-verify the
+    // post-mark-sent state.
+    let get_url = format!(
+        "http://{}/api/v1/delegated-agents/{}/drafts/{}",
+        h.addr, agent_id, draft_id
+    );
+    let resp = http.get(&get_url).send().await.expect("get");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(
+        body.get("platform_message_id").and_then(|v| v.as_str()),
+        Some("e2e-msg-1")
+    );
+    assert!(body.get("sent_at").and_then(|v| v.as_str()).is_some());
 }

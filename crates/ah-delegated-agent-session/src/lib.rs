@@ -69,12 +69,17 @@ pub use manager::{
     InboundOutcome, SessionBootstrap, SessionHandle, SessionLookupKey, SessionManager,
 };
 pub use outbound::{
-    Attachment, DraftEnqueuer, DraftEnqueuerError, OutboundAuditWriter, OutboundDecision,
+    ApiNativeSender, Attachment, DraftEnqueuer, DraftEnqueuerError, InstallEndpoint,
+    InstallResolver, InstallResolverError, OutboundAuditWriter, OutboundDecision,
     OutboundDispatcher, OutboundReceipt, OutboundRejectReason, OutboundTransport, PendingOutbound,
-    StoreBackedOutboundAuditWriter, StubProductionOutboundTransport, TestDraftEnqueuer,
-    TestDraftEnqueuerCall, TestOutboundAuditWriter, TestOutboundDraftedEntry,
-    TestOutboundRejectedEntry, TestOutboundSentEntry, TestOutboundTransport, TestSendCall,
-    TransportError, detect_impersonation,
+    ProductionOutboundTransport, STUB_API_NATIVE_DEFERRED_MESSAGE,
+    STUB_UI_AUTOMATION_DEFERRED_MESSAGE, StoreBackedOutboundAuditWriter,
+    StubProductionApiNativeSender, StubProductionOutboundTransport,
+    StubProductionUiAutomationSender, TestApiNativeSendCall, TestApiNativeSender,
+    TestDraftEnqueuer, TestDraftEnqueuerCall, TestInstallResolver, TestOutboundAuditWriter,
+    TestOutboundDraftedEntry, TestOutboundRejectedEntry, TestOutboundSentEntry,
+    TestOutboundTransport, TestSendCall, TestUiAutomationSendCall, TestUiAutomationSender,
+    TransportError, UiAutomationSender, detect_impersonation,
 };
 pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper};
 pub use sandbox::{

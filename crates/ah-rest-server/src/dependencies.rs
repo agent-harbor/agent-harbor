@@ -628,6 +628,17 @@ impl DefaultServerDependencies {
             // Tests populate this field via `AppState` mutation after
             // calling `into_state` and BEFORE `Server::with_state`.
             delegated_agent_session_runtime: None,
+            // Phase F.10: `None` at boot. The production wiring
+            // (ProductionOutboundTransport over a DB-backed
+            // InstallResolver) ships in a follow-up milestone once
+            // the per-channel-type senders are wired (G/H/J). Tests
+            // inject a TestOutboundTransport via post-build AppState
+            // mutation.
+            delegated_agent_outbound_transport: None,
+            // Phase F.10: paired writer. When `None`, the REST
+            // handler skips the send-on-approve path and only
+            // flips the draft row's decision (legacy F.9 behavior).
+            delegated_agent_outbound_audit_writer: None,
         };
 
         // Best-effort: pick up adapter manifests from
