@@ -45,8 +45,11 @@ use crate::client::{EnsureDaemonOptions, ensure_daemon_running, ensure_daemon_ru
 use crate::paths::{control_socket_path_from_env_or_default, pid_file_path_from_env_or_default};
 use crate::pidfile::read_pid_file;
 
-/// Default deadline for the discovery + spawn round-trip.
-const DEFAULT_OVERALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default deadline for the discovery + spawn round-trip. Generous on purpose:
+/// a cold daemon start under heavy load can take tens of seconds (migrations +
+/// CPU/IO starvation) while still making progress — see
+/// [`crate::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT`].
+const DEFAULT_OVERALL_TIMEOUT: Duration = crate::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
 
 /// Inputs to [`current_port_with_options`] and
 /// [`current_port_with_options_for_tests`].

@@ -84,7 +84,10 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
         control_sock_path: control_sock_path.clone(),
         spawn_args,
         spawn_env,
-        overall_timeout: std::time::Duration::from_secs(20),
+        // Generous: a cold daemon start under load runs migrations + binds its
+        // sockets and can take tens of seconds while still making progress;
+        // giving up early would fail to reach a healthy daemon in the field.
+        overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     };
 
     let stream = ah_daemon::ensure_daemon_running(opts)

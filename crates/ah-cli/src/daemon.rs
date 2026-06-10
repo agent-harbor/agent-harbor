@@ -1070,8 +1070,17 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 if should_fail_upgrade_before_drain() {
                     bail!("daemon hot-upgrade fault injection: failing before old daemon drain");
                 }
-                request_upgrade_drain(existing.pid, &pid_file_path, Duration::from_secs(10))
-                    .await?;
+                // Generous drain budget: the outgoing daemon must finish
+                // in-flight requests + flush recordings before exiting, which
+                // under heavy load takes well over 10s while still making
+                // progress. A tight budget aborts a hot upgrade that would
+                // otherwise succeed.
+                request_upgrade_drain(
+                    existing.pid,
+                    &pid_file_path,
+                    ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                )
+                .await?;
                 if let Ok(raw) = std::env::var("AH_DAEMON_UPGRADE_REBIND_DELAY_MS") {
                     let delay_ms = raw
                         .parse::<u64>()

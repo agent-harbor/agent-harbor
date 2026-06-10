@@ -43,6 +43,20 @@ pub const NO_AUTOSPAWN_ENV_VAR: &str = "AH_DAEMON_CLIENT_NO_AUTOSPAWN";
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Default budget a client waits for the daemon to become reachable (PID file
+/// written + control socket accepting).
+///
+/// This must be **generous**: a cold daemon start runs the full sqlx migration
+/// set (dozens of fsync-bound statements) before it binds and writes its PID
+/// file, and on a host under heavy concurrent load that startup is CPU/IO
+/// starved and can take tens of seconds. The daemon *is* making forward
+/// progress the whole time, so a client that gives up early (the previous 5s
+/// default) fails to reach its own healthy daemon in the field precisely when
+/// the machine is busy — the worst time to fail. The daemon's own readiness
+/// budget is on the same order, so callers should wait at least this long
+/// before concluding the daemon is actually broken.
+pub const DEFAULT_DAEMON_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Inputs for [`ensure_daemon_running`].
 ///
 /// The caller is responsible for constructing the full `setsid()`-detached
@@ -66,7 +80,7 @@ impl EnsureDaemonOptions {
             control_sock_path,
             spawn_args: Vec::new(),
             spawn_env: Vec::new(),
-            overall_timeout: Duration::from_secs(5),
+            overall_timeout: DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
         }
     }
 }
