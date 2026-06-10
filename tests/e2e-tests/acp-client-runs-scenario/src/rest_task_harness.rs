@@ -530,6 +530,8 @@ impl RestTaskHarness {
             uuid::Uuid::new_v4().as_simple()
         ));
         let isolated_env = IsolatedAgentHarborEnv::new()?;
+        let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
+            .context("resolve workspace ah binary")?;
         let mut config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid bind address"),
             enable_cors: true, // Enable CORS for testing
@@ -538,6 +540,11 @@ impl RestTaskHarness {
         };
         config.recordings_dir = Some(isolated_env.recordings_dir());
         config.execution.agent_env_overrides = isolated_env.env_overrides();
+        config
+            .execution
+            .agent_env_overrides
+            .push(("AH_BIN".to_string(), ah_bin.to_string_lossy().into_owned()));
+        std::env::set_var("AH_BIN", &ah_bin);
 
         // Use DefaultServerDependencies to exercise the production code path.
         //
@@ -1169,6 +1176,21 @@ impl RestTaskHarness {
     /// For in_place mode, this returns the original working_dir.
     pub fn effective_working_dir(&self) -> &PathBuf {
         self.worktree_path.as_ref().unwrap_or(&self.working_dir)
+    }
+
+    /// Get the launched session id, if the REST task has been created.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// Get the REST client for the harness server, if it is still running.
+    pub fn rest_client(&self) -> Option<&RestClient> {
+        self.rest_client.as_ref()
+    }
+
+    /// Get the base URL of the harness REST server, if it is still running.
+    pub fn base_url(&self) -> Option<String> {
+        self.server_addr.map(|addr| format!("http://{addr}"))
     }
 
     /// Stop the REST executor and agent process without removing provisioned workspaces.

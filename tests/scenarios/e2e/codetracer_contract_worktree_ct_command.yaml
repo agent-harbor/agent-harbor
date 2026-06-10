@@ -1,0 +1,80 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: CodeTracer Contract Worktree CT Command
+description: >
+  M0 CodeTracer contract scenario for git_worktree isolation, real changed-file
+  REST reads, and a session-specific ct command surfaced as an ordinary tool
+  execution.
+tags: [e2e, rest, codetracer, git_worktree, session_files, tool_execution]
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Modify the seeded app, add a feature note, then run the session ct command.'
+        expectedResponse:
+          sessionId: 'codetracer-contract-m0'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'codetracer-contract-m0'
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: codetracer-anchor-base
+      args:
+        command: 'true'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: completion
+            timeMs: 10
+            exitCode: 0
+      result: 'Baseline snapshot anchored'
+      status: ok
+
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: codetracer-modify-seeded-file
+      args:
+        path: 'src/app.txt'
+        content: "base line\nagent update for codetracer\n"
+      result: 'File written successfully'
+      status: ok
+
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: codetracer-add-feature-file
+      args:
+        path: 'feature-note.txt'
+        content: "CodeTracer worktree integration evidence\n"
+      result: 'File written successfully'
+      status: ok
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: codetracer-session-ct-command
+      args:
+        command: './ct-agent-session record --session codetracer-contract-m0'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 50
+            content: 'ct command recorded codetracer-contract-m0'
+          - type: completion
+            timeMs: 100
+            exitCode: 0
+      result: 'ct command recorded codetracer-contract-m0'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Updated the worktree and ran the session ct command.'
+
+expect:
+  stopReason: end_turn
