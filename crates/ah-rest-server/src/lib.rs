@@ -25,6 +25,7 @@ pub mod email_inbound;
 pub mod enrollment;
 pub mod error;
 pub mod executor;
+pub mod executor_presence;
 pub mod fleet_assignment;
 pub mod github_inbound;
 pub mod gitlab_inbound;

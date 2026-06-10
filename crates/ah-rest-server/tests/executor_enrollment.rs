@@ -73,7 +73,6 @@ async fn spawn_test_server() -> (String, JoinHandle<()>, EnrollmentService) {
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
         svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
-        issued_svid_serials: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
     state.enrollment_service = Some(service.clone());
 

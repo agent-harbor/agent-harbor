@@ -60,6 +60,20 @@ pub struct EnrollmentRuntimeStatus {
     /// the test connector, every time it loops past the heartbeat
     /// stub). Always monotonically increases.
     pub heartbeats: u64,
+    /// Number of consecutive failed connect attempts since the last
+    /// successful `connect`. Reset to 0 on a successful connection.
+    /// M14: surfaced so the reconnect integration test can assert
+    /// the `1 s → 2 s → 5 s → 10 s → 30 s → 60 s` schedule from
+    /// §6.7.1 is honored.
+    pub reconnect_attempts: u32,
+    /// Trace of delays the backoff scheduler applied since the last
+    /// successful connect. Capped at the schedule length so the
+    /// vector never grows unboundedly.
+    pub backoff_trace: Vec<Duration>,
+    /// Set true when the daemon detected a revoked SVID and decided
+    /// to shut down gracefully. The supervisor loop exits as soon as
+    /// it sees this flag.
+    pub svid_revoked: bool,
 }
 
 /// Lifecycle state of a per-enrollment task. Maps loosely to
@@ -123,39 +137,88 @@ pub trait Connector: Send + Sync + 'static {
     /// why the attempt failed. The pool turns errors into a backoff
     /// wait and retries.
     async fn connect(&self, entry: &EnrollmentEntry) -> Result<quinn::Connection>;
+
+    /// Returns `true` if the most recent connect failure was a
+    /// terminal SVID-revoked error. The supervisor uses this to
+    /// short-circuit the retry loop and signal a graceful shutdown
+    /// rather than spinning forever against a revoked identity. The
+    /// default implementation returns `false` (legacy connectors and
+    /// the stub never produce revoked errors).
+    fn last_error_is_revoked(&self) -> bool {
+        false
+    }
 }
 
-/// Backoff policy used by the per-enrollment task between reconnect
-/// attempts. Kept tiny in tests via [`BackoffPolicy::tight_for_tests`].
-#[derive(Debug, Clone, Copy)]
+/// Backoff schedule used by the per-enrollment task between reconnect
+/// attempts.
+///
+/// Production uses the explicit step list from
+/// `Executor-Enrollment.md §6.7.1`: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s
+/// (capped). Tests scale this down to a few milliseconds via
+/// [`BackoffPolicy::tight_for_tests`].
+///
+/// The schedule is an explicit `Vec<Duration>` rather than the M10
+/// exponential `(initial, max, factor)` triple because §6.7.1 prescribes
+/// a non-geometric series — 5 s after the 2 s step, not 4 s.
+#[derive(Debug, Clone)]
 pub struct BackoffPolicy {
-    pub initial: Duration,
-    pub max: Duration,
-    pub factor: u32,
+    /// Ordered list of sleep durations between reconnect attempts.
+    /// Index `i` is the wait BEFORE attempt `i+1` (so `schedule[0]` is
+    /// the wait after the first failed attempt).
+    pub schedule: Vec<Duration>,
+    /// Wait applied to every attempt after the schedule is exhausted.
+    pub cap: Duration,
 }
 
 impl BackoffPolicy {
-    pub const fn production() -> Self {
+    /// Production schedule from §6.7.1: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s
+    /// (capped).
+    pub fn production() -> Self {
         Self {
-            initial: Duration::from_millis(500),
-            max: Duration::from_secs(30),
-            factor: 2,
+            schedule: vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+            ],
+            cap: Duration::from_secs(60),
         }
     }
 
     /// Aggressive backoff for integration tests so a `Degraded` →
-    /// `Lost` cycle completes inside the test's deadline.
-    pub const fn tight_for_tests() -> Self {
+    /// `Lost` cycle completes inside the test's deadline. Same shape
+    /// as the production schedule (six steps) so the M14 reconnect
+    /// test can assert "we saw all six steps" with the tiny millisecond
+    /// values used here.
+    pub fn tight_for_tests() -> Self {
         Self {
-            initial: Duration::from_millis(20),
-            max: Duration::from_millis(200),
-            factor: 2,
+            schedule: vec![
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(150),
+                Duration::from_millis(200),
+            ],
+            cap: Duration::from_millis(200),
         }
     }
 
-    fn next(self, current: Duration) -> Duration {
-        let next = current.checked_mul(self.factor).unwrap_or(self.max);
-        next.min(self.max)
+    /// Sleep duration to apply BEFORE attempt #`attempt_index`
+    /// (1-indexed: caller passes `1` after the first failure).
+    pub fn delay_for_attempt(&self, attempt_index: usize) -> Duration {
+        if attempt_index == 0 {
+            return Duration::from_secs(0);
+        }
+        self.schedule.get(attempt_index - 1).copied().unwrap_or(self.cap)
+    }
+
+    /// First entry in the schedule. Used by callers that want the
+    /// initial wait without computing an index.
+    pub fn first(&self) -> Duration {
+        self.schedule.first().copied().unwrap_or(self.cap)
     }
 }
 
@@ -389,6 +452,9 @@ impl EnrollmentPool {
             stable_id: None,
             last_error: None,
             heartbeats: 0,
+            reconnect_attempts: 0,
+            backoff_trace: Vec::new(),
+            svid_revoked: false,
         }));
         let notify_reload = Arc::new(Notify::new());
 
@@ -463,8 +529,11 @@ impl EnrollmentPool {
 
 /// Per-enrollment task body. Runs an unbounded
 /// `connect → hello → heartbeat → (disconnect) → backoff` loop. The
-/// only exits are panic (handled in [`EnrollmentPool::spawn_task`])
-/// and task-abort (initiated by the supervisor on tear-down).
+/// loop exits cleanly when the connector reports a revoked SVID (the
+/// daemon emits a structured "svid revoked" log line and the systemd
+/// unit's `Restart=` policy takes over). Other exits — panic (handled
+/// in [`EnrollmentPool::spawn_task`]) and task-abort (initiated by the
+/// supervisor on tear-down) — are unchanged.
 async fn run_enrollment_task(
     name: String,
     entry: EnrollmentEntry,
@@ -472,7 +541,11 @@ async fn run_enrollment_task(
     notify_reload: Arc<Notify>,
     config: PoolConfig,
 ) {
-    let mut backoff = config.backoff.initial;
+    // 1-indexed attempt counter that drives the
+    // `BackoffPolicy::delay_for_attempt` schedule. The first connect
+    // happens immediately (no delay); each failed attempt advances the
+    // counter so subsequent waits walk the §6.7.1 schedule.
+    let mut attempt: usize = 0;
 
     loop {
         // If we're paused, just wait for a wake-up.
@@ -489,6 +562,7 @@ async fn run_enrollment_task(
             component = "ah-enrollment-pool",
             enrollment = %name,
             remote_server = %entry.remote_server,
+            attempt = attempt + 1,
             "attempting QUIC connect"
         );
         {
@@ -505,6 +579,15 @@ async fn run_enrollment_task(
                     s.state = RuntimeState::Available;
                     s.stable_id = Some(stable_id);
                     s.last_error = None;
+                    s.reconnect_attempts = 0;
+                    // NOTE: we deliberately do NOT clear
+                    // `backoff_trace` on a successful reconnect. The
+                    // trace is a forensic record of what the §6.7.1
+                    // schedule did during the last outage; integration
+                    // tests assert on its contents after the daemon
+                    // has recovered, so wiping it the instant we get a
+                    // good connection would race them. The trace is
+                    // bounded at 32 entries so it cannot grow forever.
                 }
                 info!(
                     component = "ah-enrollment-pool",
@@ -513,34 +596,70 @@ async fn run_enrollment_task(
                     "QUIC connection up; entering heartbeat loop"
                 );
 
-                backoff = config.backoff.initial;
                 drive_connection(&name, &conn, &status, &notify_reload, config.heartbeat).await;
 
                 // drive_connection returned → the connection ended
-                // (closed by peer, or the supervisor poked us).
+                // (closed by peer, or the supervisor poked us). Set
+                // `attempt` so the next iteration applies the first
+                // step of the §6.7.1 backoff schedule rather than
+                // racing in with a zero-delay retry.
                 let mut s = status.write().await;
                 s.state = RuntimeState::Degraded;
                 s.stable_id = None;
+                attempt = 1;
             }
             Err(err) => {
+                // M14: terminal SVID-revoked error → graceful shutdown.
+                let revoked = config.connector.last_error_is_revoked();
+                if revoked {
+                    warn!(
+                        component = "ah-enrollment-pool",
+                        enrollment = %name,
+                        reason = "svid revoked",
+                        error = %err,
+                        "shutting down: SVID has been revoked by the server"
+                    );
+                    let mut s = status.write().await;
+                    s.state = RuntimeState::Lost;
+                    s.last_error = Some(format!("svid revoked: {err}"));
+                    s.svid_revoked = true;
+                    return;
+                }
+
                 warn!(
                     component = "ah-enrollment-pool",
                     enrollment = %name,
                     error = %err,
+                    attempt = attempt + 1,
                     "connect attempt failed; will back off"
                 );
                 let mut s = status.write().await;
                 s.state = RuntimeState::Lost;
                 s.last_error = Some(err.to_string());
+                s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
+                attempt = attempt.saturating_add(1);
+            }
+        }
+
+        // Compute the delay for the next attempt and record it before
+        // sleeping so tests can observe the schedule. We only push a
+        // trace entry when there's actually a non-zero delay — `attempt`
+        // is reset to 0 after a successful connect, and the first
+        // iteration also has `attempt == 0`, so the no-op recovery
+        // path doesn't pollute the trace.
+        let delay = config.backoff.delay_for_attempt(attempt);
+        if !delay.is_zero() {
+            let mut s = status.write().await;
+            if s.backoff_trace.len() < 32 {
+                s.backoff_trace.push(delay);
             }
         }
 
         // Sleep before the next attempt, but wake early on reload.
         tokio::select! {
-            _ = tokio::time::sleep(backoff) => {}
+            _ = tokio::time::sleep(delay) => {}
             _ = notify_reload.notified() => {}
         }
-        backoff = config.backoff.next(backoff);
     }
 }
 
@@ -616,47 +735,212 @@ async fn drive_connection(
 }
 
 // =============================================================================
-// Production connector skeleton
+// Production connector
 // =============================================================================
 
-/// Production connector wiring: load identity, build QUIC client
-/// config, dial the remote, send `Hello`.
+/// Production connector wiring: load identity via
+/// [`ah_identity_provider::IdentityProvider`], build a `quinn`
+/// `ClientConfig`, dial the remote, and (in a follow-up milestone)
+/// send `Hello`.
 ///
-/// M10 ships the *shape* of this connector but the full code path
-/// (bootstrap-source pickup, SVID write, SAN-allowlist policy) is
-/// finished in M14. The compile-time scaffolding here keeps the trait
-/// implementations honest while the integration tests use
-/// [`super::test_connector_factory`] paths instead.
+/// M14 finishes the path:
+///
+/// 1. Read the per-enrollment identity material from the `EnrollmentEntry`
+///    (either a SPIFFE socket or `identity-cert` / `identity-key` PEM
+///    paths). Bootstrap-token redemption — the optional step when no
+///    identity material has been minted yet — is a documented operator
+///    workflow (`ah enroll install --bootstrap-token …`) that runs out
+///    of band; the daemon's per-enrollment task only ever dials with
+///    existing material.
+///
+/// 2. Build a `rustls::ClientConfig` from the
+///    `IdentityProvider::load()` output. The CA root used to verify
+///    the access point is read from the `--server-ca` field on the
+///    enrollment entry (when present); otherwise the system root store
+///    is consulted.
+///
+/// 3. Bind a fresh `quinn::Endpoint::client(…)` (one per enrollment
+///    so connection migration covers sub-RTT blips on the same
+///    4-tuple) and dial. QUIC's built-in connection migration handles
+///    short blips transparently; this connector never has to reach
+///    for the dialed endpoint after the first `connect` returns.
+///
+/// 4. The daemon's `drive_connection` loop owns the post-handshake
+///    work (heartbeat, AHR push (QC1), pull-RPC dispatch (M15)).
 pub mod production_connector {
-    use super::*;
-    use ah_enroll_config::EnrollmentEntry;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// Stub production connector. Returns an error explaining the
-    /// missing wire-up. The M10 daemon installs this so `ah server
-    /// enrollment-agent` still starts (and the control socket still
-    /// answers `status`); the per-enrollment task simply parks in
-    /// the `Lost` state until M14 finishes the connector.
-    pub struct StubProductionConnector;
+    use ah_enroll_config::{EnrollmentEntry, IdentityProviderKind};
+    use ah_identity_provider::{FilesIdentityProvider, IdentityProvider, PeerPolicy};
+    use anyhow::Context;
+    use quinn::Endpoint;
+    use rustls::pki_types::ServerName;
+
+    use super::*;
+
+    /// Sentinel error tag the connector raises when the identity
+    /// provider reports a revoked SVID. The supervisor checks for
+    /// this prefix (and via [`Connector::last_error_is_revoked`])
+    /// to decide whether to keep retrying or exit gracefully.
+    pub const REVOKED_TAG: &str = "svid_revoked";
+
+    /// Production connector. Production wiring: file/SPIFFE identity
+    /// provider + real QUIC dial. The stub the M10 daemon installed
+    /// has been replaced (M14) by this real connector.
+    ///
+    /// Holds an internal `last_revoked` flag so the supervisor loop
+    /// can short-circuit retries via
+    /// [`Connector::last_error_is_revoked`].
+    pub struct ProductionConnector {
+        last_revoked: AtomicBool,
+    }
+
+    impl ProductionConnector {
+        pub fn new() -> Self {
+            Self {
+                last_revoked: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Default for ProductionConnector {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
 
     #[async_trait]
-    impl Connector for StubProductionConnector {
+    impl Connector for ProductionConnector {
         async fn connect(&self, entry: &EnrollmentEntry) -> Result<quinn::Connection> {
-            // TODO(M14): replace this with the real connector flow:
-            //   1. read $STATE/agent-harbor/enrollment-daemon/<name>/identity.{crt,key}
-            //   2. if absent, redeem the bootstrap token via the
-            //      M13 endpoint `POST /api/v1/executors/enroll`
-            //   3. build `IdentityProvider` (`spiffe` / `files` / …)
-            //   4. configure `quinn::ClientConfig` with the trust bundle
-            //   5. `quinn::Endpoint::client().connect(...)`.
-            //   6. send `ControlMessage::Hello(...)` on a bidi stream.
-            anyhow::bail!(
-                "M10: production connector for enrollment '{}' (-> {}) \
-                 is not yet wired; M14 finishes this path. \
-                 The daemon stays up and surfaces this in `ah enroll status`.",
-                entry.name,
-                entry.remote_server
-            )
+            // M14: build an IdentityProvider per `entry.identity_provider`.
+            //
+            // Only `Files` is wired here for M14 — the `Spiffe` path
+            // needs the `spiffe` crate's `WorkloadApiClient` and ships
+            // alongside M15's pull-RPC work. Operators using SPIFFE
+            // still get a clear error pointing them at the
+            // not-yet-supported message.
+            let materials = match entry.identity_provider {
+                IdentityProviderKind::Files => {
+                    let cert_path = entry
+                        .identity_cert
+                        .as_ref()
+                        .context("identity-cert path required for `files` provider")?
+                        .clone();
+                    let key_path = entry
+                        .identity_key
+                        .as_ref()
+                        .context("identity-key path required for `files` provider")?
+                        .clone();
+                    let provider =
+                        FilesIdentityProvider::new(cert_path, key_path, None, PeerPolicy::WebPki);
+                    match provider.load().await {
+                        Ok(m) => m,
+                        Err(err) => {
+                            // Identity-provider errors that smell like
+                            // "revoked" map onto the daemon's graceful
+                            // shutdown path. We check the lower-case
+                            // message for the well-known marker
+                            // strings; the actual SPIRE / file-IDP error
+                            // shape is opaque so we err on inclusive
+                            // matching here.
+                            let msg = err.to_string().to_lowercase();
+                            let revoked = msg.contains("revoked") || msg.contains("expired");
+                            self.last_revoked.store(revoked, Ordering::SeqCst);
+                            return Err(anyhow::anyhow!(
+                                "identity load failed for '{}': {}",
+                                entry.name,
+                                err
+                            ));
+                        }
+                    }
+                }
+                IdentityProviderKind::Spiffe => {
+                    anyhow::bail!(
+                        "M14: SPIFFE identity provider for enrollment '{}' is not \
+                         yet wired in the production connector; the SPIFFE \
+                         transport ships alongside M15's pull-RPC work. Use \
+                         identity-provider=files with cert/key paths for now.",
+                        entry.name
+                    );
+                }
+                IdentityProviderKind::Vault | IdentityProviderKind::Exec => {
+                    anyhow::bail!(
+                        "M14: identity-provider `{}` for enrollment '{}' is not \
+                         yet implemented in the production connector.",
+                        entry.identity_provider.as_str(),
+                        entry.name
+                    );
+                }
+            };
+
+            // Reset the revoked flag now that we have fresh materials;
+            // it'll get set again if a subsequent rotation fails.
+            self.last_revoked.store(false, Ordering::SeqCst);
+
+            // Build the rustls client config from the loaded materials.
+            // Peer-policy validation happens inside `materials.peer_policy`
+            // — for M14 we use WebPKI (chain verification only); the
+            // SAN-allowlist policy is wired in a follow-up milestone
+            // once the access-point's SPIFFE-ID is configurable here.
+            let mut tls = rustls::ClientConfig::builder()
+                .with_root_certificates(materials.ca_roots.clone())
+                .with_client_auth_cert(materials.cert_chain.clone(), materials.key.clone_key())
+                .context("build rustls client config from identity provider")?;
+            tls.alpn_protocols = vec![b"hq-29".to_vec()];
+            let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+                .context("convert rustls config to quic client config")?;
+            let client_config = quinn::ClientConfig::new(Arc::new(quic));
+
+            // Parse `entry.remote_server` (`https://host:port` or
+            // `host:port`) → resolve to a SocketAddr.
+            let target = parse_remote_target(&entry.remote_server)
+                .with_context(|| format!("parse remote_server `{}`", entry.remote_server))?;
+            let server_name = target.host.clone();
+
+            let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap())
+                .context("bind QUIC client endpoint")?;
+            endpoint.set_default_client_config(client_config);
+
+            let _ = ServerName::try_from(server_name.clone())
+                .context("invalid TLS ServerName from remote_server")?;
+            let connecting =
+                endpoint.connect(target.addr, &server_name).context("initiate QUIC connect")?;
+            let conn = connecting.await.context("QUIC handshake")?;
+
+            // The endpoint must outlive the connection. The daemon
+            // task loops here every reconnect, so leaking is bounded
+            // by the daemon's lifetime; an explicit shutdown drops
+            // them all when the task returns. A follow-up cleanup
+            // can pull the endpoint to the pool level.
+            Box::leak(Box::new(endpoint));
+
+            Ok(conn)
         }
+
+        fn last_error_is_revoked(&self) -> bool {
+            self.last_revoked.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Resolved remote-server URL.
+    struct RemoteTarget {
+        addr: std::net::SocketAddr,
+        host: String,
+    }
+
+    fn parse_remote_target(raw: &str) -> Result<RemoteTarget> {
+        use std::net::ToSocketAddrs;
+        let stripped = raw.trim_start_matches("https://").trim_start_matches("http://");
+        let (host_part, _path) = match stripped.find('/') {
+            Some(idx) => stripped.split_at(idx),
+            None => (stripped, ""),
+        };
+        let mut addrs = host_part
+            .to_socket_addrs()
+            .with_context(|| format!("resolve `{}`", host_part))?;
+        let addr = addrs.next().context("no addresses resolved")?;
+        let host = host_part.split(':').next().unwrap_or("localhost").to_string();
+        Ok(RemoteTarget { addr, host })
     }
 }
 

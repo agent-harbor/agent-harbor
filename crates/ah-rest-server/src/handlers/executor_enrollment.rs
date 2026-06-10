@@ -29,7 +29,8 @@
 use std::sync::Arc;
 
 use ah_local_db::{
-    BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, PickupRedeemOutcome,
+    BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow, IssuedSvidStore,
+    PickupRedeemOutcome,
 };
 use axum::{
     Json,
@@ -41,9 +42,9 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use crate::enrollment::EnrollmentService;
 use crate::enrollment::iid::{AwsIidError, AwsIidProof};
 use crate::enrollment::tokens::BootstrapTokenError;
-use crate::enrollment::{EnrollmentService, IssuedSvidRecord};
 use crate::state::AppState;
 
 // =============================================================================
@@ -226,6 +227,7 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
         &claims.tenant_id,
         claims.project_id.as_deref(),
     )
+    .await
 }
 
 async fn handle_aws_iid(
@@ -270,9 +272,10 @@ async fn handle_aws_iid(
         &doc.tenant_id,
         doc.project_id.as_deref(),
     )
+    .await
 }
 
-fn issue_svid_for(
+async fn issue_svid_for(
     service: EnrollmentService,
     vm_id: &str,
     tenant_id: &str,
@@ -291,19 +294,24 @@ fn issue_svid_for(
         }
     };
 
-    {
-        let mut guard =
-            service.issued_svid_serials.lock().expect("issued svid serials mutex poisoned");
-        guard.insert(
-            issued.serial_hex.clone(),
-            IssuedSvidRecord {
-                vm_id: vm_id.to_string(),
-                tenant_id: tenant_id.to_string(),
-                project_id: project_id.map(str::to_string),
-                spiffe_id: spiffe_id.clone(),
-                issued_at_unix: chrono::Utc::now().timestamp(),
-                revoked: false,
-            },
+    let now_unix = chrono::Utc::now().timestamp();
+    let svid_store = IssuedSvidStore::new(service.db.pool());
+    let row = IssuedSvidRow {
+        serial_hex: issued.serial_hex.clone(),
+        tenant: tenant_id.to_string(),
+        project: project_id.map(str::to_string),
+        vm_id: vm_id.to_string(),
+        spiffe_id: spiffe_id.clone(),
+        issued_at: now_unix,
+        expires_at: issued.not_after_unix,
+        revoked_at: None,
+    };
+    if let Err(e) = svid_store.record_issued(&row).await {
+        warn!(error = %e, "failed to persist issued SVID row");
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+            e.to_string(),
         );
     }
 
@@ -494,18 +502,18 @@ pub struct EnrollResponseSchema {
 /// M13 we accept a serial in the request body so the bootstrap-token
 /// path's tests can exercise the same code path. A follow-up
 /// milestone will switch to TLS-binding.
-pub fn rotate_svid_by_serial(
+pub async fn rotate_svid_by_serial(
     service: &EnrollmentService,
     serial_hex: &str,
 ) -> Result<Arc<crate::enrollment::svid::IssuedSvid>, RotationError> {
-    let guard = service
-        .issued_svid_serials
-        .lock()
-        .map_err(|e| RotationError::Internal(format!("serial mutex poisoned: {e}")))?;
-    let record = guard.get(serial_hex).cloned().ok_or(RotationError::UnknownSerial)?;
-    drop(guard);
+    let svid_store = IssuedSvidStore::new(service.db.pool());
+    let record = svid_store
+        .get_by_serial(serial_hex)
+        .await
+        .map_err(|e| RotationError::Internal(e.to_string()))?
+        .ok_or(RotationError::UnknownSerial)?;
 
-    if record.revoked {
+    if record.revoked_at.is_some() {
         return Err(RotationError::Revoked);
     }
 
@@ -515,23 +523,21 @@ pub fn rotate_svid_by_serial(
         .map_err(|e| RotationError::Internal(e.to_string()))?;
 
     let svid = Arc::new(svid);
-    {
-        let mut guard = service
-            .issued_svid_serials
-            .lock()
-            .map_err(|e| RotationError::Internal(format!("serial mutex poisoned: {e}")))?;
-        guard.insert(
-            svid.serial_hex.clone(),
-            IssuedSvidRecord {
-                vm_id: record.vm_id,
-                tenant_id: record.tenant_id,
-                project_id: record.project_id,
-                spiffe_id: record.spiffe_id,
-                issued_at_unix: chrono::Utc::now().timestamp(),
-                revoked: false,
-            },
-        );
-    }
+    let now_unix = chrono::Utc::now().timestamp();
+    let row = IssuedSvidRow {
+        serial_hex: svid.serial_hex.clone(),
+        tenant: record.tenant,
+        project: record.project,
+        vm_id: record.vm_id,
+        spiffe_id: record.spiffe_id,
+        issued_at: now_unix,
+        expires_at: svid.not_after_unix,
+        revoked_at: None,
+    };
+    svid_store
+        .record_issued(&row)
+        .await
+        .map_err(|e| RotationError::Internal(e.to_string()))?;
     Ok(svid)
 }
 

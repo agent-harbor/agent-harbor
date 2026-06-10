@@ -30,6 +30,165 @@ use sqlx::{AnyPool, Row};
 use crate::{Error, Result};
 
 // =============================================================================
+// issued_svids: M14 persistence for the mTLS rotation path + presence reaper
+// =============================================================================
+
+/// One row in the `issued_svids` table (M14).
+///
+/// Mirrors the in-memory `IssuedSvidRecord` previously held in
+/// `EnrollmentService::issued_svid_serials`. The M14 carry-over from M13
+/// moves the table to SQLite so a server restart doesn't drop the
+/// rotation-eligibility set on the floor and the reaper can persist
+/// revocation across restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedSvidRow {
+    pub serial_hex: String,
+    pub tenant: String,
+    pub project: Option<String>,
+    pub vm_id: String,
+    pub spiffe_id: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub revoked_at: Option<i64>,
+}
+
+/// CRUD for `issued_svids`.
+pub struct IssuedSvidStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> IssuedSvidStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Insert (or replace) an issued-SVID row. We use `INSERT OR REPLACE`
+    /// because a re-enrollment for the same `serial_hex` (which never
+    /// happens in practice — serials are unique per `SvidIssuer`) should
+    /// not blow up; the caller's authorization check has already run.
+    pub async fn record_issued(&self, row: &IssuedSvidRow) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT OR REPLACE INTO issued_svids (
+                serial_hex, tenant, project, vm_id, spiffe_id,
+                issued_at, expires_at, revoked_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&row.serial_hex)
+        .bind(&row.tenant)
+        .bind(row.project.as_deref())
+        .bind(&row.vm_id)
+        .bind(&row.spiffe_id)
+        .bind(row.issued_at)
+        .bind(row.expires_at)
+        .bind(row.revoked_at)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Look up by serial (lowercase hex) regardless of revocation. Callers
+    /// inspect `revoked_at` themselves to decide whether the SVID is
+    /// rotation-eligible.
+    pub async fn get_by_serial(&self, serial_hex: &str) -> Result<Option<IssuedSvidRow>> {
+        let row_opt = sqlx::query(
+            r#"
+            SELECT serial_hex, tenant, project, vm_id, spiffe_id,
+                   issued_at, expires_at, revoked_at
+            FROM issued_svids
+            WHERE serial_hex = ?
+            "#,
+        )
+        .bind(serial_hex)
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row_opt {
+            None => Ok(None),
+            Some(r) => Ok(Some(IssuedSvidRow {
+                serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
+                tenant: r.try_get("tenant").map_err(Error::Database)?,
+                project: r.try_get("project").map_err(Error::Database)?,
+                vm_id: r.try_get("vm_id").map_err(Error::Database)?,
+                spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
+                issued_at: r.try_get("issued_at").map_err(Error::Database)?,
+                expires_at: r.try_get("expires_at").map_err(Error::Database)?,
+                revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
+            })),
+        }
+    }
+
+    /// Mark every non-revoked row belonging to `vm_id` as revoked at
+    /// `revoked_at_unix`. Used by the presence reaper when an executor's
+    /// `reattach_window` expires.
+    pub async fn revoke_by_vm(&self, vm_id: &str, revoked_at_unix: i64) -> Result<u64> {
+        let res = sqlx::query(
+            r#"
+            UPDATE issued_svids
+            SET revoked_at = ?
+            WHERE vm_id = ? AND revoked_at IS NULL
+            "#,
+        )
+        .bind(revoked_at_unix)
+        .bind(vm_id)
+        .execute(self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Revoke a single row by serial. Returns the number of rows affected
+    /// (0 if not found or already revoked).
+    pub async fn revoke_by_serial(&self, serial_hex: &str, revoked_at_unix: i64) -> Result<u64> {
+        let res = sqlx::query(
+            r#"
+            UPDATE issued_svids
+            SET revoked_at = ?
+            WHERE serial_hex = ? AND revoked_at IS NULL
+            "#,
+        )
+        .bind(revoked_at_unix)
+        .bind(serial_hex)
+        .execute(self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Find the most-recently-issued non-revoked row for `vm_id`. The
+    /// reconnect-with-same-SVID path uses this when the presence layer
+    /// wants to confirm a returning executor.
+    pub async fn latest_active_for_vm(&self, vm_id: &str) -> Result<Option<IssuedSvidRow>> {
+        let row_opt = sqlx::query(
+            r#"
+            SELECT serial_hex, tenant, project, vm_id, spiffe_id,
+                   issued_at, expires_at, revoked_at
+            FROM issued_svids
+            WHERE vm_id = ? AND revoked_at IS NULL
+            ORDER BY issued_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(vm_id)
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row_opt {
+            None => Ok(None),
+            Some(r) => Ok(Some(IssuedSvidRow {
+                serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
+                tenant: r.try_get("tenant").map_err(Error::Database)?,
+                project: r.try_get("project").map_err(Error::Database)?,
+                vm_id: r.try_get("vm_id").map_err(Error::Database)?,
+                spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
+                issued_at: r.try_get("issued_at").map_err(Error::Database)?,
+                expires_at: r.try_get("expires_at").map_err(Error::Database)?,
+                revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
+            })),
+        }
+    }
+}
+
+// =============================================================================
 // enrollment_jtis: bootstrap-token replay store
 // =============================================================================
 

@@ -38,8 +38,7 @@ use crate::enroll::control_protocol::{self, EnrollmentStatus, EnrollmentStatusSt
 use crate::enroll::paths::EnrollmentPaths;
 use crate::server::enrollment_ipc;
 use crate::server::enrollment_pool::{
-    EnrollmentPool, IpcRouter, PoolConfig, RuntimeState,
-    production_connector::StubProductionConnector,
+    EnrollmentPool, IpcRouter, PoolConfig, RuntimeState, production_connector::ProductionConnector,
 };
 #[cfg(unix)]
 use crate::server::perm_setup::{self, GroupIds, LiveFsBackend, PermTarget};
@@ -125,11 +124,12 @@ impl EnrollmentAgentArgs {
         let registry = EnrollmentRegistry::load_or_default(&paths.registry_path())
             .context("load enrollments.toml")?;
 
-        // Production wiring: stub connector parks each task in `Lost`
-        // until M14 lands the real bootstrap-source pickup + SVID
-        // write. The daemon stays up so the control socket continues
-        // to answer `status`.
-        let pool_config = PoolConfig::new(Arc::new(StubProductionConnector));
+        // M14: real production connector — files-based identity provider
+        // (SPIFFE wiring lands alongside M15's pull-RPC work). Tasks whose
+        // identity material is missing still surface a clear error in
+        // `ah enroll status`; the daemon stays up so siblings continue
+        // to heartbeat.
+        let pool_config = PoolConfig::new(Arc::new(ProductionConnector::new()));
         let state = Arc::new(DaemonState::new_with_config(pool_config));
         state.pool.start(&registry).await;
         state.log_initial_inventory(&registry).await;
@@ -250,14 +250,32 @@ impl EnrollmentAgentArgs {
             _ = shutdown.notified() => {
                 info!(
                     component = "ah-enrollment-daemon",
+                    reason = "shutting down",
                     "shutdown verb received over control socket"
                 );
             }
             _ = ctrl_c_fut => {
-                info!(component = "ah-enrollment-daemon", "received signal, shutting down");
+                info!(
+                    component = "ah-enrollment-daemon",
+                    reason = "shutting down",
+                    signal = "SIGTERM/SIGINT",
+                    "received signal; emitting Goodbye and draining sessions"
+                );
                 shutdown.notify_waiters();
             }
         }
+
+        // M14: emit the structured Goodbye marker for systemd / the
+        // operator dashboard. The on-wire Goodbye frame ships with
+        // M15's pull-RPC dispatch (the control stream the message
+        // would ride is part of that work); for M14 we surface the
+        // intent in the same form ah-serve already reads from journald.
+        info!(
+            component = "ah-enrollment-daemon",
+            event = "goodbye",
+            reason = "shutting down",
+            "draining enrollment pool before exit"
+        );
 
         // Tear down the pool before dropping the sockets so the
         // per-enrollment tasks observe `JoinSet::abort_all` cleanly.

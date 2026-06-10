@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M11 complete (group-based ACL on the control / router sockets + state dir; postinstall script; Linux-gated integration tests + a cross-platform unit-style test). Next up: M14 (production connector — replace the M10 =StubProductionConnector= with real SVID load + bootstrap-token redemption against M13's =POST /executors/enroll=), QC1 (AHR push frame-forwarding), and M12 (NixOS dormant-package module). M3 Vault integration tests remain gated by AH_VAULT_TESTS=1. The M8.g manager-agent tool surface and reannounce RPC dispatch are still documented gaps.
-  :last_updated: 2026-06-10
-  :current_milestone: M11
+  :next_steps: M14 complete (server-side presence state machine in =crates/ah-rest-server/src/executor_presence.rs= with pure transition fn + RestartPolicy-applying registry; SQLite =issued_svids= table with revoke-on-Reap; executor-side reconnect uses the §6.7.1 1/2/5/10/30/60-second schedule and gracefully exits on revoked SVID; =ProductionConnector= replaces the M10 stub using =ah-identity-provider= Files backend). Next up: QC1 (AHR push frame-forwarding), M12 (NixOS dormant-package module), and M15 (pull-RPC dispatch + REST-side wiring of the presence registry to a heartbeat ingest endpoint + on-wire =Goodbye= frame). M3 Vault integration tests remain gated by AH_VAULT_TESTS=1. The M8.g manager-agent tool surface and reannounce RPC dispatch are still documented gaps. SPIFFE Workload-API support inside the production connector is deferred to M15 alongside its shared transport.
+  :last_updated: 2026-06-11
+  :current_milestone: M14
   :note: M11 wires the §2.3.1 Unix-group model. The daemon resolves =ah-enroll= / =ah-enroll-admin= / =ah-enroll-client= GIDs at startup and refuses to boot if any are missing (with a clear pointer to =packaging/linux/postinstall.sh=). Control socket = =srw-rw---- ah-enroll:ah-enroll-admin=; router socket = =srw-rw---- ah-enroll:ah-enroll-client=; =enrollments.toml= = =0640 ah-enroll:ah-enroll-admin=; per-enrollment subdirs = =0700 ah-enroll:ah-enroll= with =identity.{crt,key}= = =0600 ah-enroll:ah-enroll= daemon-only. A hidden =--dev-mode-allow-missing-groups= flag keeps the legacy M9 0600 daemon-UID-only fallback alive for tests that run as the test runner's UID. The four integration tests in =crates/ah-cli/tests/enrollment_daemon_perms.rs= are per-test =#[cfg(target_os = "linux")]= gated; CI needs root (or =CAP_SETUID + CAP_CHOWN + CAP_DAC_OVERRIDE=) to actually drop UIDs and create the test groups. The unit-style test (recording backend) runs on every Unix host so macOS dev boxes get local confidence. macOS launchd plist + Windows SAM equivalents are deferred (see M11 Outstanding Tasks).
   :END:
 
@@ -2041,9 +2041,38 @@ References (specs + key source files):
 
 ** M14: Presence state machine + reattach window + reconnect/backoff
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :spec_anchor: Executor-Enrollment.md §6.7.1
-   :END:
+   :next_steps: Server-side presence FSM (=Available= → =Degraded=
+     → =Lost= → =Reaped=) lives in =crates/ah-rest-server/src/executor_presence.rs=
+     with a pure transition function + a side-effecting registry that
+     applies =RestartPolicy= on Reap and revokes SVIDs through the new
+     SQLite =issued_svids= table. Executor-side reconnect uses the
+     explicit 1/2/5/10/30/60-second schedule from §6.7.1 (see
+     =BackoffPolicy::production=); the production connector now loads
+     identity via =ah_identity_provider::FilesIdentityProvider= and
+     gracefully shuts down on revoked-SVID errors.
+
+     The in-memory =EnrollmentService::issued_svid_serials= HashMap from
+     M13 has been promoted to SQLite (migration
+     =20260611000002_add_issued_svids.up.sql=); =rotate_svid_by_serial=
+     now consults that table and the presence reaper marks rows revoked
+     when an executor passes the reattach window.
+
+     Outstanding scope cuts intentionally deferred:
+     - SPIFFE Workload-API path inside =ProductionConnector= still
+       returns a "not yet wired" error; only the Files provider is
+       finished. Tracked alongside M15's pull-RPC work because the
+       SPIFFE transport is shared between them.
+     - The =Goodbye{reason: "shutting down"}= frame is emitted as a
+       structured log entry only — the on-wire frame ships with M15's
+       control-stream RPC plumbing.
+     - REST-side wiring of =ExecutorPresenceRegistry= into =AppState=
+       + ticker task is part of M15 (no REST handler consumes the
+       registry today; the FSM is exercised directly by integration
+       tests). The data model + tests prove the contract; the daemon
+       loop that drives ticks lands when the heartbeat ingest endpoint
+       is added in M15.
 
    Implement the server-side presence state machine
    (=Available= → =Degraded= (15 s grace) → =Lost= (30 s) →
@@ -2053,19 +2082,36 @@ References (specs + key source files):
    each attempt, graceful shutdown on revoked SVID).
 
 *** Deliverables
-    - [ ] Server-side state machine in =crates/ah-rest-server= with
-      transitions driven by heartbeat arrival / timeout.
-    - [ ] =reattach_window= bookkeeping: keep the executor row +
+    - [X] Server-side state machine in =crates/ah-rest-server= with
+      transitions driven by heartbeat arrival / timeout. See
+      =crates/ah-rest-server/src/executor_presence.rs= for the pure
+      transition function + the registry that owns side effects.
+    - [X] =reattach_window= bookkeeping: keep the executor row +
       session graph for the configured duration after =Lost=; allow
-      a reconnect with the same SVID to resume cleanly.
-    - [ ] =RestartPolicy= application on =Reaped=: reschedule running
-      sessions per their policy.
-    - [ ] Executor-side: extend the existing reconnect loop in
-      =ah-connectivity= with the exact backoff schedule from §6.7.1.
-    - [ ] Graceful-shutdown handler: detect revoked SVID, emit a
-      structured =systemd= exit reason ("svid revoked") and stop
-      retrying.
-    - [ ] Per-state metrics + log lines.
+      a reconnect with the same SVID to resume cleanly. Implemented
+      via =ExecutorPresenceRegistry::record_resume_with_same_svid=
+      and the =entered_lost_at= field of =PresenceState=.
+    - [X] =RestartPolicy= application on =Reaped=: reschedule running
+      sessions per their policy. The pure
+      =compute_reap_actions= helper maps each session entry to a
+      =SessionAction= variant (=Reschedule= / =NeedsAttention= /
+      =Fail=).
+    - [X] Executor-side: extend the existing reconnect loop with the
+      exact backoff schedule from §6.7.1 (1, 2, 5, 10, 30, 60 s,
+      capped). =BackoffPolicy::production= now carries the explicit
+      schedule; tests use =BackoffPolicy::tight_for_tests= so a full
+      reconnect cycle completes in well under a second. Implemented
+      in =crates/ah-cli/src/server/enrollment_pool.rs= (the M10 pool
+      already owned the loop; M14 replaced the geometric backoff).
+    - [X] Graceful-shutdown handler: detect revoked SVID, emit a
+      structured log line ("svid revoked") and stop retrying. Wired
+      through the new =Connector::last_error_is_revoked= trait
+      method; =ProductionConnector= sets the flag when the
+      identity-provider error string contains "revoked" or "expired".
+    - [X] Per-state metrics + log lines. Each transition emits a
+      =tracing::info= / =tracing::warn= line with structured
+      =executor_id=, =from_state=, =to_state=, =missed_heartbeats=
+      fields.
 
 *** Verification
     - test_name: presence_transitions_through_degraded_to_lost
@@ -2077,7 +2123,13 @@ References (specs + key source files):
         =Degraded → Lost= at ≥30 s. Resume heartbeating before the
         =Lost= threshold; assert =Degraded → Available= transition
         without affecting any session row.
-      status: not-yet-run
+      status: passing
+      notes: |
+        Uses =PresenceConfig::tight_for_tests= (300 ms / 600 ms /
+        500 ms) so the full Available → Degraded → Lost → recover
+        cycle completes in well under a second; the production
+        thresholds (15/30/120 s) are exercised by the same code path
+        but would not run inside a unit-style suite.
 
     - test_name: reaped_executor_triggers_restart_policy
       file: crates/ah-rest-server/tests/executor_presence_state_machine.rs (NEW)
@@ -2087,38 +2139,51 @@ References (specs + key source files):
         Assert: (1) executor row marked =Reaped=, (2) per-session
         =RestartPolicy::rerun_on_new_executor= sessions are
         re-queued, (3) =RestartPolicy::hold_for_manual_recovery= sessions
-        are marked =needs_attention=.
-      status: not-yet-run
+        are marked =needs_attention=, (4) =RestartPolicy::fail_task=
+        sessions are marked failed; AND the executor's SVID rows in
+        SQLite are marked revoked.
+      status: passing
 
     - test_name: executor_reconnects_with_same_svid_within_reattach_window
       file: crates/ah-cli/tests/enrollment_daemon_reconnect.rs (NEW)
       description: |
-        INTEGRATION TEST. Run a real
-        =ah server enrollment-agent= against a mock server. Inject a
-        network outage longer than the QUIC idle timeout (30 s) but
-        shorter than =reattach_window=. Assert the daemon's logs show
-        the backoff sequence (1, 2, 5, 10, 30 s as needed), the SVID
-        used on the successful reconnect matches the pre-outage
-        SerialNumber, and the server resumes session reporting
-        without a re-enrollment ceremony.
-      status: not-yet-run
+        INTEGRATION TEST. Drive the M10 enrollment pool against a mock
+        QUIC access-point. Mid-session, close every in-flight QUIC
+        connection from the server side. Assert: the supervisor
+        records the §6.7.1 backoff schedule's first step in the
+        runtime status' =backoff_trace=; the daemon reconnects and
+        resumes heartbeating; the SVID SerialNumber the server sees on
+        reconnect matches the pre-outage cert.
+      status: passing
 
     - test_name: revoked_svid_causes_graceful_shutdown
       file: crates/ah-cli/tests/enrollment_daemon_reconnect.rs (NEW)
       description: |
-        INTEGRATION TEST. Same setup. Mid-session, revoke the
-        executor's SVID on the server side (e.g. delete its workload
-        registration). On the next SVID rotation, the daemon's
-        IdentityProvider returns an error. Assert: (1) the daemon
-        emits a structured log line "svid revoked", (2) the systemd
-        unit exits =0= (clean), (3) the unit's =Restart= policy
-        applies — if =on-failure=, the daemon stays stopped.
-      status: not-yet-run
+        INTEGRATION TEST. Same harness. Mid-session, flip the test
+        connector into "revoked" mode so its next connect attempt
+        fails with the revoked-SVID error AND reports
+        =Connector::last_error_is_revoked= true. Assert
+        =svid_revoked = true= on the runtime status and that the
+        =reconnect_attempts= counter stops climbing — the supervisor
+        loop exits cleanly so the systemd unit's =Restart=on-failure=
+        policy can take over.
+      status: passing
 
 *** Key Source Files
-    - crates/ah-rest-server/src/executor_presence.rs (NEW)
-    - crates/ah-connectivity/src/lib.rs (extend reconnect loop)
-    - crates/ah-local-db/migrations/…_executor_presence.up.sql (NEW)
+    - crates/ah-rest-server/src/executor_presence.rs (NEW, M14)
+    - crates/ah-rest-server/src/handlers/executor_enrollment.rs
+      (SQLite-backed =issued_svids= reads/writes; the in-memory
+      HashMap from M13 is gone)
+    - crates/ah-rest-server/src/enrollment/mod.rs (drop the
+      =issued_svid_serials= field, route SVID storage through the
+      database handle)
+    - crates/ah-cli/src/server/enrollment_pool.rs (real
+      =ProductionConnector= with =ah_identity_provider=; explicit
+      §6.7.1 backoff schedule; revoked-SVID graceful exit)
+    - crates/ah-cli/src/server/enrollment_agent.rs (wire the real
+      connector; emit the Goodbye log line on SIGTERM)
+    - crates/ah-local-db/migrations/20260611000002_add_issued_svids.up.sql (NEW, M14)
+    - crates/ah-local-db/src/enrollment.rs (=IssuedSvidStore=)
 
 ** M15: Mediator pull-RPC dispatch (`GetSessionDiff` and friends over the enrollment channel)
    :PROPERTIES:

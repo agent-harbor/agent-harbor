@@ -27,8 +27,7 @@ pub mod pickup;
 pub mod svid;
 pub mod tokens;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ah_local_db::Database;
 
@@ -69,17 +68,12 @@ pub struct EnrollmentService {
     pub trust_domain: String,
     /// Issued-SVID TTL in seconds.
     pub svid_ttl_secs: i64,
-    /// In-memory record of SVID serials issued to support the mTLS
-    /// rotation path. Inserted on each successful `enroll` issuance;
-    /// the rotation handler treats a presented client cert as valid
-    /// for rotation only if its serial hex appears here AND it has
-    /// not been revoked. The store is process-local for M13; a
-    /// future milestone will persist it.
-    pub issued_svid_serials: Arc<Mutex<HashMap<String, IssuedSvidRecord>>>,
 }
 
-/// In-memory record of one issued SVID. Used to authenticate the
-/// `mTLS-with-existing-SVID` rotation path.
+/// In-memory projection of one `issued_svids` row. Used by the
+/// `mTLS-with-existing-SVID` rotation path. As of M14 the authoritative
+/// store lives in SQLite (see `ah_local_db::IssuedSvidStore`); this
+/// struct stays for the rotation API's return shape.
 #[derive(Clone, Debug)]
 pub struct IssuedSvidRecord {
     pub vm_id: String,
@@ -103,7 +97,6 @@ impl EnrollmentService {
             db,
             trust_domain: "ah.local".to_string(),
             svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
-            issued_svid_serials: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

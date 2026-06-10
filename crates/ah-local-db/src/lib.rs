@@ -66,10 +66,11 @@ pub use delegated_agents::{
 };
 
 /// Cloud-VM enrollment persistence (M13): bootstrap-token jti store
-/// and second-stage pickup staging.
+/// and second-stage pickup staging. M14 adds [`IssuedSvidStore`] for the
+/// rotation eligibility / revocation table.
 pub use enrollment::{
-    BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore,
-    PickupRedeemOutcome,
+    BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
+    IssuedSvidStore, PickupRedeemOutcome,
 };
 
 /// Executor capability advertisement persistence (M8.d).

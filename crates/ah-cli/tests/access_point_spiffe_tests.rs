@@ -1619,7 +1619,6 @@ async fn e2e_mutual_spiffe_auth() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
     use std::net::TcpListener;
-    use std::sync::Mutex;
 
     use ah_rest_server::enrollment::EnrollmentService;
     use ah_rest_server::enrollment::iid::AwsIidVerifier;
@@ -1675,7 +1674,6 @@ async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
         db: Arc::clone(&state.db),
         trust_domain: trust_domain.clone(),
         svid_ttl_secs: ah_rest_server::enrollment::DEFAULT_SVID_TTL_SECS,
-        issued_svid_serials: Arc::new(Mutex::new(std::collections::HashMap::new())),
     };
     state.enrollment_service = Some(enrollment.clone());
 
