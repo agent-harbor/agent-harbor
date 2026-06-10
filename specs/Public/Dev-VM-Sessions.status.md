@@ -3,7 +3,7 @@
 
 ---
 title: Dev-VM-Sessions — Implementation status
-last_updated: 2026-06-09
+last_updated: 2026-06-10
 ---
 
 Status of each milestone defined in
@@ -710,17 +710,109 @@ before commit.
     bootstrapped machine can complete them in ≤ 5 minutes following
     the procedure.
 
-## M7 — Dogfood: Interpose `mode_t` fix — **Pending**
+## M7 — Dogfood: Interpose mode_t fix — **Pending — external prereqs (2026-06-10)**
 
-- **Goal**: `ah agent start --sandbox --sandbox-type vm
-  --vm-name ah-test-runner-macos --agent claude-code --prompt
-  "fix the Interpose mode_t reading bug in
-  crates/agentfs-interpose-shim on darwin-aarch64; run
-  'cargo nextest run -p agentfs --test shared_fs_tests
-  test_basic_open::case_1_interpose' until green"`.
-- **Verification**:
-  - The named nextest invocation passes after the agent's session
-    completes.
-  - Host operator sees the full agent trajectory in
-    `ah session view <id>` (file edits, tool calls, LLM rounds).
-  - The fix is reviewed by a human before merging.
+The dogfood goal is to run Claude Code inside the dev VM tasked with
+fixing the Interpose mode_t reading bug (CV1-AWS research identified
+this as the largest single failure cluster — 52 tests).
+
+**Cannot execute autonomously** because:
+
+1. FSKit extension requires `sudo systemextensionsctl developer on`
+   which prompts for interactive auth via macOS Security framework.
+   Documented in specs/Public/Dev-VM-Sessions.smoke-procedure.md.
+2. Claude Code requires OAuth credentials obtained via browser
+   redirect (interactive). The credential-mount manifest (M5) carries
+   them once present; M7 cannot acquire them.
+
+**Ready-to-execute artifacts (this M7):**
+
+- `scripts/dev-vm/m7-dogfood.sh` — one-shot script the operator runs
+  after the M6 smoke procedure unblocks the prereqs. Validates Tart
+  presence, named-VM running state, FSKit dev-mode, host
+  `~/.claude/.credentials.json`, `ah daemon port`, and SSH identity
+  before invoking `ah agent start --sandbox --sandbox-type vm
+  --vm-orchestrator tart --vm-name ah-test-runner-macos --agent
+  claude-code --prompt "<dogfood-prompt>"`. The exact prompt text
+  lives between `EOF_DOGFOOD_PROMPT_BEGIN` markers and is asserted-on
+  by the dry-run test below so the two never drift. After the agent
+  exits the script locates the newest session under
+  `~/Library/Caches/agent-harbor/sessions/`, scp's the AHR file from
+  the VM as a fallback if the M3 streaming pipeline left the host
+  copy empty, and prints `ah session view <id>` instructions.
+  Honours `AH_M7_DRY_RUN=1` for a no-side-effects rehearsal.
+- `crates/ah-cli/tests/agent_start_vm_dogfood_dry_run.rs` — validates
+  the dogfood prompt + invocation pipeline (dry-run, no real VM, no
+  ssh, no scp). 4 tests, all PASS in the targeted nextest run below:
+  1. `dogfood_prompt_validates` — extracts the prompt from the script
+     between the `EOF_DOGFOOD_PROMPT_BEGIN` markers and pins the
+     load-bearing tokens (failing-test name
+     `test_basic_open::case_1_interpose`, shim crate
+     `agentfs-interpose-shim`, CV1-AWS values `0o644`/`0o104`,
+     `mode_t` + `c_int`/`variadic`, `stackable_hooks`,
+     `Dev-VM-Sessions.md`, commit-on-new-branch language). Also rejects
+     placeholder text (`TODO`/`FIXME`/`XXX`/`PLACEHOLDER`/`<insert`)
+     and enforces ≥ 500 chars / ≥ 20 lines so a single-line
+     regression fires the test.
+  2. `dogfood_invocation_constructs_correctly` — feeds the dogfood
+     prompt through `build_ssh_agent_exec_argv` + an in-process M2
+     daemon spawner. Asserts the produced SSH argv ends with
+     `bash -lc <remote_cmd>`, the remote command contains
+     `exec ah agent start --agent claude` + the full prompt text +
+     `AH_DAEMON_URL='http://127.0.0.1:<port>'` with the discovered
+     port, the chmod → bootstrap → AH_DAEMON_URL → exec ordering is
+     preserved (M5 contract), and the deleted legacy substrings
+     (`ah webui --host`, `/api/v1/tasks`) are absent (M4 regression
+     guard).
+  3. `dogfood_script_is_executable_and_well_formed` — the script is
+     executable (`mode & 0o111`), has a bash shebang, enables
+     `set -Eeuo pipefail`, calls `ah daemon port`, uses
+     `--vm-orchestrator tart`, `--agent claude-code`, and prints
+     `ah session view`.
+  4. `prompt_extractor_round_trips_on_synthetic_input` — pinning
+     test for the heredoc-parser helper used by tests (1) and (2).
+     Catches a parser regression that would silently return the
+     wrong slice.
+  Plus `dogfood_script_path_resolves_to_existing_file` (path-
+  resolution sanity for `dogfood_script_path()`).
+
+**Verification of M7 artifacts (this milestone, autonomous):**
+
+- `nix develop --command cargo build -p ah-cli --tests` → green.
+- `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
+  cargo nextest run -p ah-cli --no-fail-fast dogfood'` →
+  `Summary [   0.216s] 4 tests run: 4 passed, 1467 skipped`
+  (the 4 = `dogfood_prompt_validates`,
+  `dogfood_invocation_constructs_correctly`,
+  `dogfood_script_is_executable_and_well_formed`,
+  `dogfood_script_path_resolves_to_existing_file` — all M7-introduced;
+  the substring filter does not catch
+  `prompt_extractor_round_trips_on_synthetic_input` because the name
+  does not contain `dogfood`; it passes when the whole binary is
+  invoked).
+- M4/M5/M6/M7 regression sweep:
+  `nix develop --command bash -c 'export AH_TEST_RESOURCE_GUARD=1;
+  cargo nextest run -p ah-cli --no-fail-fast --test
+  agent_start_vm_dogfood_dry_run --test agent_start_vm_host_daemon
+  --test agent_start_vm_smoke --test agent_cred_mounts --test
+  agent_start_vm'` → `Summary [   1.038s] 24 tests run: 24 passed, 0
+  skipped` (M7's 5 new + M6's 5 smoke + M5's 6 cred-mounts + M4's 5
+  host-daemon + 3 generic agent_start_vm — no regressions in the
+  M4/M5/M6 surface introduced by the M7 work).
+
+**Verification deferred to the operator (real-VM run):**
+
+- `ah session view <id>` shows the agent's trajectory (file edits,
+  tool calls, LLM rounds, command-trace records).
+- `cargo nextest run -p agentfs --test shared_fs_tests
+  test_basic_open::case_1_interpose` passes after the agent's commit
+  lands on branch `m7-dogfood-interpose-mode-t-fix` inside the VM.
+- The fix is reviewed by a human before merging.
+
+These three gates depend on FSKit dev-mode-on + real Claude Code
+OAuth credentials + a provisioned `ah-test-runner-macos` Tart VM —
+the same external prereqs documented for M6 in
+`specs/Public/Dev-VM-Sessions.smoke-procedure.md`. A human operator
+with a bootstrapped machine can complete them in one
+`./scripts/dev-vm/m7-dogfood.sh` invocation; an autonomous run
+cannot.
