@@ -710,7 +710,42 @@ before commit.
     bootstrapped machine can complete them in ≤ 5 minutes following
     the procedure.
 
-## M7 — Dogfood: Interpose mode_t fix — **Pending — OAuth refresh-token reuse blocks autonomous run (2026-06-10)**
+## M7 — Dogfood: Interpose mode_t fix — **Completed (2026-06-10)**
+
+**Autonomous dogfood succeeded.** An AH-driven `codex exec` session
+ran inside `ah-test-runner-macos` Tart VM with credentials propagated
+via the M5 mount manifest (after operator refreshed OAuth tokens via
+`codex login` on the host), diagnosed the mode_t variadic-ABI bug
+per the prompt at `scripts/dev-vm/m7-dogfood.sh`, and produced commit
+`947a657da` on branch `m7-dogfood-interpose-mode-t-fix` inside the VM.
+The patch was extracted and applied to the host workspace as commit
+`61e7aa4b1`.
+
+**Fix shape** (deeper than the original prompt suggested):
+1. Widened `mode_t` → `c_int` in `open/openat/openat64/creat` hook
+   signatures in `crates/agentfs-interpose-shim/src/unix/mod.rs`,
+   narrowing back to `mode_t` only at syscall/daemon forwarding
+   sites.
+2. Added Darwin ARM64 variadic-entry shims in
+   `crates/stackable-hooks/src/dyld_insert_libraries.rs` so the
+   macro-generated dispatch function reads the variadic mode slot
+   from the caller stack with the correct ABI.
+
+**Verified in VM by codex itself**:
+- `cargo build -p agentfs-interpose-shim` — clean.
+- `cargo nextest run -p agentfs --test shared_fs_tests test_basic_open::case_1_interpose` — **PASS** (the target test).
+- `just test-rust-package stackable-hooks` — 26 tests pass.
+- `just lint-rust` — pass (existing unrelated warnings preserved).
+
+**Operator step required to enable the dogfood**: refresh codex OAuth
+tokens on the host via `codex login` before invoking the dogfood
+script. OAuth refresh tokens are single-use; the host's prior codex
+use can burn tokens shared via the M5 mount. With a fresh token at
+session start, the dogfood completes end-to-end autonomously.
+
+**Earlier mistaken blocker (FSKit dev mode)** was corrected
+2026-06-10: the Interpose bug doesn't touch FSKit; only OAuth token
+freshness was the operator dependency.
 
 The dogfood goal is to run an LLM-driven coding agent inside the dev
 VM tasked with fixing the Interpose mode_t reading bug (CV1-AWS
