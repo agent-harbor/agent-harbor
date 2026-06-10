@@ -57,6 +57,7 @@ use ah_local_db::{DelegatedAgentsStore, NewAuditLogEntry};
 use chrono::{DateTime, Utc};
 use sqlx::AnyPool;
 
+use crate::output_filter::{FilterDecision, MutationRecord, OutputFilterChain};
 use crate::tool_gateway::AuditWriterError;
 
 // =====================================================================
@@ -199,6 +200,28 @@ pub enum OutboundRejectReason {
         /// Enqueuer-supplied diagnostic.
         message: String,
     },
+    /// An entry in the F.11 output filter chain blocked the outbound
+    /// (PII pattern, API-key shape, internal-URL match, custom regex,
+    /// or the auto-injected `cannot_impersonate` filter). The
+    /// `filter_name` is the display tag of the filter that fired
+    /// (`"PiiPattern"`, `"ApiKeyShape"`, ...); `reason` is the
+    /// human-readable diagnostic recorded in the
+    /// `policy_violation` audit row payload.
+    OutputFilterBlocked {
+        /// Display tag of the filter that blocked the outbound.
+        filter_name: String,
+        /// Human-readable diagnostic for the audit row + caller log.
+        reason: String,
+    },
+    /// The agent's `output_filters` configuration contained a regex
+    /// that failed to compile. The dispatcher fails closed: an outbound
+    /// that requires a filter chain that cannot be built is rejected
+    /// rather than dispatched without the filter. Operator must fix the
+    /// config before the agent can resume sending.
+    OutputFilterCompileFailed {
+        /// Diagnostic from the filter compiler.
+        message: String,
+    },
 }
 
 impl OutboundRejectReason {
@@ -213,6 +236,10 @@ impl OutboundRejectReason {
             OutboundRejectReason::TransportError { .. } => "transport_error",
             OutboundRejectReason::DraftEnqueuerNotAvailable => "draft_enqueuer_not_available",
             OutboundRejectReason::DraftEnqueueFailed { .. } => "draft_enqueue_failed",
+            OutboundRejectReason::OutputFilterBlocked { .. } => "output_filter_blocked",
+            OutboundRejectReason::OutputFilterCompileFailed { .. } => {
+                "output_filter_compile_failed"
+            }
         }
     }
 }
@@ -882,7 +909,11 @@ impl DraftEnqueuer for TestDraftEnqueuer {
 pub trait OutboundAuditWriter: Send + Sync {
     /// Record an accepted outbound. Persisted with `kind = "outbound"`
     /// and a payload containing the outbound kind, install id,
-    /// target reference, and adapter receipt.
+    /// target reference, and adapter receipt. `mutations` is the
+    /// (possibly empty) list of F.11 output-filter mutations that
+    /// rewrote the body before transport; the writer encodes them
+    /// into the payload for audit replay.
+    #[allow(clippy::too_many_arguments)]
     async fn record_outbound_sent(
         &self,
         session_id: &str,
@@ -891,6 +922,7 @@ pub trait OutboundAuditWriter: Send + Sync {
         install_id: &ChatOrgInstallId,
         target_reference: &serde_json::Value,
         receipt: &OutboundReceipt,
+        mutations: &[MutationRecord],
     ) -> Result<(), AuditWriterError>;
 
     /// Record a rejected outbound. Persisted with
@@ -910,7 +942,10 @@ pub trait OutboundAuditWriter: Send + Sync {
     /// `kind = "draft"` and a payload containing the outbound kind +
     /// install id + draft id. `pending=true` is included so log
     /// readers can distinguish enqueue rows from later approve /
-    /// reject / send rows.
+    /// reject / send rows. `mutations` is the (possibly empty) list
+    /// of F.11 output-filter mutations that rewrote the body before
+    /// the draft was persisted.
+    #[allow(clippy::too_many_arguments)]
     async fn record_outbound_drafted(
         &self,
         session_id: &str,
@@ -919,6 +954,7 @@ pub trait OutboundAuditWriter: Send + Sync {
         install_id: &ChatOrgInstallId,
         target_reference: &serde_json::Value,
         draft_id: &str,
+        mutations: &[MutationRecord],
     ) -> Result<(), AuditWriterError>;
 }
 
@@ -954,6 +990,7 @@ fn outbound_kind_tag(kind: OutboundKind) -> &'static str {
 
 #[async_trait::async_trait]
 impl OutboundAuditWriter for StoreBackedOutboundAuditWriter {
+    #[allow(clippy::too_many_arguments)]
     async fn record_outbound_sent(
         &self,
         session_id: &str,
@@ -962,9 +999,10 @@ impl OutboundAuditWriter for StoreBackedOutboundAuditWriter {
         install_id: &ChatOrgInstallId,
         target_reference: &serde_json::Value,
         receipt: &OutboundReceipt,
+        mutations: &[MutationRecord],
     ) -> Result<(), AuditWriterError> {
         let store = DelegatedAgentsStore::new(self.pool.as_ref());
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "kind": outbound_kind_tag(kind),
             "install_id": install_id,
             "target_reference": target_reference,
@@ -972,6 +1010,14 @@ impl OutboundAuditWriter for StoreBackedOutboundAuditWriter {
             "sent_at": receipt.sent_at,
             "adapter_extras": receipt.adapter_extras,
         });
+        if !mutations.is_empty() {
+            if let serde_json::Value::Object(ref mut obj) = payload {
+                obj.insert(
+                    "output_filter_mutations".into(),
+                    encode_mutations(mutations),
+                );
+            }
+        }
         store
             .record_audit_log(&NewAuditLogEntry {
                 delegated_agent_id: delegated_agent_id.to_string(),
@@ -1009,6 +1055,7 @@ impl OutboundAuditWriter for StoreBackedOutboundAuditWriter {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn record_outbound_drafted(
         &self,
         session_id: &str,
@@ -1017,15 +1064,24 @@ impl OutboundAuditWriter for StoreBackedOutboundAuditWriter {
         install_id: &ChatOrgInstallId,
         target_reference: &serde_json::Value,
         draft_id: &str,
+        mutations: &[MutationRecord],
     ) -> Result<(), AuditWriterError> {
         let store = DelegatedAgentsStore::new(self.pool.as_ref());
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "kind": outbound_kind_tag(kind),
             "install_id": install_id,
             "target_reference": target_reference,
             "draft_id": draft_id,
             "pending": true,
         });
+        if !mutations.is_empty() {
+            if let serde_json::Value::Object(ref mut obj) = payload {
+                obj.insert(
+                    "output_filter_mutations".into(),
+                    encode_mutations(mutations),
+                );
+            }
+        }
         store
             .record_audit_log(&NewAuditLogEntry {
                 delegated_agent_id: delegated_agent_id.to_string(),
@@ -1039,6 +1095,26 @@ impl OutboundAuditWriter for StoreBackedOutboundAuditWriter {
             .map_err(|e| AuditWriterError::Store(e.to_string()))?;
         Ok(())
     }
+}
+
+/// Encode the F.11 output-filter mutations as a JSON array suitable
+/// for embedding in an audit-row payload. Each record is one object
+/// with `filter_name`, `original_excerpt`, `replacement`, and a
+/// two-element `byte_range` array.
+fn encode_mutations(mutations: &[MutationRecord]) -> serde_json::Value {
+    serde_json::Value::Array(
+        mutations
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "filter_name": m.filter_name,
+                    "original_excerpt": m.original_excerpt,
+                    "replacement": m.replacement,
+                    "byte_range": [m.byte_range.0, m.byte_range.1],
+                })
+            })
+            .collect(),
+    )
 }
 
 fn reject_payload(kind: OutboundKind, reason: &OutboundRejectReason) -> serde_json::Value {
@@ -1094,6 +1170,19 @@ fn reject_payload(kind: OutboundKind, reason: &OutboundRejectReason) -> serde_js
         OutboundRejectReason::DraftEnqueueFailed { message } => {
             obj.insert("message".into(), serde_json::Value::String(message.clone()));
         }
+        OutboundRejectReason::OutputFilterBlocked {
+            filter_name,
+            reason: r,
+        } => {
+            obj.insert(
+                "filter_name".into(),
+                serde_json::Value::String(filter_name.clone()),
+            );
+            obj.insert("filter_reason".into(), serde_json::Value::String(r.clone()));
+        }
+        OutboundRejectReason::OutputFilterCompileFailed { message } => {
+            obj.insert("message".into(), serde_json::Value::String(message.clone()));
+        }
     }
     serde_json::Value::Object(obj)
 }
@@ -1114,6 +1203,8 @@ pub struct TestOutboundSentEntry {
     pub target_reference: serde_json::Value,
     /// Adapter receipt.
     pub receipt: OutboundReceipt,
+    /// F.11 output-filter mutations applied before transport.
+    pub mutations: Vec<MutationRecord>,
 }
 
 /// One recorded outbound-rejected audit entry collected by
@@ -1149,6 +1240,9 @@ pub struct TestOutboundDraftedEntry {
     pub target_reference: serde_json::Value,
     /// `delegated_agent_pending_drafts.id` returned by the enqueuer.
     pub draft_id: String,
+    /// F.11 output-filter mutations applied before the draft was
+    /// persisted.
+    pub mutations: Vec<MutationRecord>,
 }
 
 /// In-memory [`OutboundAuditWriter`] used by F.8 / F.9 unit tests.
@@ -1183,6 +1277,7 @@ impl TestOutboundAuditWriter {
 
 #[async_trait::async_trait]
 impl OutboundAuditWriter for TestOutboundAuditWriter {
+    #[allow(clippy::too_many_arguments)]
     async fn record_outbound_sent(
         &self,
         session_id: &str,
@@ -1191,6 +1286,7 @@ impl OutboundAuditWriter for TestOutboundAuditWriter {
         install_id: &ChatOrgInstallId,
         target_reference: &serde_json::Value,
         receipt: &OutboundReceipt,
+        mutations: &[MutationRecord],
     ) -> Result<(), AuditWriterError> {
         self.sent
             .lock()
@@ -1202,6 +1298,7 @@ impl OutboundAuditWriter for TestOutboundAuditWriter {
                 install_id: install_id.clone(),
                 target_reference: target_reference.clone(),
                 receipt: receipt.clone(),
+                mutations: mutations.to_vec(),
             });
         Ok(())
     }
@@ -1227,6 +1324,7 @@ impl OutboundAuditWriter for TestOutboundAuditWriter {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn record_outbound_drafted(
         &self,
         session_id: &str,
@@ -1235,6 +1333,7 @@ impl OutboundAuditWriter for TestOutboundAuditWriter {
         install_id: &ChatOrgInstallId,
         target_reference: &serde_json::Value,
         draft_id: &str,
+        mutations: &[MutationRecord],
     ) -> Result<(), AuditWriterError> {
         self.drafted
             .lock()
@@ -1246,6 +1345,7 @@ impl OutboundAuditWriter for TestOutboundAuditWriter {
                 install_id: install_id.clone(),
                 target_reference: target_reference.clone(),
                 draft_id: draft_id.to_string(),
+                mutations: mutations.to_vec(),
             });
         Ok(())
     }
@@ -1379,15 +1479,24 @@ impl OutboundDispatcher {
     /// Dispatch an outbound. Performs:
     ///
     /// 1. Install allowlist check.
-    /// 2. Identity-boundary (`cannot_impersonate`) check.
-    /// 3. Policy branch: Autonomous (send), Hybrid (send if kind is
+    /// 2. Identity-boundary (`cannot_impersonate`) check (F.8
+    ///    pre-LLM detector).
+    /// 3. F.11 output-filter chain (PII patterns, API-key shapes,
+    ///    internal-URL blocklist, keyword blocklist, custom regex,
+    ///    plus the auto-injected `cannot_impersonate` post-rendering
+    ///    defense). Blocks abort the dispatch; mutations rewrite the
+    ///    body before it reaches the transport / draft enqueuer.
+    /// 4. Policy branch: Autonomous (send), Hybrid (send if kind is
     ///    in `autonomous_kinds`; else enqueue draft),
     ///    DraftForApproval (enqueue draft).
     ///
     /// Records an `outbound` audit row on success,
     /// `policy_violation` on every reject path, and `draft` when the
-    /// outbound is queued for approval (F.9).
-    pub async fn dispatch(&self, outbound: PendingOutbound) -> OutboundDecision {
+    /// outbound is queued for approval (F.9). The F.11
+    /// `MutationRecord` list is persisted in the `outbound` / `draft`
+    /// row payload as `output_filter_mutations` so an auditor can
+    /// replay what was rewritten.
+    pub async fn dispatch(&self, mut outbound: PendingOutbound) -> OutboundDecision {
         // Step 1: install allowlist.
         if !self.delegated_agent.ampa_adapter_installs.contains(&outbound.target_install_id) {
             let reason = OutboundRejectReason::InstallNotInAllowlist {
@@ -1397,7 +1506,7 @@ impl OutboundDispatcher {
             return OutboundDecision::Rejected(reason);
         }
 
-        // Step 2: identity boundary.
+        // Step 2: identity boundary (F.8 pre-dispatch detector).
         if let Some(handle) =
             detect_impersonation(&outbound.body, &self.delegated_agent.cannot_impersonate)
         {
@@ -1408,22 +1517,57 @@ impl OutboundDispatcher {
             return OutboundDecision::Rejected(reason);
         }
 
-        // Step 3: policy branch.
+        // Step 3: F.11 output filter chain (layer 4 of the security
+        // architecture). Build the chain from the agent snapshot,
+        // then run it against the outbound body. Blocks abort the
+        // dispatch; mutations rewrite the body before it reaches
+        // either the autonomous transport or the F.9 draft path.
+        let mutations = match OutputFilterChain::compile(self.delegated_agent.as_ref()) {
+            Ok(chain) => match chain.evaluate(&outbound.body) {
+                FilterDecision::Pass(filtered) => {
+                    outbound.body = filtered.body;
+                    filtered.mutations
+                }
+                FilterDecision::Block {
+                    filter_name,
+                    reason: filter_reason,
+                } => {
+                    let reason = OutboundRejectReason::OutputFilterBlocked {
+                        filter_name,
+                        reason: filter_reason,
+                    };
+                    self.record_reject(&outbound, &reason).await;
+                    return OutboundDecision::Rejected(reason);
+                }
+            },
+            Err(err) => {
+                // Fail closed: a misconfigured filter chain MUST
+                // block dispatch rather than silently letting the
+                // outbound through unfiltered.
+                let reason = OutboundRejectReason::OutputFilterCompileFailed {
+                    message: err.to_string(),
+                };
+                self.record_reject(&outbound, &reason).await;
+                return OutboundDecision::Rejected(reason);
+            }
+        };
+
+        // Step 4: policy branch.
         match &self.delegated_agent.outbound_policy {
-            OutboundPolicy::Autonomous => self.send_autonomous(outbound).await,
+            OutboundPolicy::Autonomous => self.send_autonomous(outbound, mutations).await,
             OutboundPolicy::Hybrid {
                 autonomous_kinds,
                 approver_user_ids,
                 approval_timeout_secs,
             } => {
                 if autonomous_kinds.contains(&outbound.kind) {
-                    self.send_autonomous(outbound).await
+                    self.send_autonomous(outbound, mutations).await
                 } else {
                     // F.9 draft path: kind is NOT in the autonomous
                     // subset, so route to human approval.
                     let approvers = approver_user_ids.clone();
                     let timeout = *approval_timeout_secs;
-                    self.enqueue_draft(outbound, approvers, timeout).await
+                    self.enqueue_draft(outbound, approvers, timeout, mutations).await
                 }
             }
             OutboundPolicy::DraftForApproval {
@@ -1432,7 +1576,7 @@ impl OutboundDispatcher {
             } => {
                 let approvers = approver_user_ids.clone();
                 let timeout = *approval_timeout_secs;
-                self.enqueue_draft(outbound, approvers, timeout).await
+                self.enqueue_draft(outbound, approvers, timeout, mutations).await
             }
         }
     }
@@ -1447,6 +1591,7 @@ impl OutboundDispatcher {
         outbound: PendingOutbound,
         approver_user_ids: Vec<String>,
         approval_timeout_secs: u32,
+        mutations: Vec<MutationRecord>,
     ) -> OutboundDecision {
         // Both the enqueuer and the session snapshot must be present
         // for the F.9 path to make sense. Deployments without them
@@ -1475,7 +1620,7 @@ impl OutboundDispatcher {
             .await
         {
             Ok(draft_id) => {
-                self.record_drafted(&outbound, &draft_id).await;
+                self.record_drafted(&outbound, &draft_id, &mutations).await;
                 OutboundDecision::Drafted { draft_id }
             }
             Err(err) => {
@@ -1492,10 +1637,14 @@ impl OutboundDispatcher {
     // Internals
     // -----------------------------------------------------------------
 
-    async fn send_autonomous(&self, outbound: PendingOutbound) -> OutboundDecision {
+    async fn send_autonomous(
+        &self,
+        outbound: PendingOutbound,
+        mutations: Vec<MutationRecord>,
+    ) -> OutboundDecision {
         match self.transport.send(&outbound.target_install_id, &outbound).await {
             Ok(receipt) => {
-                self.record_sent(&outbound, &receipt).await;
+                self.record_sent(&outbound, &receipt, &mutations).await;
                 OutboundDecision::Sent(receipt)
             }
             Err(err) => {
@@ -1524,11 +1673,43 @@ impl OutboundDispatcher {
     /// update the draft row with `sent_at` + `platform_message_id`.
     pub async fn send_for_draft(
         &self,
-        outbound: PendingOutbound,
+        mut outbound: PendingOutbound,
     ) -> Result<OutboundReceipt, OutboundRejectReason> {
+        // F.11: re-run the output-filter chain on the post-approval
+        // body. The EditAndApprove path lets a human rewrite the
+        // body, which could introduce new violations; the spec
+        // requires every outbound (autonomous OR post-draft-approve)
+        // to pass through the chain.
+        let mutations = match OutputFilterChain::compile(self.delegated_agent.as_ref()) {
+            Ok(chain) => match chain.evaluate(&outbound.body) {
+                FilterDecision::Pass(filtered) => {
+                    outbound.body = filtered.body;
+                    filtered.mutations
+                }
+                FilterDecision::Block {
+                    filter_name,
+                    reason: filter_reason,
+                } => {
+                    let reason = OutboundRejectReason::OutputFilterBlocked {
+                        filter_name,
+                        reason: filter_reason,
+                    };
+                    self.record_reject(&outbound, &reason).await;
+                    return Err(reason);
+                }
+            },
+            Err(err) => {
+                let reason = OutboundRejectReason::OutputFilterCompileFailed {
+                    message: err.to_string(),
+                };
+                self.record_reject(&outbound, &reason).await;
+                return Err(reason);
+            }
+        };
+
         match self.transport.send(&outbound.target_install_id, &outbound).await {
             Ok(receipt) => {
-                self.record_sent(&outbound, &receipt).await;
+                self.record_sent(&outbound, &receipt, &mutations).await;
                 Ok(receipt)
             }
             Err(err) => {
@@ -1541,7 +1722,12 @@ impl OutboundDispatcher {
         }
     }
 
-    async fn record_sent(&self, outbound: &PendingOutbound, receipt: &OutboundReceipt) {
+    async fn record_sent(
+        &self,
+        outbound: &PendingOutbound,
+        receipt: &OutboundReceipt,
+        mutations: &[MutationRecord],
+    ) {
         if let Err(err) = self
             .audit_writer
             .record_outbound_sent(
@@ -1551,6 +1737,7 @@ impl OutboundDispatcher {
                 &outbound.target_install_id,
                 &outbound.target_reference,
                 receipt,
+                mutations,
             )
             .await
         {
@@ -1563,7 +1750,12 @@ impl OutboundDispatcher {
         }
     }
 
-    async fn record_drafted(&self, outbound: &PendingOutbound, draft_id: &str) {
+    async fn record_drafted(
+        &self,
+        outbound: &PendingOutbound,
+        draft_id: &str,
+        mutations: &[MutationRecord],
+    ) {
         if let Err(err) = self
             .audit_writer
             .record_outbound_drafted(
@@ -1573,6 +1765,7 @@ impl OutboundDispatcher {
                 &outbound.target_install_id,
                 &outbound.target_reference,
                 draft_id,
+                mutations,
             )
             .await
         {

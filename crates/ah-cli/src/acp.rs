@@ -41,8 +41,6 @@ use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, 
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::Mutex as AsyncMutex;
-#[cfg(unix)]
-use tokio::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::warn;
 use url::Url;

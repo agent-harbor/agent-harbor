@@ -49,6 +49,7 @@ pub mod engagement;
 pub mod error;
 pub mod manager;
 pub mod outbound;
+pub mod output_filter;
 pub mod reaper;
 pub mod sandbox;
 pub mod scope_key;
@@ -80,6 +81,10 @@ pub use outbound::{
     TestOutboundDraftedEntry, TestOutboundRejectedEntry, TestOutboundSentEntry,
     TestOutboundTransport, TestSendCall, TestUiAutomationSendCall, TestUiAutomationSender,
     TransportError, UiAutomationSender, detect_impersonation,
+};
+pub use output_filter::{
+    CompileError as OutputFilterCompileError, FilterDecision, FilteredBody, MutationRecord,
+    OutputFilterChain, REDACTED_PLACEHOLDER,
 };
 pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper};
 pub use sandbox::{

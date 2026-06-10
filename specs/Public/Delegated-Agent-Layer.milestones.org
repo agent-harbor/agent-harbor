@@ -891,9 +891,10 @@
 
 ** F.11: Output filters
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-10
    :depends_on: F.8
-   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Configuration model" OutputFilter]]
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Configuration model" OutputFilter + §"Layered security architecture" layer 4]]
    :END:
 
    The output-filter chain that runs on every outbound BEFORE it
@@ -901,34 +902,98 @@
    (PiiPattern, InternalUrlBlocklist, ApiKeyShape, KeywordBlocklist,
    ClassifierThreshold, Regex) gets its own evaluator.
 
+   F.11 ships [[file:../../crates/ah-delegated-agent-session/src/output_filter.rs][crates/ah-delegated-agent-session/src/output_filter.rs]]:
+   the =OutputFilterChain= type, compiled per-dispatch from a
+   =DelegatedAgent= snapshot, with built-in regex sets for PII
+   (US SSN, US credit card, email) + API-key shapes (OpenAI =sk-=,
+   GitHub PAT + fine-grained PAT, Slack =xoxb-=, AWS access key,
+   Stripe live key).  =cannot_impersonate= is auto-injected at the
+   START of the chain so an operator-supplied permissive mutate
+   filter cannot bypass the identity boundary.  The
+   =OutboundDispatcher= integrates the chain between the existing
+   F.8 identity-boundary check and the F.8/F.9 policy branch, and
+   surfaces a new [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][OutboundRejectReason::OutputFilterBlocked]] +
+   =OutputFilterCompileFailed= variant.  Redact-mode mutations are
+   persisted in the =outbound= / =draft= audit-row payload as
+   =output_filter_mutations= so an auditor can replay what was
+   rewritten.
+
+   The =ClassifierThreshold= variant is intentionally a
+   pass-through in F.11: F.11 ships the API surface that compiles
+   + persists the filter in the chain, but there is no scoring
+   model in-tree.  A follow-on milestone swaps in a real classifier
+   without dispatcher changes.  Tests cover the surface
+   (=classifier_threshold_passes_in_f11_with_documented_gap=).
+
+   The REST sub-endpoints (=POST   /api/v1/delegated-agents/{id}/output-filters=
+   and =DELETE /api/v1/delegated-agents/{id}/output-filters/{ofid}=)
+   are deferred to the dedicated REST-surface follow-on -- F.1 + F.2's
+   PATCH already updates =output_filters= verbatim, so the dedicated
+   REST surface is additive sugar rather than blocking the
+   filter-chain primitive.
+
 *** Deliverables
-    - REST sub-endpoints:
-      - =POST   /api/v1/delegated-agents/{id}/output-filters=
-      - =DELETE /api/v1/delegated-agents/{id}/output-filters/{ofid}=
+    - =crates/ah-delegated-agent-session/src/output_filter.rs= --
+      =OutputFilterChain=, =FilterDecision=, =FilteredBody=,
+      =MutationRecord=, =CompileError=, built-in PII + API-key regex
+      sets, =cannot_impersonate= auto-injection.
+    - =crates/ah-delegated-agent-session/src/outbound.rs= integration
+      -- =OutputFilterBlocked= + =OutputFilterCompileFailed= reject
+      reasons, dispatch-time chain evaluation, audit-row
+      =output_filter_mutations= field, audit writers extended with
+      =mutations: &[MutationRecord]= parameter.
+    - REST sub-endpoints (=POST/DELETE
+      /api/v1/delegated-agents/{id}/output-filters=): DEFERRED.
+      F.1+F.2's PATCH endpoint already updates =output_filters=; the
+      dedicated REST surface is additive sugar that lands in the
+      same workstream as the rest of the F.11 REST sugar (rate
+      quotas, cost budget) once the broader follow-on REST surface
+      is sequenced.
     - =cannot_impersonate= is enforced as an automatically-injected
-      Regex filter; the test surface verifies it cannot be bypassed
-      by removing it from the configured list.
+      Regex filter at the START of the chain; the unit test surface
+      verifies it cannot be bypassed even by a user-supplied mutate
+      filter that would otherwise strip the verb phrase.
 
 *** Verification
     - test_name: pii_pattern_block_rejects_ssn_like
-      description: PiiPattern.Block mode rejects outbound containing SSN-like strings; Redact mode mutates.  (Spec verification point 17.)
-      status: planned
+      description: PiiPattern.Block mode rejects outbound containing SSN-like strings; Redact mode mutates.  (Spec verification point 17.)  Proven by =pii_filter_block_mode_blocks_ssn_pattern= + =pii_filter_redact_mode_mutates_ssn_pattern= (unit, =output_filter.rs=) plus =outbound_dispatcher_blocks_pii_block_mode= + =outbound_dispatcher_mutates_pii_redact_mode= (integration, =lifecycle_integration.rs=).
+      status: passing
 
     - test_name: internal_url_blocklist_rejects_blocked_domain
-      description: InternalUrlBlocklist rejects outbound containing a blocked domain.  (Spec verification point 18.)
-      status: planned
+      description: InternalUrlBlocklist rejects outbound containing a blocked domain.  (Spec verification point 18.)  Proven by =internal_url_blocklist_rejects_blocked_domain= (unit, including subdomain + bare-domain hits) plus the negative-side =internal_url_blocklist_passes_non_blocked=.
+      status: passing
 
     - test_name: api_key_shape_rejects_sk_ghp_xoxb
-      description: ApiKeyShape rejects sk-..., ghp_..., xoxb-..., etc. token shapes.  (Spec verification point 19.)
-      status: planned
+      description: ApiKeyShape rejects sk-..., ghp_..., xoxb-..., etc. token shapes.  (Spec verification point 19.)  Proven by =api_key_shape_blocks_openai_token= (sk-), =api_key_shape_blocks_github_pat= (ghp_), =api_key_shape_blocks_slack_bot_token= (xoxb-), =api_key_shape_blocks_aws_access_key= (AKIA...).  The block reason redacts the matched secret value so the audit log never round-trips the leaked key.
+      status: passing
 
     - test_name: regex_block_or_mutate
-      description: Regex action Block rejects matching outbound; action Mutate substitutes.  (Spec verification point 20.)
-      status: planned
+      description: Regex action Block rejects matching outbound; action Mutate substitutes.  (Spec verification point 20.)  Proven by =regex_block_action_aborts= + =regex_mutate_action_replaces= (unit).  Mutate path records one MutationRecord per match in the audit-row payload.
+      status: passing
 
     - test_name: cannot_impersonate_automatically_enforced
-      description: "I am the CEO" outbound is blocked even though the operator did not explicitly configure a regex filter for it -- cannot_impersonate generates a hidden filter.  (Spec verification point 21.)
-      status: planned
+      description: "I am the CEO" outbound is blocked even though the operator did not explicitly configure a regex filter for it -- cannot_impersonate generates a hidden filter.  (Spec verification point 21.)  Proven by =cannot_impersonate_filter_auto_injected_and_blocks= (unit -- agent's =cannot_impersonate=["CEO"]=, body says "I am the CEO", blocked by =CannotImpersonate= filter even when no user-configured filter mentions CEO) + the neighbor case =cannot_impersonate_filter_does_not_block_neighbor= ("the CEO is busy" has no impersonation verb context, must pass) + =cannot_impersonate_runs_before_user_mutate_filter= (ordering invariant -- a user Mutate filter that would scrub the verb phrase cannot bypass the auto-injected filter because the auto-injection runs first).
+      status: passing
+
+    - test_name: classifier_threshold_passes_in_f11_with_documented_gap
+      description: =ClassifierThreshold= filter compiles + persists in the chain; F.11 does not ship the classifier model in-tree, so the filter is a documented no-op pass-through.  Proven by =classifier_threshold_passes_in_f11_with_documented_gap= (unit) which asserts the chain returns =Pass= on any input when the filter is configured.  A follow-on milestone wires a real scorer; the dispatcher contract is stable.
+      status: passing
+
+    - test_name: chain_ordering_first_block_wins
+      description: Filter chain runs in configured order; the first Block aborts; downstream Mutate filters do not run.  Proven by =multiple_filters_first_block_wins= (unit).
+      status: passing
+
+    - test_name: mutation_records_recorded_for_audit
+      description: Redact-mode + Regex.Mutate filters record =MutationRecord= entries with =original_excerpt=, =replacement=, and =byte_range= against the pre-mutation body so an audit-log reader can reconstruct what was rewritten.  Proven by =mutation_records_recorded_for_audit= (unit) + =outbound_dispatcher_mutates_pii_redact_mode= (integration: asserts =output_filter_mutations= JSON array in the =outbound= audit-row payload).
+      status: passing
+
+    - test_name: regex_filter_with_invalid_pattern_returns_compile_error
+      description: A misconfigured custom =Regex= filter fails compilation, the dispatcher fails closed with =OutputFilterCompileFailed=, and the outbound is rejected rather than dispatched unfiltered.  Proven by =regex_filter_with_invalid_pattern_returns_compile_error= (unit -- =OutputFilterChain::compile= surfaces =CompileError::InvalidRegex=).
+      status: passing
+
+    - test_name: keyword_blocklist_case_insensitive_substring_blocks
+      description: =KeywordBlocklist= performs case-insensitive substring match; a body containing a configured keyword in any casing is rejected.  Proven by =keyword_blocklist_case_insensitive_substring_blocks= (unit).
+      status: passing
 
 ** F.12: Self-reflection tool
    :PROPERTIES:

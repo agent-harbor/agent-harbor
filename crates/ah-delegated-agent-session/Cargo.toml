@@ -30,6 +30,9 @@ ah-notification-routing = { workspace = true }
 async-trait = { workspace = true }
 # Timestamps + expiry math.
 chrono = { workspace = true }
+# F.11 output-filter chain (PII patterns, API-key shapes, internal-URL
+# blocklist, custom regex, cannot_impersonate auto-injection).
+regex = "1.10"
 # serde for sandbox-handle round-tripping in tests / stub provisioner.
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1375,6 +1375,7 @@ dependencies = [
  "ah-notification-routing",
  "async-trait",
  "chrono",
+ "regex",
  "serde",
  "serde_json",
  "sqlx",

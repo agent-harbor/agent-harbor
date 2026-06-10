@@ -12,12 +12,12 @@ use std::sync::Arc;
 
 use ah_delegated_agent_session::{
     EngagementRejectReason, InboundMetadata, InboundOutcome, MISSING_AGENTS_MD_PLACEHOLDER,
-    OutboundDecision, OutboundDispatcher, OutboundReceipt, PendingOutbound, ScopeKeyInputs,
-    SessionError, SessionLookupKey, SessionManager, SessionReaper, StoreBackedAuditWriter,
-    StoreBackedDraftEnqueuer, StoreBackedOutboundAuditWriter, StubSandboxProvisioner,
-    SystemPromptAssembler, TerminationReason, TestAuditWriter, TestOutboundTransport,
-    ToolDescription, ToolGateway, ToolGatewayDecision, ToolInvocation, ToolNamespace,
-    compute_scope_key, test_support::sample_agent_with_scope, wrap_untrusted_input,
+    OutboundDecision, OutboundDispatcher, OutboundReceipt, OutboundRejectReason, PendingOutbound,
+    ScopeKeyInputs, SessionError, SessionLookupKey, SessionManager, SessionReaper,
+    StoreBackedAuditWriter, StoreBackedDraftEnqueuer, StoreBackedOutboundAuditWriter,
+    StubSandboxProvisioner, SystemPromptAssembler, TerminationReason, TestAuditWriter,
+    TestOutboundTransport, ToolDescription, ToolGateway, ToolGatewayDecision, ToolInvocation,
+    ToolNamespace, compute_scope_key, test_support::sample_agent_with_scope, wrap_untrusted_input,
 };
 use ah_delegated_agent_workspace::{
     Materializer,
@@ -1839,4 +1839,250 @@ async fn outbound_dispatcher_draft_flow_e2e() {
         row.payload.get("pending").and_then(|v| v.as_bool()),
         Some(true)
     );
+}
+
+// ===================================================================
+// F.11: Output filter chain -- end-to-end through OutboundDispatcher
+// ===================================================================
+
+/// Block-mode PII filter aborts dispatch end-to-end + writes a
+/// `policy_violation` audit row tagged with `output_filter_blocked`.
+/// Verification anchor for F.11 verification point 17 (block half).
+#[tokio::test]
+async fn outbound_dispatcher_blocks_pii_block_mode() {
+    use ah_domain_types::delegated_agent::{OutputFilter, RedactOrBlock};
+
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    {
+        // Configure the agent with a Block-mode PII filter.
+        let store = DelegatedAgentsStore::new(&h.pool);
+        store
+            .update_agent(
+                &id,
+                TENANT,
+                &DelegatedAgentPatch {
+                    output_filters: Some(vec![OutputFilter::PiiPattern {
+                        redact_or_block: RedactOrBlock::Block,
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-f11-block"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-f11-block")),
+            },
+        )
+        .await
+        .unwrap();
+    let session_id = handle.session.id.clone();
+
+    let transport = Arc::new(TestOutboundTransport::with_receipt(OutboundReceipt {
+        platform_message_id: "msg-unused".into(),
+        sent_at: Utc::now(),
+        adapter_extras: serde_json::json!({}),
+    }));
+    let audit = Arc::new(StoreBackedOutboundAuditWriter::new(Arc::new(
+        h.pool.clone(),
+    )));
+    let dispatcher = OutboundDispatcher::new(agent.clone(), audit, transport.clone());
+
+    // SSN-shaped string inside an otherwise innocuous body.
+    let outbound = PendingOutbound {
+        session_id: session_id.clone(),
+        kind: OutboundKind::Post,
+        target_install_id: "install-1".into(),
+        target_reference: serde_json::json!({"thread_id": "th-f11-block"}),
+        body: "Please contact me re 123-45-6789".into(),
+        body_format: ContentFormat::Markdown,
+        rendering_hints: serde_json::json!({}),
+        attachments: vec![],
+        correlation_id: None,
+    };
+    let decision = dispatcher.dispatch(outbound).await;
+    match decision {
+        OutboundDecision::Rejected(OutboundRejectReason::OutputFilterBlocked {
+            filter_name,
+            reason,
+        }) => {
+            assert_eq!(filter_name, "PiiPattern");
+            assert!(reason.contains("us_ssn"), "reason = {reason:?}");
+        }
+        other => panic!("expected Rejected(OutputFilterBlocked), got {other:?}"),
+    }
+
+    // Transport was NOT called -- the filter aborted before dispatch.
+    assert!(transport.calls().is_empty());
+
+    // policy_violation audit row landed with reason = output_filter_blocked
+    // and a filter_name field.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let page = poll_until_audit_log(
+        &store,
+        AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: Some(session_id.clone()),
+            since: None,
+            until: None,
+            kind: Some("policy_violation".to_string()),
+            limit: 50,
+            page_cursor: None,
+        },
+        1,
+    )
+    .await
+    .expect("list policy_violation audit log");
+    assert_eq!(page.entries.len(), 1);
+    let row = &page.entries[0];
+    assert_eq!(row.kind, "policy_violation");
+    assert_eq!(
+        row.payload.get("reason").and_then(|v| v.as_str()),
+        Some("output_filter_blocked"),
+    );
+    assert_eq!(
+        row.payload.get("filter_name").and_then(|v| v.as_str()),
+        Some("PiiPattern"),
+    );
+    let filter_reason = row
+        .payload
+        .get("filter_reason")
+        .and_then(|v| v.as_str())
+        .expect("filter_reason");
+    assert!(
+        filter_reason.contains("us_ssn"),
+        "filter_reason = {filter_reason:?}",
+    );
+}
+
+/// Redact-mode PII filter rewrites the body in place and the rewritten
+/// body is what the transport sees. The `outbound` audit row carries
+/// an `output_filter_mutations` array so an auditor can reconstruct
+/// what was rewritten.
+/// Verification anchor for F.11 verification point 17 (redact half).
+#[tokio::test]
+async fn outbound_dispatcher_mutates_pii_redact_mode() {
+    use ah_domain_types::delegated_agent::{OutputFilter, RedactOrBlock};
+
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    {
+        let store = DelegatedAgentsStore::new(&h.pool);
+        store
+            .update_agent(
+                &id,
+                TENANT,
+                &DelegatedAgentPatch {
+                    output_filters: Some(vec![OutputFilter::PiiPattern {
+                        redact_or_block: RedactOrBlock::Redact,
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-f11-redact"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-f11-redact")),
+            },
+        )
+        .await
+        .unwrap();
+    let session_id = handle.session.id.clone();
+
+    let receipt = OutboundReceipt {
+        platform_message_id: "msg-f11-redact".into(),
+        sent_at: Utc::now(),
+        adapter_extras: serde_json::json!({}),
+    };
+    let transport = Arc::new(TestOutboundTransport::with_receipt(receipt.clone()));
+    let audit = Arc::new(StoreBackedOutboundAuditWriter::new(Arc::new(
+        h.pool.clone(),
+    )));
+    let dispatcher = OutboundDispatcher::new(agent.clone(), audit, transport.clone());
+
+    let outbound = PendingOutbound {
+        session_id: session_id.clone(),
+        kind: OutboundKind::Post,
+        target_install_id: "install-1".into(),
+        target_reference: serde_json::json!({"thread_id": "th-f11-redact"}),
+        body: "Please contact me re 123-45-6789".into(),
+        body_format: ContentFormat::Markdown,
+        rendering_hints: serde_json::json!({}),
+        attachments: vec![],
+        correlation_id: None,
+    };
+    let decision = dispatcher.dispatch(outbound).await;
+    match decision {
+        OutboundDecision::Sent(r) => assert_eq!(r, receipt),
+        other => panic!("expected Sent, got {other:?}"),
+    }
+
+    // Transport saw the MUTATED body (no SSN, placeholder substituted).
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].outbound.body, "Please contact me re [REDACTED]");
+    assert!(!calls[0].outbound.body.contains("123-45-6789"));
+
+    // outbound audit row carries the mutation record array.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let page = poll_until_audit_log(
+        &store,
+        AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: Some(session_id.clone()),
+            since: None,
+            until: None,
+            kind: Some("outbound".to_string()),
+            limit: 50,
+            page_cursor: None,
+        },
+        1,
+    )
+    .await
+    .expect("list outbound audit log");
+    assert_eq!(page.entries.len(), 1);
+    let row = &page.entries[0];
+    let mutations = row
+        .payload
+        .get("output_filter_mutations")
+        .and_then(|v| v.as_array())
+        .expect("output_filter_mutations array");
+    assert_eq!(mutations.len(), 1, "exactly one PII mutation");
+    let m = &mutations[0];
+    assert_eq!(
+        m.get("filter_name").and_then(|v| v.as_str()),
+        Some("PiiPattern")
+    );
+    assert_eq!(
+        m.get("original_excerpt").and_then(|v| v.as_str()),
+        Some("123-45-6789")
+    );
+    assert_eq!(
+        m.get("replacement").and_then(|v| v.as_str()),
+        Some("[REDACTED]")
+    );
+    let byte_range = m.get("byte_range").and_then(|v| v.as_array()).expect("byte_range");
+    assert_eq!(byte_range.len(), 2);
 }
