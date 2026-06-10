@@ -36,11 +36,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::engagement::{
+    EngagementDecision, EngagementGateway, EngagementRejectReason, InboundMetadata,
+};
 use crate::error::{SessionError, TerminationReason};
 use crate::sandbox::{SandboxHandle, SandboxProvisioner, decode_handle, encode_handle};
 use crate::scope_key::ScopeKeyInputs;
 use crate::state_machine::SessionStateMachine;
 use crate::system_prompt::{AssembledSystemPrompt, SystemPromptAssembler};
+use crate::tool_gateway::AuditWriter;
 
 /// Per-host orchestrator for delegated-agent sessions.  Clone-cheap
 /// (every field is wrapped in `Arc`).
@@ -87,6 +91,45 @@ pub struct SessionHandle {
     /// True when this call provisioned a new session (false when
     /// reusing an existing active row).
     pub created: bool,
+}
+
+/// Result of [`SessionManager::handle_inbound`].  The engagement
+/// filter (F.7) gates session resolution: on `Accept` the inbound
+/// flows to a real session; on `Rejected` no session row is created
+/// and an `engagement_reject` audit row has already been recorded.
+///
+/// `Accepted` is intentionally larger than `Rejected` because most
+/// inbounds in production traffic flow down the Accept path; the
+/// outcome is consumed immediately by the dispatcher (no long-lived
+/// storage), so the size asymmetry has no allocator impact in
+/// practice.  We `Box` neither variant: keeping the handle inline
+/// matches what `get_or_create_session` already returns and keeps
+/// the call-site ergonomics consistent with F.4.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum InboundOutcome {
+    /// Engagement filter accepted; the inbound now has a session
+    /// (created or reused).
+    Accepted(SessionHandle),
+    /// Engagement filter rejected; no session row was created.
+    /// The reason carries the audit-grade detail the caller can
+    /// surface to dashboards or operator alerts.
+    Rejected(EngagementRejectReason),
+}
+
+impl InboundOutcome {
+    /// True for [`InboundOutcome::Accepted`].
+    pub fn is_accepted(&self) -> bool {
+        matches!(self, InboundOutcome::Accepted(_))
+    }
+
+    /// Borrow the underlying handle if accepted.
+    pub fn as_accepted(&self) -> Option<&SessionHandle> {
+        match self {
+            InboundOutcome::Accepted(h) => Some(h),
+            InboundOutcome::Rejected(_) => None,
+        }
+    }
 }
 
 /// Result of [`SessionManager::bootstrap_runtime`]: everything the
@@ -270,6 +313,40 @@ impl SessionManager {
             sandbox: sandbox_handle,
             created: true,
         })
+    }
+
+    /// Pre-session gate: evaluate the engagement filter (F.7), then
+    /// on `Accept` resolve or create the session via
+    /// [`Self::get_or_create_session`].
+    ///
+    /// On `Reject`, the engagement gateway writes an
+    /// `engagement_reject` audit row (no session row is created) and
+    /// this method returns [`InboundOutcome::Rejected`] carrying the
+    /// reason for the caller's dashboards / metrics.
+    ///
+    /// This is the canonical inbound entrypoint.  Downstream callers
+    /// (the AMPA inbound dispatcher) should ALWAYS go through this
+    /// method, NOT through `get_or_create_session` directly, so the
+    /// engagement filter cannot be bypassed.
+    ///
+    /// `audit_writer` is the same trait F.6 introduced for the Tool
+    /// Gateway; reuse a single writer per host so all delegated-agent
+    /// audit rows flow through one chokepoint.
+    pub async fn handle_inbound(
+        &self,
+        agent: &DelegatedAgent,
+        key: SessionLookupKey<'_>,
+        inbound: &InboundMetadata<'_>,
+        audit_writer: Arc<dyn AuditWriter>,
+    ) -> Result<InboundOutcome, SessionError> {
+        let gateway = EngagementGateway::new(agent.engagement_filter.clone(), audit_writer);
+        match gateway.evaluate(&agent.id, inbound).await {
+            EngagementDecision::Reject(reason) => Ok(InboundOutcome::Rejected(reason)),
+            EngagementDecision::Accept => {
+                let handle = self.get_or_create_session(agent, key).await?;
+                Ok(InboundOutcome::Accepted(handle))
+            }
+        }
     }
 
     /// Update `last_activity_at` and bump `expires_at`.  Called by

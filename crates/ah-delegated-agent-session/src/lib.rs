@@ -44,6 +44,7 @@
 
 #![deny(missing_docs)]
 
+pub mod engagement;
 pub mod error;
 pub mod manager;
 pub mod reaper;
@@ -57,8 +58,13 @@ pub mod tool_gateway;
 #[doc(hidden)]
 pub mod test_support;
 
+pub use engagement::{
+    EngagementDecision, EngagementGateway, EngagementRejectReason, InboundMetadata,
+};
 pub use error::{SessionError, TerminationReason};
-pub use manager::{SessionBootstrap, SessionHandle, SessionLookupKey, SessionManager};
+pub use manager::{
+    InboundOutcome, SessionBootstrap, SessionHandle, SessionLookupKey, SessionManager,
+};
 pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper};
 pub use sandbox::{
     ProvisionCall, SandboxError, SandboxHandle, SandboxProvisioner, StubSandboxProvisioner,
@@ -72,6 +78,6 @@ pub use system_prompt::{
 };
 pub use tool_gateway::{
     AcceptedInvocation, AuditWriter, AuditWriterError, StoreBackedAuditWriter, TestAuditEntry,
-    TestAuditWriter, ToolDescription, ToolGateway, ToolGatewayDecision, ToolInvocation,
-    ToolNamespace,
+    TestAuditWriter, TestEngagementAuditEntry, ToolDescription, ToolGateway, ToolGatewayDecision,
+    ToolInvocation, ToolNamespace,
 };

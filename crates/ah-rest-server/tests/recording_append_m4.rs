@@ -61,9 +61,7 @@ impl Drop for TestLog {
     }
 }
 
-async fn spawn_recording_server(
-    recordings_dir: &Path,
-) -> (String, Arc<Database>, JoinHandle<()>) {
+async fn spawn_recording_server(recordings_dir: &Path) -> (String, Arc<Database>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     drop(listener);

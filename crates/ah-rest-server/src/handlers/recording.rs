@@ -119,13 +119,10 @@ pub async fn append_recording(
         .await
         .map_err(IntoResponse::into_response)?;
 
-    let registry = state
-        .ahr_event_writers
-        .as_ref()
-        .ok_or_else(|| {
-            ServerError::NotImplemented("AHR event writer not configured on this server".into())
-                .into_response()
-        })?;
+    let registry = state.ahr_event_writers.as_ref().ok_or_else(|| {
+        ServerError::NotImplemented("AHR event writer not configured on this server".into())
+            .into_response()
+    })?;
 
     // Parse + validate the wire body first.  We want 400-class errors
     // (bad framing, header mismatches) to take precedence over
@@ -137,9 +134,7 @@ pub async fn append_recording(
         request.expected_frame_count,
         request.expected_last_event_seq,
     )
-    .map_err(|e| {
-        ServerError::BadRequest(format!("invalid frame buffer: {e}")).into_response()
-    })?;
+    .map_err(|e| ServerError::BadRequest(format!("invalid frame buffer: {e}")).into_response())?;
 
     // Resolve the recordings_index row (creating it on the very first
     // valid append for a session).  The HWM lives in this row.
@@ -311,12 +306,14 @@ struct AppendRequest {
 pub(crate) struct ValidatedFrameBatch {
     records: Vec<Record>,
     frame_count: usize,
+    #[allow(dead_code)] // parsed for completeness; downstream consumer pending
     last_event_seq: Option<u64>,
 }
 
 #[derive(serde::Deserialize)]
 struct LegacyRecordingAppendRequest {
     frames: serde_json::Value,
+    #[allow(dead_code)] // accepted on the wire for legacy clients; ignored
     #[serde(default, alias = "lastEventSeq")]
     last_event_seq: Option<u64>,
 }

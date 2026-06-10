@@ -41,9 +41,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::client::{
-    EnsureDaemonOptions, ensure_daemon_running, ensure_daemon_running_for_tests,
-};
+use crate::client::{EnsureDaemonOptions, ensure_daemon_running, ensure_daemon_running_for_tests};
 use crate::paths::{control_socket_path_from_env_or_default, pid_file_path_from_env_or_default};
 use crate::pidfile::read_pid_file;
 
@@ -78,11 +76,12 @@ impl CurrentPortOptions {
     /// [`current_port_with_options`].
     pub fn from_env() -> Result<Self> {
         let exe = std::env::current_exe().context("locating current executable")?;
-        let mut spawn_args: Vec<OsString> = Vec::with_capacity(4);
-        spawn_args.push(exe.into_os_string());
-        spawn_args.push("daemon".into());
-        spawn_args.push("serve".into());
-        spawn_args.push("--daemon-child".into());
+        let spawn_args: Vec<OsString> = vec![
+            exe.into_os_string(),
+            "daemon".into(),
+            "serve".into(),
+            "--daemon-child".into(),
+        ];
 
         let spawn_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
 

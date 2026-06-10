@@ -25,9 +25,7 @@ use anyhow::Result;
 use tempfile::TempDir;
 
 use ah_daemon::client::EnsureDaemonOptions;
-use ah_daemon::pidfile::{
-    DaemonPidFile, RestEndpoint, read_pid_file, write_pid_file_atomic,
-};
+use ah_daemon::pidfile::{DaemonPidFile, RestEndpoint, read_pid_file, write_pid_file_atomic};
 use ah_daemon::port::{CurrentPortOptions, current_port_with_options_for_tests};
 
 /// Shared scaffolding: a tempdir-owned set of paths + a spawn-count
@@ -79,9 +77,8 @@ impl DaemonFixture {
 fn inproc_spawner(
     spawn_count: Arc<AtomicUsize>,
     last_spawn_pid: Arc<AtomicU32>,
-) -> impl FnOnce(EnsureDaemonOptions) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
-+ Send
-+ 'static {
+) -> impl FnOnce(EnsureDaemonOptions) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + 'static
+{
     move |opts: EnsureDaemonOptions| {
         let spawn_count = spawn_count.clone();
         let last_spawn_pid = last_spawn_pid.clone();
@@ -153,12 +150,18 @@ async fn cold_start_spawns_daemon_and_returns_port() {
         "cold start must trigger exactly one spawn"
     );
     assert!(port != 0, "spawned daemon must advertise a non-zero port");
-    assert!(fx.pid_file.exists(), "PID file must be created at the configured path");
+    assert!(
+        fx.pid_file.exists(),
+        "PID file must be created at the configured path"
+    );
 
     let pf = read_pid_file(&fx.pid_file).expect("PID file readable");
     assert_eq!(pf.pid, fx.last_spawn_pid.load(Ordering::SeqCst));
     let rest = pf.rest.expect("PID file must carry a REST endpoint");
-    assert_eq!(rest.port, port, "PID file port must match current_port return value");
+    assert_eq!(
+        rest.port, port,
+        "PID file port must match current_port return value"
+    );
 }
 
 /// (2) Warm hit: a second `current_port` call must return the same port
@@ -194,7 +197,10 @@ async fn warm_hit_returns_same_port_without_respawn() {
     );
     // The PID recorded in the file must not have changed either.
     let pf = read_pid_file(&fx.pid_file).expect("PID file readable");
-    assert_eq!(pf.pid, first_pid, "PID file must still reference the original daemon");
+    assert_eq!(
+        pf.pid, first_pid,
+        "PID file must still reference the original daemon"
+    );
 }
 
 /// (3) Stale recovery: a PID file pointing at a dead PID must be

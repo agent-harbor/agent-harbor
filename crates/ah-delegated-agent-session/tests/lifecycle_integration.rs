@@ -11,9 +11,10 @@
 use std::sync::Arc;
 
 use ah_delegated_agent_session::{
-    MISSING_AGENTS_MD_PLACEHOLDER, ScopeKeyInputs, SessionError, SessionLookupKey, SessionManager,
-    SessionReaper, StoreBackedAuditWriter, StubSandboxProvisioner, SystemPromptAssembler,
-    TerminationReason, ToolDescription, ToolGateway, ToolGatewayDecision, ToolInvocation,
+    EngagementRejectReason, InboundMetadata, InboundOutcome, MISSING_AGENTS_MD_PLACEHOLDER,
+    ScopeKeyInputs, SessionError, SessionLookupKey, SessionManager, SessionReaper,
+    StoreBackedAuditWriter, StubSandboxProvisioner, SystemPromptAssembler, TerminationReason,
+    TestAuditWriter, ToolDescription, ToolGateway, ToolGatewayDecision, ToolInvocation,
     ToolNamespace, compute_scope_key, test_support::sample_agent_with_scope, wrap_untrusted_input,
 };
 use ah_delegated_agent_workspace::{
@@ -1313,4 +1314,203 @@ async fn prompt_injection_via_tool_call_blocked_at_gateway() {
     // (allowed) inbound can keep flowing.
     let session_after = store.get_session(&handle.session.id).await.unwrap().unwrap();
     assert_eq!(session_after.state, SessionState::Active);
+}
+
+// ===================================================================
+// F.7: Engagement filter pre-session gate
+// ===================================================================
+
+/// Helper: build an `InboundMetadata` from author + body with no
+/// reputation / age / followers / language / classifier signals.
+fn bare_inbound<'a>(body: &'a str, author: &'a str) -> InboundMetadata<'a> {
+    InboundMetadata {
+        body,
+        author_id: author,
+        author_reputation: None,
+        author_age_days: None,
+        author_followers: None,
+        detected_language: None,
+        spam_classifier_score: None,
+    }
+}
+
+#[tokio::test]
+async fn handle_inbound_accepts_runs_session_resolver() {
+    // Engagement filter is empty -> Accept; session is created.
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-engage-accept"));
+
+    let writer = Arc::new(TestAuditWriter::new());
+    let outcome = h
+        .manager
+        .handle_inbound(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-engage-accept")),
+            },
+            &bare_inbound("hello", "@alice"),
+            writer.clone(),
+        )
+        .await
+        .expect("handle_inbound");
+
+    let handle = match outcome {
+        InboundOutcome::Accepted(h) => h,
+        InboundOutcome::Rejected(r) => panic!("expected Accepted, got Rejected({r:?})"),
+    };
+    assert!(handle.created);
+    assert_eq!(handle.session.state, SessionState::Active);
+
+    // No engagement-reject audit row was written.
+    assert!(
+        writer.engagement_entries().is_empty(),
+        "Accept must not write engagement_reject audit row"
+    );
+
+    // The session row exists in the store.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let row = store.get_session(&handle.session.id).await.unwrap().unwrap();
+    assert_eq!(row.scope_key, scope_key);
+}
+
+#[tokio::test]
+async fn handle_inbound_rejects_skips_session_creation() {
+    // Engagement filter blocks `@spammer`; verify no session is
+    // created and the `engagement_reject` row lands in the
+    // store-backed audit log.
+    let h = build_harness().await;
+    // Seed the agent, then patch it to block @spammer.
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let mut agent = load_agent(&h.pool, &id).await;
+    agent.engagement_filter = ah_domain_types::delegated_agent::EngagementFilter {
+        block_authors: vec!["@spammer".into()],
+        ..ah_domain_types::delegated_agent::EngagementFilter::default()
+    };
+    let patch = DelegatedAgentPatch {
+        engagement_filter: Some(agent.engagement_filter.clone()),
+        ..DelegatedAgentPatch::default()
+    };
+    store.update_agent(&agent.id, TENANT, &patch).await.unwrap();
+    let agent = load_agent(&h.pool, &id).await;
+
+    // Store-backed writer so the audit row hits SQLite (proves the
+    // end-to-end persistence path).
+    let writer = Arc::new(StoreBackedAuditWriter::new(Arc::new(h.pool.clone())));
+
+    let scope_key = compute_scope_key(&agent, inputs("th-engage-reject"));
+    let outcome = h
+        .manager
+        .handle_inbound(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-engage-reject")),
+            },
+            &bare_inbound("spam content", "@spammer"),
+            writer,
+        )
+        .await
+        .expect("handle_inbound");
+
+    match outcome {
+        InboundOutcome::Rejected(EngagementRejectReason::BlockedAuthor { author_id }) => {
+            assert_eq!(author_id, "@spammer");
+        }
+        other => panic!("expected Rejected(BlockedAuthor), got {other:?}"),
+    }
+
+    // No session row was created for this scope_key (the count of
+    // sessions for the agent remains 0 -- nothing has been written
+    // by the engagement gate's path).
+    assert_eq!(store.count_active_sessions(&agent.id).await.unwrap(), 0);
+    assert!(
+        store
+            .find_active_session_by_scope(&agent.id, &scope_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Audit log shows an engagement_reject row.
+    let page = poll_until_audit_log(
+        &store,
+        AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: None,
+            since: None,
+            until: None,
+            kind: Some("engagement_reject".to_string()),
+            limit: 50,
+            page_cursor: None,
+        },
+        1,
+    )
+    .await
+    .expect("list engagement_reject");
+    assert_eq!(page.entries.len(), 1);
+    let row = &page.entries[0];
+    // session_id is None because the engagement filter runs BEFORE
+    // any session is created.
+    assert!(row.session_id.is_none());
+    assert_eq!(
+        row.payload.get("reason").and_then(|v| v.as_str()),
+        Some("blocked_author")
+    );
+    assert_eq!(
+        row.payload.get("author_id").and_then(|v| v.as_str()),
+        Some("@spammer")
+    );
+
+    // Calling handle_inbound AGAIN with the same inbound produces a
+    // second engagement_reject row (no caching at this layer; each
+    // inbound is evaluated independently).
+    let writer2 = Arc::new(StoreBackedAuditWriter::new(Arc::new(h.pool.clone())));
+    let outcome2 = h
+        .manager
+        .handle_inbound(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-engage-reject")),
+            },
+            &bare_inbound("spam content", "@spammer"),
+            writer2,
+        )
+        .await
+        .expect("handle_inbound second time");
+    assert!(matches!(outcome2, InboundOutcome::Rejected(_)));
+
+    let page2 = poll_until_audit_log(
+        &store,
+        AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: None,
+            since: None,
+            until: None,
+            kind: Some("engagement_reject".to_string()),
+            limit: 50,
+            page_cursor: None,
+        },
+        2,
+    )
+    .await
+    .expect("list engagement_reject after second call");
+    assert_eq!(
+        page2.entries.len(),
+        2,
+        "subsequent calls produce additional audit rows"
+    );
+
+    // And still no session row.
+    assert_eq!(store.count_active_sessions(&agent.id).await.unwrap(), 0);
 }

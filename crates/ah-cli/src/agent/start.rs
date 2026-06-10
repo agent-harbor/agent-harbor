@@ -4578,9 +4578,7 @@ impl AgentStartArgs {
                     if effective_guest == "macos" {
                         if let Ok(tart) = ah_vm::backends::tart::TartOrchestrator::new_macos() {
                             if tart.is_available() {
-                                tracing::info!(
-                                    "auto-detected Tart VM orchestrator (macOS guest)"
-                                );
+                                tracing::info!("auto-detected Tart VM orchestrator (macOS guest)");
                                 return Ok(Box::new(tart));
                             }
                         }
@@ -4589,16 +4587,12 @@ impl AgentStartArgs {
                     if effective_guest == "linux" {
                         if let Ok(lima) = ah_vm::backends::lima::LimaOrchestrator::new() {
                             if lima.is_available() {
-                                tracing::info!(
-                                    "auto-detected Lima VM orchestrator (Linux guest)"
-                                );
+                                tracing::info!("auto-detected Lima VM orchestrator (Linux guest)");
                                 return Ok(Box::new(lima));
                             }
                         }
                         // Tart also supports Linux-ARM guests as a fallback.
-                        if let Ok(tart) =
-                            ah_vm::backends::tart::TartOrchestrator::new_linux_arm()
-                        {
+                        if let Ok(tart) = ah_vm::backends::tart::TartOrchestrator::new_linux_arm() {
                             if tart.is_available() {
                                 tracing::info!(
                                     "auto-detected Tart VM orchestrator (Linux-ARM guest)"
@@ -4612,17 +4606,13 @@ impl AgentStartArgs {
                     // before giving up.
                     if let Ok(lima) = ah_vm::backends::lima::LimaOrchestrator::new() {
                         if lima.is_available() {
-                            tracing::info!(
-                                "auto-detected Lima VM orchestrator (fallback)"
-                            );
+                            tracing::info!("auto-detected Lima VM orchestrator (fallback)");
                             return Ok(Box::new(lima));
                         }
                     }
                     if let Ok(tart) = ah_vm::backends::tart::TartOrchestrator::new_macos() {
                         if tart.is_available() {
-                            tracing::info!(
-                                "auto-detected Tart VM orchestrator (fallback)"
-                            );
+                            tracing::info!("auto-detected Tart VM orchestrator (fallback)");
                             return Ok(Box::new(tart));
                         }
                     }
@@ -8644,6 +8634,7 @@ mod tests {
     }
 
     /// Probe the host for a `limactl` binary on PATH.
+    #[allow(dead_code)] // platform-gated helper; gating conditions evolve
     fn host_has_lima() -> bool {
         std::process::Command::new("limactl")
             .arg("--version")
@@ -8663,12 +8654,10 @@ mod tests {
             .expect("--vm-orchestrator tart must be accepted by validate_args");
 
         let args = vm_orch_test_args("vm", "lima", "auto");
-        args.validate_args()
-            .expect("--vm-orchestrator lima must still be accepted");
+        args.validate_args().expect("--vm-orchestrator lima must still be accepted");
 
         let args = vm_orch_test_args("vm", "auto", "auto");
-        args.validate_args()
-            .expect("--vm-orchestrator auto must still be accepted");
+        args.validate_args().expect("--vm-orchestrator auto must still be accepted");
 
         let args = vm_orch_test_args("vm", "definitely-not-a-backend", "auto");
         let err = args
@@ -8697,9 +8686,7 @@ mod tests {
         }
 
         let args = vm_orch_test_args("vm", "tart", "freebsd");
-        let err = args
-            .validate_args()
-            .expect_err("unknown --vm-guest-os value must be rejected");
+        let err = args.validate_args().expect_err("unknown --vm-guest-os value must be rejected");
         assert!(
             err.to_string().contains("Unsupported --vm-guest-os"),
             "unexpected error: {err}"
@@ -8774,10 +8761,7 @@ mod tests {
             match result {
                 Err(e) => {
                     let msg = e.to_string();
-                    assert!(
-                        msg.contains("Tart"),
-                        "error must mention Tart: {msg}"
-                    );
+                    assert!(msg.contains("Tart"), "error must mention Tart: {msg}");
                 }
                 Ok(orch) => panic!(
                     "create_vm_orchestrator must fail when `tart` is not on PATH; \

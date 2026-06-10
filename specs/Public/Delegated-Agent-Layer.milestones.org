@@ -475,15 +475,38 @@
 
 ** F.7: Engagement filter
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-09
    :depends_on: F.4
-   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Configuration model" EngagementFilter]]
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Configuration model" EngagementFilter + §"Session lifecycle" step 2]]
    :END:
 
    Pre-session filter applied to every inbound: cheap heuristics
    (followers, account age) plus content filters (block_keywords,
    spam_classifier_threshold) reject low-quality inbound before
-   spawning a session.
+   spawning a session.  Layer 7 of the security architecture
+   alongside the audit log for forensic traceability.
+
+   Ships [[file:../../crates/ah-delegated-agent-session/src/engagement.rs][=EngagementGateway=]] (configured from
+   =DelegatedAgent.engagement_filter=) + extends the F.6
+   =AuditWriter= trait with =record_engagement_reject= +
+   =SessionManager::handle_inbound= as the canonical inbound
+   entrypoint that gates session resolution behind the engagement
+   filter.  On Reject, no session is spawned and an
+   =engagement_reject= audit row is written (no =session_id= because
+   the gate runs before session creation).  On Accept, downstream
+   =get_or_create_session= is called as in F.4; the session-spawn
+   audit row covers that path so this layer does not double-log.
+
+   Check ordering is fixed: =block_authors= → =min_author_reputation=
+   → =min_author_age_days= → =min_followers= → =block_keywords=
+   (case-insensitive substring) → =allowed_languages= →
+   =spam_classifier_threshold= → =custom_rules= (placeholder, accept
+   for now -- the rule-expression evaluator is a future extension).
+   When optional metadata is absent (e.g. =author_reputation = None=)
+   the corresponding check is skipped rather than failed; the host
+   adapter may not always have the data and uncertainty is not a
+   rejection signal.
 
 *** Deliverables
     - REST sub-endpoints:
@@ -496,21 +519,74 @@
       - =PATCH  /api/v1/delegated-agents/{id}/engagement-filter= (full replace)
 
 *** Verification
-    - test_name: engagement_filter_rejects_low_follower_authors
-      description: Inbound from author below min_author_followers rejected without spawning a session; logged as engagement_reject.  (Spec verification point 13.)
-      status: planned
+    - test_name: engagement_filter_blocks_author_in_block_list
+      description: Inbound author in =block_authors= rejected with =BlockedAuthor= reason; audit row written.
+      status: passing
 
-    - test_name: engagement_filter_rejects_block_keywords
-      description: Inbound containing a block_keywords match rejected.  (Spec verification point 14.)
-      status: planned
+    - test_name: engagement_filter_accepts_when_no_filter_matches
+      description: Empty filter accepts every inbound; no audit row written on Accept.
+      status: passing
 
-    - test_name: engagement_filter_rejects_spam_threshold
-      description: Inbound matching spam_classifier_threshold rejected.  (Spec verification point 15.)
-      status: planned
+    - test_name: engagement_filter_rejects_low_reputation
+      description: =min_author_reputation=Some(50)=, =author_reputation=Some(10)= rejected with =AuthorBelowMinReputation=.
+      status: passing
+
+    - test_name: engagement_filter_skips_unknown_reputation
+      description: =min_author_reputation=Some(50)=, =author_reputation=None= accepted -- missing data is not a rejection signal.
+      status: passing
+
+    - test_name: engagement_filter_rejects_low_account_age
+      description: =min_author_age_days=Some(30)=, age below threshold rejected with =AuthorBelowMinAgeDays=.
+      status: passing
+
+    - test_name: engagement_filter_rejects_low_followers
+      description: =min_followers=Some(100)=, follower count below threshold rejected with =AuthorBelowMinFollowers=.  (Spec verification point 13.)
+      status: passing
+
+    - test_name: engagement_filter_rejects_blocked_keyword_case_insensitive
+      description: Body containing a =block_keywords= match (case-insensitive substring) rejected.  (Spec verification point 14.)
+      status: passing
+
+    - test_name: engagement_filter_rejects_disallowed_language
+      description: =allowed_languages=Some(["en"])=, =detected_language=Some("ru")= rejected with =LanguageNotAllowed=.
+      status: passing
+
+    - test_name: engagement_filter_skips_unknown_language
+      description: =allowed_languages=Some(["en"])=, =detected_language=None= accepted -- missing data is not a rejection signal.
+      status: passing
+
+    - test_name: engagement_filter_rejects_high_spam_score
+      description: =spam_classifier_threshold=Some(0.75)=, score 0.9 rejected with =SpamClassifierExceeded=.  (Spec verification point 15.)
+      status: passing
+
+    - test_name: engagement_filter_accepts_low_spam_score
+      description: Score below threshold (0.5 vs 0.75) accepted.
+      status: passing
+
+    - test_name: engagement_filter_multiple_rules_first_match_wins
+      description: Author matches BOTH =block_authors= and =min_author_reputation=; the first rule in the fixed evaluation order (=block_authors=) wins and is the recorded reason.
+      status: passing
+
+    - test_name: engagement_filter_custom_rules_are_no_op
+      description: Documents the placeholder behavior: =custom_rules= ride along on the config surface but the rule-expression evaluator is a future extension; even non-empty rules accept rather than silently block.
+      status: passing
+
+    - test_name: engagement_audit_writer_failure_does_not_change_decision
+      description: An =AuditWriter= that errors on persist does NOT change the engagement decision -- the security gate is independent of audit-log availability.
+      status: passing
+
+    - test_name: handle_inbound_accepts_runs_session_resolver
+      description: Integration: engagement filter accepts; =SessionManager::handle_inbound= forwards to =get_or_create_session= and returns =InboundOutcome::Accepted(handle)=; no =engagement_reject= row written.
+      status: passing
+
+    - test_name: handle_inbound_rejects_skips_session_creation
+      description: Integration: engagement filter rejects; no session row created; =engagement_reject= audit row written with =session_id=None= and =reason=blocked_author=; subsequent calls with the same inbound produce additional audit entries (no caching at this layer).
+      status: passing
 
     - test_name: engagement_filter_rate_limit_fails_closed
       description: Inbound past rate_inbound_per_hour rejected or queued; never silently dropped or allowed through.  (Spec verification point 16.)
-      status: planned
+      status: pending
+      note: =rate_inbound_per_hour= enforcement is the responsibility of F.13 (rate quotas + cost budget); F.7 covers only the EngagementFilter checks proper.  Tracked under F.13.
 
 ** F.8: Outbound policy -- autonomous mode
    :PROPERTIES:

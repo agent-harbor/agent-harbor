@@ -188,13 +188,19 @@ pub enum AuditWriterError {
     Store(String),
 }
 
-/// Append-only sink for tool-call audit entries.  Production callers
-/// pass a [`StoreBackedAuditWriter`]; tests pass a [`TestAuditWriter`].
+/// Append-only sink for delegated-agent audit entries.  Production
+/// callers pass a [`StoreBackedAuditWriter`]; tests pass a
+/// [`TestAuditWriter`].
 ///
 /// The trait is intentionally narrow: it only sees the fields the
 /// gateway needs to record, never the full [`DelegatedAgent`] or
 /// [`AcceptedInvocation`] payload.  The gateway shapes the JSON payload
 /// internally before calling.
+///
+/// Method surface:
+/// - [`AuditWriter::record_tool_call`] - F.6 Tool Gateway entry.
+/// - [`AuditWriter::record_engagement_reject`] - F.7 engagement
+///   filter entry; persisted with `kind = "engagement_reject"`.
 #[async_trait::async_trait]
 pub trait AuditWriter: Send + Sync {
     /// Record one tool-call attempt.  `kind = "tool_call"` for accepted
@@ -209,6 +215,19 @@ pub trait AuditWriter: Send + Sync {
         tool_name: &str,
         accepted: bool,
         reason: Option<&str>,
+    ) -> Result<(), AuditWriterError>;
+
+    /// Record one engagement-filter rejection.  The audit row is
+    /// persisted with `kind = "engagement_reject"` (no `session_id`
+    /// because the engagement filter runs BEFORE session creation).
+    /// Implementations are expected to wrap `payload` together with
+    /// `author_id` and `reason_tag` as the JSON payload column.
+    async fn record_engagement_reject(
+        &self,
+        delegated_agent_id: &str,
+        author_id: &str,
+        reason_tag: &str,
+        payload: serde_json::Value,
     ) -> Result<(), AuditWriterError>;
 }
 
@@ -259,9 +278,42 @@ impl AuditWriter for StoreBackedAuditWriter {
             .map_err(|e| AuditWriterError::Store(e.to_string()))?;
         Ok(())
     }
+
+    async fn record_engagement_reject(
+        &self,
+        delegated_agent_id: &str,
+        author_id: &str,
+        reason_tag: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), AuditWriterError> {
+        let store = DelegatedAgentsStore::new(self.pool.as_ref());
+        // The engagement-filter payload already carries `reason` +
+        // the structured fields; we extend it with author_id so
+        // operators paging the audit log can filter by author
+        // without parsing nested fields.
+        let mut payload = payload;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.entry("author_id")
+                .or_insert(serde_json::Value::String(author_id.to_string()));
+            obj.entry("reason").or_insert(serde_json::Value::String(reason_tag.to_string()));
+        }
+        store
+            .record_audit_log(&NewAuditLogEntry {
+                delegated_agent_id: delegated_agent_id.to_string(),
+                session_id: None,
+                ts: Utc::now(),
+                kind: "engagement_reject".to_string(),
+                payload,
+                redactions_applied: None,
+            })
+            .await
+            .map_err(|e| AuditWriterError::Store(e.to_string()))?;
+        Ok(())
+    }
 }
 
-/// One recorded audit entry collected by [`TestAuditWriter`].
+/// One recorded tool-call audit entry collected by
+/// [`TestAuditWriter`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestAuditEntry {
     /// Session id reported by the gateway.
@@ -276,11 +328,28 @@ pub struct TestAuditEntry {
     pub reason: Option<String>,
 }
 
+/// One recorded engagement-filter rejection entry collected by
+/// [`TestAuditWriter`].  F.7 tests inspect these via
+/// [`TestAuditWriter::engagement_entries`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestEngagementAuditEntry {
+    /// Delegated-agent id reported by the engagement gateway.
+    pub delegated_agent_id: String,
+    /// Inbound author identifier.
+    pub author_id: String,
+    /// Stable reason tag (e.g. `"blocked_author"`).
+    pub reason_tag: String,
+    /// Full JSON payload the gateway produced.
+    pub payload: serde_json::Value,
+}
+
 /// In-memory [`AuditWriter`] used by unit tests.  Records every call
-/// in an internal `Vec`; the test inspects with [`Self::entries`].
+/// in internal `Vec`s; the test inspects with [`Self::entries`]
+/// (tool-call) or [`Self::engagement_entries`] (engagement-reject).
 #[derive(Debug, Default)]
 pub struct TestAuditWriter {
     inner: Mutex<Vec<TestAuditEntry>>,
+    engagement_inner: Mutex<Vec<TestEngagementAuditEntry>>,
 }
 
 impl TestAuditWriter {
@@ -289,9 +358,15 @@ impl TestAuditWriter {
         Self::default()
     }
 
-    /// Snapshot of all recorded entries in insertion order.
+    /// Snapshot of all recorded tool-call entries in insertion order.
     pub fn entries(&self) -> Vec<TestAuditEntry> {
         self.inner.lock().expect("test audit writer mutex").clone()
+    }
+
+    /// Snapshot of all recorded engagement-reject entries in
+    /// insertion order.
+    pub fn engagement_entries(&self) -> Vec<TestEngagementAuditEntry> {
+        self.engagement_inner.lock().expect("test audit writer mutex").clone()
     }
 }
 
@@ -312,6 +387,24 @@ impl AuditWriter for TestAuditWriter {
             accepted,
             reason: reason.map(str::to_string),
         });
+        Ok(())
+    }
+
+    async fn record_engagement_reject(
+        &self,
+        delegated_agent_id: &str,
+        author_id: &str,
+        reason_tag: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), AuditWriterError> {
+        self.engagement_inner.lock().expect("test audit writer mutex").push(
+            TestEngagementAuditEntry {
+                delegated_agent_id: delegated_agent_id.to_string(),
+                author_id: author_id.to_string(),
+                reason_tag: reason_tag.to_string(),
+                payload,
+            },
+        );
         Ok(())
     }
 }

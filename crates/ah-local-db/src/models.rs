@@ -1119,11 +1119,7 @@ impl<'a> RecordingsIndexStore<'a> {
     /// Bump the high-water-mark for a session.  Skipped silently if
     /// the new value is not greater than the existing one (which makes
     /// the call idempotent under re-posts of overlapping batches).
-    pub async fn bump_acknowledged_seq(
-        &self,
-        session_id: &str,
-        new_seq: i64,
-    ) -> crate::Result<()> {
+    pub async fn bump_acknowledged_seq(&self, session_id: &str, new_seq: i64) -> crate::Result<()> {
         sqlx::query(
             r#"
             UPDATE recordings_index

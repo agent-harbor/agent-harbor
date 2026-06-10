@@ -121,7 +121,6 @@ pub use models::{
     RecordingsIndexStore,
     RepoRecord,
     RepoStore,
-    test_insert_minimal_session_row,
     // Repository catalog types (multi-repository support)
     RepositoryCatalogRecord,
     RepositoryCatalogStore,
@@ -141,6 +140,7 @@ pub use models::{
     TaskStore,
     UpdateFeedbackRequestParams,
     UpdateTaskParams,
+    test_insert_minimal_session_row,
 };
 
 /// Schema definitions and constants.

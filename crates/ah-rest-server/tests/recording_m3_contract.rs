@@ -27,7 +27,7 @@ use std::{
 };
 
 use ah_local_db::{
-    Database, DEFAULT_TENANT_ID, RecordingsIndexStore, test_insert_minimal_session_row,
+    DEFAULT_TENANT_ID, Database, RecordingsIndexStore, test_insert_minimal_session_row,
 };
 use ah_recorder::{
     ahr_events::AhrEvent,
@@ -95,10 +95,7 @@ impl Harness {
     }
 }
 
-async fn spawn_server(
-    deployment_mode: DeploymentMode,
-    recordings_dir: &Path,
-) -> Harness {
+async fn spawn_server(deployment_mode: DeploymentMode, recordings_dir: &Path) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     drop(listener);
@@ -181,8 +178,7 @@ fn encode_frames(records: &[Record]) -> Vec<u8> {
 }
 
 fn agent_seqs(seqs: std::ops::RangeInclusive<u32>) -> Vec<Record> {
-    seqs.map(|s| agent_record(s, format!("payload-{s}").as_bytes()))
-        .collect()
+    seqs.map(|s| agent_record(s, format!("payload-{s}").as_bytes())).collect()
 }
 
 fn read_agent_event_indices(events_path: &Path) -> Vec<u32> {
@@ -299,7 +295,10 @@ async fn recording_append_persists_to_events_ahr_at_expected_path() {
     assert_eq!(body["acknowledged_seq"], 3);
 
     let events_path = events_ahr_path(&harness.recordings_dir, "s-roundtrip");
-    assert!(events_path.exists(), "events.ahr should be created at {events_path:?}");
+    assert!(
+        events_path.exists(),
+        "events.ahr should be created at {events_path:?}"
+    );
     let seqs = read_agent_event_indices(&events_path);
     assert_eq!(seqs, vec![1, 2, 3]);
 
@@ -391,13 +390,7 @@ async fn recording_unknown_session_id_returns_404_in_singleuser_mode() {
     let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
     let client = harness.client();
 
-    let resp = post_append(
-        &client,
-        &harness,
-        "does-not-exist",
-        &agent_seqs(1..=1),
-    )
-    .await;
+    let resp = post_append(&client, &harness, "does-not-exist", &agent_seqs(1..=1)).await;
     assert_eq!(
         resp.status(),
         StatusCode::NOT_FOUND,
@@ -421,13 +414,7 @@ async fn recording_unknown_session_id_returns_404_in_multitenant_mode() {
     let harness = spawn_server(DeploymentMode::MultiTenant, tmp.path()).await;
     let client = harness.client();
 
-    let resp = post_append(
-        &client,
-        &harness,
-        "does-not-exist-mt",
-        &agent_seqs(1..=1),
-    )
-    .await;
+    let resp = post_append(&client, &harness, "does-not-exist-mt", &agent_seqs(1..=1)).await;
     assert_eq!(
         resp.status(),
         StatusCode::NOT_FOUND,
@@ -536,7 +523,10 @@ async fn recording_finalize_updates_index_row_and_blocks_further_appends() {
     );
 
     let post_size = std::fs::metadata(&events_path).unwrap().len();
-    assert_eq!(pre_size, post_size, "post-finalize append must not grow events.ahr");
+    assert_eq!(
+        pre_size, post_size,
+        "post-finalize append must not grow events.ahr"
+    );
     let post_seqs = read_agent_event_indices(&events_path);
     assert_eq!(pre_seqs, post_seqs, "events.ahr contents must be unchanged");
 
