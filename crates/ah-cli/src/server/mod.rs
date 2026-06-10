@@ -10,6 +10,8 @@
 //! daemon on this host.
 
 pub mod enrollment_agent;
+pub mod enrollment_ipc;
+pub mod enrollment_pool;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};

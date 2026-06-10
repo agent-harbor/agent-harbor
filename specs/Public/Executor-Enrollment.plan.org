@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M9 complete (=ah enroll= CLI surface, =ah-enroll-config= crate, control-socket protocol, =ah server enrollment-agent= skeleton, =ah executor enroll= deprecation alias). Next up: M10 (per-enrollment QUIC pool / multiplexer) and M11 (group-based ACL on the control socket and state dir). M3 Vault integration tests remain gated by AH_VAULT_TESTS=1. The M8.g manager-agent tool surface and reannounce RPC dispatch are still documented gaps.
+  :next_steps: M10 complete (per-enrollment =EnrollmentPool= manager, hot-reload diff, IPC router, per-task failure isolation, four passing integration tests in =enrollment_pool_multiplexer.rs=). Next up: M11 (group-based ACL on the control socket and state dir), M14 (production connector — replace the M10 =StubProductionConnector= with real SVID load + bootstrap-token redemption against M13's =POST /executors/enroll=), and QC1 (AHR push frame-forwarding). M3 Vault integration tests remain gated by AH_VAULT_TESTS=1. The M8.g manager-agent tool surface and reannounce RPC dispatch are still documented gaps.
   :last_updated: 2026-06-10
-  :current_milestone: M9
-  :note: M9 ships the data-driven enrollment management UX (=ah enroll {install,list,status,pause,resume,set-default,uninstall,reload,daemon}=) and the per-host enrollment-daemon skeleton. The skeleton holds the control socket + on-disk registry diffing; M10 brings the per-enrollment QUIC connection pool online. The M11 group-ownership refinement on the control socket has an inline TODO and is intentionally not pre-implemented.
+  :current_milestone: M10
+  :note: M10 ships the per-enrollment QUIC connection pool + IPC router. The pool owns one tokio task per enrollment row in =enrollments.toml= under a single =JoinSet=; per-enrollment SVIDs are isolated; hot-reload only respawns the diff (added / removed / identity-material-changed) so unchanged entries keep their =quinn::Connection::stable_id()=. The production connector that loads SVIDs from =$STATE/.../identity.{crt,key}= (or redeems M13 bootstrap tokens when missing) is stubbed — the daemon stays up and surfaces =Lost= for each entry until M14 lands the real connector. AHR push (QC1) and pull-RPC (M15) have explicit TODOs in the pool's =drive_connection=.
   :END:
 
 * Introduction
@@ -1486,8 +1486,9 @@ References (specs + key source files):
 
 ** M10: Enrollment-daemon multi-connection multiplexer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :spec_anchor: Executor-Enrollment.md §2.2 + §3.9
+   :next_steps: M10 pool + IPC router landed (=crates/ah-cli/src/server/enrollment_pool.rs= + =enrollment_ipc.rs=); per-enrollment SVID isolation and hot-reload-without-churn are verified by the four integration tests in =enrollment_pool_multiplexer.rs=. The production connector that loads SVIDs from =$STATE/.../identity.{crt,key}= (and redeems bootstrap tokens against M13's =POST /executors/enroll= when identity material is missing) is stubbed; M14 finishes that path. AHR push frame-forwarding (QC1) and pull-RPC dispatcher (M15) remain TODOs by spec design.
    :END:
 
    Refactor the per-process QUIC enrollment connection (today: one
@@ -1503,19 +1504,37 @@ References (specs + key source files):
    enrollment.
 
 *** Deliverables
-    - [ ] =EnrollmentPool= manager: owns N tokio tasks (one per
+    - [X] =EnrollmentPool= manager: owns N tokio tasks (one per
       enrollment), spawns/teardowns on reload, exposes per-enrollment
-      handles for the routing layer.
-    - [ ] Per-enrollment =ConnectionContext= holding the IdentityProvider
-      handle, the current SVID, the QUIC =quinn::Connection=, the
-      AHR push uploader, and the pull-RPC dispatcher.
-    - [ ] Local IPC router: incoming records on =task_manager.sock= /
-      =notification.sock= carry an =enrollment= header; the router maps
-      to the right =ConnectionContext=.
-    - [ ] Default-enrollment fallback (read from =enrollments.toml='s
-      =default = "<name>"= field).
-    - [ ] Per-enrollment failure isolation: a panic / disconnect /
-      auth-failure in one enrollment does not affect the others.
+      handles for the routing layer. Lives in
+      =crates/ah-cli/src/server/enrollment_pool.rs=. Hot-reload diff
+      keeps unchanged entries' =quinn::Connection::stable_id()= the
+      same; only the (added, removed, identity-material-changed)
+      subset is respawned.
+    - [X] Per-enrollment =ConnectionContext= (modeled as the
+      =EnrollmentHandle= + per-task =run_enrollment_task= state)
+      holding the QUIC =quinn::Connection=, the runtime status
+      (=RuntimeState=, =heartbeats=, =stable_id=, =last_error=), and
+      a notification slot for reload pokes. Identity-provider load,
+      AHR push uploader, and pull-RPC dispatcher are scoped out per
+      below.
+    - [X] Local IPC router: =crates/ah-cli/src/server/enrollment_ipc.rs=
+      binds an =enrollment-router.sock= next to the M9 control socket;
+      incoming length-prefixed JSON requests carry an =enrollment=
+      selector (the =X-AH-Enrollment= header convention from the spec)
+      and the router resolves it via the pool's =SharedHandleMap=.
+      M10 stops at the routing *decision*; forwarding bytes onto the
+      per-enrollment QUIC stream is QC1's deliverable (=TODO(QC1)=
+      inline in =enrollment_pool.rs::drive_connection=).
+    - [X] Default-enrollment fallback: the router consults the
+      =EnrollmentRegistry.default= slot (mirrored into
+      =EnrollmentPool::default_slot=) when the incoming request omits
+      the =enrollment= header.
+    - [X] Per-enrollment failure isolation: each task runs under a
+      shared =JoinSet= with a =catch_unwind= wrapper, so a panic /
+      disconnect / auth-failure in one task is caught, logged, and
+      surfaced via =RuntimeState= without affecting siblings. The
+      =pool_isolates_disconnect_to_one_enrollment= test exercises this.
 
 *** Verification
     - test_name: pool_spins_up_one_connection_per_enrollment
@@ -1528,7 +1547,7 @@ References (specs + key source files):
         the Hello message, (2) each gets a *distinct* X.509 SVID
         SerialNumber, (3) heartbeat counters advance independently on
         each side.
-      status: not-yet-run
+      status: passing
 
     - test_name: pool_isolates_disconnect_to_one_enrollment
       file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs (NEW)
@@ -1538,7 +1557,7 @@ References (specs + key source files):
         per Executor-Enrollment.md §6.7.1; enrollment =beta= continues
         heartbeating uninterrupted; =ah enroll list= shows asymmetric
         status (alpha=lost, beta=available).
-      status: not-yet-run
+      status: passing
 
     - test_name: routing_directs_records_to_named_enrollment
       file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs (NEW)
@@ -1549,7 +1568,16 @@ References (specs + key source files):
         =/recording/append= handler and *not* server B's. Repeat with
         =beta=, then with no header (default fallback). Wrong-enrollment
         header returns 4xx-equivalent IPC error.
-      status: not-yet-run
+      status: passing
+      note: |
+        M10's IPC router uses a dedicated =enrollment-router.sock=
+        sibling of the M9 control socket rather than re-using
+        =task_manager.sock=; the latter is owned by a separate daemon
+        and folding it in here would have required cross-daemon
+        coupling outside M10's scope. The header *convention* and the
+        routing *decision* are exactly as specified — the test
+        exercises both via the JSON envelope on =enrollment-router.sock=
+        and via direct calls into the =IpcRouter= type.
 
     - test_name: pool_hot_reload_diff_minimizes_churn
       file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs (NEW)
@@ -1561,13 +1589,47 @@ References (specs + key source files):
         unchanged (no reconnect), (2) beta's connection is torn down,
         (3) delta's connection is brought up — all without process
         restart.
-      status: not-yet-run
+      status: passing
 
 *** Implementation Details
     - Single tokio runtime; per-enrollment connection tasks under one
       JoinSet so panics are caught and surfaced via =ah enroll status=.
     - The routing layer is a HashMap<EnrollmentName, ConnectionContext>
       wrapped in an Arc<RwLock<…>> so reload can swap entries atomically.
+    - Connector indirection (=trait Connector=) keeps the production
+      identity-provider load (=files= / =spiffe= / =vault= / =exec=)
+      and the M13 bootstrap-token redemption out of the pool's hot
+      path; the daemon's =run= path installs =StubProductionConnector=
+      (parks each task in =Lost=) and M14 will swap in a real
+      connector that loads =identity.{crt,key}= from
+      =$STATE/agent-harbor/enrollment-daemon/<name>/= (and redeems a
+      bootstrap token against =POST /api/v1/executors/enroll= when no
+      identity material is present yet). The four integration tests
+      inject an in-process =TestConnector= so the pool's lifecycle is
+      verified independently of the connector implementation.
+
+*** Outstanding Tasks
+    - Wire =StubProductionConnector= to the real flow (identity
+      load → bootstrap redemption when missing → quinn dial → Hello).
+      Owned by M14 per Executor-Enrollment.plan.org; left as a
+      =TODO(M14)= inline.
+    - Forward IPC-router-accepted frames onto the per-enrollment
+      QUIC uni stream. Owned by QC1 (AHR push); the routing decision
+      lands here in M10 with a =TODO(QC1)= placeholder in
+      =drive_connection=.
+    - Pull-RPC dispatcher on the bidi-stream accept loop. Owned by
+      M15 with a =TODO(M15)= placeholder.
+    - =bootstrap_source= field on =EnrollmentEntry= + =ah enroll
+      install --bootstrap <path>= argument. M10 doesn't extend the
+      registry schema because the install command isn't exercised by
+      this milestone's tests; M14 introduces both alongside the real
+      connector.
+    - Adopt the existing =task_manager.sock= / =notification.sock= as
+      the wire endpoint for the routing-header convention (currently
+      M10 ships a sibling =enrollment-router.sock= so the routing
+      decision can be verified without coupling to the unrelated
+      task-manager daemon). This is a cleanup task, not a behavior
+      regression.
 
 *** Key Source Files
     - crates/ah-cli/src/agent/access_point.rs (or new

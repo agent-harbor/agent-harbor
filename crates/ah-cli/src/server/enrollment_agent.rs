@@ -3,24 +3,42 @@
 
 //! `ah server enrollment-agent` — the per-host enrollment-daemon.
 //!
-//! M9 ships the skeleton: bind the control socket, read the enrollments
-//! registry, log each entry, and serve the control-socket protocol so
-//! `ah enroll {reload,status,pause,resume,…}` can drive the running
-//! daemon over Unix-domain IPC. The actual per-enrollment QUIC pool
-//! lands in M10.
+//! M9 shipped the skeleton: bind the control socket, read the
+//! enrollments registry, log each entry, and serve the control-socket
+//! protocol so `ah enroll {reload,status,pause,resume,…}` can drive
+//! the running daemon over Unix-domain IPC.
+//!
+//! M10 replaces the placeholder per-name TaskHandle with a real
+//! [`EnrollmentPool`] that owns one tokio task per enrollment. Each
+//! task drives a [`crate::server::enrollment_pool::ConnectionContext`]
+//! (identity provider + QUIC connection + heartbeat loop). Per-task
+//! failures (disconnect, identity error, panic) are isolated; the
+//! supervisor logs them and the affected enrollment enters
+//! reconnect-with-backoff while every other enrollment continues
+//! heartbeating.
+//!
+//! M10 also brings up the per-host IPC router socket
+//! ([`enrollment_ipc`]). Local AHR producers post records tagged with
+//! `X-AH-Enrollment: <name>`; the router resolves the name against
+//! the pool's shared handle map. Actual byte-forwarding to the
+//! per-enrollment QUIC stream is QC1's deliverable.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Args;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 use tracing::info;
 
 use crate::enroll::control_protocol::{self, EnrollmentStatus, EnrollmentStatusState};
 use crate::enroll::paths::EnrollmentPaths;
+use crate::server::enrollment_ipc;
+use crate::server::enrollment_pool::{
+    EnrollmentPool, IpcRouter, PoolConfig, RuntimeState,
+    production_connector::StubProductionConnector,
+};
 use ah_enroll_config::{EnrollmentRegistry, EnrollmentState};
 
 #[derive(Debug, Clone, Args)]
@@ -49,31 +67,40 @@ impl EnrollmentAgentArgs {
             component = "ah-enrollment-daemon",
             state_dir = %paths.state_dir.display(),
             control_socket = %paths.control_socket.display(),
-            "starting enrollment-daemon (M9 skeleton)"
+            "starting enrollment-daemon"
         );
 
         std::fs::create_dir_all(&paths.state_dir)
             .with_context(|| format!("create state dir {}", paths.state_dir.display()))?;
 
-        // Load initial registry and announce every entry. M10 replaces
-        // this with real QUIC connection bring-up; for M9 we just log.
         let registry = EnrollmentRegistry::load_or_default(&paths.registry_path())
             .context("load enrollments.toml")?;
 
-        let state = Arc::new(DaemonState::new(registry));
-        state.log_initial_inventory();
+        // Production wiring: stub connector parks each task in `Lost`
+        // until M14 lands the real bootstrap-source pickup + SVID
+        // write. The daemon stays up so the control socket continues
+        // to answer `status`.
+        let pool_config = PoolConfig::new(Arc::new(StubProductionConnector));
+        let state = Arc::new(DaemonState::new_with_config(pool_config));
+        state.pool.start(&registry).await;
+        state.log_initial_inventory(&registry).await;
 
         let listener =
             control_protocol::bind_control_socket(&paths.control_socket).with_context(|| {
                 format!("bind control socket at {}", paths.control_socket.display())
             })?;
 
+        let router_socket_path = enrollment_ipc::router_socket_path(&paths.control_socket);
+        let router_listener = enrollment_ipc::bind_router_socket(&router_socket_path)
+            .with_context(|| format!("bind router socket at {}", router_socket_path.display()))?;
+
         info!(
             component = "ah-enrollment-daemon",
-            "control socket bound; awaiting reload/status/pause/resume/shutdown verbs"
+            router_socket = %router_socket_path.display(),
+            "control + router sockets bound"
         );
 
-        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let shutdown = Arc::new(Notify::new());
         let registry_path = paths.registry_path();
 
         let server_state = state.clone();
@@ -87,6 +114,15 @@ impl EnrollmentAgentArgs {
                 server_shutdown,
             )
             .await
+        });
+
+        let router = Arc::new(IpcRouter::new(
+            state.pool.handles(),
+            state.pool.default_slot(),
+        ));
+        let router_shutdown = shutdown.clone();
+        let router_handle = tokio::spawn(async move {
+            enrollment_ipc::serve(router_listener, router, router_shutdown).await;
         });
 
         #[cfg(unix)]
@@ -117,165 +153,95 @@ impl EnrollmentAgentArgs {
             }
         }
 
-        // Best-effort cleanup: drop the socket file.
-        let _ = std::fs::remove_file(&paths.control_socket);
+        // Tear down the pool before dropping the sockets so the
+        // per-enrollment tasks observe `JoinSet::abort_all` cleanly.
+        state.pool.shutdown().await;
 
-        // Stop accepting new connections; the server task observes the
-        // notification and exits on its own.
+        // Best-effort socket cleanup.
+        let _ = std::fs::remove_file(&paths.control_socket);
+        let _ = std::fs::remove_file(&router_socket_path);
+
         let _ = server_handle.await;
+        let _ = router_handle.await;
 
         info!(component = "ah-enrollment-daemon", "exiting cleanly");
         Ok(())
     }
 }
 
-/// In-memory view of the running enrollment pool. M9 stores just the
-/// per-name state + a placeholder "would-connect" log line; M10 will
-/// hold real `ConnectionContext` values keyed by name.
+/// In-memory view of the running daemon. M10 holds:
+/// - the [`EnrollmentPool`] (one task per enrollment),
+/// - the on-disk [`EnrollmentRegistry`] snapshot (so `reload` can
+///   diff cleanly),
+/// - the daemon start time.
 pub struct DaemonState {
     pub(crate) registry: RwLock<EnrollmentRegistry>,
-    pub(crate) tasks: RwLock<HashMap<String, TaskHandle>>,
+    pub pool: EnrollmentPool,
     #[allow(dead_code)]
     pub(crate) started_at: Instant,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct TaskHandle {
-    pub(crate) remote_server: String,
-    pub(crate) state: EnrollmentState,
-    pub(crate) spawned_at: Instant,
-}
-
 impl DaemonState {
-    fn new(registry: EnrollmentRegistry) -> Self {
-        let mut tasks = HashMap::new();
-        for entry in &registry.enrollments {
-            tasks.insert(
-                entry.name.clone(),
-                TaskHandle {
-                    remote_server: entry.remote_server.clone(),
-                    state: entry.state,
-                    spawned_at: Instant::now(),
-                },
-            );
-        }
+    /// Tests construct this with their own [`PoolConfig`] so the pool
+    /// can be wired to an in-process mock connector.
+    pub fn new_with_config(config: PoolConfig) -> Self {
         Self {
-            registry: RwLock::new(registry),
-            tasks: RwLock::new(tasks),
+            registry: RwLock::new(EnrollmentRegistry::default()),
+            pool: EnrollmentPool::new(config),
             started_at: Instant::now(),
         }
     }
 
-    fn log_initial_inventory(&self) {
-        // Borrow synchronously is fine here — caller is the daemon
-        // bootstrap before any clients can race.
-        let tasks = self.tasks.try_read().expect("no contention at startup");
-        for (name, handle) in tasks.iter() {
-            announce_task(name, &handle.remote_server, "initial load");
+    async fn log_initial_inventory(&self, registry: &EnrollmentRegistry) {
+        for entry in &registry.enrollments {
+            info!(
+                component = "ah-enrollment-daemon",
+                enrollment = %entry.name,
+                remote_server = %entry.remote_server,
+                reason = "initial load",
+                "spawned per-enrollment task"
+            );
         }
+        *self.registry.write().await = registry.clone();
     }
 
-    /// Diff the on-disk registry against the running task table and
-    /// add/remove/update entries to match. Returns the names that were
-    /// (added, removed, updated).
+    /// Diff the on-disk registry against the running pool and add /
+    /// remove / update tasks to match. Returns the (added, removed,
+    /// updated) name tuples.
     pub(crate) async fn reload(
         &self,
         new_registry: EnrollmentRegistry,
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let mut tasks = self.tasks.write().await;
-        let mut added = Vec::new();
-        let mut removed = Vec::new();
-        let mut updated = Vec::new();
-
-        let new_names: std::collections::HashSet<String> =
-            new_registry.enrollments.iter().map(|e| e.name.clone()).collect();
-
-        // Drop tasks that disappeared.
-        let to_remove: Vec<String> =
-            tasks.keys().filter(|k| !new_names.contains(k.as_str())).cloned().collect();
-        for name in to_remove {
-            tasks.remove(&name);
-            removed.push(name);
-        }
-
-        // Add or update tasks.
-        for entry in &new_registry.enrollments {
-            match tasks.get_mut(&entry.name) {
-                Some(existing) => {
-                    let changed = existing.remote_server != entry.remote_server
-                        || existing.state != entry.state;
-                    if changed {
-                        existing.remote_server = entry.remote_server.clone();
-                        existing.state = entry.state;
-                        existing.spawned_at = Instant::now();
-                        announce_task(&entry.name, &entry.remote_server, "reload (updated)");
-                        updated.push(entry.name.clone());
-                    }
-                }
-                None => {
-                    tasks.insert(
-                        entry.name.clone(),
-                        TaskHandle {
-                            remote_server: entry.remote_server.clone(),
-                            state: entry.state,
-                            spawned_at: Instant::now(),
-                        },
-                    );
-                    announce_task(&entry.name, &entry.remote_server, "reload (added)");
-                    added.push(entry.name.clone());
-                }
-            }
-        }
-
+        let triple = self.pool.reload(&new_registry).await;
         *self.registry.write().await = new_registry;
-        (added, removed, updated)
+        triple
     }
 
+    /// Snapshot every enrollment's status for the `status` verb. The
+    /// runtime `RuntimeState` is squashed into the M9 `Active|Paused`
+    /// public shape so the existing control-protocol clients don't
+    /// have to learn the M10 vocabulary in the same release.
     pub(crate) async fn snapshot_status(&self) -> Vec<EnrollmentStatus> {
-        let tasks = self.tasks.read().await;
-        let registry = self.registry.read().await;
-        let default = registry.default.clone();
-        let mut out: Vec<EnrollmentStatus> = tasks
-            .iter()
-            .map(|(name, handle)| EnrollmentStatus {
+        let default = self.pool.current_default().await;
+        let entries = self.pool.list().await;
+        let mut out = Vec::with_capacity(entries.len());
+        for (name, handle) in entries {
+            let status = handle.current_status().await;
+            out.push(EnrollmentStatus {
                 name: name.clone(),
-                remote_server: handle.remote_server.clone(),
-                state: match handle.state {
-                    EnrollmentState::Active => EnrollmentStatusState::Active,
-                    EnrollmentState::Paused => EnrollmentStatusState::Paused,
+                remote_server: handle.entry.remote_server.clone(),
+                state: match status.state {
+                    RuntimeState::Paused => EnrollmentStatusState::Paused,
+                    _ => EnrollmentStatusState::Active,
                 },
-                spawned_secs: handle.spawned_at.elapsed().as_secs(),
+                spawned_secs: handle.spawned_secs(),
                 is_default: default.as_deref() == Some(name.as_str()),
-            })
-            .collect();
-        out.sort_by(|a, b| a.name.cmp(&b.name));
+            });
+        }
         out
     }
 
     pub(crate) async fn set_state(&self, name: &str, state: EnrollmentState) -> Option<()> {
-        let mut tasks = self.tasks.write().await;
-        let handle = tasks.get_mut(name)?;
-        handle.state = state;
-        handle.spawned_at = Instant::now();
-        announce_task(
-            name,
-            &handle.remote_server,
-            match state {
-                EnrollmentState::Active => "resume",
-                EnrollmentState::Paused => "pause",
-            },
-        );
-        Some(())
+        self.pool.set_state(name, state).await
     }
-}
-
-/// Placeholder until M10 spawns a real per-enrollment QUIC task.
-fn announce_task(name: &str, remote_server: &str, reason: &str) {
-    info!(
-        component = "ah-enrollment-daemon",
-        enrollment = %name,
-        remote_server = %remote_server,
-        reason = %reason,
-        "would connect to {}", remote_server
-    );
 }
