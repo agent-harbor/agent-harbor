@@ -35,7 +35,10 @@
 #![deny(missing_docs)]
 
 pub mod backends;
-pub mod bootstrap;
+// Note: the `bootstrap` module (which ran `ah webui` inside the VM and
+// proxied tasks over its REST API) was removed in M4 of
+// `specs/Public/Dev-VM-Sessions.md`. The host-daemon-driven flow lives
+// in `ah_cli::agent::in_vm_tunnel`.
 pub mod images;
 pub mod mock;
 pub mod orchestrator;

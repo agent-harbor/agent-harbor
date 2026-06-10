@@ -20,8 +20,12 @@ use reqwest::Client;
 use ah_devcontainer::bootstrap::{BootstrapConfig, bootstrap_access_point};
 use ah_devcontainer::config::DevcontainerConfig;
 use ah_devcontainer::manager::DevcontainerManager;
-use ah_vm::bootstrap::{VmBootstrapConfig, bootstrap_vm_access_point};
 use ah_vm::{VmCreateOptions, VmOrchestrator, VmState};
+
+// M4 (Dev-VM-Sessions.md): the in-VM agent invocation goes via the
+// host daemon + SSH `-R` reverse tunnel; the legacy
+// `bootstrap_vm_access_point` (in-VM `ah webui`) flow has been removed.
+use crate::agent::in_vm_tunnel::run_vm_task_via_host_daemon;
 
 // Import account resolution
 use super::account_resolution::{
@@ -4469,71 +4473,26 @@ impl AgentStartArgs {
         result
     }
 
-    /// Execute the bootstrap, task creation, and streaming phases inside a VM.
+    /// Execute the agent inside the VM via the host-daemon-driven flow
+    /// from M4 of `specs/Public/Dev-VM-Sessions.md`.
     ///
-    /// This is extracted from [`run_in_vm`] to allow the caller to perform
-    /// cleanup (deleting temporary VMs) regardless of whether this method
-    /// succeeds or fails.
+    /// Extracted from [`run_in_vm`] so the caller can clean up the
+    /// temporary VM regardless of whether this method succeeds or fails.
     ///
-    /// The `vm_id` parameter uses the `VmId` type alias (`String`) because
-    /// [`bootstrap_vm_access_point`] requires `&VmId` (i.e., `&String`).
+    /// The implementation lives in
+    /// [`crate::agent::in_vm_tunnel::run_vm_task_via_host_daemon`]; this
+    /// wrapper exists to (a) keep the call shape inside `run_in_vm`
+    /// unchanged for diffability and (b) keep the per-test surface
+    /// (`run_vm_task`) discoverable in the source even though the
+    /// argv-construction helpers are now exposed at module scope.
     async fn run_vm_task(
         orchestrator: &dyn VmOrchestrator,
         vm_id: &ah_vm::VmId,
-        config: &AgentLaunchConfig,
+        _config: &AgentLaunchConfig,
         agent_software: AgentSoftware,
         args: &AgentStartArgs,
     ) -> anyhow::Result<()> {
-        // Step 3: Bootstrap the REST access point inside the VM.
-        // The bootstrap process starts `ah webui` bound to 0.0.0.0, waits for
-        // readiness via the health endpoint, and optionally runs a self-test.
-        let bootstrap_config = VmBootstrapConfig::default();
-        let bootstrap_result = bootstrap_vm_access_point(orchestrator, vm_id, &bootstrap_config)
-            .map_err(|e| anyhow::anyhow!("failed to bootstrap REST access point in VM: {}", e))?;
-
-        if !bootstrap_result.success {
-            anyhow::bail!(
-                "REST access point failed to start in VM. Warnings: {:?}",
-                bootstrap_result.warnings
-            );
-        }
-
-        for warning in &bootstrap_result.warnings {
-            tracing::warn!(warning = %warning, "VM bootstrap warning");
-        }
-
-        let access_url = &bootstrap_result.access_url;
-        tracing::info!(
-            access_url = %access_url,
-            "REST access point ready in VM"
-        );
-
-        // Step 4: Create a task via the VM's REST API.
-        // Reuse the same task request format as the devcontainer path.
-        let task_request = build_devcontainer_task_request(config, agent_software, args)?;
-
-        tracing::info!(
-            agent = ?agent_software,
-            prompt_len = task_request.prompt.as_deref().map(|s| s.len()).unwrap_or(0),
-            "creating task in VM via REST API"
-        );
-
-        let task_response = create_task_via_rest_url(access_url, &task_request)
-            .await
-            .context("failed to create task in VM")?;
-
-        tracing::info!(
-            task_id = %task_response.task_id,
-            status = %task_response.status,
-            "task created in VM"
-        );
-
-        // Step 5: Stream output until the task completes.
-        stream_task_output_url(access_url, &task_response.task_id, args.output_format)
-            .await
-            .context("failed to stream task output from VM")?;
-
-        Ok(())
+        run_vm_task_via_host_daemon(orchestrator, vm_id, args, agent_software).await
     }
 
     /// Create a VM orchestrator backend based on the `--vm-orchestrator` flag.
@@ -4742,167 +4701,12 @@ fn cleanup_temporary_vm(orchestrator: &dyn VmOrchestrator, vm_id: &ah_vm::VmId) 
     }
 }
 
-/// Create a task via a REST access point at the given base URL.
-///
-/// This is a URL-based variant of [`create_task_via_rest`] that accepts a full
-/// base URL (e.g., `http://127.0.0.1:9080`) instead of just a port number.
-/// Used by the VM sandbox path where the access URL may include a non-standard
-/// host or tunneled port.
-///
-/// # Arguments
-///
-/// * `base_url` - The base URL of the REST access point (e.g., `http://127.0.0.1:9080`)
-/// * `request` - The task creation request
-///
-/// # Errors
-///
-/// Returns an error if the HTTP request fails or the response indicates
-/// a server-side error.
-pub async fn create_task_via_rest_url(
-    base_url: &str,
-    request: &DevcontainerTaskRequest,
-) -> anyhow::Result<DevcontainerTaskResponse> {
-    let url = format!("{base_url}/api/v1/tasks");
-    let client = Client::new();
-
-    tracing::debug!(
-        url = %url,
-        agent = %request.agent,
-        "sending task creation request to VM REST access point"
-    );
-
-    let response = client
-        .post(&url)
-        .json(request)
-        .send()
-        .await
-        .context("failed to send task creation request to VM REST API")?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let error_body = response.text().await.unwrap_or_else(|_| "<no response body>".to_string());
-        anyhow::bail!(
-            "VM REST API returned error (HTTP {}): {}",
-            status.as_u16(),
-            error_body
-        );
-    }
-
-    let task_response: DevcontainerTaskResponse = response
-        .json()
-        .await
-        .context("failed to parse task creation response from VM REST API")?;
-
-    Ok(task_response)
-}
-
-/// Poll a REST access point at the given base URL for task status and stream output.
-///
-/// This is a URL-based variant of [`stream_task_output`] that accepts a full
-/// base URL instead of just a port number. Used by the VM sandbox path.
-///
-/// # Arguments
-///
-/// * `base_url` - The base URL of the REST access point (e.g., `http://127.0.0.1:9080`)
-/// * `task_id` - The task ID returned by the creation endpoint
-/// * `output_format` - Controls how status updates are printed
-///
-/// # Errors
-///
-/// Returns an error if polling fails repeatedly or the task enters a failed state.
-async fn stream_task_output_url(
-    base_url: &str,
-    task_id: &str,
-    output_format: OutputFormat,
-) -> anyhow::Result<()> {
-    let client = Client::new();
-    let poll_interval = std::time::Duration::from_secs(2);
-
-    // Terminal statuses that signal the polling loop should exit.
-    const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped"];
-
-    tracing::info!(
-        task_id = %task_id,
-        "polling VM for task completion"
-    );
-
-    loop {
-        tokio::time::sleep(poll_interval).await;
-
-        let url = format!("{base_url}/api/v1/sessions?task_id={task_id}");
-        let response = client.get(&url).send().await;
-
-        match response {
-            Ok(resp) if resp.status().is_success() => {
-                let body: serde_json::Value =
-                    resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
-
-                // Extract session status from the response. The sessions endpoint
-                // returns an array; pick the first session's status.
-                let status = body
-                    .get("sessions")
-                    .and_then(|s| s.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|sess| sess.get("status"))
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("unknown");
-
-                tracing::debug!(
-                    task_id = %task_id,
-                    status = %status,
-                    "polled task status from VM"
-                );
-
-                // Emit status update based on output format.
-                match output_format {
-                    OutputFormat::StreamJson => {
-                        let event = json!({
-                            "type": "status",
-                            "task_id": task_id,
-                            "status": status,
-                        });
-                        let _ = writeln!(
-                            std::io::stdout(),
-                            "{}",
-                            serde_json::to_string(&event).unwrap_or_default()
-                        );
-                    }
-                    OutputFormat::BasicText => {
-                        let _ = writeln!(std::io::stdout(), "[vm] task {task_id}: {status}");
-                    }
-                    _ => {
-                        // text and json formats: minimal output during polling.
-                        tracing::trace!(status = %status, "task polling");
-                    }
-                }
-
-                if TERMINAL_STATUSES.contains(&status) {
-                    if status == "failed" || status == "cancelled" {
-                        anyhow::bail!("task {} ended with status: {}", task_id, status);
-                    }
-                    tracing::info!(
-                        task_id = %task_id,
-                        status = %status,
-                        "task completed in VM"
-                    );
-                    return Ok(());
-                }
-            }
-            Ok(resp) => {
-                tracing::warn!(
-                    status = resp.status().as_u16(),
-                    "unexpected HTTP status while polling VM task"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "failed to poll VM task status (will retry)"
-                );
-            }
-        }
-    }
-}
+// The legacy URL-based VM REST helpers (`create_task_via_rest_url`,
+// `stream_task_output_url`) were removed by M4 of
+// `specs/Public/Dev-VM-Sessions.md`. The VM-side agent now talks to the
+// host daemon over the SSH `-R` reverse tunnel established by
+// `crate::agent::in_vm_tunnel`, so the in-VM REST surface and its
+// host-side pollers no longer exist.
 
 // ---------------------------------------------------------------------------
 // Devcontainer sandbox helpers

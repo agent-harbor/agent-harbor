@@ -32,9 +32,16 @@ use ah_cli::agent::start::{
 };
 use ah_domain_types::starting_point::StartingPointMode;
 use ah_domain_types::{AgentSoftware, OutputFormat};
-use ah_vm::bootstrap::VmBootstrapConfig;
 use ah_vm::mock::MockVmOrchestrator;
 use ah_vm::{VmCreateOptions, VmOrchestrator, VmState};
+
+// M4 of `specs/Public/Dev-VM-Sessions.md` deleted the in-VM REST
+// access-point bootstrap (`ah_vm::bootstrap::VmBootstrapConfig`); the
+// host-daemon-driven contract for the VM sandbox lives in
+// `crates/ah-cli/tests/agent_start_vm_host_daemon.rs`. The remaining
+// tests in this file exercise CLI flags, the mock orchestrator, and
+// the devcontainer-shared `build_devcontainer_task_request` helper
+// (still used by `run_in_devcontainer`).
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -186,21 +193,9 @@ fn test_agent_start_vm() {
         log_lines.push("PASS: VM lifecycle through mock orchestrator".to_string());
     }
 
-    // Sub-test 1f: VM bootstrap config has correct defaults matching the
-    // devcontainer bootstrap defaults.
-    {
-        let config = VmBootstrapConfig::default();
-        assert_eq!(
-            config.access_point_port, 9080,
-            "default access point port should be 9080"
-        );
-        assert!(
-            config.run_health_check,
-            "health check should be enabled by default"
-        );
-        config.validate().expect("default config should be valid");
-        log_lines.push("PASS: VM bootstrap config defaults".to_string());
-    }
+    // (Sub-test 1f removed: VM bootstrap config no longer exists after
+    // M4 of `specs/Public/Dev-VM-Sessions.md`. The host-daemon-driven
+    // contract is covered by `agent_start_vm_host_daemon.rs`.)
 
     // Sub-test 1g: Task request is built correctly for VM mode with basic args.
     {
@@ -368,24 +363,11 @@ fn test_agent_start_vm_with_starting_point() {
         log_lines.push("PASS: JSON serialization round-trip".to_string());
     }
 
-    // Sub-test 2i: VM config validation catches invalid parameters.
-    {
-        // Zero port should be rejected.
-        let config = VmBootstrapConfig {
-            access_point_port: 0,
-            ..Default::default()
-        };
-        assert!(config.validate().is_err(), "zero port should be rejected");
-
-        // Valid non-default port should be accepted.
-        let config = VmBootstrapConfig {
-            access_point_port: 8080,
-            ..Default::default()
-        };
-        config.validate().expect("non-default port should be valid");
-
-        log_lines.push("PASS: VM bootstrap config validation".to_string());
-    }
+    // (Sub-test 2i removed: `VmBootstrapConfig` is gone after M4; the
+    // new contract no longer has a port to validate inside the VM. The
+    // host-side daemon port comes from `ah_daemon::current_port()` and
+    // the validation surface lives in
+    // `agent_start_vm_host_daemon.rs`.)
 
     fs::write(&log_path, log_lines.join("\n")).ok();
 }
@@ -527,40 +509,12 @@ fn e2e_vm_task_execution() {
         log_lines.push("PASS: None fields are skipped in VM task request JSON".to_string());
     }
 
-    // Sub-test 3e: VM bootstrap config port and timeout validation.
-    {
-        // Default config should be valid.
-        let config = VmBootstrapConfig::default();
-        config.validate().expect("default config should be valid");
-        assert_eq!(config.access_point_port, 9080);
-        assert_eq!(config.startup_timeout.as_secs(), 60);
-
-        // Custom port should work.
-        let config = VmBootstrapConfig {
-            access_point_port: 18080,
-            ..Default::default()
-        };
-        config.validate().expect("custom port should be valid");
-
-        // Zero tunnel port should be rejected.
-        let config = VmBootstrapConfig {
-            tunnel_host_port: Some(0),
-            ..Default::default()
-        };
-        assert!(
-            config.validate().is_err(),
-            "zero tunnel port should be rejected"
-        );
-
-        // Valid tunnel port should be accepted.
-        let config = VmBootstrapConfig {
-            tunnel_host_port: Some(19080),
-            ..Default::default()
-        };
-        config.validate().expect("valid tunnel port should be accepted");
-
-        log_lines.push("PASS: VM bootstrap config validation comprehensive".to_string());
-    }
+    // (Sub-test 3e removed: `VmBootstrapConfig` was deleted by M4 of
+    // `specs/Public/Dev-VM-Sessions.md` together with the in-VM `ah
+    // webui` bootstrap. There is no longer an in-VM REST port to
+    // validate; the host daemon's port is supplied by
+    // `ah_daemon::current_port()` and exercised in
+    // `agent_start_vm_host_daemon.rs`.)
 
     // Sub-test 3f: Temporary VM cleanup simulation.
     // Verifies that after task execution, the cleanup path correctly stops
@@ -646,9 +600,14 @@ fn e2e_vm_task_execution() {
         log_lines.push("PASS: multiple agents produce distinct VM requests".to_string());
     }
 
-    // Sub-test 3i: Exec inside a running VM via mock orchestrator.
-    // Validates that the mock correctly simulates command execution for the
-    // bootstrap flow (e.g., starting `ah webui` inside the VM).
+    // Sub-test 3i: Exec inside a running VM via the mock orchestrator.
+    // M4 of `specs/Public/Dev-VM-Sessions.md` deleted the in-VM `ah
+    // webui` bootstrap path: the host-daemon-driven flow runs `ah
+    // agent start` directly inside the VM over SSH instead. This
+    // sub-test now validates the new shape — the simulated remote
+    // command starts with `ah agent start` (NOT `ah webui`) — to make
+    // sure regressions to the legacy contract are caught at the mock
+    // layer too.
     {
         let mock = MockVmOrchestrator::new().with_image("default");
         let opts = VmCreateOptions {
@@ -663,33 +622,43 @@ fn e2e_vm_task_execution() {
         let vm_id = mock.create_vm(&opts).expect("should create VM");
         mock.start_vm(&vm_id).expect("should start VM");
 
-        // Configure a custom exec response simulating the bootstrap script.
+        // Configure a custom exec response simulating the in-VM agent
+        // launch (no more `ah webui` bootstrap).
         mock.push_exec_response(ah_vm::ExecResult {
             exit_code: 0,
-            stdout: b"ah webui started on port 9080\n".to_vec(),
+            stdout: b"agent started, AH_DAEMON_URL=http://127.0.0.1:9911\n".to_vec(),
             stderr: vec![],
         });
 
+        let remote_cmd =
+            "export AH_DAEMON_URL=http://127.0.0.1:9911 && exec ah agent start --agent claude";
         let result = mock
-            .exec(
-                &vm_id,
-                &["sh", "-c", "nohup ah webui --host 0.0.0.0 --port 9080 &"],
-                &ah_vm::ExecOptions::default(),
-            )
+            .exec(&vm_id, &["bash", "-lc", remote_cmd], &ah_vm::ExecOptions::default())
             .expect("exec should succeed");
 
         assert_eq!(result.exit_code, 0);
         assert!(
             !result.stdout.is_empty(),
-            "stdout should contain bootstrap output"
+            "stdout should contain agent-launch output"
         );
 
-        // Verify exec was recorded.
+        // The remote command must NOT reference the deleted in-VM
+        // webui bootstrap. This is a regression guard for the M4
+        // deletion of `bootstrap_vm_access_point`.
         let exec_calls = mock.calls_for("exec");
         assert_eq!(exec_calls.len(), 1, "should have 1 exec call");
         assert_eq!(exec_calls[0].args[0], vm_id, "exec should target our VM");
+        let exec_args_joined = exec_calls[0].args.join(" ");
+        assert!(
+            !exec_args_joined.contains("ah webui"),
+            "post-M4 exec must NOT invoke `ah webui` in the VM, got: {exec_args_joined}"
+        );
+        assert!(
+            exec_args_joined.contains("ah agent start"),
+            "post-M4 exec must invoke `ah agent start` in the VM, got: {exec_args_joined}"
+        );
 
-        log_lines.push("PASS: exec inside VM via mock orchestrator".to_string());
+        log_lines.push("PASS: exec in VM runs `ah agent start`, not `ah webui`".to_string());
     }
 
     fs::write(&log_path, log_lines.join("\n")).ok();

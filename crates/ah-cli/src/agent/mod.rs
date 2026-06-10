@@ -11,6 +11,7 @@ pub mod enroll;
 pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
+pub mod in_vm_tunnel;
 pub mod models;
 pub mod start;
 pub mod status;

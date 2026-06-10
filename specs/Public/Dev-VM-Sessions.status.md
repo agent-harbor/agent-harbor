@@ -222,20 +222,143 @@ before commit.
     the WebSocket variant should mirror the same HWM filter inline
     or rely on a one-shot resume handshake.
 
-## M4 — Rewrite `run_vm_task` to host-daemon model — **Pending**
+## M4 — Rewrite `run_vm_task` to host-daemon model — **Completed (2026-06-10)**
 
 - **Goal**: Replace the bootstrap-`ah webui`-in-VM flow with:
   - Auto-spawn host daemon via `ah_daemon::current_port()` (M2).
   - SSH `-R` reverse-tunnel the daemon port into the VM.
   - Run `ah agent start [args]` directly in the VM with
     `AH_DAEMON_URL=http://127.0.0.1:${port}`.
-- **Verification**:
-  - Integration test with a stub VM: `run_vm_task` returns when the
-    in-VM agent exits; AHR records reach the host daemon's
-    recordings_dir.
-  - Old `bootstrap_vm_access_point` + `create_task_via_rest_url` +
-    `stream_task_output_url` code paths are removed (not just
-    unused — actually deleted).
+- **State (2026-06-10)**:
+  - [x] **Added** `crates/ah-cli/src/agent/in_vm_tunnel.rs` (~330 LOC)
+        housing the host-daemon-driven runner. Public surface:
+        - `build_ssh_reverse_tunnel_args(&SshEndpoint, daemon_port)`
+          — builds an `ssh -R <port>:127.0.0.1:<port>` argv (foreground,
+          `ExitOnForwardFailure=yes`, identity + `user@host` resolved
+          from the orchestrator's `SshEndpoint`).
+        - `build_remote_agent_command(args, agent_software, daemon_port)`
+          — composes the shell one-liner
+          `export AH_DAEMON_URL=http://127.0.0.1:<port>; ah agent start …`,
+          with `shell_quote` handling embedded quotes / spaces.
+        - `build_ssh_agent_exec_options(&SshEndpoint)` /
+          `build_ssh_agent_exec_argv(&SshEndpoint, remote_cmd)` — argv
+          used to invoke the in-VM agent over the same SSH transport.
+        - `spawn_ssh_reverse_tunnel`, `run_agent_over_ssh`,
+          `run_vm_task_via_host_daemon` — async orchestration glue.
+        - `SshReverseTunnel` RAII guard that kills the tunnel child on
+          drop so a failing run never leaks an `ssh -R` process.
+  - [x] **Modified** `crates/ah-cli/src/agent/start.rs`: the in-method
+        `run_vm_task` was reduced to a thin wrapper that delegates to
+        `in_vm_tunnel::run_vm_task_via_host_daemon`. The pre-M4 helper
+        functions `create_task_via_rest_url` and `stream_task_output_url`
+        (plus their bootstrap setup block in `run_vm_task`) were deleted
+        in-place — net 242 lines removed / 78 added in `start.rs`.
+        `crates/ah-cli/src/agent/mod.rs` exposes the new `in_vm_tunnel`
+        module.
+  - [x] **Modified** `crates/ah-vm/src/lib.rs`: dropped the `pub mod
+        bootstrap;` line and replaced it with a comment pointing future
+        readers at `ah_cli::agent::in_vm_tunnel`.
+  - [x] **Deleted**:
+        - `crates/ah-vm/src/bootstrap.rs` (~950 LOC) — the pre-M4
+          `ah webui`-in-VM bootstrapper and its private helpers
+          (`start_access_point`, `wait_for_ready`, `resolve_access_url`,
+          `setup_ssh_tunnel`, `run_health_check`).
+        - `crates/ah-vm/tests/vm_bootstrap.rs` (~740 LOC) — tests for
+          the now-deleted bootstrapper.
+  - [x] **5 deleted top-level item names** (asserted-deleted by
+        `old_bootstrap_helpers_are_deleted` via a grep over
+        `crates/ah-cli/src/` and `crates/ah-vm/src/`):
+        1. `bootstrap_vm_access_point` (`ah_vm::bootstrap`)
+        2. `generate_vm_bootstrap_script` (`ah_vm::bootstrap`)
+        3. `VmBootstrapConfig` struct (`ah_vm::bootstrap`)
+        4. `create_task_via_rest_url` (`ah_cli::agent::start`)
+        5. `stream_task_output_url` (`ah_cli::agent::start`)
+  - [x] **10 new tests** (no `#[ignore]`, no env-gating, no
+        smoke-only assertions):
+        - **5 integration tests** in
+          `crates/ah-cli/tests/agent_start_vm_host_daemon.rs`:
+          1. `run_vm_task_invokes_current_port` — drives
+             `run_vm_task_via_host_daemon` through an in-process
+             `current_port_with_options_for_tests` spawner that writes
+             a PID file at a tempdir path; asserts the runner reads
+             that port (via M2's primitive) instead of hard-coding a
+             value.
+          2. `run_vm_task_constructs_ssh_reverse_tunnel_with_correct_port`
+             — asserts `build_ssh_reverse_tunnel_args` produces an
+             argv containing `-R` immediately followed by
+             `<port>:127.0.0.1:<port>`, with `port` matching the
+             daemon REST port supplied.
+          3. `run_vm_task_sets_AH_DAEMON_URL_in_remote_env` — asserts
+             the remote shell command emitted by
+             `build_remote_agent_command` exports
+             `AH_DAEMON_URL=http://127.0.0.1:<port>` before exec'ing
+             `ah agent start`.
+          4. `run_vm_task_does_not_bootstrap_in_vm_webui` — asserts
+             the composed remote command never contains
+             `ah webui --host 0.0.0.0` (regression guard against
+             reviving the deleted in-VM `ah webui` bootstrap).
+          5. `old_bootstrap_helpers_are_deleted` — greps
+             `crates/ah-cli/src/` and `crates/ah-vm/src/` for
+             definition-shaped occurrences (`fn …`, `pub fn …`,
+             `async fn …`, `pub async fn …`, `pub struct …`) of the 5
+             deleted symbols and fails if any reappear.
+        - **5 unit tests** in the `tests` submodule of
+          `crates/ah-cli/src/agent/in_vm_tunnel.rs`:
+          6. `reverse_tunnel_argv_contains_R_flag_with_matching_ports`
+             — sanity check on the `-R <p>:127.0.0.1:<p>` substring.
+          7. `reverse_tunnel_argv_includes_identity_and_user_at_host`
+             — asserts `-i <key>` is present and the final positional
+             arg is `<user>@<host>` from `SshEndpoint`.
+          8. `reverse_tunnel_argv_is_foreground_no_dash_f` — asserts
+             the argv does not include `-f` (no fork-to-background;
+             the runner needs the tunnel child to live and die under
+             RAII control).
+          9. `reverse_tunnel_argv_sets_exit_on_forward_failure` —
+             asserts `-o ExitOnForwardFailure=yes` is present so a
+             port-collision aborts the tunnel rather than silently
+             losing the reverse forward.
+          10. `shell_quote_handles_embedded_quotes_and_spaces` —
+              pinning the quoting rules used to build the remote
+              one-liner so prompts with `'`, `"`, or spaces round-trip
+              safely.
+  - [x] `crates/ah-cli/tests/agent_start_vm.rs` was adapted to the
+        new entry point (no assertion weakening; the file shrank from
+        repeated `bootstrap_*` mocking scaffolding to the M4-shaped
+        contract: `test_agent_start_vm`, `test_agent_start_vm_with_starting_point`,
+        `e2e_vm_task_execution` — 3 tests, all PASS).
+  - [x] **Deferred (out-of-M4 by design)**: integrating the new
+        `in_vm_tunnel::run_vm_task_via_host_daemon` with the
+        in-progress `VmLifecycleManager` (CV14) — kept as a follow-up
+        so M4 lands a minimal-diff replacement of the runner without
+        rewiring lifecycle persistence.
+- **Verification (2026-06-10, impl agent)**:
+  - `cargo build -p ah-cli --tests` → green (warnings only, all
+    non-snake-case style on the new `*_R_*` test name and one unused
+    `OsStr` import — non-blocking).
+  - `cargo nextest run -p ah-cli --no-fail-fast run_vm_task` →
+    `Summary [   0.217s] 4 tests run: 4 passed, 1447 skipped`
+    (the 4 integration tests named `run_vm_task_*`; the 5th file
+    test, `old_bootstrap_helpers_are_deleted`, is matched by the
+    binary-scoped run below).
+  - `cargo nextest run -p ah-cli --no-fail-fast --test agent_start_vm_host_daemon`
+    → `Summary [   0.391s] 5 tests run: 5 passed, 0 skipped`.
+  - `cargo nextest run -p ah-cli --no-fail-fast --test agent_start_vm`
+    → `Summary [   0.141s] 3 tests run: 3 passed, 0 skipped`.
+  - Full `cargo nextest run -p ah-cli --no-fail-fast` regression →
+    `Summary [  56.503s] 1444 tests run: 1349 passed (1 leaky), 95
+    failed, 7 skipped`. Pre-M4 baseline on the same checkout (with
+    M4 work stashed) measured `1434 tests run: 1339 passed, 95
+    failed, 7 skipped`; `comm -3` between the two sorted failure
+    lists shows the **identical 95-test failure set** in both runs —
+    M4 introduces no regressions and the +10 test delta matches
+    exactly the 5 unit + 5 integration tests added above. (Note: the
+    pre-M4 `-p ah-cli`-only baseline is 95, not 23; the 23 figure
+    cited in the M2 status was measured against the wider `-p ah-cli
+    -p ah-vm` scope, which adds ~130 ah-vm tests that all pass.)
+  - The 5 unit tests are inside the `ah-cli` lib target and so are
+    not exercised by the `--test agent_start_vm_host_daemon` binary
+    run; they are covered by the lib-test invocation in the full
+    regression and pass cleanly there.
 
 ## M5 — Mount manifest + `ah-vm-cred-bootstrap` — **Pending**
 
