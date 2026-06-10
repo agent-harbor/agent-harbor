@@ -234,9 +234,23 @@ impl EnrollmentRegistry {
     ///
     /// On Unix the resulting file is mode `0640` (group-readable so
     /// `ah-enroll-admin` members can audit, world-unreadable). M9
-    /// keeps ownership as the calling user; M11 will run the daemon
-    /// under `ah-enroll` and chgrp to `ah-enroll-admin`.
+    /// keeps ownership as the calling user; M11's daemon code uses
+    /// [`Self::save_atomic_with_group`] to also `chgrp` to
+    /// `ah-enroll-admin`.
     pub fn save_atomic(&self, path: &Path) -> Result<(), RegistryError> {
+        self.save_atomic_with_group(path, None)
+    }
+
+    /// Same as [`Self::save_atomic`] but additionally `chgrp`s the
+    /// file to `group_gid` before the final rename. M11 calls this
+    /// with the resolved `ah-enroll-admin` GID so audit-capable
+    /// operators can read `enrollments.toml` without being able to
+    /// rewrite it. `None` reproduces M9 behaviour.
+    pub fn save_atomic_with_group(
+        &self,
+        path: &Path,
+        group_gid: Option<u32>,
+    ) -> Result<(), RegistryError> {
         if let Some(name) = &self.default {
             if self.get(name).is_none() {
                 return Err(RegistryError::DefaultMissing(name.clone()));
@@ -285,7 +299,28 @@ impl EnrollmentRegistry {
                 path: tmp_path.clone(),
                 source,
             })?;
+
+            // Best-effort chgrp before the rename so the swap is
+            // atomic w.r.t. both mode + group. We only fail loudly
+            // when running with sufficient privilege; on non-Linux dev
+            // hosts where the group lookup yielded a synthetic GID,
+            // the chown call can EPERM and we still want the write to
+            // land — callers that care about the group bits will
+            // verify via a separate stat().
+            if let Some(gid) = group_gid {
+                use nix::unistd::{Gid, chown};
+                if let Err(err) = chown(&tmp_path, None, Some(Gid::from_raw(gid))) {
+                    tracing::warn!(
+                        path = %tmp_path.display(),
+                        gid,
+                        error = %err,
+                        "save_atomic_with_group: chgrp failed (continuing; mode bits already applied)"
+                    );
+                }
+            }
         }
+        #[cfg(not(unix))]
+        let _ = group_gid;
 
         fs::rename(&tmp_path, path).map_err(|source| RegistryError::Io {
             path: path.to_path_buf(),

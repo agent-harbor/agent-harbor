@@ -70,26 +70,48 @@ pub fn router_socket_path(control_socket: &Path) -> PathBuf {
 }
 
 /// Bind the routing socket. Same `0600` permission story as the
-/// control socket (see M9's `bind_control_socket`).
+/// M9 control socket. M11's production startup uses
+/// [`bind_router_socket_secure`] instead to widen the group to
+/// `ah-enroll-client` per Executor-Enrollment.md §2.3.1.
 pub fn bind_router_socket(path: &Path) -> Result<UnixListener> {
+    let listener = bind_router_unix_listener(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(path, perms)
+            .with_context(|| format!("chmod router socket {}", path.display()))?;
+    }
+    Ok(listener)
+}
+
+/// M11 production form: bind the router socket and chmod/chown it to
+/// the §2.3.1 spec (`srw-rw---- ah-enroll:ah-enroll-client`).
+#[cfg(unix)]
+pub fn bind_router_socket_secure(
+    path: &Path,
+    backend: &dyn super::perm_setup::PermBackend,
+    groups: &super::perm_setup::GroupIds,
+) -> Result<UnixListener> {
+    let listener = bind_router_unix_listener(path)?;
+    super::perm_setup::apply_perm_spec(
+        backend,
+        path,
+        super::perm_setup::PermTarget::ClientSocket,
+        groups,
+    )
+    .with_context(|| format!("apply M11 perms to router socket {}", path.display()))?;
+    Ok(listener)
+}
+
+fn bind_router_unix_listener(path: &Path) -> Result<UnixListener> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create runtime dir {}", parent.display()))?;
     }
     let _ = std::fs::remove_file(path);
 
-    let listener = UnixListener::bind(path)
-        .with_context(|| format!("bind unix socket at {}", path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // TODO(M11): widen to `srw-rw---- ah-enroll:ah-enroll-client`.
-        let perms = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, perms)
-            .with_context(|| format!("chmod router socket {}", path.display()))?;
-    }
-    Ok(listener)
+    UnixListener::bind(path).with_context(|| format!("bind unix socket at {}", path.display()))
 }
 
 /// Accept-loop for the router socket. Exits when `shutdown` is

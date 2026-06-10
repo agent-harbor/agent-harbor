@@ -23,6 +23,8 @@
 //! the pool's shared handle map. Actual byte-forwarding to the
 //! per-enrollment QUIC stream is QC1's deliverable.
 
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,7 +32,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::Args;
 use tokio::sync::{Notify, RwLock};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::enroll::control_protocol::{self, EnrollmentStatus, EnrollmentStatusState};
 use crate::enroll::paths::EnrollmentPaths;
@@ -39,6 +41,8 @@ use crate::server::enrollment_pool::{
     EnrollmentPool, IpcRouter, PoolConfig, RuntimeState,
     production_connector::StubProductionConnector,
 };
+#[cfg(unix)]
+use crate::server::perm_setup::{self, GroupIds, LiveFsBackend, PermTarget};
 use ah_enroll_config::{EnrollmentRegistry, EnrollmentState};
 
 #[derive(Debug, Clone, Args)]
@@ -55,6 +59,18 @@ pub struct EnrollmentAgentArgs {
     /// `$XDG_RUNTIME_DIR/agent-harbor/enrollment-daemon.ctl.sock`.
     #[arg(long = "control-socket")]
     pub control_socket: Option<PathBuf>,
+
+    /// Dev-mode escape hatch: skip the M11 §2.3.1 group-ownership
+    /// setup and fall back to mode-0600 daemon-UID-only socket
+    /// permissions. Required for the legacy M9 / M10 integration
+    /// tests that spawn the daemon under the test runner's UID
+    /// without first creating the `ah-enroll{,-admin,-client}`
+    /// groups. Production deployments must NOT set this — leaving it
+    /// unset is the §2.3.1 happy path and the daemon refuses to
+    /// start if the groups are missing, directing the operator to
+    /// the postinstall script.
+    #[arg(long = "dev-mode-allow-missing-groups", hide = true)]
+    pub dev_mode_allow_missing_groups: bool,
 }
 
 impl EnrollmentAgentArgs {
@@ -69,6 +85,39 @@ impl EnrollmentAgentArgs {
             control_socket = %paths.control_socket.display(),
             "starting enrollment-daemon"
         );
+
+        // M11: resolve §2.3.1 group GIDs up-front so a startup failure
+        // is detected before we touch any persistent state. The
+        // dev-mode escape hatch (`--dev-mode-allow-missing-groups`)
+        // skips this — see the flag's doc comment.
+        #[cfg(unix)]
+        let groups: Option<GroupIds> = if self.dev_mode_allow_missing_groups {
+            warn!(
+                component = "ah-enrollment-daemon",
+                "SECURITY: --dev-mode-allow-missing-groups is set; skipping §2.3.1 \
+                 group-ownership enforcement. This is intended for the M9/M10 \
+                 integration tests only and MUST NOT be used in production."
+            );
+            match GroupIds::resolve_from_system() {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    warn!(
+                        component = "ah-enrollment-daemon",
+                        warning = %err,
+                        "dev-mode: §2.3.1 groups missing; sockets will use legacy 0600 daemon-only mode"
+                    );
+                    None
+                }
+            }
+        } else {
+            Some(GroupIds::resolve_from_system().with_context(|| {
+                "M11: §2.3.1 Unix groups missing. Run packaging/linux/postinstall.sh \
+                 or enable the NixOS module `services.agent-harbor.enrollment-daemon`. \
+                 Pass --dev-mode-allow-missing-groups only for non-production testing."
+            })?)
+        };
+        #[cfg(not(unix))]
+        let _groups: Option<()> = None;
 
         std::fs::create_dir_all(&paths.state_dir)
             .with_context(|| format!("create state dir {}", paths.state_dir.display()))?;
@@ -85,14 +134,71 @@ impl EnrollmentAgentArgs {
         state.pool.start(&registry).await;
         state.log_initial_inventory(&registry).await;
 
+        // M11: pick the secure bind variant when the groups resolved;
+        // fall back to the legacy 0600 variant in dev mode.
+        #[cfg(unix)]
+        let listener = match &groups {
+            Some(g) => control_protocol::bind_control_socket_secure(
+                &paths.control_socket,
+                &LiveFsBackend,
+                g,
+            )
+            .with_context(|| {
+                format!(
+                    "bind control socket at {} (M11 secure mode)",
+                    paths.control_socket.display()
+                )
+            })?,
+            None => {
+                control_protocol::bind_control_socket(&paths.control_socket).with_context(|| {
+                    format!(
+                        "bind control socket at {} (dev mode)",
+                        paths.control_socket.display()
+                    )
+                })?
+            }
+        };
+        #[cfg(not(unix))]
         let listener =
             control_protocol::bind_control_socket(&paths.control_socket).with_context(|| {
                 format!("bind control socket at {}", paths.control_socket.display())
             })?;
 
         let router_socket_path = enrollment_ipc::router_socket_path(&paths.control_socket);
+        #[cfg(unix)]
+        let router_listener = match &groups {
+            Some(g) => {
+                enrollment_ipc::bind_router_socket_secure(&router_socket_path, &LiveFsBackend, g)
+                    .with_context(|| {
+                        format!(
+                            "bind router socket at {} (M11 secure mode)",
+                            router_socket_path.display()
+                        )
+                    })?
+            }
+            None => enrollment_ipc::bind_router_socket(&router_socket_path).with_context(|| {
+                format!(
+                    "bind router socket at {} (dev mode)",
+                    router_socket_path.display()
+                )
+            })?,
+        };
+        #[cfg(not(unix))]
         let router_listener = enrollment_ipc::bind_router_socket(&router_socket_path)
             .with_context(|| format!("bind router socket at {}", router_socket_path.display()))?;
+
+        // M11: chgrp `enrollments.toml` (if it already exists from a
+        // prior `ah enroll install`) and pre-mint per-enrollment state
+        // dirs with the daemon-only perms.
+        #[cfg(unix)]
+        if let Some(g) = &groups {
+            apply_state_dir_perms(&paths, &registry, g).with_context(|| {
+                format!(
+                    "M11: apply state-dir perms under {}",
+                    paths.state_dir.display()
+                )
+            })?;
+        }
 
         info!(
             component = "ah-enrollment-daemon",
@@ -244,4 +350,64 @@ impl DaemonState {
     pub(crate) async fn set_state(&self, name: &str, state: EnrollmentState) -> Option<()> {
         self.pool.set_state(name, state).await
     }
+}
+
+/// M11 startup helper: apply §2.3.1 ownership/mode to `enrollments.toml`
+/// (if it exists) and to every per-enrollment subdir referenced by the
+/// loaded registry. Identity material inside each subdir is also
+/// chmodded; if the files have not yet been minted (M14 owns the
+/// production connector), the dir alone gets the daemon-only perms.
+#[cfg(unix)]
+pub fn apply_state_dir_perms(
+    paths: &EnrollmentPaths,
+    registry: &EnrollmentRegistry,
+    groups: &GroupIds,
+) -> Result<()> {
+    apply_state_dir_perms_with(&LiveFsBackend, paths, registry, groups)
+}
+
+/// Same as [`apply_state_dir_perms`] but uses a caller-supplied
+/// backend so the unit tests can record the (path, spec) sequence
+/// without performing real syscalls.
+#[cfg(unix)]
+pub fn apply_state_dir_perms_with(
+    backend: &dyn perm_setup::PermBackend,
+    paths: &EnrollmentPaths,
+    registry: &EnrollmentRegistry,
+    groups: &GroupIds,
+) -> Result<()> {
+    let registry_path = paths.registry_path();
+    if registry_path.exists() {
+        perm_setup::apply_perm_spec(backend, &registry_path, PermTarget::EnrollmentsToml, groups)
+            .with_context(|| format!("apply M11 perms to {}", registry_path.display()))?;
+    }
+
+    for entry in &registry.enrollments {
+        let dir = paths.per_enrollment_dir(&entry.name);
+        ensure_per_enrollment_dir(backend, &dir, groups)?;
+    }
+    Ok(())
+}
+
+/// Create `dir` (mode 0700) and chmod/chgrp any existing
+/// `identity.{crt,key}` inside it. Idempotent.
+#[cfg(unix)]
+pub fn ensure_per_enrollment_dir(
+    backend: &dyn perm_setup::PermBackend,
+    dir: &Path,
+    groups: &GroupIds,
+) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("create per-enrollment dir {}", dir.display()))?;
+    perm_setup::apply_perm_spec(backend, dir, PermTarget::PerEnrollmentDir, groups)
+        .with_context(|| format!("apply M11 perms to dir {}", dir.display()))?;
+
+    for leaf in ["identity.crt", "identity.key"] {
+        let p = dir.join(leaf);
+        if p.exists() {
+            perm_setup::apply_perm_spec(backend, &p, PermTarget::IdentityMaterial, groups)
+                .with_context(|| format!("apply M11 perms to {}", p.display()))?;
+        }
+    }
+    Ok(())
 }

@@ -12,6 +12,8 @@
 pub mod enrollment_agent;
 pub mod enrollment_ipc;
 pub mod enrollment_pool;
+#[cfg(unix)]
+pub mod perm_setup;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};

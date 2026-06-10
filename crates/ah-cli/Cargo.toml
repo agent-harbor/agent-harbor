@@ -71,7 +71,7 @@ signal-hook = "0.3"
 # `/proc/config.gz` while looking for `CONFIG_FUSE_PASSTHROUGH`.
 flate2 = "1"
 libc = "0.2"
-nix = { workspace = true, features = ["fs", "ioctl"] }
+nix = { workspace = true, features = ["fs", "ioctl", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 ah-sandbox-windows = { workspace = true }

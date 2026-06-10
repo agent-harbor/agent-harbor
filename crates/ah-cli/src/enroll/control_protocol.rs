@@ -74,11 +74,48 @@ pub enum EnrollmentStatusState {
     Paused,
 }
 
-/// Bind the Unix-domain control socket with M9 permissions (`0600`,
-/// owned by the daemon's UID). M11 will widen the group ownership to
-/// `ah-enroll-admin`; for now the strictest workable check is
-/// "daemon-only" and we leave the M11 TODO inline.
+/// Bind the Unix-domain control socket. When no group resolution has
+/// happened (M9 fallback path, or when the host has no `ah-enroll-admin`
+/// group — e.g. tests on a single-UID dev box), the socket is mode
+/// `0600` and only the daemon's own UID can connect. M11's production
+/// startup uses [`bind_control_socket_secure`] to widen the group to
+/// `ah-enroll-admin` per Executor-Enrollment.md §2.3.1.
 pub fn bind_control_socket(path: &Path) -> Result<UnixListener> {
+    let listener = bind_unix_listener(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(path, perms)
+            .with_context(|| format!("chmod control socket {}", path.display()))?;
+    }
+    Ok(listener)
+}
+
+/// M11 production form: bind the control socket and chmod/chown it to
+/// the §2.3.1 spec (`srw-rw---- ah-enroll:ah-enroll-admin`). On non-Unix
+/// platforms this falls back to the same behaviour as
+/// [`bind_control_socket`].
+#[cfg(unix)]
+pub fn bind_control_socket_secure(
+    path: &Path,
+    backend: &dyn crate::server::perm_setup::PermBackend,
+    groups: &crate::server::perm_setup::GroupIds,
+) -> Result<UnixListener> {
+    let listener = bind_unix_listener(path)?;
+    crate::server::perm_setup::apply_perm_spec(
+        backend,
+        path,
+        crate::server::perm_setup::PermTarget::ControlSocket,
+        groups,
+    )
+    .with_context(|| format!("apply M11 perms to control socket {}", path.display()))?;
+    Ok(listener)
+}
+
+/// Shared bind / mkdir-parent / stale-cleanup helper used by both the
+/// M9 and M11 entry points above.
+fn bind_unix_listener(path: &Path) -> Result<UnixListener> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create runtime dir {}", parent.display()))?;
@@ -86,19 +123,7 @@ pub fn bind_control_socket(path: &Path) -> Result<UnixListener> {
     // Stale socket from a previous run.
     let _ = std::fs::remove_file(path);
 
-    let listener = UnixListener::bind(path)
-        .with_context(|| format!("bind unix socket at {}", path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // TODO(M11): switch to `srw-rw---- ah-enroll:ah-enroll-admin`.
-        // M9's simpler model: daemon-UID-only.
-        let perms = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, perms)
-            .with_context(|| format!("chmod control socket {}", path.display()))?;
-    }
-    Ok(listener)
+    UnixListener::bind(path).with_context(|| format!("bind unix socket at {}", path.display()))
 }
 
 /// Daemon-side accept loop. Returns when `shutdown` is notified or the

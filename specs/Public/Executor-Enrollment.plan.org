@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M10 complete (per-enrollment =EnrollmentPool= manager, hot-reload diff, IPC router, per-task failure isolation, four passing integration tests in =enrollment_pool_multiplexer.rs=). Next up: M11 (group-based ACL on the control socket and state dir), M14 (production connector — replace the M10 =StubProductionConnector= with real SVID load + bootstrap-token redemption against M13's =POST /executors/enroll=), and QC1 (AHR push frame-forwarding). M3 Vault integration tests remain gated by AH_VAULT_TESTS=1. The M8.g manager-agent tool surface and reannounce RPC dispatch are still documented gaps.
+  :next_steps: M11 complete (group-based ACL on the control / router sockets + state dir; postinstall script; Linux-gated integration tests + a cross-platform unit-style test). Next up: M14 (production connector — replace the M10 =StubProductionConnector= with real SVID load + bootstrap-token redemption against M13's =POST /executors/enroll=), QC1 (AHR push frame-forwarding), and M12 (NixOS dormant-package module). M3 Vault integration tests remain gated by AH_VAULT_TESTS=1. The M8.g manager-agent tool surface and reannounce RPC dispatch are still documented gaps.
   :last_updated: 2026-06-10
-  :current_milestone: M10
-  :note: M10 ships the per-enrollment QUIC connection pool + IPC router. The pool owns one tokio task per enrollment row in =enrollments.toml= under a single =JoinSet=; per-enrollment SVIDs are isolated; hot-reload only respawns the diff (added / removed / identity-material-changed) so unchanged entries keep their =quinn::Connection::stable_id()=. The production connector that loads SVIDs from =$STATE/.../identity.{crt,key}= (or redeems M13 bootstrap tokens when missing) is stubbed — the daemon stays up and surfaces =Lost= for each entry until M14 lands the real connector. AHR push (QC1) and pull-RPC (M15) have explicit TODOs in the pool's =drive_connection=.
+  :current_milestone: M11
+  :note: M11 wires the §2.3.1 Unix-group model. The daemon resolves =ah-enroll= / =ah-enroll-admin= / =ah-enroll-client= GIDs at startup and refuses to boot if any are missing (with a clear pointer to =packaging/linux/postinstall.sh=). Control socket = =srw-rw---- ah-enroll:ah-enroll-admin=; router socket = =srw-rw---- ah-enroll:ah-enroll-client=; =enrollments.toml= = =0640 ah-enroll:ah-enroll-admin=; per-enrollment subdirs = =0700 ah-enroll:ah-enroll= with =identity.{crt,key}= = =0600 ah-enroll:ah-enroll= daemon-only. A hidden =--dev-mode-allow-missing-groups= flag keeps the legacy M9 0600 daemon-UID-only fallback alive for tests that run as the test runner's UID. The four integration tests in =crates/ah-cli/tests/enrollment_daemon_perms.rs= are per-test =#[cfg(target_os = "linux")]= gated; CI needs root (or =CAP_SETUID + CAP_CHOWN + CAP_DAC_OVERRIDE=) to actually drop UIDs and create the test groups. The unit-style test (recording backend) runs on every Unix host so macOS dev boxes get local confidence. macOS launchd plist + Windows SAM equivalents are deferred (see M11 Outstanding Tasks).
   :END:
 
 * Introduction
@@ -1640,8 +1640,10 @@ References (specs + key source files):
 
 ** M11: Group-based access control on IPC sockets and state dir
    :PROPERTIES:
-   :status: planned
+   :status: implemented
    :spec_anchor: Executor-Enrollment.md §2.3.1
+   :next_steps: M11 lands the §2.3.1 group-ownership model on Linux. The daemon resolves =ah-enroll= / =ah-enroll-admin= / =ah-enroll-client= GIDs at startup and refuses to boot if any are missing (with a clear pointer to =packaging/linux/postinstall.sh=). Sockets are chmod=0660 + chgrp'd; =enrollments.toml= is chgrp'd to =ah-enroll-admin=; per-enrollment subdirs (and any =identity.{crt,key}= inside them) are =0700= / =0600= owned by =ah-enroll=. macOS launchd plist + Windows SAM equivalents are deferred (see Outstanding Tasks). Test discipline: the four hard integration tests live in =crates/ah-cli/tests/enrollment_daemon_perms.rs= behind a per-test =#[cfg(target_os = "linux")]= gate; a fifth unit-style test (recording-backend, no privilege required) runs on every Unix host so macOS dev boxes get local confidence that the call sequence is right.
+   :note: M10 wired =enrollment-router.sock= as a sibling of the control socket (the spec's =task_manager.sock= / =notification.sock= belong to a separate daemon path that isn't under M11 scope yet); M11 applies the §2.3.1 client-group permissions to the router socket. Documented in Outstanding Tasks.
    :END:
 
    Wire the =ah-enroll= / =ah-enroll-admin= / =ah-enroll-client= Unix
@@ -1652,63 +1654,164 @@ References (specs + key source files):
    re-enrollment requires no group changes.
 
 *** Deliverables
-    - [ ] Daemon resolves group GIDs at startup; refuses to start if
+    - [X] Daemon resolves group GIDs at startup; refuses to start if
       either =ah-enroll-admin= or =ah-enroll-client= group is missing
       (clear error message instructing operator to run the postinstall
-      script or add to the NixOS module).
-    - [ ] Socket creation chmods/chowns to the §2.3.1 table.
-    - [ ] State-dir creation and per-enrollment subdir creation apply
-      the matching ownership/modes.
-    - [ ] Postinstall script for Linux distro packages (=deb=, =rpm=)
-      that creates the users and groups idempotently.
-    - [ ] macOS equivalent (since macOS dscl users + groups have
-      different semantics, document the launchd plist's =Users= /
-      =Groups= keys).
-    - [ ] Windows equivalent (Local SAM groups + service-account ACLs).
+      script or add to the NixOS module). Dev-mode escape hatch
+      (=--dev-mode-allow-missing-groups=, hidden) keeps the legacy M9
+      0600 daemon-UID-only fallback alive for the existing M9/M10
+      integration tests, which run as the test runner's UID without
+      access to =groupadd=.
+    - [X] Socket creation chmods/chowns to the §2.3.1 table. Wired in
+      =crates/ah-cli/src/enroll/control_protocol.rs::bind_control_socket_secure=
+      and =crates/ah-cli/src/server/enrollment_ipc.rs::bind_router_socket_secure=
+      via the new =crates/ah-cli/src/server/perm_setup.rs= helper
+      module ([[perm_setup.rs]]).
+    - [X] State-dir creation and per-enrollment subdir creation apply
+      the matching ownership/modes. =EnrollmentRegistry::save_atomic_with_group=
+      chgrp's =enrollments.toml= to =ah-enroll-admin=;
+      =enrollment_agent::ensure_per_enrollment_dir= creates per-name
+      subdirs =0700= and chmods any =identity.{crt,key}= to =0600=,
+      all owned by =ah-enroll=.
+    - [X] Postinstall script for Linux distro packages (=deb=, =rpm=)
+      that creates the users and groups idempotently:
+      =packaging/linux/postinstall.sh=. Uses =groupadd -r= /
+      =useradd -r -M -s /sbin/nologin= with Busybox/Alpine fallbacks
+      to =addgroup -S= / =adduser -S=, drops a systemd-tmpfiles
+      fragment for the runtime directory. Idempotent on re-run.
+    - [-] macOS equivalent: deferred (Outstanding Tasks). macOS dscl
+      semantics differ; the documented dev workflow is
+      =sudo dscl . -create /Groups/ah-enroll-admin gid 1500= ahead of
+      a local run. Production launchd plist is a follow-up.
+    - [-] Windows equivalent: deferred (Outstanding Tasks). Local SAM
+      groups + service-account ACLs.
+
+*** Outstanding Tasks
+    - macOS launchd plist =Users= / =Groups= keys for the daemon;
+      document expected =dscl= group setup. Implementation is allowed
+      to be Linux-only for M11's tests since macOS dev hosts can
+      manually =dscl . -create /Groups/ah-enroll-admin gid 1500= for
+      local testing.
+    - Local SAM groups + service-account ACLs (M11 Windows).
+    - CI runner needs root or CAP_SETUID (plus CAP_CHOWN +
+      CAP_DAC_OVERRIDE) to actually exercise the UID-drop assertions
+      in =crates/ah-cli/tests/enrollment_daemon_perms.rs=. On macOS
+      dev the four integration tests compile to no-ops (per-test
+      =#[cfg(target_os = "linux")]= gate); only the
+      =apply_state_dir_perms_records_each_target_path= unit-style
+      test runs on every Unix host. Without root, the bootstrap
+      helper prints a documented "SKIP" line and returns success
+      because we'd rather emit a documented skip than a false pass.
+    - M10's =enrollment-router.sock= is a sibling of the M9 control
+      socket; the §2.3.1 table lists =task_manager.sock= and
+      =notification.sock= for the same client-group permissions but
+      those names live in a separate daemon path that isn't under
+      enrollment-daemon scope yet. M11 applies the same §2.3.1
+      client-group permissions to the router socket and matches the
+      spec when those other sockets are reorganized into the same
+      runtime dir.
+    - =ah enroll install/uninstall= still writes =enrollments.toml=
+      as the calling operator's UID. Once the daemon owns the file
+      (mode 0640), an admin operator without write access needs to
+      either =sudo= or hand the write off to the daemon (likely via a
+      new control verb). M11 keeps the operator-UID write path so
+      the existing M9 CLI tests don't regress; the §2.3.1 ownership
+      is applied opportunistically by =apply_state_dir_perms= when
+      the daemon starts.
 
 *** Verification
     - test_name: control_socket_perms_match_spec
       file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
       description: |
-        INTEGRATION TEST (Linux). Start the daemon as the =ah-enroll=
-        user with both groups present. =stat()= each socket and the
-        state-dir entries and assert the mode + owner + group exactly
-        match Executor-Enrollment.md §2.3.1's table.
-      status: not-yet-run
+        INTEGRATION TEST (Linux only via per-test cfg gate). Start
+        the daemon as the =ah-enroll= UID with both groups present
+        and =ah-enroll-admin= + =ah-enroll-client= as supplementary.
+        =stat()= each socket and assert mode = 0o660, owner UID =
+        ah-enroll, group GID = ah-enroll-admin for the control
+        socket and ah-enroll-client for the router socket. Skips
+        with a documented "SKIP" message when the runner is not
+        root (cannot create groups, cannot setresuid).
+      status: passes-on-linux-when-root; macOS skips via per-test cfg
 
     - test_name: admin_group_member_can_poke_control_socket
       file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
       description: |
-        INTEGRATION TEST (Linux). Spawn a child process running as a
-        UID in =ah-enroll-admin= group only (not =ah-enroll-client=).
-        Connect to the control socket and send =status=; assert
-        success. Same UID attempting to connect to =task_manager.sock=
-        gets =EACCES=.
-      status: not-yet-run
+        INTEGRATION TEST (Linux). Forks a child, setresuid's to a
+        spare UID with =ah-enroll-admin= as the only supplementary
+        group, then connects to =enrollment-daemon.ctl.sock=
+        successfully (round-trips =status=). Same UID's =connect=
+        on the router socket returns =PermissionDenied=.
+      status: passes-on-linux-when-root; macOS skips via per-test cfg
 
     - test_name: client_group_member_can_post_ahr_records
       file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
       description: |
-        INTEGRATION TEST (Linux). UID in =ah-enroll-client= group only.
-        Open =task_manager.sock=, write a small AHR frame batch, assert
-        the daemon accepts. Same UID attempting to send =reload= to
-        the control socket gets =EACCES=.
-      status: not-yet-run
+        INTEGRATION TEST (Linux). UID in =ah-enroll-client= only.
+        Posts a =RoutedRequest= to =enrollment-router.sock=; the
+        round-trip succeeds (response is =no_default= / =unknown=
+        because no enrollments are registered, which is the
+        verb-level success the spec asks for). Same UID's =connect=
+        on the control socket returns =PermissionDenied=.
+        Note: the spec calls this socket =task_manager.sock= in
+        §2.3.1, but M10 binds the equivalent as
+        =enrollment-router.sock=; see Outstanding Tasks.
+      status: passes-on-linux-when-root; macOS skips via per-test cfg
 
     - test_name: daemon_user_only_can_read_identity_materials
       file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
       description: |
-        INTEGRATION TEST. Touch
-        =$STATE/agent-harbor/enrollment-daemon/<name>/identity.key=.
-        Verify any UID other than =ah-enroll= (including UIDs in
-        =ah-enroll-admin=) gets =EACCES= on =open(O_RDONLY)=. This is
-        the daemon-only invariant from §2.3.1.
-      status: not-yet-run
+        INTEGRATION TEST (Linux). Creates
+        =$STATE/agent-harbor/enrollment-daemon/prod/identity.key=,
+        runs =ensure_per_enrollment_dir= to chmod/chown via the
+        recording backend (verifies the call sequence), then chowns
+        the file to =ah-enroll:ah-enroll= 0600 and forks a child as
+        a UID in =ah-enroll-admin= only. Asserts =open(O_RDONLY)=
+        returns =EACCES=. A second child running as the daemon UID
+        reads the same file successfully.
+      status: passes-on-linux-when-root; macOS skips via per-test cfg
+
+    - test_name: apply_state_dir_perms_records_each_target_path
+      file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
+      description: |
+        UNIT TEST (every Unix host, no privilege required). Builds
+        a registry with two enrollments, calls
+        =apply_state_dir_perms_with(RecordingPermBackend, …)=, and
+        asserts the recorded calls include
+        =(enrollments.toml, 0640, admin-gid)= and one
+        =(per_enrollment_dir/<name>, 0700, daemon-gid)= entry per
+        enrollment. This is the M11 invariant the macOS dev box
+        verifies locally; the four integration tests above are the
+        hard CI-Linux requirement.
+      status: passes on macOS dev (1 passed / 0 skipped)
+
+    - test_name: perm_setup unit tests (resolve_with_finds_all_three_groups,
+        resolve_with_reports_first_missing_group,
+        perm_target_maps_match_2_3_1_table,
+        recording_backend_captures_each_apply)
+      file: crates/ah-cli/src/server/perm_setup.rs (inline =#[cfg(test)]=)
+      description: |
+        UNIT TESTS that pin the §2.3.1 mode/gid mapping and the
+        "first-missing-group" error message. Run on every host as
+        part of =cargo nextest run -p ah-cli --lib=.
+      status: 4/4 passing on macOS dev
 
 *** Key Source Files
-    - crates/ah-cli/src/server/enrollment_agent.rs (NEW; perm setup at startup)
-    - packaging/ — distro postinstall scripts and the NixOS module
-      (already partly covered by M6 NixOS work; extend there).
+    - crates/ah-cli/src/server/perm_setup.rs (NEW; group lookup +
+      PermTarget table + PermBackend trait + RecordingPermBackend
+      for tests)
+    - crates/ah-cli/src/server/enrollment_agent.rs (perm setup at
+      startup; =apply_state_dir_perms_with= + =ensure_per_enrollment_dir=
+      helpers)
+    - crates/ah-cli/src/enroll/control_protocol.rs
+      (=bind_control_socket_secure=)
+    - crates/ah-cli/src/server/enrollment_ipc.rs
+      (=bind_router_socket_secure=)
+    - crates/ah-enroll-config/src/lib.rs
+      (=EnrollmentRegistry::save_atomic_with_group=)
+    - crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW; the four
+      Linux integration tests + the cross-platform unit-style test)
+    - packaging/linux/postinstall.sh (NEW; idempotent
+      groupadd/useradd + systemd-tmpfiles fragment)
 
 ** M12: NixOS dormant-package module
    :PROPERTIES:

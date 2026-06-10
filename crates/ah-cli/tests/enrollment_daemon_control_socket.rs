@@ -49,6 +49,12 @@ impl DaemonGuard {
                 state_dir.to_str().unwrap(),
                 "--control-socket",
                 socket.to_str().unwrap(),
+                // M11: this M9 test runs as the dev user without the
+                // `ah-enroll{,-admin,-client}` groups present; opt
+                // into the documented dev-mode fallback so the
+                // daemon still starts and the M9 0600 invariant the
+                // test asserts below remains intact.
+                "--dev-mode-allow-missing-groups",
             ])
             .env("XDG_STATE_HOME", state_root)
             .env("XDG_RUNTIME_DIR", runtime_root)
