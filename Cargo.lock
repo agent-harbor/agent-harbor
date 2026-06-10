@@ -1372,6 +1372,7 @@ dependencies = [
  "ah-delegated-agent-workspace",
  "ah-domain-types",
  "ah-local-db",
+ "ah-notification-routing",
  "async-trait",
  "chrono",
  "serde",

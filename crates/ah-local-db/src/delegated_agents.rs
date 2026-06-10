@@ -342,6 +342,13 @@ impl<'a> DelegatedAgentsStore<'a> {
         Self { pool }
     }
 
+    /// Internal accessor used by sibling modules (e.g.
+    /// [`crate::pending_drafts`]) that extend the store with additional
+    /// CRUD methods.  Not part of the public API.
+    pub(crate) fn pool(&self) -> &AnyPool {
+        self.pool
+    }
+
     // -----------------------------------------------------------------
     // delegated_agents CRUD
     // -----------------------------------------------------------------

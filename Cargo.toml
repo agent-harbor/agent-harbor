@@ -50,9 +50,9 @@ members = [
   "crates/ah-bot-manager",
   "crates/ah-cli",
   "crates/ah-client-api",
+  "crates/ah-cloud-adapter-noop",
   # Cloud-VM adapter protocol (CV13 — Cloud-VM-Adapters campaign)
   "crates/ah-cloud-adapter-proto",
-  "crates/ah-cloud-adapter-noop",
   "crates/ah-command-trace-client",
   "crates/ah-command-trace-e2e-tests",
   # Command trace shim

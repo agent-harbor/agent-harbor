@@ -33,9 +33,9 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
 
-use anyhow::{Context, Result, anyhow};
 use ah_domain_types::AgentSoftware;
 use ah_vm::orchestrator::SshEndpoint;
+use anyhow::{Context, Result, anyhow};
 use tokio::process::{Child, Command};
 
 use super::cred_mounts::{BOOTSTRAP_SCRIPT_SOURCE, REMOTE_BOOTSTRAP_PATH};
@@ -310,11 +310,7 @@ pub async fn upload_bootstrap_script(ssh: &SshEndpoint) -> Result<tempfile::Name
     if !output.status.success() {
         return Err(anyhow!(
             "scp upload of ah-vm-cred-bootstrap failed (exit {}): {}{}",
-            output
-                .status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "<signal>".into()),
+            output.status.code().map(|c| c.to_string()).unwrap_or_else(|| "<signal>".into()),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         ));
@@ -413,7 +409,10 @@ pub async fn spawn_ssh_reverse_tunnel(
             )
         })?;
 
-    Ok(SshReverseTunnel { child: Some(child), daemon_port })
+    Ok(SshReverseTunnel {
+        child: Some(child),
+        daemon_port,
+    })
 }
 
 /// Run `ah agent start [args]` inside the VM over SSH, foregrounded so
@@ -546,19 +545,23 @@ mod tests {
     }
 
     #[test]
-    fn reverse_tunnel_argv_contains_R_flag_with_matching_ports() {
+    fn reverse_tunnel_argv_contains_r_flag_with_matching_ports() {
         let ssh = test_ssh();
         let argv = build_ssh_reverse_tunnel_args(&ssh, 9911);
 
         // -R <port>:127.0.0.1:<port> must appear adjacent in the argv.
-        let mut found_R = false;
+        let mut found_r = false;
         for w in argv.windows(2) {
             if w[0] == OsStr::new("-R") && w[1] == OsStr::new("9911:127.0.0.1:9911") {
-                found_R = true;
+                found_r = true;
                 break;
             }
         }
-        assert!(found_R, "expected `-R 9911:127.0.0.1:9911` in argv, got {:?}", argv);
+        assert!(
+            found_r,
+            "expected `-R 9911:127.0.0.1:9911` in argv, got {:?}",
+            argv
+        );
     }
 
     #[test]

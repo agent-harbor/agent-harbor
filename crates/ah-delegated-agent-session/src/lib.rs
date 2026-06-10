@@ -44,6 +44,7 @@
 
 #![deny(missing_docs)]
 
+pub mod draft_enqueuer;
 pub mod engagement;
 pub mod error;
 pub mod manager;
@@ -59,6 +60,7 @@ pub mod tool_gateway;
 #[doc(hidden)]
 pub mod test_support;
 
+pub use draft_enqueuer::{StoreBackedDraftEnqueuer, build_draft_approval_notification};
 pub use engagement::{
     EngagementDecision, EngagementGateway, EngagementRejectReason, InboundMetadata,
 };
@@ -67,11 +69,12 @@ pub use manager::{
     InboundOutcome, SessionBootstrap, SessionHandle, SessionLookupKey, SessionManager,
 };
 pub use outbound::{
-    Attachment, OutboundAuditWriter, OutboundDecision, OutboundDispatcher, OutboundReceipt,
-    OutboundRejectReason, OutboundTransport, PendingOutbound, StoreBackedOutboundAuditWriter,
-    StubProductionOutboundTransport, TestOutboundAuditWriter, TestOutboundRejectedEntry,
-    TestOutboundSentEntry, TestOutboundTransport, TestSendCall, TransportError,
-    detect_impersonation,
+    Attachment, DraftEnqueuer, DraftEnqueuerError, OutboundAuditWriter, OutboundDecision,
+    OutboundDispatcher, OutboundReceipt, OutboundRejectReason, OutboundTransport, PendingOutbound,
+    StoreBackedOutboundAuditWriter, StubProductionOutboundTransport, TestDraftEnqueuer,
+    TestDraftEnqueuerCall, TestOutboundAuditWriter, TestOutboundDraftedEntry,
+    TestOutboundRejectedEntry, TestOutboundSentEntry, TestOutboundTransport, TestSendCall,
+    TransportError, detect_impersonation,
 };
 pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper};
 pub use sandbox::{

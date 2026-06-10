@@ -1,35 +1,57 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Outbound dispatcher for delegated-agent sessions (Phase F.8).
+//! Outbound dispatcher for delegated-agent sessions (Phase F.8 + F.9).
 //!
 //! The dispatcher takes an outbound the agent runtime wants to publish,
 //! runs identity-boundary checks, then dispatches based on
-//! [`OutboundPolicy`]. F.8 implements the **Autonomous** branch:
+//! [`OutboundPolicy`]:
 //!
 //! 1. Check `target_install_id` is in
 //!    [`DelegatedAgent::ampa_adapter_installs`]; otherwise reject.
 //! 2. Run identity-boundary checks (`cannot_impersonate`).
-//! 3. Hand off to the AMPA install for delivery (stub for F.8;
-//!    F.10 wires the real ampa_adapter_installs path).
-//! 4. Record an outbound audit log row.
+//! 3. Policy branch:
+//!    - **Autonomous**: hand off to the AMPA install for delivery.
+//!    - **Hybrid**: kinds in `autonomous_kinds` take the Autonomous
+//!      path; everything else routes to the F.9 draft workflow.
+//!    - **DraftForApproval**: every kind routes to the F.9 draft
+//!      workflow.
+//! 4. Record an `outbound`, `policy_violation`, or `draft` audit log
+//!    row depending on the outcome.
 //!
-//! Hybrid mode's *autonomous_kinds* subset takes the same Autonomous
-//! path; every other Hybrid kind plus the entire `DraftForApproval`
-//! policy reject with [`OutboundRejectReason::KindNotAllowedInAutonomousMode`]
-//! and carry an explicit `f9_pending: true` note in the audit row.
-//! Output filters (F.11), DraftForApproval (F.9), and
-//! `ampa_adapter_install` real-send wiring (F.10) build on top.
+//! Output filters (F.11) and `ampa_adapter_install` real-send wiring
+//! (F.10) build on top.
+//!
+//! ## F.9 draft workflow
+//!
+//! The dispatcher delegates draft enqueueing to a
+//! [`DraftEnqueuer`] implementation supplied at construction time.
+//! The enqueuer is responsible for two side effects:
+//!
+//! 1. Persisting the draft in `delegated_agent_pending_drafts` so a
+//!    human approver can review it via the REST surface
+//!    (`/api/v1/delegated-agents/{aid}/drafts/...`).
+//! 2. Publishing a `DraftApproval` notification through
+//!    [`ah_notification_routing::NotificationRouter`] so the approver
+//!    is alerted.
+//!
+//! On success the dispatcher returns [`OutboundDecision::Drafted`].
+//! When no enqueuer is configured (e.g. a deployment that has not yet
+//! wired Phase A's notification router) the dispatcher returns
+//! [`OutboundRejectReason::DraftEnqueuerNotAvailable`] so the agent
+//! still receives a deterministic error code rather than a
+//! silently-dropped outbound.
 //!
 //! See `specs/Public/Delegated-Agent-Layer.md`
 //! §"Outbound policy and draft approval workflow",
-//! §"Identity scope", and verification points 22 + 24-26 + the
+//! §"Identity scope", and verification points 22-28 + the
 //! identity-boundary safety layer.
 
 use std::sync::{Arc, Mutex};
 
 use ah_domain_types::delegated_agent::{
-    ChatOrgInstallId, ContentFormat, DelegatedAgent, OutboundKind, OutboundPolicy,
+    ChatOrgInstallId, ContentFormat, DelegatedAgent, DelegatedAgentSession, OutboundKind,
+    OutboundPolicy,
 };
 use ah_local_db::{DelegatedAgentsStore, NewAuditLogEntry};
 use chrono::{DateTime, Utc};
@@ -113,11 +135,16 @@ pub enum OutboundDecision {
     /// the F.9 "queue as draft" path until F.9 lands), or
     /// transport error from the AMPA install.
     Rejected(OutboundRejectReason),
-    /// Queued as a draft for human approval. **F.8 never produces
-    /// this variant** -- it only appears once F.9 lands. F.8 returns
-    /// [`OutboundRejectReason::KindNotAllowedInAutonomousMode`] if
-    /// the kind does not satisfy Autonomous (or the Hybrid
-    /// `autonomous_kinds` subset).
+    /// Queued as a draft for human approval (F.9). The dispatcher
+    /// returns this variant when:
+    ///   * the policy is `DraftForApproval`, OR
+    ///   * the policy is `Hybrid` and the outbound's `kind` is NOT in
+    ///     the configured `autonomous_kinds` subset.
+    ///
+    /// The `draft_id` is the `delegated_agent_pending_drafts.id` of
+    /// the persisted row; the same value is set as `correlation_id`
+    /// on the `DraftApproval` notification so a `/respond` call can
+    /// wake any pending awaiter.
     Drafted {
         /// `delegated_agent_pending_drafts.id` of the queued row.
         draft_id: String,
@@ -156,6 +183,22 @@ pub enum OutboundRejectReason {
         /// Adapter-supplied diagnostic.
         message: String,
     },
+    /// The policy demands the draft workflow (F.9), but the
+    /// dispatcher was constructed without a [`DraftEnqueuer`]. This
+    /// is the deterministic error code surfaced to the agent so it
+    /// can fall back to a tool-result-style retry rather than
+    /// silently dropping the outbound. Production deployments wire
+    /// the enqueuer in F.10; until then, deployments that need draft
+    /// support must construct the dispatcher with a test enqueuer.
+    DraftEnqueuerNotAvailable,
+    /// The configured [`DraftEnqueuer`] failed to persist the draft
+    /// row or publish the `DraftApproval` notification. The agent
+    /// surfaces this back through the tool gateway so the next
+    /// runtime tick can retry.
+    DraftEnqueueFailed {
+        /// Enqueuer-supplied diagnostic.
+        message: String,
+    },
 }
 
 impl OutboundRejectReason {
@@ -168,6 +211,8 @@ impl OutboundRejectReason {
             }
             OutboundRejectReason::ImpersonationAttempted { .. } => "impersonation_attempted",
             OutboundRejectReason::TransportError { .. } => "transport_error",
+            OutboundRejectReason::DraftEnqueuerNotAvailable => "draft_enqueuer_not_available",
+            OutboundRejectReason::DraftEnqueueFailed { .. } => "draft_enqueue_failed",
         }
     }
 }
@@ -294,6 +339,128 @@ impl OutboundTransport for StubProductionOutboundTransport {
 }
 
 // =====================================================================
+// DraftEnqueuer trait + stubs (F.9)
+// =====================================================================
+
+/// Error returned from [`DraftEnqueuer::enqueue`].
+///
+/// Carries an enqueuer-supplied diagnostic that the dispatcher
+/// surfaces back to the caller via
+/// [`OutboundRejectReason::DraftEnqueueFailed`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DraftEnqueuerError(pub String);
+
+impl std::fmt::Display for DraftEnqueuerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DraftEnqueuerError {}
+
+/// Persist a draft + publish a `DraftApproval` notification.
+///
+/// Called by the [`OutboundDispatcher`] when the policy demands the
+/// F.9 draft workflow. The production impl
+/// (`crate::draft_enqueuer::StoreBackedDraftEnqueuer`) writes the
+/// `delegated_agent_pending_drafts` row through
+/// [`ah_local_db::DelegatedAgentsStore`] and publishes a
+/// `NotificationKind::DraftApproval` Notification through
+/// Phase A's notification routing. The dispatcher returns
+/// [`OutboundDecision::Drafted`] on success.
+///
+/// Tests use [`TestDraftEnqueuer`] which records calls + returns a
+/// synthetic draft id without touching the DB or the notification
+/// router.
+#[async_trait::async_trait]
+pub trait DraftEnqueuer: Send + Sync {
+    /// Persist the draft + publish the DraftApproval notification.
+    /// Returns the `delegated_agent_pending_drafts.id` of the new
+    /// row, which the dispatcher echoes back in
+    /// [`OutboundDecision::Drafted`].
+    async fn enqueue(
+        &self,
+        agent: &DelegatedAgent,
+        session: &DelegatedAgentSession,
+        outbound: &PendingOutbound,
+        approver_user_ids: &[String],
+        approval_timeout_secs: u32,
+    ) -> Result<String, DraftEnqueuerError>;
+}
+
+/// One recorded call collected by [`TestDraftEnqueuer`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestDraftEnqueuerCall {
+    /// Agent id snapshot.
+    pub delegated_agent_id: String,
+    /// Session id passed to `enqueue`.
+    pub session_id: String,
+    /// Outbound payload passed to `enqueue`.
+    pub outbound: PendingOutbound,
+    /// Approver user-ids supplied by the policy.
+    pub approver_user_ids: Vec<String>,
+    /// Approval timeout supplied by the policy.
+    pub approval_timeout_secs: u32,
+}
+
+/// In-memory [`DraftEnqueuer`] used by unit + integration tests.
+/// Records every `enqueue` call AND returns a configurable result so
+/// a test can exercise both the success and failure paths.
+pub struct TestDraftEnqueuer {
+    calls: Mutex<Vec<TestDraftEnqueuerCall>>,
+    result: Mutex<Result<String, DraftEnqueuerError>>,
+}
+
+impl TestDraftEnqueuer {
+    /// Build an enqueuer that returns `Ok(draft_id)` on every
+    /// `enqueue` call.
+    pub fn with_draft_id(draft_id: impl Into<String>) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            result: Mutex::new(Ok(draft_id.into())),
+        }
+    }
+
+    /// Build an enqueuer that returns the supplied error on every
+    /// `enqueue` call. Exercises the failure-path audit row.
+    pub fn with_error(err: DraftEnqueuerError) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            result: Mutex::new(Err(err)),
+        }
+    }
+
+    /// Snapshot of every recorded `enqueue` call.
+    pub fn calls(&self) -> Vec<TestDraftEnqueuerCall> {
+        self.calls.lock().expect("test draft enqueuer mutex").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl DraftEnqueuer for TestDraftEnqueuer {
+    async fn enqueue(
+        &self,
+        agent: &DelegatedAgent,
+        session: &DelegatedAgentSession,
+        outbound: &PendingOutbound,
+        approver_user_ids: &[String],
+        approval_timeout_secs: u32,
+    ) -> Result<String, DraftEnqueuerError> {
+        self.calls
+            .lock()
+            .expect("test draft enqueuer mutex")
+            .push(TestDraftEnqueuerCall {
+                delegated_agent_id: agent.id.clone(),
+                session_id: session.id.clone(),
+                outbound: outbound.clone(),
+                approver_user_ids: approver_user_ids.to_vec(),
+                approval_timeout_secs,
+            });
+        self.result.lock().expect("test draft enqueuer mutex").clone()
+    }
+}
+
+// =====================================================================
 // AuditWriter extension for outbound
 // =====================================================================
 
@@ -320,16 +487,30 @@ pub trait OutboundAuditWriter: Send + Sync {
 
     /// Record a rejected outbound. Persisted with
     /// `kind = "policy_violation"` and a payload containing the
-    /// outbound kind plus the structured reason. Optional
-    /// `f9_pending` field is set to `true` when the reason is
-    /// `kind_not_allowed_in_autonomous_mode` so the eventual F.9 ↔ F.8
-    /// audit-row split is unambiguous in the log.
+    /// outbound kind plus the structured reason. The legacy F.8
+    /// `f9_pending` field is no longer set: F.9 routes the
+    /// previously-rejected branches to a `draft` audit row instead.
     async fn record_outbound_rejected(
         &self,
         session_id: &str,
         delegated_agent_id: &str,
         kind: OutboundKind,
         reason: &OutboundRejectReason,
+    ) -> Result<(), AuditWriterError>;
+
+    /// Record a queued draft (F.9 path). Persisted with
+    /// `kind = "draft"` and a payload containing the outbound kind +
+    /// install id + draft id. `pending=true` is included so log
+    /// readers can distinguish enqueue rows from later approve /
+    /// reject / send rows.
+    async fn record_outbound_drafted(
+        &self,
+        session_id: &str,
+        delegated_agent_id: &str,
+        kind: OutboundKind,
+        install_id: &ChatOrgInstallId,
+        target_reference: &serde_json::Value,
+        draft_id: &str,
     ) -> Result<(), AuditWriterError>;
 }
 
@@ -419,6 +600,37 @@ impl OutboundAuditWriter for StoreBackedOutboundAuditWriter {
             .map_err(|e| AuditWriterError::Store(e.to_string()))?;
         Ok(())
     }
+
+    async fn record_outbound_drafted(
+        &self,
+        session_id: &str,
+        delegated_agent_id: &str,
+        kind: OutboundKind,
+        install_id: &ChatOrgInstallId,
+        target_reference: &serde_json::Value,
+        draft_id: &str,
+    ) -> Result<(), AuditWriterError> {
+        let store = DelegatedAgentsStore::new(self.pool.as_ref());
+        let payload = serde_json::json!({
+            "kind": outbound_kind_tag(kind),
+            "install_id": install_id,
+            "target_reference": target_reference,
+            "draft_id": draft_id,
+            "pending": true,
+        });
+        store
+            .record_audit_log(&NewAuditLogEntry {
+                delegated_agent_id: delegated_agent_id.to_string(),
+                session_id: Some(session_id.to_string()),
+                ts: Utc::now(),
+                kind: "draft".to_string(),
+                payload,
+                redactions_applied: None,
+            })
+            .await
+            .map_err(|e| AuditWriterError::Store(e.to_string()))?;
+        Ok(())
+    }
 }
 
 fn reject_payload(kind: OutboundKind, reason: &OutboundRejectReason) -> serde_json::Value {
@@ -457,6 +669,21 @@ fn reject_payload(kind: OutboundKind, reason: &OutboundRejectReason) -> serde_js
             );
         }
         OutboundRejectReason::TransportError { message } => {
+            obj.insert("message".into(), serde_json::Value::String(message.clone()));
+        }
+        OutboundRejectReason::DraftEnqueuerNotAvailable => {
+            // Mirror the F.8 audit-row contract: log readers can use
+            // `note` to recognize that the dispatcher attempted the
+            // F.9 path but no enqueuer was wired.
+            obj.insert(
+                "note".into(),
+                serde_json::Value::String(
+                    "policy demanded DraftForApproval but no DraftEnqueuer is wired (F.10 task)"
+                        .to_string(),
+                ),
+            );
+        }
+        OutboundRejectReason::DraftEnqueueFailed { message } => {
             obj.insert("message".into(), serde_json::Value::String(message.clone()));
         }
     }
@@ -498,11 +725,30 @@ pub struct TestOutboundRejectedEntry {
     pub payload: serde_json::Value,
 }
 
-/// In-memory [`OutboundAuditWriter`] used by F.8 unit tests.
+/// One recorded outbound-drafted audit entry collected by
+/// [`TestOutboundAuditWriter`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestOutboundDraftedEntry {
+    /// Session id reported by the dispatcher.
+    pub session_id: String,
+    /// Delegated-agent id reported by the dispatcher.
+    pub delegated_agent_id: String,
+    /// Outbound kind.
+    pub kind: OutboundKind,
+    /// Bound install id.
+    pub install_id: ChatOrgInstallId,
+    /// Target reference as supplied.
+    pub target_reference: serde_json::Value,
+    /// `delegated_agent_pending_drafts.id` returned by the enqueuer.
+    pub draft_id: String,
+}
+
+/// In-memory [`OutboundAuditWriter`] used by F.8 / F.9 unit tests.
 #[derive(Default)]
 pub struct TestOutboundAuditWriter {
     sent: Mutex<Vec<TestOutboundSentEntry>>,
     rejected: Mutex<Vec<TestOutboundRejectedEntry>>,
+    drafted: Mutex<Vec<TestOutboundDraftedEntry>>,
 }
 
 impl TestOutboundAuditWriter {
@@ -519,6 +765,11 @@ impl TestOutboundAuditWriter {
     /// Snapshot of all recorded `policy_violation` audit rows.
     pub fn rejected_entries(&self) -> Vec<TestOutboundRejectedEntry> {
         self.rejected.lock().expect("test outbound audit mutex").clone()
+    }
+
+    /// Snapshot of all recorded `draft` audit rows (F.9 path).
+    pub fn drafted_entries(&self) -> Vec<TestOutboundDraftedEntry> {
+        self.drafted.lock().expect("test outbound audit mutex").clone()
     }
 }
 
@@ -564,6 +815,29 @@ impl OutboundAuditWriter for TestOutboundAuditWriter {
                 kind,
                 reason: reason.clone(),
                 payload,
+            });
+        Ok(())
+    }
+
+    async fn record_outbound_drafted(
+        &self,
+        session_id: &str,
+        delegated_agent_id: &str,
+        kind: OutboundKind,
+        install_id: &ChatOrgInstallId,
+        target_reference: &serde_json::Value,
+        draft_id: &str,
+    ) -> Result<(), AuditWriterError> {
+        self.drafted
+            .lock()
+            .expect("test outbound audit mutex")
+            .push(TestOutboundDraftedEntry {
+                session_id: session_id.to_string(),
+                delegated_agent_id: delegated_agent_id.to_string(),
+                kind,
+                install_id: install_id.clone(),
+                target_reference: target_reference.clone(),
+                draft_id: draft_id.to_string(),
             });
         Ok(())
     }
@@ -634,18 +908,31 @@ pub fn detect_impersonation(body: &str, banned: &[String]) -> Option<String> {
 
 /// Per-session outbound chokepoint. Holds a snapshot of the owning
 /// [`DelegatedAgent`] (so policy evaluation is hermetic against a
-/// concurrent edit) plus an audit writer and an outbound transport.
-/// The dispatcher is `Send + Sync + Clone` so a session's outbound
-/// loop can hand a clone to each pending outbound.
+/// concurrent edit) plus an audit writer, an outbound transport, and
+/// optionally a [`DraftEnqueuer`] + session snapshot for the F.9
+/// draft workflow. The dispatcher is `Send + Sync + Clone` so a
+/// session's outbound loop can hand a clone to each pending outbound.
 #[derive(Clone)]
 pub struct OutboundDispatcher {
     delegated_agent: Arc<DelegatedAgent>,
+    /// Session snapshot used by the F.9 draft path. `None` when the
+    /// dispatcher was constructed for tests that never exercise the
+    /// draft path; in that case a policy that demands a draft
+    /// rejects with [`OutboundRejectReason::DraftEnqueuerNotAvailable`]
+    /// (the same code path that triggers when the enqueuer is `None`),
+    /// so the agent gets a deterministic error rather than a panic.
+    session: Option<Arc<DelegatedAgentSession>>,
     audit_writer: Arc<dyn OutboundAuditWriter>,
     transport: Arc<dyn OutboundTransport>,
+    draft_enqueuer: Option<Arc<dyn DraftEnqueuer>>,
 }
 
 impl OutboundDispatcher {
     /// Build a dispatcher scoped to a single agent + transport.
+    /// Suitable for the F.8 Autonomous + Hybrid happy-path tests
+    /// where the policy never reaches the F.9 draft branch; if the
+    /// policy DOES demand a draft, the dispatcher returns
+    /// [`OutboundRejectReason::DraftEnqueuerNotAvailable`].
     pub fn new(
         agent: DelegatedAgent,
         audit_writer: Arc<dyn OutboundAuditWriter>,
@@ -653,8 +940,31 @@ impl OutboundDispatcher {
     ) -> Self {
         Self {
             delegated_agent: Arc::new(agent),
+            session: None,
             audit_writer,
             transport,
+            draft_enqueuer: None,
+        }
+    }
+
+    /// Build a dispatcher with full F.9 wiring (session snapshot +
+    /// optional [`DraftEnqueuer`]). The session is required so the
+    /// enqueuer can populate the `delegated_agent_pending_drafts`
+    /// foreign keys + the correlation envelope on the outgoing
+    /// `DraftApproval` notification.
+    pub fn with_session(
+        agent: DelegatedAgent,
+        session: DelegatedAgentSession,
+        audit_writer: Arc<dyn OutboundAuditWriter>,
+        transport: Arc<dyn OutboundTransport>,
+        draft_enqueuer: Option<Arc<dyn DraftEnqueuer>>,
+    ) -> Self {
+        Self {
+            delegated_agent: Arc::new(agent),
+            session: Some(Arc::new(session)),
+            audit_writer,
+            transport,
+            draft_enqueuer,
         }
     }
 
@@ -663,12 +973,12 @@ impl OutboundDispatcher {
     /// 1. Install allowlist check.
     /// 2. Identity-boundary (`cannot_impersonate`) check.
     /// 3. Policy branch: Autonomous (send), Hybrid (send if kind is
-    ///    in `autonomous_kinds`; else reject with F.9 note),
-    ///    DraftForApproval (reject with F.9 note for F.8).
+    ///    in `autonomous_kinds`; else enqueue draft),
+    ///    DraftForApproval (enqueue draft).
     ///
-    /// Records an `outbound` audit row on success, `policy_violation`
-    /// on every reject path. F.8 never returns
-    /// [`OutboundDecision::Drafted`]; that variant ships with F.9.
+    /// Records an `outbound` audit row on success,
+    /// `policy_violation` on every reject path, and `draft` when the
+    /// outbound is queued for approval (F.9).
     pub async fn dispatch(&self, outbound: PendingOutbound) -> OutboundDecision {
         // Step 1: install allowlist.
         if !self.delegated_agent.ampa_adapter_installs.contains(&outbound.target_install_id) {
@@ -694,21 +1004,75 @@ impl OutboundDispatcher {
         match &self.delegated_agent.outbound_policy {
             OutboundPolicy::Autonomous => self.send_autonomous(outbound).await,
             OutboundPolicy::Hybrid {
-                autonomous_kinds, ..
+                autonomous_kinds,
+                approver_user_ids,
+                approval_timeout_secs,
             } => {
                 if autonomous_kinds.contains(&outbound.kind) {
                     self.send_autonomous(outbound).await
                 } else {
-                    let reason = OutboundRejectReason::KindNotAllowedInAutonomousMode {
-                        kind: outbound.kind,
-                    };
-                    self.record_reject(&outbound, &reason).await;
-                    OutboundDecision::Rejected(reason)
+                    // F.9 draft path: kind is NOT in the autonomous
+                    // subset, so route to human approval.
+                    let approvers = approver_user_ids.clone();
+                    let timeout = *approval_timeout_secs;
+                    self.enqueue_draft(outbound, approvers, timeout).await
                 }
             }
-            OutboundPolicy::DraftForApproval { .. } => {
-                let reason = OutboundRejectReason::KindNotAllowedInAutonomousMode {
-                    kind: outbound.kind,
+            OutboundPolicy::DraftForApproval {
+                approver_user_ids,
+                approval_timeout_secs,
+            } => {
+                let approvers = approver_user_ids.clone();
+                let timeout = *approval_timeout_secs;
+                self.enqueue_draft(outbound, approvers, timeout).await
+            }
+        }
+    }
+
+    /// F.9 draft-enqueue branch. Delegates to the configured
+    /// [`DraftEnqueuer`] which writes the
+    /// `delegated_agent_pending_drafts` row + publishes the
+    /// `DraftApproval` notification. On success records a `draft`
+    /// audit row and returns [`OutboundDecision::Drafted`].
+    async fn enqueue_draft(
+        &self,
+        outbound: PendingOutbound,
+        approver_user_ids: Vec<String>,
+        approval_timeout_secs: u32,
+    ) -> OutboundDecision {
+        // Both the enqueuer and the session snapshot must be present
+        // for the F.9 path to make sense. Deployments without them
+        // get a deterministic error code so the agent can fall back
+        // to the tool-result-style retry rather than silently
+        // dropping the outbound.
+        let Some(enqueuer) = self.draft_enqueuer.as_ref() else {
+            let reason = OutboundRejectReason::DraftEnqueuerNotAvailable;
+            self.record_reject(&outbound, &reason).await;
+            return OutboundDecision::Rejected(reason);
+        };
+        let Some(session) = self.session.as_ref() else {
+            let reason = OutboundRejectReason::DraftEnqueuerNotAvailable;
+            self.record_reject(&outbound, &reason).await;
+            return OutboundDecision::Rejected(reason);
+        };
+
+        match enqueuer
+            .enqueue(
+                self.delegated_agent.as_ref(),
+                session.as_ref(),
+                &outbound,
+                &approver_user_ids,
+                approval_timeout_secs,
+            )
+            .await
+        {
+            Ok(draft_id) => {
+                self.record_drafted(&outbound, &draft_id).await;
+                OutboundDecision::Drafted { draft_id }
+            }
+            Err(err) => {
+                let reason = OutboundRejectReason::DraftEnqueueFailed {
+                    message: err.0.clone(),
                 };
                 self.record_reject(&outbound, &reason).await;
                 OutboundDecision::Rejected(reason)
@@ -754,6 +1118,29 @@ impl OutboundDispatcher {
                 error = %err,
                 session_id = %outbound.session_id,
                 "failed to record outbound audit entry",
+            );
+        }
+    }
+
+    async fn record_drafted(&self, outbound: &PendingOutbound, draft_id: &str) {
+        if let Err(err) = self
+            .audit_writer
+            .record_outbound_drafted(
+                &outbound.session_id,
+                &self.delegated_agent.id,
+                outbound.kind,
+                &outbound.target_install_id,
+                &outbound.target_reference,
+                draft_id,
+            )
+            .await
+        {
+            tracing::error!(
+                target: "ah_delegated_agent_session::outbound",
+                error = %err,
+                session_id = %outbound.session_id,
+                draft_id = %draft_id,
+                "failed to record draft audit entry",
             );
         }
     }
@@ -1039,58 +1426,128 @@ mod tests {
     }
 
     // =================================================================
-    // Test 7 -- Hybrid with kind NOT in autonomous set rejects with F.9 note
+    // Test 7 -- Hybrid kind NOT in autonomous set enqueues draft (F.9)
     // =================================================================
 
+    fn sample_session(agent_id: &str) -> DelegatedAgentSession {
+        let now = Utc::now();
+        DelegatedAgentSession {
+            id: "sess-1".into(),
+            delegated_agent_id: agent_id.into(),
+            scope_key: "thread:1".into(),
+            sandbox_handle: b"sb".to_vec(),
+            workspace_path: "/tmp/ws".into(),
+            executor_id: "exec-1".into(),
+            started_at: now,
+            last_activity_at: now,
+            expires_at: now + chrono::Duration::seconds(3600),
+            message_count: 0,
+            state: ah_domain_types::delegated_agent::SessionState::Active,
+        }
+    }
+
     #[tokio::test]
-    async fn outbound_hybrid_kind_not_in_autonomous_set_rejects_with_f9_note() {
+    async fn outbound_hybrid_kind_not_in_autonomous_set_enqueues_draft() {
         let mut agent = autonomous_agent();
         agent.outbound_policy = OutboundPolicy::Hybrid {
             autonomous_kinds: vec![OutboundKind::Boost],
             approver_user_ids: vec!["user-1".into()],
             approval_timeout_secs: 3600,
         };
+        let session = sample_session(&agent.id);
         let writer = Arc::new(TestOutboundAuditWriter::new());
         let transport = Arc::new(TestOutboundTransport::with_receipt(sample_receipt()));
-        let dispatcher = OutboundDispatcher::new(agent, writer.clone(), transport.clone());
+        let enqueuer = Arc::new(TestDraftEnqueuer::with_draft_id("draft-h-1"));
+        let dispatcher = OutboundDispatcher::with_session(
+            agent.clone(),
+            session,
+            writer.clone(),
+            transport.clone(),
+            Some(enqueuer.clone()),
+        );
 
         let outbound = sample_outbound(OutboundKind::Post, "install-A", "weekly product update");
-        let decision = dispatcher.dispatch(outbound).await;
+        let decision = dispatcher.dispatch(outbound.clone()).await;
 
         match decision {
-            OutboundDecision::Rejected(OutboundRejectReason::KindNotAllowedInAutonomousMode {
-                kind,
-            }) => {
-                assert_eq!(kind, OutboundKind::Post);
-            }
-            other => panic!("expected Rejected(KindNotAllowedInAutonomousMode), got {other:?}"),
+            OutboundDecision::Drafted { draft_id } => assert_eq!(draft_id, "draft-h-1"),
+            other => panic!("expected Drafted, got {other:?}"),
         }
         assert!(transport.calls().is_empty());
 
-        // Audit row carries the F.9 note.
-        let rejected = writer.rejected_entries();
-        assert_eq!(rejected.len(), 1);
-        assert_eq!(
-            rejected[0].reason.reason_tag(),
-            "kind_not_allowed_in_autonomous_mode"
-        );
-        assert_eq!(
-            rejected[0].payload.get("f9_pending").and_then(|v| v.as_bool()),
-            Some(true)
-        );
-        let note = rejected[0].payload.get("note").and_then(|v| v.as_str()).unwrap_or("");
-        assert!(
-            note.contains("F.9") && note.contains("DraftForApproval"),
-            "note must reference F.9 + DraftForApproval; got {note:?}"
-        );
+        // Enqueuer saw the call once with the right approvers + timeout.
+        let calls = enqueuer.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].approver_user_ids, vec!["user-1".to_string()]);
+        assert_eq!(calls[0].approval_timeout_secs, 3600);
+        assert_eq!(calls[0].outbound.kind, OutboundKind::Post);
+
+        // Audit row was written for the draft.
+        let drafted = writer.drafted_entries();
+        assert_eq!(drafted.len(), 1);
+        assert_eq!(drafted[0].draft_id, "draft-h-1");
+        assert_eq!(drafted[0].kind, OutboundKind::Post);
+        assert!(writer.rejected_entries().is_empty());
+        assert!(writer.sent_entries().is_empty());
     }
 
     // =================================================================
-    // Test 8 -- DraftForApproval rejects with F.9 note in F.8
+    // Test 8 -- DraftForApproval enqueues draft (F.9)
     // =================================================================
 
     #[tokio::test]
-    async fn outbound_draft_for_approval_rejects_with_f9_note() {
+    async fn outbound_draft_for_approval_enqueues_and_notifies() {
+        let mut agent = autonomous_agent();
+        agent.outbound_policy = OutboundPolicy::DraftForApproval {
+            approver_user_ids: vec!["user-1".into(), "user-2".into()],
+            approval_timeout_secs: 7200,
+        };
+        let session = sample_session(&agent.id);
+        let writer = Arc::new(TestOutboundAuditWriter::new());
+        let transport = Arc::new(TestOutboundTransport::with_receipt(sample_receipt()));
+        let enqueuer = Arc::new(TestDraftEnqueuer::with_draft_id("draft-1"));
+        let dispatcher = OutboundDispatcher::with_session(
+            agent.clone(),
+            session.clone(),
+            writer.clone(),
+            transport.clone(),
+            Some(enqueuer.clone()),
+        );
+
+        let outbound = sample_outbound(OutboundKind::Boost, "install-A", "great post");
+        let decision = dispatcher.dispatch(outbound.clone()).await;
+        match decision {
+            OutboundDecision::Drafted { draft_id } => assert_eq!(draft_id, "draft-1"),
+            other => panic!("expected Drafted, got {other:?}"),
+        }
+        assert!(transport.calls().is_empty());
+
+        let calls = enqueuer.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].delegated_agent_id, agent.id);
+        assert_eq!(calls[0].session_id, session.id);
+        assert_eq!(
+            calls[0].approver_user_ids,
+            vec!["user-1".to_string(), "user-2".to_string()]
+        );
+        assert_eq!(calls[0].approval_timeout_secs, 7200);
+
+        // Draft audit row with pending=true.
+        let drafted = writer.drafted_entries();
+        assert_eq!(drafted.len(), 1);
+        assert_eq!(drafted[0].draft_id, "draft-1");
+        assert_eq!(drafted[0].install_id, "install-A");
+        // No rejects, no sends.
+        assert!(writer.rejected_entries().is_empty());
+        assert!(writer.sent_entries().is_empty());
+    }
+
+    // =================================================================
+    // Test 8b -- DraftForApproval rejects when enqueuer is None
+    // =================================================================
+
+    #[tokio::test]
+    async fn outbound_draft_for_approval_rejects_when_enqueuer_missing() {
         let mut agent = autonomous_agent();
         agent.outbound_policy = OutboundPolicy::DraftForApproval {
             approver_user_ids: vec!["user-1".into()],
@@ -1098,24 +1555,63 @@ mod tests {
         };
         let writer = Arc::new(TestOutboundAuditWriter::new());
         let transport = Arc::new(TestOutboundTransport::with_receipt(sample_receipt()));
+        // No session, no enqueuer.
         let dispatcher = OutboundDispatcher::new(agent, writer.clone(), transport.clone());
 
         let outbound = sample_outbound(OutboundKind::Boost, "install-A", "great post");
         let decision = dispatcher.dispatch(outbound).await;
-        assert!(matches!(
-            decision,
-            OutboundDecision::Rejected(OutboundRejectReason::KindNotAllowedInAutonomousMode { .. })
-        ));
-        assert!(transport.calls().is_empty());
-
+        match decision {
+            OutboundDecision::Rejected(OutboundRejectReason::DraftEnqueuerNotAvailable) => {}
+            other => panic!("expected Rejected(DraftEnqueuerNotAvailable), got {other:?}"),
+        }
         let rejected = writer.rejected_entries();
         assert_eq!(rejected.len(), 1);
         assert_eq!(
-            rejected[0].payload.get("f9_pending").and_then(|v| v.as_bool()),
-            Some(true)
+            rejected[0].reason.reason_tag(),
+            "draft_enqueuer_not_available"
         );
-        let note = rejected[0].payload.get("note").and_then(|v| v.as_str()).unwrap_or("");
-        assert!(note.contains("F.9"));
+    }
+
+    // =================================================================
+    // Test 8c -- DraftForApproval surfaces enqueuer error
+    // =================================================================
+
+    #[tokio::test]
+    async fn outbound_draft_for_approval_surfaces_enqueuer_error() {
+        let mut agent = autonomous_agent();
+        agent.outbound_policy = OutboundPolicy::DraftForApproval {
+            approver_user_ids: vec!["user-1".into()],
+            approval_timeout_secs: 3600,
+        };
+        let session = sample_session(&agent.id);
+        let writer = Arc::new(TestOutboundAuditWriter::new());
+        let transport = Arc::new(TestOutboundTransport::with_receipt(sample_receipt()));
+        let enqueuer = Arc::new(TestDraftEnqueuer::with_error(DraftEnqueuerError(
+            "router down".into(),
+        )));
+        let dispatcher = OutboundDispatcher::with_session(
+            agent,
+            session,
+            writer.clone(),
+            transport,
+            Some(enqueuer),
+        );
+
+        let outbound = sample_outbound(OutboundKind::Boost, "install-A", "great post");
+        let decision = dispatcher.dispatch(outbound).await;
+        match decision {
+            OutboundDecision::Rejected(OutboundRejectReason::DraftEnqueueFailed { message }) => {
+                assert_eq!(message, "router down");
+            }
+            other => panic!("expected Rejected(DraftEnqueueFailed), got {other:?}"),
+        }
+        let rejected = writer.rejected_entries();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].reason.reason_tag(), "draft_enqueue_failed");
+        assert_eq!(
+            rejected[0].payload.get("message").and_then(|v| v.as_str()),
+            Some("router down")
+        );
     }
 
     // =================================================================

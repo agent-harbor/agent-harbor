@@ -22,6 +22,9 @@ ah-delegated-agent-workspace = { workspace = true }
 ah-domain-types = { workspace = true }
 # Persistence: DelegatedAgentsStore + session-row helpers.
 ah-local-db = { workspace = true }
+# Notification Routing (Phase A) -- the F.9 DraftApproval workflow
+# publishes notifications through this crate.
+ah-notification-routing = { workspace = true }
 
 # Trait objects for SandboxProvisioner.
 async-trait = { workspace = true }
@@ -47,9 +50,14 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 ah-delegated-agent-session = { path = ".", features = ["test-support"] }
+# Integration tests construct a MockNotificationRouter against the
+# Notification Routing trait surface; reuse the same workspace dep.
+ah-notification-routing = { workspace = true }
+async-trait = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
+uuid = { workspace = true }
 # Lifecycle integration test opens an on-disk sqlite database via
 # ah-local-db; that dependency is already in `[dependencies]`.

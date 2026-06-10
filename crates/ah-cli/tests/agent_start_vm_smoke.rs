@@ -43,8 +43,8 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -54,9 +54,8 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::FmtSpan;
 
 use ah_cli::agent::cred_mounts::{
-    CredentialMount, REMOTE_BOOTSTRAP_PATH, credential_mounts_as_vm_mounts,
-    filter_present, standard_credential_manifest_with_home,
-    warn_if_named_vm_may_lack_credential_mounts,
+    CredentialMount, REMOTE_BOOTSTRAP_PATH, credential_mounts_as_vm_mounts, filter_present,
+    standard_credential_manifest_with_home, warn_if_named_vm_may_lack_credential_mounts,
 };
 use ah_cli::agent::in_vm_tunnel::{
     build_remote_agent_command, build_scp_upload_args, build_ssh_agent_exec_argv,
@@ -184,10 +183,9 @@ fn inproc_spawner(
     last_spawn_pid: Arc<AtomicU32>,
 ) -> impl FnOnce(
     EnsureDaemonOptions,
-)
-    -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
-       + Send
-       + 'static {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
++ Send
++ 'static {
     move |opts: EnsureDaemonOptions| {
         let spawn_count = spawn_count.clone();
         let last_spawn_pid = last_spawn_pid.clone();
@@ -198,8 +196,7 @@ fn inproc_spawner(
                 tokio::fs::create_dir_all(parent).await?;
             }
 
-            let probe =
-                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
             let rest_port = probe.local_addr()?.port();
             drop(probe);
 
@@ -278,8 +275,8 @@ impl RecordingStubOrchestrator {
     }
 
     #[allow(dead_code)] // Reserved for future named-VM smoke that flips
-                        // the orchestrator to Stopped before `run_in_vm`
-                        // hits the `start_vm` branch.
+    // the orchestrator to Stopped before `run_in_vm`
+    // hits the `start_vm` branch.
     fn with_initial_state(mut self, state: VmState) -> Self {
         self.initial_state = state;
         self
@@ -290,17 +287,11 @@ impl RecordingStubOrchestrator {
     }
 
     fn calls_for(&self, method: &str) -> Vec<RecordedCall> {
-        self.calls()
-            .into_iter()
-            .filter(|c| c.method == method)
-            .collect()
+        self.calls().into_iter().filter(|c| c.method == method).collect()
     }
 
     fn create_mount_snapshots(&self) -> Vec<Vec<CapturedMount>> {
-        self.captured_create_mounts
-            .lock()
-            .expect("lock poisoned")
-            .clone()
+        self.captured_create_mounts.lock().expect("lock poisoned").clone()
     }
 
     fn record(&self, method: &str, args: Vec<String>) {
@@ -354,10 +345,7 @@ impl VmOrchestrator for RecordingStubOrchestrator {
                 mode: m.mode,
             })
             .collect();
-        self.captured_create_mounts
-            .lock()
-            .expect("lock poisoned")
-            .push(snapshot);
+        self.captured_create_mounts.lock().expect("lock poisoned").push(snapshot);
         Ok(self.vm_id.clone())
     }
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
@@ -390,36 +378,27 @@ impl VmOrchestrator for RecordingStubOrchestrator {
         self.record("list_vms", vec![]);
         Ok(vec![])
     }
-    fn exec(
-        &self,
-        vm: &VmId,
-        cmd: &[&str],
-        _opts: &ExecOptions,
-    ) -> Result<ExecResult, VmError> {
+    fn exec(&self, vm: &VmId, cmd: &[&str], _opts: &ExecOptions) -> Result<ExecResult, VmError> {
         let mut args = vec![vm.clone()];
         args.extend(cmd.iter().map(|s| (*s).to_string()));
         self.record("exec", args);
-        Ok(ExecResult { exit_code: 0, stdout: vec![], stderr: vec![] })
+        Ok(ExecResult {
+            exit_code: 0,
+            stdout: vec![],
+            stderr: vec![],
+        })
     }
     fn copy_to_vm(&self, vm: &VmId, host: &Path, guest: &str) -> Result<(), VmError> {
         self.record(
             "copy_to_vm",
-            vec![
-                vm.clone(),
-                host.display().to_string(),
-                guest.to_string(),
-            ],
+            vec![vm.clone(), host.display().to_string(), guest.to_string()],
         );
         Ok(())
     }
     fn copy_from_vm(&self, vm: &VmId, guest: &str, host: &Path) -> Result<(), VmError> {
         self.record(
             "copy_from_vm",
-            vec![
-                vm.clone(),
-                guest.to_string(),
-                host.display().to_string(),
-            ],
+            vec![vm.clone(), guest.to_string(), host.display().to_string()],
         );
         Ok(())
     }
@@ -463,7 +442,9 @@ impl std::io::Write for LogCaptureWriter {
 impl<'a> MakeWriter<'a> for LogCapture {
     type Writer = LogCaptureWriter;
     fn make_writer(&'a self) -> Self::Writer {
-        LogCaptureWriter { buffer: self.buffer.clone() }
+        LogCaptureWriter {
+            buffer: self.buffer.clone(),
+        }
     }
 }
 
@@ -513,10 +494,17 @@ async fn smoke_full_call_chain_with_stub_orchestrator() {
     .await
     .expect("M2 current_port must succeed");
     assert!(port != 0, "daemon must advertise a non-zero REST port");
-    assert_eq!(fx.spawn_count.load(Ordering::SeqCst), 1, "exactly one spawn");
+    assert_eq!(
+        fx.spawn_count.load(Ordering::SeqCst),
+        1,
+        "exactly one spawn"
+    );
     let pf = read_pid_file(&fx.pid_file).expect("PID file readable");
     let rest = pf.rest.expect("PID file must carry a REST endpoint");
-    assert_eq!(rest.port, port, "current_port must match PID-file REST port");
+    assert_eq!(
+        rest.port, port,
+        "current_port must match PID-file REST port"
+    );
 
     // ---- (2) M5 manifest filtered against a fake $HOME.
     let (_home_guard, present) = fake_home_with(&[".claude", ".codex"]);
@@ -565,7 +553,11 @@ async fn smoke_full_call_chain_with_stub_orchestrator() {
     let snapshots = orchestrator.create_mount_snapshots();
     assert_eq!(snapshots.len(), 1);
     let snap = &snapshots[0];
-    assert_eq!(snap.len(), 2, "VmCreateOptions::mounts must carry 2 entries");
+    assert_eq!(
+        snap.len(),
+        2,
+        "VmCreateOptions::mounts must carry 2 entries"
+    );
     let snap_names: Vec<&str> = snap.iter().map(|m| m.name.as_str()).collect();
     assert!(snap_names.contains(&"claude-home"));
     assert!(snap_names.contains(&"codex-home"));
@@ -665,7 +657,11 @@ async fn smoke_credentials_propagate_to_remote_env() {
     // Per-row expected (guest_mount_name, in-guest canonical path the
     // bootstrap script symlinks to, mode).
     let expected: &[(&str, &str, VmMountMode)] = &[
-        ("ah-config", "$HOME/.config/agent-harbor", VmMountMode::ReadWrite),
+        (
+            "ah-config",
+            "$HOME/.config/agent-harbor",
+            VmMountMode::ReadWrite,
+        ),
         (
             "agent-homes",
             "$HOME/.config/agent-harbor/agent-homes",
@@ -673,7 +669,11 @@ async fn smoke_credentials_propagate_to_remote_env() {
         ),
         ("codex-home", "$HOME/.codex", VmMountMode::ReadWrite),
         ("claude-home", "$HOME/.claude", VmMountMode::ReadWrite),
-        ("gemini-config", "$HOME/.config/gemini-cli", VmMountMode::ReadWrite),
+        (
+            "gemini-config",
+            "$HOME/.config/gemini-cli",
+            VmMountMode::ReadWrite,
+        ),
         (
             "copilot-config",
             "$HOME/.config/github-copilot",
@@ -764,8 +764,7 @@ async fn smoke_temporary_vm_created_with_credential_mounts() {
         "VmCreateOptions::mounts must carry 3 entries (matches present-on-host count)"
     );
 
-    let captured_names: Vec<&str> =
-        captured.iter().map(|m| m.name.as_str()).collect();
+    let captured_names: Vec<&str> = captured.iter().map(|m| m.name.as_str()).collect();
     for n in ["claude-home", "codex-home", "copilot-config"] {
         assert!(
             captured_names.contains(&n),
@@ -902,23 +901,21 @@ fn smoke_full_workflow_produces_expected_ssh_invocation() {
 
     // 1. The reverse-tunnel argv.
     let tunnel_argv = build_ssh_reverse_tunnel_args(&ssh, daemon_port);
-    let tunnel_strs: Vec<String> = tunnel_argv
-        .iter()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
+    let tunnel_strs: Vec<String> =
+        tunnel_argv.iter().map(|s| s.to_string_lossy().into_owned()).collect();
 
     let required_in_tunnel: &[&str] = &[
-        "-N",                              // tunnel-only
-        "-T",                              // no PTY
-        "-R",                              // reverse-forward
-        "9911:127.0.0.1:9911",             // daemon port maps to itself
-        "-p",                              // VM SSH port flag
-        "2222",                            // VM SSH port value
-        "StrictHostKeyChecking=no",        // ephemeral hostkey
-        "ExitOnForwardFailure=yes",        // fail fast on bind error
-        "ServerAliveInterval=30",          // keepalive over idle phases
-        "/tmp/ah_test_key",                // identity file passed through
-        "admin@127.0.0.1",                 // user@host as final arg
+        "-N",                       // tunnel-only
+        "-T",                       // no PTY
+        "-R",                       // reverse-forward
+        "9911:127.0.0.1:9911",      // daemon port maps to itself
+        "-p",                       // VM SSH port flag
+        "2222",                     // VM SSH port value
+        "StrictHostKeyChecking=no", // ephemeral hostkey
+        "ExitOnForwardFailure=yes", // fail fast on bind error
+        "ServerAliveInterval=30",   // keepalive over idle phases
+        "/tmp/ah_test_key",         // identity file passed through
+        "admin@127.0.0.1",          // user@host as final arg
     ];
     for needed in required_in_tunnel {
         assert!(
@@ -936,10 +933,8 @@ fn smoke_full_workflow_produces_expected_ssh_invocation() {
     // 2. The exec argv (ssh … bash -lc <remote_cmd>).
     let (exec_argv, remote_cmd) =
         build_ssh_agent_exec_argv(&ssh, daemon_port, &args, AgentSoftware::Claude);
-    let exec_strs: Vec<String> = exec_argv
-        .iter()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
+    let exec_strs: Vec<String> =
+        exec_argv.iter().map(|s| s.to_string_lossy().into_owned()).collect();
 
     let lc_idx = exec_strs
         .iter()
@@ -953,9 +948,9 @@ fn smoke_full_workflow_produces_expected_ssh_invocation() {
     );
 
     let required_in_exec: &[&str] = &[
-        "-T",                       // no PTY for service connection
-        "-p",                       // VM SSH port flag
-        "2222",                     // VM SSH port value
+        "-T",   // no PTY for service connection
+        "-p",   // VM SSH port flag
+        "2222", // VM SSH port value
         "StrictHostKeyChecking=no",
         "ServerAliveInterval=30",
         "/tmp/ah_test_key",
@@ -999,13 +994,22 @@ fn smoke_full_workflow_produces_expected_ssh_invocation() {
         .find(prompt_marker)
         .unwrap_or_else(|| panic!("remote_cmd missing prompt text: {remote_cmd}"));
 
-    assert!(chmod_pos < bootstrap_pos, "chmod must precede bootstrap exec");
+    assert!(
+        chmod_pos < bootstrap_pos,
+        "chmod must precede bootstrap exec"
+    );
     assert!(
         bootstrap_pos < url_pos,
         "bootstrap exec must precede AH_DAEMON_URL export"
     );
-    assert!(url_pos < agent_pos, "AH_DAEMON_URL export must precede agent invocation");
-    assert!(agent_pos < flag_pos, "agent invocation precedes its --agent flag");
+    assert!(
+        url_pos < agent_pos,
+        "AH_DAEMON_URL export must precede agent invocation"
+    );
+    assert!(
+        agent_pos < flag_pos,
+        "agent invocation precedes its --agent flag"
+    );
     assert!(flag_pos < prompt_pos, "--agent precedes --prompt content");
 
     // 4. The legacy in-VM ah-webui bootstrap must not appear anywhere.

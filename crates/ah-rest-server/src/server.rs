@@ -970,6 +970,30 @@ impl Server {
                 "/delegated-agents/:agent_id/audit-log",
                 get(handlers::delegated_agent_sessions::list_agent_audit_log),
             )
+            // Phase F.9 pending-draft approval workflow.  These must
+            // be registered BEFORE the `/delegated-agents/:id` CRUD
+            // verbs so axum's matcher picks the longer literal
+            // suffix when the URL has `/drafts`.
+            .route(
+                "/delegated-agents/:agent_id/drafts",
+                get(handlers::delegated_agent_drafts::list_drafts),
+            )
+            .route(
+                "/delegated-agents/:agent_id/drafts/:draft_id",
+                get(handlers::delegated_agent_drafts::get_draft),
+            )
+            .route(
+                "/delegated-agents/:agent_id/drafts/:draft_id/approve",
+                post(handlers::delegated_agent_drafts::approve_draft),
+            )
+            .route(
+                "/delegated-agents/:agent_id/drafts/:draft_id/reject",
+                post(handlers::delegated_agent_drafts::reject_draft),
+            )
+            .route(
+                "/delegated-agents/:agent_id/drafts/:draft_id/edit-then-send",
+                post(handlers::delegated_agent_drafts::edit_then_send_draft),
+            )
             .route(
                 "/delegated-agents/:id",
                 get(handlers::delegated_agents::get_delegated_agent),

@@ -11,6 +11,7 @@ pub mod delegated_agents;
 pub mod executor_features;
 pub mod migrations;
 pub mod models;
+pub mod pending_drafts;
 pub mod placement;
 pub mod schema;
 pub mod tenant;
@@ -62,6 +63,12 @@ pub use delegated_agents::{
     AUDIT_LOG_DEFAULT_LIMIT, AUDIT_LOG_MAX_LIMIT, AuditLogFilter, AuditLogPage,
     DelegatedAgentPatch, DelegatedAgentsStore, ListAgentsFilter, NewAuditLogEntry,
     NewDelegatedAgent, NewDelegatedAgentSession, NewWorkspaceTemplate, WorkspaceTemplatePatch,
+};
+
+/// Delegated Agent pending-draft persistence (Phase F.9).
+pub use pending_drafts::{
+    DRAFTS_DEFAULT_LIMIT, DRAFTS_MAX_LIMIT, DraftAttachment, DraftDecision, DraftStatus,
+    ListDraftsFilter, NewPendingDraft, PendingDraft,
 };
 
 /// Executor capability advertisement persistence (M8.d).

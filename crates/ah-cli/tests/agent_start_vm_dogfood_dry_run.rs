@@ -35,7 +35,7 @@
 //! Neither test runs ssh / scp / tart. Both assert on real observable
 //! shape, no `#[ignore]`, no env-gating, no smoke-only assertions.
 
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::doc_lazy_continuation)]
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -101,16 +101,13 @@ fn extract_dogfood_prompt() -> Result<String, String> {
     let opening_substr = format!("<<'{PROMPT_BEGIN_MARKER}'");
     let lines: Vec<&str> = content.lines().collect();
 
-    let open_idx = lines
-        .iter()
-        .position(|l| l.contains(&opening_substr))
-        .ok_or_else(|| {
-            format!(
-                "could not find opening heredoc `{opening_substr}` in {}; \
+    let open_idx = lines.iter().position(|l| l.contains(&opening_substr)).ok_or_else(|| {
+        format!(
+            "could not find opening heredoc `{opening_substr}` in {}; \
                  if you renamed the marker, update PROMPT_BEGIN_MARKER in this test",
-                path.display()
-            )
-        })?;
+            path.display()
+        )
+    })?;
 
     // The closing marker is the marker name on its own line.
     let close_offset = lines[open_idx + 1..]
@@ -351,10 +348,9 @@ fn inproc_spawner(
     last_spawn_pid: Arc<AtomicU32>,
 ) -> impl FnOnce(
     EnsureDaemonOptions,
-)
-    -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
-       + Send
-       + 'static {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
++ Send
++ 'static {
     move |opts: EnsureDaemonOptions| {
         let spawn_count = spawn_count.clone();
         let last_spawn_pid = last_spawn_pid.clone();
@@ -430,10 +426,16 @@ async fn dogfood_invocation_constructs_correctly() {
     )
     .await
     .expect("M2 current_port must succeed");
-    assert!(daemon_port != 0, "daemon must advertise a non-zero REST port");
+    assert!(
+        daemon_port != 0,
+        "daemon must advertise a non-zero REST port"
+    );
     let pf = read_pid_file(&fx.pid_file).expect("PID file readable");
     let rest = pf.rest.expect("PID file must carry REST endpoint");
-    assert_eq!(rest.port, daemon_port, "current_port must agree with PID file");
+    assert_eq!(
+        rest.port, daemon_port,
+        "current_port must agree with PID file"
+    );
 
     // ---- M4: build the SSH agent-exec argv with the dogfood prompt.
     let ssh = fixture_ssh();
@@ -496,12 +498,8 @@ async fn dogfood_invocation_constructs_correctly() {
          got: {remote_cmd}"
     );
     // The --prompt arg position must come after `exec ah agent start`.
-    let agent_pos = remote_cmd
-        .find("exec ah agent start")
-        .expect("agent start marker present");
-    let prompt_arg_pos = remote_cmd
-        .find("--prompt ")
-        .expect("--prompt arg present");
+    let agent_pos = remote_cmd.find("exec ah agent start").expect("agent start marker present");
+    let prompt_arg_pos = remote_cmd.find("--prompt ").expect("--prompt arg present");
     assert!(
         prompt_arg_pos > agent_pos,
         "--prompt arg must appear AFTER `exec ah agent start`; agent_pos={agent_pos}, \
@@ -514,7 +512,10 @@ async fn dogfood_invocation_constructs_correctly() {
     //      daemon URL is exported so ah-agents finds the mounted
     //      credentials at startup).
     let direct = build_remote_agent_command(daemon_port, &args, AgentSoftware::Claude);
-    assert_eq!(direct, remote_cmd, "convenience wrapper must agree with direct call");
+    assert_eq!(
+        direct, remote_cmd,
+        "convenience wrapper must agree with direct call"
+    );
     let chmod_pos = direct.find("chmod +x ").expect("chmod step present");
     let url_pos = direct.find("AH_DAEMON_URL=").expect("URL export present");
     let exec_pos = direct.find("exec ah").expect("exec ah present");

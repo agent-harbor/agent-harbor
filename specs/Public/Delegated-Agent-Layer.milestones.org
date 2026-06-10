@@ -652,7 +652,8 @@
 
 ** F.9: Outbound policy -- DraftForApproval
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-10
    :depends_on: F.8
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Outbound policy and draft approval workflow"]]
    :END:
@@ -662,51 +663,112 @@
    A.6's response APIs, and blocks the session until the human
    approver responds or the timeout fires.
 
+   F.9 ships:
+   - =DelegatedAgentsStore::create_draft / get_draft / list_drafts /
+     record_decision / expire_drafts_past_deadline= in
+     =ah_local_db::pending_drafts=.
+   - =DraftEnqueuer= trait + =StoreBackedDraftEnqueuer= (publishes
+     via Phase A =NotificationRouter::publish=).
+   - =OutboundDispatcher::with_session= constructor + new
+     =OutboundDecision::Drafted= return path for both
+     =DraftForApproval= and Hybrid/non-autonomous kinds.  A new
+     =OutboundRejectReason::DraftEnqueuerNotAvailable= replaces the
+     F.8 =KindNotAllowedInAutonomousMode= contract.  The audit log
+     gains a =kind="draft"= row with =pending=true=.
+   - REST sub-endpoints =/drafts=, =/drafts/{did}=,
+     =/drafts/{did}/approve=, =/drafts/{did}/reject=,
+     =/drafts/{did}/edit-then-send= in
+     =ah_rest_server::handlers::delegated_agent_drafts=.
+   - Send-on-approve via the real OutboundTransport is pending F.10
+     (the dispatcher path that lights up once F.10 wires the AMPA
+     install routing).  Approval-routing sub-endpoints
+     (=/approval-routing=, =/approval-routing/test=) land alongside
+     F.10 because they share the same routing primitives.
+
 *** Deliverables
     - REST sub-endpoints:
-      - =GET    /api/v1/delegated-agents/{id}/drafts=  (?status=pending)
+      - =GET    /api/v1/delegated-agents/{id}/drafts=  (?status=pending|decided|expired)
       - =GET    /api/v1/delegated-agents/{id}/drafts/{did}=
       - =POST   /api/v1/delegated-agents/{id}/drafts/{did}/approve=
       - =POST   /api/v1/delegated-agents/{id}/drafts/{did}/reject=
       - =POST   /api/v1/delegated-agents/{id}/drafts/{did}/edit-then-send=
       - =GET    /api/v1/delegated-agents/{id}/approval-routing=
+        -- pending F.10 (shares Phase A's approval-routing primitives)
       - =PUT    /api/v1/delegated-agents/{id}/approval-routing=
+        -- pending F.10
       - =POST   /api/v1/delegated-agents/{id}/approval-routing/test=
+        -- pending F.10
     - Hybrid policy branch: kinds listed in =autonomous_kinds= take
       the F.8 path; everything else queues as a draft.
 
 *** Verification
-    - test_name: draft_for_approval_persists_and_blocks
-      description: DraftForApproval outbound persists in pending_drafts; publishes a DraftApproval notification; session.state = Awaiting(DraftApproval).  (Spec verification point 23.)
-      status: planned
+    - test_name: outbound_draft_for_approval_enqueues_and_notifies
+      description: DraftForApproval outbound persists in pending_drafts; publishes a DraftApproval notification; dispatcher returns =Drafted{draft_id}=.  Unit test in =crates/ah-delegated-agent-session/src/outbound.rs=.  (Spec verification point 23 -- the awaiting-state transition lands in F.14 when the runtime loop wires =publish_and_await=.)
+      status: passing
 
     - test_name: approve_via_rest_fires_send
-      description: POST .../drafts/{did}/approve -> outbound dispatches; audit records "approved+sent".  (Spec verification point 24.)
-      status: planned
+      description: POST .../drafts/{did}/approve -> outbound dispatches; audit records "approved+sent".  (Spec verification point 24.)  The "fires send" half pairs with F.10 -- send via the AMPA install ships there.  =draft_approve_via_rest_records_decision= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=) proves the REST decision-recording half.
+      status: pending
+
+    - test_name: draft_approve_via_rest_records_decision
+      description: POST .../drafts/{did}/approve flips draft row to decision=approve + populates decision_by/decision_at.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.
+      status: passing
+
+    - test_name: draft_reject_via_rest_records_decision
+      description: POST .../drafts/{did}/reject {reason} flips draft row to decision=reject + populates reject_reason.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.  Pairs with spec verification point 25 -- the agent-side tool-result feedback lands with F.14.
+      status: passing
 
     - test_name: reject_via_rest_drops_and_notifies_agent
-      description: POST .../drafts/{did}/reject -> draft dropped; agent receives reject_reason as a tool result.  (Spec verification point 25.)
-      status: planned
+      description: POST .../drafts/{did}/reject -> draft dropped; agent receives reject_reason as a tool result.  (Spec verification point 25.)  The agent-side notification half ships with F.14 once the runtime loop awaits the draft response.
+      status: pending
+
+    - test_name: draft_edit_then_send_via_rest_records_edit
+      description: POST .../drafts/{did}/edit-then-send {edited_body} flips draft row to decision=edit_and_approve + populates edited_body alongside the original body.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.
+      status: passing
 
     - test_name: edit_and_approve_sends_edited_body
-      description: POST .../drafts/{did}/edit-then-send -> edited body sent; audit records both original + edited.  (Spec verification point 26.)
-      status: planned
+      description: POST .../drafts/{did}/edit-then-send -> edited body sent; audit records both original + edited.  (Spec verification point 26.)  The "sends edited body" half pairs with F.10 -- send via the AMPA install ships there.
+      status: pending
+
+    - test_name: outbound_hybrid_kind_not_in_autonomous_set_enqueues_draft
+      description: =OutboundPolicy::Hybrid {autonomous_kinds: [Boost]}= queues a =Post= outbound as a draft; the F.8 reject-with-f9_pending contract is replaced.  Unit test in =crates/ah-delegated-agent-session/src/outbound.rs=.  (Spec verification point 27 -- the Hybrid happy-path was already proven in F.8; F.9 flips the draft branch.)
+      status: passing
 
     - test_name: hybrid_branches_correctly
-      description: Hybrid.autonomous_kinds path takes the F.8 branch; non-listed kinds queue as drafts.  (Spec verification point 27.)
-      status: planned
+      description: Hybrid.autonomous_kinds path takes the F.8 branch; non-listed kinds queue as drafts.  (Spec verification point 27.)  Proven by =outbound_hybrid_kind_in_autonomous_set_dispatches= (F.8) + =outbound_hybrid_kind_not_in_autonomous_set_enqueues_draft= (F.9).
+      status: passing
+
+    - test_name: draft_expiration_marks_past_deadline
+      description: =DelegatedAgentsStore::expire_drafts_past_deadline(now)= transitions past-deadline pending drafts to the =expired= sentinel and returns the row count.  Unit test in =crates/ah-local-db/src/pending_drafts.rs=.  Pairs with spec verification point 28 (the agent-side resumption lands with F.14).
+      status: passing
 
     - test_name: approval_timeout_resumes_session
-      description: A pending draft past approval_timeout_secs expires; session resumes with an "expired" tool result; agent can re-attempt.  (Spec verification point 28.)
-      status: planned
+      description: A pending draft past approval_timeout_secs expires; session resumes with an "expired" tool result; agent can re-attempt.  (Spec verification point 28.)  The agent-side resumption half ships with F.14 once the runtime loop awaits the draft response.
+      status: pending
+
+    - test_name: draft_decision_via_rest_tenant_isolated
+      description: Cross-tenant GET/approve/reject return 404 rather than disclosing the draft's existence.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.
+      status: passing
+
+    - test_name: draft_get_returns_404_for_unknown_id
+      description: GET .../drafts/{did} for an unknown draft id or unknown agent surfaces 404.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.
+      status: passing
+
+    - test_name: draft_list_filtered_by_status
+      description: GET .../drafts?status=pending|decided|expired returns the right subset; bogus filter surfaces 400.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.
+      status: passing
+
+    - test_name: outbound_dispatcher_draft_flow_e2e
+      description: End-to-end: session bootstrap + =StoreBackedDraftEnqueuer= + mock =NotificationRouter=; dispatch returns =Drafted{draft_id}=; verify the draft row, one publish per approver with =DraftApproval= kind + =draft_id= in extras, and a =kind="draft"= audit row with =pending=true=.  Integration test in =crates/ah-delegated-agent-session/tests/lifecycle_integration.rs=.
+      status: passing
 
     - test_name: draft_approval_follows_delegated_agent_routing
-      description: A DraftApproval notification follows the delegated agent's approval_routing rules, NOT the operator's user-scope rules.  (Spec verification point 29.)
-      status: planned
+      description: A DraftApproval notification follows the delegated agent's approval_routing rules, NOT the operator's user-scope rules.  (Spec verification point 29.)  Ships with F.10 alongside the approval-routing REST surface.
+      status: pending
 
     - test_name: approval_routing_falls_through_to_user_scope
-      description: With no delegated-agent-scope rules, the notification falls through to user-scope rules per Notification Routing precedence.  (Spec verification point 30.)
-      status: planned
+      description: With no delegated-agent-scope rules, the notification falls through to user-scope rules per Notification Routing precedence.  (Spec verification point 30.)  Ships with F.10 alongside the approval-routing REST surface.
+      status: pending
 
 ** F.10: ampa_adapter_installs wiring (real outbound via AMPA install)
    :PROPERTIES:
