@@ -726,6 +726,7 @@ pub enum NodejsInterpreter {
     /// Use a specific Node.js executable at the given path.
     /// The path must be absolute and the executable must exist.
     #[serde(untagged)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
     Path(std::path::PathBuf),
 }
 

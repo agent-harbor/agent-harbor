@@ -195,7 +195,7 @@ pub struct ForbiddenError {
     get,
     path = "/api/v1/openapi.json",
     responses(
-        (status = 200, description = "OpenAPI specification", body = utoipa::openapi::OpenApi)
+        (status = 200, description = "OpenAPI specification", body = Object)
     )
 )]
 pub async fn openapi_spec() -> ServerResult<Json<utoipa::openapi::OpenApi>> {

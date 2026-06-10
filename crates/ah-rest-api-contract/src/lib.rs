@@ -26,6 +26,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
     #[derive(OpenApi)]
     #[openapi(
         info(title = "Agent Harbor REST API", license(name = "Apache-2.0")),
+        servers(
+            (url = "http://localhost:3000", description = "Local Agent Harbor server (`ah server`)")
+        ),
         paths(),
         components(schemas(
             SessionStatus,

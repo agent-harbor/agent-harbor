@@ -1,0 +1,12 @@
+# Redocly lint configuration for the Agent Harbor public OpenAPI spec.
+#
+# `api/openapi.json` is a machine-readable *schema bundle*: it publishes the
+# reusable component schemas of the Agent Harbor REST API for client codegen and
+# request/response validation. The concrete path operations live in the running
+# `ah server` (served at runtime); they are intentionally omitted here. As a
+# result every component is referenced by `$ref` from consumers rather than from
+# an in-document operation, so `no-unused-components` does not apply.
+rules:
+  no-unused-components: off
+extends:
+  - recommended

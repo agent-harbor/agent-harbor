@@ -57,6 +57,7 @@ pub struct ApplyDeltaRequest {
     ///
     /// Contains layered patches (committed, staged, unstaged) plus
     /// untracked and binary file content.
+    #[schema(value_type = Object)]
     pub delta: WorkspaceDelta,
 }
 
