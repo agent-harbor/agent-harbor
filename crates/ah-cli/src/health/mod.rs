@@ -96,6 +96,18 @@ pub struct HealthArgs {
         help = "Run starting point health diagnostics"
     )]
     pub(crate) starting_points: bool,
+
+    /// Run only the FUSE preflight probe and exit.
+    ///
+    /// Prints a single machine-readable line and exits 0 when FUSE is usable
+    /// for the AgentFS backend on this host, or 1 with the reason otherwise.
+    /// This is the fast path consumed by `scripts/run-test-suite.sh` to gate
+    /// FUSE-dependent tests; it skips the (slower) full health collection.
+    #[arg(
+        long = "fuse-preflight",
+        help = "Probe FUSE/AgentFS availability only, print a machine-readable result, and exit"
+    )]
+    pub(crate) fuse_preflight: bool,
 }
 
 impl HealthArgs {
@@ -106,12 +118,25 @@ impl HealthArgs {
     /// of running the auto-detection scoring algorithm. When `None` or `Auto`, auto-detection
     /// is used (the default).
     pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
+        // Handle the fast FUSE-preflight-only path (used by the test runner to
+        // gate FUSE-dependent tests). Short-circuit before the heavier full
+        // health collection.
+        if self.fuse_preflight {
+            return Self::run_fuse_preflight(self.json);
+        }
+
         // Handle self-test mode
         if self.self_test {
             return self.run_self_test().await;
         }
 
         info!("Starting health check");
+
+        // FUSE/AgentFS preflight: surface a clear diagnostic + remediation when
+        // the host can't mount AgentFS in its default (`allow_other`)
+        // configuration. This is the same probe the test runner uses to gate
+        // FUSE-dependent tests, so `ah health` and the suite agree.
+        let fuse_preflight = agentfs_proto::fuse_preflight::probe();
 
         // Collect terminal environment info with versions
         let environments = terminal::get_terminal_environments_with_versions();
@@ -178,6 +203,14 @@ impl HealthArgs {
                     "credentials".to_string(),
                     serde_json::to_value(&credential_health).unwrap_or_default(),
                 );
+                map.insert(
+                    "fuse".to_string(),
+                    serde_json::json!({
+                        "usable": fuse_preflight.usable,
+                        "reason": fuse_preflight.reason,
+                        "remediation": fuse_preflight.remediation,
+                    }),
+                );
             }
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -200,6 +233,19 @@ impl HealthArgs {
                 "{}",
                 credentials::format_credential_health_human(&credential_health)
             );
+
+            // FUSE/AgentFS preflight line.
+            if fuse_preflight.usable {
+                println!("\nFUSE (AgentFS backend): OK");
+            } else {
+                println!("\nFUSE (AgentFS backend): UNAVAILABLE");
+                if let Some(reason) = &fuse_preflight.reason {
+                    println!("  reason: {reason}");
+                }
+                if let Some(fix) = &fuse_preflight.remediation {
+                    println!("  remediation: {fix}");
+                }
+            }
         }
 
         // Append starting-points health diagnostics when requested.
@@ -221,6 +267,39 @@ impl HealthArgs {
         }
 
         info!("Health check completed successfully");
+        Ok(())
+    }
+
+    /// Run only the FUSE/AgentFS preflight probe, print a machine-readable
+    /// result, and signal usability via the process exit code.
+    ///
+    /// `scripts/run-test-suite.sh` invokes `ah health --fuse-preflight` at
+    /// suite startup and, when it reports unusable, exports
+    /// `AH_TEST_FUSE_UNAVAILABLE=<reason>` so FUSE-dependent tests record a
+    /// tracked skip (via `ci_skip_tracker`) instead of failing.
+    fn run_fuse_preflight(json: bool) -> anyhow::Result<()> {
+        let probe = agentfs_proto::fuse_preflight::probe();
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "usable": probe.usable,
+                    "reason": probe.reason,
+                    "remediation": probe.remediation,
+                }))?
+            );
+        } else if probe.usable {
+            println!("FUSE_PREFLIGHT_OK");
+        } else {
+            // Single-line, easy for the shell runner to capture as a reason.
+            println!(
+                "FUSE_PREFLIGHT_UNAVAILABLE {}",
+                probe.summary().unwrap_or_else(|| "FUSE unavailable".into())
+            );
+        }
+        if !probe.usable {
+            std::process::exit(1);
+        }
         Ok(())
     }
 

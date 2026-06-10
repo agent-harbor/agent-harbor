@@ -2120,6 +2120,24 @@ async fn prepare_workspace_with_fallback_owned(
                 "AgentFS FUSE mode explicitly requested for sandbox"
             );
 
+            // Fail fast with an actionable diagnostic when the host can't mount
+            // AgentFS in its default `allow_other` configuration. The user
+            // explicitly asked for the FUSE backend, so a clear error beats an
+            // opaque mount failure deep inside the daemon. Mirrors the probe
+            // surfaced by `ah health --fuse-preflight`.
+            let preflight = agentfs_proto::fuse_preflight::probe();
+            if !preflight.usable {
+                return Err(anyhow::anyhow!(
+                    "AgentFS FUSE backend was requested (--fs-provider agentfs-fuse) but is not usable on this host: {}{}",
+                    preflight.reason.as_deref().unwrap_or("FUSE unavailable"),
+                    preflight
+                        .remediation
+                        .as_deref()
+                        .map(|r| format!("\nRemediation: {r}"))
+                        .unwrap_or_default(),
+                ));
+            }
+
             let provider =
                 ah_fs_snapshots::AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse);
             let capabilities = provider.detect_capabilities(workspace_path);

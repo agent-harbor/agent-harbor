@@ -190,8 +190,10 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # - Safety margin: 75s
 filter = 'package(ah-harness-vm) | package(ah-vm) & (test(test_lima_) | test(test_qemu_) | test(test_hyperv_) | test(test_vm_macos_) | test(test_vm_linux_) | test(test_vm_windows_))'
 test-group = 'vm-tests'
-# Increased timeout to 360s (6 periods) to accommodate enrollment VM with ah-followerd
-slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+# 540s (9 periods): accommodates a cold Nix image build (~165s) plus a guest
+# whose vCPUs are starved by the rest of the full-workspace suite, so kernel
+# boot + cloud-init + SSH can take up to the test's 240s wait_for_ssh window.
+slow-timeout = { period = "60s", terminate-after = 9, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Command trace shim E2E tests are process-heavy and can exceed the default
@@ -222,6 +224,15 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 # `irc_flood_protection_token_bucket` paces 10 outbound lines at 1/s after a
 # 2-line burst, taking ~10s by design.
 filter = 'package(ah-rest-server) & binary(irc_m3)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+# Matrix / chat end-to-end flows drive a real dendrite homeserver fixture
+# (process spawn + /sync long-polls + room message round-trips) plus the
+# channel supervisor. The full multi-step flow legitimately needs more than the
+# default 60s ceiling under full-workspace contention; these are not hangs (they
+# make steady progress through the dendrite handshake + sync loop).
+[[profile.default.overrides]]
+filter = 'package(ah-rest-server) & (binary(chat_matrix_flow_b) | binary(matrix_m1))'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -340,8 +351,9 @@ test-group = 'browser-credentials-e2e'
 # Match all VM tests in ah-harness-vm and ah-vm packages (same as default profile).
 filter = 'package(ah-harness-vm) | package(ah-vm) & (test(test_lima_) | test(test_qemu_) | test(test_hyperv_) | test(test_vm_macos_) | test(test_vm_linux_) | test(test_vm_windows_))'
 test-group = 'vm-tests'
-# Increased timeout for VM tests in single profile (360s total)
-slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+# 540s total: matches the default profile — cold Nix build + vCPU-starved guest
+# boot can reach the test's 240s wait_for_ssh window under full-workspace load.
+slow-timeout = { period = "60s", terminate-after = 9, grace-period = "10s" }
 
 [[profile.single.overrides]]
 # Keep the single profile's resource grouping in sync with the default profile
@@ -440,7 +452,7 @@ package(launcher-commands-e2e)
   | test(/e2e_proxy_chain_expected_events_/)
 )
 | package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)
-| package(ah-cli) & binary(/^(acp_models_merge|daemon_metrics)$/)
+| package(ah-cli) & binary(/^(acp_models_merge|daemon_metrics|daemon_rest|daemon_footprint|m13c_tray_feed)$/)
 '''
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
@@ -450,8 +462,17 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # Native TUI tests spawn an LLM API Proxy and an agent process, then wait for session
 # file creation and event collection. Total can exceed the default 60s.
 [[profile.default.overrides]]
-filter = 'package(acp-client-runs-scenario) & (test(/^matrix_/) | test(/^session_format_/) | test(/^test_real_agents_/) | test(/harness_parity/) | test(/rest_api_.*matrix/) | binary(/native_tui/))'
+filter = 'package(acp-client-runs-scenario) & (test(/^matrix_/) | test(/^session_format_/) | test(/^test_real_agents_/) | test(/harness_parity/) | test(/rest_api_.*matrix/) | binary(/native_tui/) | binary(/^(matrix_llm_response|matrix_agent_actions)$/))'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "30s" }
+
+# The reference-devcontainer test does a `docker run` whose first invocation
+# must pull a large base image (mcr.microsoft.com/devcontainers/base:ubuntu)
+# over the network. Even with the in-test pre-pull step, a cold pull on a
+# fresh host easily exceeds the default 60s ceiling; once the image is cached
+# reruns are fast. 300s accommodates the cold network fetch.
+[[profile.default.overrides]]
+filter = 'package(ah-devcontainer) & test(test_reference_devcontainer_opens)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "20s" }
 
 # Override for the anti-halting Retry-After probe. It deliberately holds an
 # HTTP request open for up to ~30s (or longer in the laddered cases that

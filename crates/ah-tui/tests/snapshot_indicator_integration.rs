@@ -6516,6 +6516,10 @@ async fn snapshot_indicator_amp() -> anyhow::Result<()> {
 /// Snapshot indicators with OpenCode via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_opencode() -> anyhow::Result<()> {
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
     let _ah = require_binary!("ah");
     let _opencode = require_binary!("opencode");
     let _proxy = require_binary!("llm-api-proxy");
@@ -6526,6 +6530,10 @@ async fn snapshot_indicator_opencode() -> anyhow::Result<()> {
 /// Snapshot indicators with OpenCode through transparent request capture.
 #[tokio::test]
 async fn snapshot_indicator_opencode_transparent_request_capture() -> anyhow::Result<()> {
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
     let _ah = require_binary!("ah");
     let _opencode = require_binary!("opencode");
     let _proxy = require_binary!("llm-api-proxy");
@@ -6537,6 +6545,10 @@ async fn snapshot_indicator_opencode_transparent_request_capture() -> anyhow::Re
 #[tokio::test]
 async fn snapshot_indicator_opencode_agent_start_transparent_request_capture() -> anyhow::Result<()>
 {
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
     let _ah = require_binary!("ah");
     let _opencode = require_binary!("opencode");
     let _proxy = require_binary!("llm-api-proxy");
@@ -6547,6 +6559,10 @@ async fn snapshot_indicator_opencode_agent_start_transparent_request_capture() -
 /// Snapshot indicators with the regular interactive OpenCode TUI via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_opencode_tui() -> anyhow::Result<()> {
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
     let _ah = require_binary!("ah");
     let _opencode = require_binary!("opencode");
     let _proxy = require_binary!("llm-api-proxy");

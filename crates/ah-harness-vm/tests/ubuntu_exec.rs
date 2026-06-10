@@ -207,16 +207,19 @@ async fn test_ubuntu_exec() {
     info!("VM started successfully");
 
     // Step 3: Wait for SSH to become available.
-    // We use a 2-minute timeout which should be sufficient for cloud-init to complete.
+    // A 4-minute timeout: under full-workspace test load the host's cores are
+    // saturated by the rest of the suite, so the guest's vCPUs are starved and
+    // kernel boot + cloud-init take well over 2 minutes. The vm-tests nextest
+    // group (max-threads=1, extended slow-timeout) is the real ceiling.
     eprintln!(
-        "[test_ubuntu_exec] Waiting for SSH on port {} (timeout: 120s)",
+        "[test_ubuntu_exec] Waiting for SSH on port {} (timeout: 240s)",
         vm.ssh_port()
     );
     info!(
-        "Waiting for SSH on port {} (timeout: 120 seconds)",
+        "Waiting for SSH on port {} (timeout: 240 seconds)",
         vm.ssh_port()
     );
-    vm.wait_for_ssh(Duration::from_secs(120))
+    vm.wait_for_ssh(Duration::from_secs(240))
         .await
         .expect("Failed to connect via SSH");
     eprintln!("[test_ubuntu_exec] SSH connection established");

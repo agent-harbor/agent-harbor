@@ -98,31 +98,43 @@ fn test_linux_classify_stdin_cat() {
         return;
     };
 
-    // Give the process time to start and block on read
-    std::thread::sleep(Duration::from_millis(50));
-
-    // Classify the process
-    let result = classifier.classify_quick(process.pid());
-
-    match result {
-        Ok(classification) => {
-            // Cat reading from stdin with TTY should be Interactive
-            // But in tests, stdin is usually a pipe, so it might be WaitingForEvent
-            // We accept both as valid - the key is that classification succeeds
-            let valid_categories = [
-                BlockedCategory::Interactive,
-                BlockedCategory::WaitingForEvent,
-            ];
-            assert!(
-                valid_categories.contains(&classification.category),
-                "Expected Interactive or WaitingForEvent, got {:?}",
-                classification.category
-            );
-            assert!(!classification.evidence.is_empty(), "Should have evidence");
+    // Wait for the process to actually reach its steady blocked-on-stdin state
+    // before asserting its classification. A fixed sleep races process startup:
+    // under load the `cat` may not have issued its blocking `read()` yet (or is
+    // still being scheduled onto a CPU), so a snapshot taken too early observes
+    // transient startup activity and classifies it as BusyLoop. Poll the
+    // classifier until the process settles into the blocked state it genuinely
+    // occupies, with a deadline so a real misclassification (a cat that never
+    // settles to blocked) still fails loudly rather than hanging.
+    //
+    // Cat reading from stdin with a TTY classifies Interactive; in tests stdin
+    // is usually a pipe, so WaitingForEvent is equally valid — both mean
+    // "blocked waiting for input", which is the property under test.
+    let valid_categories = [
+        BlockedCategory::Interactive,
+        BlockedCategory::WaitingForEvent,
+    ];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut last_observed = None;
+    loop {
+        match classifier.classify_quick(process.pid()) {
+            Ok(classification) if valid_categories.contains(&classification.category) => {
+                assert!(!classification.evidence.is_empty(), "Should have evidence");
+                break;
+            }
+            Ok(classification) => {
+                last_observed = Some(classification.category);
+            }
+            Err(_) => {
+                // Process might have exited; acceptable for this test.
+                return;
+            }
         }
-        Err(_) => {
-            // Process might have exited; acceptable for this test.
-        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cat blocked on stdin should classify Interactive or WaitingForEvent, last observed {last_observed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

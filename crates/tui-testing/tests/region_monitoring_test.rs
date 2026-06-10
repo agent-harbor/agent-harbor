@@ -395,10 +395,54 @@ async fn gutter_indicators_appear_at_expected_lines() {
     tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
+/// Capture a stable frame whose status bar shows exactly `Snapshots: {counter}`.
+///
+/// The viewer bumps its snapshot counter on a fixed interval, so a naive
+/// `wait_for_text` + `drain` + `screen_text` sequence races the next increment:
+/// on a loaded host the counter can tick from N to N+1 in the gap between the
+/// wait returning and the capture, yielding a frame that no longer matches the
+/// golden for step N. This helper instead polls the rendered screen and returns
+/// the first frame that *currently* shows the target counter, so the captured
+/// frame is pinned to the expected value rather than whatever the counter has
+/// drifted to by capture time. The deadline is generous so a stalled host still
+/// gets a chance to render the target frame.
+async fn capture_frame_at_counter(
+    runner: &mut tui_testing::TuiTestRunner,
+    counter: u64,
+    deadline: Duration,
+) -> String {
+    let target = format!("Snapshots: {counter}");
+    let next = format!("Snapshots: {}", counter + 1);
+    let start = std::time::Instant::now();
+    loop {
+        // Brief drain to fold any pending output into the parser, then inspect.
+        runner.drain_output(30).await.expect("drain");
+        let screen = runner.screen_text();
+        if screen.contains(&target) {
+            return screen;
+        }
+        if screen.contains(&next) {
+            panic!(
+                "snapshot counter advanced past {counter} before a matching frame \
+                 could be captured (saw {next:?}); screen:\n{screen}"
+            );
+        }
+        assert!(
+            start.elapsed() < deadline,
+            "timed out waiting for a frame showing {target:?}; last screen:\n{screen}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Capture golden screenshots using `insta` after each snapshot increment.
 #[tokio::test]
 async fn golden_screenshots_at_snapshot_increments() {
-    let mut runner = viewer_builder(80, 24, 1000)
+    // Use a longer snapshot interval than the other region-monitoring tests so
+    // the window between increments comfortably exceeds the drain+capture time
+    // even under load, making `capture_frame_at_counter` reliably catch each
+    // counter value before it advances.
+    let mut runner = viewer_builder(80, 24, 2000)
         .spawn()
         .await
         .expect("Failed to spawn mock-session-viewer");
@@ -409,29 +453,25 @@ async fn golden_screenshots_at_snapshot_increments() {
         .await
         .expect("Initial render");
 
-    // Drain output to get a stable frame before capturing.
-    runner.drain_output(30).await.expect("drain");
-    let initial_screen = runner.screen_text();
+    let initial_screen = capture_frame_at_counter(&mut runner, 0, Duration::from_secs(10)).await;
     insta::assert_snapshot!("mock_session_viewer_initial", initial_screen);
 
     // Wait for first snapshot
     runner
-        .wait_for_text("Snapshots: 1", Duration::from_secs(5))
+        .wait_for_text("Snapshots: 1", Duration::from_secs(30))
         .await
         .expect("First snapshot");
 
-    runner.drain_output(30).await.expect("drain");
-    let after_first = runner.screen_text();
+    let after_first = capture_frame_at_counter(&mut runner, 1, Duration::from_secs(10)).await;
     insta::assert_snapshot!("mock_session_viewer_after_snapshot_1", after_first);
 
     // Wait for second snapshot
     runner
-        .wait_for_text("Snapshots: 2", Duration::from_secs(5))
+        .wait_for_text("Snapshots: 2", Duration::from_secs(30))
         .await
         .expect("Second snapshot");
 
-    runner.drain_output(30).await.expect("drain");
-    let after_second = runner.screen_text();
+    let after_second = capture_frame_at_counter(&mut runner, 2, Duration::from_secs(10)).await;
     insta::assert_snapshot!("mock_session_viewer_after_snapshot_2", after_second);
 
     // Clean exit

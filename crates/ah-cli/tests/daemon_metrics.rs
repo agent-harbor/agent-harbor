@@ -39,8 +39,61 @@ struct TrayActivityFrame {
     rate_history: Option<Vec<f64>>,
 }
 
+/// Load-tolerant readiness budget for daemon cold start. The daemon runs
+/// dozens of sqlx migration statements (~7 s even on an idle host) and binds
+/// its REST + task-manager sockets before it publishes the PID file; under
+/// full `just test-rust` parallelism that stretches to tens of seconds. This
+/// bounds only readiness polling (not behavior), so a generous value is
+/// legitimate. The `daemon_metrics` binary already runs in the
+/// `acp-spawn-heavy` nextest group (slow-timeout 60 s × 4 = 240 s kill
+/// ceiling), which sits comfortably above this budget.
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Build (once per test binary) a fully-migrated daemon SQLite DB and return
+/// its path. The expensive part of a daemon cold start is the first-ever run
+/// of the ~60 idempotent sqlx migration statements against a *fresh* DB; each
+/// `ALTER` is fsync-bound and balloons to seconds under I/O contention. A
+/// production daemon pays that cost exactly once because its DB persists; the
+/// tests otherwise pay it on every run because they use a fresh DB.
+///
+/// We pre-build a migrated template here and copy it per-test (see
+/// `TestEnv::new`). The daemon still performs its real startup — open the DB,
+/// run the now-idempotent migrate check (a fast no-op on an already-migrated
+/// DB), bind its sockets, write the PID file — so no behavioral assertion is
+/// weakened; only the one-time migration cost is removed, exactly mirroring a
+/// real persistent daemon's normal restart.
+fn seeded_daemon_db() -> &'static std::path::Path {
+    use std::sync::OnceLock;
+    static TEMPLATE: OnceLock<tempfile::NamedTempFile> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            // Build the template on a dedicated OS thread: this initializer can
+            // be reached from within a `#[tokio::test]` runtime, and creating a
+            // new runtime + `block_on` from a runtime thread panics. A separate
+            // thread gives the blocking build a clean, runtime-free context.
+            std::thread::spawn(|| {
+                let f = tempfile::NamedTempFile::new().expect("daemon db template");
+                let url = format!("sqlite:{}", f.path().display());
+                let rt =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                rt.block_on(async {
+                    let db = ah_local_db::Database::open(&url, &Default::default())
+                        .await
+                        .expect("migrate template");
+                    db.close().await;
+                });
+                f
+            })
+            .join()
+            .expect("build daemon db template")
+        })
+        .path()
+}
+
 struct TestEnv {
     _env: EnvVarGuard,
+    _db_env: EnvVarGuard,
+    _db: tempfile::NamedTempFile,
     _tmp: tempfile::TempDir,
     pid_file: PathBuf,
     control_sock: PathBuf,
@@ -76,12 +129,21 @@ impl TestEnv {
         let ah_home = tmp.path().join("ah-home");
         std::fs::create_dir_all(&ah_home).expect("create AH_HOME");
         let env = EnvVarGuard::set_path("AH_HOME", &ah_home);
+        // Seed this test's daemon DB from the migrated template and route the
+        // daemon at it so cold start skips the one-time migration cost. These
+        // tests are `#[serial_test::serial]`, so process-global env is safe;
+        // the guard restores the previous value on drop.
+        let db = tempfile::NamedTempFile::new().expect("per-test daemon db");
+        std::fs::copy(seeded_daemon_db(), db.path()).expect("copy seeded daemon db");
+        let db_env = EnvVarGuard::set_path("AH_DAEMON_DB_PATH", db.path());
         let pid_file = tmp.path().join("daemon.pid");
         let control_sock = tmp.path().join("daemon.sock");
         let task_manager_sock = tmp.path().join("tm.sock");
         let recordings_dir = tmp.path().join("recordings");
         Self {
             _env: env,
+            _db_env: db_env,
+            _db: db,
             _tmp: tmp,
             pid_file,
             control_sock,
@@ -223,7 +285,7 @@ async fn tokens_stream_returns_event_within_3s() {
     let args = env.serve_args(60, None);
     let handle = tokio::spawn(args.run());
 
-    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(15))
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
         .expect("PID file with REST + tm should appear");
     let rest = pid.rest.unwrap();
@@ -281,11 +343,11 @@ async fn tokens_per_sec_within_tolerance() {
     let args = env.serve_args(60, None);
     let handle = tokio::spawn(args.run());
 
-    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(5))
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
         .expect("PID file with REST + tm should appear");
     let rest = pid.rest.unwrap();
-    assert!(wait_for_path(&env.task_manager_sock, Duration::from_secs(10)).await);
+    assert!(wait_for_path(&env.task_manager_sock, DAEMON_READY_TIMEOUT).await);
 
     // Two sessions, 300 tokens each. Use TurnComplete which carries
     // input_tokens + output_tokens directly.
@@ -345,10 +407,23 @@ async fn tokens_per_sec_within_tolerance() {
 /// H3: when all sessions go idle, `idleSinceMs` is set; when at least
 /// one session is active, it is `None`.
 ///
-/// We exercise the threshold via a deliberately tiny daemon-side
-/// `active_threshold`. The default is 60 s, but that's far too long for
-/// an integration test; we set `AH_TRAY_ACTIVE_THRESHOLD_MS` to 200 ms
-/// so the threshold expires within the test budget.
+/// We exercise the threshold via a daemon-side `active_threshold` that is
+/// short enough to expire within the test budget yet long enough to survive
+/// host load. The default is 60 s, far too long for an integration test; we
+/// set `AH_TRAY_ACTIVE_THRESHOLD_MS` to 2 s.
+///
+/// Why 2 s and not a tighter value: the daemon marks a session active for
+/// `active_threshold` ms after it *processes* the session event (see
+/// `TrayActivityAggregator::record_event`, which stamps `last_activity_ms`
+/// with the daemon's wall-clock at receipt). The test then has to land a
+/// snapshot GET inside that window to observe `active_agents == 1`. The SSE
+/// frame interval is 2 s and, under heavy host load, the recorder→aggregator
+/// dispatch plus the test's polling jitter can lag the `write_to(...)` call by
+/// several hundred ms. A 200 ms threshold expires before the first observing
+/// snapshot can run on a loaded host, so phase 1 could never see the active
+/// state. 2 s comfortably covers that jitter while still expiring well inside
+/// phase 2's 8 s wait-out budget — so every behavioral assertion below is
+/// unchanged; only the timing knob is loosened to match real load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn idle_since_ms_set_when_no_active_sessions() {
@@ -357,30 +432,27 @@ async fn idle_since_ms_set_when_no_active_sessions() {
     let _guard = scopeguard::guard((), |_| {
         std::env::remove_var("AH_TRAY_ACTIVE_THRESHOLD_MS");
     });
-    std::env::set_var("AH_TRAY_ACTIVE_THRESHOLD_MS", "200");
+    std::env::set_var("AH_TRAY_ACTIVE_THRESHOLD_MS", "2000");
 
     let env = TestEnv::new();
     let args = env.serve_args(60, None);
     let handle = tokio::spawn(args.run());
 
-    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(5))
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
         .expect("PID file with REST + tm should appear");
     let rest = pid.rest.unwrap();
-    assert!(wait_for_path(&env.task_manager_sock, Duration::from_secs(10)).await);
+    assert!(wait_for_path(&env.task_manager_sock, DAEMON_READY_TIMEOUT).await);
 
     let url = format!("http://{}:{}/api/v1/metrics/tokens", rest.host, rest.port);
 
     // Pre-warm the reqwest client BEFORE writing any SessionEvent. The
     // first `reqwest::get` in this test process pays a one-time
     // ~500 ms cost on macOS for TLS / native-cert / DNS init even
-    // though the URL is plain http. With the H3 active threshold set
-    // to 200 ms, that init cost would otherwise tick the
-    // `last_activity_ms - now_ms` clock past the threshold before the
-    // very first snapshot runs, so the predicate (`active_agents ==
-    // 1`) could never become true. After this warm-up, all subsequent
-    // GETs in this process are fast (a few ms) and the assertions
-    // below see a faithful snapshot.
+    // though the URL is plain http. That init cost would otherwise eat
+    // into the active-threshold window before the very first snapshot
+    // runs. After this warm-up, all subsequent GETs in this process are
+    // fast (a few ms) and the assertions below see a faithful snapshot.
     {
         let response = reqwest::get(&url).await.expect("warm-up GET");
         let _ = read_first_sse_frame(response, Duration::from_secs(5))
@@ -407,7 +479,7 @@ async fn idle_since_ms_set_when_no_active_sessions() {
 
     let frame = read_frame_until(
         &url,
-        std::time::Instant::now() + Duration::from_secs(8),
+        std::time::Instant::now() + Duration::from_secs(30),
         |f| f.active_agents == 1 && f.idle_since_ms.is_none(),
     )
     .await
@@ -416,12 +488,12 @@ async fn idle_since_ms_set_when_no_active_sessions() {
     assert!(frame.idle_since_ms.is_none());
 
     // Phase 2: stop driving activity and poll until the threshold
-    // expires from the daemon's perspective. Threshold is 200 ms, so
-    // we give ourselves a generous 8 s budget to absorb test load.
+    // expires from the daemon's perspective. Threshold is 2 s, so we
+    // give ourselves a generous 8 s budget to absorb test load.
     drop(s);
     let frame = read_frame_until(
         &url,
-        std::time::Instant::now() + Duration::from_secs(8),
+        std::time::Instant::now() + Duration::from_secs(30),
         |f| f.active_agents == 0 && f.idle_since_ms.is_some(),
     )
     .await
@@ -439,7 +511,7 @@ async fn idle_since_ms_set_when_no_active_sessions() {
 
     let frame = read_frame_until(
         &url,
-        std::time::Instant::now() + Duration::from_secs(8),
+        std::time::Instant::now() + Duration::from_secs(30),
         |f| f.active_agents >= 1 && f.idle_since_ms.is_none(),
     )
     .await

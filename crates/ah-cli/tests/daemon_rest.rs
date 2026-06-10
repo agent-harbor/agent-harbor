@@ -30,8 +30,71 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
+/// Load-tolerant readiness budget for daemon cold start.
+///
+/// The daemon's first start opens the SQLite database and runs dozens of
+/// sqlx migration statements (a single `ALTER TABLE` was measured at ~1.7 s
+/// even on an otherwise idle host, with whole-startup-to-PID-file ~7.4 s)
+/// before it binds the REST server + control / task-manager sockets and
+/// writes its PID file. Under full `just test-rust` parallelism (32 cores
+/// saturated, load average well above core count) that startup stretches
+/// to tens of seconds. These are *readiness* waits — they do not assert any
+/// product behavior, so a generous bound is legitimate resilience.
+///
+/// NOTE: this value must stay below this binary's nextest kill ceiling so a
+/// genuine hang yields a clean test-level error rather than a SIGKILL. The
+/// `daemon_rest` binary needs an extended nextest timeout group for that to
+/// hold (see the report); on the bare default profile (30 s × 2 = 60 s) a
+/// 120 s budget cannot be reached.
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Build (once per test binary) a fully-migrated daemon SQLite DB and return
+/// its path. The expensive part of a daemon cold start is the first-ever run
+/// of the ~60 idempotent sqlx migration statements against a *fresh* DB; each
+/// `ALTER` is fsync-bound and balloons to seconds under I/O contention. A
+/// production daemon pays that cost exactly once because its DB persists; the
+/// tests otherwise pay it on every run because they use a fresh DB.
+///
+/// We pre-build a migrated template here and copy it per-test (see
+/// `TestEnv::new`). The daemon still performs its real startup — open the DB,
+/// run the now-idempotent migrate check (a fast no-op on an already-migrated
+/// DB), bind its sockets, write the PID file — so no behavioral assertion is
+/// weakened; only the one-time migration cost is removed, exactly mirroring a
+/// real persistent daemon's normal restart.
+fn seeded_daemon_db() -> &'static std::path::Path {
+    use std::sync::OnceLock;
+    static TEMPLATE: OnceLock<tempfile::NamedTempFile> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            // Build the template on a dedicated OS thread: this initializer can
+            // be reached from within a `#[tokio::test]` runtime, and creating a
+            // new runtime + `block_on` from a runtime thread panics. A separate
+            // thread gives the blocking build a clean, runtime-free context.
+            std::thread::spawn(|| {
+                let f = tempfile::NamedTempFile::new().expect("daemon db template");
+                let url = format!("sqlite:{}", f.path().display());
+                let rt =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                rt.block_on(async {
+                    let db = ah_local_db::Database::open(&url, &Default::default())
+                        .await
+                        .expect("migrate template");
+                    db.close().await;
+                });
+                f
+            })
+            .join()
+            .expect("build daemon db template")
+        })
+        .path()
+}
+
 struct TestEnv {
     _tmp: tempfile::TempDir,
+    /// Per-test copy of the migrated daemon DB template. `AH_DAEMON_DB_PATH`
+    /// points the daemon at it so cold start skips the one-time migration
+    /// cost. Kept alive for the test's duration.
+    _db: tempfile::NamedTempFile,
     pid_file: PathBuf,
     control_sock: PathBuf,
     webui_pid_file: PathBuf,
@@ -43,8 +106,15 @@ impl TestEnv {
         let pid_file = tmp.path().join("daemon.pid");
         let control_sock = tmp.path().join("daemon.sock");
         let webui_pid_file = tmp.path().join("webui.pid");
+        // Seed this test's daemon DB from the migrated template and route the
+        // daemon at it. These tests are `#[serial_test::serial]`, so the
+        // process-global env var is safe.
+        let db = tempfile::NamedTempFile::new().expect("per-test daemon db");
+        std::fs::copy(seeded_daemon_db(), db.path()).expect("copy seeded daemon db");
+        std::env::set_var("AH_DAEMON_DB_PATH", db.path());
         Self {
             _tmp: tmp,
+            _db: db,
             pid_file,
             control_sock,
             webui_pid_file,
@@ -208,13 +278,13 @@ async fn daemon_serves_health_endpoint() {
 
     let handle = tokio::spawn(args.run());
 
-    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(5))
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
         .expect("PID file with REST endpoint should appear");
     let rest = pid.rest.unwrap();
 
     let url = format!("http://{}:{}/api/v1/healthz", rest.host, rest.port);
-    let body = tokio::time::timeout(Duration::from_secs(5), async {
+    let body = tokio::time::timeout(DAEMON_READY_TIMEOUT, async {
         loop {
             match reqwest::get(&url).await {
                 Ok(resp) if resp.status().is_success() => return resp.bytes().await.unwrap(),
@@ -223,7 +293,7 @@ async fn daemon_serves_health_endpoint() {
         }
     })
     .await
-    .expect("health endpoint should answer within 5s");
+    .expect("health endpoint should answer before the readiness budget");
 
     assert!(!body.is_empty(), "health response body should be non-empty");
 
@@ -244,7 +314,7 @@ async fn pid_file_carries_rest_endpoint_and_webui_shim() {
 
     let handle = tokio::spawn(args.run());
 
-    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(5))
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
         .expect("PID file with REST endpoint should appear");
     let rest = pid.rest.clone().unwrap();
@@ -255,7 +325,7 @@ async fn pid_file_carries_rest_endpoint_and_webui_shim() {
     assert_eq!(rest.host, "127.0.0.1");
 
     // Wait for the webui shim too.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
     while Instant::now() < deadline && !env.webui_pid_file.exists() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -308,13 +378,13 @@ async fn webui_thin_client_prints_url_without_respawning() {
         let _ = spawn_args.run().await;
     });
 
-    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(5))
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
         .expect("daemon should advertise REST endpoint");
     let rest = pid.rest.clone().unwrap();
     // Wait for control socket too — discovery would otherwise see PID
     // file present but socket not yet bound and try to respawn.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
     while Instant::now() < deadline && !env.control_sock.exists() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -399,7 +469,7 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
         control_sock_path: env.control_sock.clone(),
         spawn_args: vec!["unused-by-tests".into()],
         spawn_env: Vec::new(),
-        overall_timeout: Duration::from_secs(5),
+        overall_timeout: DAEMON_READY_TIMEOUT,
     };
 
     let counter_for_closure = counter.clone();
@@ -439,7 +509,9 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
     };
 
     let stream = tokio::time::timeout(
-        Duration::from_secs(6),
+        // Outer guard sits just above the discovery's own overall_timeout
+        // so a genuine hang still surfaces rather than wedging the test.
+        DAEMON_READY_TIMEOUT + Duration::from_secs(5),
         ensure_daemon_running_for_tests(opts, inproc),
     )
     .await
@@ -449,7 +521,7 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
 
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 
-    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(2))
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
         .expect("REST endpoint should be advertised");
     let rest = pid.rest.unwrap();
@@ -482,11 +554,11 @@ async fn session_list_discovers_running_local_daemon_without_remote_flag() -> Re
         .run(),
     );
 
-    let pid = wait_for_pid_file_with_rest(&pid_file, Duration::from_secs(5))
+    let pid = wait_for_pid_file_with_rest(&pid_file, DAEMON_READY_TIMEOUT)
         .await
         .context("daemon should advertise REST endpoint")?;
     let rest = pid.rest.clone().context("REST endpoint")?;
-    wait_for_rest_health(&rest, Duration::from_secs(5)).await?;
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
 
     let output = session_list_command(&ah_home, &pid_file)
         .output()
@@ -581,7 +653,7 @@ async fn agent_record_autostarts_daemon_rest_for_session_discovery() -> Result<(
         );
     }
 
-    let pid = wait_for_pid_file_with_rest(&pid_file, Duration::from_secs(5))
+    let pid = wait_for_pid_file_with_rest(&pid_file, DAEMON_READY_TIMEOUT)
         .await
         .context("recording should auto-start daemon with REST endpoint")?;
     let rest = pid.rest.clone().context("REST endpoint")?;
@@ -589,7 +661,7 @@ async fn agent_record_autostarts_daemon_rest_for_session_discovery() -> Result<(
         rest.port > 0,
         "daemon should advertise a concrete REST port"
     );
-    wait_for_rest_health(&rest, Duration::from_secs(5)).await?;
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
 
     let output = session_list_command(&ah_home, &pid_file)
         .output()
@@ -662,11 +734,11 @@ async fn session_list_reconciles_disconnected_recorder_status() -> Result<()> {
     args.recordings_dir = Some(recordings_dir.clone());
 
     let handle = tokio::spawn(args.run());
-    let pid = wait_for_pid_file_with_rest(&pid_file, Duration::from_secs(5))
+    let pid = wait_for_pid_file_with_rest(&pid_file, DAEMON_READY_TIMEOUT)
         .await
         .context("daemon should advertise REST endpoint")?;
     let rest = pid.rest.clone().context("REST endpoint")?;
-    wait_for_rest_health(&rest, Duration::from_secs(5)).await?;
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
 
     let advertised_tm_sock = pid
         .task_manager_sock
@@ -781,11 +853,11 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
     args.recordings_dir = Some(recordings_dir.clone());
 
     let handle = tokio::spawn(args.run());
-    let pid = wait_for_pid_file_with_rest(&pid_file, Duration::from_secs(5))
+    let pid = wait_for_pid_file_with_rest(&pid_file, DAEMON_READY_TIMEOUT)
         .await
         .context("daemon should advertise REST endpoint")?;
     let rest = pid.rest.clone().context("REST endpoint")?;
-    wait_for_rest_health(&rest, Duration::from_secs(5)).await?;
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
 
     let advertised_tm_sock = pid
         .task_manager_sock
@@ -835,11 +907,11 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
     restarted_args.recordings_dir = Some(recordings_dir.clone());
 
     let restarted = tokio::spawn(restarted_args.run());
-    let restarted_pid = wait_for_pid_file_with_rest(&pid_file, Duration::from_secs(5))
+    let restarted_pid = wait_for_pid_file_with_rest(&pid_file, DAEMON_READY_TIMEOUT)
         .await
         .context("restarted daemon should advertise REST endpoint")?;
     let restarted_rest = restarted_pid.rest.clone().context("restarted REST endpoint")?;
-    wait_for_rest_health(&restarted_rest, Duration::from_secs(5)).await?;
+    wait_for_rest_health(&restarted_rest, DAEMON_READY_TIMEOUT).await?;
 
     wait_for_session_status(
         &ah_home,

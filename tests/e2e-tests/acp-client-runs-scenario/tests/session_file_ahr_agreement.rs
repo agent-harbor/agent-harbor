@@ -2759,6 +2759,10 @@ async fn session_file_agreement_codex() -> Result<()> {
 /// and AHR events, and verifies structural agreement between them.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_file_agreement_opencode() -> Result<()> {
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
     assert!(
         which::which("opencode").is_ok(),
         "opencode required; install via nix develop or comparable"

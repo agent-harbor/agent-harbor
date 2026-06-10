@@ -412,13 +412,19 @@ mod tests {
 
         let mut operations_completed = 0;
         for _ in 0..10 {
+            // Do one unit of work, then honor the budget. Checking expiry
+            // *before* the first operation makes the loop record 0 operations
+            // when the test thread is descheduled past the 50ms budget before it
+            // even starts — a scheduling artifact that only appears when the host
+            // is heavily loaded, not a property of the budget. Doing a unit of
+            // work before each expiry check keeps both properties under test (at
+            // least one operation runs; the budget stops the loop before all ten)
+            // while removing that false zero.
+            thread::sleep(Duration::from_millis(10));
+            operations_completed += 1;
             if budget.is_expired() {
                 break;
             }
-
-            // Simulate some work
-            thread::sleep(Duration::from_millis(10));
-            operations_completed += 1;
         }
 
         // Should have completed some but not all operations

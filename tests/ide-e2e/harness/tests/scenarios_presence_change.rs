@@ -61,23 +61,20 @@ async fn scenario_all_editors_presence_change() -> Result<()> {
 
     let editor_states = ["emacs", "neovim"];
     for editor in editor_states {
-        let raw = match editor {
-            "emacs" => run_emacs_task_state(&harness, &posted.task_id, EXPECTED_FILE).await?,
-            "neovim" => {
-                run_neovim_task_state_for_harness(
-                    &harness,
-                    &posted.task_id,
-                    EXPECTED_FILE,
-                    &["Supervisor observed Telegram"],
-                )
-                .await?
-            }
-            _ => unreachable!("presence-change editor list is exhaustive"),
-        };
-        let panel =
-            SidePanel::from_value(raw).with_context(|| format!("parsing {editor} state"))?;
-        let history =
-            history_matching_panel_snapshot(&harness, &posted.task_id, editor, &panel).await?;
+        // Each editor drives its own page-object harness, converges on the
+        // presence-route timeline, and runs an internal post-convergence
+        // stabilisation loop before emitting its snapshot. Under full-workspace
+        // load, however, the daemon's parent-session count can still be draining
+        // sub-agent fan-out when that internal window ends, leaving the panel a
+        // few events behind the settled daemon history — which
+        // `history_matching_panel_snapshot` (correctly) refuses to accept as a
+        // match. Re-capture the editor state until the panel's selected-session
+        // count converges with the settled daemon history, bounded by a generous
+        // deadline that fits under the nextest `ide-editor-e2e` slow-timeout.
+        // A fresh capture always re-runs the editor's own convergence +
+        // stabilisation loop, so each retry lets the panel catch up to whatever
+        // the daemon has settled on.
+        let (panel, history) = converge_editor_panel(&harness, &posted.task_id, editor).await?;
         assert_presence_panel(editor, &posted.task_id, &panel, &history, &daemon_sessions)?;
     }
 
@@ -103,16 +100,78 @@ async fn scenario_all_editors_presence_change() -> Result<()> {
     Ok(())
 }
 
-async fn history_matching_panel_snapshot(
+/// Capture EDITOR's panel snapshot and the matching settled daemon history,
+/// re-running the editor harness until the two converge.
+///
+/// A single editor capture can finish its internal stabilisation window while
+/// the daemon's parent session is still absorbing the last sub-agent fan-out
+/// burst, leaving `panel_count < daemon_count`. That is unrecoverable for the
+/// *already-captured* panel snapshot (`history_matching_panel_snapshot` rightly
+/// bails on `daemon_count > panel_count`), so we discard that capture and run a
+/// fresh one — each fresh run re-converges and re-stabilises against the latest
+/// daemon state, so once the daemon itself has quiesced the panel matches on the
+/// next capture. The deadline is generous so a loaded host still converges while
+/// staying inside the nextest `ide-editor-e2e` slow-timeout for this suite
+/// (two editors plus the vscode-contract path are exercised serially, so the
+/// per-editor budget must leave the others room under the group ceiling).
+async fn converge_editor_panel(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    editor: &str,
+) -> Result<(SidePanel, TaskHistoryBySession)> {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut last_error: Option<anyhow::Error>;
+    loop {
+        let raw = match editor {
+            "emacs" => run_emacs_task_state(harness, task_id, EXPECTED_FILE).await?,
+            "neovim" => {
+                run_neovim_task_state_for_harness(
+                    harness,
+                    task_id,
+                    EXPECTED_FILE,
+                    &["Supervisor observed Telegram"],
+                )
+                .await?
+            }
+            _ => unreachable!("presence-change editor list is exhaustive"),
+        };
+        let panel =
+            SidePanel::from_value(raw).with_context(|| format!("parsing {editor} state"))?;
+        match try_history_matching_panel_snapshot(harness, task_id, editor, &panel).await? {
+            Ok(history) => return Ok((panel, history)),
+            Err(err) => {
+                // Panel fell behind the settled daemon history; re-capture so the
+                // editor re-converges against the latest daemon state.
+                last_error = Some(err);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(last_error.unwrap_or_else(|| {
+                anyhow::anyhow!("{editor} panel never converged with daemon history")
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Wait (briefly) for the settled daemon history whose selected-session count
+/// equals PANEL's rendered timeline count. Returns `Ok(Err(..))` when the panel
+/// is irrecoverably behind the daemon (so the caller can re-capture), and
+/// `Err(..)` only for hard REST failures.
+async fn try_history_matching_panel_snapshot(
     harness: &ScenarioHarness,
     task_id: &str,
     editor: &str,
     panel: &SidePanel,
-) -> Result<TaskHistoryBySession> {
-    let selected_session = panel
-        .selected_session_id
-        .as_deref()
-        .with_context(|| format!("{editor} panel did not expose a selected session"))?;
+) -> Result<std::result::Result<TaskHistoryBySession, anyhow::Error>> {
+    let selected_session = match panel.selected_session_id.as_deref() {
+        Some(session) => session,
+        None => {
+            return Ok(Err(anyhow::anyhow!(
+                "{editor} panel did not expose a selected session"
+            )));
+        }
+    };
     // Under full-workspace `just test-rust` load this loop has been observed
     // to need ~20s for the panel snapshot to catch up to the daemon history;
     // the 10s window calibrated for isolated runs flakes there. Extending the
@@ -127,16 +186,16 @@ async fn history_matching_panel_snapshot(
             .copied()
             .unwrap_or_default();
         if daemon_count == panel.activity_timeline.event_count {
-            return Ok(history);
+            return Ok(Ok(history));
         }
         if daemon_count > panel.activity_timeline.event_count || Instant::now() >= deadline {
-            anyhow::bail!(
+            return Ok(Err(anyhow::anyhow!(
                 "{editor} panel snapshot did not match current daemon history for selected session {selected_session}: panel_count={}, daemon_count={}, daemon_counts={:?}, cards={:?}",
                 panel.activity_timeline.event_count,
                 daemon_count,
                 history.event_count_by_session,
                 panel.activity_timeline.cards
-            );
+            )));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

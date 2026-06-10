@@ -17,7 +17,7 @@ use ah_local_db::{Database, PoolConfig};
 use ah_repo::VcsType;
 use proptest::prelude::*;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 use tempfile::NamedTempFile;
 
@@ -88,10 +88,50 @@ fn arb_repository_info() -> impl Strategy<Value = RepositoryInfo> {
 // Helper: create an in-memory registry inside a tokio runtime
 // ---------------------------------------------------------------------------
 
+/// A fully-migrated SQLite database file, built exactly once per test binary.
+///
+/// `Database::open` runs every sqlx migration on each call — dozens of
+/// `ALTER TABLE` statements that cost several seconds. With 32 proptest cases
+/// per test that per-case migration setup dominates wall-clock time and tips
+/// the whole binary over the nextest 120 s timeout under parallel load.
+///
+/// We pay that cost a single time to produce a migrated *template* file, then
+/// each case obtains a fresh, isolated, writable database by copying the
+/// template (a filesystem copy is far cheaper than re-running migrations).
+/// Opening a copy still calls the migrator, but it sees every migration
+/// already applied in `_sqlx_migrations` and returns immediately.
+///
+/// The template is leaked (kept alive via the `OnceLock`) for the lifetime of
+/// the test binary so its backing path stays valid for every copy.
+fn migrated_template_path() -> &'static std::path::Path {
+    static TEMPLATE: OnceLock<NamedTempFile> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            let db_file = NamedTempFile::new().expect("temp sqlite template db");
+            let db_url = format!("sqlite:{}", db_file.path().display());
+            // Build the runtime here (rather than reusing the per-case one) so
+            // the template is constructed lazily on first use regardless of
+            // which test triggers it. Opening migrates the file; dropping the
+            // returned `Database` (file-based, so its pool is closed and
+            // checkpointed) leaves a complete, self-contained DB on disk.
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let db = rt
+                .block_on(Database::open(&db_url, &PoolConfig::default()))
+                .expect("migrate sqlite template");
+            rt.block_on(db.close());
+            db_file
+        })
+        .path()
+}
+
 fn make_registry(rt: &tokio::runtime::Runtime) -> (Arc<RepositoryRegistry>, NamedTempFile) {
     // Use a unique on-disk sqlite file per proptest case to avoid shared
-    // state bleed between cases under heavy parallel CI load.
+    // state bleed between cases under heavy parallel CI load. Each case starts
+    // from a copy of the pre-migrated template so it never re-runs migrations
+    // from scratch — the migrator opens the copy, sees all migrations already
+    // applied, and returns immediately.
     let db_file = NamedTempFile::new().expect("temp sqlite db");
+    std::fs::copy(migrated_template_path(), db_file.path()).expect("copy migrated template");
     let db_url = format!("sqlite:{}", db_file.path().display());
     let db = rt.block_on(Database::open(&db_url, &PoolConfig::default())).expect("sqlite db");
     (

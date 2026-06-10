@@ -2231,7 +2231,11 @@ async fn test_real_agents_via_rest_api_inner() -> Result<()> {
         return Ok(());
     }
 
-    // Collect available and testable real agents
+    // Collect available and testable real agents. Drop any agent the runner's
+    // pre-flight probe flagged as host-incompatible (e.g. opencode-local SIGILLs
+    // on a CPU without AVX2) so the surviving cells (codex/claude/goose) keep
+    // their full assertions instead of the whole matrix failing on the broken
+    // binary.
     let agents_to_test: Vec<AgentType> = [
         AgentType::OpenCode,
         AgentType::Codex,
@@ -2240,11 +2244,17 @@ async fn test_real_agents_via_rest_api_inner() -> Result<()> {
     ]
     .into_iter()
     .filter(|&agent| caps.is_agent_available(agent))
+    .filter(|&agent| {
+        acp_client_runs_scenario::agent_launcher::host_incompatibility_env_var(agent)
+            .is_none_or(|env_var| std::env::var_os(env_var).is_none_or(|v| v.is_empty()))
+    })
     .collect();
 
     if agents_to_test.is_empty() {
-        info!("SKIP: No real agent binaries available");
-        return Ok(());
+        ci_skip_tracker::skip!(
+            "no host-compatible real agent binaries available for the REST API matrix \
+             (after the runner pre-flight probe filtered host-incompatible agents)"
+        );
     }
 
     info!(

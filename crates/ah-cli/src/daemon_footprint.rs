@@ -30,8 +30,23 @@ const DEFAULT_LOAD_SESSIONS: u32 = 10;
 const CPU_SAMPLE_WINDOW: Duration = Duration::from_secs(2);
 /// Polling interval while waiting for the daemon to come up / drain.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// Bound on every per-phase wait to keep tests tractable.
+/// Default bound on every per-phase wait to keep tests tractable.
 const PHASE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Env override (in seconds) for [`PHASE_TIMEOUT`]. Integration tests set
+/// this so the daemon cold-start readiness wait stays tolerant of full
+/// `just test-rust` parallelism, where sqlx migrations + socket binds can
+/// exceed the 20 s production default. Unset in normal `ah daemon
+/// footprint` use, so production behavior is unchanged.
+const PHASE_TIMEOUT_ENV: &str = "AH_FOOTPRINT_PHASE_TIMEOUT_SECS";
+
+/// Per-phase readiness bound, honoring [`PHASE_TIMEOUT_ENV`] when set.
+fn phase_timeout() -> Duration {
+    std::env::var(PHASE_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(PHASE_TIMEOUT)
+}
 
 /// Arguments for `ah daemon footprint`.
 #[derive(Args, Debug, Clone)]
@@ -254,7 +269,7 @@ impl DaemonRunner {
         let child = cmd.spawn().context("spawning daemon child for footprint")?;
         let pid = child.id();
 
-        wait_for_pid_file_with_tm_sock(&env.pid_file, PHASE_TIMEOUT).await?;
+        wait_for_pid_file_with_tm_sock(&env.pid_file, phase_timeout()).await?;
 
         Ok(DaemonRunner::Subprocess {
             child: tokio::sync::Mutex::new(Some(child)),
@@ -283,7 +298,7 @@ impl DaemonRunner {
         };
         let handle = tokio::spawn(async move { serve_args.run().await });
 
-        wait_for_pid_file_with_tm_sock(&env.pid_file, PHASE_TIMEOUT).await?;
+        wait_for_pid_file_with_tm_sock(&env.pid_file, phase_timeout()).await?;
 
         Ok(DaemonRunner::InProc {
             handle: tokio::sync::Mutex::new(Some(handle)),

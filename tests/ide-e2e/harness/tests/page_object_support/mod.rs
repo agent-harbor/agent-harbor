@@ -110,6 +110,15 @@ impl RealPanelHost {
         Self::new(EditorKind::Neovim, harness, task_id)
     }
 
+    /// Drop the cached side-panel state so the next parse re-queries the live
+    /// editor. `read_state` memoises its result for the lifetime of the host, so
+    /// any convergence loop that re-parses to observe newly-rendered events must
+    /// invalidate the cache between iterations or it will keep seeing the first
+    /// snapshot forever.
+    pub fn invalidate_cache(&mut self) {
+        self.cached_state = None;
+    }
+
     fn new(kind: EditorKind, harness: &ScenarioHarness, task_id: &str) -> Self {
         let mut parser = vt100::Parser::new(12, 80, 0);
         parser.process(b"Agent Harbor page-object host\n");
@@ -206,6 +215,50 @@ pub async fn parse_all_page_objects(host: &mut dyn EditorHost) -> Result<PageObj
         reply_overlay,
         notifications,
     })
+}
+
+/// Re-parse the editor page objects and re-snapshot the daemon history until
+/// the panel's rendered timeline `event_count` matches the daemon's
+/// `total_events`, returning both once they converge.
+///
+/// Sub-agent fan-out (child sessions wrapping their events into the parent
+/// session via `register_parent_session`) is asynchronous, so the parent's
+/// `total_count` keeps growing for a fraction of a second after the terminal
+/// status event lands, and the editor panel needs at least one refresh cycle
+/// to render each new burst. A single parse/snapshot pair therefore races
+/// against both sides and can observe the panel mid-render (e.g. `parsed=55,
+/// daemon=66`). Polling both until they agree pins the comparison to the
+/// converged state without weakening the equality assertion. The deadline is
+/// the same generous budget used for the rest of this pipeline so a loaded CI
+/// host still converges.
+pub async fn parse_until_timeline_matches_daemon(
+    host: &mut RealPanelHost,
+    harness: &ScenarioHarness,
+    task_id: &str,
+) -> Result<(PageObjectParse, TaskHistory)> {
+    let deadline = Instant::now() + Duration::from_millis(PANEL_CONVERGENCE_TIMEOUT_MS);
+    loop {
+        // Snapshot the daemon first, then the panel. The panel reads its
+        // timeline live, so parsing after the daemon snapshot means the panel
+        // can only be at or ahead of `daemon.total_events` — never behind it
+        // for a reason other than not-yet-rendered events.
+        let daemon = all_task_history(harness, task_id).await?;
+        // Force a fresh editor query each iteration; `read_state` memoises.
+        host.invalidate_cache();
+        let parsed = parse_all_page_objects(host).await?;
+        if parsed.activity_timeline.event_count == daemon.total_events {
+            return Ok((parsed, daemon));
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for panel timeline to catch up to daemon history: \
+                 parsed={}, daemon={}",
+                parsed.activity_timeline.event_count,
+                daemon.total_events
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 pub async fn post_single_task(

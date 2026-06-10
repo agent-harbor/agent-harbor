@@ -109,6 +109,86 @@ guaranteed."
       (agent-harbor-sidebar-stop-refresh)
       (agent-harbor-daemon-stop-monitor))))
 
+(defun agent-harbor-e2e-wait-single-stable (task-id expected-file timeout
+                                                     &optional expected-count)
+  "Like `agent-harbor-e2e-wait-single' but wait for the timeline to settle.
+
+`agent-harbor-e2e-wait-single' returns on the first refresh where the
+sidebar reports TASK-ID completed with EXPECTED-FILE present.  Under
+full-workspace load that first terminal frame is captured mid-fan-out:
+the AgentHarbor executor keeps draining sub-agent events (reviewer /
+supervisor child sessions wrapping their events into the parent session)
+into the daemon's history for several hundred milliseconds after the
+manager session flips to \"completed\".  A caller that then compares the
+panel's `timelineEventCount' against a freshly re-queried daemon
+`total_events' (e.g. `scenario_emacs_renders_single_task') races that
+fan-out and observes a transient mismatch.
+
+When EXPECTED-COUNT is non-nil the caller has already settled the daemon
+history and knows the terminal event count; this helper then refreshes
+until the panel's `timelineEventCount' reaches EXPECTED-COUNT (and holds
+there for a couple of ticks), guaranteeing the returned snapshot agrees
+with the daemon count the caller will assert against.  When it is nil the
+helper instead waits until `timelineEventCount' stops *growing* for
+`stable-target' consecutive ticks (~500 ms quiet window).  Either way the
+terminal/file assertions are unchanged — only the return point moves from
+the first terminal frame to the converged one, and a timeout still returns
+the last observed state so convergence failures surface downstream as the
+caller's `selectedTaskId'/`timelineEventCount' assertions."
+  (agent-harbor-e2e--configure)
+  (let ((state nil)
+        (stable-target 5))
+    (unwind-protect
+        (progn
+          (agent-harbor-e2e--open-without-timers)
+          (setq agent-harbor-sidebar--selected-task-id task-id)
+          (let ((deadline (+ (float-time) timeout))
+                (last-count -1)
+                (stable 0))
+            (while (< (float-time) deadline)
+              (accept-process-output nil 0.1)
+              (sleep-for 0.1)
+              ;; Re-pin the focused task before and after each refresh for the
+              ;; same reason as `agent-harbor-e2e-wait-single': a briefly-absent
+              ;; task list otherwise drifts the selection onto `(car tasks)'.
+              (setq agent-harbor-sidebar--selected-task-id task-id)
+              (agent-harbor-sidebar-refresh)
+              (setq agent-harbor-sidebar--selected-task-id task-id)
+              (agent-harbor-sidebar-render)
+              (setq state (agent-harbor-test-side-panel-state))
+              (let ((terminal
+                     (and (equal (alist-get 'selectedTaskId state) task-id)
+                          (equal (alist-get 'focusedStatus state) "completed")
+                          (> (or (alist-get 'timelineEventCount state) 0) 0)
+                          (> (or (alist-get 'sseEventCount state) 0) 0)
+                          (member expected-file
+                                  (append (alist-get 'modifiedFiles state) nil)))))
+                (if (not terminal)
+                    (setq stable 0)
+                  (let ((count (or (alist-get 'timelineEventCount state) 0)))
+                    (cond
+                     (expected-count
+                      ;; Converge to the daemon's settled count: keep refreshing
+                      ;; until the panel catches up to it, then require a short
+                      ;; hold so the snapshot is not captured on the very tick it
+                      ;; first reaches the target.
+                      (if (>= count expected-count)
+                          (setq stable (1+ stable))
+                        (setq stable 0))
+                      (when (>= stable 2)
+                        (setq deadline 0)))
+                     (t
+                      ;; No target supplied: settle on the panel's own plateau.
+                      (if (= count last-count)
+                          (setq stable (1+ stable))
+                        (setq stable 0))
+                      (setq last-count count)
+                      (when (>= stable stable-target)
+                        (setq deadline 0))))))))
+            state))
+      (agent-harbor-sidebar-stop-refresh)
+      (agent-harbor-daemon-stop-monitor))))
+
 (defun agent-harbor-e2e-dropdown-select (first-task-id second-task-id timeout)
   "Exercise collapsed accordion completion from FIRST-TASK-ID to SECOND-TASK-ID."
   (agent-harbor-e2e--configure)
@@ -163,6 +243,41 @@ guaranteed."
       (when (funcall predicate state)
         (setq deadline 0)))
     state))
+
+(defun agent-harbor-e2e--wait-state-stable (timeout predicate count-fn)
+  "Refresh until PREDICATE accepts state and COUNT-FN settles, or TIMEOUT expires.
+
+Like `agent-harbor-e2e--wait-state', but once PREDICATE first accepts a
+state this keeps refreshing until the integer returned by COUNT-FN stops
+changing for five consecutive ticks (~500 ms quiet window).  That bridges
+the asynchronous sub-agent fan-out window during which a card may already
+be present (so PREDICATE accepts) while the surrounding timeline is still
+growing and could reshuffle the card list on the next refresh.  Returns
+the last observed accepting state; if the quiet window is never reached
+before TIMEOUT it still returns the most recent accepting state rather
+than nil, preserving the single-frame contract for callers that only need
+the card to be present."
+  (let ((deadline (+ (float-time) timeout))
+        (last-count -1)
+        (stable 0)
+        accepted
+        state)
+    (while (< (float-time) deadline)
+      (accept-process-output nil 0.1)
+      (sleep-for 0.1)
+      (agent-harbor-sidebar-refresh)
+      (setq state (agent-harbor-test-side-panel-state))
+      (if (not (funcall predicate state))
+          (setq stable 0)
+        (setq accepted state)
+        (let ((count (funcall count-fn state)))
+          (if (= count last-count)
+              (setq stable (1+ stable))
+            (setq stable 0))
+          (setq last-count count)
+          (when (>= stable 5)
+            (setq deadline 0)))))
+    (or accepted state)))
 
 (defun agent-harbor-e2e-create-task-from-entry
     (prompt title workspace branch model acp-binary acp-args llm-base-url timeout)
@@ -241,14 +356,19 @@ guaranteed."
           (agent-harbor-e2e--open-without-timers)
           (setq agent-harbor-sidebar--selected-task-id focused-task-id)
           (let* ((state-before
-                  (agent-harbor-e2e--wait-state
+                  (agent-harbor-e2e--wait-state-stable
                    timeout
                    (lambda (state)
                      (and (equal (alist-get 'selectedTaskId state) focused-task-id)
                           (cl-some
                            (lambda (card)
                              (equal (alist-get 'previewUri card) preview-uri))
-                           (append (alist-get 'timelineCards state) nil))))))
+                           (append (alist-get 'timelineCards state) nil))))
+                   (lambda (state)
+                     ;; Settle on the focused task's full timeline so the
+                     ;; previewUri-bearing card we drive next cannot be
+                     ;; reshuffled by a still-arriving fan-out burst.
+                     (or (alist-get 'timelineEventCount state) 0))))
                  (card (cl-find preview-uri
                                 (append (alist-get 'timelineCards state-before) nil)
                                 :key (lambda (candidate)

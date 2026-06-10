@@ -204,6 +204,33 @@ async fn test_reference_devcontainer_opens() {
     writeln!(log_file, "Container name: {container_name}").ok();
     writeln!(log_file, "Runtime: {bin}").ok();
 
+    // Pre-pull the base image in its own step so the timed `run` below is just a
+    // local container start. On a cold host the reference image
+    // (mcr.microsoft.com/devcontainers/base:ubuntu) is a large pull; folding it
+    // into `docker run` makes the whole test's wall-clock dominated by network
+    // throughput, which under load can blow the nextest slow-timeout. Pulling
+    // first keeps the failure modes distinct (network vs. container start) and
+    // lets a warm image cache make reruns fast. A pull failure is non-fatal
+    // here: `run` will surface a clear error if the image is truly unavailable.
+    writeln!(log_file, "Pre-pulling image: {image}").ok();
+    let pull_output = std::process::Command::new(bin).args(["pull", image]).output();
+    match &pull_output {
+        Ok(o) if o.status.success() => {
+            writeln!(log_file, "Image pull succeeded").ok();
+        }
+        Ok(o) => {
+            writeln!(
+                log_file,
+                "Image pull returned non-zero (continuing, run will retry): {}",
+                String::from_utf8_lossy(&o.stderr)
+            )
+            .ok();
+        }
+        Err(e) => {
+            writeln!(log_file, "Image pull failed to execute (continuing): {e}").ok();
+        }
+    }
+
     let start_output = std::process::Command::new(bin)
         .args([
             "run",

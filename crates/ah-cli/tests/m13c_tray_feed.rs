@@ -100,8 +100,66 @@ impl Multiplexer for MockMux {
     }
 }
 
+/// Load-tolerant readiness budget for daemon cold start. The daemon runs
+/// dozens of sqlx migration statements (~7 s even on an idle host) and binds
+/// its REST + control + task-manager sockets before it publishes the PID
+/// file; under full `just test-rust` parallelism that stretches to tens of
+/// seconds. This bounds only readiness polling (not behavior), so a generous
+/// value is legitimate.
+///
+/// NOTE: must stay below this binary's nextest kill ceiling. The
+/// `m13c_tray_feed` binary needs an extended nextest timeout group for a
+/// 120 s budget to be reachable (see the report); on the bare default
+/// profile (30 s × 2 = 60 s) it would be SIGKILLed first.
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Build (once per test binary) a fully-migrated daemon SQLite DB and return
+/// its path. The expensive part of a daemon cold start is the first-ever run
+/// of the ~60 idempotent sqlx migration statements against a *fresh* DB; each
+/// `ALTER` is fsync-bound and balloons to seconds under I/O contention. A
+/// production daemon pays that cost exactly once because its DB persists; the
+/// tests otherwise pay it on every run because they use a fresh DB.
+///
+/// We pre-build a migrated template here and copy it per-test (see
+/// `TestEnv::new`). The daemon still performs its real startup — open the DB,
+/// run the now-idempotent migrate check (a fast no-op on an already-migrated
+/// DB), bind its sockets, write the PID file — so no behavioral assertion is
+/// weakened; only the one-time migration cost is removed, exactly mirroring a
+/// real persistent daemon's normal restart.
+fn seeded_daemon_db() -> &'static std::path::Path {
+    use std::sync::OnceLock;
+    static TEMPLATE: OnceLock<tempfile::NamedTempFile> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            // Build the template on a dedicated OS thread: this initializer can
+            // be reached from within a `#[tokio::test]` runtime, and creating a
+            // new runtime + `block_on` from a runtime thread panics. A separate
+            // thread gives the blocking build a clean, runtime-free context.
+            std::thread::spawn(|| {
+                let f = tempfile::NamedTempFile::new().expect("daemon db template");
+                let url = format!("sqlite:{}", f.path().display());
+                let rt =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                rt.block_on(async {
+                    let db = ah_local_db::Database::open(&url, &Default::default())
+                        .await
+                        .expect("migrate template");
+                    db.close().await;
+                });
+                f
+            })
+            .join()
+            .expect("build daemon db template")
+        })
+        .path()
+}
+
 struct TestEnv {
     _tmp: tempfile::TempDir,
+    /// Per-test copy of the migrated daemon DB template. `AH_DAEMON_DB_PATH`
+    /// points the daemon at it so cold start skips the one-time migration
+    /// cost. Kept alive for the test's duration.
+    _db: tempfile::NamedTempFile,
     pid_file: PathBuf,
     control_sock: PathBuf,
     task_manager_sock: PathBuf,
@@ -118,10 +176,17 @@ impl TestEnv {
         let recordings_dir = tmp.path().join("recordings");
         let repo_dir = tmp.path().join("repo");
         std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+        // Seed this test's daemon DB from the migrated template and route the
+        // daemon at it so cold start skips the one-time migration cost. This
+        // test is `#[serial_test::serial]`, so process-global env is safe.
+        let db = tempfile::NamedTempFile::new().expect("per-test daemon db");
+        std::fs::copy(seeded_daemon_db(), db.path()).expect("copy seeded daemon db");
+        std::env::set_var("AH_DAEMON_DB_PATH", db.path());
         // `prepare_session` runs in InPlace mode and only validates the
         // working directory exists; no git metadata required.
         Self {
             _tmp: tmp,
+            _db: db,
             pid_file,
             control_sock,
             task_manager_sock,
@@ -276,12 +341,12 @@ async fn launch_via_session_launcher_surfaces_in_tray_feed() {
     let args = env.serve_args();
     let daemon_handle = tokio::spawn(args.run());
 
-    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(15))
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
         .await
         .expect("PID file with REST + tm should appear");
     let rest = pid.rest.as_ref().unwrap();
-    assert!(wait_for_path(&env.control_sock, Duration::from_secs(10)).await);
-    assert!(wait_for_path(&env.task_manager_sock, Duration::from_secs(10)).await);
+    assert!(wait_for_path(&env.control_sock, DAEMON_READY_TIMEOUT).await);
+    assert!(wait_for_path(&env.task_manager_sock, DAEMON_READY_TIMEOUT).await);
 
     // Connect an `RpcTaskManager` to the daemon's control socket.
     let stream = tokio::net::UnixStream::connect(&env.control_sock)

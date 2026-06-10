@@ -79,15 +79,42 @@ impl ZfsProvider {
 
         if mount_output.status.success() {
             let mount_stdout = String::from_utf8_lossy(&mount_output.stdout);
-            // Check if the path is on a ZFS mount
+            // Find the *most specific* (longest) mount point that contains our
+            // path, and report ZFS only if that winning mount is a ZFS mount.
+            // A naive "first zfs line whose mountpoint is a prefix" check is
+            // wrong on ZFS-root systems: the root dataset is mounted at "/",
+            // which is an ancestor of every path (including /proc), so it would
+            // misclassify non-ZFS pseudo-filesystems as ZFS. The kernel resolves
+            // a path to the deepest matching mount, so we must do the same.
+            let mut best_len: Option<usize> = None;
+            let mut best_is_zfs = false;
             for line in mount_stdout.lines() {
-                if line.contains("zfs") {
-                    // Extract the mount point and check if our path is under it
-                    if let Some(mount_point) = line.split_whitespace().nth(2) {
-                        if path.starts_with(mount_point) {
-                            return Ok("zfs".to_string());
-                        }
+                // Linux `mount` format: "<dev> on <mountpoint> type <fstype> (...)"
+                let mut parts = line.split_whitespace();
+                let _dev = parts.next();
+                if parts.next() != Some("on") {
+                    continue;
+                }
+                let Some(mount_point) = parts.next() else {
+                    continue;
+                };
+                let is_zfs = parts.next() == Some("type") && parts.next() == Some("zfs");
+                if Path::new(path).starts_with(mount_point) {
+                    let len = mount_point.len();
+                    if best_len.map(|b| len > b).unwrap_or(true) {
+                        best_len = Some(len);
+                        best_is_zfs = is_zfs;
                     }
+                }
+            }
+            if best_is_zfs {
+                return Ok("zfs".to_string());
+            }
+            // If the deepest matching mount is explicitly non-ZFS, trust that and
+            // don't fall through to the dataset-list probe below.
+            if best_len.is_some() {
+                if let Some(name) = stat_fs_name {
+                    return Ok(name);
                 }
             }
         }

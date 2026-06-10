@@ -184,9 +184,12 @@ impl DendriteFixture {
         };
 
         // 4. Poll `/_matrix/client/versions` until it responds 200.
-        //    dendrite's initial DB migration takes a few seconds — cap
-        //    at 20 s for cold starts on slow CI runners.
-        let deadline = Instant::now() + Duration::from_secs(20);
+        //    dendrite's initial DB migration takes a few seconds, but on a
+        //    heavily-loaded host the subprocess + migration is CPU-starved and
+        //    can take much longer; 60 s keeps this readiness wait robust under
+        //    full-workspace contention while still failing loudly if dendrite
+        //    never comes up.
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if Instant::now() > deadline {
                 panic!(

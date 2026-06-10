@@ -160,6 +160,29 @@ impl Follower {
 }
 
 fn assert_helper_bin(name: &str) -> PathBuf {
+    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut bin = manifest_dir.join("..").join("..").join("target").join(&profile).join(name);
+    #[cfg(windows)]
+    {
+        bin.set_extension("exe");
+    }
+
+    // Fast path: the test runner pre-builds every workspace binary
+    // (`just build-rust-test-binaries` -> `cargo build`), so this helper is
+    // already on disk before the test starts. Returning it directly avoids a
+    // nested `cargo build` that would contend on the global Cargo
+    // package-cache lock under full-workspace parallel load — that contention
+    // previously serialized these tests until they hit the nextest timeout
+    // (observed as repeated "Blocking waiting for file lock on package cache").
+    if bin.exists() {
+        return bin;
+    }
+
+    // Fallback for focused/dev runs where the binary was not pre-built: build
+    // it once. This still takes the Cargo lock, but only when genuinely needed
+    // and never during the full suite (where the fast path above always hits).
     static BUILD_ONCE: Once = Once::new();
     BUILD_ONCE.call_once(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -171,15 +194,6 @@ fn assert_helper_bin(name: &str) -> PathBuf {
             panic!("failed to build helper binary {name}");
         }
     });
-
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut bin = manifest_dir.join("..").join("..").join("target").join(&profile).join(name);
-    #[cfg(windows)]
-    {
-        bin.set_extension("exe");
-    }
     if !bin.exists() {
         panic!("helper binary {name} not built at {:?}", bin);
     }

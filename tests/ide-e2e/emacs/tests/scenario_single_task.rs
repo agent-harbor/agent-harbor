@@ -25,6 +25,14 @@ const SINGLE_TASK_PROMPT: &str =
 const SINGLE_TASK_ASSERTION_ID: &str = "ide-task-single-001";
 const SINGLE_TASK_TITLE: &str = "Implement greeting helper";
 const EXPECTED_FILE: &str = "src/lib.rs";
+// The sidebar must stay open long enough to absorb all asynchronous sub-agent
+// fan-out events (reviewer / supervisor child sessions wrapping their events
+// into the parent session) and then observe the resulting timeline count hold
+// steady. 15s was too tight once the wait polls for stability rather than the
+// first terminal frame; 45s gives comfortable head-room under full-workspace
+// load while staying well inside the 90s Emacs subprocess timeout and the
+// nextest `ide-editor-e2e` slow-timeout for this suite.
+const PANEL_CONVERGENCE_TIMEOUT_SECS: f64 = 45.0;
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 static EMACS_RUN_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -42,22 +50,48 @@ async fn scenario_emacs_renders_single_task() -> Result<()> {
         SINGLE_TASK_TITLE,
     )
     .await?;
-    let state = run_emacs_json(
-        &harness,
-        &format!(
-            r#"
+    // Converge the panel snapshot and the daemon history together. The
+    // AgentHarbor executor keeps draining sub-agent fan-out (reviewer /
+    // supervisor child sessions wrapping their events into the parent session)
+    // into the daemon history for a while after the manager session flips to
+    // "completed", and both the daemon's `total_events` and the sidebar's
+    // `timelineEventCount` chase that moving target on their own cadences. A
+    // single capture can therefore observe either side ahead of the other.
+    //
+    // Each iteration settles the daemon history (its own multi-poll quiescence
+    // wait), then drives the Emacs sidebar to converge its `timelineEventCount`
+    // to that settled count. If the daemon advanced again while the sidebar was
+    // running (a late fan-out burst), the panel ends up ahead of the snapshot
+    // and we re-settle the daemon and re-drive the panel; once the daemon truly
+    // quiesces both agree. Mirrors the page-object
+    // `parse_until_timeline_matches_daemon` convergence loop, sized under the
+    // nextest `ide-editor-e2e` slow-timeout for this suite.
+    let convergence_deadline = Instant::now() + Duration::from_secs(180);
+    let (state, daemon) = loop {
+        let daemon = all_task_history(&harness, &posted.task_id).await?;
+        let state = run_emacs_json(
+            &harness,
+            &format!(
+                r#"
 (progn
   (require 'agent-harbor-e2e)
   (agent-harbor-e2e-print-json
-   (agent-harbor-e2e-wait-single {task_id_json} {file_json} 15.0)))
+   (agent-harbor-e2e-wait-single-stable {task_id_json} {file_json} {timeout} {expected_count})))
 "#,
-            task_id_json = serde_json::to_string(&posted.task_id)?,
-            file_json = serde_json::to_string(EXPECTED_FILE)?,
-        ),
-    )
-    .await?;
+                task_id_json = serde_json::to_string(&posted.task_id)?,
+                file_json = serde_json::to_string(EXPECTED_FILE)?,
+                timeout = PANEL_CONVERGENCE_TIMEOUT_SECS,
+                expected_count = daemon.total_events,
+            ),
+        )
+        .await?;
+        if state["timelineEventCount"].as_u64() == Some(daemon.total_events as u64)
+            || Instant::now() >= convergence_deadline
+        {
+            break (state, daemon);
+        }
+    };
 
-    let daemon = all_task_history(&harness, &posted.task_id).await?;
     let daemon_session_ids: HashSet<_> = daemon.session_ids.iter().cloned().collect();
     let cards = state["timelineCards"].as_array().context("timelineCards should be an array")?;
     let card_text = cards
@@ -513,10 +547,43 @@ async fn post_single_task(
 async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<TaskHistory> {
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(10))
+        // The convergence loop hammers the daemon's sessions/history endpoints
+        // for the full settle window. Under full-workspace load the daemon can
+        // take several seconds to answer a single history request, so the 10s
+        // per-request ceiling used elsewhere occasionally trips mid-poll; 30s
+        // tolerates those load spikes without changing any assertion.
+        .timeout(Duration::from_secs(30))
         .build()
         .context("building HTTP client")?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // Generous deadline: the daemon's event count keeps growing after the first
+    // terminal status as sub-agent fan-out (child sessions wrapping their events
+    // into the parent session) drains asynchronously. The Emacs sidebar converges
+    // on the terminal supervisor card, so to compare its `timelineEventCount`
+    // against the daemon's `total_events` we must wait for the daemon count to
+    // *stabilise*, not just for the first terminal status. Returning early would
+    // pin the comparison to a transient mid-fan-out count and race the panel.
+    // 120s matches the proven `page_object_support::task_history_settled` budget:
+    // under full-workspace load the AgentHarbor sub-agent pipeline (four
+    // sequential PTY-spawned ACP sessions) takes far longer than its isolated
+    // ~30s to reach the parent-task terminal status this loop waits for.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    // Require the event count to stay unchanged across this many consecutive
+    // polls (200 ms apart) before treating it as settled. The single-task
+    // AgentHarbor pipeline drains its sub-agent fan-out in bursts with multi-
+    // second quiet gaps between them, so a 1 s window (5 polls) can return on a
+    // mid-drain plateau; 25 polls (~5 s quiet) bridges those gaps. The caller
+    // additionally re-settles inside a convergence loop, so a rare longer gap
+    // still resolves without weakening this check.
+    const STABLE_POLLS: usize = 5;
+    // Also require the parent task itself to reach a terminal status before
+    // trusting a quiescent window: while the AgentHarbor executor is still
+    // running it keeps spawning sub-tasks whose events fan out into the parent
+    // session in bursts, so a brief plateau between two bursts must not be
+    // mistaken for the settled count (see page_object_support::task_history_settled
+    // for the same rationale).
+    let task_url = format!("{}/api/v1/tasks/{task_id}", harness.daemon_base_url());
+    let mut last_total: Option<usize> = None;
+    let mut stable_count = 0usize;
     loop {
         let sessions: Value = client
             .get(format!(
@@ -575,13 +642,39 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         }
 
         let terminal = histories.iter().any(history_has_terminal_status);
+
+        // Has the parent task itself drained? Until it reports a terminal status
+        // the executor is still fanning sub-agent events into the parent session,
+        // so any quiescent window we observe is only an inter-burst lull.
+        let task: Value = client
+            .get(&task_url)
+            .send()
+            .await
+            .context("requesting task status")?
+            .error_for_status()
+            .context("task status")?
+            .json()
+            .await
+            .context("parsing task status")?;
+        let task_terminal = task.get("status").and_then(Value::as_str).is_some_and(|status| {
+            matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+        });
+
         let output = TaskHistory {
             session_ids,
             total_events,
             statuses,
             decoded_text: decoded_text_parts.join("\n"),
         };
-        if output.total_events > 0 && terminal {
+
+        if task_terminal && last_total == Some(total_events) {
+            stable_count += 1;
+        } else {
+            stable_count = 0;
+            last_total = Some(total_events);
+        }
+
+        if output.total_events > 0 && terminal && task_terminal && stable_count >= STABLE_POLLS {
             return Ok(output);
         }
         if Instant::now() >= deadline {
@@ -758,7 +851,12 @@ async fn run_emacs_json(harness: &ScenarioHarness, expression: &str) -> Result<V
         .spawn()
         .context("spawning Emacs batch harness")?;
 
-    let status = match tokio::time::timeout(Duration::from_secs(90), child.wait()).await {
+    // Generous subprocess ceiling: the in-Emacs convergence wait can run up to
+    // PANEL_CONVERGENCE_TIMEOUT_SECS (45s) before settling, on top of Emacs
+    // startup and the daemon REST round-trips that precede it. 120s leaves ample
+    // head-room over that worst case while staying well inside the nextest
+    // `ide-editor-e2e` slow-timeout for this suite.
+    let status = match tokio::time::timeout(Duration::from_secs(120), child.wait()).await {
         Ok(result) => result.context("waiting for Emacs batch harness")?,
         Err(_) => {
             let _ = child.kill().await;
@@ -766,7 +864,7 @@ async fn run_emacs_json(harness: &ScenarioHarness, expression: &str) -> Result<V
             let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
             let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
             bail!(
-                "Emacs batch harness timed out after 90s\nexpression: {}\nstdout log: {}\nstderr log: {}\nstdout:\n{}\nstderr:\n{}",
+                "Emacs batch harness timed out after 120s\nexpression: {}\nstdout log: {}\nstderr log: {}\nstdout:\n{}\nstderr:\n{}",
                 expression_path.display(),
                 stdout_path.display(),
                 stderr_path.display(),

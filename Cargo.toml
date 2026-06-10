@@ -561,6 +561,25 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 agent-client-protocol-schema = { path = "./vendor/agent-client-protocol-schema" }
 detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev = "d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014" }
 
+# Optimize cryptographic dependencies even in dev/test builds. Argon2id is a
+# deliberately memory-hard, CPU-heavy KDF; compiled unoptimized it runs ~10-50x
+# slower (≈11s per 64 MiB derivation on an older core), so credential tests that
+# perform a few derivations blow past nextest's slow-timeout under full-workspace
+# parallel load. Building just these crates with opt-level 3 keeps the debug
+# experience for our own code while letting the KDF run at native speed. This is
+# purely a build-speed knob — it changes no security parameter and no assertion.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in
 # cdylib shim crates that use stackable-hooks. These crates define multiple

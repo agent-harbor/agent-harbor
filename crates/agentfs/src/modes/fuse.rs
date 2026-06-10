@@ -1181,6 +1181,15 @@ mod tests {
                     "FUSE device not accessible (check /dev/fuse permissions or fuse group membership)".into(),
                 );
             }
+            // AgentFS mounts with `allow_other`, which on Linux requires root or
+            // `user_allow_other` in /etc/fuse.conf. The shared preflight probe
+            // (also used by `ah health` and the test runner) is the single
+            // source of truth here, and additionally honors the runner-set
+            // `AH_TEST_FUSE_UNAVAILABLE` env var so the skip stays tracked and
+            // consistent across the suite.
+            if let Some(reason) = agentfs_proto::fuse_preflight::unavailable_reason() {
+                return Some(reason);
+            }
             None
         }
 

@@ -108,6 +108,15 @@ async fn e2e_translation_openai_to_anthropic_simple() -> Result<()> {
     init_logging();
     info!("Test: e2e_translation_openai_to_anthropic_simple");
 
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
+    ci_skip_tracker::skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
+
     const MAX_ATTEMPTS: usize = 2;
     let mut last_error: Option<anyhow::Error> = None;
 
@@ -993,6 +1002,15 @@ async fn e2e_translation_thinking_cross_style() -> Result<()> {
 async fn e2e_translation_streaming_fidelity() -> Result<()> {
     init_logging();
     info!("Test: e2e_translation_streaming_fidelity");
+
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
+    ci_skip_tracker::skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode E2E tests require opencode-local"
+    );
 
     const MAX_ATTEMPTS: usize = 2;
     let mut last_error: Option<anyhow::Error> = None;

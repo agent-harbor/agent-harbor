@@ -28,7 +28,13 @@ const PREVIEW_PATH: &str = "config.txt";
 const PREVIEW_CONTENT: &str = "preview-only config=42\n";
 const FOCUSED_CONTENT: &str = "focused workspace config=wrong\n";
 const EXPECTED_SHA256: &str = "628fb0dd740172d96b05aba3badfdf3eed5f15234a89d0f644856263e5addd75";
-const PANEL_TIMEOUT_MS: u64 = 25_000;
+// The panel must stay open long enough to absorb the asynchronous sub-agent
+// fan-out that promotes the cross-task preview card into the focused task's
+// timeline, then observe that card hold steady before we drive the preview.
+// 25s was too tight once the wait polls for a *stable* card rather than the
+// first appearance; 45s gives comfortable head-room under full-workspace load
+// while staying well inside the nextest `ide-editor-e2e` slow-timeout.
+const PANEL_TIMEOUT_MS: u64 = 45_000;
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]
@@ -109,6 +115,17 @@ require("agent-harbor.daemon").stop_monitor()
 local state = nil
 local card = nil
 local next_refresh_ms = 0
+-- Wait not just for the first frame where the cross-task preview card appears,
+-- but until the focused task's timeline has *settled*: the preview card is
+-- promoted into the focused task's history by asynchronous sub-agent fan-out,
+-- and under full-workspace load the timeline keeps gaining cards for several
+-- hundred milliseconds after the preview card first lands. Breaking on the
+-- first appearance captures a still-growing timeline whose card list (and the
+-- previewUri-bearing card we drive next) can be reshuffled by the next refresh.
+-- Require the timeline event count to hold steady with the card present across
+-- several consecutive polls before driving the preview.
+local last_count = -1
+local stable = 0
 local reached = vim.wait({timeout_ms}, function()
   local now = vim.uv.now()
   if now >= next_refresh_ms then
@@ -123,9 +140,21 @@ local reached = vim.wait({timeout_ms}, function()
       break
     end
   end
-  return state.daemon.state == "connected"
+  local ready = state.daemon.state == "connected"
     and state.selectedTaskId == focused_task
     and card ~= nil
+  if not ready then
+    stable = 0
+    return false
+  end
+  local count = state.timelineEventCount or 0
+  if count == last_count then
+    stable = stable + 1
+  else
+    stable = 0
+  end
+  last_count = count
+  return stable >= 5
 end, 100)
 if not reached then
   error("timed out waiting for cross-task preview card: " .. vim.json.encode(state or {{}}))

@@ -268,6 +268,10 @@ fn quote_shell_arg(value: &str) -> String {
 /// crate-level `#![cfg(unix)]` above.
 #[tokio::test]
 async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
     which::which("opencode-local").expect(
         "opencode-local must be on PATH; the workspace Nix dev-shell provides it. \
          Use a `just test-rust*` target so the test runs in that environment.",

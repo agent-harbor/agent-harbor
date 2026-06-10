@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
+use acp_client_runs_scenario::agent_launcher::host_incompatibility_env_var;
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::test_template::{
     AfterTurnContext, AgentScenarioTestOptions, run_agent_scenario_test,
@@ -72,6 +73,12 @@ async fn e2e_linux_local_installed_version_real_acp_adapters_survive_activation(
     init_tracing();
 
     let adapters = required_real_adapters()?;
+    if adapters.is_empty() {
+        ci_skip_tracker::skip!(
+            "no host-compatible real ACP adapters remain after the runner pre-flight probe \
+             (e.g. AH_TEST_OPENCODE_INCOMPATIBLE filtered out OpenCode)"
+        );
+    }
     let temp = TempDir::new().context("create test tempdir")?;
     let activation_store = temp.path().join("activation-store");
     let stable_bin = temp.path().join("stable-bin");
@@ -216,6 +223,14 @@ fn required_real_adapters() -> Result<Vec<AdapterUnderTest>> {
 
     configs
         .into_iter()
+        // Drop any agent the runner's pre-flight probe flagged as
+        // host-incompatible (e.g. opencode-local SIGILLs on a CPU without
+        // AVX2). The remaining adapters keep their full coverage; the caller
+        // records a tracked skip only when nothing is left to exercise.
+        .filter(|(agent_type, ..)| {
+            host_incompatibility_env_var(*agent_type)
+                .is_none_or(|env_var| std::env::var_os(env_var).is_none_or(|v| v.is_empty()))
+        })
         .map(|(agent_type, label, aliases, launch_aliases)| {
             let real_binary =
                 aliases.iter().find_map(|alias| which::which(alias).ok()).with_context(|| {

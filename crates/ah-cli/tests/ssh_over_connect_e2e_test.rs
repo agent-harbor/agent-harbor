@@ -124,6 +124,21 @@ impl TestExecutorRegistry {
         let executors = self.executors.read().await;
         executors.len()
     }
+
+    /// Poll until at least `expected` executors are enrolled, or the deadline
+    /// elapses. Enrollment happens asynchronously across spawned tasks, so on a
+    /// loaded machine it can take well beyond a fixed sleep. Returns the final
+    /// observed count so callers can assert against it.
+    async fn wait_for_enrollment(&self, expected: usize, deadline: Duration) -> usize {
+        let start = std::time::Instant::now();
+        loop {
+            let count = self.count().await;
+            if count >= expected || start.elapsed() >= deadline {
+                return count;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
 
 // =============================================================================
@@ -1113,15 +1128,11 @@ async fn test_followers_run_dispatch_and_aggregate() {
         executor_handles.push(handle);
     }
 
-    // Wait for all executors to enroll
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Wait for all executors to enroll (load-tolerant poll, not a fixed sleep).
+    let enrolled = registry.wait_for_enrollment(3, TEST_TIMEOUT).await;
 
     // Verify all executors are enrolled
-    assert_eq!(
-        registry.count().await,
-        3,
-        "all executors should be enrolled"
-    );
+    assert_eq!(enrolled, 3, "all executors should be enrolled");
 
     // Dispatch command to all executors
     let command = "echo hello world";
@@ -1251,15 +1262,11 @@ async fn test_partial_failure_aggregate_nonzero() {
     });
     executor_handles.push(failing_handle);
 
-    // Wait for all executors to enroll
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Wait for all executors to enroll (load-tolerant poll, not a fixed sleep).
+    let enrolled = registry.wait_for_enrollment(3, TEST_TIMEOUT).await;
 
     // Verify all executors are enrolled
-    assert_eq!(
-        registry.count().await,
-        3,
-        "all executors should be enrolled"
-    );
+    assert_eq!(enrolled, 3, "all executors should be enrolled");
 
     // Dispatch command to all executors
     let command = "run-tests";
@@ -1419,8 +1426,9 @@ async fn test_concurrent_dispatch_no_race_conditions() {
         executor_handles.push(handle);
     }
 
-    // Wait for enrollment
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Wait for enrollment (load-tolerant poll, not a fixed sleep).
+    let enrolled = registry.wait_for_enrollment(2, TEST_TIMEOUT).await;
+    assert_eq!(enrolled, 2, "all executors should be enrolled");
 
     // Dispatch multiple commands concurrently
     let commands = vec!["cmd-1", "cmd-2", "cmd-3"];

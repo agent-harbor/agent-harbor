@@ -1170,6 +1170,14 @@ async fn test_sse_log_event_field_validation() {
 #[tokio::test]
 #[serial(sse_filtering)]
 async fn test_sse_event_timestamp_validation() {
+    // Captured before any work so it is a true lower bound for every event's
+    // timestamp (including the status event the session store auto-creates at
+    // session creation). The per-event lower-bound check below uses this rather
+    // than a fixed `base_ts - 1000` fudge: under load the SSE connection
+    // handshake can take a couple of seconds, pushing `base_ts` (captured just
+    // before event injection) well past the auto-created event's timestamp and
+    // spuriously tripping the old `>= base_ts - 1000` bound.
+    let test_start_ts = chrono::Utc::now().timestamp_millis() as u64;
     let (base_url, session_store, handle) = spawn_test_server().await;
 
     // Create a session
@@ -1251,14 +1259,17 @@ async fn test_sse_event_timestamp_validation() {
         "Should have received events with timestamps"
     );
 
-    // Verify all timestamps are non-zero and reasonable
+    // Verify all timestamps are non-zero and reasonable. The lower bound is the
+    // moment the test began (a true floor for all events, including the
+    // auto-created session-creation status event), made load-tolerant with a
+    // small slack so clock granularity can't trip an off-by-one.
     for ts in &timestamps {
         assert!(*ts > 0, "Timestamp should be non-zero");
         assert!(
-            *ts >= base_ts - 1000,
-            "Timestamp {} should be at or after base timestamp {}",
+            *ts >= test_start_ts - 1000,
+            "Timestamp {} should be at or after test start {}",
             ts,
-            base_ts
+            test_start_ts
         );
     }
 

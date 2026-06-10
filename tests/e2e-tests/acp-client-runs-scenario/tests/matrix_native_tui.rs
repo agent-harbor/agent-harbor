@@ -32,7 +32,7 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use anyhow::Result;
-use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_path_missing};
+use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_env_set, skip_if_path_missing};
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -104,6 +104,10 @@ async fn test_native_tui_simple_scenario() -> Result<()> {
     }
 
     // Check required binaries (with tracked skip if missing)
+    skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!(
         "opencode-local",
@@ -197,6 +201,10 @@ async fn test_native_tui_tool_scenario() -> Result<()> {
     }
 
     // Check required binaries (with tracked skip if missing)
+    skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!(
         "opencode-local",

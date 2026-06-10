@@ -486,6 +486,39 @@ endpoints:
     scenarios: [complete-rest-linear-channel-m2-oauth-install]
   - endpoint: GET /api/v1/chat/linear/user-oauth-callback
     scenarios: [complete-rest-linear-channel-m2-oauth-install]
+  # Per-network channel install/transport routes (Email/IRC/Matrix/Zulip/
+  # WhatsApp M1-M3).  Unlike the OAuth networks above, these expose explicit
+  # per-network literal paths (not the `{network}` template).  The POST
+  # install + M3 transport routes are exercised by the channel integration
+  # suites under `crates/ah-rest-server/tests/{email,irc,matrix,zulip,
+  # whatsapp}_m{2,3}.rs`; the DELETE revoke routes are covered by the focused
+  # `crates/ah-rest-server/tests/chat_install_revoke.rs` suite.
+  - endpoint: POST /api/v1/chat/email/install
+    scenarios: [email_install_validates_imap_smtp_creds]
+  - endpoint: DELETE /api/v1/chat/email/install/{param}
+    scenarios: [email_install_revoke_marks_row_revoked]
+  - endpoint: POST /api/v1/chat/irc/install
+    scenarios: [irc_install_validates_sasl]
+  - endpoint: DELETE /api/v1/chat/irc/install/{param}
+    scenarios: [irc_install_revoke_marks_row_revoked]
+  - endpoint: POST /api/v1/chat/matrix/install
+    scenarios: [matrix_install_validates_login]
+  - endpoint: DELETE /api/v1/chat/matrix/install/{param}
+    scenarios: [matrix_install_revoke_marks_row_revoked]
+  - endpoint: POST /api/v1/chat/matrix/install/appservice
+    scenarios: [matrix_appservice_namespace_claim]
+  - endpoint: POST /api/v1/chat/zulip/install
+    scenarios: [zulip_install_validates_api_key]
+  - endpoint: DELETE /api/v1/chat/zulip/install/{param}
+    scenarios: [zulip_install_revoke_marks_row_revoked]
+  - endpoint: POST /api/v1/chat/whatsapp/install
+    scenarios: [whatsapp_install_validates_access_token]
+  - endpoint: GET /api/v1/chat/whatsapp/metrics
+    scenarios: [whatsapp_per_install_observability]
+  - endpoint: POST /api/v1/chat/email/relay-webhook/{param}
+    scenarios: [email_sendgrid_relay_webhook]
+  - endpoint: GET /api/v1/chat/email/quarantine
+    scenarios: [email_dmarc_quarantine_buffers_to_spam]
   # Telegram-Chat M7 read/list endpoints accompanying the POST routes above.
   - endpoint: GET /api/v1/chat/rooms
     scenarios: [complete-rest-telegram-chat-m7-slice1-rooms]

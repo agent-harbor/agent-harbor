@@ -623,11 +623,26 @@ impl Database {
         // statement.  Postgres connections take the same path but the
         // statement is a no-op there because they never reach the
         // SQLite branch.
+        //
+        // `wal_autocheckpoint` must also be set here, on the *runtime* pool —
+        // not only on the migration keeper above. For on-disk databases the
+        // keeper is closed right after migrations, so the keeper's
+        // `wal_autocheckpoint(100)` no longer applies once requests start; the
+        // AnyPool connections that actually serve traffic would otherwise run
+        // with SQLite's large default checkpoint threshold. Under load that
+        // lets the WAL grow enough that a pooled reader checked out for one
+        // request returns a stale snapshot relative to a sibling connection
+        // that just committed — the M17 feedback content-PUT 404 (a row created
+        // by the POST handler is not yet visible to the PUT handler's
+        // connection). Checkpointing every ~100 pages of writes keeps pooled
+        // connections coherent for read-after-write across requests, which the
+        // product must guarantee even under heavy concurrent load.
         if backend == DatabaseBackend::Sqlite {
             use sqlx::Executor;
             pool_options = pool_options.after_connect(|conn, _meta| {
                 Box::pin(async move {
                     conn.execute("PRAGMA busy_timeout = 5000").await?;
+                    conn.execute("PRAGMA wal_autocheckpoint = 100").await?;
                     Ok(())
                 })
             });
@@ -647,8 +662,27 @@ impl Database {
     }
 
     /// Open an in-memory SQLite database for testing.
+    ///
+    /// Uses a single pooled connection. An in-memory SQLite DB lives entirely
+    /// in the `cache=shared` region, reached over the pool's connections; with
+    /// more than one connection, back-to-back queries can land on *different*
+    /// connections whose shared-cache table locks race, so a query may observe
+    /// a stale view (e.g. a row this process just revoked still appears active)
+    /// or hit a transient lock. The on-disk `wal_autocheckpoint` mitigation
+    /// does not help here because `:memory:` silently uses the MEMORY journal,
+    /// not WAL. Single-threaded callers only trip this when the host is heavily
+    /// loaded and the pool spreads work across connections — which is exactly
+    /// why such tests pass in isolation but flake under full-suite load. One
+    /// connection serializes all access to the single shared in-memory DB,
+    /// which is correct and what an in-memory test database wants (it gains
+    /// nothing from pool concurrency).
     pub async fn open_in_memory() -> crate::Result<Self> {
-        Self::open("sqlite::memory:", &PoolConfig::default()).await
+        let config = PoolConfig {
+            min_connections: 1,
+            max_connections: 1,
+            ..PoolConfig::default()
+        };
+        Self::open("sqlite::memory:", &config).await
     }
 
     /// Get a reference to the underlying connection pool.

@@ -71,7 +71,7 @@ async fn test_llm_response_text_via_local_harness() -> Result<()> {
 
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
         .build()
         .await?;
 
@@ -148,7 +148,7 @@ async fn test_llm_response_thinking_via_local_harness() -> Result<()> {
 
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
         .build()
         .await?;
 
@@ -239,7 +239,7 @@ async fn test_llm_response_combined_events() -> Result<()> {
 
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
         .build()
         .await?;
 

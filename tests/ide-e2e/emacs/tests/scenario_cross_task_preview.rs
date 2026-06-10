@@ -28,6 +28,14 @@ const PREVIEW_PATH: &str = "config.txt";
 const PREVIEW_CONTENT: &str = "preview-only config=42\n";
 const FOCUSED_CONTENT: &str = "focused workspace config=wrong\n";
 const EXPECTED_SHA256: &str = "628fb0dd740172d96b05aba3badfdf3eed5f15234a89d0f644856263e5addd75";
+// The sidebar must stay open long enough to absorb the asynchronous sub-agent
+// fan-out that promotes the cross-task preview card into the focused task's
+// timeline, then observe that card hold steady before we drive the preview.
+// 25s was too tight once the wait polls for a *settled* card rather than the
+// first appearance; 45s gives comfortable head-room under full-workspace load
+// while staying well inside the 90s Emacs subprocess budget and the nextest
+// `ide-editor-e2e` slow-timeout.
+const PANEL_TIMEOUT_SECS: f64 = 45.0;
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]
@@ -83,12 +91,12 @@ async fn scenario_emacs_cross_task_preview() -> Result<()> {
        (normal-mode-p (not (eq mode 'preview)))
        (warmup (when normal-mode-p
                  (let ((agent-harbor-cross-task-files 'preview))
-                   (agent-harbor-e2e-open-cross-task-preview {focused_json} {uri_json} 25.0))))
+                   (agent-harbor-e2e-open-cross-task-preview {focused_json} {uri_json} {timeout}))))
        (frame-count-before (length (frame-list)))
          (selected-frame-before (selected-frame))
          (selected-window-before (selected-window))
          (payload (let ((agent-harbor-cross-task-files mode))
-                    (agent-harbor-e2e-open-cross-task-preview {focused_json} {uri_json} 25.0)))
+                    (agent-harbor-e2e-open-cross-task-preview {focused_json} {uri_json} {timeout})))
          (selected-frame-after (selected-frame))
          (selected-window-after (selected-window))
          (selected-buffer (window-buffer selected-window-after)))
@@ -121,6 +129,7 @@ async fn scenario_emacs_cross_task_preview() -> Result<()> {
             mode = mode,
             focused_json = serde_json::to_string(&focused.task_id)?,
             uri_json = serde_json::to_string(&requested_uri)?,
+            timeout = PANEL_TIMEOUT_SECS,
         );
         let state = run_emacs_json(
             &harness,
@@ -149,7 +158,7 @@ async fn scenario_emacs_cross_task_preview() -> Result<()> {
    (let ((agent-harbor-cross-task-files '{mode}))
      (condition-case err
          (progn
-           (agent-harbor-e2e-open-cross-task-preview {focused_json} {uri_json} 25.0)
+           (agent-harbor-e2e-open-cross-task-preview {focused_json} {uri_json} {timeout})
            '((ok . t) (err . nil)))
        (user-error `((ok . :json-false) (err . ,(error-message-string err))))
        (error `((ok . :json-false) (err . ,(error-message-string err))))))))
@@ -157,6 +166,7 @@ async fn scenario_emacs_cross_task_preview() -> Result<()> {
                 mode = unsupported_mode,
                 focused_json = serde_json::to_string(&focused.task_id)?,
                 uri_json = serde_json::to_string(&requested_uri)?,
+                timeout = PANEL_TIMEOUT_SECS,
             ),
         )
         .await

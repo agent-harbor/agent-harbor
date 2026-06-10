@@ -25,7 +25,12 @@ const SINGLE_TASK_PROMPT: &str =
 const SINGLE_TASK_ASSERTION_ID: &str = "ide-task-single-001";
 const SINGLE_TASK_TITLE: &str = "Implement greeting helper";
 const EXPECTED_FILE: &str = "src/lib.rs";
-const PANEL_CONVERGENCE_TIMEOUT_MS: u64 = 15_000;
+// The panel must stay open long enough to absorb all asynchronous sub-agent
+// fan-out events and daemon-diff file promotions, then observe the resulting
+// counts hold steady. 15s was too tight once the loop waits for stability
+// rather than the first terminal frame; 45s gives comfortable head-room under
+// load while staying well within the nextest slow-timeout for this suite.
+const PANEL_CONVERGENCE_TIMEOUT_MS: u64 = 45_000;
 const NEOVIM_HARNESS_TIMEOUT: Duration = Duration::from_secs(60);
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -72,6 +77,9 @@ require("agent-harbor.daemon").stop_monitor()
 local test = require("agent-harbor.test")
 local state = nil
 local next_refresh_ms = 0
+local last_count = -1
+local last_diff_count = -1
+local stable = 0
 local function has_file(files)
   for _, file in ipairs(files or {{}}) do
     if file == expected_file then
@@ -90,6 +98,13 @@ local function has_text(cards, text)
   return false
 end
 
+-- Wait not just for the terminal supervisor card, but until the timeline event
+-- count *and* the daemon-diff file set stop changing across several consecutive
+-- polls. After the first terminal status the parent session keeps absorbing
+-- sub-agent fan-out events, and the daemon's task diff keeps gaining files (the
+-- loop driver promotes phase-output files like .ah/process-observations.md into
+-- git stat). Breaking on the first terminal frame captures a stale panel that
+-- then mismatches the settled daemon snapshot the test fetches afterwards.
 local reached = vim.wait({panel_convergence_timeout_ms}, function()
   local now = vim.uv.now()
   if now >= next_refresh_ms then
@@ -97,7 +112,7 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
     next_refresh_ms = now + 200
   end
   state = test.side_panel_state()
-  return state.daemon.state == "connected"
+  local terminal = state.daemon.state == "connected"
     and state.selectedTaskId == task_id
     and state.focusedStatus == "completed"
     and (state.timelineEventCount or 0) > 0
@@ -106,6 +121,20 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
     and has_file(state.daemonDiffModifiedFiles)
     and has_text(state.timelineCards, "Review approved")
     and has_text(state.timelineCards, "Supervisor marked ide-task-single-001")
+  if not terminal then
+    stable = 0
+    return false
+  end
+  local count = state.timelineEventCount or 0
+  local diff_count = #(state.daemonDiffModifiedFiles or {{}})
+  if count == last_count and diff_count == last_diff_count then
+    stable = stable + 1
+  else
+    stable = 0
+  end
+  last_count = count
+  last_diff_count = diff_count
+  return stable >= 5
 end, 100)
 if not reached then
   error("timed out after {panel_convergence_timeout_ms} ms waiting for Neovim side panel state: " .. vim.json.encode(state or {{}}))
@@ -718,7 +747,19 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         .timeout(Duration::from_secs(10))
         .build()
         .context("building HTTP client")?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // Generous deadline: the daemon's event count keeps growing after the first
+    // terminal status as sub-agent fan-out (child sessions wrapping their events
+    // into the parent session) drains asynchronously. The Neovim panel converges
+    // on the terminal supervisor card, so to compare its `timelineEventCount`
+    // against the daemon's `total_events` we must wait for the daemon count to
+    // *stabilise*, not just for the first terminal status. Returning early would
+    // pin the comparison to a transient mid-fan-out count and race the panel.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    // Require the event count to stay unchanged across this many consecutive
+    // polls (200 ms apart) before treating it as settled.
+    const STABLE_POLLS: usize = 5;
+    let mut last_total: Option<usize> = None;
+    let mut stable_count = 0usize;
     loop {
         let sessions: Value = client
             .get(format!(
@@ -783,7 +824,15 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
             statuses,
             decoded_text: decoded_text_parts.join("\n"),
         };
-        if output.total_events > 0 && terminal {
+
+        if last_total == Some(total_events) {
+            stable_count += 1;
+        } else {
+            stable_count = 0;
+            last_total = Some(total_events);
+        }
+
+        if output.total_events > 0 && terminal && stable_count >= STABLE_POLLS {
             return Ok(output);
         }
         if Instant::now() >= deadline {

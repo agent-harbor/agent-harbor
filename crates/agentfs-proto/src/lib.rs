@@ -6,6 +6,7 @@
 //! This crate defines the SSZ schemas and request/response types
 //! for the AgentFS control plane, used by CLI tools and adapters.
 
+pub mod fuse_preflight;
 pub mod messages;
 pub mod validation;
 

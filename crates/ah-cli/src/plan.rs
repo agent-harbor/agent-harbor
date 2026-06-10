@@ -2476,8 +2476,12 @@ mod tests {
         use std::process::Command as StdCommand;
         let dir = tempfile::TempDir::new().expect("tempdir");
         let script = dir.path().join("fake_editor.sh");
+        // Use `/usr/bin/env bash` rather than a hard-coded `/bin/bash`: on NixOS
+        // (and other distros without an FHS `/bin`) there is no `/bin/bash`, so
+        // a `#!/bin/bash` shebang makes execve fail with ENOENT, surfacing as
+        // `EditorError::EditorFailed` instead of running the script.
         let script_content = format!(
-            "#!/bin/bash\ncat > \"$1\" << 'AH_PLAN_EOF'\n{}\nAH_PLAN_EOF\nexit {}\n",
+            "#!/usr/bin/env bash\ncat > \"$1\" << 'AH_PLAN_EOF'\n{}\nAH_PLAN_EOF\nexit {}\n",
             content, exit_code,
         );
         std::fs::write(&script, script_content).expect("write fake editor");

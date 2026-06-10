@@ -15,6 +15,47 @@ use std::time::Duration;
 use ah_cli::daemon_footprint::{FootprintArgs, FootprintReport};
 use ah_daemon::client::INPROC_ENV_VAR;
 
+/// Build (once per test binary) a fully-migrated daemon SQLite DB and return
+/// its path. The expensive part of a daemon cold start is the first-ever run
+/// of the ~60 idempotent sqlx migration statements against a *fresh* DB; each
+/// `ALTER` is fsync-bound and balloons to seconds under I/O contention. A
+/// production daemon pays that cost exactly once because its DB persists; the
+/// tests otherwise pay it on every run because they use a fresh DB.
+///
+/// We pre-build a migrated template here and copy it per-test. The daemon
+/// still performs its real startup — open the DB, run the now-idempotent
+/// migrate check (a fast no-op on an already-migrated DB), bind its sockets,
+/// write the PID file — so no behavioral assertion is weakened; only the
+/// one-time migration cost is removed, mirroring a real persistent daemon's
+/// normal restart.
+fn seeded_daemon_db() -> &'static std::path::Path {
+    use std::sync::OnceLock;
+    static TEMPLATE: OnceLock<tempfile::NamedTempFile> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            // Build the template on a dedicated OS thread: this initializer can
+            // be reached from within a `#[tokio::test]` runtime, and creating a
+            // new runtime + `block_on` from a runtime thread panics. A separate
+            // thread gives the blocking build a clean, runtime-free context.
+            std::thread::spawn(|| {
+                let f = tempfile::NamedTempFile::new().expect("daemon db template");
+                let url = format!("sqlite:{}", f.path().display());
+                let rt =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                rt.block_on(async {
+                    let db = ah_local_db::Database::open(&url, &Default::default())
+                        .await
+                        .expect("migrate template");
+                    db.close().await;
+                });
+                f
+            })
+            .join()
+            .expect("build daemon db template")
+        })
+        .path()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn footprint_command_emits_valid_json() {
@@ -22,13 +63,29 @@ async fn footprint_command_emits_valid_json() {
     let prev_pid = std::env::var("AH_DAEMON_PID_FILE").ok();
     let prev_ctrl = std::env::var("AH_DAEMON_CONTROL_SOCK").ok();
     let prev_tm = std::env::var("AH_TASK_MANAGER_SOCK").ok();
+    let prev_db = std::env::var("AH_DAEMON_DB_PATH").ok();
+    // Seed the daemon DB from the migrated template and route the daemon at it
+    // (honored by `default_daemon_db_path`, inherited by the footprint
+    // subprocess) so cold start skips the one-time migration cost. Kept alive
+    // for the whole flow.
+    let daemon_db = tempfile::NamedTempFile::new().expect("per-test daemon db");
+    std::fs::copy(seeded_daemon_db(), daemon_db.path()).expect("copy seeded daemon db");
     // SAFETY: this test is `#[serial_test::serial]` so no other thread
     // mutates the environment concurrently.
+    let prev_phase = std::env::var("AH_FOOTPRINT_PHASE_TIMEOUT_SECS").ok();
     unsafe {
         std::env::set_var(INPROC_ENV_VAR, "1");
         std::env::remove_var("AH_DAEMON_PID_FILE");
         std::env::remove_var("AH_DAEMON_CONTROL_SOCK");
         std::env::remove_var("AH_TASK_MANAGER_SOCK");
+        std::env::set_var("AH_DAEMON_DB_PATH", daemon_db.path());
+        // The daemon cold-start (sqlx migrations + socket binds) is ~7 s on
+        // an idle host but stretches to tens of seconds under full
+        // `just test-rust` parallelism. The footprint command bounds each
+        // phase wait by a 20 s default that is too tight under that load, so
+        // raise it for this test via the env override. This is a readiness
+        // bound, not a behavioral assertion.
+        std::env::set_var("AH_FOOTPRINT_PHASE_TIMEOUT_SECS", "110");
     }
 
     let tmp = tempfile::tempdir().expect("tmpdir");
@@ -40,7 +97,19 @@ async fn footprint_command_emits_valid_json() {
         load_sessions: 2,
     };
 
-    let result = tokio::time::timeout(Duration::from_secs(30), args.run()).await;
+    // Load-tolerant outer bound. The footprint flow cold-starts a daemon
+    // (sqlx migrations + socket binds; ~7 s idle, tens of seconds under full
+    // `just test-rust` load — see the per-phase env override above) and then
+    // takes three ~2 s CPU-sample windows across cold/warm/post_load. This is
+    // a readiness/whole-flow bound, not a behavioral assertion. It sits just
+    // above the per-phase budget so the inner wait surfaces a precise error
+    // first if the daemon genuinely never comes up.
+    //
+    // NOTE: must stay below this binary's nextest kill ceiling. The
+    // `daemon_footprint` binary needs an extended nextest timeout group for
+    // a 120 s budget to be reachable (see the report); on the bare default
+    // profile (30 s × 2 = 60 s) it would be SIGKILLed first.
+    let result = tokio::time::timeout(Duration::from_secs(120), args.run()).await;
 
     // Restore env BEFORE asserting so a panic doesn't leak state.
     unsafe {
@@ -59,6 +128,14 @@ async fn footprint_command_emits_valid_json() {
         match prev_tm {
             Some(v) => std::env::set_var("AH_TASK_MANAGER_SOCK", v),
             None => std::env::remove_var("AH_TASK_MANAGER_SOCK"),
+        }
+        match prev_phase {
+            Some(v) => std::env::set_var("AH_FOOTPRINT_PHASE_TIMEOUT_SECS", v),
+            None => std::env::remove_var("AH_FOOTPRINT_PHASE_TIMEOUT_SECS"),
+        }
+        match prev_db {
+            Some(v) => std::env::set_var("AH_DAEMON_DB_PATH", v),
+            None => std::env::remove_var("AH_DAEMON_DB_PATH"),
         }
     }
 

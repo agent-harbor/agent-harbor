@@ -201,16 +201,20 @@ async fn ubuntu_lifecycle() {
     // - SSH handshake completes
     // - A test command executes successfully
     //
-    // Timeout is set to 120 seconds, which should be sufficient for:
+    // Timeout is 240 seconds, sufficient even under full-workspace load (the
+    // host cores are saturated by the rest of the suite, starving the guest's
+    // vCPUs) for:
     // - QEMU initialization
     // - Linux kernel boot
     // - Cloud-init first-boot setup
     // - SSH service startup
+    // The vm-tests nextest group (max-threads=1, extended slow-timeout) bounds
+    // the overall test.
     info!(
-        "Waiting for SSH on port {} (timeout: 120 seconds)",
+        "Waiting for SSH on port {} (timeout: 240 seconds)",
         ssh_port
     );
-    vm.wait_for_ssh(Duration::from_secs(120))
+    vm.wait_for_ssh(Duration::from_secs(240))
         .await
         .expect("Failed to connect via SSH");
     info!("SSH connection established, VM is ready");

@@ -183,11 +183,11 @@ probe_agent_binary() {
   if [[ $rc -ne 0 ]]; then
     local reason
     case $rc in
-      124) reason="--version timed out after 5s" ;;
-      132) reason="--version crashed with SIGILL (probable CPU mismatch — e.g. needs AVX2)" ;;
-      134) reason="--version crashed with SIGABRT" ;;
-      139) reason="--version segfaulted" ;;
-      *)   reason="--version exited $rc" ;;
+    124) reason="--version timed out after 5s" ;;
+    132) reason="--version crashed with SIGILL (probable CPU mismatch — e.g. needs AVX2)" ;;
+    134) reason="--version crashed with SIGABRT" ;;
+    139) reason="--version segfaulted" ;;
+    *) reason="--version exited $rc" ;;
     esac
     export "$env_var=$reason"
     echo "WARN: $description: $reason; tests depending on $bin will skip (tracked)" >&2
@@ -226,6 +226,55 @@ probe_macfuse_runtime() {
 }
 
 probe_macfuse_runtime
+
+# ── Pre-flight: Linux FUSE allow_other availability ───────────────────────
+# AgentFS mounts its FUSE filesystem with `allow_other` so sandboxed agent
+# processes (which may run under a different uid) can see the mount. On Linux
+# `allow_other` is only honored when the caller is root or `/etc/fuse.conf`
+# enables `user_allow_other`; otherwise `fusermount` refuses the mount with:
+#   "option allow_other only allowed if 'user_allow_other' is set in /etc/fuse.conf"
+#
+# We delegate the actual decision to the in-product probe
+# (`ah health --fuse-preflight`, backed by `agentfs::fuse_preflight`) so the
+# runner, `ah health`, and the test skip-guards all share one source of truth.
+# If the `ah` binary isn't built yet we fall back to an equivalent bash check.
+# On failure we export AH_TEST_FUSE_UNAVAILABLE so FUSE-dependent tests record
+# a tracked skip via `ci_skip_tracker::skip_*_if_env_set!` instead of failing.
+probe_fuse_allow_other_linux() {
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    return 0
+  fi
+  # Don't clobber a reason already set (e.g. by another probe).
+  if [[ -n "${AH_TEST_FUSE_UNAVAILABLE:-}" ]]; then
+    return 0
+  fi
+
+  local ah_bin="${_wt_root:-$PWD}/target/debug/ah"
+  if [[ -x "$ah_bin" ]]; then
+    local out rc=0
+    out=$(timeout 15 "$ah_bin" health --fuse-preflight 2>/dev/null) || rc=$?
+    if [[ $rc -ne 0 ]]; then
+      local reason="${out#FUSE_PREFLIGHT_UNAVAILABLE }"
+      [[ -z "$reason" || "$reason" == "$out" ]] && reason="FUSE preflight failed (rc=$rc)"
+      export AH_TEST_FUSE_UNAVAILABLE="$reason"
+      echo "WARN: FUSE pre-flight (ah health --fuse-preflight): $reason; FUSE-dependent tests will skip (tracked)" >&2
+    fi
+    return 0
+  fi
+
+  # Fallback bash-native check mirroring agentfs::fuse_preflight::probe().
+  if [[ ! -e /dev/fuse ]]; then
+    export AH_TEST_FUSE_UNAVAILABLE="/dev/fuse is missing (FUSE kernel module not available)"
+    echo "WARN: FUSE pre-flight: /dev/fuse missing; FUSE-dependent tests will skip (tracked)" >&2
+    return 0
+  fi
+  if [[ "$(id -u)" != "0" ]] && ! grep -Eq '^[[:space:]]*user_allow_other\b' /etc/fuse.conf 2>/dev/null; then
+    export AH_TEST_FUSE_UNAVAILABLE="AgentFS mounts use 'allow_other', but 'user_allow_other' is not enabled in /etc/fuse.conf and this process is not root. Remediation: uncomment 'user_allow_other' in /etc/fuse.conf (NixOS: programs.fuse.userAllowOther = true) and rebuild."
+    echo "WARN: FUSE pre-flight: user_allow_other not enabled in /etc/fuse.conf; FUSE-dependent tests will skip (tracked)" >&2
+  fi
+}
+
+probe_fuse_allow_other_linux
 
 # ── Resource limits via cgroups ───────────────────────────────────────────
 # Wrap execution in a systemd transient scope to cap memory.  Gracefully

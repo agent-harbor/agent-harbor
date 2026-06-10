@@ -13,6 +13,14 @@ use tempfile::TempDir;
 
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+// The burst stress test spawns a large process tree under the LD_PRELOAD shim
+// and drains every CommandStart over a single-threaded UDS. On a loaded host
+// this process-heavy work easily exceeds the default 60s in-test budget without
+// actually hanging, so give it a much larger budget. This stays well under the
+// nextest ceiling for the `command-trace-e2e-serial` group (60s × 4 = 240s),
+// so nextest's slow-timeout — not this in-test timeout — remains the real
+// upper bound.
+const STRESS_TEST_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[cfg(unix)]
 async fn wait_for_socket(socket_path: &Path) {
@@ -523,7 +531,7 @@ async fn shim_stress_test_burst_subprocesses() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let socket_path = temp_dir.path().join("test_socket");
 
-    let result = tokio::time::timeout(TEST_TIMEOUT, async {
+    let result = tokio::time::timeout(STRESS_TEST_TIMEOUT, async {
         run_with_managed_server(&socket_path, || async {
             // Run the stress test helper with shim injection
             let spawn_tree_path = find_spawn_tree_path();

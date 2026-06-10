@@ -426,6 +426,10 @@ async fn test_real_agent_timeout_handling() -> Result<()> {
 #[tokio::test]
 async fn test_opencode_real_agent() -> Result<()> {
     init_tracing();
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_OPENCODE_INCOMPATIBLE",
+        "OpenCode binary is incompatible with this host (runner pre-flight)"
+    );
     assert!(
         which::which("opencode-local").is_ok(),
         "opencode-local required; install via nix develop or comparable"

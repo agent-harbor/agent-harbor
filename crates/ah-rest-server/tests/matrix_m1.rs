@@ -462,7 +462,29 @@ async fn matrix_m1_since_token_persisted() {
         first_token.is_some(),
         "worker must persist since-token to install_metadata.matrix_since_token within 10s"
     );
-    let first_token = first_token.unwrap();
+
+    // Re-read the token that is actually live right before we stop the worker.
+    // A running Matrix sync worker keeps advancing its `/sync` since-token, so
+    // the value persisted by the time we stop may be newer than the first one
+    // we observed above — comparing the post-stop value against `first_token`
+    // races the worker and fails under load even though nothing is wrong. The
+    // property under test is that *shutdown itself* neither drops nor corrupts
+    // the persisted token, so we compare the post-stop value against the value
+    // that was live at stop time.
+    let token_at_stop = install_store
+        .get_by_id(install.id)
+        .await
+        .expect("get_by_id at stop")
+        .expect("install present")
+        .metadata_json()
+        .get(MATRIX_SINCE_TOKEN_FIELD)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        !token_at_stop.is_empty(),
+        "worker must have a persisted since-token before it is stopped"
+    );
 
     // Simulate a worker restart: stop the current worker, then start
     // a fresh supervisor.  The fresh worker should resume from the
@@ -481,8 +503,8 @@ async fn matrix_m1_since_token_persisted() {
     let mid_meta = mid.metadata_json();
     let persisted = mid_meta.get(MATRIX_SINCE_TOKEN_FIELD).and_then(|v| v.as_str()).unwrap_or("");
     assert!(
-        !persisted.is_empty() && persisted == first_token,
-        "after worker stops, the persisted since-token must remain in install_metadata"
+        !persisted.is_empty() && persisted == token_at_stop,
+        "after worker stops, the persisted since-token must remain unchanged across shutdown"
     );
 
     // Restart a fresh supervisor — it picks up the same install with
@@ -521,7 +543,7 @@ async fn matrix_m1_since_token_persisted() {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if !token.is_empty() && token != first_token {
+        if !token.is_empty() && token != token_at_stop {
             advanced = true;
         }
         if dispatcher.seen().len() > prev_seen_count {
@@ -535,7 +557,7 @@ async fn matrix_m1_since_token_persisted() {
 
     assert!(
         advanced,
-        "after restart + a fresh message, the persisted since-token must advance from {first_token}"
+        "after restart + a fresh message, the persisted since-token must advance from {token_at_stop}"
     );
     assert!(
         saw_post_restart,
