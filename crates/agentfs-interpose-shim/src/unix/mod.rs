@@ -3255,10 +3255,11 @@ mod interpose {
     }
 
     stackable_hooks::hook! {
-        unsafe fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open {
+        unsafe fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_int => my_open {
             unsafe {
+                let mode = mode as mode_t;
                 do_open_via_daemon(path, flags, mode, || {
-                    stackable_hooks::call_next!(path, flags, mode)
+                    stackable_hooks::call_next!(path, flags, mode as c_int)
                 })
             }
         }
@@ -3282,10 +3283,11 @@ mod interpose {
     /// succeeds against the empty VFS while the real on-disk file
     /// persists — the next `open(O_CREAT|O_EXCL)` hits EEXIST.
     stackable_hooks::hook! {
-        unsafe fn open64(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open64 {
+        unsafe fn open64(path: *const c_char, flags: c_int, mode: c_int) -> c_int => my_open64 {
             unsafe {
+                let mode = mode as mode_t;
                 do_open_via_daemon(path, flags, mode, || {
-                    stackable_hooks::call_next!(path, flags, mode)
+                    stackable_hooks::call_next!(path, flags, mode as c_int)
                 })
             }
         }
@@ -3322,7 +3324,9 @@ mod interpose {
     ///
     /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
     stackable_hooks::hook! {
-        unsafe fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_openat {
+        unsafe fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: c_int) -> c_int => my_openat {
+            let mode = mode as mode_t;
+
             if path.is_null() {
                 return -1;
             }
@@ -3360,7 +3364,7 @@ mod interpose {
                     "fast-path: passing through read-only system openat of {} to libc",
                     path_str
                 ));
-                return stackable_hooks::call_next!(dirfd, path, flags, mode);
+                return stackable_hooks::call_next!(dirfd, path, flags, mode as c_int);
             }
 
             // Use the resolved path with fd_open
@@ -3380,7 +3384,7 @@ mod interpose {
                     // Check if we were never connected (graceful degradation)
                     if !is_socket_configured() {
                         log_message("openat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(dirfd, path, flags, mode)
+                        stackable_hooks::call_next!(dirfd, path, flags, mode as c_int)
                     } else {
                         // openat is path-based - NEVER fall back to real syscall
                         log_message(&format!("openat failed: {} - propagating error (no fallback)", err));
@@ -3397,7 +3401,9 @@ mod interpose {
     /// to the same logic as `openat`.
     #[cfg(target_os = "linux")]
     stackable_hooks::hook! {
-        unsafe fn openat64(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_openat64 {
+        unsafe fn openat64(dirfd: c_int, path: *const c_char, flags: c_int, mode: c_int) -> c_int => my_openat64 {
+            let mode = mode as mode_t;
+
             if path.is_null() {
                 return -1;
             }
@@ -3421,7 +3427,7 @@ mod interpose {
 
             let path_str = resolved_path.to_string_lossy();
             if should_fastpath_open(&path_str, flags) {
-                return stackable_hooks::call_next!(dirfd, path, flags, mode);
+                return stackable_hooks::call_next!(dirfd, path, flags, mode as c_int);
             }
 
             match send_fd_open_request(&resolved_cpath, flags, mode) {
@@ -3435,7 +3441,7 @@ mod interpose {
                 }
                 Err(err) => {
                     if !is_socket_configured() {
-                        stackable_hooks::call_next!(dirfd, path, flags, mode)
+                        stackable_hooks::call_next!(dirfd, path, flags, mode as c_int)
                     } else {
                         unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
@@ -3545,7 +3551,9 @@ mod interpose {
 
     /// Interposed creat function
     stackable_hooks::hook! {
-        unsafe fn creat(path: *const c_char, mode: mode_t) -> c_int => my_creat {
+        unsafe fn creat(path: *const c_char, mode: c_int) -> c_int => my_creat {
+            let mode = mode as mode_t;
+
             if path.is_null() {
                 return -1;
             }
@@ -3579,7 +3587,7 @@ mod interpose {
                     // Check if we were never connected (graceful degradation)
                     if !is_socket_configured() {
                         log_message("creat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(path, mode)
+                        stackable_hooks::call_next!(path, mode as c_int)
                     } else {
                         // creat is path-based - NEVER fall back to real syscall
                         log_message(&format!("creat failed: {} - propagating error (no fallback)", err));

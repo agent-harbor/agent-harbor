@@ -4,7 +4,7 @@
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
-use libc::c_char;
+use libc::{c_char, c_int};
 
 #[cfg(target_pointer_width = "64")]
 #[allow(deprecated)] // macOS system header defines mach_header_64; keep for ABI compatibility
@@ -117,6 +117,80 @@ pub struct Interpose {
 }
 
 unsafe impl Sync for Interpose {}
+
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+core::arch::global_asm!(
+    ".globl ___stackable_call_macos_variadic_open",
+    ".p2align 2",
+    "___stackable_call_macos_variadic_open:",
+    "sub sp, sp, #32",
+    "stp x29, x30, [sp, #16]",
+    "add x29, sp, #16",
+    "str x3, [sp]",
+    "mov x8, x0",
+    "mov x0, x1",
+    "mov w1, w2",
+    "blr x8",
+    "ldp x29, x30, [sp, #16]",
+    "add sp, sp, #32",
+    "ret",
+    ".globl ___stackable_call_macos_variadic_openat",
+    ".p2align 2",
+    "___stackable_call_macos_variadic_openat:",
+    "sub sp, sp, #32",
+    "stp x29, x30, [sp, #16]",
+    "add x29, sp, #16",
+    "str x4, [sp]",
+    "mov x8, x0",
+    "mov w0, w1",
+    "mov x1, x2",
+    "mov w2, w3",
+    "blr x8",
+    "ldp x29, x30, [sp, #16]",
+    "add sp, sp, #32",
+    "ret",
+);
+
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+unsafe extern "C" {
+    fn __stackable_call_macos_variadic_open(
+        real: *const c_void,
+        path: *const c_char,
+        flags: c_int,
+        mode: c_int,
+    ) -> c_int;
+
+    fn __stackable_call_macos_variadic_openat(
+        real: *const c_void,
+        dirfd: c_int,
+        path: *const c_char,
+        flags: c_int,
+        mode: c_int,
+    ) -> c_int;
+}
+
+#[doc(hidden)]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+pub unsafe fn call_macos_variadic_open(
+    real: *const c_void,
+    path: *const c_char,
+    flags: c_int,
+    mode: c_int,
+) -> c_int {
+    unsafe { __stackable_call_macos_variadic_open(real, path, flags, mode) }
+}
+
+#[doc(hidden)]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+pub unsafe fn call_macos_variadic_openat(
+    real: *const c_void,
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mode: c_int,
+) -> c_int {
+    unsafe { __stackable_call_macos_variadic_openat(real, dirfd, path, flags, mode) }
+}
 
 unsafe fn same_image(a: *const c_void, b: *const c_void) -> bool {
     let mut info_a = MaybeUninit::<libc::Dl_info>::uninit();
@@ -248,6 +322,190 @@ macro_rules! call_real {
                 [<__stackable_call_real_ $real_fn>](shared, $($args),*)
             })
         }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __stackable_macos_variadic_entry_shim {
+    (open) => {
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        ::core::arch::global_asm!(
+            ".globl ___stackable_variadic_dispatch_open",
+            ".p2align 2",
+            "___stackable_variadic_dispatch_open:",
+            "ldr w2, [sp]",
+            "b ___stackable_dispatch_open",
+        );
+
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        unsafe extern "C" {
+            fn __stackable_variadic_dispatch_open();
+        }
+    };
+    (open64) => {
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        ::core::arch::global_asm!(
+            ".globl ___stackable_variadic_dispatch_open64",
+            ".p2align 2",
+            "___stackable_variadic_dispatch_open64:",
+            "ldr w2, [sp]",
+            "b ___stackable_dispatch_open64",
+        );
+
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        unsafe extern "C" {
+            fn __stackable_variadic_dispatch_open64();
+        }
+    };
+    (openat) => {
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        ::core::arch::global_asm!(
+            ".globl ___stackable_variadic_dispatch_openat",
+            ".p2align 2",
+            "___stackable_variadic_dispatch_openat:",
+            "ldr w3, [sp]",
+            "b ___stackable_dispatch_openat",
+        );
+
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        unsafe extern "C" {
+            fn __stackable_variadic_dispatch_openat();
+        }
+    };
+    (openat64) => {
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        ::core::arch::global_asm!(
+            ".globl ___stackable_variadic_dispatch_openat64",
+            ".p2align 2",
+            "___stackable_variadic_dispatch_openat64:",
+            "ldr w3, [sp]",
+            "b ___stackable_dispatch_openat64",
+        );
+
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        unsafe extern "C" {
+            fn __stackable_variadic_dispatch_openat64();
+        }
+    };
+    ($real_fn:ident) => {};
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __stackable_macos_interpose_replacement {
+    (open, $dispatch:ident) => {{
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        {
+            __stackable_variadic_dispatch_open as *const ()
+        }
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
+        {
+            $dispatch as *const ()
+        }
+    }};
+    (open64, $dispatch:ident) => {{
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        {
+            __stackable_variadic_dispatch_open64 as *const ()
+        }
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
+        {
+            $dispatch as *const ()
+        }
+    }};
+    (openat, $dispatch:ident) => {{
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        {
+            __stackable_variadic_dispatch_openat as *const ()
+        }
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
+        {
+            $dispatch as *const ()
+        }
+    }};
+    (openat64, $dispatch:ident) => {{
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        {
+            __stackable_variadic_dispatch_openat64 as *const ()
+        }
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
+        {
+            $dispatch as *const ()
+        }
+    }};
+    ($real_fn:ident, $dispatch:ident) => {
+        $dispatch as *const ()
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __stackable_call_real_with_abi {
+    (open, $real_fn:expr, $path:expr, $flags:expr, $mode:expr) => {{
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        {
+            $crate::dyld_insert_libraries::call_macos_variadic_open(
+                $real_fn as *const ::core::ffi::c_void,
+                $path,
+                $flags as _,
+                $mode as _,
+            )
+        }
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
+        {
+            $real_fn($path, $flags, $mode)
+        }
+    }};
+    (open64, $real_fn:expr, $path:expr, $flags:expr, $mode:expr) => {{
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        {
+            $crate::dyld_insert_libraries::call_macos_variadic_open(
+                $real_fn as *const ::core::ffi::c_void,
+                $path,
+                $flags as _,
+                $mode as _,
+            )
+        }
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
+        {
+            $real_fn($path, $flags, $mode)
+        }
+    }};
+    (openat, $real_fn:expr, $dirfd:expr, $path:expr, $flags:expr, $mode:expr) => {{
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        {
+            $crate::dyld_insert_libraries::call_macos_variadic_openat(
+                $real_fn as *const ::core::ffi::c_void,
+                $dirfd as _,
+                $path,
+                $flags as _,
+                $mode as _,
+            )
+        }
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
+        {
+            $real_fn($dirfd, $path, $flags, $mode)
+        }
+    }};
+    (openat64, $real_fn:expr, $dirfd:expr, $path:expr, $flags:expr, $mode:expr) => {{
+        #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+        {
+            $crate::dyld_insert_libraries::call_macos_variadic_openat(
+                $real_fn as *const ::core::ffi::c_void,
+                $dirfd as _,
+                $path,
+                $flags as _,
+                $mode as _,
+            )
+        }
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
+        {
+            $real_fn($dirfd, $path, $flags, $mode)
+        }
+    }};
+    ($real_fn_ident:ident, $real_fn:expr $(, $arg:expr)* $(,)?) => {
+        $real_fn($($arg),*)
     };
 }
 
@@ -420,7 +678,7 @@ macro_rules! __stackable_hook_impl {
                 }
                 let real_fn: unsafe extern "C" fn($($t),*) -> $r =
                     ::core::mem::transmute((*shared).real);
-                real_fn($($v),*)
+                $crate::__stackable_call_real_with_abi!($real_fn, real_fn, $($v),*)
             }
 
             #[allow(clippy::too_many_arguments)]
@@ -546,12 +804,17 @@ macro_rules! __stackable_hook_impl {
                 }
             }
 
+            $crate::__stackable_macos_variadic_entry_shim!($real_fn);
+
             #[allow(non_upper_case_globals)]
             #[link_section="__DATA,__interpose"]
             #[used]
             static [<__STACKABLE_INTERPOSE_ $real_fn>]: $crate::dyld_insert_libraries::Interpose =
                 $crate::dyld_insert_libraries::Interpose {
-                    replacement: [<__stackable_dispatch_ $real_fn>] as *const (),
+                    replacement: $crate::__stackable_macos_interpose_replacement!(
+                        $real_fn,
+                        [<__stackable_dispatch_ $real_fn>]
+                    ),
                     replacee: $real_fn as *const (),
                 };
         }
