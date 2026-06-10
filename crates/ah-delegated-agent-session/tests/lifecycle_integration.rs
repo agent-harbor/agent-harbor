@@ -12,17 +12,20 @@ use std::sync::Arc;
 
 use ah_delegated_agent_session::{
     EngagementRejectReason, InboundMetadata, InboundOutcome, MISSING_AGENTS_MD_PLACEHOLDER,
-    ScopeKeyInputs, SessionError, SessionLookupKey, SessionManager, SessionReaper,
-    StoreBackedAuditWriter, StubSandboxProvisioner, SystemPromptAssembler, TerminationReason,
-    TestAuditWriter, ToolDescription, ToolGateway, ToolGatewayDecision, ToolInvocation,
-    ToolNamespace, compute_scope_key, test_support::sample_agent_with_scope, wrap_untrusted_input,
+    OutboundDecision, OutboundDispatcher, OutboundReceipt, PendingOutbound, ScopeKeyInputs,
+    SessionError, SessionLookupKey, SessionManager, SessionReaper, StoreBackedAuditWriter,
+    StoreBackedOutboundAuditWriter, StubSandboxProvisioner, SystemPromptAssembler,
+    TerminationReason, TestAuditWriter, TestOutboundTransport, ToolDescription, ToolGateway,
+    ToolGatewayDecision, ToolInvocation, ToolNamespace, compute_scope_key,
+    test_support::sample_agent_with_scope, wrap_untrusted_input,
 };
 use ah_delegated_agent_workspace::{
     Materializer,
     stubs::{StubGitRunner, StubHttpFetcher, StubKbResolver, StubSecretResolver},
 };
 use ah_domain_types::delegated_agent::{
-    AwaitingReason, ContentFormat, SessionScope, SessionState, WorkspaceTemplateComponent,
+    AwaitingReason, ContentFormat, OutboundKind, SessionScope, SessionState,
+    WorkspaceTemplateComponent,
 };
 use ah_local_db::AuditLogFilter;
 use ah_local_db::{
@@ -1513,4 +1516,118 @@ async fn handle_inbound_rejects_skips_session_creation() {
 
     // And still no session row.
     assert_eq!(store.count_active_sessions(&agent.id).await.unwrap(), 0);
+}
+
+// ===================================================================
+// F.8: Outbound dispatcher -- Autonomous mode
+// ===================================================================
+
+#[tokio::test]
+async fn outbound_dispatcher_e2e_autonomous_dispatch() {
+    // End-to-end: full session bootstrap + outbound dispatcher
+    // against a real DB + StoreBackedOutboundAuditWriter; verify the
+    // transport receives the call, the receipt is returned to the
+    // caller, and the audit row is queryable through
+    // DelegatedAgentsStore::list_audit_log with kind="outbound".
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-outbound-e2e"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-outbound-e2e")),
+            },
+        )
+        .await
+        .unwrap();
+    let session_id = handle.session.id.clone();
+
+    // Build a real outbound dispatcher with a TestOutboundTransport
+    // (records the call) + StoreBackedOutboundAuditWriter
+    // (writes through SQLite).
+    let receipt = OutboundReceipt {
+        platform_message_id: "msg-e2e-1".into(),
+        sent_at: Utc::now(),
+        adapter_extras: serde_json::json!({"network": "mastodon", "url": "https://mast/123"}),
+    };
+    let transport = Arc::new(TestOutboundTransport::with_receipt(receipt.clone()));
+    let audit = Arc::new(StoreBackedOutboundAuditWriter::new(Arc::new(
+        h.pool.clone(),
+    )));
+    let dispatcher = OutboundDispatcher::new(agent.clone(), audit, transport.clone());
+
+    let outbound = PendingOutbound {
+        session_id: session_id.clone(),
+        kind: OutboundKind::Post,
+        target_install_id: "install-1".into(),
+        target_reference: serde_json::json!({"thread_id": "th-outbound-e2e"}),
+        body: "weekly product update".into(),
+        body_format: ContentFormat::Markdown,
+        rendering_hints: serde_json::json!({"display_name": "Test Agent"}),
+        attachments: vec![],
+        correlation_id: Some("corr-1".into()),
+    };
+    let decision = dispatcher.dispatch(outbound.clone()).await;
+    match decision {
+        OutboundDecision::Sent(r) => assert_eq!(r, receipt),
+        other => panic!("expected Sent, got {other:?}"),
+    }
+
+    // Transport saw exactly one send with the right install.
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].install_id, "install-1");
+    assert_eq!(calls[0].outbound.body, "weekly product update");
+    assert_eq!(calls[0].outbound.correlation_id.as_deref(), Some("corr-1"));
+
+    // Audit log carries a kind="outbound" row with the receipt + the
+    // install + target_reference fields.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let page = poll_until_audit_log(
+        &store,
+        AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: Some(session_id.clone()),
+            since: None,
+            until: None,
+            kind: Some("outbound".to_string()),
+            limit: 50,
+            page_cursor: None,
+        },
+        1,
+    )
+    .await
+    .expect("list outbound audit log");
+    assert_eq!(page.entries.len(), 1);
+    let row = &page.entries[0];
+    assert_eq!(row.kind, "outbound");
+    assert_eq!(row.session_id.as_deref(), Some(session_id.as_str()));
+    assert_eq!(
+        row.payload.get("kind").and_then(|v| v.as_str()),
+        Some("post")
+    );
+    assert_eq!(
+        row.payload.get("install_id").and_then(|v| v.as_str()),
+        Some("install-1")
+    );
+    assert_eq!(
+        row.payload.get("platform_message_id").and_then(|v| v.as_str()),
+        Some("msg-e2e-1")
+    );
+    let target_ref = row.payload.get("target_reference").expect("target_reference");
+    assert_eq!(
+        target_ref.get("thread_id").and_then(|v| v.as_str()),
+        Some("th-outbound-e2e")
+    );
+
+    // Session continues -- the dispatcher does not terminate.
+    let after = store.get_session(&session_id).await.unwrap().unwrap();
+    assert_eq!(after.state, SessionState::Active);
 }

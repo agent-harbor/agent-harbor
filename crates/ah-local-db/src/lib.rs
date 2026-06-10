@@ -151,8 +151,8 @@ pub use tenant::{DEFAULT_TENANT_ID, SystemContext, SystemPrivilege, TenantContex
 
 /// VM lifecycle persistence (Cloud-VM-Adapters CV14).
 pub use vm_lifecycle::{
-    apply_cv14_schema, open_in_memory_cv14_only, VmAttemptState, VmLifecycleEvent,
-    VmLifecycleStore, VmProvisioningAttempt,
+    VmAttemptState, VmLifecycleEvent, VmLifecycleStore, VmProvisioningAttempt, apply_cv14_schema,
+    open_in_memory_cv14_only,
 };
 
 #[cfg(test)]

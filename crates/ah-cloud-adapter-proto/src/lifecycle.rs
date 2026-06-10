@@ -3,9 +3,9 @@
 
 //! `destroy`, `list`, `attach_disk`, `wait_operation` (§3.3–3.5, §3.12).
 
+use crate::PROTOCOL_VERSION;
 use crate::auth::Auth;
 use crate::provision::{AchievedTtl, CostReport};
-use crate::PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -294,9 +294,7 @@ mod tests {
     #[test]
     fn attach_disk_variants_roundtrip() {
         let variants = [
-            DiskSpec::ExistingVolume {
-                id: "vol-1".into(),
-            },
+            DiskSpec::ExistingVolume { id: "vol-1".into() },
             DiskSpec::FromSnapshot {
                 snapshot_id: "snap-1".into(),
                 size_gib: Some(100),

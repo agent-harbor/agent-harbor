@@ -33,11 +33,11 @@
 //! "synthetic" attempt id; rows still appear in
 //! `vm_lifecycle_events` so the audit trail is complete.
 
-use async_trait::async_trait;
 use ah_local_db::VmLifecycleStore;
+use async_trait::async_trait;
 use serde_json::Value as Json;
 
-use crate::{Result, VmLifecycleError, ListedVm};
+use crate::{ListedVm, Result, VmLifecycleError};
 
 /// Adapter-protocol surface the manager talks to.
 ///
@@ -259,10 +259,13 @@ impl<'a, A: VmAdapter + ?Sized> VmLifecycleManager<'a, A> {
         let request_str = serde_json::to_string(request)?;
         match self.adapter.snapshot_volume(request).await {
             Ok(response) => {
-                self.persist_event_ok(attempt_id, "snapshot_volume", &request_str, &response).await?;
+                self.persist_event_ok(attempt_id, "snapshot_volume", &request_str, &response)
+                    .await?;
                 Ok(response)
             }
-            Err(err) => Err(self.persist_event_err(attempt_id, "snapshot_volume", &request_str, err).await?),
+            Err(err) => Err(self
+                .persist_event_err(attempt_id, "snapshot_volume", &request_str, err)
+                .await?),
         }
     }
 
@@ -271,10 +274,13 @@ impl<'a, A: VmAdapter + ?Sized> VmLifecycleManager<'a, A> {
         let request_str = serde_json::to_string(request)?;
         match self.adapter.snapshot_vm(request).await {
             Ok(response) => {
-                self.persist_event_ok(attempt_id, "snapshot_vm", &request_str, &response).await?;
+                self.persist_event_ok(attempt_id, "snapshot_vm", &request_str, &response)
+                    .await?;
                 Ok(response)
             }
-            Err(err) => Err(self.persist_event_err(attempt_id, "snapshot_vm", &request_str, err).await?),
+            Err(err) => {
+                Err(self.persist_event_err(attempt_id, "snapshot_vm", &request_str, err).await?)
+            }
         }
     }
 
@@ -286,7 +292,9 @@ impl<'a, A: VmAdapter + ?Sized> VmLifecycleManager<'a, A> {
                 self.persist_event_ok(attempt_id, "restore", &request_str, &response).await?;
                 Ok(response)
             }
-            Err(err) => Err(self.persist_event_err(attempt_id, "restore", &request_str, err).await?),
+            Err(err) => {
+                Err(self.persist_event_err(attempt_id, "restore", &request_str, err).await?)
+            }
         }
     }
 
@@ -295,10 +303,13 @@ impl<'a, A: VmAdapter + ?Sized> VmLifecycleManager<'a, A> {
         let request_str = serde_json::to_string(request)?;
         match self.adapter.attach_disk(request).await {
             Ok(response) => {
-                self.persist_event_ok(attempt_id, "attach_disk", &request_str, &response).await?;
+                self.persist_event_ok(attempt_id, "attach_disk", &request_str, &response)
+                    .await?;
                 Ok(response)
             }
-            Err(err) => Err(self.persist_event_err(attempt_id, "attach_disk", &request_str, err).await?),
+            Err(err) => {
+                Err(self.persist_event_err(attempt_id, "attach_disk", &request_str, err).await?)
+            }
         }
     }
 
@@ -325,7 +336,14 @@ impl<'a, A: VmAdapter + ?Sized> VmLifecycleManager<'a, A> {
     ) -> Result<VmLifecycleError> {
         let code = error_code_str(&err.code);
         self.store
-            .record_event(attempt_id, op, request_str, None, Some(code), Some(&err.message))
+            .record_event(
+                attempt_id,
+                op,
+                request_str,
+                None,
+                Some(code),
+                Some(&err.message),
+            )
             .await?;
         Ok(VmLifecycleError::Adapter {
             adapter_name: self.adapter.adapter_name().to_string(),
@@ -342,11 +360,7 @@ fn extract_vm_id(value: &Json) -> Option<String> {
     if let Some(v) = value.get("vm_id").and_then(|v| v.as_str()) {
         return Some(v.to_string());
     }
-    if let Some(v) = value
-        .get("result")
-        .and_then(|r| r.get("vm_id"))
-        .and_then(|v| v.as_str())
-    {
+    if let Some(v) = value.get("result").and_then(|r| r.get("vm_id")).and_then(|v| v.as_str()) {
         return Some(v.to_string());
     }
     None

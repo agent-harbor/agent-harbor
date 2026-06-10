@@ -45,7 +45,7 @@ use serde_json::Value as Json;
 use ah_cloud_adapter_proto::{Error as AdapterError, ErrorCode};
 use ah_vm::orchestrator::{VmCreateOptions, VmError, VmOrchestrator};
 
-use crate::{manager::VmAdapter, ListedVm};
+use crate::{ListedVm, manager::VmAdapter};
 
 /// Prefix used to encode the AH attempt id into the underlying
 /// orchestrator's VM name. The reconciler relies on this to find
@@ -113,10 +113,7 @@ impl VmAdapter for OrchestratorAdapter {
         &self.adapter_name
     }
 
-    async fn provision(
-        &self,
-        request: &Json,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn provision(&self, request: &Json) -> std::result::Result<Json, AdapterError> {
         // Required fields: image, name (the latter encodes the attempt id).
         let image = field(request, "image").ok_or_else(|| AdapterError {
             code: ErrorCode::ProtocolError,
@@ -165,10 +162,7 @@ impl VmAdapter for OrchestratorAdapter {
         Ok(serde_json::json!({"vm_id": id, "state": "running"}))
     }
 
-    async fn destroy(
-        &self,
-        vm_id: &str,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn destroy(&self, vm_id: &str) -> std::result::Result<Json, AdapterError> {
         let orch = Arc::clone(&self.inner);
         let id = vm_id.to_string();
         tokio::task::spawn_blocking(move || {
@@ -223,23 +217,18 @@ impl VmAdapter for OrchestratorAdapter {
             .collect())
     }
 
-    async fn snapshot_volume(
-        &self,
-        _request: &Json,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn snapshot_volume(&self, _request: &Json) -> std::result::Result<Json, AdapterError> {
         Err(AdapterError {
             code: ErrorCode::NotSupported,
-            message: "local VmOrchestrator does not expose a block-volume snapshot primitive".into(),
+            message: "local VmOrchestrator does not expose a block-volume snapshot primitive"
+                .into(),
             permanent: true,
             retry_hint_ms: None,
             details: None,
         })
     }
 
-    async fn snapshot_vm(
-        &self,
-        request: &Json,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn snapshot_vm(&self, request: &Json) -> std::result::Result<Json, AdapterError> {
         let vm_id = field(request, "vm_id").ok_or_else(|| AdapterError {
             code: ErrorCode::ProtocolError,
             message: "missing `vm_id` for snapshot_vm".into(),
@@ -263,10 +252,7 @@ impl VmAdapter for OrchestratorAdapter {
         Ok(serde_json::json!({"snapshot_id": snap}))
     }
 
-    async fn restore(
-        &self,
-        request: &Json,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn restore(&self, request: &Json) -> std::result::Result<Json, AdapterError> {
         let vm_id = field(request, "vm_id").ok_or_else(|| AdapterError {
             code: ErrorCode::ProtocolError,
             message: "missing `vm_id` for restore".into(),
@@ -297,10 +283,7 @@ impl VmAdapter for OrchestratorAdapter {
         Ok(serde_json::json!({"vm_id": vm_id, "new_vm_id_differs_from_target": false}))
     }
 
-    async fn attach_disk(
-        &self,
-        _request: &Json,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn attach_disk(&self, _request: &Json) -> std::result::Result<Json, AdapterError> {
         Err(AdapterError {
             code: ErrorCode::NotSupported,
             message: "local VmOrchestrator does not expose attach_disk in v1".into(),

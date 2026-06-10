@@ -154,7 +154,7 @@ impl Response {
 }
 
 // Re-exports for convenience.
-pub use battery::{contract_test_battery, ContractTestReport, OpReport};
+pub use battery::{ContractTestReport, OpReport, contract_test_battery};
 pub use error::{Error, ErrorCode};
 
 #[cfg(test)]

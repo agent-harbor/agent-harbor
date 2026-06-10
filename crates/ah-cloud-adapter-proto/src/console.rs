@@ -3,8 +3,8 @@
 
 //! `get_console` (§3.9). OCI-3 multi-shape + AZ-4 expiring URLs.
 
-use crate::auth::Auth;
 use crate::PROTOCOL_VERSION;
+use crate::auth::Auth;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

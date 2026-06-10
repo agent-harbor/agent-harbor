@@ -15,14 +15,13 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 
 use ah_cloud_adapter_proto::{Error as AdapterError, ErrorCode};
-use ah_local_db::{open_in_memory_cv14_only, VmAttemptState, VmLifecycleStore};
+use ah_local_db::{VmAttemptState, VmLifecycleStore, open_in_memory_cv14_only};
 use ah_vm::orchestrator::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmInfo, VmOrchestrator,
-    VmState,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmInfo, VmOrchestrator, VmState,
 };
 use ah_vm_lifecycle::{
+    AH_ATTEMPT_ID_TAG_KEY, ReconciliationOutcome, VmAdapter, VmLifecycleManager,
     local_orchestrator::OrchestratorAdapter, noop::InProcessNoopAdapter, reconcile_orphans,
-    ReconciliationOutcome, VmAdapter, VmLifecycleManager, AH_ATTEMPT_ID_TAG_KEY,
 };
 
 /// (1) The in-flight row exists BEFORE the adapter returns.
@@ -46,7 +45,10 @@ async fn persistence_records_in_flight_before_call() {
         let store = VmLifecycleStore::new(&pool_for_task);
         let manager = VmLifecycleManager::new(adapter_for_task.as_ref(), store);
         manager
-            .provision(&json!({"tags": {AH_ATTEMPT_ID_TAG_KEY: "ignored"}}), Some("sess-x"))
+            .provision(
+                &json!({"tags": {AH_ATTEMPT_ID_TAG_KEY: "ignored"}}),
+                Some("sess-x"),
+            )
             .await
     });
 
@@ -154,10 +156,12 @@ async fn persistence_records_failure() {
     // Look up by querying everything in the table (no listing API
     // for failed rows since the manager owns the attempt id — we
     // re-derive it from the event log).
-    let any = sqlx::query("SELECT attempt_id, state, error_code, error_message FROM vm_provisioning_attempts LIMIT 1")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let any = sqlx::query(
+        "SELECT attempt_id, state, error_code, error_message FROM vm_provisioning_attempts LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     use sqlx::Row;
     let state: String = any.try_get("state").unwrap();
     let code: String = any.try_get("error_code").unwrap();
@@ -224,10 +228,7 @@ async fn reconciliation_marks_no_op_when_cloud_clean() {
     let pool = open_in_memory_cv14_only().await.unwrap();
     let store = VmLifecycleStore::new(&pool);
 
-    let attempt_id = store
-        .record_provisioning_attempt_started("noop", None, "{}")
-        .await
-        .unwrap();
+    let attempt_id = store.record_provisioning_attempt_started("noop", None, "{}").await.unwrap();
 
     // Noop's `list_by_tag` returns empty by default.
     let adapter = InProcessNoopAdapter::new("noop");
@@ -236,7 +237,10 @@ async fn reconciliation_marks_no_op_when_cloud_clean() {
     let report = reconcile_orphans(&store, &adapters).await.unwrap();
 
     assert_eq!(report.entries.len(), 1);
-    assert!(matches!(report.entries[0].outcome, ReconciliationOutcome::NoOp));
+    assert!(matches!(
+        report.entries[0].outcome,
+        ReconciliationOutcome::NoOp
+    ));
     assert!(adapter.destroyed().is_empty());
 
     let row = store.get_attempt(&attempt_id).await.unwrap().unwrap();
@@ -283,10 +287,8 @@ async fn local_backend_wrapped_by_manager_persists_too() {
     // insert a second in_flight row, register the VM in the mock's
     // list_vms output, run the reconciler, and assert that
     // delete_vm got called.
-    let orphan_attempt = store
-        .record_provisioning_attempt_started("tart", None, "{}")
-        .await
-        .unwrap();
+    let orphan_attempt =
+        store.record_provisioning_attempt_started("tart", None, "{}").await.unwrap();
     let orphan_name = OrchestratorAdapter::vm_name_for_attempt(&orphan_attempt);
     orch.seed_vm(VmInfo {
         id: "tart-orphan-id".to_string(),

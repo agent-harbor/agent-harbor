@@ -3,9 +3,9 @@
 
 //! `version` and `probe` ops — protocol negotiation.
 
+use crate::PROTOCOL_VERSION;
 use crate::auth::Auth;
 use crate::capabilities::Capabilities;
-use crate::PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,8 +99,10 @@ mod tests {
 
     #[test]
     fn probe_request_with_target_microversion() {
-        let mut r = ProbeRequest::default();
-        r.target_microversion = Some("2.96".into());
+        let r = ProbeRequest {
+            target_microversion: Some("2.96".into()),
+            ..ProbeRequest::default()
+        };
         let s = serde_json::to_string(&r).unwrap();
         let back: ProbeRequest = serde_json::from_str(&s).unwrap();
         assert_eq!(r, back);

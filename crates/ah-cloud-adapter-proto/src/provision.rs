@@ -3,10 +3,10 @@
 
 //! `provision` op (§3.2) and the supporting types it pulls in.
 
+use crate::PROTOCOL_VERSION;
 use crate::auth::Auth;
 use crate::capabilities::TtlEnforcement;
 use crate::locality::Locality;
-use crate::PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

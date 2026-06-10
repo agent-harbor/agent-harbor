@@ -25,8 +25,8 @@ use ah_cloud_adapter_proto::snapshot::{
 };
 use ah_cloud_adapter_proto::version::{ProbeResponse, VersionResponse};
 use ah_cloud_adapter_proto::watch::{Event, EventKind};
-use ah_cloud_adapter_proto::{Request, Response, PROTOCOL_VERSION};
-use serde_json::{json, Value};
+use ah_cloud_adapter_proto::{PROTOCOL_VERSION, Request, Response};
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
@@ -215,6 +215,8 @@ fn dispatch(req: Request) -> Result<Value, Error> {
             // stdout line as an Event.
             let _ = writeln!(lock, "{line}");
             // Mark "ok" to skip the standard write path below.
+            #[allow(clippy::needless_return)]
+            // explicit return clarifies the sentinel-error control flow
             return Err(Error {
                 code: ErrorCode::InternalError, // sentinel that we handled it
                 message: "__handled__".into(),

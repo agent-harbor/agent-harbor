@@ -78,6 +78,7 @@ impl VmAttemptState {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "in_flight" => Some(VmAttemptState::InFlight),
@@ -301,7 +302,10 @@ impl<'a> VmLifecycleStore<'a> {
         state: VmAttemptState,
     ) -> crate::Result<()> {
         debug_assert!(
-            matches!(state, VmAttemptState::ReconciledOrphan | VmAttemptState::ReconciledNoOp),
+            matches!(
+                state,
+                VmAttemptState::ReconciledOrphan | VmAttemptState::ReconciledNoOp
+            ),
             "mark_attempt_reconciled must move to one of the reconciled_* states; got {:?}",
             state
         );
@@ -440,10 +444,7 @@ pub async fn open_in_memory_cv14_only() -> crate::Result<AnyPool> {
     // max_connections = 1 so every query in a test hits the same
     // in-memory database (separate connections to `sqlite::memory:`
     // each get a fresh empty DB).
-    let pool = AnyPoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await?;
+    let pool = AnyPoolOptions::new().max_connections(1).connect("sqlite::memory:").await?;
     apply_cv14_schema(&pool).await?;
     Ok(pool)
 }
@@ -462,11 +463,7 @@ mod tests {
         let store = VmLifecycleStore::new(&pool);
 
         let attempt_id = store
-            .record_provisioning_attempt_started(
-                "tart",
-                Some("sess-1"),
-                r#"{"op":"provision"}"#,
-            )
+            .record_provisioning_attempt_started("tart", Some("sess-1"), r#"{"op":"provision"}"#)
             .await
             .unwrap();
 
@@ -494,10 +491,8 @@ mod tests {
     async fn failure_records_error_code() {
         let pool = fresh_pool().await;
         let store = VmLifecycleStore::new(&pool);
-        let attempt_id = store
-            .record_provisioning_attempt_started("hetzner", None, "{}")
-            .await
-            .unwrap();
+        let attempt_id =
+            store.record_provisioning_attempt_started("hetzner", None, "{}").await.unwrap();
         store
             .record_provisioning_attempt_failed(&attempt_id, "quota_exceeded", "no vCPUs left")
             .await
@@ -513,14 +508,8 @@ mod tests {
         let pool = fresh_pool().await;
         let store = VmLifecycleStore::new(&pool);
 
-        let in_flight = store
-            .record_provisioning_attempt_started("aws", None, "{}")
-            .await
-            .unwrap();
-        let done = store
-            .record_provisioning_attempt_started("aws", None, "{}")
-            .await
-            .unwrap();
+        let in_flight = store.record_provisioning_attempt_started("aws", None, "{}").await.unwrap();
+        let done = store.record_provisioning_attempt_started("aws", None, "{}").await.unwrap();
         store
             .record_provisioning_attempt_succeeded(&done, Some("vm-z"), "{}")
             .await
@@ -535,10 +524,8 @@ mod tests {
     async fn mark_reconciled_sets_terminal_state() {
         let pool = fresh_pool().await;
         let store = VmLifecycleStore::new(&pool);
-        let attempt_id = store
-            .record_provisioning_attempt_started("tart", None, "{}")
-            .await
-            .unwrap();
+        let attempt_id =
+            store.record_provisioning_attempt_started("tart", None, "{}").await.unwrap();
         store
             .mark_attempt_reconciled(&attempt_id, VmAttemptState::ReconciledOrphan)
             .await
@@ -552,10 +539,8 @@ mod tests {
     async fn events_round_trip() {
         let pool = fresh_pool().await;
         let store = VmLifecycleStore::new(&pool);
-        let attempt_id = store
-            .record_provisioning_attempt_started("noop", None, "{}")
-            .await
-            .unwrap();
+        let attempt_id =
+            store.record_provisioning_attempt_started("noop", None, "{}").await.unwrap();
         store
             .record_event(
                 &attempt_id,

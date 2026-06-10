@@ -3,9 +3,9 @@
 
 //! `snapshot_volume` and `snapshot_vm` (§3.6–3.7).
 
+use crate::PROTOCOL_VERSION;
 use crate::auth::Auth;
 use crate::capabilities::ImageVisibility;
-use crate::PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

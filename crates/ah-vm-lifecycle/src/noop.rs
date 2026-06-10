@@ -10,11 +10,11 @@
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use serde_json::{json, Value as Json};
+use serde_json::{Value as Json, json};
 
 use ah_cloud_adapter_proto::{Error as AdapterError, ErrorCode};
 
-use crate::{manager::VmAdapter, ListedVm, AH_ATTEMPT_ID_TAG_KEY};
+use crate::{AH_ATTEMPT_ID_TAG_KEY, ListedVm, manager::VmAdapter};
 
 /// Recorded invocation against the noop. Tests use this to assert
 /// that `provision` ran before the `in_flight` row was finalized
@@ -102,10 +102,7 @@ impl VmAdapter for InProcessNoopAdapter {
         &self.name
     }
 
-    async fn provision(
-        &self,
-        request: &Json,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn provision(&self, request: &Json) -> std::result::Result<Json, AdapterError> {
         self.record("provision", request.clone());
 
         // Wait on the optional gate so the test can inspect the
@@ -134,10 +131,7 @@ impl VmAdapter for InProcessNoopAdapter {
         }))
     }
 
-    async fn destroy(
-        &self,
-        vm_id: &str,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn destroy(&self, vm_id: &str) -> std::result::Result<Json, AdapterError> {
         self.record("destroy", json!({"vm_id": vm_id}));
         if self.behaviour.lock().unwrap().fail_destroy {
             return Err(AdapterError {
@@ -159,10 +153,7 @@ impl VmAdapter for InProcessNoopAdapter {
         tag_key: &str,
         tag_value: &str,
     ) -> std::result::Result<Vec<ListedVm>, AdapterError> {
-        self.record(
-            "list",
-            json!({"tag_key": tag_key, "tag_value": tag_value}),
-        );
+        self.record("list", json!({"tag_key": tag_key, "tag_value": tag_value}));
         if tag_key != AH_ATTEMPT_ID_TAG_KEY {
             return Ok(Vec::new());
         }
@@ -183,34 +174,24 @@ impl VmAdapter for InProcessNoopAdapter {
             .collect())
     }
 
-    async fn snapshot_volume(
-        &self,
-        request: &Json,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn snapshot_volume(&self, request: &Json) -> std::result::Result<Json, AdapterError> {
         self.record("snapshot_volume", request.clone());
         Ok(json!({"snapshots": []}))
     }
 
-    async fn snapshot_vm(
-        &self,
-        request: &Json,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn snapshot_vm(&self, request: &Json) -> std::result::Result<Json, AdapterError> {
         self.record("snapshot_vm", request.clone());
-        Ok(json!({"image_id": "noop-image", "source_vm_id": request.get("vm_id"), "source_vm_state_after": "running"}))
+        Ok(
+            json!({"image_id": "noop-image", "source_vm_id": request.get("vm_id"), "source_vm_state_after": "running"}),
+        )
     }
 
-    async fn restore(
-        &self,
-        request: &Json,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn restore(&self, request: &Json) -> std::result::Result<Json, AdapterError> {
         self.record("restore", request.clone());
         Ok(json!({"vm_id": "noop-vm-restored", "new_vm_id_differs_from_target": true}))
     }
 
-    async fn attach_disk(
-        &self,
-        request: &Json,
-    ) -> std::result::Result<Json, AdapterError> {
+    async fn attach_disk(&self, request: &Json) -> std::result::Result<Json, AdapterError> {
         self.record("attach_disk", request.clone());
         Ok(json!({"disk_handle": "noop-disk", "hot_plug": true}))
     }

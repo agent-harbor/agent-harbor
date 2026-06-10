@@ -3,11 +3,11 @@
 
 //! `build_image` (§3.11). DO-3 / OS-5 / CV1 gap.
 
+use crate::PROTOCOL_VERSION;
 use crate::auth::Auth;
 use crate::capabilities::ImageVisibility;
 use crate::provision::Architecture;
 use crate::snapshot::SharedWith;
-use crate::PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,18 +47,11 @@ pub enum BuildImageSource {
     },
     /// AWS `CreateImage` from running instance; Azure `Generalize` +
     /// `CaptureImage`; etc.
-    Vm {
-        vm_id: String,
-        mode: VmCaptureMode,
-    },
+    Vm { vm_id: String, mode: VmCaptureMode },
     /// Promote an existing volume snapshot to a bootable image.
-    VolumeSnapshot {
-        snapshot_id: String,
-    },
+    VolumeSnapshot { snapshot_id: String },
     /// KubeVirt: register an OCI container-disk image without booting.
-    ContainerDisk {
-        pull_spec: String,
-    },
+    ContainerDisk { pull_spec: String },
 }
 
 /// Mirror of [`crate::snapshot::SnapshotVmMode`] — duplicated so

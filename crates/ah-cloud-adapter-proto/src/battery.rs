@@ -22,8 +22,8 @@ use crate::snapshot::{SnapshotVmResponse, SnapshotVolumeResponse};
 use crate::version::{ProbeResponse, VersionResponse};
 use crate::watch::Event;
 use crate::{
-    auth, capabilities, console, image, lifecycle as lc, locality, provision, restore, snapshot,
-    version, watch, Request, Response, ResponseBody, PROTOCOL_VERSION,
+    PROTOCOL_VERSION, Request, Response, ResponseBody, auth, capabilities, console, image,
+    lifecycle as lc, locality, provision, restore, snapshot, version, watch,
 };
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -53,11 +53,7 @@ impl ContractTestReport {
 
     /// Names of ops that failed; empty when [`Self::all_passed`] is true.
     pub fn failed_ops(&self) -> Vec<String> {
-        self.ops
-            .iter()
-            .filter(|o| !o.passed)
-            .map(|o| o.op.clone())
-            .collect()
+        self.ops.iter().filter(|o| !o.passed).map(|o| o.op.clone()).collect()
     }
 
     pub fn into_panic_on_failure(self) {
@@ -84,6 +80,7 @@ impl ContractTestReport {
 /// Every op in [`Request::canonical_op_names`] is exercised at least
 /// once. `watch_events` is exercised by writing a request, reading at
 /// most one event (or `StreamEnd`), then dropping stdin to signal EOF.
+#[allow(clippy::vec_init_then_push)] // sequential push-builder is more readable
 pub fn contract_test_battery(adapter_binary: &Path) -> ContractTestReport {
     let mut ops: Vec<OpReport> = Vec::new();
 
@@ -185,12 +182,7 @@ pub fn contract_test_battery(adapter_binary: &Path) -> ContractTestReport {
     }
 }
 
-fn run_simple_op<F>(
-    adapter_binary: &Path,
-    op: &str,
-    request: Request,
-    validate: F,
-) -> OpReport
+fn run_simple_op<F>(adapter_binary: &Path, op: &str, request: Request, validate: F) -> OpReport
 where
     F: FnOnce(&Value) -> Result<(), String>,
 {
@@ -201,7 +193,7 @@ where
                 op: op.into(),
                 passed: false,
                 detail: format!("could not serialise request: {e}"),
-            }
+            };
         }
     };
 
@@ -261,7 +253,7 @@ fn run_watch_events(adapter_binary: &Path) -> OpReport {
                 op: "watch_events".into(),
                 passed: false,
                 detail: format!("serialise: {e}"),
-            }
+            };
         }
     };
 
@@ -277,7 +269,7 @@ fn run_watch_events(adapter_binary: &Path) -> OpReport {
                 op: "watch_events".into(),
                 passed: false,
                 detail: format!("spawn: {e}"),
-            }
+            };
         }
     };
 
@@ -309,14 +301,14 @@ fn run_watch_events(adapter_binary: &Path) -> OpReport {
                 op: "watch_events".into(),
                 passed: false,
                 detail: format!("non-zero exit: {status:?}; stdout: {stdout_buf:?}"),
-            }
+            };
         }
         Err(e) => {
             return OpReport {
                 op: "watch_events".into(),
                 passed: false,
                 detail: format!("wait: {e}"),
-            }
+            };
         }
     }
 
@@ -349,9 +341,7 @@ fn run_watch_events(adapter_binary: &Path) -> OpReport {
         OpReport {
             op: "watch_events".into(),
             passed: false,
-            detail: format!(
-                "adapter exited without StreamEnd event; stdout: {stdout_buf:?}"
-            ),
+            detail: format!("adapter exited without StreamEnd event; stdout: {stdout_buf:?}"),
         }
     }
 }
@@ -403,11 +393,7 @@ fn run_unknown_op(adapter_binary: &Path) -> OpReport {
     }
 }
 
-fn invoke_once(
-    adapter_binary: &Path,
-    payload: &str,
-    timeout: Duration,
-) -> Result<String, String> {
+fn invoke_once(adapter_binary: &Path, payload: &str, timeout: Duration) -> Result<String, String> {
     let mut child = Command::new(adapter_binary)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -416,9 +402,7 @@ fn invoke_once(
         .map_err(|e| format!("spawn: {e}"))?;
 
     if let Some(stdin) = child.stdin.as_mut() {
-        stdin
-            .write_all(payload.as_bytes())
-            .map_err(|e| format!("write: {e}"))?;
+        stdin.write_all(payload.as_bytes()).map_err(|e| format!("write: {e}"))?;
     }
     drop(child.stdin.take());
 
@@ -437,9 +421,7 @@ fn invoke_once(
             Err(e) => return Err(format!("try_wait: {e}")),
         }
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("wait_with_output: {e}"))?;
+    let out = child.wait_with_output().map_err(|e| format!("wait_with_output: {e}"))?;
     String::from_utf8(out.stdout).map_err(|e| format!("non-utf8 stdout: {e}"))
 }
 
@@ -465,8 +447,8 @@ fn validate_version(value: &Value) -> Result<(), String> {
 }
 
 fn validate_probe(value: &Value) -> Result<(), String> {
-    let _: ProbeResponse = serde_json::from_value(value.clone())
-        .map_err(|e| format!("decode ProbeResponse: {e}"))?;
+    let _: ProbeResponse =
+        serde_json::from_value(value.clone()).map_err(|e| format!("decode ProbeResponse: {e}"))?;
     Ok(())
 }
 
@@ -498,8 +480,8 @@ fn validate_destroy(value: &Value) -> Result<(), String> {
 }
 
 fn validate_list(value: &Value) -> Result<(), String> {
-    let _: ListResponse = serde_json::from_value(value.clone())
-        .map_err(|e| format!("decode ListResponse: {e}"))?;
+    let _: ListResponse =
+        serde_json::from_value(value.clone()).map_err(|e| format!("decode ListResponse: {e}"))?;
     Ok(())
 }
 

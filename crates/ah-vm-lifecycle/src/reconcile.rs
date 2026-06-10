@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use ah_local_db::{VmAttemptState, VmLifecycleStore, VmProvisioningAttempt};
 
-use crate::{Result, VmAdapter, AH_ATTEMPT_ID_TAG_KEY};
+use crate::{AH_ATTEMPT_ID_TAG_KEY, Result, VmAdapter};
 
 /// One entry in the reconciliation report. Tells the operator
 /// exactly what happened to one `in_flight` row.
@@ -132,10 +132,7 @@ async fn reconcile_one<'a>(
         });
     };
 
-    let listed = match adapter
-        .list_by_tag(AH_ATTEMPT_ID_TAG_KEY, &attempt.attempt_id)
-        .await
-    {
+    let listed = match adapter.list_by_tag(AH_ATTEMPT_ID_TAG_KEY, &attempt.attempt_id).await {
         Ok(v) => v,
         Err(err) => {
             return Ok(AttemptReconciliation {

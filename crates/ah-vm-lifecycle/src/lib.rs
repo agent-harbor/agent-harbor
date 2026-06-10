@@ -53,7 +53,9 @@ pub mod noop;
 pub mod reconcile;
 
 pub use manager::{VmAdapter, VmLifecycleManager};
-pub use reconcile::{reconcile_orphans, AttemptReconciliation, ReconciliationOutcome, ReconciliationReport};
+pub use reconcile::{
+    AttemptReconciliation, ReconciliationOutcome, ReconciliationReport, reconcile_orphans,
+};
 
 use serde::{Deserialize, Serialize};
 

@@ -3,9 +3,9 @@
 
 //! `restore` (§3.8, §10).
 
+use crate::PROTOCOL_VERSION;
 use crate::auth::Auth;
 use crate::locality::Locality;
-use crate::PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

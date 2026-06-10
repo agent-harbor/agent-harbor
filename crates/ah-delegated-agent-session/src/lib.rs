@@ -47,6 +47,7 @@
 pub mod engagement;
 pub mod error;
 pub mod manager;
+pub mod outbound;
 pub mod reaper;
 pub mod sandbox;
 pub mod scope_key;
@@ -64,6 +65,13 @@ pub use engagement::{
 pub use error::{SessionError, TerminationReason};
 pub use manager::{
     InboundOutcome, SessionBootstrap, SessionHandle, SessionLookupKey, SessionManager,
+};
+pub use outbound::{
+    Attachment, OutboundAuditWriter, OutboundDecision, OutboundDispatcher, OutboundReceipt,
+    OutboundRejectReason, OutboundTransport, PendingOutbound, StoreBackedOutboundAuditWriter,
+    StubProductionOutboundTransport, TestOutboundAuditWriter, TestOutboundRejectedEntry,
+    TestOutboundSentEntry, TestOutboundTransport, TestSendCall, TransportError,
+    detect_impersonation,
 };
 pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper};
 pub use sandbox::{

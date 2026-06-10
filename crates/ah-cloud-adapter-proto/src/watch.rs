@@ -8,8 +8,8 @@
 //! until the adapter is signalled or stdin closes. The adapter writes
 //! a final `Event { kind: StreamEnd, .. }` before exiting cleanly.
 
-use crate::auth::Auth;
 use crate::PROTOCOL_VERSION;
+use crate::auth::Auth;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -102,10 +102,7 @@ mod tests {
     #[test]
     fn spot_interruption_event_roundtrip() {
         let mut details = BTreeMap::new();
-        details.insert(
-            "instance_action".into(),
-            json!("terminate"),
-        );
+        details.insert("instance_action".into(), json!("terminate"));
         let e = Event {
             ts: "2026-06-10T00:01:00Z".into(),
             vm_id: "vm-1".into(),

@@ -590,7 +590,8 @@
 
 ** F.8: Outbound policy -- autonomous mode
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-10
    :depends_on: F.6
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Outbound policy and draft approval workflow"]]
    :END:
@@ -600,14 +601,54 @@
    Verifies the happy path before F.9 layers the approval gate on
    top.
 
+   F.8 ships [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][crates/ah-delegated-agent-session/src/outbound.rs]]:
+   =OutboundDispatcher= with identity-boundary checks
+   (=cannot_impersonate= regex first cut), per-install allowlist
+   enforcement, =OutboundPolicy::Autonomous= + the
+   =Hybrid.autonomous_kinds= subset routed through =OutboundTransport=,
+   plus =StoreBackedOutboundAuditWriter= for the =outbound= and
+   =policy_violation= rows.  =StubProductionOutboundTransport= holds
+   the F.10 wiring slot.  =DraftForApproval= and the non-autonomous
+   Hybrid kinds reject with =KindNotAllowedInAutonomousMode= +
+   =f9_pending=true= so the F.9 milestone can flip them to the draft
+   path without re-shaping the rejection contract.
+
 *** Verification
     - test_name: autonomous_outbound_proceeds_to_send
-      description: Autonomous policy: outbound passes through output_filters, dispatches to AMPA outbound/send; audit log records "sent".  (Spec verification point 22.)
-      status: planned
+      description: Autonomous policy: outbound passes through output_filters, dispatches to AMPA outbound/send; audit log records "sent".  (Spec verification point 22.)  F.8 proves the dispatch + audit half via =outbound_autonomous_dispatches_to_transport_and_audits= (unit) + =outbound_dispatcher_e2e_autonomous_dispatch= (integration, real DB).  The output_filters chain is covered separately by F.11.
+      status: passing
+
+    - test_name: outbound_rejects_install_not_in_allowlist
+      description: An outbound aimed at an =install_id= not in =DelegatedAgent::ampa_adapter_installs= is rejected with =InstallNotInAllowlist=; transport is never called; =policy_violation= audit row carries the offending install id.
+      status: passing
+
+    - test_name: outbound_rejects_impersonation_in_body
+      description: An outbound whose body matches an impersonation pattern (=I am X=, =On behalf of X=, etc.) against a name in =DelegatedAgent::cannot_impersonate= is rejected with =ImpersonationAttempted=.  First cut of the identity-boundary regex filter; LLM-eval layer ships later.  Case-insensitive variant covered by =outbound_impersonation_detection_case_insensitive=; mention-without-verb-pattern false-positive avoidance covered by =outbound_impersonation_no_match_when_name_in_body_without_verb_pattern=.
+      status: passing
+
+    - test_name: outbound_hybrid_kind_in_autonomous_set_dispatches
+      description: =OutboundPolicy::Hybrid {autonomous_kinds: [Boost]}= dispatches a =Boost= outbound through the autonomous path.  Covers the Hybrid happy-path branch of verification point 27 (the draft branch lands in F.9).
+      status: passing
+
+    - test_name: outbound_hybrid_kind_not_in_autonomous_set_rejects_with_f9_note
+      description: =OutboundPolicy::Hybrid {autonomous_kinds: [Boost]}= rejects a =Post= outbound with =KindNotAllowedInAutonomousMode= + an audit-row =f9_pending: true= note.  F.9 will flip this branch to =DraftForApproval=.
+      status: passing
+
+    - test_name: outbound_draft_for_approval_rejects_with_f9_note
+      description: =OutboundPolicy::DraftForApproval= rejects every outbound in F.8 with the same =f9_pending: true= note.  Proves F.8 surfaces a stable rejection contract that F.9 will replace with the draft-queue path; the test will be flipped to a Drafted assertion in F.9.
+      status: passing
+
+    - test_name: outbound_transport_error_is_recorded
+      description: A =TransportError= from the AMPA install surfaces as =Rejected(TransportError)= with a =policy_violation= audit row carrying the adapter diagnostic.  Covers the failure path of the autonomous branch.
+      status: passing
 
     - test_name: rest_outbound_policy_put_replaces
-      description: PUT /api/v1/delegated-agents/{id}/outbound-policy fully replaces the configured policy.
-      status: planned
+      description: PUT /api/v1/delegated-agents/{id}/outbound-policy fully replaces the configured policy.  REST sub-endpoint not added in F.8 (the F.1+F.2 PATCH endpoint already updates the policy field).  Dedicated PUT lands together with F.9's =/drafts= REST surface where the full policy-replace workflow makes sense.
+      status: pending
+
+    - test_name: outbound_via_real_ampa_install
+      description: Autonomous outbound under a real AMPA install (E.4 mock primitive) reaches the adapter's =outbound/send= hook; audit records the wire payload.  F.8 only ships =StubProductionOutboundTransport= (returns an explicit F.10 cross-reference error) -- the real wiring is F.10's =outbound_via_ampa_install_real_send= verification.
+      status: pending
 
 ** F.9: Outbound policy -- DraftForApproval
    :PROPERTIES:
