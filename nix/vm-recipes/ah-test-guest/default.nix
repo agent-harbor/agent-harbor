@@ -456,7 +456,7 @@ in
         Running the AH test suite inside the guest (M36 just test-in-vm):
           ssh -p ${toString sshPort} -i ssh-key/id_ed25519 ${username}@localhost
           # Inside the guest:
-          git clone https://github.com/blocksense-network/agent-harbor /home/${username}/agent-harbor
+          git clone https://github.com/agent-harbor/agent-harbor /home/${username}/agent-harbor
           cd /home/${username}/agent-harbor
           source ~/.cargo/env
           just test-in-vm

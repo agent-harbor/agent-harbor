@@ -342,6 +342,13 @@ impl<'a> DelegatedAgentsStore<'a> {
         Self { pool }
     }
 
+    /// Internal accessor used by sibling modules (e.g.
+    /// [`crate::pending_drafts`]) that extend the store with additional
+    /// CRUD methods.  Not part of the public API.
+    pub(crate) fn pool(&self) -> &AnyPool {
+        self.pool
+    }
+
     // -----------------------------------------------------------------
     // delegated_agents CRUD
     // -----------------------------------------------------------------
@@ -497,7 +504,8 @@ impl<'a> DelegatedAgentsStore<'a> {
                    cost_budget_per_month_usd,
                    display_name, avatar_url, bio, cannot_impersonate,
                    audit_log_level, audit_retention_days,
-                   allow_lower_tier_sandbox, allow_wildcard_egress
+                   allow_lower_tier_sandbox, allow_wildcard_egress,
+                   paused_due_to_cost_budget
             FROM delegated_agents
             WHERE tenant_id = ?
             "#,
@@ -1033,6 +1041,67 @@ impl<'a> DelegatedAgentsStore<'a> {
         }
     }
 
+    /// Find the most recent session row for a given agent + scope_key
+    /// regardless of state.  Returns the row with the largest
+    /// `started_at` (ties broken by id).
+    ///
+    /// Used by the F.14 continuity-across-expiry path: when the
+    /// engagement gateway looks up `(agent_id, scope_key)` and finds no
+    /// non-terminal session, it still needs to know whether a prior
+    /// session existed (e.g. an Expired one) so it can emit the
+    /// `session_recreated_after_expiry` audit event and prime the
+    /// system prompt with a continuity hint.
+    pub async fn find_latest_session_by_scope_any_state(
+        &self,
+        delegated_agent_id: &str,
+        scope_key: &str,
+    ) -> Result<Option<DelegatedAgentSession>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, delegated_agent_id, scope_key, sandbox_handle, workspace_path,
+                   executor_id, started_at, last_activity_at, expires_at,
+                   message_count, state, state_payload
+            FROM delegated_agent_sessions
+            WHERE delegated_agent_id = ?
+              AND scope_key = ?
+            ORDER BY started_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(delegated_agent_id)
+        .bind(scope_key)
+        .fetch_optional(self.pool)
+        .await?;
+        match row {
+            Some(r) => Ok(Some(map_session_row(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Count all session rows (any state) for a given agent + scope_key.
+    /// Used by the F.14 continuity-across-expiry path to populate
+    /// `ContinuityHint::prior_session_id_count`.
+    pub async fn count_sessions_for_scope(
+        &self,
+        delegated_agent_id: &str,
+        scope_key: &str,
+    ) -> Result<u32> {
+        let row = sqlx::query(
+            r#"
+            SELECT COUNT(*) AS n
+            FROM delegated_agent_sessions
+            WHERE delegated_agent_id = ?
+              AND scope_key = ?
+            "#,
+        )
+        .bind(delegated_agent_id)
+        .bind(scope_key)
+        .fetch_one(self.pool)
+        .await?;
+        let n: i64 = row.try_get("n")?;
+        clamp_u32(n, "count_sessions_for_scope")
+    }
+
     /// List all non-terminal sessions for an agent.
     pub async fn list_active_sessions(
         &self,
@@ -1287,6 +1356,556 @@ impl<'a> DelegatedAgentsStore<'a> {
             next_page_cursor,
         })
     }
+
+    // -----------------------------------------------------------------
+    // delegated_agent_audit_log (Phase F.12 self-reflection read paths)
+    // -----------------------------------------------------------------
+
+    /// Read-only audit-log view scoped per the agent's
+    /// `self_reflection_scope` config.  Returns most-recent-first.
+    ///
+    /// Visibility rules (one switch on [`SelfReflectionScope`]):
+    /// - [`SelfReflectionScope::OwnActivity`] → no scope filter beyond
+    ///   `(tenant_id, delegated_agent_id)`; the agent sees every audit
+    ///   entry it has ever produced inside its tenant.
+    /// - [`SelfReflectionScope::OwnThreadsOnly`] → restricted to the
+    ///   current session's entries (`session_id = current_session_id`).
+    ///   When the caller is OUTSIDE a live session
+    ///   (`current_session_id = None`), returns an empty `Vec` because
+    ///   the agent has no thread context to anchor visibility to.  This
+    ///   is the strict per-session view called for by verification
+    ///   point 32: an agent with `OwnThreadsOnly` cannot see entries
+    ///   from any thread other than its current one.
+    /// - [`SelfReflectionScope::OwnTenantHistory`] → tenant-wide
+    ///   visibility for marketing agents that opt in.  All audit rows
+    ///   belonging to any delegated agent in the same tenant.
+    ///
+    /// Tenant isolation is enforced at the SQL layer: every WHERE
+    /// includes `da.tenant_id = ?`.
+    ///
+    /// Ordering: most-recent first (`ts DESC, id DESC`).
+    pub async fn read_audit_log_for_self_reflection(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        scope: SelfReflectionScope,
+        current_session_id: Option<&str>,
+        current_scope_key: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<AuditLogEntry>> {
+        validate_tenant_id(tenant_id)?;
+        let limit = clamp_audit_limit(limit);
+        // `current_scope_key` is only meaningful when the caller asks
+        // for thread-scoped visibility; we still accept it here so the
+        // surface mirrors the spec, but it does not affect the SQL.
+        let _ = current_scope_key;
+
+        match scope {
+            SelfReflectionScope::OwnActivity => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
+                           al.kind, al.payload, al.redactions_applied
+                    FROM delegated_agent_audit_log al
+                    JOIN delegated_agents da ON da.id = al.delegated_agent_id
+                    WHERE da.tenant_id = ?
+                      AND al.delegated_agent_id = ?
+                    ORDER BY al.ts DESC, al.id DESC
+                    LIMIT ?
+                    "#,
+                )
+                .bind(tenant_id)
+                .bind(agent_id)
+                .bind(limit as i64)
+                .fetch_all(self.pool)
+                .await?;
+                rows.iter().map(map_audit_log_row).collect()
+            }
+            SelfReflectionScope::OwnThreadsOnly => {
+                // The agent sees rows whose `session_id` belongs to one
+                // of its own sessions (i.e. one of its scope_keys), AND
+                // — when the caller is inside a live session — the
+                // session must be the current one.  When
+                // `current_session_id` is `None`, return empty: the
+                // agent has no session context.
+                let Some(session_id) = current_session_id else {
+                    return Ok(Vec::new());
+                };
+                let rows = sqlx::query(
+                    r#"
+                    SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
+                           al.kind, al.payload, al.redactions_applied
+                    FROM delegated_agent_audit_log al
+                    JOIN delegated_agents da ON da.id = al.delegated_agent_id
+                    WHERE da.tenant_id = ?
+                      AND al.delegated_agent_id = ?
+                      AND al.session_id = ?
+                    ORDER BY al.ts DESC, al.id DESC
+                    LIMIT ?
+                    "#,
+                )
+                .bind(tenant_id)
+                .bind(agent_id)
+                .bind(session_id)
+                .bind(limit as i64)
+                .fetch_all(self.pool)
+                .await?;
+                rows.iter().map(map_audit_log_row).collect()
+            }
+            SelfReflectionScope::OwnTenantHistory => {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
+                           al.kind, al.payload, al.redactions_applied
+                    FROM delegated_agent_audit_log al
+                    JOIN delegated_agents da ON da.id = al.delegated_agent_id
+                    WHERE da.tenant_id = ?
+                    ORDER BY al.ts DESC, al.id DESC
+                    LIMIT ?
+                    "#,
+                )
+                .bind(tenant_id)
+                .bind(limit as i64)
+                .fetch_all(self.pool)
+                .await?;
+                rows.iter().map(map_audit_log_row).collect()
+            }
+        }
+    }
+
+    /// Read-only audit-log view scoped to a specific thread
+    /// (`scope_key`), subject to the agent's
+    /// [`SelfReflectionScope`] visibility.
+    ///
+    /// Returns most-recent-first.
+    ///
+    /// Visibility rules:
+    /// - [`SelfReflectionScope::OwnActivity`] → no additional gating;
+    ///   the agent may read any thread it has audited inside its tenant.
+    /// - [`SelfReflectionScope::OwnThreadsOnly`] → `target_scope_key`
+    ///   must exist in [`delegated_agent_sessions`] for `agent_id`;
+    ///   otherwise the result is empty.
+    /// - [`SelfReflectionScope::OwnTenantHistory`] → no additional
+    ///   gating; the agent may read any thread under any other agent
+    ///   in its tenant.
+    ///
+    /// When the caller supplies `current_scope_key` AND the agent is in
+    /// [`SelfReflectionScope::OwnThreadsOnly`], an additional guardrail
+    /// requires `target_scope_key == current_scope_key`; if they
+    /// disagree the result is empty.  This is the strict "session-only"
+    /// semantics the spec calls for: an agent in a live session must not
+    /// page through *other* threads, even ones it owns.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_audit_log_for_thread(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        scope: SelfReflectionScope,
+        current_session_id: Option<&str>,
+        current_scope_key: Option<&str>,
+        target_scope_key: &str,
+        limit: u32,
+    ) -> Result<Vec<AuditLogEntry>> {
+        validate_tenant_id(tenant_id)?;
+        let _ = current_session_id;
+        let limit = clamp_audit_limit(limit);
+
+        // Gate by visibility *before* SQL.
+        match scope {
+            SelfReflectionScope::OwnActivity | SelfReflectionScope::OwnTenantHistory => {
+                // No additional scope_key gating beyond the
+                // target_scope_key filter applied in SQL below.
+            }
+            SelfReflectionScope::OwnThreadsOnly => {
+                // Strict per-session enforcement when the caller is in a
+                // live session: only the *current* thread is visible.
+                if let Some(current) = current_scope_key {
+                    if current != target_scope_key {
+                        return Ok(Vec::new());
+                    }
+                }
+                // Otherwise (no current session context, OR caller asked
+                // for one of the agent's own past threads), require the
+                // thread to belong to one of the agent's sessions.
+                let exists: Option<i64> = sqlx::query_scalar(
+                    r#"
+                    SELECT 1
+                    FROM delegated_agent_sessions
+                    WHERE delegated_agent_id = ?
+                      AND scope_key = ?
+                    LIMIT 1
+                    "#,
+                )
+                .bind(agent_id)
+                .bind(target_scope_key)
+                .fetch_optional(self.pool)
+                .await?;
+                if exists.is_none() {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+
+        // Restrict by `target_scope_key` via the sessions join — the
+        // audit log carries `session_id`, not `scope_key`, so we resolve
+        // sessions whose `scope_key` matches.  Two visibility flavours:
+        //  - `OwnActivity` / `OwnThreadsOnly` restrict to the named agent.
+        //  - `OwnTenantHistory` opens up to any agent in the tenant.
+        let rows = match scope {
+            SelfReflectionScope::OwnTenantHistory => {
+                sqlx::query(
+                    r#"
+                    SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
+                           al.kind, al.payload, al.redactions_applied
+                    FROM delegated_agent_audit_log al
+                    JOIN delegated_agents da ON da.id = al.delegated_agent_id
+                    JOIN delegated_agent_sessions s ON s.id = al.session_id
+                    WHERE da.tenant_id = ?
+                      AND s.scope_key = ?
+                    ORDER BY al.ts DESC, al.id DESC
+                    LIMIT ?
+                    "#,
+                )
+                .bind(tenant_id)
+                .bind(target_scope_key)
+                .bind(limit as i64)
+                .fetch_all(self.pool)
+                .await?
+            }
+            SelfReflectionScope::OwnActivity | SelfReflectionScope::OwnThreadsOnly => {
+                sqlx::query(
+                    r#"
+                    SELECT al.id, al.delegated_agent_id, al.session_id, al.ts,
+                           al.kind, al.payload, al.redactions_applied
+                    FROM delegated_agent_audit_log al
+                    JOIN delegated_agents da ON da.id = al.delegated_agent_id
+                    JOIN delegated_agent_sessions s ON s.id = al.session_id
+                    WHERE da.tenant_id = ?
+                      AND al.delegated_agent_id = ?
+                      AND s.scope_key = ?
+                    ORDER BY al.ts DESC, al.id DESC
+                    LIMIT ?
+                    "#,
+                )
+                .bind(tenant_id)
+                .bind(agent_id)
+                .bind(target_scope_key)
+                .bind(limit as i64)
+                .fetch_all(self.pool)
+                .await?
+            }
+        };
+        rows.iter().map(map_audit_log_row).collect()
+    }
+
+    // -----------------------------------------------------------------
+    // delegated_agent_outbound_counters + delegated_agent_cost_ledger
+    // (Phase F.13 -- rate quotas + cost budget)
+    // -----------------------------------------------------------------
+
+    /// Atomically increment one outbound counter and return the new
+    /// count.  sqlx-Any's SQLite path has been seen to lose ON CONFLICT
+    /// DO UPDATE RETURNING under some configurations (the RETURNING
+    /// value comes back but the row is not persisted on the conflict
+    /// branch). Use a two-step pattern: INSERT-OR-IGNORE then UPDATE,
+    /// then SELECT for the final value.
+    pub async fn increment_outbound_counter(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        bucket_kind: &str,
+        bucket_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        validate_tenant_id(tenant_id)?;
+        let now_str = now.to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO delegated_agent_outbound_counters (
+                tenant_id, agent_id, bucket_kind, bucket_key, count, created_at
+            ) VALUES (?, ?, ?, ?, 0, ?)
+            ON CONFLICT (tenant_id, agent_id, bucket_kind, bucket_key) DO NOTHING
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(bucket_kind)
+        .bind(bucket_key)
+        .bind(&now_str)
+        .execute(self.pool)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE delegated_agent_outbound_counters
+            SET count = count + 1
+            WHERE tenant_id = ? AND agent_id = ?
+              AND bucket_kind = ? AND bucket_key = ?
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(bucket_kind)
+        .bind(bucket_key)
+        .execute(self.pool)
+        .await?;
+        let new_count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT count FROM delegated_agent_outbound_counters
+            WHERE tenant_id = ? AND agent_id = ?
+              AND bucket_kind = ? AND bucket_key = ?
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(bucket_kind)
+        .bind(bucket_key)
+        .fetch_one(self.pool)
+        .await?;
+        if new_count < 0 {
+            return Err(Error::generic(format!(
+                "negative count read back for ({tenant_id}, {agent_id}, {bucket_kind}, {bucket_key}): {new_count}"
+            )));
+        }
+        Ok(new_count as u64)
+    }
+
+    /// Read one outbound counter without incrementing it.  Returns 0
+    /// when no row exists for that bucket.
+    pub async fn read_outbound_counter(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        bucket_kind: &str,
+        bucket_key: &str,
+    ) -> Result<u64> {
+        validate_tenant_id(tenant_id)?;
+        let row: Option<i64> = sqlx::query_scalar(
+            r#"
+            SELECT count FROM delegated_agent_outbound_counters
+            WHERE tenant_id = ? AND agent_id = ?
+              AND bucket_kind = ? AND bucket_key = ?
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(bucket_kind)
+        .bind(bucket_key)
+        .fetch_optional(self.pool)
+        .await?;
+        match row {
+            Some(c) if c < 0 => Err(Error::generic(format!(
+                "negative count in counter row for ({tenant_id}, {agent_id}, {bucket_kind}, {bucket_key}): {c}"
+            ))),
+            Some(c) => Ok(c as u64),
+            None => Ok(0),
+        }
+    }
+
+    /// Atomically add to the monthly cost ledger and return the new
+    /// total in cents.
+    pub async fn add_cost_cents(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        period_month: &str,
+        cents: i64,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        validate_tenant_id(tenant_id)?;
+        // sqlx-Any has been seen to mis-handle ON CONFLICT DO UPDATE
+        // RETURNING under SQLite (the RETURNING value comes back but
+        // the row is not persisted on the conflict branch).  Use a
+        // two-step pattern: INSERT-OR-IGNORE first, then UPDATE to
+        // accumulate, then SELECT the final value.  All three
+        // statements run on the same pool; on SQLite the pool
+        // serializes them so the math is consistent.
+        let now_str = now.to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO delegated_agent_cost_ledger (
+                tenant_id, agent_id, period_month, cost_cents, last_event_at
+            ) VALUES (?, ?, ?, 0, ?)
+            ON CONFLICT (tenant_id, agent_id, period_month) DO NOTHING
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(period_month)
+        .bind(&now_str)
+        .execute(self.pool)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE delegated_agent_cost_ledger
+            SET cost_cents = cost_cents + ?,
+                last_event_at = ?
+            WHERE tenant_id = ? AND agent_id = ? AND period_month = ?
+            "#,
+        )
+        .bind(cents)
+        .bind(&now_str)
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(period_month)
+        .execute(self.pool)
+        .await?;
+        let new_total: i64 = sqlx::query_scalar(
+            r#"
+            SELECT cost_cents FROM delegated_agent_cost_ledger
+            WHERE tenant_id = ? AND agent_id = ? AND period_month = ?
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(period_month)
+        .fetch_one(self.pool)
+        .await?;
+        Ok(new_total)
+    }
+
+    /// Read the current month's cost ledger total in cents.  Returns 0
+    /// when no row exists yet.
+    pub async fn read_cost_total_cents(
+        &self,
+        tenant_id: &str,
+        agent_id: &str,
+        period_month: &str,
+    ) -> Result<i64> {
+        validate_tenant_id(tenant_id)?;
+        let row: Option<i64> = sqlx::query_scalar(
+            r#"
+            SELECT cost_cents FROM delegated_agent_cost_ledger
+            WHERE tenant_id = ? AND agent_id = ? AND period_month = ?
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(agent_id)
+        .bind(period_month)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(row.unwrap_or(0))
+    }
+
+    /// Set the `paused_due_to_cost_budget` flag on the agent row.
+    /// Idempotent.  Used by the F.13 QuotaGate when it observes a
+    /// cost-budget exhaustion event.  Does NOT change `status` --
+    /// that's a separate operator concern (the agent might be
+    /// configured to auto-pause on cost exhaustion via a follow-on
+    /// policy, but F.13 only sets the persistent flag the QuotaGate
+    /// reads on the next inbound).
+    pub async fn set_paused_due_to_cost_budget(
+        &self,
+        agent_id: &str,
+        tenant_id: &str,
+        paused: bool,
+    ) -> Result<()> {
+        validate_tenant_id(tenant_id)?;
+        let now = Utc::now();
+        let result = sqlx::query(
+            r#"
+            UPDATE delegated_agents
+            SET paused_due_to_cost_budget = ?, updated_at = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(i64::from(paused))
+        .bind(now.to_rfc3339())
+        .bind(agent_id)
+        .bind(tenant_id)
+        .execute(self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(Error::generic(format!(
+                "delegated agent {agent_id} not found in tenant"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Prune audit-log entries that have aged past
+    /// `audit_retention_days` for the given agent. Rows older than the
+    /// cutoff are removed when `audit_log_level = FullTrace` is NOT
+    /// set; for `Summary` profile we replace the payload with a
+    /// `{"redacted": true}` marker but keep the event metadata so
+    /// retention reapers don't lose the audit-fingerprint of the row.
+    ///
+    /// Returns `(deleted, redacted)`.
+    pub async fn prune_audit_log_for_retention(
+        &self,
+        agent_id: &str,
+        tenant_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(u64, u64)> {
+        validate_tenant_id(tenant_id)?;
+        let agent = match self.get_agent(agent_id, tenant_id).await? {
+            Some(a) => a,
+            None => {
+                return Err(Error::generic(format!(
+                    "delegated agent {agent_id} not found in tenant"
+                )));
+            }
+        };
+        let retention_days = agent.audit_retention_days;
+        let cutoff = now - chrono::Duration::days(i64::from(retention_days));
+        let cutoff_str = cutoff.to_rfc3339();
+        match agent.audit_log_level {
+            AuditLogLevel::FullTrace => {
+                // FullTrace retains content within the window.  Outside
+                // the window we still drop the row -- retention is a
+                // hard cap.
+                let result = sqlx::query(
+                    r#"
+                    DELETE FROM delegated_agent_audit_log
+                    WHERE delegated_agent_id = ? AND ts < ?
+                    "#,
+                )
+                .bind(agent_id)
+                .bind(&cutoff_str)
+                .execute(self.pool)
+                .await?;
+                Ok((result.rows_affected(), 0))
+            }
+            AuditLogLevel::Detailed => {
+                // Detailed retains content within the window and drops
+                // rows outside the window (same as FullTrace at the
+                // boundary; richer payload while live).
+                let result = sqlx::query(
+                    r#"
+                    DELETE FROM delegated_agent_audit_log
+                    WHERE delegated_agent_id = ? AND ts < ?
+                    "#,
+                )
+                .bind(agent_id)
+                .bind(&cutoff_str)
+                .execute(self.pool)
+                .await?;
+                Ok((result.rows_affected(), 0))
+            }
+            AuditLogLevel::Summary => {
+                // Summary profile retains the event-metadata fingerprint
+                // (id, ts, kind, session_id) but replaces the payload
+                // with a redaction marker so operators can confirm the
+                // event happened without keeping the body around.
+                let redacted = serde_json::json!({"redacted": true});
+                let payload_bytes = serde_json::to_vec(&redacted)?;
+                let result = sqlx::query(
+                    r#"
+                    UPDATE delegated_agent_audit_log
+                    SET payload = ?
+                    WHERE delegated_agent_id = ? AND ts < ?
+                      AND payload != ?
+                    "#,
+                )
+                .bind(&payload_bytes)
+                .bind(agent_id)
+                .bind(&cutoff_str)
+                .bind(&payload_bytes)
+                .execute(self.pool)
+                .await?;
+                Ok((0, result.rows_affected()))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1307,7 +1926,8 @@ const SELECT_AGENT_SQL: &str = r#"
            cost_budget_per_month_usd,
            display_name, avatar_url, bio, cannot_impersonate,
            audit_log_level, audit_retention_days,
-           allow_lower_tier_sandbox, allow_wildcard_egress
+           allow_lower_tier_sandbox, allow_wildcard_egress,
+           paused_due_to_cost_budget
     FROM delegated_agents
     WHERE id = ? AND tenant_id = ?
 "#;
@@ -1362,6 +1982,7 @@ fn map_agent_row(row: &sqlx::any::AnyRow) -> Result<DelegatedAgent> {
     let audit_retention_days: i64 = row.try_get("audit_retention_days")?;
     let allow_lower_tier_sandbox: i64 = row.try_get("allow_lower_tier_sandbox")?;
     let allow_wildcard_egress: i64 = row.try_get("allow_wildcard_egress")?;
+    let paused_due_to_cost_budget: i64 = row.try_get("paused_due_to_cost_budget")?;
 
     let status = DelegatedAgentStatus::from_db_str(&status_str)
         .ok_or_else(|| Error::generic(format!("invalid status in DB: {status_str:?}")))?;
@@ -1430,6 +2051,7 @@ fn map_agent_row(row: &sqlx::any::AnyRow) -> Result<DelegatedAgent> {
         audit_retention_days: clamp_u32(audit_retention_days, "audit_retention_days")?,
         allow_lower_tier_sandbox: allow_lower_tier_sandbox != 0,
         allow_wildcard_egress: allow_wildcard_egress != 0,
+        paused_due_to_cost_budget: paused_due_to_cost_budget != 0,
     })
 }
 

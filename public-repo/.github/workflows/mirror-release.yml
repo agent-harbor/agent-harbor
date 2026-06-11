@@ -1,9 +1,9 @@
 # Copyright 2026 Schelling Point Labs Inc
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 #
 # Mirror Release from Private Repository
 #
-# This workflow is triggered by the private blocksense-network/agent-harbor
+# This workflow is triggered by the private agent-harbor/agent-harbor
 # repository's release pipeline. It can also be manually dispatched to
 # re-mirror a specific release.
 #
@@ -13,7 +13,7 @@
 # tasks like updating download URLs in documentation.
 #
 # Prerequisites (GitHub Secrets):
-#   PRIVATE_REPO_TOKEN  - PAT with contents:read on blocksense-network/agent-harbor
+#   PRIVATE_REPO_TOKEN  - PAT with contents:read on agent-harbor/agent-harbor
 #                         Only needed if using repository_dispatch to pull artifacts
 
 name: Mirror Release
@@ -83,7 +83,7 @@ jobs:
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
-          PRIVATE_REPO="blocksense-network/agent-harbor"
+          PRIVATE_REPO="agent-harbor/agent-harbor"
 
           echo "Downloading release artifacts from ${PRIVATE_REPO}..."
           mkdir -p dist

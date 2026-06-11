@@ -17,7 +17,7 @@
 #                 Can be:
 #                 - Local image name (e.g., 'agent-harbor:latest')
 #                 - Path to a tarball (e.g., 'result-docker')
-#                 - Remote image (e.g., 'ghcr.io/blocksense-network/agent-harbor:latest')
+#                 - Remote image (e.g., 'ghcr.io/agent-harbor/agent-harbor:latest')
 #
 # Prerequisites:
 #   - Docker (or a compatible container runtime) must be available.

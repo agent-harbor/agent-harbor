@@ -1,6 +1,6 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
- * SPDX-License-Identifier: AGPL-3.0-only
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 import type { ReactNode } from 'react';

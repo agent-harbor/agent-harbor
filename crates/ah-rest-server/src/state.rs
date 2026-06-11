@@ -2159,6 +2159,53 @@ pub struct AppState {
     /// behavior). Tests inject a [`crate::executor_routing::StaticExecutorRouter`].
     pub executor_session_router:
         Option<std::sync::Arc<dyn crate::executor_routing::ExecutorSessionRouter>>,
+
+    /// Delegated Agent Layer (Phase F.10) — outbound transport used by
+    /// the `/drafts/{did}/approve` + `/edit-then-send` REST handlers
+    /// for send-on-approve completion. `None` falls back to "decide
+    /// only" semantics: the REST handler flips the draft row's
+    /// decision but does not invoke the AMPA install transport.
+    /// Tests inject a [`TestOutboundTransport`] to exercise the
+    /// transport-success / transport-failure / receipt-recording
+    /// paths end-to-end through HTTP.
+    ///
+    /// Production deployments wire a [`ProductionOutboundTransport`]
+    /// over a real [`InstallResolver`]; until the per-channel-type
+    /// sender wiring lands (Phase G/H/J), the resolver hands back
+    /// stub senders that surface a deferred-follow-on TransportError
+    /// so the REST handler returns 202 Accepted with a note.
+    ///
+    /// [`TestOutboundTransport`]:
+    /// ah_delegated_agent_session::TestOutboundTransport
+    /// [`ProductionOutboundTransport`]:
+    /// ah_delegated_agent_session::ProductionOutboundTransport
+    /// [`InstallResolver`]:
+    /// ah_delegated_agent_session::InstallResolver
+    pub delegated_agent_outbound_transport:
+        Option<std::sync::Arc<dyn ah_delegated_agent_session::OutboundTransport>>,
+
+    /// Delegated Agent Layer (Phase F.10) — outbound audit writer
+    /// paired with `delegated_agent_outbound_transport`. The
+    /// approve / edit-then-send handlers use this to record the
+    /// `outbound` audit row on success and the `policy_violation`
+    /// row on transport failure. `None` falls back to a store-backed
+    /// writer constructed lazily at handler time when the transport
+    /// is wired.
+    pub delegated_agent_outbound_audit_writer:
+        Option<std::sync::Arc<dyn ah_delegated_agent_session::OutboundAuditWriter>>,
+
+    /// Scheduled Tasks subsystem (Phase S.4) — wakeup channel into the
+    /// background [`ah_scheduled_tasks_runtime::Runner`].  PATCH
+    /// handlers that change a row's `schedule` field send `()` on this
+    /// channel so the Runner re-polls immediately instead of waiting
+    /// out the natural poll interval.
+    ///
+    /// `None` when no scheduler Runner is spawned (e.g. the rest
+    /// server is started without a Runner — currently the default for
+    /// tests that don't exercise the schedule path).  In that case
+    /// PATCH handlers silently skip the wake-up step; the Runner will
+    /// pick up the change on its next poll.
+    pub scheduled_tasks_wakeup_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

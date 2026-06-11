@@ -58,6 +58,48 @@ impl Drop for EnvGuard {
     }
 }
 
+/// SIGKILLs any successor daemon whose PID was published to one of the
+/// test's owned PID files.  Without this, every `activate_installed_version`
+/// call would leak a long-running `ah daemon serve --upgrade-from …`
+/// process on the host — observed as 5+ orphaned daemons consuming ~200 MB
+/// each (and competing with sibling tests for the shared SQLite migration
+/// disk budget) after a single `just test-rust` run.
+struct DaemonReaper {
+    pid_files: Vec<PathBuf>,
+}
+
+impl DaemonReaper {
+    fn new() -> Self {
+        Self {
+            pid_files: Vec::new(),
+        }
+    }
+
+    fn watch(&mut self, pid_file: PathBuf) {
+        self.pid_files.push(pid_file);
+    }
+}
+
+impl Drop for DaemonReaper {
+    fn drop(&mut self) {
+        for path in &self.pid_files {
+            let raw = match fs::read_to_string(path) {
+                Ok(raw) => raw,
+                Err(_) => continue,
+            };
+            let pid_str = serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+                .map(|p| p.to_string());
+            let Some(pid_str) = pid_str else { continue };
+            // SIGTERM first; the daemon's signal handler shuts down cleanly.
+            let _ = std::process::Command::new("kill").arg("-TERM").arg(&pid_str).status();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let _ = std::process::Command::new("kill").arg("-KILL").arg(&pid_str).status();
+        }
+    }
+}
+
 fn init_tracing() {
     let _ = FmtSubscriber::builder()
         .with_env_filter(
@@ -112,6 +154,17 @@ async fn e2e_linux_local_installed_version_real_acp_adapters_survive_activation(
         "AH_PACKAGE_SOURCE_ROOT",
         temp.path().join("empty-package-source").into(),
     );
+    // Redirect the successor daemons' PID file off the user's real
+    // `$XDG_STATE_HOME/agent-harbor/daemon.pid` onto a tempdir-owned path so:
+    //   1. parallel test runs do not clobber a developer-owned daemon.
+    //   2. the reaper below can SIGTERM+SIGKILL the spawned successor at end
+    //      of test, instead of leaking it as a 200 MB orphan.
+    let ah_home_dir = temp.path().join("ah-home");
+    fs::create_dir_all(&ah_home_dir).context("create AH_HOME")?;
+    let _ah_home_guard = EnvGuard::set("AH_HOME", ah_home_dir.clone().into());
+    let pid_file_path = ah_home_dir.join("daemon.pid");
+    let mut daemon_reaper = DaemonReaper::new();
+    daemon_reaper.watch(pid_file_path);
 
     activate_installed_version(&ah_bin, &activation_store, &root_n)
         .await

@@ -105,6 +105,7 @@ pub struct ChannelCommandsRequest {
 pub struct ChannelPrivacyRequest {
     /// Default administrator rights (calls
     /// `setMyDefaultAdministratorRights`).
+    #[schema(value_type = Object)]
     pub default_administrator_rights: ah_bot_manager::ChatAdministratorRights,
     /// Advisory — see the struct-level doc comment.  No Bot API call.
     #[serde(default, skip_serializing_if = "Option::is_none")]

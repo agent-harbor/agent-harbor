@@ -2652,7 +2652,10 @@ controlling TTY is available for tmux.",
                 control_sock_path,
                 spawn_args,
                 spawn_env,
-                overall_timeout: std::time::Duration::from_secs(10),
+                // Generous: a cold daemon start under load runs migrations +
+                // binds sockets and can take tens of seconds while making
+                // progress; giving up early fails to reach a healthy daemon.
+                overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
             };
             let stream = ah_daemon::ensure_daemon_running(opts)
                 .await

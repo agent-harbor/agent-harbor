@@ -44,13 +44,17 @@
 
 #![deny(missing_docs)]
 
+pub mod draft_enqueuer;
 pub mod engagement;
 pub mod error;
 pub mod manager;
 pub mod outbound;
+pub mod output_filter;
+pub mod quota_gate;
 pub mod reaper;
 pub mod sandbox;
 pub mod scope_key;
+pub mod self_reflection;
 pub mod state_machine;
 pub mod system_prompt;
 pub mod tool_gateway;
@@ -59,6 +63,7 @@ pub mod tool_gateway;
 #[doc(hidden)]
 pub mod test_support;
 
+pub use draft_enqueuer::{StoreBackedDraftEnqueuer, build_draft_approval_notification};
 pub use engagement::{
     EngagementDecision, EngagementGateway, EngagementRejectReason, InboundMetadata,
 };
@@ -67,22 +72,41 @@ pub use manager::{
     InboundOutcome, SessionBootstrap, SessionHandle, SessionLookupKey, SessionManager,
 };
 pub use outbound::{
-    Attachment, OutboundAuditWriter, OutboundDecision, OutboundDispatcher, OutboundReceipt,
-    OutboundRejectReason, OutboundTransport, PendingOutbound, StoreBackedOutboundAuditWriter,
-    StubProductionOutboundTransport, TestOutboundAuditWriter, TestOutboundRejectedEntry,
-    TestOutboundSentEntry, TestOutboundTransport, TestSendCall, TransportError,
-    detect_impersonation,
+    ApiNativeSender, Attachment, DraftEnqueuer, DraftEnqueuerError, InstallEndpoint,
+    InstallResolver, InstallResolverError, OutboundAuditWriter, OutboundDecision,
+    OutboundDispatcher, OutboundReceipt, OutboundRejectReason, OutboundTransport, PendingOutbound,
+    ProductionOutboundTransport, STUB_API_NATIVE_DEFERRED_MESSAGE,
+    STUB_UI_AUTOMATION_DEFERRED_MESSAGE, StoreBackedOutboundAuditWriter,
+    StubProductionApiNativeSender, StubProductionOutboundTransport,
+    StubProductionUiAutomationSender, TestApiNativeSendCall, TestApiNativeSender,
+    TestDraftEnqueuer, TestDraftEnqueuerCall, TestInstallResolver, TestOutboundAuditWriter,
+    TestOutboundDraftedEntry, TestOutboundRejectedEntry, TestOutboundSentEntry,
+    TestOutboundTransport, TestSendCall, TestUiAutomationSendCall, TestUiAutomationSender,
+    TransportError, UiAutomationSender, detect_impersonation,
 };
-pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper};
+pub use output_filter::{
+    CompileError as OutputFilterCompileError, FilterDecision, FilteredBody, MutationRecord,
+    OutputFilterChain, REDACTED_PLACEHOLDER,
+};
+pub use quota_gate::{
+    BucketKind, InMemoryQuotaStore, QuotaDecision, QuotaError, QuotaGate, QuotaRejectReason,
+    QuotaStore, StoreBackedQuotaStore, day_bucket_key, hour_bucket_key, month_bucket_key,
+    per_target_day_bucket_key,
+};
+pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper, reap_idle_sessions};
 pub use sandbox::{
     ProvisionCall, SandboxError, SandboxHandle, SandboxProvisioner, StubSandboxProvisioner,
     TeardownCall,
 };
 pub use scope_key::{ScopeKeyInputs, compute_scope_key};
+pub use self_reflection::{
+    AuditReader, SelfReflectionError, SelfReflectionTool, StoreBackedAuditReader,
+};
 pub use state_machine::SessionStateMachine;
 pub use system_prompt::{
-    AssembleError, AssembledSystemPrompt, MISSING_AGENTS_MD_PLACEHOLDER, SYSTEM_PROMPT_TEMPLATE,
-    SystemPromptAssembler, wrap_untrusted_input,
+    AssembleError, AssembledSystemPrompt, CONTINUITY_HINT_HEADER, ContinuityHint,
+    MISSING_AGENTS_MD_PLACEHOLDER, SYSTEM_PROMPT_TEMPLATE, SystemPromptAssembler,
+    wrap_untrusted_input,
 };
 pub use tool_gateway::{
     AcceptedInvocation, AuditWriter, AuditWriterError, StoreBackedAuditWriter, TestAuditEntry,

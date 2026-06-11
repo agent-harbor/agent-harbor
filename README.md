@@ -1,6 +1,6 @@
 # Agent Harbor
 
-[![CI Status](https://img.shields.io/github/actions/workflow/status/blocksense-network/agent-harbor/ci-badge.yml?branch=main&style=for-the-badge)](https://github.com/blocksense-network/agent-harbor/actions/workflows/ci.yml?query=event%3Amerge_group)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/agent-harbor/agent-harbor/ci-badge.yml?branch=main&style=for-the-badge)](https://github.com/agent-harbor/agent-harbor/actions/workflows/ci.yml?query=event%3Amerge_group)
 [![License](https://img.shields.io/badge/License-AGPL_v3-blue.svg?style=for-the-badge)](https://opensource.org/license/agpl-v3)
 [![Docs](https://img.shields.io/badge/Docs-Nextra-blue?style=for-the-badge&logo=nextra)](https://docs.agent-harbor.com)
 
@@ -83,7 +83,7 @@ Coming Soon
 Install [Nix](https://nixos.org/download) on your system and install the application
 
 ```bash
-nix profile install github:blocksense-network/agent-harbor
+nix profile install github:agent-harbor/agent-harbor
 ```
 
 > [!NOTE]
@@ -101,13 +101,13 @@ Agent Harbor is available as a Docker image for server deployments and CI/CD pip
 
 ```bash
 # Pull the image
-docker pull ghcr.io/blocksense-network/agent-harbor:latest
+docker pull ghcr.io/agent-harbor/agent-harbor:latest
 
 # Run ah --version
-docker run --rm ghcr.io/blocksense-network/agent-harbor --version
+docker run --rm ghcr.io/agent-harbor/agent-harbor --version
 
 # Start the WebUI on port 3000
-docker run -d -p 3000:3000 ghcr.io/blocksense-network/agent-harbor webui --host 0.0.0.0
+docker run -d -p 3000:3000 ghcr.io/agent-harbor/agent-harbor webui --host 0.0.0.0
 ```
 
 For more advanced usage with docker-compose, see [packaging/docker/docker-compose.yml](./packaging/docker/docker-compose.yml).
@@ -139,7 +139,7 @@ Manual plugin-manager snippets are also supported:
 ```lua
 -- lazy.nvim
 {
-  "blocksense-network/agent-harbor",
+  "agent-harbor/agent-harbor",
   name = "agent-harbor.nvim",
   rtp = "ide-plugins/nvim",
   config = function()
@@ -149,7 +149,7 @@ Manual plugin-manager snippets are also supported:
 
 -- packer.nvim
 use {
-  "blocksense-network/agent-harbor",
+  "agent-harbor/agent-harbor",
   as = "agent-harbor.nvim",
   rtp = "ide-plugins/nvim",
   config = function()
@@ -160,7 +160,7 @@ use {
 
 ```vim
 " vim-plug
-Plug 'blocksense-network/agent-harbor', { 'rtp': 'ide-plugins/nvim' }
+Plug 'agent-harbor/agent-harbor', { 'rtp': 'ide-plugins/nvim' }
 lua require('agent-harbor').setup({})
 ```
 

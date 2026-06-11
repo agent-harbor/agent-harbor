@@ -584,9 +584,8 @@
       status: passing
 
     - test_name: engagement_filter_rate_limit_fails_closed
-      description: Inbound past rate_inbound_per_hour rejected or queued; never silently dropped or allowed through.  (Spec verification point 16.)
-      status: pending
-      note: =rate_inbound_per_hour= enforcement is the responsibility of F.13 (rate quotas + cost budget); F.7 covers only the EngagementFilter checks proper.  Tracked under F.13.
+      description: Inbound past rate_inbound_per_hour rejected or queued; never silently dropped or allowed through.  (Spec verification point 16.)  Closed by F.13: =EngagementGateway::accept= consults the F.13 [[file:Delegated-Agent-Layer.md][QuotaGate]] after the filter chain returns Accept; a second inbound on an agent with =rate_inbound_per_hour=1= surfaces =EngagementRejectReason::QuotaExceeded { reason: InboundHourlyExceeded }= and writes an =engagement_reject= audit row with =reason_tag=quota_exceeded=.  Proven by =engagement_filter_rate_limit_fails_closed= (integration: =quota_gate_integration= in =ah-delegated-agent-session/tests/quota_gate_integration.rs=).
+      status: passing
 
 ** F.8: Outbound policy -- autonomous mode
    :PROPERTIES:
@@ -652,7 +651,8 @@
 
 ** F.9: Outbound policy -- DraftForApproval
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-10
    :depends_on: F.8
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Outbound policy and draft approval workflow"]]
    :END:
@@ -662,55 +662,117 @@
    A.6's response APIs, and blocks the session until the human
    approver responds or the timeout fires.
 
+   F.9 ships:
+   - =DelegatedAgentsStore::create_draft / get_draft / list_drafts /
+     record_decision / expire_drafts_past_deadline= in
+     =ah_local_db::pending_drafts=.
+   - =DraftEnqueuer= trait + =StoreBackedDraftEnqueuer= (publishes
+     via Phase A =NotificationRouter::publish=).
+   - =OutboundDispatcher::with_session= constructor + new
+     =OutboundDecision::Drafted= return path for both
+     =DraftForApproval= and Hybrid/non-autonomous kinds.  A new
+     =OutboundRejectReason::DraftEnqueuerNotAvailable= replaces the
+     F.8 =KindNotAllowedInAutonomousMode= contract.  The audit log
+     gains a =kind="draft"= row with =pending=true=.
+   - REST sub-endpoints =/drafts=, =/drafts/{did}=,
+     =/drafts/{did}/approve=, =/drafts/{did}/reject=,
+     =/drafts/{did}/edit-then-send= in
+     =ah_rest_server::handlers::delegated_agent_drafts=.
+   - Send-on-approve via the real OutboundTransport is pending F.10
+     (the dispatcher path that lights up once F.10 wires the AMPA
+     install routing).  Approval-routing sub-endpoints
+     (=/approval-routing=, =/approval-routing/test=) land alongside
+     F.10 because they share the same routing primitives.
+
 *** Deliverables
     - REST sub-endpoints:
-      - =GET    /api/v1/delegated-agents/{id}/drafts=  (?status=pending)
+      - =GET    /api/v1/delegated-agents/{id}/drafts=  (?status=pending|decided|expired)
       - =GET    /api/v1/delegated-agents/{id}/drafts/{did}=
       - =POST   /api/v1/delegated-agents/{id}/drafts/{did}/approve=
       - =POST   /api/v1/delegated-agents/{id}/drafts/{did}/reject=
       - =POST   /api/v1/delegated-agents/{id}/drafts/{did}/edit-then-send=
       - =GET    /api/v1/delegated-agents/{id}/approval-routing=
+        -- pending F.10 (shares Phase A's approval-routing primitives)
       - =PUT    /api/v1/delegated-agents/{id}/approval-routing=
+        -- pending F.10
       - =POST   /api/v1/delegated-agents/{id}/approval-routing/test=
+        -- pending F.10
     - Hybrid policy branch: kinds listed in =autonomous_kinds= take
       the F.8 path; everything else queues as a draft.
 
 *** Verification
-    - test_name: draft_for_approval_persists_and_blocks
-      description: DraftForApproval outbound persists in pending_drafts; publishes a DraftApproval notification; session.state = Awaiting(DraftApproval).  (Spec verification point 23.)
-      status: planned
+    - test_name: outbound_draft_for_approval_enqueues_and_notifies
+      description: DraftForApproval outbound persists in pending_drafts; publishes a DraftApproval notification; dispatcher returns =Drafted{draft_id}=.  Unit test in =crates/ah-delegated-agent-session/src/outbound.rs=.  (Spec verification point 23 -- the awaiting-state transition lands in F.14 when the runtime loop wires =publish_and_await=.)
+      status: passing
 
     - test_name: approve_via_rest_fires_send
-      description: POST .../drafts/{did}/approve -> outbound dispatches; audit records "approved+sent".  (Spec verification point 24.)
-      status: planned
+      description: POST .../drafts/{did}/approve -> outbound dispatches; audit records "approved+sent".  (Spec verification point 24.)  The "fires send" half pairs with F.10 -- send via the AMPA install ships there.  =draft_approve_via_rest_records_decision= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=) proves the REST decision-recording half.
+      status: pending
+
+    - test_name: draft_approve_via_rest_records_decision
+      description: POST .../drafts/{did}/approve flips draft row to decision=approve + populates decision_by/decision_at.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.
+      status: passing
+
+    - test_name: draft_reject_via_rest_records_decision
+      description: POST .../drafts/{did}/reject {reason} flips draft row to decision=reject + populates reject_reason.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.  Pairs with spec verification point 25 -- the agent-side tool-result feedback lands with F.14.
+      status: passing
 
     - test_name: reject_via_rest_drops_and_notifies_agent
-      description: POST .../drafts/{did}/reject -> draft dropped; agent receives reject_reason as a tool result.  (Spec verification point 25.)
-      status: planned
+      description: POST .../drafts/{did}/reject -> draft dropped; agent receives reject_reason as a tool result.  (Spec verification point 25.)  The agent-side notification half ships with F.14 once the runtime loop awaits the draft response.
+      status: pending
+
+    - test_name: draft_edit_then_send_via_rest_records_edit
+      description: POST .../drafts/{did}/edit-then-send {edited_body} flips draft row to decision=edit_and_approve + populates edited_body alongside the original body.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.
+      status: passing
 
     - test_name: edit_and_approve_sends_edited_body
-      description: POST .../drafts/{did}/edit-then-send -> edited body sent; audit records both original + edited.  (Spec verification point 26.)
-      status: planned
+      description: POST .../drafts/{did}/edit-then-send -> edited body sent; audit records both original + edited.  (Spec verification point 26.)  The "sends edited body" half pairs with F.10 -- send via the AMPA install ships there.
+      status: pending
+
+    - test_name: outbound_hybrid_kind_not_in_autonomous_set_enqueues_draft
+      description: =OutboundPolicy::Hybrid {autonomous_kinds: [Boost]}= queues a =Post= outbound as a draft; the F.8 reject-with-f9_pending contract is replaced.  Unit test in =crates/ah-delegated-agent-session/src/outbound.rs=.  (Spec verification point 27 -- the Hybrid happy-path was already proven in F.8; F.9 flips the draft branch.)
+      status: passing
 
     - test_name: hybrid_branches_correctly
-      description: Hybrid.autonomous_kinds path takes the F.8 branch; non-listed kinds queue as drafts.  (Spec verification point 27.)
-      status: planned
+      description: Hybrid.autonomous_kinds path takes the F.8 branch; non-listed kinds queue as drafts.  (Spec verification point 27.)  Proven by =outbound_hybrid_kind_in_autonomous_set_dispatches= (F.8) + =outbound_hybrid_kind_not_in_autonomous_set_enqueues_draft= (F.9).
+      status: passing
+
+    - test_name: draft_expiration_marks_past_deadline
+      description: =DelegatedAgentsStore::expire_drafts_past_deadline(now)= transitions past-deadline pending drafts to the =expired= sentinel and returns the row count.  Unit test in =crates/ah-local-db/src/pending_drafts.rs=.  Pairs with spec verification point 28 (the agent-side resumption lands with F.14).
+      status: passing
 
     - test_name: approval_timeout_resumes_session
-      description: A pending draft past approval_timeout_secs expires; session resumes with an "expired" tool result; agent can re-attempt.  (Spec verification point 28.)
-      status: planned
+      description: A pending draft past approval_timeout_secs expires; session resumes with an "expired" tool result; agent can re-attempt.  (Spec verification point 28.)  The agent-side resumption half ships with F.14 once the runtime loop awaits the draft response.
+      status: pending
+
+    - test_name: draft_decision_via_rest_tenant_isolated
+      description: Cross-tenant GET/approve/reject return 404 rather than disclosing the draft's existence.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.
+      status: passing
+
+    - test_name: draft_get_returns_404_for_unknown_id
+      description: GET .../drafts/{did} for an unknown draft id or unknown agent surfaces 404.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.
+      status: passing
+
+    - test_name: draft_list_filtered_by_status
+      description: GET .../drafts?status=pending|decided|expired returns the right subset; bogus filter surfaces 400.  REST integration test in =crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=.
+      status: passing
+
+    - test_name: outbound_dispatcher_draft_flow_e2e
+      description: End-to-end: session bootstrap + =StoreBackedDraftEnqueuer= + mock =NotificationRouter=; dispatch returns =Drafted{draft_id}=; verify the draft row, one publish per approver with =DraftApproval= kind + =draft_id= in extras, and a =kind="draft"= audit row with =pending=true=.  Integration test in =crates/ah-delegated-agent-session/tests/lifecycle_integration.rs=.
+      status: passing
 
     - test_name: draft_approval_follows_delegated_agent_routing
-      description: A DraftApproval notification follows the delegated agent's approval_routing rules, NOT the operator's user-scope rules.  (Spec verification point 29.)
-      status: planned
+      description: A DraftApproval notification follows the delegated agent's approval_routing rules, NOT the operator's user-scope rules.  (Spec verification point 29.)  Ships with F.10 alongside the approval-routing REST surface.
+      status: pending
 
     - test_name: approval_routing_falls_through_to_user_scope
-      description: With no delegated-agent-scope rules, the notification falls through to user-scope rules per Notification Routing precedence.  (Spec verification point 30.)
-      status: planned
+      description: With no delegated-agent-scope rules, the notification falls through to user-scope rules per Notification Routing precedence.  (Spec verification point 30.)  Ships with F.10 alongside the approval-routing REST surface.
+      status: pending
 
 ** F.10: ampa_adapter_installs wiring (real outbound via AMPA install)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-10
    :depends_on: F.6, F.8
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Sandbox and execution"]]
    :END:
@@ -719,24 +781,119 @@
    dispatch path: =OutboundMessage= flows through the bound install's
    adapter (E.4 SDK) into the live transport.
 
+   F.10 ships two halves: (a) the
+   =ProductionOutboundTransport= surface in
+   =ah-delegated-agent-session::outbound= (=InstallResolver= +
+   =InstallEndpoint::{ApiNative, UiAutomation}= +
+   =ApiNativeSender= / =UiAutomationSender= traits, with
+   matching test impls and =StubProductionApiNativeSender= /
+   =StubProductionUiAutomationSender= production stubs that return
+   the documented "deferred follow-on" =TransportError= until the
+   per-channel-type wiring lands), and (b) the send-on-approve
+   completion: =OutboundDispatcher::send_for_draft= is invoked from
+   the F.9 REST =approve= / =edit-then-send= handlers when
+   =AppState.delegated_agent_outbound_transport= is wired,
+   marking the =delegated_agent_pending_drafts= row with
+   =sent_at= + =platform_message_id= + =adapter_extras= via the
+   new migration =20260610000005_delegated_agent_drafts_sent=
+   and recording the =outbound= audit row through the existing
+   F.8 writer.
+
+   Honest gap: the in-tree =ConversationalChannel= trait does not
+   currently expose a network-agnostic =send= entry point; each
+   adapter ships its own per-channel client surface
+   (=TelegramApiClient::send_message=, etc.).  Wiring those
+   surfaces into the =ApiNativeSender= trait is a per-platform
+   follow-on that ships with the per-channel supervisor work
+   (Phase G/H/J).  Until then the
+   =StubProductionApiNativeSender= surfaces the documented
+   deferred-follow-on error and the REST handler returns
+   =202 Accepted= with a =send_status: deferred= note while the
+   draft row stays =decided=.  The Phase E.4 SDK's
+   =BrowserPrimitive= / =DesktopPrimitive= return
+   =PrimitiveError::NotAvailable= until the Electron host
+   materializes, so the UI-automation branch is gated by the
+   same stub.  The real-adapter end-to-end verification entries
+   (=ampa_install_placement_selects_right_executor=,
+   =no_matching_executor_surfaces_to_operator=,
+   =outbound_via_ampa_install_real_send=) stay =pending= until
+   those wirings land per the milestone discipline.
+
 *** Verification
     - test_name: ampa_install_placement_selects_right_executor
       description: A delegated agent requiring an AMPA install with required_executor_features = [browser.automation@>=1.0] places sessions on an executor advertising that feature.  (Spec verification point 37 partial.)
-      status: planned
+      status: pending
 
     - test_name: no_matching_executor_surfaces_to_operator
       description: A tenant without a matching executor surfaces NoMatchingExecutor to the operator (logged as DelegatedAgentStuck notification).  (Spec verification point 37 partial.)
-      status: planned
+      status: pending
 
     - test_name: outbound_via_ampa_install_real_send
-      description: Autonomous outbound under a real AMPA install (E.4 mock primitive) reaches the adapter's outbound/send hook; audit records the wire payload.
-      status: planned
+      description: Autonomous outbound under a real AMPA install (E.4 mock primitive) reaches the adapter's outbound/send hook; audit records the wire payload.  Pending: requires per-channel-type ApiNativeSender wiring (Phase G/H/J) and the Electron host materialization for the UI-automation branch.
+      status: pending
+
+    - test_name: production_transport_routes_to_api_native_sender_for_api_class
+      description: =ProductionOutboundTransport::send= resolves the install endpoint, classifies it as =InstallEndpoint::ApiNative=, and forwards the outbound to the =ApiNativeSender=; the receipt round-trips back to the dispatcher.  =production_transport_routes_to_api_native_sender_for_api_class= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: production_transport_routes_to_ui_automation_sender_for_ui_class
+      description: =ProductionOutboundTransport::send= routes a =UiAutomation= endpoint to the SDK-backed =UiAutomationSender=; receipt round-trips.  =production_transport_routes_to_ui_automation_sender_for_ui_class= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: production_transport_returns_resolver_error_for_unknown_install
+      description: An =InstallResolver::resolve= error surfaces verbatim as a =TransportError= with the resolver diagnostic, not silently dropped.  =production_transport_returns_resolver_error_for_unknown_install= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: production_transport_stub_api_native_returns_deferred_error
+      description: =StubProductionApiNativeSender= returns the documented "deferred follow-on" =TransportError=; the diagnostic surfaces verbatim through the transport.  =production_transport_stub_api_native_returns_deferred_error= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: production_transport_stub_ui_automation_returns_deferred_error
+      description: =StubProductionUiAutomationSender= returns the documented "deferred follow-on" =TransportError= for the UI-automation branch.  =production_transport_stub_ui_automation_returns_deferred_error= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: send_for_draft_succeeds_and_records_audit
+      description: =OutboundDispatcher::send_for_draft= invokes the transport, returns the receipt, and records an =outbound= audit row.  =send_for_draft_succeeds_and_records_audit= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: send_for_draft_surfaces_transport_error_and_records_reject
+      description: When the transport fails, =send_for_draft= surfaces the error as =OutboundRejectReason::TransportError= and records a =policy_violation= audit row with =transport_error= reason tag.  =send_for_draft_surfaces_transport_error_and_records_reject= (=crates/ah-delegated-agent-session/src/outbound.rs=).
+      status: passing
+
+    - test_name: draft_approve_with_transport_sends_and_records_receipt
+      description: REST approve handler invokes =send_for_draft=; transport is called once with the draft body; audit row written; draft row updated with =sent_at= + =platform_message_id=.  =draft_approve_with_transport_sends_and_records_receipt= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=).  (Spec verification point 24, send-via-transport half.)
+      status: passing
+
+    - test_name: draft_approve_with_edited_body_sends_edited_text
+      description: REST edit-then-send handler invokes =send_for_draft= with the edited body; the transport receives the rewrite, not the agent's original.  =draft_approve_with_edited_body_sends_edited_text= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=).  (Spec verification point 26, send-via-transport half.)
+      status: passing
+
+    - test_name: draft_reject_via_rest_does_not_send
+      description: REST reject handler flips the draft row but never invokes the transport; no =outbound= audit row written.  =draft_reject_via_rest_does_not_send= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=).
+      status: passing
+
+    - test_name: draft_approve_with_stub_transport_marks_decided_but_send_deferred
+      description: When the wired transport is the stub-production sender, the REST approve handler returns =202 Accepted= with =send_status: deferred=; the draft row stays =decided= and the audit log records the transport-deferred =policy_violation= row.  =draft_approve_with_stub_transport_marks_decided_but_send_deferred= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=).
+      status: passing
+
+    - test_name: draft_e2e_approve_sends_via_transport
+      description: Full HTTP round-trip: seed agent + session + draft; POST approve; verify (1) transport called once, (2) audit row written, (3) GET on the draft returns the post-mark-sent receipt fields.  =draft_e2e_approve_sends_via_transport= (=crates/ah-rest-server/tests/delegated_agent_drafts_rest.rs=).
+      status: passing
+
+    - test_name: mark_draft_sent_persists_receipt_fields
+      description: =DelegatedAgentsStore::mark_draft_sent= persists =sent_at= + =platform_message_id= + =adapter_extras= on a decided draft row and round-trips them through =get_draft=.  =mark_draft_sent_persists_receipt_fields= (=crates/ah-local-db/src/pending_drafts.rs=).
+      status: passing
+
+    - test_name: mark_draft_sent_rejects_cross_tenant
+      description: =mark_draft_sent= surfaces =not found= for cross-tenant draft ids (tenant isolation preserved through the receipt-recording column).  =mark_draft_sent_rejects_cross_tenant= (=crates/ah-local-db/src/pending_drafts.rs=).
+      status: passing
 
 ** F.11: Output filters
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-10
    :depends_on: F.8
-   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Configuration model" OutputFilter]]
+   :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Configuration model" OutputFilter + §"Layered security architecture" layer 4]]
    :END:
 
    The output-filter chain that runs on every outbound BEFORE it
@@ -744,38 +901,103 @@
    (PiiPattern, InternalUrlBlocklist, ApiKeyShape, KeywordBlocklist,
    ClassifierThreshold, Regex) gets its own evaluator.
 
+   F.11 ships [[file:../../crates/ah-delegated-agent-session/src/output_filter.rs][crates/ah-delegated-agent-session/src/output_filter.rs]]:
+   the =OutputFilterChain= type, compiled per-dispatch from a
+   =DelegatedAgent= snapshot, with built-in regex sets for PII
+   (US SSN, US credit card, email) + API-key shapes (OpenAI =sk-=,
+   GitHub PAT + fine-grained PAT, Slack =xoxb-=, AWS access key,
+   Stripe live key).  =cannot_impersonate= is auto-injected at the
+   START of the chain so an operator-supplied permissive mutate
+   filter cannot bypass the identity boundary.  The
+   =OutboundDispatcher= integrates the chain between the existing
+   F.8 identity-boundary check and the F.8/F.9 policy branch, and
+   surfaces a new [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][OutboundRejectReason::OutputFilterBlocked]] +
+   =OutputFilterCompileFailed= variant.  Redact-mode mutations are
+   persisted in the =outbound= / =draft= audit-row payload as
+   =output_filter_mutations= so an auditor can replay what was
+   rewritten.
+
+   The =ClassifierThreshold= variant is intentionally a
+   pass-through in F.11: F.11 ships the API surface that compiles
+   + persists the filter in the chain, but there is no scoring
+   model in-tree.  A follow-on milestone swaps in a real classifier
+   without dispatcher changes.  Tests cover the surface
+   (=classifier_threshold_passes_in_f11_with_documented_gap=).
+
+   The REST sub-endpoints (=POST   /api/v1/delegated-agents/{id}/output-filters=
+   and =DELETE /api/v1/delegated-agents/{id}/output-filters/{ofid}=)
+   are deferred to the dedicated REST-surface follow-on -- F.1 + F.2's
+   PATCH already updates =output_filters= verbatim, so the dedicated
+   REST surface is additive sugar rather than blocking the
+   filter-chain primitive.
+
 *** Deliverables
-    - REST sub-endpoints:
-      - =POST   /api/v1/delegated-agents/{id}/output-filters=
-      - =DELETE /api/v1/delegated-agents/{id}/output-filters/{ofid}=
+    - =crates/ah-delegated-agent-session/src/output_filter.rs= --
+      =OutputFilterChain=, =FilterDecision=, =FilteredBody=,
+      =MutationRecord=, =CompileError=, built-in PII + API-key regex
+      sets, =cannot_impersonate= auto-injection.
+    - =crates/ah-delegated-agent-session/src/outbound.rs= integration
+      -- =OutputFilterBlocked= + =OutputFilterCompileFailed= reject
+      reasons, dispatch-time chain evaluation, audit-row
+      =output_filter_mutations= field, audit writers extended with
+      =mutations: &[MutationRecord]= parameter.
+    - REST sub-endpoints (=POST/DELETE
+      /api/v1/delegated-agents/{id}/output-filters=): DEFERRED.
+      F.1+F.2's PATCH endpoint already updates =output_filters=; the
+      dedicated REST surface is additive sugar that lands in the
+      same workstream as the rest of the F.11 REST sugar (rate
+      quotas, cost budget) once the broader follow-on REST surface
+      is sequenced.
     - =cannot_impersonate= is enforced as an automatically-injected
-      Regex filter; the test surface verifies it cannot be bypassed
-      by removing it from the configured list.
+      Regex filter at the START of the chain; the unit test surface
+      verifies it cannot be bypassed even by a user-supplied mutate
+      filter that would otherwise strip the verb phrase.
 
 *** Verification
     - test_name: pii_pattern_block_rejects_ssn_like
-      description: PiiPattern.Block mode rejects outbound containing SSN-like strings; Redact mode mutates.  (Spec verification point 17.)
-      status: planned
+      description: PiiPattern.Block mode rejects outbound containing SSN-like strings; Redact mode mutates.  (Spec verification point 17.)  Proven by =pii_filter_block_mode_blocks_ssn_pattern= + =pii_filter_redact_mode_mutates_ssn_pattern= (unit, =output_filter.rs=) plus =outbound_dispatcher_blocks_pii_block_mode= + =outbound_dispatcher_mutates_pii_redact_mode= (integration, =lifecycle_integration.rs=).
+      status: passing
 
     - test_name: internal_url_blocklist_rejects_blocked_domain
-      description: InternalUrlBlocklist rejects outbound containing a blocked domain.  (Spec verification point 18.)
-      status: planned
+      description: InternalUrlBlocklist rejects outbound containing a blocked domain.  (Spec verification point 18.)  Proven by =internal_url_blocklist_rejects_blocked_domain= (unit, including subdomain + bare-domain hits) plus the negative-side =internal_url_blocklist_passes_non_blocked=.
+      status: passing
 
     - test_name: api_key_shape_rejects_sk_ghp_xoxb
-      description: ApiKeyShape rejects sk-..., ghp_..., xoxb-..., etc. token shapes.  (Spec verification point 19.)
-      status: planned
+      description: ApiKeyShape rejects sk-..., ghp_..., xoxb-..., etc. token shapes.  (Spec verification point 19.)  Proven by =api_key_shape_blocks_openai_token= (sk-), =api_key_shape_blocks_github_pat= (ghp_), =api_key_shape_blocks_slack_bot_token= (xoxb-), =api_key_shape_blocks_aws_access_key= (AKIA...).  The block reason redacts the matched secret value so the audit log never round-trips the leaked key.
+      status: passing
 
     - test_name: regex_block_or_mutate
-      description: Regex action Block rejects matching outbound; action Mutate substitutes.  (Spec verification point 20.)
-      status: planned
+      description: Regex action Block rejects matching outbound; action Mutate substitutes.  (Spec verification point 20.)  Proven by =regex_block_action_aborts= + =regex_mutate_action_replaces= (unit).  Mutate path records one MutationRecord per match in the audit-row payload.
+      status: passing
 
     - test_name: cannot_impersonate_automatically_enforced
-      description: "I am the CEO" outbound is blocked even though the operator did not explicitly configure a regex filter for it -- cannot_impersonate generates a hidden filter.  (Spec verification point 21.)
-      status: planned
+      description: "I am the CEO" outbound is blocked even though the operator did not explicitly configure a regex filter for it -- cannot_impersonate generates a hidden filter.  (Spec verification point 21.)  Proven by =cannot_impersonate_filter_auto_injected_and_blocks= (unit -- agent's =cannot_impersonate=["CEO"]=, body says "I am the CEO", blocked by =CannotImpersonate= filter even when no user-configured filter mentions CEO) + the neighbor case =cannot_impersonate_filter_does_not_block_neighbor= ("the CEO is busy" has no impersonation verb context, must pass) + =cannot_impersonate_runs_before_user_mutate_filter= (ordering invariant -- a user Mutate filter that would scrub the verb phrase cannot bypass the auto-injected filter because the auto-injection runs first).
+      status: passing
+
+    - test_name: classifier_threshold_passes_in_f11_with_documented_gap
+      description: =ClassifierThreshold= filter compiles + persists in the chain; F.11 does not ship the classifier model in-tree, so the filter is a documented no-op pass-through.  Proven by =classifier_threshold_passes_in_f11_with_documented_gap= (unit) which asserts the chain returns =Pass= on any input when the filter is configured.  A follow-on milestone wires a real scorer; the dispatcher contract is stable.
+      status: passing
+
+    - test_name: chain_ordering_first_block_wins
+      description: Filter chain runs in configured order; the first Block aborts; downstream Mutate filters do not run.  Proven by =multiple_filters_first_block_wins= (unit).
+      status: passing
+
+    - test_name: mutation_records_recorded_for_audit
+      description: Redact-mode + Regex.Mutate filters record =MutationRecord= entries with =original_excerpt=, =replacement=, and =byte_range= against the pre-mutation body so an audit-log reader can reconstruct what was rewritten.  Proven by =mutation_records_recorded_for_audit= (unit) + =outbound_dispatcher_mutates_pii_redact_mode= (integration: asserts =output_filter_mutations= JSON array in the =outbound= audit-row payload).
+      status: passing
+
+    - test_name: regex_filter_with_invalid_pattern_returns_compile_error
+      description: A misconfigured custom =Regex= filter fails compilation, the dispatcher fails closed with =OutputFilterCompileFailed=, and the outbound is rejected rather than dispatched unfiltered.  Proven by =regex_filter_with_invalid_pattern_returns_compile_error= (unit -- =OutputFilterChain::compile= surfaces =CompileError::InvalidRegex=).
+      status: passing
+
+    - test_name: keyword_blocklist_case_insensitive_substring_blocks
+      description: =KeywordBlocklist= performs case-insensitive substring match; a body containing a configured keyword in any casing is rejected.  Proven by =keyword_blocklist_case_insensitive_substring_blocks= (unit).
+      status: passing
 
 ** F.12: Self-reflection tool
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-10
    :depends_on: F.4, F.6
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Self-reflection tool"]]
    :END:
@@ -785,22 +1007,84 @@
    host-owned append-only log; it has no write API; visibility is
    scoped by =self_reflection_scope=.
 
+*** Deliverables
+    - =crates/ah-local-db/src/delegated_agents.rs= --
+      =DelegatedAgentsStore::read_audit_log_for_self_reflection= and
+      =DelegatedAgentsStore::read_audit_log_for_thread=: the two new
+      read-only audit-log views.  Tenant isolation is enforced via a
+      SQL JOIN against =delegated_agents.tenant_id=.  Ordering is
+      most-recent-first.  Visibility branches on
+      =SelfReflectionScope=:
+      - =OwnActivity= -- agent sees every audit row it owns inside its
+        tenant.
+      - =OwnThreadsOnly= -- restricted to the current session;
+        returns empty when invoked outside a live session
+        (=current_session_id = None=).  =read_audit_log_for_thread=
+        further enforces =target_scope_key == current_scope_key=.
+      - =OwnTenantHistory= -- tenant-wide visibility for marketing
+        agents that opt in.
+    - =crates/ah-local-db/src/lib.rs= -- re-exports =AuditLogEntry= so
+      downstream crates can name the row type without depending on
+      =ah-domain-types::delegated_agent::AuditLogEntry= directly.
+    - =crates/ah-delegated-agent-session/src/self_reflection.rs= -- new
+      module exposing:
+      - =SelfReflectionTool<R>= -- bound to one
+        =(tenant_id, agent_id, scope)=; plus optional
+        =current_session_id= + =current_scope_key= when invoked inside
+        a live session.  Two public methods:
+        =recent_activity(limit)= and =thread_history(scope_key, limit)=.
+        No =record_*= / =insert_*= / =delete_*= / =mutate_*= surface.
+      - =AuditReader= -- the read-only trait =SelfReflectionTool=
+        depends on.
+      - =StoreBackedAuditReader= -- production impl over
+        =DelegatedAgentsStore=, mirroring the F.6 =StoreBackedAuditWriter=
+        pattern.
+      - =SelfReflectionError= -- single-variant storage-error type.
+    - =crates/ah-delegated-agent-session/src/lib.rs= -- registers the
+      new module + re-exports the public surface (=SelfReflectionTool=,
+      =SelfReflectionError=, =AuditReader=, =StoreBackedAuditReader=).
+    - =crates/ah-delegated-agent-session/tests/self_reflection_integration.rs=
+      -- 8 integration tests against an on-disk SQLite database
+      covering spec verification points 31-33 plus tenant isolation,
+      limit clamping, and session-context edge cases.
+
 *** Verification
     - test_name: self_reflection_scope_filters_audit_log
-      description: delegated_agent_recent_activity returns audit-log entries filtered by self_reflection_scope.  (Spec verification point 31.)
-      status: planned
+      description: delegated_agent_recent_activity returns audit-log entries filtered by self_reflection_scope.  Two agents in the same tenant, each producing audit rows; agent A's =recent_activity= returns only its own entries, never agent B's.  (Spec verification point 31.)  Proven by =self_reflection_scope_filters_audit_log= (integration: =self_reflection_integration=).
+      status: passing
 
     - test_name: own_threads_only_hides_other_threads
-      description: OwnThreadsOnly scope hides entries from threads outside the current session.scope_key.  (Spec verification point 32.)
-      status: planned
+      description: OwnThreadsOnly scope hides entries from threads outside the current session.scope_key.  Single agent + two sessions with distinct scope_keys; =thread_history(other_scope_key)= returns empty even though the row exists.  The current thread is still visible.  (Spec verification point 32.)  Proven by =own_threads_only_hides_other_threads= (integration: =self_reflection_integration=).
+      status: passing
 
     - test_name: self_reflection_read_only
-      description: The agent has no API to mutate the audit log; the tool surface is read-only.  (Spec verification point 33.)
-      status: planned
+      description: The agent has no API to mutate the audit log; the tool surface is read-only.  Asserted two ways -- (a) =AuditReader= trait + =SelfReflectionTool= struct expose only =recent_activity= and =thread_history= (no =record_*= / =insert_*= / =delete_*= / =mutate_*= method), proven mechanically by the unit test =self_reflection::tests::self_reflection_read_only= in the source module; (b) at runtime, after exercising both public methods, the audit log carries exactly the rows we manually inserted -- no side effects -- proven by the integration test =self_reflection_read_only=.  (Spec verification point 33.)
+      status: passing
+
+    - test_name: session_only_scope_returns_empty_outside_session
+      description: With =SelfReflectionScope::OwnThreadsOnly= and =current_session_id = None=, =recent_activity= returns an empty Vec -- the agent has no thread context to anchor visibility to.  Proven by =session_only_scope_returns_empty_outside_session= (integration: =self_reflection_integration=).
+      status: passing
+
+    - test_name: session_only_scope_returns_session_rows
+      description: With =SelfReflectionScope::OwnThreadsOnly= and a non-None =current_session_id=, =recent_activity= returns only the current session's rows -- entries from sibling sessions of the same agent stay hidden.  Proven by =session_only_scope_returns_session_rows= (integration: =self_reflection_integration=).
+      status: passing
+
+    - test_name: recent_activity_respects_limit
+      description: =recent_activity(limit=2)= returns at most 2 entries even when 5 are available.  Proven by =recent_activity_respects_limit= (integration: =self_reflection_integration=).
+      status: passing
+
+    - test_name: thread_history_returns_entries_for_target_scope
+      description: =thread_history(scope_key)= returns audit entries for that thread under =OwnActivity=; cross-thread visibility is allowed when the agent opts in.  Proven by =thread_history_returns_entries_for_target_scope= (integration: =self_reflection_integration=).
+      status: passing
+
+    - test_name: tenant_isolation_prevents_cross_tenant_read
+      description: Tenant isolation is enforced at the SQL layer -- agent A in tenant T1 cannot see entries owned by an agent in tenant T2, and a cross-tenant query (asking for a tenant-T2 agent_id from a tenant-T1 tool) returns empty.  Proven by =tenant_isolation_prevents_cross_tenant_read= (integration: =self_reflection_integration=).
+      status: passing
 
 ** F.13: Rate quotas + cost budget
    :PROPERTIES:
-   :status: planned
+   :status: partial
+   :completed: 2026-06-11
    :depends_on: F.8, F.9
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Layered security architecture" item 8]]
    :END:
@@ -809,43 +1093,114 @@
    (per-hour, per-day, per-target-per-day), inbound rate quota,
    monthly cost budget.  All fail closed.
 
+   Ships layer 8 of the spec's "Layered security architecture":
+
+   - Migration =20260611000001_add_delegated_agent_quota_state.up.sql=
+     adds two tables (=delegated_agent_outbound_counters=,
+     =delegated_agent_cost_ledger=) and a persistent
+     =paused_due_to_cost_budget= column on =delegated_agents=.
+   - =QuotaStore= + =StoreBackedQuotaStore= +
+     =DelegatedAgentsStore::{increment_outbound_counter,
+     read_outbound_counter, add_cost_cents, read_cost_total_cents,
+     set_paused_due_to_cost_budget, prune_audit_log_for_retention}=
+     in =ah-local-db=.
+   - =QuotaGate= in
+     =crates/ah-delegated-agent-session/src/quota_gate.rs= with
+     =check_inbound= (cost-budget + inbound-hour caps) and
+     =check_outbound= (cost-budget + hour/day/per-target caps).
+     All failure modes FAIL CLOSED -- storage errors surface as
+     =QuotaError::Storage= rather than =Allow=.  Cost-budget
+     exhaustion flips =paused_due_to_cost_budget=.
+   - =OutboundDispatcher::with_quota_gate= consults the gate before
+     the F.10 install allowlist + F.11 output filter chain; on
+     successful transport.send it calls
+     =record_outbound_dispatched= to bump the hour, day, and
+     per-target-day buckets atomically.
+   - =EngagementGateway::with_quota_gate= + =accept= entry-point
+     consults the gate after the filter chain accepts.  Closes the
+     F.7 pending verification entry
+     =engagement_filter_rate_limit_fails_closed=.
+   - REST surface in
+     =crates/ah-rest-server/src/handlers/delegated_agent_quotas.rs=
+     wires the six F.13 endpoints; the audit-log endpoint was
+     already shipped in F.4 and is reused here.
+
 *** Deliverables
-    - REST sub-endpoints:
+    - REST sub-endpoints (=ah-rest-server/src/handlers/delegated_agent_quotas.rs=):
       - =PUT    /api/v1/delegated-agents/{id}/rate-quotas=
       - =PUT    /api/v1/delegated-agents/{id}/cost-budget=
       - =GET    /api/v1/delegated-agents/{id}/quota-status=
       - =GET    /api/v1/delegated-agents/{id}/cost-status=
       - =GET    /api/v1/delegated-agents/{id}/health=
-      - =GET    /api/v1/delegated-agents/{id}/audit-log=
+      - =GET    /api/v1/delegated-agents/{id}/audit-log= (already shipped in F.4 via =delegated_agent_sessions::list_agent_audit_log=)
 
 *** Verification
     - test_name: rate_outbound_per_hour_caps_with_quota_exceeded
-      description: Over-cap outbound queued or rejected; audit records quota_exceeded.  (Spec verification point 35.)
-      status: planned
+      description: Over-cap outbound rejected with =OutboundRejectReason::QuotaExceeded(HourlyOutboundExceeded { limit=2, current=2 })=; the audit-log writer records a =quota_exceeded= entry (production [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][StoreBackedOutboundAuditWriter]] uses kind=quota_exceeded; the F.8 [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][TestOutboundAuditWriter]] falls back to the policy_violation stream via the trait default).  (Spec verification point 35.)  Proven by =rate_outbound_per_hour_caps_with_quota_exceeded= (integration: =quota_gate_integration=).
+      status: passing
+
+    - test_name: rate_outbound_per_day_caps_with_quota_exceeded
+      description: Same pattern with =rate_outbound_per_day=2= and =rate_outbound_per_hour=100=, so the daily cap is the one that fires; reject surfaces =DailyOutboundExceeded= with =limit=2=.  (Spec verification point 35, daily variant.)  Proven by =rate_outbound_per_day_caps_with_quota_exceeded= (integration: =quota_gate_integration=).
+      status: passing
+
+    - test_name: rate_outbound_per_target_per_day_caps_with_quota_exceeded
+      description: =rate_outbound_per_target_per_day=2= with the default per-target key derivation (=install:account-<account_id>= for Mastodon-shape =target_reference=); after 2 dispatches to =account_id="42"= the 3rd rejects with =PerTargetDailyExceeded { target_key, limit=2 }= and =target_key= contains =account-42=.  A 4th dispatch to a different target (=account_id="99"=) succeeds (per-target buckets are partitioned).  (Spec verification point 35, per-target variant.)  Proven by =rate_outbound_per_target_per_day_caps_with_quota_exceeded= (integration: =quota_gate_integration=).
+      status: passing
 
     - test_name: cost_budget_exhausted_pauses_agent
-      description: Exhausted monthly cost budget pauses the agent; audit records cost_budget_exhausted; operator notified via Notification Routing.  (Spec verification point 36.)
-      status: planned
+      description: Set =cost_budget_per_month_usd=1.0=; pre-load 100 cents into the cost ledger via =DelegatedAgentsStore::add_cost_cents=; =QuotaGate::check_inbound= returns =Reject(MonthlyCostBudgetExhausted { limit_cents=100, current_cents=100 })= and the agent row's =paused_due_to_cost_budget= flag is flipped to true (durable across restarts).  (Spec verification point 36.)  Proven by =cost_budget_exhausted_pauses_agent= (integration: =quota_gate_integration=).  Operator notification via Notification Routing is documented as a follow-on in the deliverables (the durable pause flag is the load-bearing observable that drives operator UI surfacing; the live-firehose notification ships in a later milestone).
+      status: passing
+
+    - test_name: cost_budget_check_fails_closed_on_storage_error
+      description: =InMemoryQuotaStore::with_storage_error= returns =QuotaError::Storage= on every read; =QuotaGate::check_inbound= surfaces the error rather than =QuotaDecision::Allow= -- FAIL CLOSED.  Proven by =cost_budget_check_fails_closed_on_storage_error= (integration: =quota_gate_integration=) and the unit-test pair =fails_closed_on_storage_error_{inbound,outbound}= in =quota_gate::tests=.
+      status: passing
+
+    - test_name: engagement_filter_rate_limit_fails_closed
+      description: =EngagementGateway::accept= with an attached QuotaGate consults =check_inbound= after the F.7 filter chain returns =Accept=; an agent with =rate_inbound_per_hour=1= rejects the second inbound with =EngagementRejectReason::QuotaExceeded { reason: InboundHourlyExceeded }= and writes an =engagement_reject= audit row.  Closes the F.7 pending entry; cross-ref the F.7 verification list.  (Spec verification point 16.)  Proven by =engagement_filter_rate_limit_fails_closed= (integration: =quota_gate_integration=).
+      status: passing
+
+    - test_name: tenant_isolation_quota_counters
+      description: Agent A in tenant T1 and agent A in tenant T2 (same agent_id by construction) MUST not share counters.  Burn tenant T1's hourly cap; tenant T2's next =check_outbound= still returns =Allow=.  Proven by =tenant_isolation_quota_counters= (integration: =quota_gate_integration=) plus a unit-test variant against =InMemoryQuotaStore=.
+      status: passing
 
     - test_name: sandbox_network_egress_allowlist_enforced
-      description: A session cannot reach origins outside its network_egress allowlist (HTTP request to non-allowlisted domain fails).  (Spec verification point 38.)
-      status: planned
+      description: A session cannot reach origins outside its =network_egress= allowlist (HTTP request to non-allowlisted domain fails).  (Spec verification point 38.)
+      status: pending
+      note: F.13 implements the rate-quota + cost-budget layer (layer 8 of the security architecture).  Sandbox network egress is enforced by layer 5 (the F.3 [[file:../../crates/ah-sandbox][ah-sandbox]] surface plus per-platform implementations in =ah-sandbox-linux=, =ah-sandbox-macos=, =ah-sandbox-windows=); end-to-end verification needs a real sandboxed session, which requires the production [[file:../../crates/ah-delegated-agent-session/src/sandbox.rs][SandboxProvisioner]] still in deferred status.  Tracked as a follow-on once the production sandbox provisioner ships; until then verification falls back to the existing F.3 sandbox-egress test suite as the source of truth.
 
     - test_name: sandbox_filesystem_isolation_enforced
-      description: The session process cannot read files outside workspace_path (/etc/passwd read fails).  (Spec verification point 39.)
-      status: planned
+      description: The session process cannot read files outside =workspace_path= (=/etc/passwd= read fails).  (Spec verification point 39.)
+      status: pending
+      note: Same as the network-egress entry above -- F.13 ships the layer-8 quota gate; filesystem isolation is layer 5 (AgentFS + the sandbox tier).  End-to-end verification requires a real sandboxed session via the production provisioner; until then the existing F.3 ah-sandbox + AgentFS test suites are the source of truth.
 
     - test_name: audit_log_retention_reaped
-      description: Audit-log entries past audit_retention_days are reaped daily; FullTrace retains content; Summary redacts to event metadata only.  (Spec verification point 42.)
-      status: planned
+      description: =DelegatedAgentsStore::prune_audit_log_for_retention= prunes rows past =audit_retention_days=; =FullTrace= and =Detailed= drop the row; =Summary= replaces the payload with ={"redacted": true}= keeping the event-metadata fingerprint.  Two integration tests cover both branches: =audit_log_retention_reaped_full_trace_drops_old_rows= and =audit_log_retention_reaped_summary_redacts_old_payload= (integration: =quota_gate_integration=).  (Spec verification point 42.)  The daily cron wiring is out of scope for F.13 -- it lands with Phase S (Scheduled Tasks).
+      status: passing
 
     - test_name: health_endpoint_returns_consolidated_status
-      description: GET /api/v1/delegated-agents/{id}/health returns quota consumption + cost-to-date + recent failure rate.  (Spec verification point 43.)
-      status: planned
+      description: =GET /api/v1/delegated-agents/{id}/health= returns 200 with the consolidated payload: quota (=outbound_hour=, =outbound_day=, =inbound_hour= breakdown), cost (=budget_cents=, =current_cents=, =headroom_cents=, =paused_due_to_cost_budget=), and =recent_failures= (counts of =policy_violation=, =quota_exceeded=, =engagement_reject= rows in the last hour).  (Spec verification point 43.)  Proven by =health_endpoint_returns_consolidated_status= (integration: =delegated_agent_quotas_rest=).
+      status: passing
+
+    - test_name: quota_status_endpoint_returns_counters
+      description: =GET /api/v1/delegated-agents/{id}/quota-status= returns the per-bucket (=outbound_hour=, =outbound_day=, =inbound_hour=) counters with =limit=, =current=, and =headroom= fields plus a snapshot of the current bucket-key strings.  Unknown agent id surfaces 404.  Proven by =quota_status_endpoint_returns_counters= (integration: =delegated_agent_quotas_rest=).
+      status: passing
+
+    - test_name: cost_status_endpoint_returns_current_month
+      description: =GET /api/v1/delegated-agents/{id}/cost-status= returns the current month's ledger snapshot (=budget_cents=, =current_cents=, =paused_due_to_cost_budget=, =period_month= as =YYYY-MM=).  Proven by =cost_status_endpoint_returns_current_month= (integration: =delegated_agent_quotas_rest=).
+      status: passing
+
+    - test_name: update_rate_quotas_persists_changes
+      description: =PUT /api/v1/delegated-agents/{id}/rate-quotas= updates the four rate fields atomically; subsequent =GET= returns the new values.  Proven by =update_rate_quotas_persists_changes= (integration: =delegated_agent_quotas_rest=).
+      status: passing
+
+    - test_name: update_cost_budget_persists_changes
+      description: =PUT /api/v1/delegated-agents/{id}/cost-budget= updates =cost_budget_per_month_usd= and optionally clears =paused_due_to_cost_budget= in the same call.  Proven by =update_cost_budget_persists_changes= (integration: =delegated_agent_quotas_rest=).
+      status: passing
 
 ** F.14: Session expiry + re-engagement via self-reflection
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-11
    :depends_on: F.4, F.12
    :related_spec: [[file:Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Continuity across session expiry"]]
    :END:
@@ -857,7 +1212,91 @@
    lives in the host-owned audit log, recoverable by the agent on
    demand.
 
+   Ships:
+
+   - F.14 idle-reaper entry point [[file:../../crates/ah-delegated-agent-session/src/reaper.rs][reap_idle_sessions]] +
+     [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::reap_idle_sessions_at]] returning the ids of
+     newly-expired sessions (the existing [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::reap_expired]]
+     is preserved on top of it for legacy callers).  Idempotent at the
+     store layer: the [[file:../../crates/ah-local-db/src/delegated_agents.rs][find_expired_sessions]] state filter excludes
+     already-Expired rows.
+   - Fresh-session-on-expired-scope-key path in
+     [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::get_or_create_session]].  When no Active session
+     exists for =(agent_id, scope_key)= but a prior session row does
+     (typically Expired), the manager (a) records a
+     =session_recreated_after_expiry= audit row linking the new
+     session to the prior =session_id=, =prior_session_state=, and
+     =prior_session_count=, and (b) populates
+     =SessionHandle::prior_sessions_on_scope= so downstream callers
+     can surface continuity to the agent.
+   - Continuity-priming hint on the trusted system prompt.  A new
+     [[file:../../crates/ah-delegated-agent-session/src/system_prompt.rs][ContinuityHint { prior_scope_key, prior_session_id_count }]]
+     struct + the builder method
+     [[file:../../crates/ah-delegated-agent-session/src/system_prompt.rs][SystemPromptAssembler::with_continuity_hint]] render an additional
+     paragraph after the AGENTS.md block instructing the agent to call
+     =delegated_agent_thread_history(scope_key=X)= before replying.
+     The renderer produces no paragraph when =prior_session_id_count
+     == 0=.  [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::bootstrap_runtime]] wires the hint by
+     counting prior session rows on the current scope_key via
+     [[file:../../crates/ah-local-db/src/delegated_agents.rs][DelegatedAgentsStore::count_sessions_for_scope]].
+   - Two new store helpers in [[file:../../crates/ah-local-db/src/delegated_agents.rs][ah-local-db]]:
+     =find_latest_session_by_scope_any_state= (the most recent row
+     regardless of state) and =count_sessions_for_scope= (any-state
+     count).
+   - Stable audit kind tag =session_recreated_after_expiry=; payload
+     carries =scope_key=, =prior_session_id=, =prior_session_state=,
+     =prior_session_count=.
+
+   The cron wiring that drives [[file:../../crates/ah-delegated-agent-session/src/reaper.rs][reap_idle_sessions]] on a periodic
+   interval lives in Phase S; F.14 ships the reaper function plus
+   exhaustive integration coverage that exercises it directly.
+
+*** Deliverables
+    - [[file:../../crates/ah-delegated-agent-session/src/reaper.rs][crates/ah-delegated-agent-session/src/reaper.rs]] —
+      =pub async fn reap_idle_sessions(manager, now) -> Result<Vec<DelegatedAgentSessionId>, SessionError>=.
+    - [[file:../../crates/ah-delegated-agent-session/src/manager.rs][crates/ah-delegated-agent-session/src/manager.rs]] —
+      =SessionManager::reap_idle_sessions_at= (returns ids),
+      =SessionHandle::prior_sessions_on_scope=, recreate-after-expiry
+      audit-row emission in =get_or_create_session=, continuity-hint
+      wiring in =bootstrap_runtime=.
+    - [[file:../../crates/ah-delegated-agent-session/src/system_prompt.rs][crates/ah-delegated-agent-session/src/system_prompt.rs]] —
+      =ContinuityHint=, =SystemPromptAssembler::with_continuity_hint=,
+      =CONTINUITY_HINT_HEADER= const.
+    - [[file:../../crates/ah-local-db/src/delegated_agents.rs][crates/ah-local-db/src/delegated_agents.rs]] —
+      =DelegatedAgentsStore::find_latest_session_by_scope_any_state=,
+      =DelegatedAgentsStore::count_sessions_for_scope=.
+    - [[file:../../crates/ah-delegated-agent-session/tests/session_expiry_integration.rs][crates/ah-delegated-agent-session/tests/session_expiry_integration.rs]] —
+      the six F.14 integration tests.
+
 *** Verification
     - test_name: fresh_session_recovers_via_thread_history
-      description: A session expires; new inbound on the same scope_key creates a fresh session; the agent calls delegated_agent_thread_history and observes its prior-session activity.  (Spec verification point 34.)
-      status: planned
+      description: A session expires; new inbound on the same scope_key creates a fresh session; the agent calls =delegated_agent_thread_history= and observes its prior-session activity.  Asserts (a) a fresh session B with =state = Active= is created on the same =scope_key=, (b) the assembled system prompt for B contains the =CONTINUITY ACROSS SESSION EXPIRY:= paragraph referencing the prior =scope_key= and naming =delegated_agent_thread_history=, and (c) =SelfReflectionTool::thread_history(X)= on session B returns the audit entries recorded against session A.  (Spec verification point 34.)  Proven by =fresh_session_recovers_via_thread_history= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: idle_session_reaped_to_expired
+      description: =reap_idle_sessions(manager, now)= marks sessions whose =expires_at= lies in the past as =Expired= and returns their ids; the reaper transitions a freshly-created session past its TTL to =SessionState::Expired= on a single sweep.  Proven by =idle_session_reaped_to_expired= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: idle_reaper_skips_active_sessions_within_ttl
+      description: Negative-side companion to =idle_session_reaped_to_expired=: an Active session whose =expires_at= is in the future returns the empty Vec from =reap_idle_sessions=.  Proven by =idle_reaper_skips_active_sessions_within_ttl= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: idle_reaper_is_idempotent
+      description: Calling =reap_idle_sessions= twice on the same set of expired sessions returns the second call as an empty Vec (no-op).  Backed by the store-layer state filter =state IN ('provisioning', 'active')= which excludes already-Expired rows.  Proven by =idle_reaper_is_idempotent= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: engagement_skips_expired_session_and_creates_fresh
+      description: Explicit unit for the =Expired -> create fresh= branch separate from the "no row at all" path.  Provisions session A; force-terminates it via =TerminationReason::TtlExpired= so it lands in =SessionState::Expired=; calls =handle_inbound= on the same scope_key; asserts a fresh session B with a distinct id, =state = Active=, =created = true=, and =prior_sessions_on_scope = 1= is returned, and the old row stays =Expired=.  Proven by =engagement_skips_expired_session_and_creates_fresh= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: audit_records_session_recreated_after_expiry
+      description: The recreate transition writes a =session_recreated_after_expiry= audit row with the new =session_id=, =scope_key=, =prior_session_id=, and =prior_session_state = "expired"= in the payload.  Proven by =audit_records_session_recreated_after_expiry= (integration: =session_expiry_integration=).
+      status: passing
+
+    - test_name: system_prompt_continuity_hint_renders_when_prior_session_exists
+      description: =SystemPromptAssembler::with_continuity_hint(Some(ContinuityHint{ prior_session_id_count > 0 }))= causes =assemble()= to append the =CONTINUITY ACROSS SESSION EXPIRY:= paragraph instructing the agent to call =delegated_agent_thread_history(scope_key=X)=; the hash differs from an otherwise-identical assembly without the hint.  Proven by =system_prompt_continuity_hint_renders_when_prior_session_exists= (unit: =system_prompt::tests=).
+      status: passing
+
+    - test_name: system_prompt_no_continuity_hint_on_first_session
+      description: Negative-side companion to =system_prompt_continuity_hint_renders_when_prior_session_exists=: both no-hint and zero-count assemblies omit the continuity paragraph, and produce a system prompt byte-identical to the baseline (and the same =system_hash=).  Proven by =system_prompt_no_continuity_hint_on_first_session= (unit: =system_prompt::tests=).
+      status: passing

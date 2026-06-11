@@ -1,0 +1,58 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: CodeTracer Contract Worktree File Edge Cases
+description: >
+  M1 CodeTracer contract scenario for git_worktree session file and diff edge
+  cases. The mock-agent drives real tool execution in the provisioned worktree.
+tags: [e2e, rest, codetracer, git_worktree, session_files, reconnect]
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Exercise CodeTracer git worktree file edge cases.'
+        expectedResponse:
+          sessionId: 'codetracer-contract-m1'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'codetracer-contract-m1'
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: codetracer-m1-worktree-edits
+      args:
+        command: |
+          set -eu
+          rm delete-me.txt
+          git mv old-name.txt renamed-name.txt
+          printf 'renamed base\nrenamed extra\n' > renamed-name.txt
+          printf '\000\237\222\226\377\012' > blob.bin
+          i=0
+          : > large.txt
+          while [ "$i" -lt 240 ]; do
+            printf 'large line %03d\n' "$i" >> large.txt
+            i=$((i + 1))
+          done
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 50
+            content: 'M1 worktree edge edits complete'
+          - type: completion
+            timeMs: 100
+            exitCode: 0
+      result: 'M1 worktree edge edits complete'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Completed the CodeTracer M1 worktree file edge-case edits.'
+
+expect:
+  stopReason: end_turn

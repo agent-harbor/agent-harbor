@@ -1,6 +1,6 @@
 [submodule "platform"]
 	path = platform
 	url = https://github.com/agent-harbor/platform.git
-[submodule "agent-harbor"]
-	path = agent-harbor
-	url = https://github.com/agent-harbor/agent-harbor.git
+[submodule "agent-harbor-public"]
+	path = agent-harbor-public
+	url = https://github.com/agent-harbor/agent-harbor-public.git

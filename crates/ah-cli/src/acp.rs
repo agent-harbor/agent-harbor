@@ -41,8 +41,6 @@ use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, 
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::Mutex as AsyncMutex;
-#[cfg(unix)]
-use tokio::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::warn;
 use url::Url;
@@ -1120,7 +1118,12 @@ async fn ensure_unified_daemon(
         control_sock_path,
         spawn_args,
         spawn_env,
-        overall_timeout: Duration::from_secs(idle_timeout.min(10)),
+        // Generous, and decoupled from idle_timeout: discovery must wait for a
+        // cold daemon start (migrations + socket bind) which under load takes
+        // tens of seconds while making progress. The previous `idle_timeout.min(10)`
+        // capped this at 10s and failed to reach a healthy-but-slow daemon under
+        // load.
+        overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     };
 
     if matches!(mode, DaemonizeMode::Never) {

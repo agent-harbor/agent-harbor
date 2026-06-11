@@ -29,7 +29,7 @@ accessPoint:
 
   image:
     # -- Image repository (uses main agent-harbor image with ah CLI)
-    repository: ghcr.io/blocksense-network/agent-harbor
+    repository: ghcr.io/agent-harbor/agent-harbor
     # -- Image pull policy
     pullPolicy: IfNotPresent
     # -- Image tag (defaults to Chart appVersion)
@@ -178,7 +178,7 @@ adminApi:
 
   image:
     # -- Image repository (will use main agent-harbor image once integrated)
-    repository: ghcr.io/blocksense-network/agent-harbor
+    repository: ghcr.io/agent-harbor/agent-harbor
     pullPolicy: IfNotPresent
     tag: ''
 
@@ -261,7 +261,7 @@ webui:
 
   image:
     # -- Image repository (uses main agent-harbor image with ah CLI)
-    repository: ghcr.io/blocksense-network/agent-harbor
+    repository: ghcr.io/agent-harbor/agent-harbor
     pullPolicy: IfNotPresent
     tag: ''
 

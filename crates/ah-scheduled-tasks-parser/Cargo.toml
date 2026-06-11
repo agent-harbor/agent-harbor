@@ -1,0 +1,27 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-scheduled-tasks-parser"
+description = "Schedule-spec parser and next-fire computation for the Scheduled Tasks subsystem (Phase S.3)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ah-domain-types = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+cron = "0.16"
+iso8601-duration = "0.2"
+rrule = "0.14"
+serde = { workspace = true }
+serde_json = { workspace = true }
+siphasher = "1"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

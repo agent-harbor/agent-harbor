@@ -424,6 +424,15 @@ impl MockServerDependencies {
                 ),
             ),
             executor_session_router: None,
+            // Phase F.10: outbound transport + audit writer are `None`
+            // in mock dependencies; tests inject as needed.
+            delegated_agent_outbound_transport: None,
+            delegated_agent_outbound_audit_writer: None,
+            // Phase S.4: scheduled-tasks wakeup channel is `None` in
+            // mock dependencies; the test path doesn't spawn a Runner.
+            // Tests that need to exercise the wake-up path inject a
+            // sender via post-construction `AppState` mutation.
+            scheduled_tasks_wakeup_tx: None,
         };
 
         Ok(Self {
@@ -1773,6 +1782,12 @@ impl RealAgentDependencies {
                 ),
             ),
             executor_session_router: None,
+            // Phase F.10: outbound transport + audit writer `None`.
+            delegated_agent_outbound_transport: None,
+            delegated_agent_outbound_audit_writer: None,
+            // Phase S.4: scheduled-tasks wakeup channel `None`; ACP-
+            // flavor mock deps don't spawn a Runner.
+            scheduled_tasks_wakeup_tx: None,
         };
 
         Ok(Self {

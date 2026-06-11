@@ -54,7 +54,7 @@ description: |
   Depends on agent-harbor-ai-tools for AI coding assistants
   (codex, codex-acp, claude-code-acp).
 vendor: 'Schelling Point Labs Inc'
-homepage: 'https://github.com/agent-harbor/agent-harbor'
+homepage: 'https://github.com/agent-harbor/agent-harbor-public'
 license: 'AGPL-3.0-only'
 section: 'devel'
 priority: 'optional'

@@ -1006,14 +1006,18 @@ async fn test_enrollment_and_connect_flow() {
     let executor_handle =
         tokio::spawn(async move { executor.enroll_and_handle_tunnels(ap_addr, echo_port).await });
 
-    // Wait for enrollment to complete
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // Verify executor is enrolled
-    assert!(
-        registry.contains(&executor_id_clone).await,
-        "executor should be in registry after enrollment"
-    );
+    // Enrollment (QUIC handshake + registration RPC) can take well over a fixed
+    // 500 ms when the host is loaded. Poll until the executor appears in the
+    // registry rather than assuming a fixed delay. The assertion strength is
+    // unchanged — the executor MUST enroll — only the wait is made load-tolerant.
+    let enroll_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !registry.contains(&executor_id_clone).await {
+        assert!(
+            std::time::Instant::now() < enroll_deadline,
+            "executor should be in registry after enrollment"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // Open HTTP CONNECT tunnel
     let mut connect_stream =

@@ -6,8 +6,8 @@ Thank you for your interest in contributing to Agent Harbor! This repository is 
 
 ### Reporting bugs
 
-1. Search [existing issues](https://github.com/agent-harbor/agent-harbor/issues) to check if the bug has already been reported.
-2. If not, [open a new issue](https://github.com/agent-harbor/agent-harbor/issues/new?template=bug_report.md) with:
+1. Search [existing issues](https://github.com/agent-harbor/agent-harbor-public/issues) to check if the bug has already been reported.
+2. If not, [open a new issue](https://github.com/agent-harbor/agent-harbor-public/issues/new?template=bug_report.md) with:
    - Agent Harbor version (`ah --version`)
    - Operating system and version
    - Steps to reproduce the issue
@@ -16,8 +16,8 @@ Thank you for your interest in contributing to Agent Harbor! This repository is 
 
 ### Requesting features
 
-1. Search [existing issues](https://github.com/agent-harbor/agent-harbor/issues) to see if the feature has been requested.
-2. If not, [open a new issue](https://github.com/agent-harbor/agent-harbor/issues/new?template=feature_request.md) describing:
+1. Search [existing issues](https://github.com/agent-harbor/agent-harbor-public/issues) to see if the feature has been requested.
+2. If not, [open a new issue](https://github.com/agent-harbor/agent-harbor-public/issues/new?template=feature_request.md) describing:
    - The problem you are trying to solve
    - Your proposed solution
    - Any alternatives you have considered

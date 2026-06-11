@@ -6,13 +6,13 @@ This directory contains Docker-related configuration and examples for running Ag
 
 ```bash
 # Pull the latest image
-docker pull ghcr.io/blocksense-network/agent-harbor:latest
+docker pull ghcr.io/agent-harbor/agent-harbor:latest
 
 # Run ah --version
-docker run --rm ghcr.io/blocksense-network/agent-harbor:latest --version
+docker run --rm ghcr.io/agent-harbor/agent-harbor:latest --version
 
 # Start the WebUI on port 3000
-docker run -d -p 3000:3000 ghcr.io/blocksense-network/agent-harbor:latest webui --host 0.0.0.0
+docker run -d -p 3000:3000 ghcr.io/agent-harbor/agent-harbor:latest webui --host 0.0.0.0
 
 # Run with docker-compose
 docker compose up
@@ -30,10 +30,10 @@ To explicitly pull a specific architecture:
 
 ```bash
 # Pull amd64 variant
-docker pull --platform linux/amd64 ghcr.io/blocksense-network/agent-harbor:latest
+docker pull --platform linux/amd64 ghcr.io/agent-harbor/agent-harbor:latest
 
 # Pull arm64 variant
-docker pull --platform linux/arm64 ghcr.io/blocksense-network/agent-harbor:latest
+docker pull --platform linux/arm64 ghcr.io/agent-harbor/agent-harbor:latest
 ```
 
 ## Image Contents
@@ -98,5 +98,5 @@ Run the verification script to test the Docker image:
 ./scripts/verify-docker.sh result-docker
 
 # Test the published image
-./scripts/verify-docker.sh ghcr.io/blocksense-network/agent-harbor:latest
+./scripts/verify-docker.sh ghcr.io/agent-harbor/agent-harbor:latest
 ```

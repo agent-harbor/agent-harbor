@@ -41,7 +41,7 @@ services:
   # managing agents, tasks, and viewing session timelines.
   # ============================================================================
   ah-webui:
-    image: ghcr.io/blocksense-network/agent-harbor:latest
+    image: ghcr.io/agent-harbor/agent-harbor:latest
     container_name: agent-harbor-webui
     command: ['webui', '--host', '0.0.0.0', '--port', '3000']
     ports:
@@ -70,7 +70,7 @@ services:
   # Example: docker compose run --rm ah-cli --version
   # ============================================================================
   ah-cli:
-    image: ghcr.io/blocksense-network/agent-harbor:latest
+    image: ghcr.io/agent-harbor/agent-harbor:latest
     container_name: agent-harbor-cli
     profiles:
       - cli
@@ -92,7 +92,7 @@ services:
   # runs with an interactive shell by default.
   # ============================================================================
   ah-dev:
-    image: ghcr.io/blocksense-network/agent-harbor:latest
+    image: ghcr.io/agent-harbor/agent-harbor:latest
     container_name: agent-harbor-dev
     profiles:
       - dev

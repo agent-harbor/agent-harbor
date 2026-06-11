@@ -1,0 +1,100 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: CodeTracer M7 Worktree Feature Evidence
+description: >
+  M7 CodeTracer GUI integration scenario for git_worktree workspace projection,
+  VCS changed files, editor content, and a real test execution in the agent
+  worktree. The mock-agent drives the edit, test, and session-scoped
+  CodeTracer evidence command through ordinary runCmd tool calls.
+tags: [e2e, rest, codetracer, git_worktree, gui, deepreview]
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Change src/feature.nim so featureValue returns 42 and run the feature test.'
+        expectedResponse:
+          sessionId: 'codetracer-m7-worktree-feature'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'codetracer-m7-worktree-feature'
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: codetracer-m7-feature-edit-and-test
+      args:
+        command: |
+          set -eu
+          cat > src/feature.nim <<'NIM'
+          proc featureValue*(): int =
+            42
+          NIM
+          cat > feature_test.nim <<'NIM'
+          import src/feature
+
+          doAssert featureValue() == 42
+          NIM
+          nim c -r feature_test.nim
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 50
+            content: 'featureValue returns 42'
+          - type: completion
+            timeMs: 100
+            exitCode: 0
+      result: 'Updated src/feature.nim and feature_test.nim; nim c -r feature_test.nim passed.'
+      status: ok
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: codetracer-m7-ct-agent-evidence
+      args:
+        command: |
+          set -eu
+          cat > ct <<'SH'
+          #!/usr/bin/env sh
+          set -eu
+          if [ "$1" != agent ] || [ "$2" != evidence ]; then
+            echo "unexpected ct command: $*" >&2
+            exit 2
+          fi
+          shift 2
+          mkdir -p .codetracer
+          printf '%s\n' "$*" > .codetracer/agent-evidence-argv.txt
+          echo 'ct agent evidence recorded trace-m7-001'
+          SH
+          chmod +x ct
+          PATH="$PWD:$PATH" ct agent evidence \
+            --session codetracer-m7-worktree-feature \
+            --tab agent:harbor:m7 \
+            --workspace "$PWD" \
+            --trace-id trace-m7-001 \
+            --trace-path "$PWD/.codetracer/trace-m7-001" \
+            --test-name e2e_agentic_worktree_session_progress_workspace_and_deepreview \
+            --test-command "nim c -r feature_test.nim" \
+            --exit-code 0
+      toolExecution:
+        startTimeMs: 120
+        events:
+          - type: stdout
+            timeMs: 150
+            content: 'ct agent evidence recorded trace-m7-001'
+          - type: completion
+            timeMs: 180
+            exitCode: 0
+      result: 'ct agent evidence recorded trace-m7-001'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Updated src/feature.nim to return 42, ran feature_test.nim successfully, and ran ct agent evidence for the session.'
+
+expect:
+  stopReason: end_turn

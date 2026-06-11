@@ -211,7 +211,7 @@ fskitd: Can't find the extension
    ls -lR /path/to/App.app/Contents/Extensions/Extension.appex/
    ```
 
-**Source:** [FSKit Implementation (macOS) | DeepWiki](<https://deepwiki.com/blocksense-network/agent-harbor/5.4-fskit-implementation-(macos)>)
+**Source:** [FSKit Implementation (macOS) | DeepWiki](<https://deepwiki.com/agent-harbor/agent-harbor/5.4-fskit-implementation-(macos)>)
 
 ---
 

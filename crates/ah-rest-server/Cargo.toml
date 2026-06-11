@@ -68,6 +68,14 @@ ah-rest-api-contract = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-sandbox-windows = { workspace = true }
 ah-scenario-format = { workspace = true }
+# Schedule-spec parser (Phase S.3) for the validate-schedule and
+# /next-fires REST endpoints.
+ah-scheduled-tasks-parser = { workspace = true }
+# Scheduler runtime (Phase S.4): the background `Runner` task that
+# fires scheduled tasks via the regular task-creation REST path.  The
+# server's `bind()` spawns one instance and stashes its wake-up channel
+# on `AppState` so PATCH handlers can signal "the schedule changed".
+ah-scheduled-tasks-runtime = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
@@ -196,8 +204,8 @@ urlencoding = "2.1"
 # Platform-specific dependencies
 
 # OpenAPI
-utoipa = { version = "4.2", features = ["axum_extras", "chrono", "uuid"] }
-utoipa-swagger-ui = { version = "7.1", features = ["axum", "vendored"] }
+utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
+utoipa-swagger-ui = { version = "9", features = ["axum", "vendored"] }
 
 # UUID generation
 uuid = { workspace = true }

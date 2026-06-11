@@ -12,12 +12,12 @@ use std::sync::Arc;
 
 use ah_delegated_agent_session::{
     EngagementRejectReason, InboundMetadata, InboundOutcome, MISSING_AGENTS_MD_PLACEHOLDER,
-    OutboundDecision, OutboundDispatcher, OutboundReceipt, PendingOutbound, ScopeKeyInputs,
-    SessionError, SessionLookupKey, SessionManager, SessionReaper, StoreBackedAuditWriter,
-    StoreBackedOutboundAuditWriter, StubSandboxProvisioner, SystemPromptAssembler,
-    TerminationReason, TestAuditWriter, TestOutboundTransport, ToolDescription, ToolGateway,
-    ToolGatewayDecision, ToolInvocation, ToolNamespace, compute_scope_key,
-    test_support::sample_agent_with_scope, wrap_untrusted_input,
+    OutboundDecision, OutboundDispatcher, OutboundReceipt, OutboundRejectReason, PendingOutbound,
+    ScopeKeyInputs, SessionError, SessionLookupKey, SessionManager, SessionReaper,
+    StoreBackedAuditWriter, StoreBackedDraftEnqueuer, StoreBackedOutboundAuditWriter,
+    StubSandboxProvisioner, SystemPromptAssembler, TerminationReason, TestAuditWriter,
+    TestOutboundTransport, ToolDescription, ToolGateway, ToolGatewayDecision, ToolInvocation,
+    ToolNamespace, compute_scope_key, test_support::sample_agent_with_scope, wrap_untrusted_input,
 };
 use ah_delegated_agent_workspace::{
     Materializer,
@@ -1630,4 +1630,459 @@ async fn outbound_dispatcher_e2e_autonomous_dispatch() {
     // Session continues -- the dispatcher does not terminate.
     let after = store.get_session(&session_id).await.unwrap().unwrap();
     assert_eq!(after.state, SessionState::Active);
+}
+
+// ===================================================================
+// F.9: Outbound dispatcher -- DraftForApproval E2E
+// ===================================================================
+
+/// Lightweight in-memory [`NotificationRouter`] used by the F.9
+/// integration test. Records every publish call without touching a
+/// real store or sink registry.
+#[derive(Debug, Default)]
+struct MockNotificationRouter {
+    publishes: std::sync::Mutex<Vec<ah_notification_routing::NewNotification>>,
+}
+
+#[async_trait::async_trait]
+impl ah_notification_routing::NotificationRouter for MockNotificationRouter {
+    async fn publish(
+        &self,
+        notif: ah_notification_routing::NewNotification,
+    ) -> Result<ah_notification_routing::Notification, ah_notification_routing::RouterError> {
+        // Synthesize a minimal Notification mirroring the input so the
+        // caller can assert basic fields without going through the
+        // store state machine.
+        let now = Utc::now();
+        let response = ah_notification_routing::Notification {
+            id: uuid::Uuid::now_v7(),
+            tenant_id: "test-tenant".to_string(),
+            recipient: notif.recipient.clone(),
+            kind: notif.kind,
+            urgency: notif.urgency,
+            source: notif.source.clone(),
+            payload: notif.payload.clone(),
+            expect_response: notif.expect_response,
+            response_schema: notif.response_schema.clone(),
+            state: ah_notification_routing::NotificationState::Completed,
+            created_at: now,
+            expires_at: notif.expires_at,
+            completed_at: Some(now),
+            correlation_id: notif.correlation_id.clone(),
+            idempotency_key: notif.idempotency_key.clone(),
+        };
+        self.publishes.lock().unwrap().push(notif);
+        Ok(response)
+    }
+
+    async fn publish_and_await(
+        &self,
+        _notif: ah_notification_routing::NewNotification,
+    ) -> Result<ah_notification_routing::ResolvedNotification, ah_notification_routing::RouterError>
+    {
+        Err(ah_notification_routing::RouterError::Cancelled(
+            "MockNotificationRouter does not implement publish_and_await".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn outbound_dispatcher_draft_flow_e2e() {
+    use ah_domain_types::delegated_agent::OutboundPolicy;
+
+    let h = build_harness().await;
+    // Seed an agent + flip its outbound_policy to DraftForApproval
+    // so every outbound takes the F.9 path.
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    {
+        let store = DelegatedAgentsStore::new(&h.pool);
+        store
+            .update_agent(
+                &id,
+                TENANT,
+                &DelegatedAgentPatch {
+                    outbound_policy: Some(OutboundPolicy::DraftForApproval {
+                        approver_user_ids: vec!["user-approver-1".into(), "user-approver-2".into()],
+                        approval_timeout_secs: 1800,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-f9-e2e"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-f9-e2e")),
+            },
+        )
+        .await
+        .unwrap();
+    let session = handle.session.clone();
+    let session_id = session.id.clone();
+
+    // Wire the production StoreBackedDraftEnqueuer to a mock router.
+    let router = Arc::new(MockNotificationRouter::default());
+    let enqueuer = Arc::new(StoreBackedDraftEnqueuer::new(
+        Arc::new(h.pool.clone()),
+        router.clone(),
+        TENANT.to_string(),
+    ));
+    let audit = Arc::new(StoreBackedOutboundAuditWriter::new(Arc::new(
+        h.pool.clone(),
+    )));
+    let transport = Arc::new(TestOutboundTransport::with_receipt(OutboundReceipt {
+        platform_message_id: "msg-unused".into(),
+        sent_at: Utc::now(),
+        adapter_extras: serde_json::json!({}),
+    }));
+    let dispatcher = OutboundDispatcher::with_session(
+        agent.clone(),
+        session,
+        audit,
+        transport.clone(),
+        Some(enqueuer),
+    );
+
+    let outbound = PendingOutbound {
+        session_id: session_id.clone(),
+        kind: OutboundKind::Post,
+        target_install_id: "install-1".into(),
+        target_reference: serde_json::json!({"thread_id": "th-f9-e2e"}),
+        body: "draft body for approval".into(),
+        body_format: ContentFormat::Markdown,
+        rendering_hints: serde_json::json!({"display_name": "Test"}),
+        attachments: vec![],
+        correlation_id: Some("corr-9".into()),
+    };
+    let decision = dispatcher.dispatch(outbound.clone()).await;
+    let draft_id = match decision {
+        OutboundDecision::Drafted { draft_id } => draft_id,
+        other => panic!("expected Drafted, got {other:?}"),
+    };
+
+    // Transport was NOT called -- the outbound is awaiting approval.
+    assert!(transport.calls().is_empty());
+
+    // The router received one publish per approver.
+    let publishes = router.publishes.lock().unwrap().clone();
+    assert_eq!(publishes.len(), 2, "one notification per approver");
+    for n in &publishes {
+        assert_eq!(
+            n.kind,
+            ah_notification_routing::NotificationKind::DraftApproval
+        );
+        assert!(!n.expect_response, "F.9 publishes are fire-and-forget");
+        let extras = &n.payload.extras;
+        assert_eq!(
+            extras.get("draft_id").and_then(|v| v.as_str()),
+            Some(draft_id.as_str())
+        );
+        assert_eq!(
+            extras.get("delegated_agent_id").and_then(|v| v.as_str()),
+            Some(agent.id.as_str())
+        );
+    }
+    let recipients: Vec<String> = publishes
+        .iter()
+        .map(|n| match &n.recipient {
+            ah_notification_routing::NotificationRecipient::User(u) => u.clone(),
+            other => panic!("unexpected recipient: {other:?}"),
+        })
+        .collect();
+    assert!(recipients.contains(&"user-approver-1".to_string()));
+    assert!(recipients.contains(&"user-approver-2".to_string()));
+
+    // The draft was persisted with status = Pending.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let persisted = store.get_draft(&draft_id, TENANT).await.unwrap().expect("draft row");
+    assert_eq!(persisted.delegated_agent_id, agent.id);
+    assert_eq!(persisted.session_id, session_id);
+    assert_eq!(persisted.body, "draft body for approval");
+    assert_eq!(persisted.kind, OutboundKind::Post);
+    assert_eq!(persisted.status, ah_local_db::DraftStatus::Pending);
+    assert!(persisted.decision.is_none());
+
+    // Audit log carries a kind="draft" row with pending=true.
+    let page = poll_until_audit_log(
+        &store,
+        AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: Some(session_id.clone()),
+            since: None,
+            until: None,
+            kind: Some("draft".to_string()),
+            limit: 50,
+            page_cursor: None,
+        },
+        1,
+    )
+    .await
+    .expect("list draft audit log");
+    assert_eq!(page.entries.len(), 1);
+    let row = &page.entries[0];
+    assert_eq!(row.kind, "draft");
+    assert_eq!(
+        row.payload.get("draft_id").and_then(|v| v.as_str()),
+        Some(draft_id.as_str())
+    );
+    assert_eq!(
+        row.payload.get("pending").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+}
+
+// ===================================================================
+// F.11: Output filter chain -- end-to-end through OutboundDispatcher
+// ===================================================================
+
+/// Block-mode PII filter aborts dispatch end-to-end + writes a
+/// `policy_violation` audit row tagged with `output_filter_blocked`.
+/// Verification anchor for F.11 verification point 17 (block half).
+#[tokio::test]
+async fn outbound_dispatcher_blocks_pii_block_mode() {
+    use ah_domain_types::delegated_agent::{OutputFilter, RedactOrBlock};
+
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    {
+        // Configure the agent with a Block-mode PII filter.
+        let store = DelegatedAgentsStore::new(&h.pool);
+        store
+            .update_agent(
+                &id,
+                TENANT,
+                &DelegatedAgentPatch {
+                    output_filters: Some(vec![OutputFilter::PiiPattern {
+                        redact_or_block: RedactOrBlock::Block,
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-f11-block"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-f11-block")),
+            },
+        )
+        .await
+        .unwrap();
+    let session_id = handle.session.id.clone();
+
+    let transport = Arc::new(TestOutboundTransport::with_receipt(OutboundReceipt {
+        platform_message_id: "msg-unused".into(),
+        sent_at: Utc::now(),
+        adapter_extras: serde_json::json!({}),
+    }));
+    let audit = Arc::new(StoreBackedOutboundAuditWriter::new(Arc::new(
+        h.pool.clone(),
+    )));
+    let dispatcher = OutboundDispatcher::new(agent.clone(), audit, transport.clone());
+
+    // SSN-shaped string inside an otherwise innocuous body.
+    let outbound = PendingOutbound {
+        session_id: session_id.clone(),
+        kind: OutboundKind::Post,
+        target_install_id: "install-1".into(),
+        target_reference: serde_json::json!({"thread_id": "th-f11-block"}),
+        body: "Please contact me re 123-45-6789".into(),
+        body_format: ContentFormat::Markdown,
+        rendering_hints: serde_json::json!({}),
+        attachments: vec![],
+        correlation_id: None,
+    };
+    let decision = dispatcher.dispatch(outbound).await;
+    match decision {
+        OutboundDecision::Rejected(OutboundRejectReason::OutputFilterBlocked {
+            filter_name,
+            reason,
+        }) => {
+            assert_eq!(filter_name, "PiiPattern");
+            assert!(reason.contains("us_ssn"), "reason = {reason:?}");
+        }
+        other => panic!("expected Rejected(OutputFilterBlocked), got {other:?}"),
+    }
+
+    // Transport was NOT called -- the filter aborted before dispatch.
+    assert!(transport.calls().is_empty());
+
+    // policy_violation audit row landed with reason = output_filter_blocked
+    // and a filter_name field.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let page = poll_until_audit_log(
+        &store,
+        AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: Some(session_id.clone()),
+            since: None,
+            until: None,
+            kind: Some("policy_violation".to_string()),
+            limit: 50,
+            page_cursor: None,
+        },
+        1,
+    )
+    .await
+    .expect("list policy_violation audit log");
+    assert_eq!(page.entries.len(), 1);
+    let row = &page.entries[0];
+    assert_eq!(row.kind, "policy_violation");
+    assert_eq!(
+        row.payload.get("reason").and_then(|v| v.as_str()),
+        Some("output_filter_blocked"),
+    );
+    assert_eq!(
+        row.payload.get("filter_name").and_then(|v| v.as_str()),
+        Some("PiiPattern"),
+    );
+    let filter_reason = row
+        .payload
+        .get("filter_reason")
+        .and_then(|v| v.as_str())
+        .expect("filter_reason");
+    assert!(
+        filter_reason.contains("us_ssn"),
+        "filter_reason = {filter_reason:?}",
+    );
+}
+
+/// Redact-mode PII filter rewrites the body in place and the rewritten
+/// body is what the transport sees. The `outbound` audit row carries
+/// an `output_filter_mutations` array so an auditor can reconstruct
+/// what was rewritten.
+/// Verification anchor for F.11 verification point 17 (redact half).
+#[tokio::test]
+async fn outbound_dispatcher_mutates_pii_redact_mode() {
+    use ah_domain_types::delegated_agent::{OutputFilter, RedactOrBlock};
+
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    {
+        let store = DelegatedAgentsStore::new(&h.pool);
+        store
+            .update_agent(
+                &id,
+                TENANT,
+                &DelegatedAgentPatch {
+                    output_filters: Some(vec![OutputFilter::PiiPattern {
+                        redact_or_block: RedactOrBlock::Redact,
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let agent = load_agent(&h.pool, &id).await;
+    let scope_key = compute_scope_key(&agent, inputs("th-f11-redact"));
+
+    let handle = h
+        .manager
+        .get_or_create_session(
+            &agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                tenant_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs("th-f11-redact")),
+            },
+        )
+        .await
+        .unwrap();
+    let session_id = handle.session.id.clone();
+
+    let receipt = OutboundReceipt {
+        platform_message_id: "msg-f11-redact".into(),
+        sent_at: Utc::now(),
+        adapter_extras: serde_json::json!({}),
+    };
+    let transport = Arc::new(TestOutboundTransport::with_receipt(receipt.clone()));
+    let audit = Arc::new(StoreBackedOutboundAuditWriter::new(Arc::new(
+        h.pool.clone(),
+    )));
+    let dispatcher = OutboundDispatcher::new(agent.clone(), audit, transport.clone());
+
+    let outbound = PendingOutbound {
+        session_id: session_id.clone(),
+        kind: OutboundKind::Post,
+        target_install_id: "install-1".into(),
+        target_reference: serde_json::json!({"thread_id": "th-f11-redact"}),
+        body: "Please contact me re 123-45-6789".into(),
+        body_format: ContentFormat::Markdown,
+        rendering_hints: serde_json::json!({}),
+        attachments: vec![],
+        correlation_id: None,
+    };
+    let decision = dispatcher.dispatch(outbound).await;
+    match decision {
+        OutboundDecision::Sent(r) => assert_eq!(r, receipt),
+        other => panic!("expected Sent, got {other:?}"),
+    }
+
+    // Transport saw the MUTATED body (no SSN, placeholder substituted).
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].outbound.body, "Please contact me re [REDACTED]");
+    assert!(!calls[0].outbound.body.contains("123-45-6789"));
+
+    // outbound audit row carries the mutation record array.
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let page = poll_until_audit_log(
+        &store,
+        AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: Some(session_id.clone()),
+            since: None,
+            until: None,
+            kind: Some("outbound".to_string()),
+            limit: 50,
+            page_cursor: None,
+        },
+        1,
+    )
+    .await
+    .expect("list outbound audit log");
+    assert_eq!(page.entries.len(), 1);
+    let row = &page.entries[0];
+    let mutations = row
+        .payload
+        .get("output_filter_mutations")
+        .and_then(|v| v.as_array())
+        .expect("output_filter_mutations array");
+    assert_eq!(mutations.len(), 1, "exactly one PII mutation");
+    let m = &mutations[0];
+    assert_eq!(
+        m.get("filter_name").and_then(|v| v.as_str()),
+        Some("PiiPattern")
+    );
+    assert_eq!(
+        m.get("original_excerpt").and_then(|v| v.as_str()),
+        Some("123-45-6789")
+    );
+    assert_eq!(
+        m.get("replacement").and_then(|v| v.as_str()),
+        Some("[REDACTED]")
+    );
+    let byte_range = m.get("byte_range").and_then(|v| v.as_array()).expect("byte_range");
+    assert_eq!(byte_range.len(), 2);
 }

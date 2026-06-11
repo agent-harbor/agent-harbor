@@ -535,12 +535,19 @@ impl Database {
                 .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
                 .create_if_missing(true)
                 .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_secs(5))
+                .busy_timeout(Duration::from_secs(60))
                 .pragma("wal_autocheckpoint", "100");
 
+            // `acquire_timeout(120s)` widens the default 30s budget that sqlx
+            // honours when pre-establishing `min_connections`. Under
+            // `just test-rust` parallel load the first SQLite open can stall on
+            // disk-saturated fsyncs from sibling test daemons; the old 30s
+            // default surfaced as "pool timed out while waiting for an open
+            // connection" before the WAL header could even be written.
             let sqlite_pool = SqlitePoolOptions::new()
                 .min_connections(1)
                 .max_connections(1)
+                .acquire_timeout(Duration::from_secs(120))
                 .connect_with(sqlite_options)
                 .await
                 .map_err(|e| {
@@ -641,7 +648,16 @@ impl Database {
             use sqlx::Executor;
             pool_options = pool_options.after_connect(|conn, _meta| {
                 Box::pin(async move {
-                    conn.execute("PRAGMA busy_timeout = 5000").await?;
+                    // Re-arm WAL on each runtime-pool connection. WAL is
+                    // recorded in the file header, but a fresh sqlx-AnyPool
+                    // connection opens with the driver's defaults, and the
+                    // file-header check alone isn't enough once the migration
+                    // pool closing tore down the previous wal-index. Without
+                    // this re-arm the M17 feedback POST->GET round-trip races
+                    // and the GET sees an empty result set.
+                    conn.execute("PRAGMA journal_mode = WAL").await?;
+                    conn.execute("PRAGMA synchronous = NORMAL").await?;
+                    conn.execute("PRAGMA busy_timeout = 60000").await?;
                     conn.execute("PRAGMA wal_autocheckpoint = 100").await?;
                     Ok(())
                 })

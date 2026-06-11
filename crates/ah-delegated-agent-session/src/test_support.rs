@@ -57,5 +57,6 @@ pub fn sample_agent_with_scope(scope: SessionScope) -> DelegatedAgent {
         audit_retention_days: 30,
         allow_lower_tier_sandbox: false,
         allow_wildcard_egress: false,
+        paused_due_to_cost_budget: false,
     }
 }

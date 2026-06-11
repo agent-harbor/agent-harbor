@@ -37,7 +37,7 @@ description: |
   for FUSE filesystem support. For AI coding assistants (codex, codex-acp,
   claude-code-acp), install the agent-harbor-ai-tools package separately.
 vendor: 'Schelling Point Labs Inc'
-homepage: 'https://github.com/agent-harbor/agent-harbor'
+homepage: 'https://github.com/agent-harbor/agent-harbor-public'
 license: 'AGPL-3.0-only'
 section: 'devel'
 priority: 'optional'

@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use std::collections::BTreeMap;
 
+use ah_ipc::{ReadinessChannel, ReadinessWaiter, ReadyProbe};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::{Args, Subcommand, ValueEnum};
@@ -36,7 +37,13 @@ pub use ah_daemon::pidfile::{
 const DEFAULT_REST_PORT: u16 = 3001;
 /// Maximum number of sequential ports to try before giving up.
 const MAX_REST_PORT_ATTEMPTS: u16 = 100;
-const ACTIVATION_SUCCESSOR_READY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Budget for the hot-upgrade successor daemon to become ready. This is a full
+/// daemon cold start (migrations + socket bind), which under heavy load takes
+/// tens of seconds while still making progress, so it must be generous — a
+/// tight budget aborts an upgrade that would otherwise succeed. Same class as
+/// the client discovery budget.
+const ACTIVATION_SUCCESSOR_READY_TIMEOUT: Duration =
+    ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
 const ACTIVATION_FAULT_AFTER_SUCCESSOR_BEFORE_PUBLICATION: &str =
     "after-successor-before-publication";
 
@@ -825,6 +832,26 @@ fn spawn_activation_successor(successor: ActivationSuccessor<'_>) -> Result<Daem
         cmd.arg("--no-rest");
     }
 
+    // Establish an event-driven readiness channel so we wake the instant the
+    // successor has drained the predecessor, rebound the sockets, and written its
+    // PID file — rather than only discovering takeover on the next poll tick.
+    // Best-effort: if the channel can't be created (or the successor is an older
+    // build that predates readiness signalling), we fall back to PID-file
+    // takeover polling, so a downgrade/rollback successor is never penalised.
+    let readiness = match ReadinessChannel::new() {
+        Ok(ch) => {
+            cmd.env(ah_daemon::client::READY_TOKEN_ENV, ch.token());
+            Some(ch)
+        }
+        Err(err) => {
+            warn!(
+                ?err,
+                "could not create successor readiness channel; using PID-file polling"
+            );
+            None
+        }
+    };
+
     let mut child = cmd.spawn().with_context(|| {
         format!(
             "spawning successor daemon from {} for old pid {}",
@@ -839,8 +866,12 @@ fn spawn_activation_successor(successor: ActivationSuccessor<'_>) -> Result<Daem
         runtime_root = %successor.runtime_root.display(),
         "spawned successor daemon"
     );
+    // The child inherited the (Unix) write FD at fork; drop our writer copy so the
+    // read end can observe EOF if the successor dies without signalling.
+    let waiter = readiness.map(|ch| ch.into_waiter());
     wait_for_activation_successor_ready(
         &mut child,
+        waiter,
         successor.pid_file_path,
         successor.existing.pid,
         ACTIVATION_SUCCESSOR_READY_TIMEOUT,
@@ -952,13 +983,21 @@ fn previous_runtime_gc_root(current: &ah_activation_store::CurrentRuntime) -> Op
 
 fn wait_for_activation_successor_ready(
     child: &mut std::process::Child,
+    mut readiness: Option<ReadinessWaiter>,
     pid_file_path: &Path,
     old_pid: u32,
     timeout: Duration,
 ) -> Result<DaemonPidFile> {
+    const POLL_INTERVAL: Duration = Duration::from_millis(50);
     let successor_pid = child.id();
     let deadline = Instant::now() + timeout;
     loop {
+        // (1) Crash detection. Authoritative for every successor on every OS,
+        //     including a successor too old to signal readiness and the Windows
+        //     case where the Event cannot observe death. This is also why a
+        //     readiness `Died` probe below is treated as advisory: the daemon
+        //     closes the channel right after signalling, so post-ready EOF is
+        //     normal — only `try_wait` decides that the process actually exited.
         if let Some(status) = child.try_wait().with_context(|| {
             format!("waiting for successor daemon pid {successor_pid} to take over")
         })? {
@@ -968,6 +1007,9 @@ fn wait_for_activation_successor_ready(
             );
         }
 
+        // (2) Takeover detection via the PID file. Covers an older successor that
+        //     predates readiness signalling (it never sends the byte, but it does
+        //     write the PID file), so a downgrade/rollback hand-off still works.
         if let Some(current) = read_pid_file_opt(pid_file_path)
             .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?
         {
@@ -997,7 +1039,46 @@ fn wait_for_activation_successor_ready(
                 timeout
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
+
+        // (3) Pace the loop on the readiness channel when we have one, so a new
+        //     successor wakes us the instant it signals instead of sleeping the
+        //     whole interval. All probe outcomes just loop back to the
+        //     authoritative checks above; only a channel I/O fault disables the
+        //     channel and reverts to a plain sleep.
+        match readiness.as_ref() {
+            Some(w) => match w.probe(POLL_INTERVAL) {
+                ReadyProbe::Ready | ReadyProbe::Died | ReadyProbe::Pending => {}
+                ReadyProbe::Io(err) => {
+                    warn!(%err, "successor readiness probe failed; reverting to PID-file polling");
+                    readiness = None;
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+            },
+            None => std::thread::sleep(POLL_INTERVAL),
+        }
+    }
+}
+
+/// Signal event-driven readiness to whoever spawned us, if they asked for it by
+/// setting [`ah_daemon::client::READY_TOKEN_ENV`]. This is the daemon-side half
+/// of the [`ah_ipc::readiness`] handshake and is used identically by a cold-start
+/// launcher and by the upgrade hand-off coordinator: the successor daemon signals
+/// the moment it has drained the predecessor, rebound the sockets, and written
+/// its PID file, so the coordinator can proceed to publish without polling.
+///
+/// Best-effort by design: any failure is logged and swallowed. A daemon that
+/// cannot signal readiness must still serve, and an older launcher that never set
+/// the token must still be able to discover us via the PID file.
+fn signal_readiness_if_requested() {
+    let Some(token) = std::env::var_os(ah_daemon::client::READY_TOKEN_ENV) else {
+        return;
+    };
+    let token = token.to_string_lossy();
+    match ah_ipc::ReadinessNotifier::from_token(&token).and_then(|n| n.notify_ready()) {
+        Ok(()) => info!("signalled readiness to launcher/upgrade coordinator"),
+        Err(err) => {
+            warn!(%err, token = %token, "failed to signal readiness; launcher will fall back to PID-file polling")
+        }
     }
 }
 
@@ -1070,8 +1151,17 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 if should_fail_upgrade_before_drain() {
                     bail!("daemon hot-upgrade fault injection: failing before old daemon drain");
                 }
-                request_upgrade_drain(existing.pid, &pid_file_path, Duration::from_secs(10))
-                    .await?;
+                // Generous drain budget: the outgoing daemon must finish
+                // in-flight requests + flush recordings before exiting, which
+                // under heavy load takes well over 10s while still making
+                // progress. A tight budget aborts a hot upgrade that would
+                // otherwise succeed.
+                request_upgrade_drain(
+                    existing.pid,
+                    &pid_file_path,
+                    ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                )
+                .await?;
                 if let Ok(raw) = std::env::var("AH_DAEMON_UPGRADE_REBIND_DELAY_MS") {
                     let delay_ms = raw
                         .parse::<u64>()
@@ -1526,6 +1616,13 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             }
         })
     });
+
+    // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
+    // Every readiness invariant now holds (PID file written, all UDS bound, the
+    // accept loop pumping, REST serving), so this is the precise "serving" point.
+    // Best-effort and never fatal: a daemon that cannot signal must still serve,
+    // and a launcher that predates this protocol simply never set the token.
+    signal_readiness_if_requested();
 
     // Phase 5: race the daemon's accept-loop join handle against the OS
     // shutdown signals so SIGTERM/SIGINT trigger a graceful exit. If

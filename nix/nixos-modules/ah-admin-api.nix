@@ -330,7 +330,7 @@ in
     # Main systemd service
     systemd.services.agent-harbor-admin-api = {
       description = "Agent Harbor Admin API";
-      documentation = [ "https://github.com/blocksense-network/agent-harbor" ];
+      documentation = [ "https://github.com/agent-harbor/agent-harbor" ];
 
       after = [
         "network.target"

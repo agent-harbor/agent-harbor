@@ -991,6 +991,8 @@ mod tests {
         let response = SessionInfoResponse {
             id: "updated-session".to_string(),
             status: SessionStatus::Running,
+            workspace_path: None,
+            working_copy_mode: None,
             fleet: FleetInfo {
                 leader: "leader-host".to_string(),
                 followers: vec![

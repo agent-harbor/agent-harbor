@@ -49,8 +49,10 @@ use futures::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{self, json};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::time::Duration;
+use std::fs;
+use std::path::{Path as FsPath, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{convert::Infallible, pin::Pin};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_stream::wrappers::BroadcastStream;
@@ -2305,10 +2307,22 @@ async fn local_session_diff(
         )?
         .snapshots;
     let Some(first) = snapshots.first() else {
-        return Err(ServerError::NotFound(format!(
-            "session '{}' has no AgentFS snapshots to diff",
-            session_id
-        )));
+        let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+        let git_diff = git_worktree_session_diff(&internal_session.session)?;
+        return Ok(Json(SessionDiffResponse {
+            subject: SessionReference {
+                kind: "session".to_string(),
+                id: session_id,
+            },
+            from: git_diff.base_snapshot,
+            to: git_diff.snapshot,
+            diff: git_diff.diff,
+            stat: git_diff.stat,
+            files_changed: git_diff.files.len(),
+            lines_added: git_diff.files.iter().map(|file| file.lines_added).sum(),
+            lines_removed: git_diff.files.iter().map(|file| file.lines_removed).sum(),
+            files: git_diff.files,
+        }));
     };
     let last = snapshots.last().unwrap_or(first);
     let diff = state.agentfs_snapshots.diff_snapshots(&last.id, &first.id)?;
@@ -2354,7 +2368,15 @@ pub async fn list_session_files(
         &session_id,
         query.snapshot_id.as_deref(),
     )
-    .await?;
+    .await;
+    let context = match context {
+        Ok(context) => context,
+        Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
+            let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+            return list_git_worktree_session_files(&internal_session.session, query).map(Json);
+        }
+        Err(err) => return Err(err),
+    };
     let diff = state
         .agentfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
@@ -2418,7 +2440,19 @@ pub async fn get_session_file_metadata(
         &session_id,
         query.snapshot_id.as_deref(),
     )
-    .await?;
+    .await;
+    let context = match context {
+        Ok(context) => context,
+        Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
+            let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+            return get_git_worktree_session_file_metadata(
+                &internal_session.session,
+                &requested_path,
+            )
+            .map(Json);
+        }
+        Err(err) => return Err(err),
+    };
     let diff = state
         .agentfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
@@ -2447,7 +2481,19 @@ pub async fn read_session_file_content(
         &session_id,
         query.snapshot_id.as_deref(),
     )
-    .await?;
+    .await;
+    let context = match context {
+        Ok(context) => context,
+        Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
+            let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+            return read_git_worktree_session_file_content(
+                &internal_session.session,
+                &requested_path,
+                headers,
+            );
+        }
+        Err(err) => return Err(err),
+    };
     let file = state
         .agentfs_snapshots
         .read_snapshot_file(&context.snapshot.id, &requested_path)?;
@@ -2479,7 +2525,20 @@ pub async fn get_session_file_diff(
         &session_id,
         query.snapshot_id.as_deref(),
     )
-    .await?;
+    .await;
+    let context = match context {
+        Ok(context) => context,
+        Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
+            let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+            return get_git_worktree_session_file_diff(
+                &internal_session.session,
+                &requested_path,
+                query,
+            )
+            .map(Json);
+        }
+        Err(err) => return Err(err),
+    };
     let diff = state
         .agentfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
@@ -2599,6 +2658,429 @@ async fn resolve_session_file_context(
 
 fn normalize_session_request_path(path: &str) -> ServerResult<String> {
     Ok(safe_agentfs_snapshot_relative_path(path)?.to_string_lossy().replace('\\', "/"))
+}
+
+#[derive(Debug, Clone)]
+struct GitWorktreeDiff {
+    base_snapshot: SnapshotReference,
+    snapshot: SnapshotReference,
+    diff: String,
+    stat: String,
+    files: Vec<SnapshotDiffFileStat>,
+}
+
+fn git_worktree_session_diff(session: &Session) -> ServerResult<GitWorktreeDiff> {
+    let workspace = git_worktree_workspace(session)?;
+    let index = GitWorktreeDiffIndex::prepare(&workspace)?;
+    let env = [("GIT_INDEX_FILE", index.path_str())];
+    let diff = run_git_with_env(
+        &workspace,
+        &["diff", "--find-renames=20%", "--binary", "HEAD"],
+        &env,
+    )?;
+    let stat = run_git_with_env(
+        &workspace,
+        &["diff", "--find-renames=20%", "--stat", "HEAD"],
+        &env,
+    )?;
+    let numstat = run_git_with_env(
+        &workspace,
+        &["diff", "--find-renames=20%", "--numstat", "HEAD"],
+        &env,
+    )?;
+    let status = run_git_with_env(&workspace, &["status", "--porcelain=v1"], &env)?;
+    let files = git_worktree_file_stats(&workspace, &status, &numstat)?;
+
+    Ok(GitWorktreeDiff {
+        base_snapshot: git_worktree_reference("HEAD"),
+        snapshot: git_worktree_reference("worktree"),
+        diff,
+        stat,
+        files,
+    })
+}
+
+struct GitWorktreeDiffIndex {
+    path: PathBuf,
+    path_string: String,
+}
+
+impl GitWorktreeDiffIndex {
+    fn prepare(workspace: &FsPath) -> ServerResult<Self> {
+        let index_path = git_path(workspace, "index")?;
+        let index_dir = index_path.parent().ok_or_else(|| {
+            ServerError::Internal(format!(
+                "git index path '{}' has no parent directory",
+                index_path.display()
+            ))
+        })?;
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let path = index_dir.join(format!(
+            "index.ah-codetracer-diff.{}.{}",
+            std::process::id(),
+            unique
+        ));
+        fs::copy(&index_path, &path).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to copy git index '{}' to '{}': {err}",
+                index_path.display(),
+                path.display()
+            ))
+        })?;
+        let path_string = path.to_string_lossy().to_string();
+        let overlay = Self { path, path_string };
+        let env = [("GIT_INDEX_FILE", overlay.path_str())];
+        run_git_with_env(workspace, &["add", "-N", "."], &env)?;
+        Ok(overlay)
+    }
+
+    fn path_str(&self) -> &str {
+        &self.path_string
+    }
+}
+
+impl Drop for GitWorktreeDiffIndex {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_file(&self.path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    path = %self.path.display(),
+                    "failed to remove temporary git worktree diff index: {err}"
+                );
+            }
+        }
+    }
+}
+
+fn list_git_worktree_session_files(
+    session: &Session,
+    query: ListSessionFilesQuery,
+) -> ServerResult<ListSessionFilesResponse> {
+    let diff = git_worktree_session_diff(session)?;
+    let status_filters = status_filters(query.status.as_deref());
+    let path_filter = query.path.as_deref();
+    let mut items = diff
+        .files
+        .iter()
+        .filter(|file| {
+            status_filters
+                .as_ref()
+                .is_none_or(|filters| filters.iter().any(|status| status == &file.status))
+        })
+        .filter(|file| {
+            path_filter.is_none_or(|filter| {
+                path_matches_filter(&file.path, filter)
+                    || file
+                        .old_path
+                        .as_deref()
+                        .is_some_and(|old_path| path_matches_filter(old_path, filter))
+            })
+        })
+        .map(|file| git_worktree_session_file_metadata(session, &diff, file))
+        .collect::<ServerResult<Vec<_>>>()?;
+    items.sort_by(|left, right| left.path.cmp(&right.path));
+
+    let total = items.len();
+    let page = query.page.unwrap_or(1).max(1);
+    let per_page = query
+        .per_page
+        .unwrap_or(SESSION_FILE_DEFAULT_PER_PAGE)
+        .clamp(1, SESSION_FILE_MAX_PER_PAGE);
+    let start = (page - 1).saturating_mul(per_page).min(total);
+    let end = start.saturating_add(per_page).min(total);
+    let next_page = (end < total).then_some(page + 1);
+    let paged_items = items[start..end].to_vec();
+
+    Ok(ListSessionFilesResponse {
+        items: paged_items,
+        total,
+        page,
+        per_page,
+        next_page,
+        base_snapshot: diff.base_snapshot,
+        snapshot: diff.snapshot,
+    })
+}
+
+fn get_git_worktree_session_file_metadata(
+    session: &Session,
+    requested_path: &str,
+) -> ServerResult<SessionFileMetadata> {
+    let diff = git_worktree_session_diff(session)?;
+    let stat = find_session_diff_file(&diff.files, requested_path).ok_or_else(|| {
+        ServerError::NotFound(format!(
+            "session '{}' file '{}' was not modified in git worktree",
+            session.id, requested_path
+        ))
+    })?;
+    git_worktree_session_file_metadata(session, &diff, stat)
+}
+
+fn read_git_worktree_session_file_content(
+    session: &Session,
+    requested_path: &str,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    let diff = git_worktree_session_diff(session)?;
+    let stat = find_session_diff_file(&diff.files, requested_path).ok_or_else(|| {
+        ServerError::NotFound(format!(
+            "session '{}' file '{}' was not modified in git worktree",
+            session.id, requested_path
+        ))
+    })?;
+    if stat.status == "deleted" {
+        return Err(ServerError::NotFound(format!(
+            "session '{}' file '{}' was deleted in git worktree",
+            session.id, requested_path
+        )));
+    }
+
+    let workspace = git_worktree_workspace(session)?;
+    let path = safe_join_session_workspace(&workspace, &stat.path)?;
+    let bytes = fs::read(&path).map_err(|err| {
+        ServerError::Internal(format!("failed to read '{}': {err}", path.display()))
+    })?;
+    let content_type = content_type_for_bytes(&bytes);
+    raw_file_response(
+        &headers,
+        bytes.clone(),
+        &content_type,
+        bytes.len() as u64,
+        &[
+            ("x-ah-session-id", session.id.clone()),
+            ("x-ah-snapshot-id", diff.snapshot.id),
+            ("x-ah-file-path", stat.path.clone()),
+        ],
+    )
+}
+
+fn get_git_worktree_session_file_diff(
+    session: &Session,
+    requested_path: &str,
+    query: SessionFileDiffQuery,
+) -> ServerResult<SessionFileDiffResponse> {
+    let diff = git_worktree_session_diff(session)?;
+    let stat = find_session_diff_file(&diff.files, requested_path).ok_or_else(|| {
+        ServerError::NotFound(format!(
+            "session '{}' file '{}' was not modified in git worktree",
+            session.id, requested_path
+        ))
+    })?;
+    let chunk = extract_file_diff_chunk(&diff.diff, stat).ok_or_else(|| {
+        ServerError::NotFound(format!(
+            "session '{}' diff for file '{}' was not found",
+            session.id, requested_path
+        ))
+    })?;
+
+    Ok(SessionFileDiffResponse {
+        path: stat.path.clone(),
+        old_path: stat.old_path.clone(),
+        status: stat.status.clone(),
+        diff: chunk,
+        lines_added: stat.lines_added,
+        lines_removed: stat.lines_removed,
+        binary: stat.binary,
+        context_lines: query
+            .context
+            .unwrap_or(SESSION_FILE_DEFAULT_CONTEXT)
+            .min(SESSION_FILE_MAX_CONTEXT),
+        session_id: session.id.clone(),
+        base_snapshot: diff.base_snapshot,
+        snapshot: diff.snapshot,
+    })
+}
+
+fn git_worktree_session_file_metadata(
+    session: &Session,
+    diff: &GitWorktreeDiff,
+    stat: &SnapshotDiffFileStat,
+) -> ServerResult<SessionFileMetadata> {
+    let workspace = git_worktree_workspace(session)?;
+    let content = if stat.status == "deleted" {
+        None
+    } else {
+        let path = safe_join_session_workspace(&workspace, &stat.path)?;
+        match fs::read(&path) {
+            Ok(bytes) => Some((bytes.len() as u64, content_type_for_bytes(&bytes))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(ServerError::Internal(format!(
+                    "failed to read '{}': {err}",
+                    path.display()
+                )));
+            }
+        }
+    };
+
+    Ok(SessionFileMetadata {
+        path: stat.path.clone(),
+        old_path: stat.old_path.clone(),
+        status: stat.status.clone(),
+        lines_added: stat.lines_added,
+        lines_removed: stat.lines_removed,
+        binary: stat.binary,
+        size_bytes: content.as_ref().map(|(size, _)| *size),
+        content_type: content.map(|(_, content_type)| content_type),
+        session_id: session.id.clone(),
+        base_snapshot: diff.base_snapshot.clone(),
+        snapshot: diff.snapshot.clone(),
+    })
+}
+
+fn git_worktree_file_stats(
+    workspace: &FsPath,
+    status: &str,
+    numstat: &str,
+) -> ServerResult<Vec<SnapshotDiffFileStat>> {
+    let mut stats = HashMap::<String, SnapshotDiffFileStat>::new();
+    for line in numstat.lines() {
+        let parts = line.split('\t').collect::<Vec<_>>();
+        if parts.len() < 3 {
+            continue;
+        }
+        let (path, old_path) = parse_git_numstat_path(parts[2]);
+        let binary = parts[0] == "-" || parts[1] == "-";
+        stats.insert(
+            path.clone(),
+            SnapshotDiffFileStat {
+                path,
+                old_path,
+                status: "modified".to_string(),
+                lines_added: parts[0].parse().unwrap_or(0),
+                lines_removed: parts[1].parse().unwrap_or(0),
+                binary,
+            },
+        );
+    }
+
+    for line in status.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = &line[..2];
+        let raw_path = &line[3..];
+        let path = raw_path.split(" -> ").last().unwrap_or(raw_path).to_string();
+        let old_path = raw_path.split_once(" -> ").map(|(old_path, _)| old_path.to_string());
+        let status = match code.chars().find(|ch| !ch.is_whitespace()).unwrap_or('M') {
+            '?' | 'A' => "added",
+            'D' => "deleted",
+            'R' => "renamed",
+            'T' => "typeChanged",
+            _ => "modified",
+        };
+        let entry = stats.entry(path.clone()).or_insert_with(|| SnapshotDiffFileStat {
+            path: path.clone(),
+            old_path: old_path.clone(),
+            status: status.to_string(),
+            lines_added: 0,
+            lines_removed: 0,
+            binary: false,
+        });
+        entry.status = status.to_string();
+        entry.old_path = old_path;
+        if status == "added" && entry.lines_added == 0 {
+            let path = safe_join_session_workspace(workspace, &entry.path)?;
+            if let Ok(bytes) = fs::read(&path) {
+                entry.binary = !is_text_bytes(&bytes);
+                entry.lines_added =
+                    String::from_utf8(bytes).map(|text| text.lines().count()).unwrap_or(0);
+            }
+        }
+    }
+
+    let mut files = stats.into_values().collect::<Vec<_>>();
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
+}
+
+fn parse_git_numstat_path(raw_path: &str) -> (String, Option<String>) {
+    if let Some((old_path, new_path)) = raw_path.split_once(" => ") {
+        return (new_path.to_string(), Some(old_path.to_string()));
+    }
+
+    (raw_path.to_string(), None)
+}
+
+fn git_worktree_workspace(session: &Session) -> ServerResult<PathBuf> {
+    let workspace = PathBuf::from(&session.workspace.mount_path);
+    if !workspace.is_absolute() {
+        return Err(ServerError::BadRequest(format!(
+            "session '{}' workspace '{}' is not absolute",
+            session.id,
+            workspace.display()
+        )));
+    }
+    if !workspace.join(".git").exists() {
+        return Err(ServerError::NotFound(format!(
+            "session '{}' has no AgentFS snapshots and workspace '{}' is not a git worktree",
+            session.id,
+            workspace.display()
+        )));
+    }
+    Ok(workspace)
+}
+
+fn safe_join_session_workspace(workspace: &FsPath, path: &str) -> ServerResult<PathBuf> {
+    let path = safe_agentfs_snapshot_relative_path(path)?;
+    Ok(workspace.join(path))
+}
+
+fn run_git(workspace: &FsPath, args: &[&str]) -> ServerResult<String> {
+    run_git_with_env(workspace, args, &[])
+}
+
+fn run_git_with_env(
+    workspace: &FsPath,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> ServerResult<String> {
+    let output = Command::new("git")
+        .args(args)
+        .envs(env.iter().copied())
+        .current_dir(workspace)
+        .output()
+        .map_err(|err| {
+            ServerError::Internal(format!("failed to run git {}: {err}", args.join(" ")))
+        })?;
+    if !output.status.success() {
+        return Err(ServerError::Internal(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn git_path(workspace: &FsPath, path: &str) -> ServerResult<PathBuf> {
+    let output = run_git(workspace, &["rev-parse", "--git-path", path])?;
+    let path = PathBuf::from(output.trim());
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(workspace.join(path))
+    }
+}
+
+fn git_worktree_reference(id: &str) -> SnapshotReference {
+    SnapshotReference {
+        kind: "git".to_string(),
+        id: id.to_string(),
+        content_id: id.to_string(),
+    }
+}
+
+fn content_type_for_bytes(bytes: &[u8]) -> String {
+    if is_text_bytes(bytes) {
+        "text/plain; charset=utf-8".to_string()
+    } else {
+        "application/octet-stream".to_string()
+    }
+}
+
+fn is_text_bytes(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok()
 }
 
 fn session_file_metadata(
@@ -3550,6 +4032,16 @@ pub async fn get_session_info(
     let response = SessionInfoResponse {
         id: session.id.clone(),
         status: session.status.clone(),
+        workspace_path: if session.workspace.mount_path.is_empty() {
+            None
+        } else {
+            Some(session.workspace.mount_path.clone())
+        },
+        working_copy_mode: if session.workspace.snapshot_provider.is_empty() {
+            None
+        } else {
+            Some(session.workspace.snapshot_provider.clone())
+        },
         fleet,
         endpoints: SessionEndpoints {
             events: format!("/api/v1/sessions/{}/events", session_id),

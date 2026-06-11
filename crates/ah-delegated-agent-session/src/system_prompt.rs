@@ -67,6 +67,30 @@ AGENT POLICY (from AGENTS.md):
 /// formatter).
 pub const MISSING_AGENTS_MD_PLACEHOLDER: &str = "(no AGENTS.md provided)";
 
+/// F.14 continuity-across-expiry hint.  Passed to
+/// [`SystemPromptAssembler::with_continuity_hint`] when a fresh
+/// session is being created on a `scope_key` that has prior session
+/// rows in the audit log (typically because a previous session expired
+/// and a new inbound on the same thread provisioned a fresh one).
+///
+/// When [`ContinuityHint::prior_session_id_count`] is non-zero, the
+/// assembler renders an additional priming paragraph in the system
+/// prompt instructing the agent to call
+/// `delegated_agent_thread_history(scope_key=<prior_scope_key>)` before
+/// replying so it can recover prior context.  A zero count is treated
+/// as "no hint" and no paragraph is rendered (the negative-side
+/// behavior is verified by
+/// [`tests::system_prompt_no_continuity_hint_on_first_session`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContinuityHint {
+    /// The scope_key the agent should pass to
+    /// `delegated_agent_thread_history` to recover prior activity.
+    pub prior_scope_key: String,
+    /// How many prior session rows exist on this scope_key.  When `0`
+    /// the assembler renders no continuity paragraph.
+    pub prior_session_id_count: usize,
+}
+
 /// Errors from [`SystemPromptAssembler::assemble`].
 #[derive(Debug, Error)]
 pub enum AssembleError {
@@ -82,6 +106,7 @@ pub enum AssembleError {
 /// wraps it in the host-controlled envelope ([`SYSTEM_PROMPT_TEMPLATE`]).
 pub struct SystemPromptAssembler {
     workspace_root: PathBuf,
+    continuity_hint: Option<ContinuityHint>,
 }
 
 /// The assembled prompt + the audit metadata that the session
@@ -103,7 +128,20 @@ impl SystemPromptAssembler {
     /// Build an assembler for the supplied materialized workspace
     /// root.
     pub fn new(workspace_root: PathBuf) -> Self {
-        Self { workspace_root }
+        Self {
+            workspace_root,
+            continuity_hint: None,
+        }
+    }
+
+    /// Attach a continuity hint that primes the agent to call
+    /// `delegated_agent_thread_history` to recover prior context.  When
+    /// the hint's [`ContinuityHint::prior_session_id_count`] is `0` the
+    /// assembler omits the continuity paragraph (treated as "no prior
+    /// session present").  See F.14 / spec verification point 34.
+    pub fn with_continuity_hint(mut self, hint: Option<ContinuityHint>) -> Self {
+        self.continuity_hint = hint;
+        self
     }
 
     /// Load `AGENTS.md` from the workspace (if present), wrap it in
@@ -113,6 +151,12 @@ impl SystemPromptAssembler {
     /// provides safety scaffolding and a `(no AGENTS.md provided)`
     /// placeholder is inserted so the LLM never sees a literal
     /// `{AGENTS_MD}` token.
+    ///
+    /// When a non-empty [`ContinuityHint`] was attached via
+    /// [`Self::with_continuity_hint`], a F.14 continuity paragraph is
+    /// appended after the AGENTS.md policy block instructing the agent
+    /// to call `delegated_agent_thread_history(scope_key=...)` before
+    /// replying.
     pub async fn assemble(&self) -> Result<AssembledSystemPrompt, AssembleError> {
         let agents_md_path = self.workspace_root.join("AGENTS.md");
         let agents_md = match tokio::fs::read_to_string(&agents_md_path).await {
@@ -122,7 +166,10 @@ impl SystemPromptAssembler {
         };
 
         let body = agents_md.as_deref().unwrap_or(MISSING_AGENTS_MD_PLACEHOLDER);
-        let system = SYSTEM_PROMPT_TEMPLATE.replace("{AGENTS_MD}", body);
+        let mut system = SYSTEM_PROMPT_TEMPLATE.replace("{AGENTS_MD}", body);
+        if let Some(paragraph) = self.continuity_paragraph() {
+            system.push_str(&paragraph);
+        }
         let system_hash = hash_string(&system);
         Ok(AssembledSystemPrompt {
             system,
@@ -130,7 +177,32 @@ impl SystemPromptAssembler {
             system_hash,
         })
     }
+
+    /// Render the F.14 continuity-priming paragraph, or `None` when no
+    /// hint is attached or the hint reports zero prior sessions.  The
+    /// paragraph format is stable; callers writing snapshot tests should
+    /// pin to [`CONTINUITY_HINT_HEADER`] rather than the full text.
+    fn continuity_paragraph(&self) -> Option<String> {
+        let hint = self.continuity_hint.as_ref()?;
+        if hint.prior_session_id_count == 0 {
+            return None;
+        }
+        let plural = if hint.prior_session_id_count == 1 {
+            "session"
+        } else {
+            "sessions"
+        };
+        Some(format!(
+            "\n{CONTINUITY_HINT_HEADER}\nThis is a fresh session, but you have prior activity on this thread (scope_key = \"{}\", {} prior {}). Before replying, call delegated_agent_thread_history(scope_key=\"{}\") to recover what you and the user previously discussed. The user has continuous context; you should too.\n",
+            hint.prior_scope_key, hint.prior_session_id_count, plural, hint.prior_scope_key,
+        ))
+    }
 }
+
+/// Header line that marks the F.14 continuity-priming paragraph in the
+/// assembled system prompt.  Stable across releases; tests use it as a
+/// load-bearing substring to assert the paragraph rendered.
+pub const CONTINUITY_HINT_HEADER: &str = "CONTINUITY ACROSS SESSION EXPIRY:";
 
 /// Wrap an inbound payload in the canonical `<untrusted_input>`
 /// envelope per the F.5 spec.  Attribute values are XML-escaped
@@ -258,6 +330,79 @@ mod tests {
         let out = wrap_untrusted_input("hi", "discord", "u#9", None);
         assert!(out.starts_with(r#"<untrusted_input source="discord" author="u#9">"#));
         assert!(!out.contains(" thread="));
+    }
+
+    #[tokio::test]
+    async fn system_prompt_continuity_hint_renders_when_prior_session_exists() {
+        // F.14 positive case: a non-zero ContinuityHint causes the
+        // assembler to append the priming paragraph instructing the
+        // agent to call delegated_agent_thread_history(scope_key=X).
+        let dir = tempdir().unwrap();
+        tokio::fs::write(dir.path().join("AGENTS.md"), "# policy\nBe nice.\n")
+            .await
+            .unwrap();
+        let asm = SystemPromptAssembler::new(dir.path().to_path_buf()).with_continuity_hint(Some(
+            ContinuityHint {
+                prior_scope_key: "thread:mastodon:install-1:th-42".to_string(),
+                prior_session_id_count: 1,
+            },
+        ));
+        let out = asm.assemble().await.unwrap();
+
+        // The continuity paragraph appears.
+        assert!(
+            out.system.contains(CONTINUITY_HINT_HEADER),
+            "continuity header missing from assembled prompt"
+        );
+        // The exact scope_key the agent should pass through is rendered.
+        assert!(
+            out.system.contains("scope_key=\"thread:mastodon:install-1:th-42\""),
+            "expected scope_key argument in continuity paragraph"
+        );
+        // The tool name the agent should invoke is named.
+        assert!(
+            out.system.contains("delegated_agent_thread_history"),
+            "continuity paragraph must name the recovery tool"
+        );
+        // The AGENTS.md policy still renders.
+        assert!(out.system.contains("Be nice."));
+        // The hash differs from an otherwise-identical assembly without
+        // the hint -- so the audit log can spot the change.
+        let asm_no_hint = SystemPromptAssembler::new(dir.path().to_path_buf());
+        let no_hint = asm_no_hint.assemble().await.unwrap();
+        assert_ne!(out.system_hash, no_hint.system_hash);
+    }
+
+    #[tokio::test]
+    async fn system_prompt_no_continuity_hint_on_first_session() {
+        // F.14 negative case: a zero-count ContinuityHint (or no hint at
+        // all) renders no continuity paragraph.  The "first session on
+        // this scope_key" path produces a plain prompt.
+        let dir = tempdir().unwrap();
+        tokio::fs::write(dir.path().join("AGENTS.md"), "policy").await.unwrap();
+        // No hint attached.
+        let plain = SystemPromptAssembler::new(dir.path().to_path_buf()).assemble().await.unwrap();
+        assert!(
+            !plain.system.contains(CONTINUITY_HINT_HEADER),
+            "no-hint assembly must omit the continuity paragraph"
+        );
+        // Zero-count hint must behave identically.
+        let zero_hint = SystemPromptAssembler::new(dir.path().to_path_buf())
+            .with_continuity_hint(Some(ContinuityHint {
+                prior_scope_key: "thread:mastodon:install-1:th-42".to_string(),
+                prior_session_id_count: 0,
+            }))
+            .assemble()
+            .await
+            .unwrap();
+        assert!(
+            !zero_hint.system.contains(CONTINUITY_HINT_HEADER),
+            "zero-count hint must omit the continuity paragraph"
+        );
+        // Both prompts are byte-identical to the no-hint baseline
+        // (continuity_paragraph returns None in both cases).
+        assert_eq!(plain.system, zero_hint.system);
+        assert_eq!(plain.system_hash, zero_hint.system_hash);
     }
 
     #[test]

@@ -59,7 +59,7 @@
 # Optional Repository Variables:
 #   ENABLE_PUBLIC_RELEASE         - Set to 'true' to enable uploading artifacts to the public
 #                                   agent-harbor/agent-harbor repository (M5)
-#   PUBLIC_RELEASE_REPO           - Public repo for release artifacts (default: agent-harbor/agent-harbor)
+#   PUBLIC_RELEASE_REPO           - Public repo for release artifacts (default: agent-harbor/agent-harbor-public)
 #   CLOUDFLARE_ZONE_ID            - Zone ID for agent-harbor.com (for deterministic purge)
 #   CLOUDFLARE_ZONE_NAME          - Zone name override (default: agent-harbor.com)
 #
@@ -687,10 +687,10 @@ jobs:
   # select the correct architecture.
   #
   # Image naming:
-  #   ghcr.io/blocksense-network/agent-harbor:<version>-amd64
-  #   ghcr.io/blocksense-network/agent-harbor:<version>-arm64
-  #   ghcr.io/blocksense-network/agent-harbor:<version>  (multi-arch manifest)
-  #   ghcr.io/blocksense-network/agent-harbor:latest     (multi-arch manifest)
+  #   ghcr.io/agent-harbor/agent-harbor:<version>-amd64
+  #   ghcr.io/agent-harbor/agent-harbor:<version>-arm64
+  #   ghcr.io/agent-harbor/agent-harbor:<version>  (multi-arch manifest)
+  #   ghcr.io/agent-harbor/agent-harbor:latest     (multi-arch manifest)
   # --------------------------------------------------------------------------
   build-docker-amd64:
     name: Build Docker image (amd64)
@@ -752,17 +752,17 @@ jobs:
         env:
           CROSS_REPO_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
         run: |
-          PUBLIC_REPO="${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}"
+          PUBLIC_REPO="${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}"
           PUBLIC_ORG="${PUBLIC_REPO%%/*}"
           echo "$CROSS_REPO_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           VERSION="${GITHUB_REF_NAME#v}"
           docker tag "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-amd64" \
-                     "ghcr.io/${PUBLIC_ORG}/agent-harbor:${VERSION}-amd64"
-          docker push "ghcr.io/${PUBLIC_ORG}/agent-harbor:${VERSION}-amd64"
+                     "ghcr.io/${PUBLIC_REPO}:${VERSION}-amd64"
+          docker push "ghcr.io/${PUBLIC_REPO}:${VERSION}-amd64"
           # Also tag and push :latest for single-arch (until multi-arch is enabled)
-          docker tag "ghcr.io/${PUBLIC_ORG}/agent-harbor:${VERSION}-amd64" \
-                     "ghcr.io/${PUBLIC_ORG}/agent-harbor:latest"
-          docker push "ghcr.io/${PUBLIC_ORG}/agent-harbor:latest"
+          docker tag "ghcr.io/${PUBLIC_REPO}:${VERSION}-amd64" \
+                     "ghcr.io/${PUBLIC_REPO}:latest"
+          docker push "ghcr.io/${PUBLIC_REPO}:latest"
 
       - name: Verify Docker image
         run: |
@@ -1914,7 +1914,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
         run: |
-          PUBLIC_REPO="${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}"
+          PUBLIC_REPO="${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}"
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
           IS_PRERELEASE=""
@@ -1985,7 +1985,7 @@ jobs:
 
       - name: Generate dry-run summary
         env:
-          PUBLIC_REPO: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}
+          PUBLIC_REPO: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}
           ENABLE_PUBLIC: ${{ vars.ENABLE_PUBLIC_RELEASE }}
         run: |
           echo "## Dry-Run Release Summary" >> "$GITHUB_STEP_SUMMARY"

@@ -565,20 +565,20 @@ mod tests {
     }
 
     #[test]
-    fn reverse_tunnel_argv_contains_R_flag_with_matching_ports() {
+    fn reverse_tunnel_argv_contains_r_flag_with_matching_ports() {
         let ssh = test_ssh();
         let argv = build_ssh_reverse_tunnel_args(&ssh, 9911);
 
         // -R <port>:127.0.0.1:<port> must appear adjacent in the argv.
-        let mut found_R = false;
+        let mut found_r = false;
         for w in argv.windows(2) {
             if w[0] == OsStr::new("-R") && w[1] == OsStr::new("9911:127.0.0.1:9911") {
-                found_R = true;
+                found_r = true;
                 break;
             }
         }
         assert!(
-            found_R,
+            found_r,
             "expected `-R 9911:127.0.0.1:9911` in argv, got {:?}",
             argv
         );

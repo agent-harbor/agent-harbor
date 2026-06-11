@@ -280,7 +280,7 @@
    :status: completed
    :END:
 
-   Redirect release artifact uploads from the private blocksense-network/agent-harbor
+   Redirect release artifact uploads from the private agent-harbor/agent-harbor
    to the public agent-harbor/agent-harbor repository.
 
 *** Deliverables
@@ -294,7 +294,7 @@
           DMG, CLI tarballs, and cask staging confirmed correct — no changes needed
     - [X] Update install script endpoints:
           Added ~GITHUB_RELEASE_REPO~ env var (default: ~agent-harbor/agent-harbor~)
-          Updated hardcoded ~blocksense-network/agent-harbor~ URLs in ~print_manual_instructions~
+          Updated hardcoded ~agent-harbor/agent-harbor~ URLs in ~print_manual_instructions~
           Updated Docker pull examples to use ~ghcr.io/agent-harbor/agent-harbor~
           Updated support URL to use ~GITHUB_RELEASE_REPO~ variable
           ~install.agent-harbor.com~ unaffected — it serves from APT/YUM repos, not GitHub releases

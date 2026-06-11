@@ -49,8 +49,11 @@
 
 use std::sync::Arc;
 
-use ah_domain_types::delegated_agent::EngagementFilter;
+use ah_domain_types::delegated_agent::{DelegatedAgent, EngagementFilter};
+use chrono::Utc;
 
+use crate::outbound::QuotaGateLike;
+use crate::quota_gate::{QuotaDecision, QuotaRejectReason};
 use crate::tool_gateway::AuditWriter;
 
 // =====================================================================
@@ -167,6 +170,21 @@ pub enum EngagementRejectReason {
         /// Free-form reason supplied by the rule evaluator.
         reason: String,
     },
+    /// F.13 rate-quota or cost-budget rejection.  Carried so the
+    /// engagement-reject audit row records the QuotaGate reason
+    /// structurally.  Closes the F.7 verification entry
+    /// `engagement_filter_rate_limit_fails_closed`.
+    QuotaExceeded {
+        /// Structured QuotaGate reason.
+        reason: QuotaRejectReason,
+    },
+    /// F.13 quota-store error.  FAIL-CLOSED: a storage error MUST
+    /// reject the inbound rather than silently letting it through
+    /// unmetered.
+    QuotaStorageError {
+        /// Diagnostic from the QuotaStore.
+        message: String,
+    },
 }
 
 impl EngagementRejectReason {
@@ -185,6 +203,8 @@ impl EngagementRejectReason {
             EngagementRejectReason::LanguageNotAllowed { .. } => "language_not_allowed",
             EngagementRejectReason::SpamClassifierExceeded { .. } => "spam_classifier_exceeded",
             EngagementRejectReason::CustomRuleRejected { .. } => "custom_rule_rejected",
+            EngagementRejectReason::QuotaExceeded { .. } => "quota_exceeded",
+            EngagementRejectReason::QuotaStorageError { .. } => "quota_storage_error",
         }
     }
 
@@ -248,6 +268,14 @@ impl EngagementRejectReason {
                 "rule_id": rule_id,
                 "explanation": reason,
             }),
+            EngagementRejectReason::QuotaExceeded { reason } => serde_json::json!({
+                "reason": self.tag(),
+                "quota": reason.audit_payload(),
+            }),
+            EngagementRejectReason::QuotaStorageError { message } => serde_json::json!({
+                "reason": self.tag(),
+                "message": message,
+            }),
         }
     }
 }
@@ -266,6 +294,11 @@ impl EngagementRejectReason {
 pub struct EngagementGateway {
     filter: EngagementFilter,
     audit_writer: Arc<dyn AuditWriter>,
+    /// F.13 QuotaGate.  When wired, [`EngagementGateway::accept`]
+    /// consults it after the filter chain returns Accept; a quota or
+    /// cost-budget reject closes the F.7 pending verification
+    /// `engagement_filter_rate_limit_fails_closed`.
+    quota_gate: Option<Arc<dyn QuotaGateLike>>,
 }
 
 impl EngagementGateway {
@@ -274,7 +307,16 @@ impl EngagementGateway {
         Self {
             filter,
             audit_writer,
+            quota_gate: None,
         }
+    }
+
+    /// Builder-style: install a [`QuotaGate`].  When wired, the
+    /// [`Self::accept`] entry point consults the gate after the
+    /// filter chain returns Accept.
+    pub fn with_quota_gate<G: QuotaGateLike + 'static>(mut self, gate: Arc<G>) -> Self {
+        self.quota_gate = Some(gate);
+        self
     }
 
     /// Evaluate an inbound. On `Reject`, an `engagement_reject` audit
@@ -285,6 +327,91 @@ impl EngagementGateway {
     /// Errors writing the audit row are logged via `tracing` but do
     /// NOT change the decision -- the security gate is independent
     /// of the audit-log availability.
+    /// F.13: full inbound acceptance pipeline.
+    ///
+    /// Order:
+    /// 1. F.7 filter chain via [`Self::evaluate`].  Reject short-circuits.
+    /// 2. F.13 QuotaGate (`check_inbound`).  Reject short-circuits;
+    ///    storage errors FAIL CLOSED.
+    /// 3. On Accept: increment the inbound-hour counter so the next
+    ///    inbound observes the post-acceptance state.
+    ///
+    /// The F.7 filter chain runs first because filter rejects are
+    /// cheaper than DB consults and do not burn quota slots.
+    pub async fn accept(
+        &self,
+        agent: &DelegatedAgent,
+        inbound: &InboundMetadata<'_>,
+    ) -> EngagementDecision {
+        let decision = self.evaluate(&agent.id, inbound).await;
+        if !decision.is_accepted() {
+            return decision;
+        }
+        let Some(gate) = &self.quota_gate else {
+            // No quota gate wired -- fall back to the F.7 surface.
+            return decision;
+        };
+        let now = Utc::now();
+        match gate.check_inbound(agent, &agent.tenant_id, now).await {
+            Ok(QuotaDecision::Allow) => {
+                // Best-effort increment.  Failure here does NOT change
+                // the decision (we already chose Accept) but is
+                // logged.
+                if let Err(err) = gate.record_inbound_accepted(agent, &agent.tenant_id, now).await {
+                    tracing::warn!(
+                        target: "ah_delegated_agent_session::engagement",
+                        error = %err,
+                        delegated_agent_id = %agent.id,
+                        "post-acceptance inbound counter increment failed",
+                    );
+                }
+                EngagementDecision::Accept
+            }
+            Ok(QuotaDecision::Reject { reason }) => {
+                let reject = EngagementRejectReason::QuotaExceeded { reason };
+                self.record_quota_reject(&agent.id, inbound, &reject).await;
+                EngagementDecision::Reject(reject)
+            }
+            Err(err) => {
+                let reject = EngagementRejectReason::QuotaStorageError {
+                    message: err.to_string(),
+                };
+                self.record_quota_reject(&agent.id, inbound, &reject).await;
+                EngagementDecision::Reject(reject)
+            }
+        }
+    }
+
+    async fn record_quota_reject(
+        &self,
+        delegated_agent_id: &str,
+        inbound: &InboundMetadata<'_>,
+        reason: &EngagementRejectReason,
+    ) {
+        if let Err(err) = self
+            .audit_writer
+            .record_engagement_reject(
+                delegated_agent_id,
+                inbound.author_id,
+                reason.tag(),
+                reason.audit_payload(),
+            )
+            .await
+        {
+            tracing::error!(
+                target: "ah_delegated_agent_session::engagement",
+                error = %err,
+                delegated_agent_id = %delegated_agent_id,
+                author_id = %inbound.author_id,
+                reason = %reason.tag(),
+                "failed to record quota-exceeded engagement_reject audit entry",
+            );
+        }
+    }
+
+    /// Evaluate the F.7 filter chain on an inbound.  Existing F.7
+    /// entry point; preserved for callers that don't want the F.13
+    /// quota gate (e.g. the unit tests that focus on filter logic).
     pub async fn evaluate(
         &self,
         delegated_agent_id: &str,

@@ -313,7 +313,7 @@ in
     # Node.js SSR server service
     systemd.services.agent-harbor-webui = {
       description = "Agent Harbor WebUI (SolidJS SSR)";
-      documentation = [ "https://github.com/blocksense-network/agent-harbor" ];
+      documentation = [ "https://github.com/agent-harbor/agent-harbor" ];
 
       after = [
         "network.target"

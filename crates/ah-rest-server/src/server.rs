@@ -258,7 +258,53 @@ impl Server {
             maybe_state.irc_supervisor = Some(supervisor);
         }
 
-        let state = maybe_state;
+        // Scheduled Tasks subsystem (Phase S.4): spawn one background
+        // `Runner` per host so scheduled-task rows get fired through
+        // the regular task-creation pipeline.  The Runner is tenant-
+        // agnostic at the store level (it polls
+        // `ScheduledTasksStore::due_now` across all tenants in a single
+        // SQL query), so one global Runner suffices for the current
+        // single-process deployment model; multi-process / multi-host
+        // deployments rely on the UNIQUE `(scheduled_task_id, fire_at)`
+        // constraint on `scheduled_task_runs` to dedup claims (see
+        // [`crate::handlers::scheduled_tasks`] for the REST surface
+        // and `ah_scheduled_tasks_runtime` for the runtime impl).
+        //
+        // The Runner handle's `wakeup_tx` is stashed on `AppState` so
+        // the PATCH handler can signal "the schedule changed; re-poll
+        // immediately" without waiting out the natural poll interval.
+        // The shutdown sender is intentionally dropped at the end of
+        // boot — the Runner lives for the duration of the process and
+        // tokio cancels the spawn on runtime drop.
+        let scheduled_tasks_wakeup_tx = {
+            let pool = state.db.pool().clone();
+            let dispatcher = ah_scheduled_tasks_runtime::RestFireDispatcher::new(
+                format!("http://127.0.0.1:{}/api/v1", state.server_port.unwrap_or(0)),
+                None,
+            );
+            let clock = ah_scheduled_tasks_runtime::SystemClock::new();
+            let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
+                poll_interval: std::time::Duration::from_secs(5),
+                log_tag: Some("scheduled-tasks-runner".to_string()),
+                misfire_lateness_threshold_secs: Some(300),
+            };
+            let (runner, handle) =
+                ah_scheduled_tasks_runtime::Runner::new(pool, clock, dispatcher, cfg);
+            tokio::spawn(async move {
+                if let Err(e) = runner.run().await {
+                    tracing::error!(error = %e, "Scheduled Tasks Runner exited with error");
+                }
+            });
+            // Drop the shutdown sender — the Runner runs for the
+            // duration of the process and tokio aborts the spawn when
+            // the runtime is torn down.  See the design note above for
+            // the deferred-shutdown-channel rationale.
+            std::mem::drop(handle.shutdown_tx);
+            handle.wakeup_tx
+        };
+        let mut state = state;
+        state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
+        let state = state;
 
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
         let app = Self::build_app(state.clone(), &config);
@@ -989,6 +1035,53 @@ impl Server {
                 "/delegated-agents/:agent_id/audit-log",
                 get(handlers::delegated_agent_sessions::list_agent_audit_log),
             )
+            // Phase F.9 pending-draft approval workflow.  These must
+            // be registered BEFORE the `/delegated-agents/:id` CRUD
+            // verbs so axum's matcher picks the longer literal
+            // suffix when the URL has `/drafts`.
+            .route(
+                "/delegated-agents/:agent_id/drafts",
+                get(handlers::delegated_agent_drafts::list_drafts),
+            )
+            .route(
+                "/delegated-agents/:agent_id/drafts/:draft_id",
+                get(handlers::delegated_agent_drafts::get_draft),
+            )
+            .route(
+                "/delegated-agents/:agent_id/drafts/:draft_id/approve",
+                post(handlers::delegated_agent_drafts::approve_draft),
+            )
+            .route(
+                "/delegated-agents/:agent_id/drafts/:draft_id/reject",
+                post(handlers::delegated_agent_drafts::reject_draft),
+            )
+            .route(
+                "/delegated-agents/:agent_id/drafts/:draft_id/edit-then-send",
+                post(handlers::delegated_agent_drafts::edit_then_send_draft),
+            )
+            // Phase F.13 rate-quota + cost-budget sub-resources.
+            // Registered BEFORE the `/delegated-agents/:id` CRUD
+            // verbs so axum's matcher picks the longer literal suffix.
+            .route(
+                "/delegated-agents/:id/rate-quotas",
+                axum::routing::put(handlers::delegated_agent_quotas::update_rate_quotas),
+            )
+            .route(
+                "/delegated-agents/:id/cost-budget",
+                axum::routing::put(handlers::delegated_agent_quotas::update_cost_budget),
+            )
+            .route(
+                "/delegated-agents/:id/quota-status",
+                get(handlers::delegated_agent_quotas::quota_status),
+            )
+            .route(
+                "/delegated-agents/:id/cost-status",
+                get(handlers::delegated_agent_quotas::cost_status),
+            )
+            .route(
+                "/delegated-agents/:id/health",
+                get(handlers::delegated_agent_quotas::health),
+            )
             .route(
                 "/delegated-agents/:id",
                 get(handlers::delegated_agents::get_delegated_agent),
@@ -1000,6 +1093,53 @@ impl Server {
             .route(
                 "/delegated-agents/:id",
                 delete(handlers::delegated_agents::delete_delegated_agent),
+            )
+            // Phase S.2: Scheduled Tasks CRUD.
+            // Phase S.3: Schedule parser endpoints (validate-schedule
+            // and next-fires).  The /validate-schedule literal must
+            // be registered before /:id so axum's matcher routes the
+            // longer literal correctly.
+            //
+            // Lifecycle controls (`pause` / `resume` / `trigger`),
+            // and runs sub-resource land in later milestones (S.5 /
+            // S.6).
+            .route(
+                "/scheduled-tasks/validate-schedule",
+                post(handlers::scheduled_tasks::validate_schedule),
+            )
+            .route(
+                "/scheduled-tasks/:id/next-fires",
+                get(handlers::scheduled_tasks::next_fires),
+            )
+            // S.5: read-only run-history endpoints.  Register before
+            // /:id so axum's matcher routes the longer literal first.
+            .route(
+                "/scheduled-tasks/:id/runs",
+                get(handlers::scheduled_tasks::list_scheduled_task_runs),
+            )
+            .route(
+                "/scheduled-tasks/:id/runs/:run_id",
+                get(handlers::scheduled_tasks::get_scheduled_task_run),
+            )
+            .route(
+                "/scheduled-tasks",
+                post(handlers::scheduled_tasks::create_scheduled_task),
+            )
+            .route(
+                "/scheduled-tasks",
+                get(handlers::scheduled_tasks::list_scheduled_tasks),
+            )
+            .route(
+                "/scheduled-tasks/:id",
+                get(handlers::scheduled_tasks::get_scheduled_task),
+            )
+            .route(
+                "/scheduled-tasks/:id",
+                axum::routing::patch(handlers::scheduled_tasks::patch_scheduled_task),
+            )
+            .route(
+                "/scheduled-tasks/:id",
+                delete(handlers::scheduled_tasks::delete_scheduled_task),
             )
             // Semantic search (workspace-local documentation index)
             .route("/semantic-search", post(handlers::semantic_search::search))

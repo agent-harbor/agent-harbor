@@ -381,7 +381,7 @@ Types: `info` (blue), `warning` (yellow), `tip` (green), `error` (red)
 <Steps>
   <Step>Install Nix: ```bash curl -L https://nixos.org/nix/install | sh ```</Step>
   <Step>
-    Install Agent Harbor: ```bash nix profile install github:blocksense-network/agent-harbor ```
+    Install Agent Harbor: ```bash nix profile install github:agent-harbor/agent-harbor ```
   </Step>
   <Step>Launch the TUI: ```bash ah ```</Step>
 </Steps>

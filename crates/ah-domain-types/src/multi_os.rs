@@ -25,6 +25,7 @@ static FILESET_NAME_RE: Lazy<regex::Regex> =
 /// Supported operating systems for fleet members.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum OperatingSystem {
     Linux,

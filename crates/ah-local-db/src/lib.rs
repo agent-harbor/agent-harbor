@@ -12,7 +12,9 @@ pub mod enrollment;
 pub mod executor_features;
 pub mod migrations;
 pub mod models;
+pub mod pending_drafts;
 pub mod placement;
+pub mod scheduled_tasks;
 pub mod schema;
 pub mod tenant;
 pub mod vm_lifecycle;
@@ -58,7 +60,7 @@ pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig, SslMode,
 };
 
-/// Delegated Agent persistence (Phase F.1 + F.4).
+/// Delegated Agent persistence (Phase F.1 + F.4 + F.12).
 pub use delegated_agents::{
     AUDIT_LOG_DEFAULT_LIMIT, AUDIT_LOG_MAX_LIMIT, AuditLogFilter, AuditLogPage,
     DelegatedAgentPatch, DelegatedAgentsStore, ListAgentsFilter, NewAuditLogEntry,
@@ -72,6 +74,21 @@ pub use enrollment::{
     BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
     IssuedSvidStore, PickupRedeemOutcome,
 };
+
+/// Delegated Agent audit-log row (re-exported from the domain-types
+/// crate where the canonical definition lives; surfaced here so
+/// downstream crates can name it without depending on
+/// `ah-domain-types::delegated_agent::AuditLogEntry` directly).
+pub use ah_domain_types::delegated_agent::AuditLogEntry;
+
+/// Delegated Agent pending-draft persistence (Phase F.9).
+pub use pending_drafts::{
+    DRAFTS_DEFAULT_LIMIT, DRAFTS_MAX_LIMIT, DraftAttachment, DraftDecision, DraftStatus,
+    ListDraftsFilter, NewPendingDraft, PendingDraft,
+};
+
+/// Scheduled Tasks persistence (Phase S.1).
+pub use scheduled_tasks::{DbError as ScheduledTasksDbError, ScheduledTasksStore};
 
 /// Executor capability advertisement persistence (M8.d).
 pub use executor_features::ExecutorFeaturesStore;

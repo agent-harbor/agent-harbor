@@ -23,7 +23,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ah_ipc::BoxedIpcStream;
+use ah_ipc::{BoxedIpcStream, ReadinessChannel, ReadinessError, ReadinessWaiter};
 use anyhow::{Context, Result, anyhow, bail};
 use fs2::FileExt;
 use tokio::time::Instant;
@@ -41,7 +41,34 @@ pub const INPROC_ENV_VAR: &str = "AH_DAEMON_INPROC";
 /// an unintended replacement daemon.
 pub const NO_AUTOSPAWN_ENV_VAR: &str = "AH_DAEMON_CLIENT_NO_AUTOSPAWN";
 
+/// Environment variable carrying the [`ah_ipc::readiness`] token from a launcher
+/// (or upgrade coordinator) to the daemon it spawns. When set, the daemon
+/// reconstructs a [`ah_ipc::ReadinessNotifier`] from it and signals the instant
+/// it has written its PID file and is serving — letting the launcher wake on an
+/// event instead of polling, and learn of a crash-during-init immediately (Unix
+/// pipe EOF / Windows process-handle wait) rather than waiting out the backstop.
+///
+/// Opt-in by construction: a daemon binary that predates readiness signalling
+/// simply ignores the variable, and the launcher falls back to PID-file polling
+/// — so a mixed-version rollout (relevant only to the upgrade hand-off, since a
+/// cold start always spawns `current_exe`) never regresses.
+pub const READY_TOKEN_ENV: &str = "AH_DAEMON_READY_TOKEN";
+
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Default budget a client waits for the daemon to become reachable (PID file
+/// written + control socket accepting).
+///
+/// This must be **generous**: a cold daemon start runs the full sqlx migration
+/// set (dozens of fsync-bound statements) before it binds and writes its PID
+/// file, and on a host under heavy concurrent load that startup is CPU/IO
+/// starved and can take tens of seconds. The daemon *is* making forward
+/// progress the whole time, so a client that gives up early (the previous 5s
+/// default) fails to reach its own healthy daemon in the field precisely when
+/// the machine is busy — the worst time to fail. The daemon's own readiness
+/// budget is on the same order, so callers should wait at least this long
+/// before concluding the daemon is actually broken.
+pub const DEFAULT_DAEMON_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Inputs for [`ensure_daemon_running`].
 ///
@@ -66,7 +93,7 @@ impl EnsureDaemonOptions {
             control_sock_path,
             spawn_args: Vec::new(),
             spawn_env: Vec::new(),
-            overall_timeout: Duration::from_secs(5),
+            overall_timeout: DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
         }
     }
 }
@@ -107,17 +134,51 @@ where
 }
 
 trait Spawner {
-    fn spawn(self, opts: &EnsureDaemonOptions) -> Result<()>;
+    /// Spawn the daemon. Returns `Some(waiter)` when the spawn established an
+    /// event-driven readiness channel (production fork+exec path), or `None`
+    /// when readiness must be observed by PID-file polling instead (in-process
+    /// test spawner, or if the channel could not be created).
+    fn spawn(self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>>;
 }
 
 struct ProductionSpawner;
 
 impl Spawner for ProductionSpawner {
-    fn spawn(self, opts: &EnsureDaemonOptions) -> Result<()> {
+    fn spawn(self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
         if opts.spawn_args.is_empty() {
             bail!("ensure_daemon_running: spawn_args must not be empty");
         }
-        crate::spawn::spawn_detached(opts.spawn_args.clone(), opts.spawn_env.clone())
+        // Establish a readiness channel and hand its token to the daemon via the
+        // environment. Best-effort: if channel creation fails, spawn without it
+        // and let the caller fall back to PID-file polling.
+        let channel = match ReadinessChannel::new() {
+            Ok(ch) => Some(ch),
+            Err(err) => {
+                warn!(
+                    ?err,
+                    "could not create readiness channel; falling back to PID-file polling"
+                );
+                None
+            }
+        };
+
+        // Drop any inherited stale token (its fd number / event name is
+        // meaningless to the new child) and append the fresh one last so it wins.
+        let mut env: Vec<(OsString, OsString)> = opts
+            .spawn_env
+            .iter()
+            .filter(|(k, _)| k != OsString::from(READY_TOKEN_ENV).as_os_str())
+            .cloned()
+            .collect();
+        if let Some(ch) = channel.as_ref() {
+            env.push((READY_TOKEN_ENV.into(), ch.token().into()));
+        }
+
+        crate::spawn::spawn_detached(opts.spawn_args.clone(), env)?;
+
+        // After the fork+exec the child has inherited the (Unix) write FD, so we
+        // can now drop the launcher's writer copy and hand back the waiter.
+        Ok(channel.map(|ch| ch.into_waiter()))
     }
 }
 
@@ -130,7 +191,7 @@ where
     F: FnOnce(EnsureDaemonOptions) -> Fut + Send + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    fn spawn(self, opts: &EnsureDaemonOptions) -> Result<()> {
+    fn spawn(self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
         let opts = opts.clone();
         let fut = (self.inproc_daemon)(opts);
         tokio::spawn(async move {
@@ -138,7 +199,9 @@ where
                 warn!(?err, "in-process daemon exited with error");
             }
         });
-        Ok(())
+        // The in-process "daemon" shares this process — there is no exec to
+        // inherit a readiness FD across — so readiness is observed by polling.
+        Ok(None)
     }
 }
 
@@ -221,12 +284,60 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
         }
     }
 
-    if !no_autospawn {
-        spawner.spawn(&opts)?;
-    }
+    let waiter = if no_autospawn {
+        None
+    } else {
+        spawner.spawn(&opts)?
+    };
 
-    wait_for_pid_file(&opts.pid_file_path, deadline).await?;
+    match waiter {
+        Some(w) => {
+            wait_for_readiness(w, &opts.pid_file_path, deadline).await?;
+        }
+        None => {
+            wait_for_pid_file(&opts.pid_file_path, deadline).await?;
+        }
+    }
     connect_with_retry(&opts.control_sock_path, deadline).await
+}
+
+/// Block on the event-driven readiness channel rather than polling for the PID
+/// file. The daemon we spawn in the production path is always `current_exe`
+/// (same build as this launcher), so it always signals — readiness arrives as an
+/// event and a crash during initialisation surfaces as [`ReadinessError::Died`]
+/// immediately instead of stalling until the backstop. The PID-file poll is kept
+/// only as a fallback for an unexpected channel I/O error.
+async fn wait_for_readiness(
+    waiter: ReadinessWaiter,
+    pid_file_path: &Path,
+    deadline: Instant,
+) -> Result<()> {
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    // The readiness wait is a blocking syscall (poll/read on Unix); run it off
+    // the async runtime so it cannot stall other tasks.
+    let outcome = tokio::task::spawn_blocking(move || waiter.wait(timeout))
+        .await
+        .context("readiness wait task panicked")?;
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(ReadinessError::Died) => Err(anyhow!(
+            "daemon exited during initialisation before signalling readiness \
+             (check the daemon log; PID file {})",
+            pid_file_path.display()
+        )),
+        Err(ReadinessError::TimedOut) => Err(anyhow!(
+            "timed out after {:?} waiting for the daemon to signal readiness \
+             (PID file {})",
+            timeout,
+            pid_file_path.display()
+        )),
+        Err(ReadinessError::Io(err)) => {
+            // The channel itself faulted; fall back to the PID-file poll so a
+            // healthy daemon is still discovered.
+            warn!(%err, "readiness channel error; falling back to PID-file polling");
+            wait_for_pid_file(pid_file_path, deadline).await
+        }
+    }
 }
 
 struct DaemonSpawnLock {

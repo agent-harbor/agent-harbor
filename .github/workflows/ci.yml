@@ -165,7 +165,7 @@ jobs:
       # Currently disabled because:
       # 1. CI runners may not have ZFS/Btrfs kernel modules loaded
       # 2. Needs investigation into runner infrastructure setup
-      # See: https://github.com/blocksense-network/agent-harbor/pull/377
+      # See: https://github.com/agent-harbor/agent-harbor/pull/377
       #
       # - name: Create test filesystems (Linux)
       #   if: matrix.name == 'x86_64-linux'

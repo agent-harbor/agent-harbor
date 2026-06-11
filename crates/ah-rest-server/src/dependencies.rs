@@ -649,6 +649,23 @@ impl DefaultServerDependencies {
             // pool.  Tests inject a `StaticExecutorRouter` to drive the
             // routing behavior.
             executor_session_router: None,
+            // Phase F.10: `None` at boot. The production wiring
+            // (ProductionOutboundTransport over a DB-backed
+            // InstallResolver) ships in a follow-up milestone once
+            // the per-channel-type senders are wired (G/H/J). Tests
+            // inject a TestOutboundTransport via post-build AppState
+            // mutation.
+            delegated_agent_outbound_transport: None,
+            // Phase F.10: paired writer. When `None`, the REST
+            // handler skips the send-on-approve path and only
+            // flips the draft row's decision (legacy F.9 behavior).
+            delegated_agent_outbound_audit_writer: None,
+            // Phase S.4: wakeup channel for the Scheduled Tasks
+            // runtime.  `None` at boot; populated by `Server::bind`
+            // when it spawns the Runner.  PATCH handlers skip the
+            // wake-up step when this is `None` so the Runner picks up
+            // the change on its next poll instead.
+            scheduled_tasks_wakeup_tx: None,
         };
 
         // Best-effort: pick up adapter manifests from

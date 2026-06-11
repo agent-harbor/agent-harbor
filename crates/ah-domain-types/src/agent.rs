@@ -13,6 +13,7 @@ use crate::experimental_features::ExperimentalFeature;
 /// Supported agent software types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum AgentSoftware {
     /// OpenAI Codex CLI agent
     Codex,
@@ -816,6 +817,7 @@ impl AgentChoice {
 /// Specific capabilities that agents can have
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum AgentCapability {
     /// TODO
     /// These are placeholder example capabilities.
@@ -1023,6 +1025,7 @@ impl AgentMetadata {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AcpLaunchCommand {
     /// Executable to launch (e.g., `opencode` or `/usr/bin/goose`)
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
     pub binary: PathBuf,
     /// Arguments passed to the executable (e.g., `["acp"]`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -217,6 +217,8 @@ fn test_session_info_json_schema() {
     let info = SessionInfoResponse {
         id: "test-session-123".to_string(),
         status: SessionStatus::Running,
+        workspace_path: Some("/tmp/ah-workspaces/test-session-123".to_string()),
+        working_copy_mode: Some("git_worktree".to_string()),
         fleet: FleetInfo {
             leader: "localhost".to_string(),
             followers: vec![FollowerInfo {
@@ -250,6 +252,14 @@ fn test_session_info_json_schema() {
         json_value.get("endpoints").is_some(),
         "Response must have 'endpoints' field"
     );
+    assert_eq!(
+        json_value.get("workspacePath").and_then(|value| value.as_str()),
+        Some("/tmp/ah-workspaces/test-session-123")
+    );
+    assert_eq!(
+        json_value.get("workingCopyMode").and_then(|value| value.as_str()),
+        Some("git_worktree")
+    );
 
     // Validate fleet structure
     let fleet = json_value.get("fleet").expect("fleet");
@@ -274,6 +284,8 @@ fn test_session_info_json_schema() {
         serde_json::from_value(json_value.clone()).expect("deserialize to SessionInfoResponse");
     assert_eq!(parsed.id, info.id);
     assert_eq!(parsed.status, info.status);
+    assert_eq!(parsed.workspace_path, info.workspace_path);
+    assert_eq!(parsed.working_copy_mode, info.working_copy_mode);
     assert_eq!(parsed.fleet.leader, info.fleet.leader);
     assert_eq!(parsed.endpoints.events, info.endpoints.events);
 }
@@ -510,6 +522,8 @@ fn test_scenario_produces_rest_payload() {
     let info = SessionInfoResponse {
         id: session_id.to_string(),
         status: SessionStatus::Queued,
+        workspace_path: None,
+        working_copy_mode: None,
         fleet: FleetInfo {
             leader: "localhost".to_string(),
             followers: vec![],
@@ -851,6 +865,8 @@ fn test_session_info_response_serde() {
     let info = SessionInfoResponse {
         id: "test-session-123".to_string(),
         status: SessionStatus::Running,
+        workspace_path: Some("/tmp/ah-workspaces/test-session-123".to_string()),
+        working_copy_mode: Some("git_worktree".to_string()),
         fleet: FleetInfo {
             leader: "localhost".to_string(),
             followers: vec![
@@ -880,6 +896,8 @@ fn test_session_info_response_serde() {
     // Verify round-trip
     assert_eq!(parsed.id, info.id);
     assert_eq!(parsed.status, info.status);
+    assert_eq!(parsed.workspace_path, info.workspace_path);
+    assert_eq!(parsed.working_copy_mode, info.working_copy_mode);
     assert_eq!(parsed.fleet.leader, info.fleet.leader);
     assert_eq!(parsed.fleet.followers.len(), info.fleet.followers.len());
     assert_eq!(parsed.endpoints.events, info.endpoints.events);

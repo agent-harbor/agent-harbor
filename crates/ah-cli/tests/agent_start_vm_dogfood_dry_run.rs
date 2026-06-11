@@ -35,7 +35,7 @@
 //! Neither test runs ssh / scp / tart. Both assert on real observable
 //! shape, no `#[ignore]`, no env-gating, no smoke-only assertions.
 
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::doc_lazy_continuation)]
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

@@ -26,6 +26,7 @@ pub mod mcp;
 pub mod multi_os;
 pub mod remote_view;
 pub mod repository;
+pub mod scheduled_task;
 pub mod session;
 pub mod session_spec;
 pub mod speech_events;

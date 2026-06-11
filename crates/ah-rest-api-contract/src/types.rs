@@ -160,6 +160,7 @@ pub enum EventType {
 pub struct RepoConfig {
     pub mode: RepoMode,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
     pub url: Option<Url>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -326,6 +327,7 @@ pub struct LlmProviderConfig {
     /// For Anthropic: typically "https://api.anthropic.com"
     /// For custom/local: e.g., "http://localhost:8080"
     #[serde(rename = "baseUrl")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
     pub base_url: Url,
 
     /// API key for authentication with the LLM provider.
@@ -838,6 +840,7 @@ impl CreateTaskRequest {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct WebhookConfig {
     pub event: String,
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
     pub url: Url,
 }
 
@@ -2380,6 +2383,7 @@ pub struct Repository {
     #[serde(rename = "scmProvider")]
     pub scm_provider: String,
     #[serde(rename = "remoteUrl")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
     pub remote_url: Url,
     #[serde(rename = "defaultBranch")]
     pub default_branch: String,
@@ -2606,6 +2610,10 @@ pub struct Workspace {
 pub struct SessionInfoResponse {
     pub id: String,
     pub status: SessionStatus,
+    #[serde(rename = "workspacePath", skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(rename = "workingCopyMode", skip_serializing_if = "Option::is_none")]
+    pub working_copy_mode: Option<String>,
     pub fleet: FleetInfo,
     pub endpoints: SessionEndpoints,
 }

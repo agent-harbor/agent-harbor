@@ -45,7 +45,7 @@ description: |
   Agent Harbor or independently. Includes OpenAI Codex CLI, Codex with ACP
   support, and Claude Code with ACP support. Requires nodejs for claude-code-acp.
 vendor: 'Schelling Point Labs Inc'
-homepage: 'https://github.com/agent-harbor/agent-harbor'
+homepage: 'https://github.com/agent-harbor/agent-harbor-public'
 license: 'AGPL-3.0-only'
 section: 'devel'
 priority: 'optional'

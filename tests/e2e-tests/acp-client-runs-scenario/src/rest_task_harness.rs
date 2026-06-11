@@ -267,6 +267,9 @@ pub struct RestTaskHarness {
     /// Session ID from launched task
     session_id: Option<String>,
 
+    /// Task ID from launched task
+    task_id: Option<String>,
+
     /// Accumulated events from all prompts
     all_events: Vec<TestEvent>,
 
@@ -325,6 +328,32 @@ impl IsolatedAgentHarborEnv {
     }
 }
 
+impl Drop for IsolatedAgentHarborEnv {
+    fn drop(&mut self) {
+        // `ah`'s auto-daemonization path will spawn a background `ah daemon
+        // serve --daemon-child` under the harness's tempdir-scoped AH_HOME
+        // (writing its PID to `<AH_HOME>/daemon.pid`).  The tempdir cleanup
+        // would otherwise leak that daemon — observed as 100+ orphaned
+        // daemons consuming ~200 MB each (and pushing the host into swap)
+        // after a `just test-rust` run.  Reap any daemon whose PID we find
+        // in the AH_HOME PID file.
+        let pid_file = self.ah_home.join("daemon.pid");
+        let Ok(raw) = std::fs::read_to_string(&pid_file) else {
+            return;
+        };
+        let Some(pid_str) = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+            .map(|p| p.to_string())
+        else {
+            return;
+        };
+        let _ = std::process::Command::new("kill").arg("-TERM").arg(&pid_str).status();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let _ = std::process::Command::new("kill").arg("-KILL").arg(&pid_str).status();
+    }
+}
+
 impl std::fmt::Debug for RestTaskHarness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RestTaskHarness")
@@ -380,6 +409,7 @@ impl RestTaskHarness {
             rest_client: None,
             task_manager: None,
             session_id: None,
+            task_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
             _isolated_agent_harbor: None,
@@ -417,6 +447,7 @@ impl RestTaskHarness {
             rest_client: None,
             task_manager: None,
             session_id: None,
+            task_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
             _isolated_agent_harbor: None,
@@ -504,6 +535,8 @@ impl RestTaskHarness {
             uuid::Uuid::new_v4().as_simple()
         ));
         let isolated_env = IsolatedAgentHarborEnv::new()?;
+        let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
+            .context("resolve workspace ah binary")?;
         let mut config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid bind address"),
             enable_cors: true, // Enable CORS for testing
@@ -512,6 +545,11 @@ impl RestTaskHarness {
         };
         config.recordings_dir = Some(isolated_env.recordings_dir());
         config.execution.agent_env_overrides = isolated_env.env_overrides();
+        config
+            .execution
+            .agent_env_overrides
+            .push(("AH_BIN".to_string(), ah_bin.to_string_lossy().into_owned()));
+        std::env::set_var("AH_BIN", &ah_bin);
 
         // Use DefaultServerDependencies to exercise the production code path.
         //
@@ -680,6 +718,7 @@ impl RestTaskHarness {
         }
 
         let session_id = response.session_ids[0].clone();
+        let task_id = response.task_id.clone();
         info!("Task created successfully with session ID: {}", session_id);
 
         // Query the session to get the provisioned workspace path.
@@ -734,6 +773,7 @@ impl RestTaskHarness {
         }
 
         self.session_id = Some(session_id);
+        self.task_id = Some(task_id);
 
         Ok(())
     }
@@ -1145,6 +1185,36 @@ impl RestTaskHarness {
         self.worktree_path.as_ref().unwrap_or(&self.working_dir)
     }
 
+    /// Get the launched session id, if the REST task has been created.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// Get the launched task id, if the REST task has been created.
+    pub fn task_id(&self) -> Option<&str> {
+        self.task_id.as_deref()
+    }
+
+    /// Get the REST client for the harness server, if it is still running.
+    pub fn rest_client(&self) -> Option<&RestClient> {
+        self.rest_client.as_ref()
+    }
+
+    /// Get the base URL of the harness REST server, if it is still running.
+    pub fn base_url(&self) -> Option<String> {
+        self.server_addr.map(|addr| format!("http://{addr}"))
+    }
+
+    /// Start only the production REST server used by this harness.
+    ///
+    /// This is intended for external integration drivers, such as the
+    /// CodeTracer GUI Playwright M7 target, that need a long-lived real Agent
+    /// Harbor REST endpoint and will create tasks through normal REST calls.
+    pub async fn start_server_only(&mut self) -> Result<String> {
+        self.ensure_server_started().await?;
+        self.base_url().context("REST server did not publish a base URL after startup")
+    }
+
     /// Stop the REST executor and agent process without removing provisioned workspaces.
     ///
     /// Matrix callers need the workspace to remain available for post-run
@@ -1164,6 +1234,7 @@ impl RestTaskHarness {
         self.task_manager = None;
         self.rest_client = None;
         self.session_id = None;
+        self.task_id = None;
 
         for handle in self.abort_handles.drain(..) {
             handle.abort();
@@ -1524,6 +1595,7 @@ impl RestTaskHarnessBuilder {
                     rest_client: None,
                     task_manager: None,
                     session_id: None,
+                    task_id: None,
                     all_events: Vec::new(),
                     last_stop_reason: None,
                     _isolated_agent_harbor: None,
@@ -1559,6 +1631,7 @@ impl RestTaskHarnessBuilder {
                     rest_client: None,
                     task_manager: None,
                     session_id: None,
+                    task_id: None,
                     all_events: Vec::new(),
                     last_stop_reason: None,
                     _isolated_agent_harbor: None,

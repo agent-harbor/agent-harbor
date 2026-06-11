@@ -1,3 +1,8 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import nextra from 'nextra';
 
 // Set up Nextra with its configuration

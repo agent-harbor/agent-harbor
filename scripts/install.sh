@@ -72,7 +72,7 @@ APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
 HOMEBREW_TAP="agent-harbor/tap/agent-harbor"
 
 # GitHub repository for release downloads (M5: defaults to public repo)
-GITHUB_RELEASE_REPO="${GITHUB_RELEASE_REPO:-agent-harbor/agent-harbor}"
+GITHUB_RELEASE_REPO="${GITHUB_RELEASE_REPO:-agent-harbor/agent-harbor-public}"
 
 # Testing options (for CI verification with unsigned test repositories)
 # When SKIP_GPG_CHECK=true, the script will skip GPG verification steps.
@@ -1070,8 +1070,8 @@ print_manual_instructions() {
   printf "%b==============================================================================%b\n" "${YELLOW}" "${NC}"
   printf "\n"
   printf "1. Docker:\n"
-  printf "   docker pull ghcr.io/agent-harbor/agent-harbor:latest\n"
-  printf "   docker run --rm ghcr.io/agent-harbor/agent-harbor:latest ah --version\n"
+  printf "   docker pull ghcr.io/agent-harbor/agent-harbor-public:latest\n"
+  printf "   docker run --rm ghcr.io/agent-harbor/agent-harbor-public:latest ah --version\n"
   printf "\n"
   printf "2. AppImage (Linux):\n"
   printf "   Download from: https://github.com/%s/releases\n" "${GITHUB_RELEASE_REPO}"

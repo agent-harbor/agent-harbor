@@ -5,7 +5,7 @@
 # sync-to-public-repo.sh — Sync content from the private repo to the public
 # agent-harbor/agent-harbor repository.
 #
-# This script copies the right files from the private blocksense-network/agent-harbor
+# This script copies the right files from the private agent-harbor/agent-harbor
 # repository into the public agent-harbor/agent-harbor repository (or its staging
 # directory). It is designed to be run manually or from CI after changes are merged
 # to main.
@@ -79,6 +79,23 @@ copy_file() {
 # --- ah-lib ---
 log "=== Syncing ah-lib ==="
 copy_dir "$REPO_ROOT/ah-lib" "$TARGET/ah-lib"
+
+# --- Documentation site ---
+# Content (*.md/*.mdx, assets) is CC-BY-4.0; site harness code (*.ts/*.tsx/*.mjs) is
+# Apache-2.0. Build artifacts and dependencies are excluded.
+log "=== Syncing documentation site ==="
+if $DRY_RUN; then
+  log "DRY-RUN: would sync apps/docs.agent-harbor.com -> docs (excluding node_modules, .next)"
+else
+  log "Syncing apps/docs.agent-harbor.com -> docs"
+  mkdir -p "$TARGET/docs"
+  rsync -av --delete \
+    --exclude='.git' \
+    --exclude='node_modules' \
+    --exclude='.next' \
+    --exclude='next-env.d.ts' \
+    "$REPO_ROOT/apps/docs.agent-harbor.com/" "$TARGET/docs/"
+fi
 
 # --- TypeScript REST client ---
 log "=== Syncing TypeScript REST client ==="

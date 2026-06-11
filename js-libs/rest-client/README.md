@@ -172,4 +172,4 @@ The package exports all types needed for working with the API:
 
 ## License
 
-AGPL-3.0-only
+Apache-2.0
