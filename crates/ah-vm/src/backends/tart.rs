@@ -65,6 +65,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ah_cloud_bootstrap::{BootstrapPayload, stage_tart_bootstrap, tart_mount_argv};
+
 use crate::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
     VmState,
@@ -152,6 +154,16 @@ pub struct TartOrchestrator {
     ephemeral_pids: Mutex<HashMap<String, u32>>,
     /// VM name → host-side IP (populated by `revert_to_baseline`).
     ephemeral_ips: Mutex<HashMap<String, String>>,
+    /// Parent directory for per-VM bootstrap virtio-fs shares. Defaults
+    /// to the system temp dir; tests override it so the staged share
+    /// can be inspected without touching the host's real tmp.
+    bootstrap_stage_parent: Mutex<PathBuf>,
+    /// VM name → staged share dir, kept so `delete_vm` can clean up.
+    bootstrap_share_dirs: Mutex<HashMap<String, PathBuf>>,
+    /// VM name → tart argv fragment that the boot path will append to
+    /// `tart run`. Surfaced for tests so they can assert on the wire
+    /// command without booting a VM.
+    bootstrap_argv: Mutex<HashMap<String, String>>,
 }
 
 impl TartOrchestrator {
@@ -199,7 +211,112 @@ impl TartOrchestrator {
             guest,
             ephemeral_pids: Mutex::new(HashMap::new()),
             ephemeral_ips: Mutex::new(HashMap::new()),
+            bootstrap_stage_parent: Mutex::new(std::env::temp_dir()),
+            bootstrap_share_dirs: Mutex::new(HashMap::new()),
+            bootstrap_argv: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Override the parent directory under which per-VM bootstrap
+    /// virtio-fs shares are staged. Used by tests so they can assert
+    /// on a known location; defaults to the system temp dir.
+    pub fn set_bootstrap_stage_parent(&self, parent: PathBuf) {
+        if let Ok(mut p) = self.bootstrap_stage_parent.lock() {
+            *p = parent;
+        }
+    }
+
+    /// Test-only constructor that bypasses the `tart` PATH check. Used
+    /// by the BI1 unit tests for the bootstrap-share staging path,
+    /// which does not actually need the `tart` binary present.
+    #[doc(hidden)]
+    pub fn for_test_no_tart_binary() -> Self {
+        Self {
+            tart_cmd: "tart".to_string(),
+            sshpass_cmd: "sshpass".to_string(),
+            ssh_cmd: "ssh".to_string(),
+            scp_cmd: "scp".to_string(),
+            golden_image: Mutex::new(CIRRUSLABS_MACOS_GOLDEN.to_string()),
+            ephemeral_prefix: DEFAULT_EPHEMERAL_PREFIX_MACOS.to_string(),
+            ssh_user: DEFAULT_TART_USER.to_string(),
+            ssh_password: DEFAULT_TART_PASSWORD.to_string(),
+            ssh_port: 22,
+            boot_timeout_sec: 90,
+            ssh_ready_timeout_sec: 60,
+            guest: TartGuest::Macos,
+            ephemeral_pids: Mutex::new(HashMap::new()),
+            ephemeral_ips: Mutex::new(HashMap::new()),
+            bootstrap_stage_parent: Mutex::new(std::env::temp_dir()),
+            bootstrap_share_dirs: Mutex::new(HashMap::new()),
+            bootstrap_argv: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Return the `--mount type=virtio-fs,...,ro=true` argv fragment
+    /// the boot path will pass to `tart run` for the named VM, or
+    /// `None` if no bootstrap share was staged. Surfaced for tests
+    /// and diagnostic tooling; the production boot path appends the
+    /// argv directly.
+    pub fn bootstrap_argv_for(&self, vm: &str) -> Option<String> {
+        self.bootstrap_argv.lock().ok().and_then(|m| m.get(vm).cloned())
+    }
+
+    /// Return the host-side staged share directory for `vm`, or `None`.
+    pub fn bootstrap_share_dir_for(&self, vm: &str) -> Option<PathBuf> {
+        self.bootstrap_share_dirs.lock().ok().and_then(|m| m.get(vm).cloned())
+    }
+
+    /// Create a VM and stage a bootstrap virtio-fs share alongside it.
+    ///
+    /// This is BI1's Tart wiring (see
+    /// `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org §BI1`). It:
+    ///
+    /// 1. Calls the standard `create_vm` flow (pull golden + clone).
+    /// 2. Renders `payload` into a fresh per-VM tempdir using
+    ///    [`ah_cloud_bootstrap::stage_tart_bootstrap`].
+    /// 3. Records the resulting `--mount` argv so the eventual
+    ///    `tart run` invocation passes the share read-only into the
+    ///    guest.
+    ///
+    /// The argv string can be read back via [`Self::bootstrap_argv_for`]
+    /// — useful in tests and for diagnostics. The host-side directory is
+    /// cleaned up on [`Self::delete_vm`].
+    pub fn create_vm_with_bootstrap(
+        &self,
+        opts: &VmCreateOptions,
+        payload: &BootstrapPayload,
+    ) -> Result<VmId, VmError> {
+        let vm = self.create_vm(opts)?;
+        self.stage_bootstrap_share(&vm, payload)?;
+        Ok(vm)
+    }
+
+    /// Stage the BI1 bootstrap share for `vm` without invoking `tart`.
+    ///
+    /// This is the bootstrap-side half of [`Self::create_vm_with_bootstrap`]:
+    /// it renders `payload` into a fresh per-VM tempdir and records the
+    /// `--mount` argv. Tests use this directly so they can assert on
+    /// the staged share without requiring `tart` on `$PATH`.
+    pub fn stage_bootstrap_share(
+        &self,
+        vm: &VmId,
+        payload: &BootstrapPayload,
+    ) -> Result<(), VmError> {
+        let parent = self
+            .bootstrap_stage_parent
+            .lock()
+            .map(|p| p.clone())
+            .map_err(|_| VmError::Other("bootstrap_stage_parent poisoned".into()))?;
+        let dir = stage_tart_bootstrap(&parent, vm, payload)
+            .map_err(|e| VmError::OperationFailed(format!("stage bootstrap share: {e}")))?;
+        let argv = tart_mount_argv(&dir);
+        if let Ok(mut m) = self.bootstrap_share_dirs.lock() {
+            m.insert(vm.clone(), dir);
+        }
+        if let Ok(mut m) = self.bootstrap_argv.lock() {
+            m.insert(vm.clone(), argv);
+        }
+        Ok(())
     }
 
     /// Override the golden image (e.g. for AH-branded goldens from M18/M19).
@@ -573,6 +690,15 @@ impl VmOrchestrator for TartOrchestrator {
         self.delete_tart_vm(vm);
         if let Ok(mut ips) = self.ephemeral_ips.lock() {
             ips.remove(vm);
+        }
+        // Best-effort: tear down the bootstrap share dir if one was staged.
+        if let Ok(mut shares) = self.bootstrap_share_dirs.lock() {
+            if let Some(dir) = shares.remove(vm) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        if let Ok(mut argv) = self.bootstrap_argv.lock() {
+            argv.remove(vm);
         }
         Ok(())
     }
@@ -1004,6 +1130,100 @@ mod tests {
     fn test_tart_orchestrator_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<TartOrchestrator>();
+    }
+
+    // ------------------------------------------------------------------
+    // BI1: bootstrap-share staging (Cloud-VM-Bootstrap-Wire.plan.org §BI1)
+    // ------------------------------------------------------------------
+
+    fn bi1_sample_payload() -> ah_cloud_bootstrap::BootstrapPayload {
+        use ah_cloud_bootstrap::{
+            BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
+        };
+        let creator = CreatorCredential {
+            ssh_authorized_key: "ssh-ed25519 AAAAC3example".to_string(),
+            ssh_from_cidrs: vec!["203.0.113.0/24".to_string()],
+            ssh_user: "admin".to_string(),
+            purpose: "test".to_string(),
+        };
+        let enrollment = EnrollmentDetails {
+            server_url: "https://ap.example.com".to_string(),
+            server_spiffe_id: "spiffe://example.org/ah/serve".to_string(),
+            server_tls_pin_sha256: "0a1b2c3d".to_string(),
+            method: EnrollmentMethod::JwtToken,
+            token: Some("eyJ.test.token".to_string()),
+            token_jti: Some("01HVZK74E8".to_string()),
+            token_expires_at: Some("2026-06-10T13:15:00Z".to_string()),
+            iid_attestor: None,
+            feature_set_hint: vec![],
+        };
+        BootstrapPayload::new("ah-vm-tart-bi1-test", "acme", "prod", creator, enrollment)
+    }
+
+    /// BI1's required Tart integration test (per the plan-org). Does
+    /// NOT boot a VM; only verifies the bootstrap-share staging side of
+    /// `create_vm_with_bootstrap`.
+    #[test]
+    fn tart_provision_writes_bootstrap_share_dir() {
+        let staging = tempfile::tempdir().expect("tempdir");
+        let orch = TartOrchestrator::for_test_no_tart_binary();
+        orch.set_bootstrap_stage_parent(staging.path().to_path_buf());
+
+        let payload = bi1_sample_payload();
+        let vm_id = "ah-vm-tart-bi1-test".to_string();
+        orch.stage_bootstrap_share(&vm_id, &payload).expect("stage");
+
+        // (1) per-VM tempdir was created with the conventional name.
+        let dir = orch.bootstrap_share_dir_for(&vm_id).expect("share dir recorded");
+        assert!(dir.exists() && dir.is_dir(), "share dir missing");
+        assert!(
+            dir.to_string_lossy().contains(&vm_id),
+            "share dir name lacks vm_id: {}",
+            dir.display()
+        );
+
+        // (2) bootstrap.json present with mode 0444.
+        let json = dir.join("bootstrap.json");
+        assert!(json.exists(), "bootstrap.json missing");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&json).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o444, "bootstrap.json mode != 0444");
+        }
+        // The content round-trips back to the original payload.
+        let bytes = std::fs::read(&json).expect("read bootstrap.json");
+        let back: ah_cloud_bootstrap::BootstrapPayload =
+            serde_json::from_slice(&bytes).expect("parse");
+        assert_eq!(back, payload);
+
+        // (3) recorded argv has the canonical virtio-fs flag shape.
+        let argv = orch.bootstrap_argv_for(&vm_id).expect("argv recorded");
+        let expected = format!(
+            "--mount type=virtio-fs,tag=ah-bootstrap,source={},ro=true",
+            dir.display()
+        );
+        assert_eq!(argv, expected, "argv mismatch");
+    }
+
+    #[test]
+    fn tart_delete_vm_clears_bootstrap_share() {
+        // Repeat the staging then exercise delete_vm's cleanup branch.
+        let staging = tempfile::tempdir().expect("tempdir");
+        let orch = TartOrchestrator::for_test_no_tart_binary();
+        orch.set_bootstrap_stage_parent(staging.path().to_path_buf());
+        let payload = bi1_sample_payload();
+        let vm_id = "ah-vm-tart-bi1-delete-test".to_string();
+        orch.stage_bootstrap_share(&vm_id, &payload).expect("stage");
+        let dir = orch.bootstrap_share_dir_for(&vm_id).expect("share dir");
+        assert!(dir.exists());
+        // delete_vm here exercises the cleanup branch; the `tart delete`
+        // subprocess call is best-effort and silent on absent binary, so
+        // we don't expect the call to fail.
+        let _ = orch.delete_vm(&vm_id, false);
+        assert!(orch.bootstrap_share_dir_for(&vm_id).is_none());
+        assert!(orch.bootstrap_argv_for(&vm_id).is_none());
+        assert!(!dir.exists(), "share dir should be cleaned up");
     }
 
     #[test]

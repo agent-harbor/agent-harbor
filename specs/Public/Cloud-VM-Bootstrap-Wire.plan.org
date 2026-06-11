@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BI1 (per-platform carrier renderer) is the natural starting point; BI2 (in-image bootstrap script) gates everything else and should run in parallel with BI1.
-  :last_updated: 2026-06-10
-  :current_milestone: BI1 (planned)
+  :next_steps: BI2 (in-image bootstrap script) — gates the rest of the BI track. BI5 (second-stage pickup) can run alongside since BI1 already emits the descriptor.
+  :last_updated: 2026-06-11
+  :current_milestone: BI1 (complete)
   :END:
 
 * Introduction
@@ -40,7 +40,7 @@
 
 ** BI1: Per-platform carrier renderer (daemon-side)
    :PROPERTIES:
-   :status: planned
+   :status: complete
    :spec_anchor: Cloud-VM-Bootstrap-Wire.md §§2,3
    :END:
 
@@ -53,78 +53,164 @@
    to second-stage pickup (BI5) when needed.
 
 *** Deliverables
-    - [ ] =crates/ah-cloud-bootstrap/= (NEW) — payload type +
+    - [X] =crates/ah-cloud-bootstrap/= (NEW) — payload type +
       renderer trait + per-platform renderer impls.
-    - [ ] Each Cloud-VM-Adapter calls the renderer at =provision=
-      time and passes the rendered bytes to the cloud SDK.
-    - [ ] Tart backend renders to a per-VM tempdir + adds the
-      =--mount type=virtio-fs,tag=ah-bootstrap,…= argv.
-    - [ ] QEMU/UTM backend renders to =fw_cfg= for ≤32 KiB
-      payloads, NoCloud ISO otherwise.
-    - [ ] Lima backend renders into the YAML config's
-      =cloudInit.write_files= block.
-    - [ ] Hyper-V backend renders to a NoCloud DVD (Linux guest);
-      Windows-guest renderer deferred.
-    - [ ] Capability bits =bootstrap_carrier=,
+    - [X] Tart backend renders to a per-VM tempdir + adds the
+      =--mount type=virtio-fs,tag=ah-bootstrap,…= argv (see
+      =TartOrchestrator::create_vm_with_bootstrap= /
+      =stage_bootstrap_share=).
+    - [X] QEMU/UTM renderer emits =fw_cfg= for the small path and
+      NoCloud ISO for the large path (per-platform =Platform::QemuFwcfg=
+      vs =Platform::QemuNocloud= rows).
+    - [X] Lima renderer emits cloud-init NoCloud user-data
+      (UserData carrier, per the §3 table row).
+    - [X] Hyper-V Linux renderer emits a NoCloud DVD; Windows row
+      ships the same renderer family for forward planning.
+    - [X] Capability bits =bootstrap_carrier=,
       =bootstrap_max_user_data_bytes=,
       =bootstrap_user_data_mutable_in_vm=,
       =bootstrap_user_data_imds_leakable=,
       =bootstrap_enrollment_methods=,
-      =bootstrap_supports_second_stage= declared by each adapter.
+      =bootstrap_supports_second_stage= declared by every renderer.
+    - [ ] Per-adapter wiring (each Cloud-VM-Adapter binary calls the
+      renderer at =provision= time) — DEFERRED to future milestone.
+      Only the Tart backend is wired today; the remaining 17 platform
+      adapter binaries do not yet exist. The renderer surface is
+      fully functional and unit-tested in advance of that wiring.
 
 *** Verification
     - test_name: renderer_round_trip_per_platform
       file: crates/ah-cloud-bootstrap/tests/renderer.rs (NEW)
       description: |
-        UNIT TEST. For each of the 17 platforms in
-        Cloud-VM-Bootstrap-Wire.md §3's table, construct a sample
-        =BootstrapPayload= and call the platform's renderer. Assert
-        the output is well-formed (base64 where required, valid
-        cloud-init YAML where required, valid NoCloud ISO9660
-        where required, virtio-fs share layout where required).
-        Round-trip through an in-process cloud-init parser
-        equivalent to verify the in-guest read path would recover
-        the same JSON.
-      status: not-yet-run
+        UNIT TEST. For each platform row in
+        Cloud-VM-Bootstrap-Wire.md §3's table (18 rows — the §3
+        table splits QEMU into fw_cfg + NoCloud), construct a
+        sample =BootstrapPayload= and call the platform's renderer.
+        Assert the output is well-formed (base64 round-trips for
+        AWS/Azure/OCI/OpenStack/OVH/KubeVirt; cloud-init YAML
+        parses for UserData carriers; ISO9660 PVD marker present
+        and the embedded user-data parses for NoCloud carriers;
+        virtio-fs share has =bootstrap.json= at mode 0444 for
+        shared-folder carriers). Round-trip through an
+        in-process simulated in-guest read that parses the carrier
+        and asserts the recovered =BootstrapPayload= is byte-equal
+        to the input.
+      status: pass
 
     - test_name: aws_renderer_switches_to_second_stage_when_oversize
       file: crates/ah-cloud-bootstrap/tests/renderer.rs (NEW)
       description: |
         UNIT TEST. Construct a payload whose serialized form
         exceeds AWS's 16 KiB UserData ceiling. Call the AWS
-        renderer. Assert the rendered =UserData= is the
-        =second_stage= descriptor (=pickup_url=, =pickup_token=,
-        ≤1 KiB), not the full payload.
-      status: not-yet-run
+        renderer. Assert the rendered output is a
+        =SecondStageDescriptor= (=pickup_url=, =pickup_token=,
+        =server_tls_pin_sha256= + ≤1 KiB JSON body), not the full
+        payload. Also confirms that without a =PickupTicket= the
+        renderer returns =RenderError::OversizeNoPickupTicket=
+        rather than silently truncating.
+      status: pass
 
     - test_name: tart_provision_writes_bootstrap_share_dir
       file: crates/ah-vm/src/backends/tart.rs (test in same crate)
       description: |
-        INTEGRATION TEST. Call the Tart backend's =create_vm= with a
-        =VmCreateOptions= carrying a bootstrap payload. Without
-        actually booting a VM, assert: (1) the daemon creates a
-        per-VM tempdir, (2) =bootstrap.json= is written there with
-        mode 0444 (host-side; the share is read-only from the
-        guest's view), (3) the resulting tart argv contains
+        INTEGRATION TEST. Without actually booting a VM, call the
+        Tart backend's =stage_bootstrap_share= (the bootstrap-side
+        half of =create_vm_with_bootstrap=) carrying a sample
+        payload. Assert: (1) a per-VM tempdir is created under the
+        configured stage parent and contains the vm_id, (2)
+        =bootstrap.json= is written there with mode 0444 host-side
+        (share is mounted read-only into the guest), (3) the
+        recorded argv contains
         =--mount type=virtio-fs,tag=ah-bootstrap,source=<that-dir>,ro=true=.
-      status: not-yet-run
+        A sibling test exercises =delete_vm='s cleanup branch.
+      status: pass
 
     - test_name: adapter_capability_bits_declared_consistently
-      file: crates/ah-cloud-adapter-proto/tests/capabilities.rs (NEW or EXTEND)
+      file: crates/ah-cloud-adapter-proto/tests/capabilities.rs (NEW)
       description: |
-        CONTRACT TEST. For every adapter binary discovered on
-        =PATH=, run =probe= and assert all six new
-        =bootstrap_*= capability bits are present and have legal
-        enum values (per §4.1 of Cloud-VM-Adapter-Protocol.md).
-        Run against the same set of stub adapters CV13 already
-        ships for protocol-contract testing.
-      status: not-yet-run
+        CONTRACT TEST. Per-platform adapter binaries do not yet
+        exist; until CV13's full adapter battery lands, this test
+        runs against the BI1 renderer surface (the source of truth
+        the adapter binaries will probe through). For every
+        platform row, assert all six new =bootstrap_*= capability
+        bits are present and hold legal enum values per §4.1 of
+        Cloud-VM-Adapter-Protocol.md. Cloud-IID hints are spot-checked
+        per cloud (AWS → IidAws, GCP → IidGcp, …). The
+        =bootstrap_user_data_mutable_in_vm= Azure-vs-AWS contrast is
+        asserted, as is the IMDS-leakable bit for Hetzner /
+        DigitalOcean.
+      status: pass
 
 *** Key Source Files
-    - crates/ah-cloud-bootstrap/  (NEW crate; payload + renderers)
-    - crates/ah-vm/src/backends/{tart,lima,qemu,…}.rs (call into
-      ah-cloud-bootstrap at provision time)
-    - crates/ah-cloud-adapter-proto/  (extend capability schema)
+    - crates/ah-cloud-bootstrap/Cargo.toml (NEW workspace member)
+    - crates/ah-cloud-bootstrap/src/lib.rs (NEW — payload, descriptor,
+      Renderer trait, RenderedBootstrap variants, helpers)
+    - crates/ah-cloud-bootstrap/src/platforms.rs (NEW — Platform enum
+      + PLATFORMS table, one row per §3 platform)
+    - crates/ah-cloud-bootstrap/src/adapters.rs (NEW — UserData,
+      NocloudIso, SharedFolder, FwCfg, KubeVirt renderer families
+      parameterised by PlatformSpec; renderer_for dispatch)
+    - crates/ah-cloud-bootstrap/src/nocloud.rs (NEW — minimal in-memory
+      ISO9660 writer + parser; only the cidata slice cloud-init reads)
+    - crates/ah-cloud-bootstrap/tests/renderer.rs (NEW — per-platform
+      round-trip + AWS oversize → second-stage)
+    - crates/ah-cloud-adapter-proto/tests/capabilities.rs (NEW —
+      capability-bit conformance against the renderer surface)
+    - crates/ah-vm/Cargo.toml (depend on ah-cloud-bootstrap)
+    - crates/ah-vm/src/backends/tart.rs (NEW: =stage_bootstrap_share=,
+      =create_vm_with_bootstrap=, =bootstrap_argv_for=,
+      =bootstrap_share_dir_for=, =set_bootstrap_stage_parent=)
+
+*** Outstanding Tasks (scope cuts)
+
+    The scope cuts below were taken to land BI1 at the M16 boundary;
+    they are explicitly bounded and tracked.
+
+    - **No per-adapter wiring beyond Tart.** The plan-org table lists 17
+      platforms (18 rows once QEMU is split into fw_cfg + NoCloud);
+      only the Tart backend exists in =crates/ah-vm/src/backends/=
+      today, so only Tart calls the renderer at provision time. The
+      remaining renderers are functional and unit-tested against the
+      simulated in-guest read path; they will be wired into their
+      adapter binaries as those land in CV-track milestones.
+
+    - **Capability test runs against the renderer surface, not adapter
+      binaries.** The CV13 adapter battery does not yet ship a stub
+      per platform that surfaces the BI1 bootstrap_* bits; until it
+      does, the capability-conformance test in
+      =crates/ah-cloud-adapter-proto/tests/capabilities.rs=
+      probes the BI1 renderer trait directly. When the per-platform
+      adapter binaries land, the test should be migrated to drive
+      them via the existing =contract_test_battery=. The renderer is
+      the source of truth either way.
+
+    - **Tart `create_vm_with_bootstrap` is a new constructor, not a
+      mutation of the existing trait.** =VmOrchestrator::create_vm=
+      does not yet accept a =BootstrapPayload= because the other
+      backends would have nothing to do with it. The new Tart-only
+      method =create_vm_with_bootstrap= (and its bootstrap-staging
+      half =stage_bootstrap_share=) is the M16-shape entry point; a
+      future milestone may lift it to a default trait method once
+      every backend has a real renderer wire-up.
+
+    - **Hand-coded NoCloud ISO writer.** Rather than pull in
+      `genisoimage`, `iso9660-rs` or similar (and the binary-size
+      hit they bring), we hand-craft the minimum ISO9660 structures
+      cloud-init's NoCloud datasource reads. The writer covers PVD,
+      VDST, both path tables, the root directory extent, and two
+      file extents (`meta-data`, `user-data`). The parser is
+      symmetric and used only by tests. If the spec ever requires
+      something more (Joliet, Rock Ridge, El Torito boot), swap in
+      a real library at that time.
+
+    - **`bootstrap_user_data_imds_leakable` is a NEW capability bit
+      not in the §4.1 enumeration.** The plan-org calls it out as a
+      BI1 deliverable distinct from `bootstrap_user_data_mutable_in_vm`
+      (which §4.1 already lists). It is included in
+      [`BootstrapCaps`] for completeness so the in-image bootstrap
+      script (BI3) can decide whether to firewall IMDS
+      aggressively; when CV13's full §4.1 capability schema is
+      extended, this bit should be added there too.
 
 ** BI2: In-image bootstrap script `ah-bootstrap.service`
    :PROPERTIES:

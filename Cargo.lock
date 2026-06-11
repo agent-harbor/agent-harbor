@@ -1073,8 +1073,22 @@ dependencies = [
 name = "ah-cloud-adapter-proto"
 version = "0.2.0"
 dependencies = [
+ "ah-cloud-bootstrap",
  "serde",
  "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-cloud-bootstrap"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
  "thiserror 1.0.69",
 ]
 
@@ -2639,9 +2653,11 @@ dependencies = [
 name = "ah-vm"
 version = "0.2.0"
 dependencies = [
+ "ah-cloud-bootstrap",
  "scopeguard",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tracing",
 ]

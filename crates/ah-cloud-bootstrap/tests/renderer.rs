@@ -1,0 +1,318 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! BI1 verification — per-platform renderer round-trip + AWS oversize
+//! second-stage fall-back.
+//!
+//! See `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org` §BI1.
+
+use std::path::PathBuf;
+
+use ah_cloud_bootstrap::{
+    BootstrapCarrier, BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
+    PickupTicket, Platform, RenderContext, RenderedBootstrap, SECOND_STAGE_METHOD, UserDataKind,
+    base64_decode, nocloud, renderer_for,
+};
+use tempfile::TempDir;
+
+fn sample_payload() -> BootstrapPayload {
+    let creator = CreatorCredential {
+        ssh_authorized_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH2example".to_string(),
+        ssh_from_cidrs: vec!["203.0.113.0/24".to_string()],
+        ssh_user: "admin".to_string(),
+        purpose: "break-glass administrative recovery only".to_string(),
+    };
+    let enrollment = EnrollmentDetails {
+        server_url: "https://ap.example.com".to_string(),
+        server_spiffe_id: "spiffe://example.org/ah/serve".to_string(),
+        server_tls_pin_sha256: "0a1b2c3d".to_string(),
+        method: EnrollmentMethod::JwtToken,
+        token: Some("eyJhbGciOi".to_string()),
+        token_jti: Some("01HVZK74E8".to_string()),
+        token_expires_at: Some("2026-06-10T13:15:00Z".to_string()),
+        iid_attestor: None,
+        feature_set_hint: vec!["browser.automation".to_string(), "vm.kvm".to_string()],
+    };
+    BootstrapPayload::new("ah-vm-01HVZK74E8", "acme", "prod", creator, enrollment)
+}
+
+/// Simulate the in-guest read path for a single rendered carrier and
+/// recover the canonical [`BootstrapPayload`]. Mirrors §4 of
+/// `Cloud-VM-Bootstrap-Wire.md` (cloud-init NoCloud path → fw_cfg →
+/// virtio-fs share → Kubernetes Secret).
+fn parse_in_guest(rendered: &RenderedBootstrap) -> BootstrapPayload {
+    match rendered {
+        RenderedBootstrap::UserData { bytes, kind } => {
+            let raw = match kind {
+                UserDataKind::Utf8 => bytes.clone(),
+                UserDataKind::Base64 => {
+                    base64_decode(std::str::from_utf8(bytes).expect("utf8")).expect("base64 decode")
+                }
+            };
+            extract_bootstrap_from_cloud_init(&raw)
+        }
+        RenderedBootstrap::NoCloudIso { iso_bytes } => {
+            let (_meta, user) = nocloud::parse_iso(iso_bytes).expect("parse iso");
+            extract_bootstrap_from_cloud_init(&user)
+        }
+        RenderedBootstrap::VirtioFsShare { root, tag } => {
+            assert_eq!(tag, "ah-bootstrap", "unexpected share tag");
+            let path = root.join("bootstrap.json");
+            let bytes = std::fs::read(&path).expect("read bootstrap.json");
+            serde_json::from_slice(&bytes).expect("parse bootstrap.json")
+        }
+        RenderedBootstrap::FwCfgBlob { name, bytes } => {
+            assert!(
+                name.starts_with("opt/com.agent-harbor/"),
+                "unexpected fw_cfg name: {name}"
+            );
+            serde_json::from_slice(bytes).expect("parse fw_cfg bytes")
+        }
+        RenderedBootstrap::K8sSecretNoCloud {
+            base64_user_data, ..
+        } => {
+            let raw = base64_decode(base64_user_data).expect("k8s secret base64");
+            extract_bootstrap_from_cloud_init(&raw)
+        }
+        RenderedBootstrap::SecondStageDescriptor { .. } => {
+            panic!("expected an in-band payload, got a second-stage descriptor")
+        }
+    }
+}
+
+fn extract_bootstrap_from_cloud_init(bytes: &[u8]) -> BootstrapPayload {
+    let text = std::str::from_utf8(bytes).expect("cloud-init utf8");
+    let yaml_body = text.strip_prefix("#cloud-config\n").unwrap_or(text);
+    let val: serde_yaml::Value = serde_yaml::from_str(yaml_body).expect("parse yaml");
+    let content = val
+        .get("write_files")
+        .and_then(|v| v.as_sequence())
+        .and_then(|s| s.first())
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .expect("write_files[0].content");
+    serde_json::from_str(content).expect("parse bootstrap.json")
+}
+
+#[test]
+fn renderer_round_trip_per_platform() {
+    let payload = sample_payload();
+    // Each platform that needs a stage_dir gets its own tempdir.
+    let staging = TempDir::new().expect("tempdir");
+    for platform in Platform::ALL {
+        let renderer = renderer_for(*platform);
+        let caps = renderer.caps();
+        let stage_dir: Option<PathBuf> = match caps.bootstrap_carrier {
+            BootstrapCarrier::SharedFolder => {
+                Some(staging.path().join(format!("share-{}", platform.id())))
+            }
+            _ => None,
+        };
+        let ctx = RenderContext {
+            stage_dir,
+            pickup_ticket: None,
+            k8s_namespace: Some("ah".to_string()),
+            k8s_secret_name: Some(format!("ah-bs-{}", platform.id())),
+        };
+        let rendered = renderer
+            .render(&payload, &ctx)
+            .unwrap_or_else(|e| panic!("renderer for {} failed: {e}", platform.id()));
+
+        // Assert the carrier variant matches the declared capability.
+        match (&rendered, caps.bootstrap_carrier) {
+            (RenderedBootstrap::UserData { .. }, BootstrapCarrier::UserData) => {}
+            (RenderedBootstrap::NoCloudIso { .. }, BootstrapCarrier::NocloudIso) => {}
+            (RenderedBootstrap::VirtioFsShare { .. }, BootstrapCarrier::SharedFolder) => {}
+            (RenderedBootstrap::FwCfgBlob { .. }, BootstrapCarrier::FwCfg) => {}
+            (RenderedBootstrap::K8sSecretNoCloud { .. }, BootstrapCarrier::K8sSecretNocloud) => {}
+            (other, declared) => panic!(
+                "{}: rendered variant {other:?} disagrees with declared carrier {declared:?}",
+                platform.id()
+            ),
+        }
+
+        // Verify carrier-specific well-formedness.
+        match &rendered {
+            RenderedBootstrap::UserData { bytes, kind } => {
+                match kind {
+                    UserDataKind::Base64 => {
+                        let decoded = base64_decode(std::str::from_utf8(bytes).expect("utf8"))
+                            .expect("base64 decode");
+                        let text = std::str::from_utf8(&decoded).expect("inner utf8");
+                        assert!(
+                            text.starts_with("#cloud-config\n"),
+                            "{}: cloud-init marker missing",
+                            platform.id()
+                        );
+                        // YAML must parse.
+                        let _: serde_yaml::Value =
+                            serde_yaml::from_str(text.trim_start_matches("#cloud-config\n"))
+                                .expect("parse cloud-init yaml");
+                    }
+                    UserDataKind::Utf8 => {
+                        let text = std::str::from_utf8(bytes).expect("utf8");
+                        assert!(
+                            text.starts_with("#cloud-config\n"),
+                            "{}: cloud-init marker missing",
+                            platform.id()
+                        );
+                        let _: serde_yaml::Value =
+                            serde_yaml::from_str(text.trim_start_matches("#cloud-config\n"))
+                                .expect("parse cloud-init yaml");
+                    }
+                }
+            }
+            RenderedBootstrap::NoCloudIso { iso_bytes } => {
+                // ISO9660 marker.
+                assert_eq!(iso_bytes[16 * 2048], 1, "{}: PVD marker", platform.id());
+                assert_eq!(
+                    &iso_bytes[16 * 2048 + 1..16 * 2048 + 6],
+                    b"CD001",
+                    "{}: PVD id",
+                    platform.id()
+                );
+                let (m, u) = nocloud::parse_iso(iso_bytes).expect("parse iso");
+                assert!(!m.is_empty(), "{}: meta-data empty", platform.id());
+                assert!(!u.is_empty(), "{}: user-data empty", platform.id());
+            }
+            RenderedBootstrap::VirtioFsShare { root, tag } => {
+                assert_eq!(tag, "ah-bootstrap", "{}: unexpected tag", platform.id());
+                let path = root.join("bootstrap.json");
+                assert!(path.exists(), "{}: bootstrap.json missing", platform.id());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o444, "{}: bootstrap.json wrong mode", platform.id());
+                }
+            }
+            RenderedBootstrap::FwCfgBlob { name, bytes } => {
+                assert_eq!(
+                    name,
+                    "opt/com.agent-harbor/bootstrap",
+                    "{}: fw_cfg name",
+                    platform.id()
+                );
+                // Direct JSON parse.
+                let _: BootstrapPayload =
+                    serde_json::from_slice(bytes).expect("parse fw_cfg bytes");
+            }
+            RenderedBootstrap::K8sSecretNoCloud {
+                secret_name,
+                namespace,
+                base64_user_data,
+            } => {
+                assert!(
+                    !secret_name.is_empty(),
+                    "{}: empty secret name",
+                    platform.id()
+                );
+                assert_eq!(namespace, "ah", "{}: namespace", platform.id());
+                let decoded = base64_decode(base64_user_data).expect("base64");
+                let text = std::str::from_utf8(&decoded).expect("utf8");
+                assert!(
+                    text.starts_with("#cloud-config\n"),
+                    "{}: K8s NoCloud cloud-init marker missing",
+                    platform.id()
+                );
+            }
+            RenderedBootstrap::SecondStageDescriptor { .. } => unreachable!(),
+        }
+
+        // Round-trip: parse the carrier the way the in-guest bootstrap
+        // script would, and assert the recovered payload is byte-equal.
+        let recovered = parse_in_guest(&rendered);
+        assert_eq!(
+            recovered,
+            payload,
+            "{}: in-guest round-trip mismatch",
+            platform.id()
+        );
+    }
+}
+
+#[test]
+fn aws_renderer_switches_to_second_stage_when_oversize() {
+    let mut payload = sample_payload();
+    // Pad feature_set_hint until the serialized payload + cloud-init
+    // wrap exceeds AWS's 16 KiB UserData ceiling.
+    for i in 0..1024 {
+        payload.enrollment.feature_set_hint.push(format!(
+            "padding.feature.{i:04}.this.is.an.identifier.designed.to.fill.bytes"
+        ));
+    }
+    let json_len = payload.to_json_bytes().unwrap().len();
+    assert!(
+        json_len > 16 * 1024,
+        "padded payload must exceed AWS ceiling for this test to be meaningful (got {json_len} bytes)"
+    );
+
+    let renderer = renderer_for(Platform::Aws);
+    let ticket = PickupTicket {
+        pickup_url: format!(
+            "https://ap.example.com/api/v1/executors/bootstrap-pickup/{}",
+            payload.vm_id
+        ),
+        pickup_token: "eyJhbGciOi.pickup.token".to_string(),
+        pickup_token_expires_at: "2026-06-10T13:05:00Z".to_string(),
+        server_tls_pin_sha256: "0a1b2c3d".to_string(),
+    };
+    let ctx = RenderContext {
+        stage_dir: None,
+        pickup_ticket: Some(ticket.clone()),
+        k8s_namespace: None,
+        k8s_secret_name: None,
+    };
+    let rendered = renderer.render(&payload, &ctx).expect("render");
+    match rendered {
+        RenderedBootstrap::SecondStageDescriptor {
+            pickup_url,
+            pickup_token,
+            server_tls_pin_sha256,
+            json_bytes,
+        } => {
+            assert_eq!(pickup_url, ticket.pickup_url);
+            assert_eq!(pickup_token, ticket.pickup_token);
+            assert_eq!(server_tls_pin_sha256, ticket.server_tls_pin_sha256);
+            assert!(
+                json_bytes.len() <= 1024,
+                "descriptor too large: {}",
+                json_bytes.len()
+            );
+            // The on-the-wire JSON has the right discriminator.
+            let val: serde_json::Value = serde_json::from_slice(&json_bytes).expect("json");
+            assert_eq!(
+                val.get("method").and_then(|v| v.as_str()),
+                Some(SECOND_STAGE_METHOD)
+            );
+        }
+        other => panic!(
+            "expected SecondStageDescriptor for oversize AWS payload, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+
+    // Without a pickup ticket, the same call MUST fail rather than
+    // silently emit a too-large user-data blob.
+    let ctx_no_ticket = RenderContext::default();
+    let err = renderer
+        .render(&payload, &ctx_no_ticket)
+        .expect_err("must refuse oversize without pickup ticket");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("pickup") || msg.contains("ceiling") || msg.contains("size"),
+        "expected oversize/ticket error, got: {msg}"
+    );
+}
+
+#[test]
+fn aws_renderer_normal_case_returns_user_data() {
+    // Confirm the small-payload path: normal sample fits comfortably,
+    // so the renderer emits UserData and NOT a second-stage descriptor.
+    let payload = sample_payload();
+    let renderer = renderer_for(Platform::Aws);
+    let rendered = renderer
+        .render(&payload, &RenderContext::default())
+        .expect("render small payload");
+    assert!(matches!(rendered, RenderedBootstrap::UserData { .. }));
+}

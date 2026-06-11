@@ -15,4 +15,5 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+ah-cloud-bootstrap = { workspace = true }
 serde_json = { workspace = true }
