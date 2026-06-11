@@ -3892,6 +3892,16 @@ pub async fn get_session_info(
     let response = SessionInfoResponse {
         id: session.id.clone(),
         status: session.status.clone(),
+        workspace_path: if session.workspace.mount_path.is_empty() {
+            None
+        } else {
+            Some(session.workspace.mount_path.clone())
+        },
+        working_copy_mode: if session.workspace.snapshot_provider.is_empty() {
+            None
+        } else {
+            Some(session.workspace.snapshot_provider.clone())
+        },
         fleet,
         endpoints: SessionEndpoints {
             events: format!("/api/v1/sessions/{}/events", session_id),

@@ -2610,6 +2610,10 @@ pub struct Workspace {
 pub struct SessionInfoResponse {
     pub id: String,
     pub status: SessionStatus,
+    #[serde(rename = "workspacePath", skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(rename = "workingCopyMode", skip_serializing_if = "Option::is_none")]
+    pub working_copy_mode: Option<String>,
     pub fleet: FleetInfo,
     pub endpoints: SessionEndpoints,
 }

@@ -1205,6 +1205,16 @@ impl RestTaskHarness {
         self.server_addr.map(|addr| format!("http://{addr}"))
     }
 
+    /// Start only the production REST server used by this harness.
+    ///
+    /// This is intended for external integration drivers, such as the
+    /// CodeTracer GUI Playwright M7 target, that need a long-lived real Agent
+    /// Harbor REST endpoint and will create tasks through normal REST calls.
+    pub async fn start_server_only(&mut self) -> Result<String> {
+        self.ensure_server_started().await?;
+        self.base_url().context("REST server did not publish a base URL after startup")
+    }
+
     /// Stop the REST executor and agent process without removing provisioned workspaces.
     ///
     /// Matrix callers need the workspace to remain available for post-run

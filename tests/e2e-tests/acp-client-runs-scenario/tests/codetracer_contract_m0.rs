@@ -121,6 +121,26 @@ fn seed_git_repo_for_m1(repo: &Path) -> Result<String> {
     run_git(repo, &["rev-parse", "HEAD"])
 }
 
+fn seed_git_repo_for_m7(repo: &Path) -> Result<String> {
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(
+        repo.join("src/feature.nim"),
+        "proc featureValue*(): int =\n  1\n",
+    )?;
+    fs::write(
+        repo.join("feature_test.nim"),
+        "import src/feature\n\ndoAssert featureValue() == 1\n",
+    )?;
+
+    run_git(repo, &["init", "-b", "main"])?;
+    run_git(repo, &["config", "user.email", "test@test.local"])?;
+    run_git(repo, &["config", "user.name", "Test User"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-m", "Initial CodeTracer M7 fixture"])?;
+    run_git(repo, &["rev-parse", "HEAD"])
+}
+
 fn apply_m1_worktree_edge_changes(worktree: &Path) -> Result<()> {
     fs::remove_file(worktree.join("delete-me.txt")).context("delete tracked file")?;
     run_git(worktree, &["mv", "old-name.txt", "renamed-name.txt"])?;
@@ -232,6 +252,53 @@ fn history_contains_ct_command(history: &Value) -> bool {
         && text.contains("ct command recorded codetracer-contract-m0")
 }
 
+fn assert_m7_evidence_tool_execution(events: &[TestEvent]) {
+    let tool_events: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                TestEvent::ToolUse { .. } | TestEvent::ToolResult { .. }
+            )
+        })
+        .collect();
+    let execution_id = events.iter().find_map(|event| match event {
+        TestEvent::ToolUse {
+            name,
+            args,
+            execution_id,
+            ..
+        } if name == "runCmd" && args.to_string().contains("ct agent evidence") => {
+            Some(execution_id.as_str())
+        }
+        _ => None,
+    });
+    let result_seen = execution_id.is_some_and(|execution_id| {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                TestEvent::ToolResult { output, execution_id: result_id, .. }
+                    if result_id == execution_id
+                        && output.contains("ct agent evidence recorded trace-m7-001")
+            )
+        })
+    });
+
+    assert!(
+        execution_id.is_some(),
+        "M7 ct agent evidence ToolUse must be surfaced in scenario events; tool_events={tool_events:#?}"
+    );
+    assert!(
+        result_seen,
+        "M7 ct agent evidence ToolResult must be surfaced in scenario events; tool_events={tool_events:#?}"
+    );
+}
+
+fn history_contains_m7_evidence_command(history: &Value) -> bool {
+    let text = decoded_history_text(history).join("\n");
+    text.contains("ct agent evidence") && text.contains("ct agent evidence recorded trace-m7-001")
+}
+
 fn decoded_history_text(value: &Value) -> Vec<String> {
     let mut out = Vec::new();
     collect_decoded_history_text(value, &mut out);
@@ -264,6 +331,69 @@ fn decode_json_byte_array(items: &[Value]) -> Option<String> {
         .map(|item| item.as_u64().and_then(|byte| u8::try_from(byte).ok()))
         .collect();
     bytes.and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+/// Proves the M7 GUI scenario includes and runs the session-scoped CodeTracer
+/// evidence command as ordinary Agent Harbor scenario tool execution.
+///
+/// @tag codetracer
+/// @tag e2e
+/// @tag integration
+/// @tag rest
+/// @tag git_worktree
+/// @tag scenario
+/// @spec specs/Public/Scenario-Format.md
+/// @spec specs/Public/Session-Events.md
+/// @spec docs/contributors/Designing-Automated-Tests.md
+#[tokio::test]
+async fn e2e_codetracer_m7_worktree_scenario_runs_ct_agent_evidence_command() -> Result<()> {
+    init_tracing();
+    skip_if_binary_unavailable!("mock-agent", "CodeTracer M7 REST E2E requires mock-agent");
+    skip_if_binary_unavailable!("git", "CodeTracer M7 REST E2E requires git worktrees");
+    skip_if_binary_unavailable!(
+        "nim",
+        "CodeTracer M7 REST E2E requires Nim for feature_test.nim"
+    );
+
+    let temp = TempDir::new().context("create temp repo")?;
+    let repo = temp.path().join("repo");
+    let head = seed_git_repo_for_m7(&repo)?;
+    let scenario = scenarios_dir().join("e2e").join("codetracer_m7_worktree_feature.yaml");
+
+    let mut harness = RestTaskHarnessBuilder::new(scenario)
+        .working_dir(repo.clone())
+        .working_copy_mode("git_worktree")
+        .commit_hash(head)
+        .timeout(Duration::from_secs(120))
+        .prompt("Run the CodeTracer M7 worktree feature scenario.")
+        .build()
+        .await?;
+
+    let events = harness.send_prompt("start CodeTracer M7 scenario").await?;
+    assert_completed(&events);
+    assert_m7_evidence_tool_execution(&events);
+
+    let worktree = harness
+        .worktree_path()
+        .cloned()
+        .context("git_worktree mode should provision a separate worktree")?;
+    assert_ne!(worktree, repo, "M7 must exercise an isolated git worktree");
+    assert_eq!(
+        fs::read_to_string(repo.join("src/feature.nim"))?,
+        "proc featureValue*(): int =\n  1\n",
+        "source repo file should stay unchanged under git_worktree isolation"
+    );
+
+    let session_id = harness.session_id().context("session id should be available")?.to_string();
+    let client = harness.rest_client().context("REST client should be available")?.clone();
+    let history = client.get_session_events_history(&session_id, Some(200)).await?;
+    assert!(
+        history_contains_m7_evidence_command(&history),
+        "durable Agent Harbor event history should include M7 ct agent evidence as normal tool execution; history={history:#}"
+    );
+
+    harness.cleanup().await?;
+    Ok(())
 }
 
 /// Verifies the CodeTracer-required Agent Harbor REST behavior at the existing
@@ -507,6 +637,16 @@ async fn e2e_codetracer_contract_worktree_file_edges_reconnect_and_client_method
     let _milestones = client.get_task_milestones(&task_id).await?;
     let info = client.get_session_info(&session_id).await?;
     assert_eq!(info.id, session_id);
+    assert_eq!(
+        info.workspace_path.as_deref(),
+        Some(worktree.to_string_lossy().as_ref()),
+        "CodeTracer relies on session-info exposing the isolated workspace path"
+    );
+    assert_eq!(
+        info.working_copy_mode.as_deref(),
+        Some("git_worktree"),
+        "CodeTracer relies on session-info exposing the worktree isolation mode"
+    );
 
     let files = client
         .list_session_files(
