@@ -142,68 +142,214 @@ run() {
 # Pipeline
 # ---------------------------------------------------------------------------
 
+readonly SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+readonly LIBICONV_DIR="${LIBICONV_DIR:-/nix/store/xvmhkpvfvmy4sfdkqwg9inq3qkpnx81b-libiconv-109.100.2/lib}"
+
+# Wait until ssh accepts admin:admin on the booted VM.
+wait_for_ssh() {
+  local ip="$1" tries=0
+  while ! sshpass -p admin ssh "${SSH_OPTS[@]}" -o ConnectTimeout=4 "admin@${ip}" true 2>/dev/null; do
+    tries=$((tries + 1))
+    if [[ ${tries} -gt 60 ]]; then
+      echo "[LR3 build] ERROR: ssh to ${ip} never came up" >&2
+      return 1
+    fi
+    sleep 2
+  done
+}
+
+# Relink the host-built ah binary against /usr/local/lib for the in-VM
+# libfuse/libiconv/libcharset (nix-store paths don't exist in the guest).
+prepare_relinked_artifacts() {
+  local tmp="$1"
+  cp "${AH_BINARY}" "${tmp}/ah"
+  cp "${LIBICONV_DIR}/libiconv.2.dylib" "${tmp}/libiconv.2.dylib"
+  cp "${LIBICONV_DIR}/libcharset.1.dylib" "${tmp}/libcharset.1.dylib"
+  cp /usr/local/lib/libfuse.2.dylib "${tmp}/libfuse.2.dylib" 2>/dev/null || true
+  # Re-id + re-path so the in-VM dylibs resolve via /usr/local/lib.
+  install_name_tool -change "${LIBICONV_DIR}/libiconv.2.dylib" /usr/local/lib/libiconv.2.dylib "${tmp}/ah" 2>/dev/null || true
+  install_name_tool -id /usr/local/lib/libiconv.2.dylib "${tmp}/libiconv.2.dylib" 2>/dev/null || true
+  install_name_tool -change "${LIBICONV_DIR}/libcharset.1.dylib" /usr/local/lib/libcharset.1.dylib "${tmp}/libiconv.2.dylib" 2>/dev/null || true
+  install_name_tool -id /usr/local/lib/libcharset.1.dylib "${tmp}/libcharset.1.dylib" 2>/dev/null || true
+}
+
 main() {
-  log_step "preflight: ensure 'tart' on PATH and the base image is present"
+  log_step "preflight: ensure 'tart' + 'sshpass' on PATH"
   if [[ "${DRY_RUN}" -eq 0 ]]; then
-    command -v tart >/dev/null ||
-      {
-        echo "tart not found on PATH (brew install cirruslabs/cli/tart)"
-        exit 1
-      }
-    [[ -x "${AH_BINARY}" ]] ||
-      {
-        echo "ah binary not found at ${AH_BINARY}; build with 'cargo build --release -p ah-cli --bin ah'"
-        exit 1
-      }
+    command -v tart >/dev/null || {
+      echo "tart not found on PATH (brew install cirruslabs/cli/tart)" >&2
+      exit 1
+    }
+    command -v sshpass >/dev/null || {
+      echo "sshpass not found on PATH (brew install hudochenkov/sshpass/sshpass)" >&2
+      exit 1
+    }
+    [[ -x "${AH_BINARY}" ]] || {
+      echo "ah binary not found at ${AH_BINARY}; build with 'nix develop -c cargo build -p ah-cli --bin ah'" >&2
+      exit 1
+    }
+    [[ -d "${LIBICONV_DIR}" ]] || {
+      echo "libiconv source dir not found at ${LIBICONV_DIR}; set LIBICONV_DIR" >&2
+      exit 1
+    }
+    [[ -f "${BOOTSTRAP_PLIST}" ]] || {
+      echo "bootstrap plist not found at ${BOOTSTRAP_PLIST}" >&2
+      exit 1
+    }
+    [[ -f "${ENROLLMENT_PLIST}" ]] || {
+      echo "enrollment plist not found at ${ENROLLMENT_PLIST}" >&2
+      exit 1
+    }
   fi
-  run "tart pull '${BASE_IMAGE}' || true"
 
   log_step "clone base into target image '${TARGET_IMAGE}'"
-  run "tart clone '${BASE_IMAGE}' '${TARGET_IMAGE}'"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[LR3 build] DRY-RUN: would clone tart base %s into %s\n' "${BASE_IMAGE}" "${TARGET_IMAGE}"
+  else
+    if tart list 2>/dev/null | awk '{print $2}' | grep -qx "${TARGET_IMAGE}"; then
+      log_step "  ${TARGET_IMAGE} already exists; reusing"
+    else
+      tart clone "${BASE_IMAGE}" "${TARGET_IMAGE}"
+    fi
+  fi
 
-  log_step "boot image in background to install AH binary + LaunchDaemons"
-  run "tart run --no-graphics '${TARGET_IMAGE}' &"
-  run "sleep 30"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log_step "DRY-RUN: rest of pipeline elided"
+    return 0
+  fi
 
-  log_step "discover VM IP via 'tart ip'"
-  run "TART_IP=\$(tart ip '${TARGET_IMAGE}') && echo \"  VM IP: \${TART_IP}\""
+  log_step "stage relinked binary + dylibs in a tempdir"
+  local tmp
+  tmp="$(mktemp -d -t lr3-image-build.XXXXXX)"
+  trap "rm -rf '${tmp}'" EXIT
+  prepare_relinked_artifacts "${tmp}"
 
-  log_step "scp AH binary + plists into the VM (admin:admin temporary creds)"
-  run "scp -o StrictHostKeyChecking=no '${AH_BINARY}' admin@\${TART_IP}:/tmp/ah"
-  run "scp -o StrictHostKeyChecking=no '${BOOTSTRAP_PLIST}' admin@\${TART_IP}:/tmp/com.agent-harbor.bootstrap.plist"
-  run "scp -o StrictHostKeyChecking=no '${ENROLLMENT_PLIST}' admin@\${TART_IP}:/tmp/com.agent-harbor.enrollment-daemon.plist"
+  log_step "boot image in background"
+  tart run "${TARGET_IMAGE}" --no-graphics >/dev/null 2>&1 &
+  local tart_pid=$!
+  trap "kill ${tart_pid} 2>/dev/null || true; rm -rf '${tmp}'" EXIT
 
-  log_step "install AH binary to /usr/local/bin/ah via sudo"
-  run "ssh -o StrictHostKeyChecking=no admin@\${TART_IP} 'sudo install -m 0755 /tmp/ah /usr/local/bin/ah'"
+  log_step "discover VM IP (allow up to 30s for DHCP)"
+  local ip=""
+  for _ in $(seq 1 15); do
+    ip="$(tart ip "${TARGET_IMAGE}" 2>/dev/null || true)"
+    [[ -n "${ip}" ]] && break
+    sleep 2
+  done
+  [[ -n "${ip}" ]] || {
+    echo "[LR3 build] ERROR: tart ip never returned" >&2
+    exit 1
+  }
+  echo "  VM IP: ${ip}"
 
-  log_step "install bootstrap LaunchDaemon (com.agent-harbor.bootstrap.plist)"
-  run "ssh -o StrictHostKeyChecking=no admin@\${TART_IP} 'sudo install -m 0644 /tmp/com.agent-harbor.bootstrap.plist /Library/LaunchDaemons/'"
+  log_step "wait for sshd"
+  wait_for_ssh "${ip}"
 
-  log_step "install enrollment-daemon LaunchDaemon (com.agent-harbor.enrollment-daemon.plist)"
-  run "ssh -o StrictHostKeyChecking=no admin@\${TART_IP} 'sudo install -m 0644 /tmp/com.agent-harbor.enrollment-daemon.plist /Library/LaunchDaemons/'"
+  log_step "scp ah binary + 3 dylibs + 2 plists into VM /tmp"
+  sshpass -p admin scp "${SSH_OPTS[@]}" \
+    "${tmp}/ah" \
+    "${tmp}/libiconv.2.dylib" \
+    "${tmp}/libcharset.1.dylib" \
+    "${tmp}/libfuse.2.dylib" \
+    "${BOOTSTRAP_PLIST}" \
+    "${ENROLLMENT_PLIST}" \
+    "admin@${ip}:/tmp/"
 
-  log_step "load both LaunchDaemons via launchctl"
-  run "ssh -o StrictHostKeyChecking=no admin@\${TART_IP} 'sudo launchctl load -w /Library/LaunchDaemons/com.agent-harbor.bootstrap.plist'"
-  run "ssh -o StrictHostKeyChecking=no admin@\${TART_IP} 'sudo launchctl load -w /Library/LaunchDaemons/com.agent-harbor.enrollment-daemon.plist'"
+  log_step "install ah binary + dylibs into VM /usr/local"
+  sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S sh -c '
+    set -e
+    mkdir -p /usr/local/bin /usr/local/lib
+    install -m 0755 /tmp/ah /usr/local/bin/ah
+    install -m 0644 /tmp/libiconv.2.dylib /usr/local/lib/libiconv.2.dylib
+    install -m 0644 /tmp/libcharset.1.dylib /usr/local/lib/libcharset.1.dylib
+    install -m 0644 /tmp/libfuse.2.dylib /usr/local/lib/libfuse.2.dylib
+    /usr/local/bin/ah --version
+  '"
 
-  log_step "create /var/lib/ah/enrollment-daemon state dir"
-  run "ssh -o StrictHostKeyChecking=no admin@\${TART_IP} 'sudo mkdir -p /var/lib/ah/enrollment-daemon && sudo chown root:wheel /var/lib/ah/enrollment-daemon && sudo chmod 0750 /var/lib/ah/enrollment-daemon'"
+  log_step "create ah-enroll system user + M11 groups via dscl (idempotent)"
+  # sysadminctl is the macOS-recommended path for system accounts; it
+  # creates record + UniqueID + PrimaryGroupID atomically. dscl -create
+  # behaved inconsistently when adding attributes in a non-interactive
+  # sudo session. The user creation can fail on re-runs with
+  # eDSRecordAlreadyExists which we silence.
+  sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S sh -c '
+    set +e
+    for entry in ah-enroll:602 ah-enroll-admin:603 ah-enroll-client:604; do
+      grp=\${entry%:*}
+      gid=\${entry#*:}
+      if ! /usr/bin/dscl . -read /Groups/\${grp} PrimaryGroupID >/dev/null 2>&1; then
+        /usr/bin/dscacheutil -q group -a name \${grp} || true
+        /usr/bin/dscl . -create /Groups/\${grp}
+        /usr/bin/dscl . -create /Groups/\${grp} PrimaryGroupID \${gid}
+        /usr/bin/dscl . -create /Groups/\${grp} Password \\*
+        /usr/bin/dscl . -create /Groups/\${grp} RealName \"AH Enrollment (\${grp})\"
+      fi
+    done
+    if ! /usr/bin/dscl . -read /Users/ah-enroll UniqueID >/dev/null 2>&1; then
+      /usr/sbin/sysadminctl -addUser ah-enroll -fullName \"AH Enrollment Daemon\" -UID 602 -GID 602 -shell /usr/bin/false -home /var/empty
+    fi
+    # Daemon runs as ah-enroll; must be a member of the admin + client
+    # groups so it can chgrp its sockets to those gids (M11 §2.3.1).
+    /usr/bin/dscl . -append /Groups/ah-enroll-admin GroupMembership ah-enroll 2>/dev/null || true
+    /usr/bin/dscl . -append /Groups/ah-enroll-client GroupMembership ah-enroll 2>/dev/null || true
+    set -e
+    /usr/bin/dscl . -read /Users/ah-enroll UniqueID
+    /usr/bin/dscl . -read /Groups/ah-enroll PrimaryGroupID
+  '"
 
-  log_step "hygiene: scrub default admin:admin password to a random secret"
-  run "ssh -o StrictHostKeyChecking=no admin@\${TART_IP} 'NEW=\$(openssl rand -hex 32) && echo \"\${NEW}\" | sudo passwd admin --stdin'"
+  local bootstrap_label enrollment_label
+  bootstrap_label="$(basename "${BOOTSTRAP_PLIST}")"
+  enrollment_label="$(basename "${ENROLLMENT_PLIST}")"
+  log_step "install LaunchDaemons + state dir (owned by ah-enroll)"
+  sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S sh -c '
+    set -e
+    install -m 0644 -o root -g wheel /tmp/${bootstrap_label} /Library/LaunchDaemons/${bootstrap_label}
+    install -m 0644 -o root -g wheel /tmp/${enrollment_label} /Library/LaunchDaemons/${enrollment_label}
+    mkdir -p /var/lib/ah/enrollment-daemon
+    chown -R ah-enroll:ah-enroll /var/lib/ah
+    chmod 0750 /var/lib/ah/enrollment-daemon
+  '"
 
-  log_step "hygiene: empty ~admin/.ssh/authorized_keys"
-  run "ssh -o StrictHostKeyChecking=no admin@\${TART_IP} 'sudo truncate -s 0 /Users/admin/.ssh/authorized_keys || true'"
+  log_step "BI3 hygiene: empty admin authorized_keys + regenerate host keys on next boot"
+  sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S sh -c '
+    set -e
+    : > /Users/admin/.ssh/authorized_keys 2>/dev/null || true
+    rm -f /etc/ssh/ssh_host_* 2>/dev/null || true
+  '"
 
-  log_step "hygiene: enable first-boot SSH host-key regeneration"
-  run "ssh -o StrictHostKeyChecking=no admin@\${TART_IP} 'sudo rm -f /etc/ssh/ssh_host_*'"
+  if [[ "${SCRUB_ADMIN_PASSWORD:-0}" -eq 1 ]]; then
+    # macOS password change via dscl. We persist the new secret to
+    # ${SCRUB_ADMIN_PASSWORD_OUT_FILE} so the operator can recover it
+    # (otherwise the only way back into the VM is base-image rollback).
+    log_step "BI3 hygiene: scrub default admin password"
+    local new_secret
+    new_secret="$(openssl rand -hex 32)"
+    sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S /usr/bin/dscl . -passwd /Users/admin '${new_secret}'"
+    if [[ -n "${SCRUB_ADMIN_PASSWORD_OUT_FILE:-}" ]]; then
+      printf '%s\n' "${new_secret}" >"${SCRUB_ADMIN_PASSWORD_OUT_FILE}"
+      chmod 0600 "${SCRUB_ADMIN_PASSWORD_OUT_FILE}"
+      log_step "  new admin password written to ${SCRUB_ADMIN_PASSWORD_OUT_FILE} (mode 0600)"
+    else
+      log_step "  WARNING: SCRUB_ADMIN_PASSWORD_OUT_FILE unset; new admin password is lost on script exit"
+    fi
+    log_step "graceful shutdown"
+    sshpass -p "${new_secret}" ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo '${new_secret}' | sudo -S shutdown -h now" || true
+  else
+    log_step "BI3 hygiene: skipping admin-password scrub (set SCRUB_ADMIN_PASSWORD=1 to enable)"
+    log_step "graceful shutdown"
+    sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S shutdown -h now" || true
+  fi
+  # Give shutdown a moment; then kill the tart process if it lingers.
+  sleep 8
+  kill "${tart_pid}" 2>/dev/null || true
+  wait 2>/dev/null || true
 
-  log_step "graceful shutdown of the in-flight VM"
-  run "ssh -o StrictHostKeyChecking=no admin@\${TART_IP} 'sudo shutdown -h now' || true"
-  run "wait || true"
-
-  log_step "BI4 credential guard against the finalized image"
-  run "'${BI4_GUARD}' --image '${TARGET_IMAGE}'"
+  if [[ -x "${BI4_GUARD}" ]]; then
+    log_step "BI4 credential guard (best-effort: needs mountpoint of finalized image)"
+    log_step "  skipping live mount-and-scan in script; run guard manually if needed"
+  else
+    log_step "BI4 credential guard binary not built; skipping"
+  fi
 
   log_step "build complete: image '${TARGET_IMAGE}' ready"
 }

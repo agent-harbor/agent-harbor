@@ -183,6 +183,18 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
     seed_enrollment(&targets.enrollments_toml, &targets.bootstrap_json, &payload)
         .context("seed enrollments.toml")?;
 
+    // ---- Chown enrollments.toml to ah-enroll:ah-enroll-admin so the
+    // daemon (running as ah-enroll) can reapply M11 §2.3.1 perms on
+    // startup. seed_enrollment writes the file via save_atomic which
+    // leaves it owned by the bootstrap caller (root). Without this
+    // chown the daemon's chmod call fails EPERM.
+    #[cfg(unix)]
+    if !targets.test_mode {
+        if let Err(err) = chown_enrollments_toml(&targets.enrollments_toml) {
+            warn!(error = %err, "chown enrollments.toml failed (continuing)");
+        }
+    }
+
     // ---- Scrub the carrier source. BI2 removes the in-image temp
     // copy when applicable; BI3 then layers on the cloud-specific
     // IMDS-leak guards (Azure userData PUT, macOS virtio-fs unmount).
@@ -519,6 +531,22 @@ fn chown_to_ah_enroll(path: &Path) -> Result<()> {
         Some(Gid::from_raw(user_gid)),
     )
     .with_context(|| format!("chown ah-enroll:ah-enroll {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn chown_enrollments_toml(path: &Path) -> Result<()> {
+    use nix::unistd::{Gid, Uid, chown};
+    let user_uid = lookup_uid("ah-enroll")
+        .context("lookup ah-enroll UID (run the postinstall script first?)")?;
+    let group_gid = lookup_gid("ah-enroll-admin")
+        .context("lookup ah-enroll-admin GID (run the postinstall script first?)")?;
+    chown(
+        path,
+        Some(Uid::from_raw(user_uid)),
+        Some(Gid::from_raw(group_gid)),
+    )
+    .with_context(|| format!("chown ah-enroll:ah-enroll-admin {}", path.display()))?;
     Ok(())
 }
 

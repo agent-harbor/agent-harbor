@@ -395,8 +395,23 @@ impl TartOrchestrator {
     /// process and return the child PID. The child is intentionally not
     /// reaped here — its lifecycle ends when `stop_tart_vm` fires.
     pub fn run_tart_vm_in_background(&self, name: &str) -> Result<u32, VmError> {
-        let child = Command::new(&self.tart_cmd)
-            .args(["run", "--no-graphics", name])
+        let mut cmd = Command::new(&self.tart_cmd);
+        cmd.args(["run", "--no-graphics"]);
+        // If a BI1 bootstrap share was staged for this VM, attach it
+        // so the in-VM `ah-bootstrap.service` (LR3) can read
+        // `/Volumes/My Shared Files/ah-bootstrap/bootstrap.json` and
+        // proceed with enrollment. Without this the BI1+BI2 chain
+        // can't complete because the carrier never appears.
+        if let Some(dir) = self.bootstrap_share_dir_for(name) {
+            cmd.arg("--dir");
+            // Tart's CLI uses `--dir tag:path:options` for shared
+            // folders. The in-image LaunchDaemon expects the tag
+            // `ah-bootstrap` and mount point `/Volumes/My Shared
+            // Files/ah-bootstrap/`.
+            cmd.arg(format!("ah-bootstrap:{}:ro", dir.display()));
+        }
+        cmd.arg(name);
+        let child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

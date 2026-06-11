@@ -51,10 +51,6 @@ use ah_vm::backends::tart::TartOrchestrator;
 use ah_vm::orchestrator::VmOrchestrator;
 use async_trait::async_trait;
 
-/// Default base-image name when `AH_VM_BASE_IMAGE` isn't set. Matches
-/// the LR3 dev image produced by `scripts/dev-vm/build-tart-image.sh`.
-const DEFAULT_BASE_IMAGE: &str = "ah-test-runner-macos-v2";
-
 /// Production launcher backed by a long-lived [`TartOrchestrator`].
 ///
 /// Held inside an [`Arc`] on [`ah_rest_server::state::AppState`]; the
@@ -71,10 +67,6 @@ impl TartVmSessionLauncher {
     /// VM's lifetime.
     pub fn new(orchestrator: Arc<TartOrchestrator>) -> Arc<Self> {
         Arc::new(Self { orchestrator })
-    }
-
-    fn base_image() -> String {
-        std::env::var("AH_VM_BASE_IMAGE").unwrap_or_else(|_| DEFAULT_BASE_IMAGE.to_string())
     }
 }
 
@@ -118,14 +110,21 @@ impl VmSessionLauncher for TartVmSessionLauncher {
         );
 
         // (2) + (3) Create the VM with the bootstrap share attached,
-        //     then start it. `create_vm_with_bootstrap` runs both the
-        //     `tart create` and the `stage_bootstrap_share` step in
-        //     one go; we drive `start_vm` separately so failures at
-        //     each stage report distinct error messages.
-        let image = Self::base_image();
-        let name_owned = spec.vm_name.clone();
+        //     then start it. `spec.vm_name` is interpreted as the BASE
+        //     image (must already exist as a prepared Tart image with
+        //     the LaunchDaemons installed); the launcher clones it to
+        //     a session-unique target so multiple sessions can share
+        //     one base. The session name is `<base>-s-<jti-prefix>`
+        //     which fits within Tart's name length and remains debuggable.
+        //
+        //     If `AH_VM_BASE_IMAGE` is set in the env, that overrides
+        //     `spec.vm_name` as the source — keeping the request shape
+        //     stable for callers that don't know which base to use.
+        let image = std::env::var("AH_VM_BASE_IMAGE").unwrap_or_else(|_| spec.vm_name.clone());
+        let jti_prefix: String = spec.bootstrap_jti.chars().take(8).collect();
+        let session_name = format!("{}-s-{}", spec.vm_name, jti_prefix);
         let opts = VmCreateOptions {
-            name: Some(name_owned.as_str()),
+            name: Some(session_name.as_str()),
             image: image.as_str(),
             cpus: None,
             memory_mb: None,
@@ -133,13 +132,15 @@ impl VmSessionLauncher for TartVmSessionLauncher {
             mounts: Vec::new(),
             cloud_init: None,
         };
-        let vm_id = self
-            .orchestrator
-            .create_vm_with_bootstrap(&opts, &payload)
-            .map_err(|e| format!("create_vm_with_bootstrap for '{}': {e}", spec.vm_name))?;
+        let vm_id = self.orchestrator.create_vm_with_bootstrap(&opts, &payload).map_err(|e| {
+            format!(
+                "create_vm_with_bootstrap for session '{}': {e}",
+                session_name
+            )
+        })?;
         self.orchestrator
             .start_vm(&vm_id)
-            .map_err(|e| format!("start_vm for '{}': {e}", spec.vm_name))?;
+            .map_err(|e| format!("start_vm for session '{}': {e}", session_name))?;
         Ok(())
     }
 }

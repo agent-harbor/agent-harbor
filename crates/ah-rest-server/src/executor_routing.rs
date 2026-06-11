@@ -517,6 +517,18 @@ impl ExecutorPullClient for QuicPullClient {
     }
 }
 
+impl std::fmt::Debug for ExecutorRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExecutorRoute::Local => f.write_str("ExecutorRoute::Local"),
+            ExecutorRoute::Executor { executor_id, .. } => f
+                .debug_struct("ExecutorRoute::Executor")
+                .field("executor_id", executor_id)
+                .finish(),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
@@ -590,17 +602,5 @@ mod tests {
     async fn router_returns_none_for_unknown_session() {
         let router = StaticExecutorRouter::new();
         assert!(router.route_session("no-such-session").await.is_none());
-    }
-}
-
-impl std::fmt::Debug for ExecutorRoute {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ExecutorRoute::Local => f.write_str("ExecutorRoute::Local"),
-            ExecutorRoute::Executor { executor_id, .. } => f
-                .debug_struct("ExecutorRoute::Executor")
-                .field("executor_id", executor_id)
-                .finish(),
-        }
     }
 }

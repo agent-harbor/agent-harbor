@@ -56,6 +56,17 @@
     <key>StandardErrorPath</key>
     <string>/var/log/ah-enrollment-daemon.log</string>
 
+    <!-- Redirect the ah binary's own file logger (separate from
+         launchd's StandardOutPath above) to a writable location.
+         Without this, `ah server …` falls back to
+         ~/Library/Logs/agent-harbor/* which `ah-enroll` (home
+         /var/empty) cannot create. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>AH_LOG_FILE</key>
+        <string>/var/lib/ah/enrollment-daemon-internal.log</string>
+    </dict>
+
     <!-- Don't restart immediately on a tight crash loop; back off so
          a misconfigured server URL doesn't pin the CPU. -->
     <key>ThrottleInterval</key>
