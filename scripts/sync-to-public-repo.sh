@@ -5,7 +5,7 @@
 # sync-to-public-repo.sh — Sync content from the private repo to the public
 # agent-harbor/agent-harbor repository.
 #
-# This script copies the right files from the private blocksense-network/agent-harbor
+# This script copies the right files from the private agent-harbor/agent-harbor
 # repository into the public agent-harbor/agent-harbor repository (or its staging
 # directory). It is designed to be run manually or from CI after changes are merged
 # to main.

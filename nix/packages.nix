@@ -1235,9 +1235,9 @@
       #
       # Build: nix build .#docker-image-admin-api
       # Load: docker load < result-docker-image-admin-api
-      # Run: docker run -e DATABASE_URL=... -p 3001:3001 ghcr.io/blocksense-network/ah-admin-api
+      # Run: docker run -e DATABASE_URL=... -p 3001:3001 ghcr.io/agent-harbor/ah-admin-api
       docker-image-admin-api = pkgs.dockerTools.buildImage {
-        name = "ghcr.io/blocksense-network/ah-admin-api";
+        name = "ghcr.io/agent-harbor/ah-admin-api";
         tag = "latest";
 
         copyToRoot = pkgs.buildEnv {

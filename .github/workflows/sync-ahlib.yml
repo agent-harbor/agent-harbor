@@ -47,7 +47,7 @@ jobs:
       - name: Checkout public repo
         uses: actions/checkout@v5
         with:
-          repository: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}
+          repository: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}
           token: ${{ secrets.CROSS_REPO_TOKEN }}
           path: public
 

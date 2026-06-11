@@ -638,7 +638,7 @@
 *** Verification
     - test_name: verify_docker_ah_version
       file: scripts/verify-docker.sh
-      description: docker run ghcr.io/blocksense-network/agent-harbor ah --version
+      description: docker run ghcr.io/agent-harbor/agent-harbor ah --version
       status: passing
 
     - test_name: verify_docker_ah_webui
@@ -673,7 +673,7 @@
     just verify-docker result-docker
 
     # Verify published image
-    just verify-docker ghcr.io/blocksense-network/agent-harbor:latest
+    just verify-docker ghcr.io/agent-harbor/agent-harbor:latest
     #+end_src
 
     *CI/CD Integration:*
@@ -688,7 +688,7 @@
     3. ~create-docker-manifest~ job: Creates multi-arch manifest that combines
        both architecture-specific images under ~:<version>~ and ~:latest~ tags
 
-    Users can ~docker pull ghcr.io/blocksense-network/agent-harbor:latest~ and
+    Users can ~docker pull ghcr.io/agent-harbor/agent-harbor:latest~ and
     Docker will automatically select the correct architecture.
 
     *Docker Compose:*

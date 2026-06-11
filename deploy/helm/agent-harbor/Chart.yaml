@@ -25,9 +25,9 @@ keywords:
   - multi-tenant
   - access-point
 
-home: https://github.com/blocksense-network/agent-harbor
+home: https://github.com/agent-harbor/agent-harbor
 sources:
-  - https://github.com/blocksense-network/agent-harbor
+  - https://github.com/agent-harbor/agent-harbor
 
 maintainers:
   - name: Blocksense Network

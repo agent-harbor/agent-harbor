@@ -68,7 +68,7 @@ consumer flake:
 {
   inputs.nixos-modules.url = "github:metacraft-labs/nixos-modules";
 
-  inputs.agent-harbor.url = "github:blocksense-network/agent-harbor";
+  inputs.agent-harbor.url = "github:agent-harbor/agent-harbor";
   inputs.nixos-modules.url = "github:metacraft-labs/nixos-modules";
 
   outputs = { nixpkgs, agent-harbor, nixos-modules, ... }:

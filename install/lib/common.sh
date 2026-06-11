@@ -454,12 +454,12 @@ prompt_agent_install() {
   n | no)
     info "Skipping AI agent installation"
     info "You can install agents later with:"
-    info "  nix profile add github:blocksense-network/agent-harbor#ah-agents"
+    info "  nix profile add github:agent-harbor/agent-harbor#ah-agents"
     ;;
   *)
     warn "Invalid choice, skipping agent installation"
     info "You can install agents later with:"
-    info "  nix profile add github:blocksense-network/agent-harbor#ah-agents"
+    info "  nix profile add github:agent-harbor/agent-harbor#ah-agents"
     ;;
   esac
 }
@@ -477,7 +477,7 @@ install_agents() {
   if [[ -z "$agents_store_path" ]]; then
     warn "Agent bundle not available in this install script"
     info "You can install agents manually after the repo is public:"
-    info "  nix profile add github:blocksense-network/agent-harbor#ah-agents"
+    info "  nix profile add github:agent-harbor/agent-harbor#ah-agents"
     return 1
   fi
 
@@ -1490,5 +1490,5 @@ setup_snapshot_daemon_launchd_for_macos() {
 # The installer only supports binary cache installation via nix-store.
 # This ensures fast, reproducible installs without requiring source builds.
 # To install from source, clone the repository and build manually:
-#   git clone https://github.com/blocksense-network/agent-harbor
+#   git clone https://github.com/agent-harbor/agent-harbor
 #   cd agent-harbor && nix build .#ah

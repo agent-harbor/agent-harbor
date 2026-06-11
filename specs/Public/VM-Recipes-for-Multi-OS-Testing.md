@@ -1635,7 +1635,7 @@ nix build .#windows-11-follower \
 
 ## Contact and Support
 
-**Questions?** Open an issue at <https://github.com/blocksense-network/agent-harbor/issues>
+**Questions?** Open an issue at <https://github.com/agent-harbor/agent-harbor/issues>
 
 **Maintainers**:
 

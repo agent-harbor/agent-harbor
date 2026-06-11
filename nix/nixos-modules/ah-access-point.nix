@@ -465,7 +465,7 @@ in
     # Main systemd service
     systemd.services.agent-harbor-access-point = {
       description = "Agent Harbor Access Point";
-      documentation = [ "https://github.com/blocksense-network/agent-harbor" ];
+      documentation = [ "https://github.com/agent-harbor/agent-harbor" ];
 
       after = [
         "network.target"

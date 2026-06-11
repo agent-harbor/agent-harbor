@@ -584,7 +584,7 @@ Manual `lazy.nvim` install:
 
 ```lua
 {
-  "blocksense-network/agent-harbor",
+  "agent-harbor/agent-harbor",
   name = "agent-harbor.nvim",
   rtp = "ide-plugins/nvim",
   config = function()
@@ -597,7 +597,7 @@ Manual `packer.nvim` install:
 
 ```lua
 use {
-  "blocksense-network/agent-harbor",
+  "agent-harbor/agent-harbor",
   as = "agent-harbor.nvim",
   rtp = "ide-plugins/nvim",
   config = function()
@@ -609,7 +609,7 @@ use {
 Manual `vim-plug` install:
 
 ```vim
-Plug 'blocksense-network/agent-harbor', { 'rtp': 'ide-plugins/nvim' }
+Plug 'agent-harbor/agent-harbor', { 'rtp': 'ide-plugins/nvim' }
 lua require('agent-harbor').setup({})
 ```
 

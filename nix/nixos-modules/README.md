@@ -56,7 +56,7 @@ Production-ready nginx reverse proxy with load balancing across multiple access 
 ```nix
 # In your configuration.nix or flake.nix
 {
-  inputs.agent-harbor.url = "github:blocksense-network/agent-harbor";
+  inputs.agent-harbor.url = "github:agent-harbor/agent-harbor";
 
   # ... in your NixOS configuration:
   imports = [

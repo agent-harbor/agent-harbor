@@ -413,7 +413,7 @@ sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg agent-harbor.asc
 
 ## Support
 
-- GitHub Issues: https://github.com/blocksense-network/agent-harbor/issues
+- GitHub Issues: https://github.com/agent-harbor/agent-harbor/issues
 - Documentation: https://agent-harbor.com/docs
 EOF
 

@@ -609,7 +609,7 @@ rm /etc/apk/keys/agent-harbor.rsa.pub
 
 ## Support
 
-- GitHub Issues: https://github.com/blocksense-network/agent-harbor/issues
+- GitHub Issues: https://github.com/agent-harbor/agent-harbor/issues
 - Documentation: https://agent-harbor.com/docs
 EOF
 

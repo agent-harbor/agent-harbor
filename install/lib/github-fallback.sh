@@ -6,7 +6,7 @@
 #
 # This file is NOT merged into the bundled install script because the repo
 # is currently private. Once the repo is public, this can be sourced to
-# provide fallback installation via `github:blocksense-network/agent-harbor`.
+# provide fallback installation via `github:agent-harbor/agent-harbor`.
 #
 # Usage (after repo is public):
 #   source "$(dirname "$0")/lib/github-fallback.sh"
@@ -19,7 +19,7 @@
 install_ah_from_github() {
   info "Installing ah CLI from github flake..."
 
-  if nix_profile_install "github:blocksense-network/agent-harbor#ah" \
+  if nix_profile_install "github:agent-harbor/agent-harbor#ah" \
     --option extra-substituters "$CACHIX_URL" \
     --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
     info "ah CLI installed successfully from github!"
@@ -35,7 +35,7 @@ install_ah_from_github() {
 install_agents_from_github() {
   info "Installing AI coding agents from github flake..."
 
-  if nix_profile_install "github:blocksense-network/agent-harbor#ah-agents" \
+  if nix_profile_install "github:agent-harbor/agent-harbor#ah-agents" \
     --option extra-substituters "$CACHIX_URL" \
     --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
     info "AI coding agents installed successfully from github! 🤖"

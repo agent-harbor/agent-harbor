@@ -15,8 +15,8 @@ if [[ ! -f result-docker ]]; then
   exit 1
 fi
 docker load <result-docker
-docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/blocksense-network/agent-harbor:${version}"
-docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/blocksense-network/agent-harbor:latest"
-docker push "ghcr.io/blocksense-network/agent-harbor:${version}"
-docker push "ghcr.io/blocksense-network/agent-harbor:latest"
-echo "Pushed ghcr.io/blocksense-network/agent-harbor:${version} and :latest"
+docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/agent-harbor/agent-harbor:${version}"
+docker tag ghcr.io/agent-harbor/agent-harbor:latest "ghcr.io/agent-harbor/agent-harbor:latest"
+docker push "ghcr.io/agent-harbor/agent-harbor:${version}"
+docker push "ghcr.io/agent-harbor/agent-harbor:latest"
+echo "Pushed ghcr.io/agent-harbor/agent-harbor:${version} and :latest"
