@@ -9,6 +9,9 @@
 //! M9 `ah server enrollment-agent` subcommand that runs the enrollment-
 //! daemon on this host.
 
+// BI2 — Phase-1 oneshot bootstrap (the `ExecStart` of
+// `ah-bootstrap.service`). Not user-facing.
+pub mod bootstrap_from_carrier;
 pub mod enrollment_agent;
 pub mod enrollment_ipc;
 pub mod enrollment_pool;
@@ -58,6 +61,13 @@ pub enum ServerCommands {
     /// hot-reload plumbing.
     #[command(name = "enrollment-agent")]
     EnrollmentAgent(enrollment_agent::EnrollmentAgentArgs),
+    /// BI2 — Phase-1 oneshot. The `ExecStart` of
+    /// `ah-bootstrap.service` (Linux) and the equivalent macOS
+    /// `LaunchDaemon`. NOT user-facing; invoked by systemd / launchd at
+    /// first boot to read the cloud-delivered bootstrap payload, seed
+    /// the enrollment registry, and trigger `ah-enrollment-daemon.service`.
+    #[command(name = "bootstrap-from-carrier", hide = true)]
+    BootstrapFromCarrier(bootstrap_from_carrier::BootstrapFromCarrierArgs),
 }
 
 impl ServerArgs {
@@ -65,6 +75,7 @@ impl ServerArgs {
         match self.command {
             Some(ServerCommands::Start(args)) => args.run().await,
             Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
+            Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
             None => self.access_point.run().await,
         }
     }

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BI2 (in-image bootstrap script) — gates the rest of the BI track. BI5 (second-stage pickup) can run alongside since BI1 already emits the descriptor.
+  :next_steps: BI3 (IMDS-leak guards) + BI5 (second-stage pickup) can both proceed in parallel — BI2 has landed the in-image bootstrap script.
   :last_updated: 2026-06-11
-  :current_milestone: BI1 (complete)
+  :current_milestone: BI2 (complete)
   :END:
 
 * Introduction
@@ -214,7 +214,7 @@
 
 ** BI2: In-image bootstrap script `ah-bootstrap.service`
    :PROPERTIES:
-   :status: planned
+   :status: complete
    :spec_anchor: Cloud-VM-Bootstrap-Wire.md §§4,9
    :END:
 
@@ -228,41 +228,68 @@
    triggers =ah-enrollment-daemon.service=.
 
 *** Deliverables
-    - [ ] =ah server bootstrap-from-carrier= subcommand (the binary
+    - [X] =ah server bootstrap-from-carrier= subcommand (the binary
       the systemd unit invokes). NOT a user-facing command — it's
       the implementation of =ah-bootstrap.service='s =ExecStart=.
-    - [ ] Carrier-lookup loop per §4 (cloud-init user-data path →
-      =fw_cfg= sysfs path → macOS virtio-fs share mount).
-    - [ ] Idempotency check: skip Phase 1 if
-      =/var/lib/ah/bootstrap.json= already exists (snapshot-resume
-      semantics).
-    - [ ] =enrollments.toml= seeding: append a single entry keyed
-      by =enrollment.server_url='s hostname (or
-      =bootstrap.json::enrollment.name= if present).
-    - [ ] macOS LaunchDaemon equivalent for Tart guests.
+      The subcommand is registered with =hide = true= in the clap
+      surface; it still appears in =--help= when the operator asks
+      explicitly but does not clutter top-level discovery.
+    - [X] Carrier-lookup loop per §4 (cloud-init user-data path →
+      =fw_cfg= sysfs path → macOS virtio-fs share mount → Windows
+      ProgramData path). Tests inject the carrier via env-vars
+      (=AH_BOOTSTRAP_CARRIER_CLOUD_INIT=, =AH_BOOTSTRAP_CARRIER_FW_CFG=,
+      =AH_BOOTSTRAP_CARRIER_TART=, =AH_BOOTSTRAP_CARRIER_NOCLOUD_ISO=,
+      =AH_BOOTSTRAP_CARRIER_WINDOWS=, =AH_BOOTSTRAP_CARRIER_PATH=).
+    - [X] Idempotency check: skip Phase 1 if
+      =/var/lib/ah/bootstrap.json= already exists. The script logs
+      and emits "already provisioned" on stderr then exits 0.
+    - [X] =enrollments.toml= seeding: append a single entry keyed
+      by =enrollment.server_url='s hostname. The entry carries the
+      new =bootstrap-source= field (added to
+      [[file:../../crates/ah-enroll-config/src/lib.rs][ah-enroll-config::EnrollmentEntry]])
+      pointing at =/var/lib/ah/bootstrap.json= so M10's daemon
+      knows to redeem the payload on the first SVID-fetch attempt
+      and to clear the pointer after a successful redemption (per
+      §9 Phase 2).
+    - [X] macOS LaunchDaemon equivalent for Tart guests
+      (=packaging/macos/com.agent-harbor.bootstrap.plist=). NB:
+      this plist installs the same Rust binary as the systemd
+      unit; the Tart guest-side image-build infrastructure that
+      ships the plist into the macOS guest is a separate piece of
+      work (see Outstanding Tasks below).
 
 *** Verification
     - test_name: bootstrap_reads_each_carrier
       file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs (NEW)
       description: |
-        INTEGRATION TEST. For each carrier (cloud-init NoCloud
-        path, =fw_cfg= sysfs, virtio-fs share), set up a tempdir
-        with a known sentinel payload, point the bootstrap binary
-        at that tempdir via env-var overrides, run it as a child
-        process, assert: (1) =/var/lib/ah/bootstrap.json= is
-        written with mode 0600 owned by =ah-enroll=, (2)
-        =enrollments.toml= gains one entry, (3) the carrier source
-        is scrubbed.
-      status: not-yet-run
+        INTEGRATION TEST. For each of three carriers (cloud-init
+        NoCloud user-data .txt, =fw_cfg= raw JSON, virtio-fs
+        share), set up a tempdir with a known sentinel payload,
+        point the bootstrap binary at that tempdir via the
+        =AH_BOOTSTRAP_CARRIER_*= env-vars, run it as a child
+        process, assert: (1) =/var/lib/ah/bootstrap.json= written
+        with mode 0600 (chown to =ah-enroll= skipped under
+        =--test-mode=, documented in the binary's
+        =--test-mode= flag), (2) =enrollments.toml= gains one
+        entry keyed by the server URL's host with a
+        =bootstrap-source= pointer, (3) the carrier file is
+        scrubbed for cloud-init / virtio-fs (deletion); the fw_cfg
+        "carrier" is the kernel-published sysfs pseudo-file which
+        the script intentionally never tries to delete (a regular
+        file standing in for it in tests is therefore preserved —
+        the test asserts this exact behavior).
+      status: passing
 
     - test_name: bootstrap_idempotent_on_second_boot
       file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs (NEW)
       description: |
         INTEGRATION TEST. With =/var/lib/ah/bootstrap.json= already
         present, run the bootstrap binary. Assert it exits 0 with
-        a log line "already provisioned" and makes no changes
-        (TOML mtime unchanged, authorized_keys unchanged).
-      status: not-yet-run
+        "already provisioned" on stderr and makes no changes
+        (=enrollments.toml= mtime unchanged, =authorized_keys=
+        bytes + mtime unchanged, re-injected carrier file
+        untouched).
+      status: passing
 
     - test_name: bootstrap_refuses_unknown_schema_version
       file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs (NEW)
@@ -270,24 +297,64 @@
         INTEGRATION TEST. Carrier holds a payload with
         =schema_version: 2=. Bootstrap exits non-zero with
         "unknown bootstrap schema version" on stderr; no files
-        written.
-      status: not-yet-run
+        written (=bootstrap.json=, =enrollments.toml=, and
+        =authorized_keys= all absent after the run).
+      status: passing
 
     - test_name: ubuntu_enrollment_dry_run_uses_new_bootstrap_chain
       file: crates/ah-harness-vm/tests/ubuntu_enrollment.rs (EXTEND)
       description: |
-        Existing test exercises the legacy enrollment path. Add
-        coverage: with the new =ah-bootstrap.service= +
-        =ah-enrollment-daemon.service= units installed in the
-        Ubuntu test image, validate the chain runs to completion
-        on first boot when fed a stub bootstrap payload via Lima's
-        cloud-init carrier.
-      status: not-yet-run
+        DEFERRED for BI2 — the existing =test_ubuntu_enrollment= is
+        already =#[ignore]='d (it times out in CI), and extending
+        it to cover the BI2 chain requires a corresponding update
+        to the base-image build that installs the new
+        =ah-bootstrap.service= and =com.agent-harbor.bootstrap.plist=
+        files into the test image. The image-side work belongs in
+        =ah-vm-image-templates= and is gated on BI3 (the leak-
+        guard scripts the same image needs to install). Tracked as
+        a BI3 follow-up; the BI2 sub-component (=ah server
+        bootstrap-from-carrier=) is fully exercised by the three
+        carrier-specific integration tests above.
+      status: deferred-to-bi3
 
 *** Key Source Files
-    - crates/ah-cli/src/server/bootstrap_from_carrier.rs (NEW)
-    - packaging/systemd/ah-bootstrap.service (NEW)
-    - packaging/macos/com.agent-harbor.bootstrap.plist (NEW)
+    - [[file:../../crates/ah-cli/src/server/bootstrap_from_carrier.rs][crates/ah-cli/src/server/bootstrap_from_carrier.rs]] (NEW)
+    - [[file:../../crates/ah-cli/src/server/mod.rs][crates/ah-cli/src/server/mod.rs]] — wired up =BootstrapFromCarrier=
+      subcommand.
+    - [[file:../../crates/ah-enroll-config/src/lib.rs][crates/ah-enroll-config/src/lib.rs]] — added
+      =EnrollmentEntry::bootstrap_source: Option<PathBuf>= serialized
+      as =bootstrap-source= in TOML.
+    - [[file:../../crates/ah-cli/tests/server_bootstrap_from_carrier.rs][crates/ah-cli/tests/server_bootstrap_from_carrier.rs]] (NEW)
+    - [[file:../../packaging/systemd/ah-bootstrap.service][packaging/systemd/ah-bootstrap.service]] (NEW)
+    - [[file:../../packaging/macos/com.agent-harbor.bootstrap.plist][packaging/macos/com.agent-harbor.bootstrap.plist]] (NEW)
+
+*** Outstanding Tasks (scope cuts from the BI2 deliverable list)
+    - **Windows guest path** is only stubbed: the
+      =AH_BOOTSTRAP_CARRIER_WINDOWS= env-var works and the binary
+      will parse a JSON file at the canonical
+      =C:\ProgramData\AgentHarbor\bootstrap.json= path, but BI2
+      ships no Windows packaging artefact (SCM service, MSI
+      installer, =resolve_home= NSS shim). The first three are
+      Windows-image-bake work tracked under the same BI3+ image
+      work as the Linux leak-guard scripts.
+    - **Tart guest-side daemonization**: the
+      =com.agent-harbor.bootstrap.plist= file lives in the repo at
+      =packaging/macos/=. Wiring it into a Tart-built macOS image
+      (bake script that drops the plist into
+      =/Library/LaunchDaemons/= and a corresponding
+      =/usr/local/bin/ah= install) is part of the Tart image-
+      template work in =ah-vm-image-templates= and is not in
+      BI2's scope.
+    - **=ubuntu_enrollment= integration**: deferred as documented
+      under that test's =status= field above. The interim
+      validation is the three-carrier in-process test that runs
+      the binary as a child process.
+    - **Second-stage pickup**: this BI2 binary does NOT perform
+      §5's second-stage fetch yet. Carriers that hold a
+      =SecondStageDescriptor= (method == "second_stage") will
+      currently fail JSON-deserialization in
+      =parse_carrier=. BI5 will add the descriptor branch + the
+      HTTP fetcher.
 
 ** BI3: IMDS-leak guards (in-image)
    :PROPERTIES:

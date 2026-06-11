@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright 2026 Schelling Point Labs Inc
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  com.agent-harbor.bootstrap — macOS LaunchDaemon equivalent of
+  ah-bootstrap.service for Tart-launched guest VMs.
+
+  Reads the bootstrap payload from the virtio-fs share Tart attaches
+  ("/Volumes/My Shared Files/ah-bootstrap/bootstrap.json"), seeds the
+  enrollment-daemon's enrollments.toml, then exits. The launchd
+  KeepAlive policy is "RunAtLoad only" — the daemon is a one-shot;
+  the long-lived process is the enrollment-daemon launched by
+  ah-enrollment-daemon.plist (M9's macOS lifecycle work).
+
+  Install path: /Library/LaunchDaemons/com.agent-harbor.bootstrap.plist
+  Activate:     sudo launchctl bootstrap system /Library/LaunchDaemons/com.agent-harbor.bootstrap.plist
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.agent-harbor.bootstrap</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/ah</string>
+        <string>server</string>
+        <string>bootstrap-from-carrier</string>
+    </array>
+
+    <!-- Run once at load; the binary's idempotency check skips re-runs. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+
+    <!-- Run as root so it can chown /var/lib/ah/bootstrap.json to
+         the ah-enroll user and write /var/lib/ah/enrollment-daemon/
+         enrollments.toml. -->
+    <key>UserName</key>
+    <string>root</string>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/ah-bootstrap.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/ah-bootstrap.log</string>
+</dict>
+</plist>

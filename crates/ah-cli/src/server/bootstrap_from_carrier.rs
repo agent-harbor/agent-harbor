@@ -1,0 +1,658 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah server bootstrap-from-carrier` — Phase-1 oneshot service.
+//!
+//! This subcommand is **not user-facing**. It is the `ExecStart` of the
+//! `ah-bootstrap.service` systemd unit (and of the equivalent macOS
+//! `LaunchDaemon`). It implements the first-boot lifecycle from
+//! `specs/Public/Cloud-VM-Bootstrap-Wire.md §§4,9`:
+//!
+//! 1. Locate the bootstrap payload by scanning the canonical in-guest
+//!    read paths in order (cloud-init NoCloud user-data, QEMU `fw_cfg`
+//!    sysfs, Tart virtio-fs share, Windows `ProgramData`).
+//! 2. Parse the payload, validate `schema_version == 1`.
+//! 3. Write the canonical bootstrap to `/var/lib/ah/bootstrap.json`
+//!    with mode `0600` (owner `ah-enroll` in production; the calling
+//!    UID in test mode).
+//! 4. Append the creator's break-glass SSH key to
+//!    `~<ssh_user>/.ssh/authorized_keys`.
+//! 5. Seed an entry into the daemon's `enrollments.toml`, keyed by the
+//!    enrollment server's hostname, with `bootstrap_source` pointing at
+//!    the canonical `bootstrap.json`.
+//! 6. Scrub the carrier source (best-effort delete; full IMDS-leak
+//!    guards land in BI3).
+//! 7. Trigger `ah-enrollment-daemon.service` (also best-effort —
+//!    systemd ordering already brings the daemon up via `Wants=`).
+//!
+//! The script is **idempotent**: if `/var/lib/ah/bootstrap.json`
+//! already exists from a prior boot, the script logs
+//! `"already provisioned"` and exits 0 without touching the carrier.
+//! Boot-restart and snapshot-resume are not re-enrollment events.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::Args;
+use tracing::{info, warn};
+use url::Url;
+
+use ah_cloud_bootstrap::{BootstrapPayload, SCHEMA_VERSION, nocloud};
+use ah_enroll_config::{
+    EnrollmentEntry, EnrollmentRegistry, EnrollmentState, IdentityProviderKind,
+};
+
+/// Default install target for the canonical payload (Linux/macOS).
+pub const DEFAULT_BOOTSTRAP_JSON_PATH: &str = "/var/lib/ah/bootstrap.json";
+
+/// Default install target for the enrollment-daemon registry.
+pub const DEFAULT_ENROLLMENTS_TOML_PATH: &str = "/var/lib/ah/enrollment-daemon/enrollments.toml";
+
+/// Carrier paths scanned in `§4` priority order. Tests override the
+/// roots via env vars; production deployments use the absolute paths
+/// hard-coded here.
+const CARRIER_CLOUD_INIT_GLOB_ROOT: &str = "/var/lib/cloud/instances";
+const CARRIER_FW_CFG_RAW: &str =
+    "/sys/firmware/qemu_fw_cfg/by_name/opt/com.agent-harbor/bootstrap/raw";
+const CARRIER_TART_SHARE: &str = "/Volumes/My Shared Files/ah-bootstrap/bootstrap.json";
+const CARRIER_WINDOWS: &str = r"C:\ProgramData\AgentHarbor\bootstrap.json";
+
+#[derive(Debug, Clone, Args)]
+pub struct BootstrapFromCarrierArgs {
+    /// Override the on-disk install path for the canonical bootstrap
+    /// (default `/var/lib/ah/bootstrap.json`). Used by tests so each
+    /// test process owns its own filesystem state.
+    #[arg(long = "bootstrap-json")]
+    pub bootstrap_json: Option<PathBuf>,
+
+    /// Override the on-disk install path for `enrollments.toml`
+    /// (default `/var/lib/ah/enrollment-daemon/enrollments.toml`).
+    #[arg(long = "enrollments-toml")]
+    pub enrollments_toml: Option<PathBuf>,
+
+    /// Override `$HOME` for the `authorized_keys` write step. When
+    /// unset, the script writes into the bootstrap's `creator.ssh_user`
+    /// home directory as resolved by the OS. Tests set this to a
+    /// tempdir so they don't touch the developer's real `$HOME`.
+    #[arg(long = "home-dir")]
+    pub home_dir: Option<PathBuf>,
+
+    /// Skip the `chown ah-enroll:ah-enroll` step on the canonical
+    /// payload. Required for tests running as an unprivileged UID.
+    /// Production deployments invoked via the systemd unit MUST NOT
+    /// set this — the unit runs as `root` and the script's chown step
+    /// is what gives the `ah-enroll` service user its read access.
+    #[arg(long = "test-mode", hide = true)]
+    pub test_mode: bool,
+}
+
+impl BootstrapFromCarrierArgs {
+    /// Entrypoint invoked from `crates/ah-cli/src/server/mod.rs`.
+    pub async fn run(self) -> Result<()> {
+        // Resolve targets (env-vars trump CLI defaults so the systemd
+        // unit can be reconfigured without rebuilding the binary; tests
+        // use CLI flags directly).
+        let bootstrap_json = self
+            .bootstrap_json
+            .clone()
+            .or_else(|| std::env::var_os("AH_BOOTSTRAP_JSON_PATH").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_BOOTSTRAP_JSON_PATH));
+        let enrollments_toml = self
+            .enrollments_toml
+            .clone()
+            .or_else(|| std::env::var_os("AH_BOOTSTRAP_ENROLLMENTS_TOML_PATH").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_ENROLLMENTS_TOML_PATH));
+        let test_mode = self.test_mode || std::env::var_os("AH_BOOTSTRAP_TEST_MODE").is_some();
+
+        run_bootstrap(BootstrapTargets {
+            bootstrap_json,
+            enrollments_toml,
+            home_dir: self.home_dir.clone(),
+            test_mode,
+        })
+    }
+}
+
+/// Resolved on-disk install targets.
+struct BootstrapTargets {
+    bootstrap_json: PathBuf,
+    enrollments_toml: PathBuf,
+    home_dir: Option<PathBuf>,
+    test_mode: bool,
+}
+
+fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
+    // ---- Idempotency gate: snapshot-resume is not re-enrollment.
+    if targets.bootstrap_json.exists() {
+        info!(
+            path = %targets.bootstrap_json.display(),
+            "already provisioned"
+        );
+        // Emit the marker the integration test greps for on stderr so
+        // it shows up in journald even when tracing is at WARN level.
+        eprintln!("already provisioned");
+        return Ok(());
+    }
+
+    // ---- Discover the carrier.
+    let found = locate_carrier()?
+        .ok_or_else(|| anyhow!("no bootstrap carrier found in canonical §4 paths"))?;
+
+    let payload = parse_carrier(&found)
+        .with_context(|| format!("parse bootstrap from {}", found.source.display()))?;
+
+    // ---- Schema-version gate.
+    if payload.schema_version != SCHEMA_VERSION {
+        // The systemd unit captures stderr → journal. The phrase
+        // "unknown bootstrap schema version" is part of the operator-
+        // facing contract (the BI2 integration tests assert on it).
+        eprintln!(
+            "unknown bootstrap schema version {} (this binary supports {})",
+            payload.schema_version, SCHEMA_VERSION
+        );
+        bail!(
+            "unknown bootstrap schema version {} (supported: {})",
+            payload.schema_version,
+            SCHEMA_VERSION
+        );
+    }
+
+    // ---- Write `/var/lib/ah/bootstrap.json` with mode 0600.
+    write_canonical_payload(&targets.bootstrap_json, &payload, targets.test_mode)
+        .context("write canonical bootstrap.json")?;
+
+    // ---- Append the break-glass SSH key.
+    if let Err(err) = write_authorized_key(&payload, targets.home_dir.as_deref(), targets.test_mode)
+    {
+        // Best-effort; logged but not fatal — break-glass SSH is a
+        // diagnostic aid, not a precondition for enrollment.
+        warn!(error = %err, "write_authorized_key failed (continuing)");
+    }
+
+    // ---- Seed enrollments.toml.
+    seed_enrollment(&targets.enrollments_toml, &targets.bootstrap_json, &payload)
+        .context("seed enrollments.toml")?;
+
+    // ---- Scrub the carrier source. BI3 owns the full IMDS-leak guard
+    // (firewall rules + Azure userData PUT); BI2 just removes the
+    // in-image temp copy when applicable. We never delete kernel-owned
+    // pseudo-files (`/sys/firmware/...`) — those go away on reboot.
+    if let Err(err) = scrub_carrier(&found) {
+        warn!(error = %err, source = %found.source.display(), "scrub_carrier failed (continuing)");
+    }
+
+    // ---- Trigger ah-enrollment-daemon.service. Best-effort: systemd
+    // unit-file ordering (`Wants=`) already pulls the daemon up; this
+    // call exists so manual invocations work too. In test mode we skip
+    // the systemctl call entirely.
+    if !targets.test_mode {
+        if let Err(err) = trigger_enrollment_daemon() {
+            warn!(error = %err, "trigger_enrollment_daemon failed (continuing)");
+        }
+    }
+
+    info!(
+        bootstrap_json = %targets.bootstrap_json.display(),
+        enrollments_toml = %targets.enrollments_toml.display(),
+        carrier = %found.source.display(),
+        "bootstrap complete"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Carrier discovery
+// ---------------------------------------------------------------------------
+
+/// Where the payload was found, and which carrier shape it was in.
+#[derive(Debug)]
+struct FoundCarrier {
+    source: PathBuf,
+    kind: CarrierKind,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CarrierKind {
+    /// `/var/lib/cloud/instances/*/user-data.txt` — cloud-init NoCloud
+    /// YAML wrapping the JSON in `write_files[0].content`.
+    CloudInitUserData,
+    /// `/sys/firmware/qemu_fw_cfg/by_name/opt/com.agent-harbor/bootstrap/raw`
+    /// — raw JSON bytes.
+    FwCfgRaw,
+    /// `/Volumes/My Shared Files/ah-bootstrap/bootstrap.json` —
+    /// macOS guest, Tart virtio-fs share. Plain JSON file.
+    TartVirtioFs,
+    /// `C:\ProgramData\AgentHarbor\bootstrap.json` — Windows guest.
+    /// Plain JSON file (path-only support in BI2; Windows-side service
+    /// landing is deferred).
+    WindowsProgramData,
+    /// A NoCloud ISO image. Recognized when the file starts with the
+    /// ISO9660 system-area pattern. Used by the cloud-init-NoCloud
+    /// carrier when the cloud delivers a seed.iso rather than parsed
+    /// user-data.
+    NoCloudIso,
+}
+
+fn locate_carrier() -> Result<Option<FoundCarrier>> {
+    // Env-var overrides for tests. Each takes a single absolute path
+    // pointing at a file the test wrote.
+    if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_CLOUD_INIT") {
+        let p = PathBuf::from(path);
+        if p.exists() {
+            return Ok(Some(read_carrier(&p, CarrierKind::CloudInitUserData)?));
+        }
+    }
+    if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_FW_CFG") {
+        let p = PathBuf::from(path);
+        if p.exists() {
+            return Ok(Some(read_carrier(&p, CarrierKind::FwCfgRaw)?));
+        }
+    }
+    if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_TART") {
+        let p = PathBuf::from(path);
+        if p.exists() {
+            return Ok(Some(read_carrier(&p, CarrierKind::TartVirtioFs)?));
+        }
+    }
+    if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_NOCLOUD_ISO") {
+        let p = PathBuf::from(path);
+        if p.exists() {
+            return Ok(Some(read_carrier(&p, CarrierKind::NoCloudIso)?));
+        }
+    }
+    if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_WINDOWS") {
+        let p = PathBuf::from(path);
+        if p.exists() {
+            return Ok(Some(read_carrier(&p, CarrierKind::WindowsProgramData)?));
+        }
+    }
+    // Generic "any path" override for non-Windows tests that don't want
+    // to think about which carrier kind they're using.
+    if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_PATH") {
+        let p = PathBuf::from(path);
+        if p.exists() {
+            // Best-guess: dispatch by extension. `.iso` → NoCloud ISO;
+            // `.json` → plain JSON; otherwise treat as cloud-init YAML.
+            let kind = guess_carrier_kind(&p);
+            return Ok(Some(read_carrier(&p, kind)?));
+        }
+    }
+
+    // Canonical §4 lookup order.
+    if let Some(ci) = find_first_cloud_init_user_data(CARRIER_CLOUD_INIT_GLOB_ROOT)? {
+        return Ok(Some(read_carrier(&ci, CarrierKind::CloudInitUserData)?));
+    }
+    let fw = Path::new(CARRIER_FW_CFG_RAW);
+    if fw.exists() {
+        return Ok(Some(read_carrier(fw, CarrierKind::FwCfgRaw)?));
+    }
+    let tart = Path::new(CARRIER_TART_SHARE);
+    if tart.exists() {
+        return Ok(Some(read_carrier(tart, CarrierKind::TartVirtioFs)?));
+    }
+    let win = Path::new(CARRIER_WINDOWS);
+    if win.exists() {
+        return Ok(Some(read_carrier(win, CarrierKind::WindowsProgramData)?));
+    }
+    Ok(None)
+}
+
+fn guess_carrier_kind(path: &Path) -> CarrierKind {
+    match path.extension().and_then(|s| s.to_str()) {
+        Some("iso") => CarrierKind::NoCloudIso,
+        Some("json") => CarrierKind::TartVirtioFs,
+        _ => CarrierKind::CloudInitUserData,
+    }
+}
+
+fn read_carrier(path: &Path, kind: CarrierKind) -> Result<FoundCarrier> {
+    let bytes = fs::read(path).with_context(|| format!("read carrier {}", path.display()))?;
+    Ok(FoundCarrier {
+        source: path.to_path_buf(),
+        kind,
+        bytes,
+    })
+}
+
+/// Scan `root/<instance-id>/user-data.txt` for the first match. cloud-
+/// init writes one directory per instance, but on a freshly booted VM
+/// there is exactly one.
+fn find_first_cloud_init_user_data(root: &str) -> Result<Option<PathBuf>> {
+    let root = Path::new(root);
+    if !root.exists() {
+        return Ok(None);
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for entry in
+        fs::read_dir(root).with_context(|| format!("scan cloud-init root {}", root.display()))?
+    {
+        let entry = entry?;
+        let user_data = entry.path().join("user-data.txt");
+        if user_data.is_file() {
+            candidates.push(user_data);
+        }
+    }
+    // Deterministic order for tests with multiple instance dirs.
+    candidates.sort();
+    Ok(candidates.into_iter().next())
+}
+
+// ---------------------------------------------------------------------------
+// Carrier parsing
+// ---------------------------------------------------------------------------
+
+fn parse_carrier(found: &FoundCarrier) -> Result<BootstrapPayload> {
+    match found.kind {
+        CarrierKind::CloudInitUserData => parse_cloud_init_user_data(&found.bytes),
+        CarrierKind::FwCfgRaw => {
+            // Raw JSON.
+            serde_json::from_slice(&found.bytes).context("parse fw_cfg payload as bootstrap JSON")
+        }
+        CarrierKind::TartVirtioFs | CarrierKind::WindowsProgramData => {
+            serde_json::from_slice(&found.bytes)
+                .context("parse virtio-fs/ProgramData payload as bootstrap JSON")
+        }
+        CarrierKind::NoCloudIso => {
+            let (_meta, user) = nocloud::parse_iso(&found.bytes)
+                .ok_or_else(|| anyhow!("NoCloud ISO failed to parse"))?;
+            parse_cloud_init_user_data(&user)
+        }
+    }
+}
+
+/// Extract the canonical JSON from cloud-init's `#cloud-config` YAML
+/// wrapper that `ah-cloud-bootstrap::render_cloud_init_yaml` produces.
+fn parse_cloud_init_user_data(bytes: &[u8]) -> Result<BootstrapPayload> {
+    let text = std::str::from_utf8(bytes).context("cloud-init user-data is not utf-8")?;
+    let yaml_body = text.strip_prefix("#cloud-config\n").unwrap_or(text);
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(yaml_body).context("parse cloud-config YAML")?;
+    let content = value
+        .get("write_files")
+        .and_then(|v| v.as_sequence())
+        .and_then(|s| s.first())
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .ok_or_else(|| {
+            anyhow!("cloud-config user-data missing write_files[0].content (BI1 shape)")
+        })?;
+    serde_json::from_str(content)
+        .context("parse bootstrap JSON from cloud-config write_files content")
+}
+
+// ---------------------------------------------------------------------------
+// Writers
+// ---------------------------------------------------------------------------
+
+fn write_canonical_payload(
+    bootstrap_json: &Path,
+    payload: &BootstrapPayload,
+    test_mode: bool,
+) -> Result<()> {
+    if let Some(parent) = bootstrap_json.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    // Serialize with a trailing newline so editors don't mangle the
+    // file when an operator opens it for diagnosis.
+    let mut bytes =
+        serde_json::to_vec_pretty(payload).context("serialize bootstrap payload as JSON")?;
+    bytes.push(b'\n');
+
+    // Write to <path>.tmp, fsync, rename — atomic swap.
+    let mut tmp = bootstrap_json.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .with_context(|| format!("open {}", tmp.display()))?;
+        file.write_all(&bytes).with_context(|| format!("write {}", tmp.display()))?;
+        file.sync_all().with_context(|| format!("fsync {}", tmp.display()))?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
+        if !test_mode {
+            // Production: chown ah-enroll:ah-enroll so the daemon can
+            // read it without elevated privileges. We resolve the UID
+            // via the system password database; if the user is
+            // missing we fail loudly — the postinstall script is
+            // responsible for creating it.
+            chown_to_ah_enroll(&tmp)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = test_mode;
+
+    fs::rename(&tmp, bootstrap_json)
+        .with_context(|| format!("rename to {}", bootstrap_json.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn chown_to_ah_enroll(path: &Path) -> Result<()> {
+    use nix::unistd::{Gid, Uid, chown};
+    let user_uid = lookup_uid("ah-enroll")
+        .context("lookup ah-enroll UID (run the postinstall script first?)")?;
+    let user_gid = lookup_gid("ah-enroll").context("lookup ah-enroll GID")?;
+    chown(
+        path,
+        Some(Uid::from_raw(user_uid)),
+        Some(Gid::from_raw(user_gid)),
+    )
+    .with_context(|| format!("chown ah-enroll:ah-enroll {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn lookup_uid(name: &str) -> Result<u32> {
+    use nix::unistd::User;
+    let user = User::from_name(name)
+        .with_context(|| format!("lookup user {name}"))?
+        .ok_or_else(|| anyhow!("user {name} not found"))?;
+    Ok(user.uid.as_raw())
+}
+
+#[cfg(unix)]
+fn lookup_gid(name: &str) -> Result<u32> {
+    use nix::unistd::Group;
+    let group = Group::from_name(name)
+        .with_context(|| format!("lookup group {name}"))?
+        .ok_or_else(|| anyhow!("group {name} not found"))?;
+    Ok(group.gid.as_raw())
+}
+
+/// Append the break-glass SSH key to `~<ssh_user>/.ssh/authorized_keys`.
+fn write_authorized_key(
+    payload: &BootstrapPayload,
+    home_override: Option<&Path>,
+    _test_mode: bool,
+) -> Result<()> {
+    let creator = &payload.creator;
+    if creator.ssh_authorized_key.trim().is_empty() {
+        return Ok(());
+    }
+    let home = if let Some(h) = home_override {
+        h.to_path_buf()
+    } else {
+        // Resolve the user's home via the OS. On Linux this hits NSS;
+        // on macOS it hits OpenDirectory. Tests pass `--home-dir`.
+        resolve_home(&creator.ssh_user)?
+    };
+    let ssh_dir = home.join(".ssh");
+    fs::create_dir_all(&ssh_dir).with_context(|| format!("create {}", ssh_dir.display()))?;
+    let auth_keys = ssh_dir.join("authorized_keys");
+
+    // Assemble the line: `from="cidr1,cidr2" <key>` if a CIDR list is
+    // present; otherwise just the key. Preserve any existing content.
+    let mut line = String::new();
+    if !creator.ssh_from_cidrs.is_empty() {
+        line.push_str("from=\"");
+        line.push_str(&creator.ssh_from_cidrs.join(","));
+        line.push_str("\" ");
+    }
+    line.push_str(creator.ssh_authorized_key.trim());
+    line.push('\n');
+
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&auth_keys)
+        .with_context(|| format!("open {}", auth_keys.display()))?;
+    file.write_all(line.as_bytes())
+        .with_context(|| format!("write {}", auth_keys.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&auth_keys, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", auth_keys.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn resolve_home(user: &str) -> Result<PathBuf> {
+    use nix::unistd::User;
+    let u = User::from_name(user)
+        .with_context(|| format!("lookup user {user}"))?
+        .ok_or_else(|| anyhow!("user {user} not found"))?;
+    Ok(u.dir)
+}
+
+#[cfg(not(unix))]
+fn resolve_home(_user: &str) -> Result<PathBuf> {
+    // Windows path landing is BI4. For BI2, callers must pass
+    // `--home-dir`.
+    bail!("resolve_home not implemented on this platform; pass --home-dir")
+}
+
+/// Seed (or update) a single entry in `enrollments.toml`. The entry is
+/// keyed by either `enrollment.name` (if the spec ever adds it to
+/// `EnrollmentDetails`) or the hostname of `enrollment.server_url`. The
+/// `bootstrap_source` field points at the canonical payload so the
+/// daemon knows to redeem it on the first SVID-fetch attempt.
+fn seed_enrollment(
+    enrollments_toml: &Path,
+    bootstrap_json: &Path,
+    payload: &BootstrapPayload,
+) -> Result<()> {
+    let name = derive_enrollment_name(&payload.enrollment.server_url)?;
+    let mut registry = EnrollmentRegistry::load_or_default(enrollments_toml)
+        .with_context(|| format!("load {}", enrollments_toml.display()))?;
+    registry.upsert(EnrollmentEntry {
+        name: name.clone(),
+        remote_server: payload.enrollment.server_url.clone(),
+        identity_provider: IdentityProviderKind::Spiffe,
+        identity_spiffe_socket: None,
+        identity_cert: None,
+        identity_key: None,
+        bootstrap_source: Some(bootstrap_json.to_path_buf()),
+        state: EnrollmentState::Active,
+    });
+    if registry.default.is_none() {
+        registry.set_default(&name)?;
+    }
+    registry
+        .save_atomic(enrollments_toml)
+        .with_context(|| format!("save {}", enrollments_toml.display()))?;
+    Ok(())
+}
+
+/// Hostname of the server URL, or the URL itself if it does not parse.
+/// Empty hostnames fall back to `"default"`.
+fn derive_enrollment_name(server_url: &str) -> Result<String> {
+    let url = Url::parse(server_url)
+        .with_context(|| format!("parse enrollment server_url {server_url}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("enrollment server_url {server_url} has no host"))?;
+    Ok(host.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Scrub
+// ---------------------------------------------------------------------------
+
+fn scrub_carrier(found: &FoundCarrier) -> Result<()> {
+    match found.kind {
+        // sysfs-backed virtual file; deleting is not meaningful.
+        CarrierKind::FwCfgRaw => Ok(()),
+        // For the others, delete the file. The mountpoint itself
+        // (virtio-fs share, cloud-init instance dir) is owned by other
+        // code and we don't touch it.
+        CarrierKind::CloudInitUserData
+        | CarrierKind::TartVirtioFs
+        | CarrierKind::WindowsProgramData
+        | CarrierKind::NoCloudIso => {
+            if found.source.exists() {
+                fs::remove_file(&found.source)
+                    .with_context(|| format!("delete carrier {}", found.source.display()))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Systemd trigger
+// ---------------------------------------------------------------------------
+
+fn trigger_enrollment_daemon() -> Result<()> {
+    // We use `systemctl start --no-block` so the bootstrap unit exits
+    // promptly. The enrollment-daemon takes over from there.
+    let status = std::process::Command::new("systemctl")
+        .args(["start", "--no-block", "ah-enrollment-daemon.service"])
+        .status()
+        .context("invoke systemctl")?;
+    if !status.success() {
+        bail!("systemctl exited with status {status}");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tests (unit; integration lives in `tests/server_bootstrap_from_carrier.rs`)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_enrollment_name_uses_host() {
+        assert_eq!(
+            derive_enrollment_name("https://ap.example.com:4433").unwrap(),
+            "ap.example.com"
+        );
+    }
+
+    #[test]
+    fn derive_enrollment_name_rejects_relative() {
+        assert!(derive_enrollment_name("not a url").is_err());
+    }
+
+    #[test]
+    fn guess_carrier_kind_handles_known_extensions() {
+        assert_eq!(
+            guess_carrier_kind(Path::new("/tmp/a.iso")),
+            CarrierKind::NoCloudIso
+        );
+        assert_eq!(
+            guess_carrier_kind(Path::new("/tmp/a.json")),
+            CarrierKind::TartVirtioFs
+        );
+        assert_eq!(
+            guess_carrier_kind(Path::new("/tmp/a.txt")),
+            CarrierKind::CloudInitUserData
+        );
+    }
+}

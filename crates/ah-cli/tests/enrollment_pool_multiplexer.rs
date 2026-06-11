@@ -352,6 +352,7 @@ fn entry(name: &str, remote: &str) -> EnrollmentEntry {
         identity_spiffe_socket: None,
         identity_cert: None,
         identity_key: None,
+        bootstrap_source: None,
         state: EnrollmentState::Active,
     }
 }

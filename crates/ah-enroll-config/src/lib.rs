@@ -95,6 +95,20 @@ pub struct EnrollmentEntry {
     )]
     pub identity_key: Option<PathBuf>,
 
+    /// Path to a canonical bootstrap payload the daemon should redeem on
+    /// the first SVID-fetch attempt. Set by BI2's
+    /// `ah server bootstrap-from-carrier` to point at
+    /// `/var/lib/ah/bootstrap.json`. The daemon clears this field after a
+    /// successful redemption so that subsequent restarts skip the
+    /// redemption path entirely (the SVID becomes the source of truth).
+    /// See `Cloud-VM-Bootstrap-Wire.md §9` Phase 2.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "bootstrap-source"
+    )]
+    pub bootstrap_source: Option<PathBuf>,
+
     #[serde(default)]
     pub state: EnrollmentState,
 }
@@ -111,6 +125,7 @@ impl EnrollmentEntry {
             identity_spiffe_socket: None,
             identity_cert: None,
             identity_key: None,
+            bootstrap_source: None,
             state: EnrollmentState::Active,
         }
     }

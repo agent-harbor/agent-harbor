@@ -116,6 +116,7 @@ async fn run_deprecated_enroll(args: agent::enroll::EnrollArgs) -> anyhow::Resul
         identity_spiffe_socket: args.spiffe_socket.clone(),
         identity_cert: args.cert_file.clone(),
         identity_key: args.key_file.clone(),
+        bootstrap_source: None,
         state: EnrollmentState::Active,
     });
     registry.save_atomic(&paths.registry_path())?;

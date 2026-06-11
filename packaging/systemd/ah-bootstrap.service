@@ -1,0 +1,56 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# ah-bootstrap.service — Phase-1 oneshot service shipped in every
+# Agent Harbor base image. Runs at first boot, reads the cloud-
+# delivered bootstrap payload (cloud-init NoCloud user-data, QEMU
+# fw_cfg, or virtio-fs share), seeds the enrollment-daemon's
+# registry, and triggers ah-enrollment-daemon.service.
+#
+# See:
+#   specs/Public/Cloud-VM-Bootstrap-Wire.md       — protocol spec
+#   specs/Public/Cloud-VM-Bootstrap-Wire.plan.org — BI2 milestone
+
+[Unit]
+Description=Agent Harbor first-boot bootstrap pickup
+Documentation=https://github.com/agent-harbor/agent-harbor
+
+# Bootstrap must run after cloud-init has written
+# /var/lib/cloud/instances/*/user-data.txt and after local filesystems
+# are available. We do NOT depend on network — the carrier is local.
+After=cloud-init.target local-fs.target
+Wants=cloud-init.target
+
+# Skip if the canonical bootstrap.json already exists (idempotency is
+# also enforced in the binary, but ConditionPathExists lets systemd
+# short-circuit before forking ah).
+ConditionPathExists=!/var/lib/ah/bootstrap.json
+
+# The enrollment-daemon takes over from us. We don't Require= it
+# (failures in the bootstrap MUST NOT block the enrollment-daemon from
+# starting on subsequent boots) but we do Want= it so a successful
+# bootstrap implicitly pulls the daemon up.
+Wants=ah-enrollment-daemon.service
+Before=ah-enrollment-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ah server bootstrap-from-carrier
+RemainAfterExit=yes
+
+# Security hardening. The script needs root to chown bootstrap.json to
+# ah-enroll:ah-enroll and to delete the carrier source under
+# /var/lib/cloud, but it does not need full system capabilities.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/ah /var/lib/cloud
+
+# Logging.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ah-bootstrap
+
+[Install]
+WantedBy=multi-user.target

@@ -187,6 +187,7 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
         identity_spiffe_socket: args.identity_spiffe_socket.clone(),
         identity_cert: args.identity_cert.clone(),
         identity_key: args.identity_key.clone(),
+        bootstrap_source: None,
         state: EnrollmentState::Active,
     };
 

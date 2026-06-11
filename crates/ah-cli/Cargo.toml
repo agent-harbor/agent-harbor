@@ -169,6 +169,9 @@ ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
 ah-agents = { workspace = true }
 ah-bot-manager = { workspace = true }
+# BI2 — `ah server bootstrap-from-carrier` reads the canonical
+# `BootstrapPayload` shape and reuses the NoCloud ISO parser.
+ah-cloud-bootstrap = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
