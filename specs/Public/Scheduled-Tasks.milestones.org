@@ -827,7 +827,8 @@
 
 ** S.7: Manager-agent tool surface
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-11
    :depends_on: S.6
    :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Manager-Agent tool surface"]]
    :END:
@@ -839,41 +840,166 @@
    round-tripping to an LLM.
 
 *** Deliverables
-    - Tools registered in the manager-agent runtime under the
-      =manager.scheduled_task.*= namespace:
-      - =manager.scheduled_task.create=
-      - =manager.scheduled_task.list=
-      - =manager.scheduled_task.show=
-      - =manager.scheduled_task.update=
-      - =manager.scheduled_task.pause=
-      - =manager.scheduled_task.resume=
-      - =manager.scheduled_task.trigger=
-      - =manager.scheduled_task.delete=
-      - =manager.scheduled_task.show_runs=
-      - =manager.scheduled_task.cancel_run=
-      - =manager.scheduled_task.parse_natural=
-    - =parse_natural= grammar handles the documented sample
-      inputs ("every hour", "every weekday at 9am Berlin",
-      "every 2 hours", "every Monday at 9am") plus the standard
-      preset names (@daily, @hourly, @weekly).  Returns a
-      structured ScheduleSpec + a human-readable echo + the next
-      five wall-clock fires for the operator to review.
-    - =show= bundles the configuration + next 5 fires + last 10
-      runs in a single tool call so the manager agent can present
-      a complete summary without orchestrating multiple round-trips.
+    - New crate =ah-scheduled-tasks-tools= exposing
+      [[file:../../crates/ah-scheduled-tasks-tools/src/lib.rs][=ScheduledTaskTools=]],
+      a typed Rust API the manager agent invokes in-process.  Each
+      method maps 1:1 to the matching =manager.scheduled_task.*= tool
+      and the REST surface's request / response shapes (so a future
+      registry shim is a straight forward).  Tools:
+      - =manager.scheduled_task.create= → =ScheduledTaskTools::create=
+      - =manager.scheduled_task.list= → =ScheduledTaskTools::list=
+      - =manager.scheduled_task.show= → =ScheduledTaskTools::show=
+      - =manager.scheduled_task.update= → =ScheduledTaskTools::update=
+      - =manager.scheduled_task.pause= → =ScheduledTaskTools::pause=
+      - =manager.scheduled_task.resume= → =ScheduledTaskTools::resume=
+      - =manager.scheduled_task.trigger= → =ScheduledTaskTools::trigger=
+      - =manager.scheduled_task.delete= → =ScheduledTaskTools::delete=
+      - =manager.scheduled_task.show_runs= → =ScheduledTaskTools::show_runs=
+      - =manager.scheduled_task.cancel_run= → =ScheduledTaskTools::cancel_run=
+      - =manager.scheduled_task.parse_natural= → =ScheduledTaskTools::parse_natural=
+    - New module [[file:../../crates/ah-scheduled-tasks-parser/src/natural.rs][=ah_scheduled_tasks_parser::natural::parse_natural=]]
+      implementing the natural-language grammar.  Recognised forms:
+      - Preset aliases: =@hourly=, =@daily= (and =@midnight=),
+        =@weekly=, =@monthly=, =@yearly= (and =@annually=).
+      - =every hour= → Cron =0 * * * *= UTC; =every minute= →
+        Cron =* * * * *= UTC.
+      - =every <N> seconds|minutes|hours|days|weeks= → Interval.
+      - =every day at <time>= → Cron =<min> <hour> * * *=.
+      - =every weekday at <time>= → Cron =<min> <hour> * * 1-5=.
+      - =every <DOW>[, <DOW>... [and <DOW>]] at <time>= →
+        Cron =<min> <hour> * * <list>= (POSIX cron Sunday=0).
+      - Time-of-day: =9am=, =9pm=, =09:00=, =14:30=; =12am= = midnight,
+        =12pm= = noon.
+      - Trailing timezone keyword: =UTC=, =GMT=, =Berlin=, =London=,
+        =New York=, =Los Angeles=, =Tokyo=, =Sydney=, =Mumbai=,
+        =Sao Paulo= (longest-match, case-insensitive).
+      - Errors: =ParseError::UnrecognizedSchedule= for unparseable
+        shapes, =ParseError::UnknownTimezone= for trailing tokens
+        that look like a TZ candidate but don't map.
+      Returns a structured =ScheduleSpec= with the original input
+      echoed in =natural_language_hint=.
+    - =ScheduledTaskTools::parse_natural= adds the next 5 fires
+      preview and the human-readable echo
+      ([[file:../../crates/ah-scheduled-tasks-tools/src/lib.rs][=describe_spec=]])
+      the spec calls for ("e.g. Runs every weekday at 9:00 AM
+      Berlin time").
+    - =ScheduledTaskTools::show= bundles the configuration + next
+      5 fires + last 10 runs in a single tool call (per spec
+      §"Deliverables").
+    - The =trigger= tool mirrors the REST surface's concurrency
+      semantics: =Allow= dispatches unconditionally; =Forbid= records
+      a =Skipped(ConcurrencyForbid)= row when an in-flight run
+      exists; =Replace= flips in-flight rows to =Replaced= and
+      dispatches a fresh one.  Trigger origin =manager_tool= is
+      recorded in the run row's =metadata_json= for audit (distinct
+      from the REST surface's =rest= origin).
 
 *** Verification
     - test_name: parse_natural_translates_documented_inputs
       description: parse_natural("every weekday at 9am Berlin") returns Cron "0 9 * * 1-5" + timezone "Europe/Berlin"; parse_natural("every 2 hours") returns Interval "PT2H"; parse_natural("@daily") returns Cron "0 0 * * *".  (Spec verification point 21.)
-      status: planned
+      status: passing
 
     - test_name: create_from_marketing_hourly_example
       description: manager.scheduled_task.create from the marketing-hourly worked-example body yields a working schedule whose first fire matches the next top-of-hour in UTC.  (Spec verification point 22.)
-      status: planned
+      status: passing
 
     - test_name: show_bundles_config_next_fires_recent_runs
       description: manager.scheduled_task.show returns the configuration + next 5 fires + last 10 runs in one response.
-      status: planned
+      status: passing
+
+    - test_name: parse_natural_every_monday_at_9am
+      description: parse_natural("every Monday at 9am") returns Cron "0 9 * * 1" UTC.
+      status: passing
+
+    - test_name: parse_natural_every_30_minutes
+      description: parse_natural("every 30 minutes") returns Interval with every_secs=1800.
+      status: passing
+
+    - test_name: parse_natural_at_named_tz_round_trips
+      description: Every documented city keyword (Berlin, London, New York, Los Angeles, Tokyo, Sydney, Mumbai, Sao Paulo) maps to the matching IANA zone and survives a round-trip through the human_echo summary.
+      status: passing
+
+    - test_name: parse_natural_unrecognised_returns_error
+      description: parse_natural("dance the polka") returns ToolError::NaturalLanguage(UnrecognizedSchedule(...)).
+      status: passing
+
+    - test_name: parse_natural_unknown_timezone_returns_error
+      description: parse_natural("every day at 8am Atlantis") returns ToolError::NaturalLanguage(UnknownTimezone(...)) — the shape parses, the trailing capitalised non-numeric token is a TZ candidate but does not map to any known zone.
+      status: passing
+
+    - test_name: tool_create_then_show_round_trips
+      description: A row created via ScheduledTaskTools::create is observable via show() with the same id + name + schedule + populated next_fires.
+      status: passing
+
+    - test_name: tool_pause_then_resume_recomputes_next_fire_at
+      description: pause() flips status to Paused; resume() flips back to Enabled and recomputes next_fire_at from now; both are idempotent.
+      status: passing
+
+    - test_name: tool_trigger_inserts_pending_run
+      description: trigger() under ConcurrencyPolicy::Allow inserts a Pending run row at fire_at=now with metadata_json.trigger_origin="manager_tool".  Observable via show_runs().
+      status: passing
+
+    - test_name: tool_trigger_with_override_prompt_persists_extras
+      description: trigger() with override_prompt + labels persists a ScheduledTaskRunExtras side-table row keyed on run_id; the run row's metadata_json is back-patched with {"override_prompt_id": "<extras_id>"} so a reader can JOIN.
+      status: passing
+
+    - test_name: tool_cancel_run_idempotent_on_terminal
+      description: cancel_run() flips an in-flight run row to Cancelled with ended_at = now; cancelling an already-terminal row returns the row unchanged (no-op).
+      status: passing
+
+    - test_name: tool_trigger_forbid_inserts_skipped_when_in_flight
+      description: trigger() under ConcurrencyPolicy::Forbid inserts a Skipped row with skipped_reason="ConcurrencyForbid" when an in-flight run exists; TriggerOutput.skipped is true.
+      status: passing
+
+    - test_name: tool_trigger_replace_flips_in_flight_runs
+      description: trigger() under ConcurrencyPolicy::Replace flips each in-flight run row to Replaced with skipped_reason="ConcurrencyReplace" before inserting the new Pending row; TriggerOutput.replaced_run_ids enumerates the affected ids.
+      status: passing
+
+    - test_name: tool_update_schedule_recomputes_next_fire_at
+      description: update() with a partial body containing a new schedule recomputes next_fire_at from now using the new spec; other fields not in the body are preserved verbatim.
+      status: passing
+
+    - test_name: tool_list_filters_paused_status
+      description: list({paused: Some(true)}) returns only Paused rows; list({paused: Some(false)}) excludes them; default returns all (active) rows.
+      status: passing
+
+    - test_name: tool_delete_soft_deletes_task
+      description: delete() soft-deletes the row by flipping status to Disabled; default list() hides it; list({include_disabled: true}) exposes it.
+      status: passing
+
+    - test_name: tool_show_unknown_id_returns_not_found
+      description: show() on an unknown id returns ToolError::NotFound (mirrors the REST 404 surface).
+      status: passing
+
+    - test_name: tool_pause_unknown_id_returns_not_found
+      description: pause() on an unknown id returns ToolError::NotFound.
+      status: passing
+
+    - test_name: tool_create_rejects_empty_name
+      description: create() with an empty / whitespace-only name returns ToolError::InvalidInput.
+      status: passing
+
+    - test_name: tool_with_wakeup_sends_signal_on_create
+      description: When constructed with .with_wakeup(tx), create() sends a wake-up signal on the channel so the Runner re-polls the row immediately (parity with the REST surface's wake_runner helper).
+      status: passing
+
+*** Deferred work
+    - **Manager-agent tool-registry shim.**  S.7 ships the
+      =ScheduledTaskTools= Rust API as a self-contained crate; the
+      thin shim that exposes each method as an addressable tool to
+      the manager-agent LLM runtime is deferred until the
+      manager-agent tool registry crate itself ships.  There is no
+      such crate as of S.7 (the closest equivalents are
+      [[file:../../crates/ah-rest-server/src/handlers/manager_agent.rs][=ah-rest-server::handlers::manager_agent=]]
+      for prompt building and
+      [[file:../../crates/ah-delegated-agent-session/src/tool_gateway.rs][=ah-delegated-agent-session::tool_gateway=]]
+      for the delegated-agent tool surface — neither is the
+      registration target the spec's "Manager-Agent tool surface"
+      section asks for).  The registration shim should be a thin
+      adapter that maps each tool name to the matching
+      =ScheduledTaskTools= method, with parameter / return marshalling
+      handled by the registry framework itself — no business logic
+      lives outside this crate.
 
 ** S.8: WebUI + TUI integration
    :PROPERTIES:

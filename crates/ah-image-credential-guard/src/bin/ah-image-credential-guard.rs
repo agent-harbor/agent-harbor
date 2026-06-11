@@ -9,6 +9,12 @@
 //! list). It also supports scanning an OCI container-disk layer tarball via
 //! `--oci-layer`.
 
+// This is a CLI binary invoked from Packer's post-processor. Findings and
+// errors are emitted on stderr by design — the post-processor parses them
+// directly — and there is no structured tracing subscriber wired up.
+// Therefore the disallowed-methods lint against eprintln does not apply here.
+#![allow(clippy::disallowed_methods)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 

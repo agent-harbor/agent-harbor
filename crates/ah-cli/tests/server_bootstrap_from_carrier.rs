@@ -371,7 +371,7 @@ fn bootstrap_refuses_unknown_schema_version() {
     // Wrap in the same cloud-config shape BI1's renderer produces.
     let yaml = format!(
         "#cloud-config\nwrite_files:\n- path: /var/lib/ah/bootstrap.json\n  permissions: '0600'\n  owner: ah-enroll:ah-enroll\n  content: |\n    {}\n",
-        bad_payload.to_string()
+        bad_payload
     );
     std::fs::write(&carrier_path, yaml).expect("write carrier");
 

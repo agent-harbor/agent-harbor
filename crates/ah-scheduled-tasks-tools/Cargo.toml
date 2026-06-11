@@ -1,0 +1,33 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-scheduled-tasks-tools"
+description = "Manager-agent tool surface for the Scheduled Tasks subsystem (Phase S.7): a thin typed Rust API the manager agent calls to create/list/show/update/pause/resume/trigger scheduled tasks, including a host-side natural-language schedule parser."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ah-domain-types = { workspace = true }
+ah-local-db = { workspace = true }
+ah-scheduled-tasks-parser = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "sqlite",
+  "any",
+] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+serial_test = { workspace = true }
+tempfile = { workspace = true }

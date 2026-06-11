@@ -47,6 +47,20 @@ pub enum ParseError {
     /// The RRULE failed to parse for any other reason.
     #[error("invalid RRULE: {0}")]
     InvalidRRule(String),
+
+    /// The natural-language input did not match any recognised pattern
+    /// (S.7 [`crate::natural::parse_natural`]).  Carries the original
+    /// input so the REST/tool surface can echo it back.
+    #[error("unrecognised natural-language schedule: {0:?}")]
+    UnrecognizedSchedule(String),
+
+    /// A trailing timezone keyword (city name, `UTC`, `GMT`) did not
+    /// map to a known IANA zone.  Distinct from
+    /// [`ScheduleError::UnknownTimezone`] which only surfaces at
+    /// next-fire computation time -- this variant fires synchronously
+    /// from [`crate::natural::parse_natural`].
+    #[error("unknown timezone in natural-language input: {0}")]
+    UnknownTimezone(String),
 }
 
 impl ParseError {
@@ -62,6 +76,8 @@ impl ParseError {
             ParseError::InvalidInterval(_) => "InvalidInterval",
             ParseError::UnsupportedRRuleComponent(_) => "UnsupportedRRuleComponent",
             ParseError::InvalidRRule(_) => "InvalidRRule",
+            ParseError::UnrecognizedSchedule(_) => "UnrecognizedSchedule",
+            ParseError::UnknownTimezone(_) => "UnknownTimezone",
         }
     }
 }

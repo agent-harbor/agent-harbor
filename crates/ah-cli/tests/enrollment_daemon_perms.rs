@@ -238,7 +238,7 @@ impl DaemonGuard {
         let router_socket = runtime_subdir.join("enrollment-router.sock");
 
         use std::os::unix::process::CommandExt;
-        let supplementary = vec![groups.admin, groups.client];
+        let supplementary = [groups.admin, groups.client];
 
         let mut cmd = Command::new(ah_bin());
         cmd.args([
@@ -262,7 +262,7 @@ impl DaemonGuard {
         let daemon_gid = groups.daemon;
         unsafe {
             cmd.pre_exec(move || {
-                let supp: Vec<libc::gid_t> = supplementary.iter().copied().collect();
+                let supp: Vec<libc::gid_t> = supplementary.to_vec();
                 if libc::setgroups(supp.len() as _, supp.as_ptr()) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }

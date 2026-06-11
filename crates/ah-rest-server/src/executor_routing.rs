@@ -518,6 +518,7 @@ impl ExecutorPullClient for QuicPullClient {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use ah_executor_control_proto::SessionDiffPayload;

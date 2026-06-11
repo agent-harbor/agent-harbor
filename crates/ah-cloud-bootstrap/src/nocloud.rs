@@ -252,7 +252,7 @@ fn sectors_for(byte_len: usize) -> usize {
     if byte_len == 0 {
         1
     } else {
-        (byte_len + SECTOR_SIZE - 1) / SECTOR_SIZE
+        byte_len.div_ceil(SECTOR_SIZE)
     }
 }
 
@@ -378,7 +378,7 @@ fn write_named_record(
     let name_bytes = name.as_bytes();
     // Record length = 33 + name_len, padded to even.
     let mut rec_len = 33 + name_bytes.len();
-    if rec_len % 2 != 0 {
+    if !rec_len.is_multiple_of(2) {
         rec_len += 1;
     }
     out[0] = rec_len as u8;

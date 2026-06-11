@@ -163,6 +163,11 @@ impl Cli {
     }
 }
 
+// Lint allowance: the variants are clap subcommand wrappers; the size
+// asymmetry reflects the surface of each subcommand. Boxing would force
+// extra heap allocations on every CLI invocation with no measurable
+// benefit since only one variant is ever constructed per process.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub enum Commands {
     Acp(acp::AcpArgs),

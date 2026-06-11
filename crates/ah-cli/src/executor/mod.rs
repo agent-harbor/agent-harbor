@@ -76,10 +76,15 @@ impl ExecutorArgs {
 /// behaviour from `ah agent enroll` is intentionally NOT triggered — M9
 /// promotes that responsibility to `ah server enrollment-agent`.
 async fn run_deprecated_enroll(args: agent::enroll::EnrollArgs) -> anyhow::Result<()> {
-    eprintln!(
-        "warning: `ah executor enroll` is deprecated; use `ah enroll install` instead.\n\
-         (forwarding equivalent install side effect)"
-    );
+    // Deprecation warning to a human at the terminal; no structured
+    // tracing subscriber is configured at this point in the CLI lifecycle.
+    #[allow(clippy::disallowed_methods)]
+    {
+        eprintln!(
+            "warning: `ah executor enroll` is deprecated; use `ah enroll install` instead.\n\
+             (forwarding equivalent install side effect)"
+        );
+    }
 
     // Derive name from --name or URL host (same logic as `ah enroll install`).
     let name = match args.name.as_deref() {

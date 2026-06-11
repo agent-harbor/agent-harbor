@@ -383,7 +383,8 @@ pub mod mock {
         pub async fn writes_for(&self, branch_id: &str, path: &str) -> Vec<Vec<u8>> {
             let g = self.writes.read().await;
             g.iter()
-                .filter_map(|(b, p, body)| (b == branch_id && p == path).then(|| body.clone()))
+                .filter(|(b, p, _)| b == branch_id && p == path)
+                .map(|(_, _, body)| body.clone())
                 .collect()
         }
 

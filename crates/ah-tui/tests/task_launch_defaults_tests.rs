@@ -1174,14 +1174,14 @@ async fn prompt_answer_event_stream_renders_stop_to_clear_visual() {
     let mut snapshot_settings = insta::Settings::clone_current();
     snapshot_settings.set_snapshot_suffix("");
     snapshot_settings.set_snapshot_path("task_launch_defaults_tests");
-    let result = std::panic::catch_unwind(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         snapshot_settings.bind(|| {
             insta::assert_snapshot!(
                 "prompt_answer_event_stream_renders_stop_to_clear_visual",
                 after
             );
         });
-    });
+    }));
     if result.is_err() {
         panic!("dashboard snapshot mismatch (log: {})", log_hint);
     }
@@ -1487,14 +1487,14 @@ async fn session_complete_update_event_stream_renders_stop_to_clear_visual() {
     let mut snapshot_settings = insta::Settings::clone_current();
     snapshot_settings.set_snapshot_suffix("");
     snapshot_settings.set_snapshot_path("task_launch_defaults_tests");
-    let result = std::panic::catch_unwind(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         snapshot_settings.bind(|| {
             insta::assert_snapshot!(
                 "session_complete_update_event_stream_renders_stop_to_clear_visual",
                 after
             );
         });
-    });
+    }));
     if result.is_err() {
         panic!("dashboard snapshot mismatch (log: {})", log_hint);
     }

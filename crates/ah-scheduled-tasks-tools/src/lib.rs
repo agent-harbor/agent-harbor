@@ -1,0 +1,811 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Manager-agent tool surface for the Scheduled Tasks subsystem
+//! (Phase S.7 of `specs/Public/Scheduled-Tasks.md`).
+//!
+//! Each method on [`ScheduledTaskTools`] is a thin wrapper over the
+//! S.1 [`ScheduledTasksStore`] + S.3 parser + the S.6 lifecycle handlers,
+//! suitable for invocation from the manager-agent tool runtime.
+//!
+//! # Why a separate crate?
+//!
+//! The "manager-agent tool runtime" -- the component that exposes a
+//! callable surface to the manager-agent LLM -- does not exist as a
+//! single crate at the time S.7 lands.  The REST surface
+//! ([`crates/ah-rest-server/src/handlers/scheduled_tasks.rs`]) is the
+//! canonical execution path; this crate provides a Rust-native API
+//! that:
+//!
+//! * Skips the HTTP layer entirely (the manager runs in-process with
+//!   the database).
+//! * Is reusable from a future manager-agent tool registry once that
+//!   ships (see the milestone S.7 `Deferred work` block).
+//! * Bundles "show" responses (config + next_fires + recent_runs) so
+//!   the manager agent presents a complete summary without
+//!   orchestrating multiple round-trips.
+//!
+//! The methods deliberately mirror the REST surface's request /
+//! response shapes (using the same DTO types where it makes sense) so
+//! a future "thin shim" can map each tool call to the matching REST
+//! handler with zero translation cost.
+//!
+//! # Tool namespace
+//!
+//! The manager-agent namespace per spec §"Manager-Agent tool surface" is:
+//!
+//! | Tool                                  | Method                  |
+//! |---------------------------------------|-------------------------|
+//! | `manager.scheduled_task.create`       | [`ScheduledTaskTools::create`]       |
+//! | `manager.scheduled_task.list`         | [`ScheduledTaskTools::list`]         |
+//! | `manager.scheduled_task.show`         | [`ScheduledTaskTools::show`]         |
+//! | `manager.scheduled_task.update`       | [`ScheduledTaskTools::update`]       |
+//! | `manager.scheduled_task.pause`        | [`ScheduledTaskTools::pause`]        |
+//! | `manager.scheduled_task.resume`       | [`ScheduledTaskTools::resume`]       |
+//! | `manager.scheduled_task.trigger`      | [`ScheduledTaskTools::trigger`]      |
+//! | `manager.scheduled_task.delete`       | [`ScheduledTaskTools::delete`]       |
+//! | `manager.scheduled_task.show_runs`    | [`ScheduledTaskTools::show_runs`]    |
+//! | `manager.scheduled_task.cancel_run`   | [`ScheduledTaskTools::cancel_run`]   |
+//! | `manager.scheduled_task.parse_natural`| [`ScheduledTaskTools::parse_natural`]|
+
+use ah_domain_types::scheduled_task::{
+    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,
+    ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec, ScheduledTaskStatus, TenantId,
+};
+use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore};
+use ah_scheduled_tasks_parser::{
+    ParseError, ScheduleError, next_fire, parse_natural as parse_natural_inner, preview_fires,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::AnyPool;
+use tokio::sync::mpsc::UnboundedSender;
+use uuid::Uuid;
+
+// ---------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------
+
+/// Errors returned by every [`ScheduledTaskTools`] method.
+///
+/// The variants are intentionally coarse so the manager-agent runtime
+/// can map them onto its own typed result without parsing free-text
+/// detail strings.
+#[derive(Debug, thiserror::Error)]
+pub enum ToolError {
+    /// The requested entity (task or run) does not exist within the
+    /// configured tenant, or belongs to a different tenant (the
+    /// surface does not distinguish those two cases).
+    #[error("not found")]
+    NotFound,
+
+    /// The caller supplied a payload the tool refuses (e.g. empty
+    /// name, conflicting trigger fields).
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
+    /// The schedule expression or natural-language form failed to
+    /// parse / compute fires.
+    #[error("schedule error: {0}")]
+    Schedule(#[from] ScheduleError),
+
+    /// The natural-language parser rejected the input.  Distinct from
+    /// [`ToolError::Schedule`] so the manager agent can branch on
+    /// "did the operator's English fail to parse?" vs "is the stored
+    /// expression invalid?".
+    #[error("natural-language parse error: {0}")]
+    NaturalLanguage(#[from] ParseError),
+
+    /// Wraps any underlying [`ScheduledTasksDbError`].
+    #[error("storage error: {0}")]
+    Storage(String),
+}
+
+impl From<ScheduledTasksDbError> for ToolError {
+    fn from(e: ScheduledTasksDbError) -> Self {
+        ToolError::Storage(e.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------
+// Inputs
+// ---------------------------------------------------------------------
+
+/// Body for [`ScheduledTaskTools::create`].
+///
+/// Mirrors the REST `CreateScheduledTaskRequest` so the future
+/// registry shim can forward the same shape; the timestamps,
+/// scheduler bookkeeping fields, and `id` are filled in here.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub schedule: ScheduleSpec,
+    pub target: ScheduledTaskSpec,
+    #[serde(default = "default_concurrency_policy")]
+    pub concurrency_policy: ConcurrencyPolicy,
+    #[serde(default = "default_misfire_policy")]
+    pub misfire_policy: MisfirePolicy,
+    #[serde(default)]
+    pub history_retention: HistoryRetention,
+    #[serde(default = "default_status")]
+    pub status: ScheduledTaskStatus,
+    #[serde(default)]
+    pub paused_until: Option<DateTime<Utc>>,
+}
+
+fn default_concurrency_policy() -> ConcurrencyPolicy {
+    ConcurrencyPolicy::Allow
+}
+fn default_misfire_policy() -> MisfirePolicy {
+    MisfirePolicy::RunOnce
+}
+fn default_status() -> ScheduledTaskStatus {
+    ScheduledTaskStatus::Enabled
+}
+
+/// Filters for [`ScheduledTaskTools::list`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ListInput {
+    /// When `true`, include soft-deleted (`Disabled`) rows.
+    #[serde(default)]
+    pub include_disabled: bool,
+    /// Tristate filter on the `Paused` status: `Some(true)` → only
+    /// paused rows, `Some(false)` → exclude paused rows, `None` → no
+    /// filter.
+    #[serde(default)]
+    pub paused: Option<bool>,
+}
+
+/// Partial-update body for [`ScheduledTaskTools::update`].
+///
+/// Every field is optional; absent fields leave the stored row's value
+/// alone.  Mirrors the REST `PatchScheduledTaskRequest` shape, minus
+/// the explicit `Option<Option<T>>` tristate (the tool surface treats
+/// `None` as "leave alone" exclusively; clearing a value requires the
+/// dedicated `clear_*` knob — see `clear_description` / `clear_paused_until`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateInput {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Sets `description = None` when `true`.  Overrides any
+    /// `description` field above.
+    #[serde(default)]
+    pub clear_description: bool,
+    #[serde(default)]
+    pub status: Option<ScheduledTaskStatus>,
+    #[serde(default)]
+    pub paused_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub clear_paused_until: bool,
+    #[serde(default)]
+    pub schedule: Option<ScheduleSpec>,
+    #[serde(default)]
+    pub target: Option<ScheduledTaskSpec>,
+    #[serde(default)]
+    pub concurrency_policy: Option<ConcurrencyPolicy>,
+    #[serde(default)]
+    pub misfire_policy: Option<MisfirePolicy>,
+    #[serde(default)]
+    pub history_retention: Option<HistoryRetention>,
+}
+
+/// Body for [`ScheduledTaskTools::trigger`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TriggerInput {
+    /// Override prompt forwarded to the dispatched task via the
+    /// `ScheduledTaskRunExtras` side-table.
+    #[serde(default)]
+    pub override_prompt: Option<String>,
+    /// Per-trigger label overrides forwarded to the dispatched task.
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+// ---------------------------------------------------------------------
+// Outputs
+// ---------------------------------------------------------------------
+
+/// Response for [`ScheduledTaskTools::show`].  Bundles the
+/// configuration row + the next 5 wall-clock fires + the last 10 run
+/// rows so the manager agent presents a complete summary without
+/// orchestrating multiple round-trips (per spec §"Deliverables").
+#[derive(Debug, Clone, Serialize)]
+pub struct ShowOutput {
+    pub task: ScheduledTask,
+    pub next_fires: Vec<DateTime<Utc>>,
+    pub recent_runs: Vec<ScheduledTaskRun>,
+}
+
+/// Response for [`ScheduledTaskTools::trigger`].  Mirrors the REST
+/// trigger response shape: the newly-created `Pending` run row + the
+/// list of replaced run ids under the `Replace` concurrency policy.
+#[derive(Debug, Clone, Serialize)]
+pub struct TriggerOutput {
+    pub run: ScheduledTaskRun,
+    /// Set only when the configured concurrency policy is `Replace`
+    /// AND at least one in-flight run was flipped to `Replaced`.
+    pub replaced_run_ids: Vec<String>,
+    /// `true` when the run was recorded as `Skipped` instead of
+    /// `Pending` because the configured concurrency policy is `Forbid`
+    /// and an in-flight run already existed.
+    pub skipped: bool,
+}
+
+/// Response for [`ScheduledTaskTools::parse_natural`].
+///
+/// `human_echo` reformats the parsed spec into a single English
+/// sentence so the manager agent can display the parsed shape back to
+/// the operator for confirmation before persisting.
+#[derive(Debug, Clone, Serialize)]
+pub struct ParsedScheduleOutput {
+    pub spec: ScheduleSpec,
+    pub human_echo: String,
+    pub next_fires: Vec<DateTime<Utc>>,
+}
+
+// ---------------------------------------------------------------------
+// ScheduledTaskTools
+// ---------------------------------------------------------------------
+
+const SHOW_NEXT_FIRES: u32 = 5;
+const SHOW_RECENT_RUNS: u32 = 10;
+
+/// Manager-agent tool surface, parameterised over a database pool +
+/// tenant identifier.
+///
+/// `wakeup_tx` is the same unbounded channel the REST surface uses to
+/// nudge the [`Runner`][1] after a write -- callers in test contexts
+/// without a live runner can omit it; the writes still persist and the
+/// runner (if any) eventually polls them at the natural cadence.
+///
+/// [1]: ah_scheduled_tasks_runtime::Runner
+pub struct ScheduledTaskTools<'a> {
+    store: ScheduledTasksStore<'a>,
+    tenant_id: TenantId,
+    wakeup_tx: Option<UnboundedSender<()>>,
+}
+
+impl<'a> ScheduledTaskTools<'a> {
+    /// Build a new tools surface around the supplied pool + tenant.
+    pub fn new(pool: &'a AnyPool, tenant_id: TenantId) -> Self {
+        Self {
+            store: ScheduledTasksStore::new(pool),
+            tenant_id,
+            wakeup_tx: None,
+        }
+    }
+
+    /// Attach a [`Runner`] wake-up channel so writes that should
+    /// trigger an immediate re-poll do so.
+    ///
+    /// [`Runner`]: ah_scheduled_tasks_runtime::Runner
+    pub fn with_wakeup(mut self, tx: UnboundedSender<()>) -> Self {
+        self.wakeup_tx = Some(tx);
+        self
+    }
+
+    fn wake_runner(&self) {
+        if let Some(tx) = self.wakeup_tx.as_ref() {
+            let _ = tx.send(());
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Tool methods
+    // -----------------------------------------------------------------
+
+    /// `manager.scheduled_task.create` -- persist a new scheduled
+    /// task.  Returns the freshly-allocated row.
+    pub async fn create(&self, payload: CreateInput) -> Result<ScheduledTask, ToolError> {
+        if payload.name.trim().is_empty() {
+            return Err(ToolError::InvalidInput("name must be non-empty".into()));
+        }
+        let now = Utc::now();
+        // Best-effort compute next_fire_at so the Runner picks it up
+        // on its next poll without waiting for an explicit wake-up.
+        // A schedule that fails to compute a next fire at creation
+        // time is allowed; the row is persisted with
+        // `next_fire_at = None` and the operator can patch later.
+        let next_fire_at = match payload.status {
+            ScheduledTaskStatus::Enabled => next_fire(&payload.schedule, now).ok(),
+            _ => None,
+        };
+        let task = ScheduledTask {
+            id: Uuid::now_v7().to_string(),
+            tenant_id: self.tenant_id.clone(),
+            name: payload.name,
+            description: payload.description,
+            status: payload.status,
+            paused_until: payload.paused_until,
+            schedule: payload.schedule,
+            target: payload.target,
+            concurrency_policy: payload.concurrency_policy,
+            misfire_policy: payload.misfire_policy,
+            history_retention: payload.history_retention,
+            next_fire_at,
+            last_fire_at: None,
+            last_run_state: None,
+            consecutive_failure_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        self.store.create_task(&task).await?;
+        self.wake_runner();
+        Ok(task)
+    }
+
+    /// `manager.scheduled_task.list` -- list all scheduled tasks in
+    /// the configured tenant.
+    pub async fn list(&self, params: ListInput) -> Result<Vec<ScheduledTask>, ToolError> {
+        let mut items = self.store.list_tasks(&self.tenant_id, params.include_disabled).await?;
+        if let Some(want_paused) = params.paused {
+            items.retain(|t| matches!(t.status, ScheduledTaskStatus::Paused) == want_paused);
+        }
+        Ok(items)
+    }
+
+    /// `manager.scheduled_task.show` -- task + next 5 fires + last 10 runs.
+    pub async fn show(&self, id: &str) -> Result<ShowOutput, ToolError> {
+        let task = self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+        let next_fires = preview_fires(&task.schedule, Utc::now(), SHOW_NEXT_FIRES)?;
+        let recent_runs = self.store.list_runs(&self.tenant_id, id, SHOW_RECENT_RUNS).await?;
+        Ok(ShowOutput {
+            task,
+            next_fires,
+            recent_runs,
+        })
+    }
+
+    /// `manager.scheduled_task.update` -- partial update.  The
+    /// scheduler bookkeeping fields (`next_fire_at`, `last_*`) are
+    /// recomputed when the schedule field changes.
+    pub async fn update(&self, id: &str, payload: UpdateInput) -> Result<ScheduledTask, ToolError> {
+        let mut current =
+            self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+        if let Some(name) = payload.name {
+            if name.trim().is_empty() {
+                return Err(ToolError::InvalidInput("name must be non-empty".into()));
+            }
+            current.name = name;
+        }
+        if payload.clear_description {
+            current.description = None;
+        } else if let Some(d) = payload.description {
+            current.description = Some(d);
+        }
+        if let Some(status) = payload.status {
+            current.status = status;
+        }
+        if payload.clear_paused_until {
+            current.paused_until = None;
+        } else if let Some(p) = payload.paused_until {
+            current.paused_until = Some(p);
+        }
+        let schedule_changed = payload.schedule.is_some();
+        if let Some(s) = payload.schedule {
+            current.schedule = s;
+        }
+        if let Some(t) = payload.target {
+            current.target = t;
+        }
+        if let Some(p) = payload.concurrency_policy {
+            current.concurrency_policy = p;
+        }
+        if let Some(p) = payload.misfire_policy {
+            current.misfire_policy = p;
+        }
+        if let Some(r) = payload.history_retention {
+            current.history_retention = r;
+        }
+        let now = Utc::now();
+        if schedule_changed && matches!(current.status, ScheduledTaskStatus::Enabled) {
+            current.next_fire_at = next_fire(&current.schedule, now).ok();
+        }
+        current.updated_at = now;
+        self.store.update_task(&current).await?;
+        if schedule_changed {
+            self.wake_runner();
+        }
+        Ok(current)
+    }
+
+    /// `manager.scheduled_task.pause` -- flip to `Paused`; idempotent.
+    pub async fn pause(&self, id: &str) -> Result<ScheduledTask, ToolError> {
+        let mut task =
+            self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+        if matches!(task.status, ScheduledTaskStatus::Paused) {
+            self.wake_runner();
+            return Ok(task);
+        }
+        task.status = ScheduledTaskStatus::Paused;
+        task.updated_at = Utc::now();
+        self.store.update_task(&task).await?;
+        self.wake_runner();
+        Ok(task)
+    }
+
+    /// `manager.scheduled_task.resume` -- flip back to `Enabled` and
+    /// recompute `next_fire_at`.  Idempotent on an already-enabled row.
+    pub async fn resume(&self, id: &str) -> Result<ScheduledTask, ToolError> {
+        let mut task =
+            self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+        if matches!(task.status, ScheduledTaskStatus::Enabled) {
+            self.wake_runner();
+            return Ok(task);
+        }
+        task.status = ScheduledTaskStatus::Enabled;
+        task.paused_until = None;
+        let now = Utc::now();
+        task.next_fire_at = next_fire(&task.schedule, now).ok();
+        task.updated_at = now;
+        self.store.update_task(&task).await?;
+        self.wake_runner();
+        Ok(task)
+    }
+
+    /// `manager.scheduled_task.trigger` -- fire the task immediately
+    /// by inserting a `Pending` run row at `fire_at = now`.
+    ///
+    /// Honors the configured [`ConcurrencyPolicy`]:
+    ///
+    /// * `Allow`   → always insert a `Pending` row.
+    /// * `Forbid`  → when an in-flight run exists, insert a `Skipped`
+    ///   row with `skipped_reason = "ConcurrencyForbid"` and return it
+    ///   with `skipped = true`.
+    /// * `Replace` → flip every in-flight run to `Replaced` first.
+    pub async fn trigger(
+        &self,
+        id: &str,
+        payload: TriggerInput,
+    ) -> Result<TriggerOutput, ToolError> {
+        let task = self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+        let now = Utc::now();
+        let mut replaced_run_ids: Vec<String> = Vec::new();
+        match task.concurrency_policy {
+            ConcurrencyPolicy::Allow => {}
+            ConcurrencyPolicy::Forbid => {
+                if self.store.has_in_flight_run(&self.tenant_id, &task.id).await? {
+                    let skipped = ScheduledTaskRun {
+                        id: Uuid::now_v7().to_string(),
+                        scheduled_task_id: task.id.clone(),
+                        tenant_id: self.tenant_id.clone(),
+                        fire_at: now,
+                        started_at: None,
+                        ended_at: Some(now),
+                        state: RunState::Skipped,
+                        target_session_id: None,
+                        target_task_id: None,
+                        error: None,
+                        skipped_reason: Some("ConcurrencyForbid".to_string()),
+                        metadata_json: Some(serde_json::json!({
+                            "trigger_origin": "manager_tool"
+                        })),
+                        created_at: now,
+                    };
+                    self.store.create_run(&skipped).await?;
+                    return Ok(TriggerOutput {
+                        run: skipped,
+                        replaced_run_ids: Vec::new(),
+                        skipped: true,
+                    });
+                }
+            }
+            ConcurrencyPolicy::Replace => {
+                let in_flight =
+                    self.store.list_in_flight_run_ids(&self.tenant_id, &task.id).await?;
+                for (old_run_id, _target_task_id) in &in_flight {
+                    self.store.mark_run_replaced(&self.tenant_id, old_run_id, now).await?;
+                    replaced_run_ids.push(old_run_id.clone());
+                }
+            }
+        }
+
+        let run_id = Uuid::now_v7().to_string();
+        let extras_pointer = if payload.override_prompt.is_some() || !payload.labels.is_empty() {
+            Some(ScheduledTaskRunExtras {
+                id: Uuid::now_v7().to_string(),
+                run_id: run_id.clone(),
+                tenant_id: self.tenant_id.clone(),
+                override_prompt: payload.override_prompt.clone(),
+                labels: payload.labels.clone(),
+                created_at: now,
+            })
+        } else {
+            None
+        };
+        let initial_metadata = serde_json::json!({
+            "trigger_origin": "manager_tool",
+        });
+        let new_run = ScheduledTaskRun {
+            id: run_id.clone(),
+            scheduled_task_id: task.id.clone(),
+            tenant_id: self.tenant_id.clone(),
+            fire_at: now,
+            started_at: None,
+            ended_at: None,
+            state: RunState::Pending,
+            target_session_id: None,
+            target_task_id: None,
+            error: None,
+            skipped_reason: None,
+            metadata_json: Some(initial_metadata),
+            created_at: now,
+        };
+        self.store.create_run(&new_run).await?;
+        let final_run = if let Some(extras) = extras_pointer {
+            let extras_id = extras.id.clone();
+            let labels_echo = extras.labels.clone();
+            self.store.create_run_extras(&extras).await?;
+            let meta = serde_json::json!({
+                "override_prompt_id": extras_id,
+                "labels": labels_echo,
+                "trigger_origin": "manager_tool",
+            });
+            self.store.set_run_metadata(&self.tenant_id, &run_id, &meta).await?;
+            ScheduledTaskRun {
+                metadata_json: Some(meta),
+                ..new_run
+            }
+        } else {
+            new_run
+        };
+
+        self.wake_runner();
+        Ok(TriggerOutput {
+            run: final_run,
+            replaced_run_ids,
+            skipped: false,
+        })
+    }
+
+    /// `manager.scheduled_task.delete` -- soft-delete (`status = Disabled`).
+    pub async fn delete(&self, id: &str) -> Result<(), ToolError> {
+        // Existence check first so unknown ids surface NotFound rather
+        // than the store's generic "not found in tenant" error.
+        let _ = self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+        self.store.delete_task(&self.tenant_id, id).await?;
+        self.wake_runner();
+        Ok(())
+    }
+
+    /// `manager.scheduled_task.show_runs` -- the most recent `limit`
+    /// run rows for the task, newest first.
+    pub async fn show_runs(
+        &self,
+        id: &str,
+        limit: u32,
+    ) -> Result<Vec<ScheduledTaskRun>, ToolError> {
+        // Existence check for NotFound semantics.
+        let _ = self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+        let runs = self.store.list_runs(&self.tenant_id, id, limit).await?;
+        Ok(runs)
+    }
+
+    /// `manager.scheduled_task.cancel_run` -- flip a single run row to
+    /// `Cancelled`.  Idempotent on rows already in a terminal state
+    /// (returns the row unchanged).
+    pub async fn cancel_run(&self, id: &str, run_id: &str) -> Result<ScheduledTaskRun, ToolError> {
+        // Parent existence first.
+        let _ = self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+        let run = self.store.get_run(&self.tenant_id, run_id).await?.ok_or(ToolError::NotFound)?;
+        if run.scheduled_task_id != id {
+            return Err(ToolError::NotFound);
+        }
+        if run.state.is_terminal() {
+            return Ok(run);
+        }
+        let now = Utc::now();
+        self.store
+            .update_run_state(
+                &self.tenant_id,
+                run_id,
+                RunState::Cancelled,
+                Some(now),
+                None,
+            )
+            .await?;
+        let updated =
+            self.store.get_run(&self.tenant_id, run_id).await?.ok_or(ToolError::NotFound)?;
+        Ok(updated)
+    }
+
+    /// `manager.scheduled_task.parse_natural` -- translate a human
+    /// description into a [`ScheduleSpec`] + preview the next five
+    /// wall-clock fires.
+    ///
+    /// This call is pure: no DB interaction, no wake-up.
+    pub fn parse_natural(&self, input: &str) -> Result<ParsedScheduleOutput, ToolError> {
+        let spec = parse_natural_inner(input)?;
+        let next_fires = preview_fires(&spec, Utc::now(), SHOW_NEXT_FIRES)?;
+        let human_echo = describe_spec(&spec);
+        Ok(ParsedScheduleOutput {
+            spec,
+            human_echo,
+            next_fires,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------
+// Human-readable echo of a ScheduleSpec
+// ---------------------------------------------------------------------
+
+/// Build a single-sentence English description of `spec`.  Used by
+/// [`ScheduledTaskTools::parse_natural`] so the manager agent can echo
+/// the parsed shape back to the operator.
+fn describe_spec(spec: &ScheduleSpec) -> String {
+    let tz_suffix = if spec.timezone == "UTC" {
+        String::from(" UTC")
+    } else {
+        format!(" {tz} time", tz = spec.timezone)
+    };
+    let body = match &spec.trigger {
+        ScheduleTrigger::Cron { expression } => describe_cron(expression),
+        ScheduleTrigger::Interval { every_secs, .. } => describe_interval(*every_secs),
+        ScheduleTrigger::RRule { rule } => format!("RRULE: {rule}"),
+    };
+    format!("Runs {body}{tz_suffix}")
+}
+
+use ah_domain_types::scheduled_task::ScheduleTrigger;
+
+fn describe_cron(expr: &str) -> String {
+    // Best-effort English rendering of the cron patterns the natural-
+    // language parser can produce.  Anything else falls through to the
+    // raw expression so the manager agent still has something to show.
+    match expr {
+        "0 * * * *" => "every hour at minute 0".to_string(),
+        "0 0 * * *" => "every day at midnight".to_string(),
+        "0 0 * * 0" => "every Sunday at midnight".to_string(),
+        "0 0 1 * *" => "on the 1st of every month at midnight".to_string(),
+        "0 0 1 1 *" => "on January 1st at midnight".to_string(),
+        "* * * * *" => "every minute".to_string(),
+        other => describe_simple_at_cron(other).unwrap_or_else(|| format!("cron {other}")),
+    }
+}
+
+fn describe_simple_at_cron(expr: &str) -> Option<String> {
+    // Handles the parser's "<min> <hour> * * <dow>" outputs.
+    let parts: Vec<&str> = expr.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let minute: u32 = parts[0].parse().ok()?;
+    let hour: u32 = parts[1].parse().ok()?;
+    if parts[2] != "*" || parts[3] != "*" {
+        return None;
+    }
+    let dow = parts[4];
+    let time_str = format_12h(hour, minute);
+    let subject = match dow {
+        "*" => "every day".to_string(),
+        "1-5" => "every weekday".to_string(),
+        s => {
+            let names: Vec<&str> = s
+                .split(',')
+                .filter_map(|n| match n {
+                    "0" => Some("Sunday"),
+                    "1" => Some("Monday"),
+                    "2" => Some("Tuesday"),
+                    "3" => Some("Wednesday"),
+                    "4" => Some("Thursday"),
+                    "5" => Some("Friday"),
+                    "6" => Some("Saturday"),
+                    _ => None,
+                })
+                .collect();
+            if names.is_empty() {
+                return None;
+            }
+            format!("every {}", names.join(", "))
+        }
+    };
+    Some(format!("{subject} at {time_str}"))
+}
+
+fn format_12h(hour: u32, minute: u32) -> String {
+    let (h12, suffix) = match hour {
+        0 => (12, "AM"),
+        1..=11 => (hour, "AM"),
+        12 => (12, "PM"),
+        13..=23 => (hour - 12, "PM"),
+        _ => (hour, "AM"),
+    };
+    if minute == 0 {
+        format!("{h12}:00 {suffix}")
+    } else {
+        format!("{h12}:{minute:02} {suffix}")
+    }
+}
+
+fn describe_interval(every_secs: u64) -> String {
+    if every_secs == 0 {
+        return "every 0 seconds".to_string();
+    }
+    if every_secs.is_multiple_of(86_400) {
+        let n = every_secs / 86_400;
+        return if n == 1 {
+            "every day".to_string()
+        } else {
+            format!("every {n} days")
+        };
+    }
+    if every_secs.is_multiple_of(3_600) {
+        let n = every_secs / 3_600;
+        return if n == 1 {
+            "every hour".to_string()
+        } else {
+            format!("every {n} hours")
+        };
+    }
+    if every_secs.is_multiple_of(60) {
+        let n = every_secs / 60;
+        return if n == 1 {
+            "every minute".to_string()
+        } else {
+            format!("every {n} minutes")
+        };
+    }
+    if every_secs == 1 {
+        "every second".to_string()
+    } else {
+        format!("every {every_secs} seconds")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_interval_humanises_common_periods() {
+        assert_eq!(describe_interval(60), "every minute");
+        assert_eq!(describe_interval(120), "every 2 minutes");
+        assert_eq!(describe_interval(3_600), "every hour");
+        assert_eq!(describe_interval(7_200), "every 2 hours");
+        assert_eq!(describe_interval(86_400), "every day");
+        assert_eq!(describe_interval(15), "every 15 seconds");
+    }
+
+    #[test]
+    fn describe_cron_renders_simple_patterns() {
+        assert_eq!(describe_cron("0 9 * * 1-5"), "every weekday at 9:00 AM");
+        assert_eq!(describe_cron("30 14 * * 1"), "every Monday at 2:30 PM");
+        assert_eq!(describe_cron("0 0 * * *"), "every day at midnight");
+        assert_eq!(describe_cron("0 * * * *"), "every hour at minute 0");
+    }
+
+    #[test]
+    fn describe_spec_appends_timezone_suffix() {
+        let spec = ScheduleSpec {
+            trigger: ScheduleTrigger::Cron {
+                expression: "0 9 * * 1-5".into(),
+            },
+            timezone: "Europe/Berlin".into(),
+            jitter_secs: 0,
+            natural_language_hint: None,
+        };
+        assert_eq!(
+            describe_spec(&spec),
+            "Runs every weekday at 9:00 AM Europe/Berlin time"
+        );
+    }
+
+    #[test]
+    fn describe_spec_uses_bare_utc() {
+        let spec = ScheduleSpec {
+            trigger: ScheduleTrigger::Interval {
+                every_secs: 7_200,
+                anchor_at: None,
+            },
+            timezone: "UTC".into(),
+            jitter_secs: 0,
+            natural_language_hint: None,
+        };
+        assert_eq!(describe_spec(&spec), "Runs every 2 hours UTC");
+    }
+}

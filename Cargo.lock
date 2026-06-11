@@ -2492,6 +2492,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-scheduled-tasks-tools"
+version = "0.2.0"
+dependencies = [
+ "ah-domain-types",
+ "ah-local-db",
+ "ah-scheduled-tasks-parser",
+ "chrono",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [

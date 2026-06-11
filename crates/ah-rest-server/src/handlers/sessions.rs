@@ -2337,7 +2337,7 @@ async fn local_session_diff(
         )?
         .snapshots;
     let Some(first) = snapshots.first() else {
-        let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+        let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
         let git_diff = git_worktree_session_diff(&internal_session.session)?;
         return Ok(Json(SessionDiffResponse {
             subject: SessionReference {

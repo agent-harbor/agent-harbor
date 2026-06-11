@@ -551,7 +551,7 @@ pub fn estimate_rendered_size(
 ) -> Result<usize, RenderError> {
     let bytes = payload.to_json_bytes()?;
     let n = if is_base64 {
-        (bytes.len() + 2) / 3 * 4 // base64 expansion
+        bytes.len().div_ceil(3) * 4 // base64 expansion
     } else {
         bytes.len()
     };

@@ -441,8 +441,7 @@ pub async fn unary_call(
         .await
         .map_err(|err| CodecError::Io(io::Error::new(io::ErrorKind::BrokenPipe, err)))?;
     write_message(&mut send, request).await?;
-    send.finish()
-        .map_err(|err| CodecError::Io(io::Error::new(io::ErrorKind::Other, err)))?;
+    send.finish().map_err(|err| CodecError::Io(io::Error::other(err)))?;
     let response: PullRpcResponse = read_message(&mut recv).await?;
     Ok(response)
 }

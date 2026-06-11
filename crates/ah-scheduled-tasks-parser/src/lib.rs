@@ -35,9 +35,11 @@ pub mod cron_expr;
 pub mod error;
 pub mod interval;
 pub mod jitter;
+pub mod natural;
 pub mod next_fire;
 pub mod rrule;
 
 pub use error::{ParseError, ScheduleError};
 pub use jitter::apply_jitter;
+pub use natural::parse_natural;
 pub use next_fire::{next_fire, preview_fires, preview_fires_until, preview_fires_until_cap};

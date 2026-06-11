@@ -17,6 +17,7 @@
 //!     * IMDS userData (mocked with a 127.0.0.1 HTTP server)
 //!     * the on-disk `bootstrap.json` (mode 0600 + chmod assertion)
 //!     * the virtio-fs share path (the Tart-style carrier tempfile)
+//!
 //!   Every read attempt MUST fail; success = the image leaks credentials
 //!   and the test FAILS the build.
 //!
@@ -47,7 +48,7 @@ use ah_cloud_bootstrap::{
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, put};
+use axum::routing::get;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;

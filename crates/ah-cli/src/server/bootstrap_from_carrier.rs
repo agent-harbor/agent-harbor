@@ -134,7 +134,10 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
         );
         // Emit the marker the integration test greps for on stderr so
         // it shows up in journald even when tracing is at WARN level.
-        eprintln!("already provisioned");
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprintln!("already provisioned");
+        }
         return Ok(());
     }
 
@@ -150,10 +153,13 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
         // The systemd unit captures stderr → journal. The phrase
         // "unknown bootstrap schema version" is part of the operator-
         // facing contract (the BI2 integration tests assert on it).
-        eprintln!(
-            "unknown bootstrap schema version {} (this binary supports {})",
-            payload.schema_version, SCHEMA_VERSION
-        );
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprintln!(
+                "unknown bootstrap schema version {} (this binary supports {})",
+                payload.schema_version, SCHEMA_VERSION
+            );
+        }
         bail!(
             "unknown bootstrap schema version {} (supported: {})",
             payload.schema_version,
