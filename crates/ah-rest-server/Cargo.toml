@@ -67,6 +67,11 @@ ah-scenario-format = { workspace = true }
 # Schedule-spec parser (Phase S.3) for the validate-schedule and
 # /next-fires REST endpoints.
 ah-scheduled-tasks-parser = { workspace = true }
+# Scheduler runtime (Phase S.4): the background `Runner` task that
+# fires scheduled tasks via the regular task-creation REST path.  The
+# server's `bind()` spawns one instance and stashes its wake-up channel
+# on `AppState` so PATCH handlers can signal "the schedule changed".
+ah-scheduled-tasks-runtime = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }

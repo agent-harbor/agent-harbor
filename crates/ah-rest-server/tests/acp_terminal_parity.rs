@@ -181,6 +181,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         delegated_agent_session_runtime: None,
         delegated_agent_outbound_transport: None,
         delegated_agent_outbound_audit_writer: None,
+        scheduled_tasks_wakeup_tx: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

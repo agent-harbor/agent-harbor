@@ -639,6 +639,12 @@ impl DefaultServerDependencies {
             // handler skips the send-on-approve path and only
             // flips the draft row's decision (legacy F.9 behavior).
             delegated_agent_outbound_audit_writer: None,
+            // Phase S.4: wakeup channel for the Scheduled Tasks
+            // runtime.  `None` at boot; populated by `Server::bind`
+            // when it spawns the Runner.  PATCH handlers skip the
+            // wake-up step when this is `None` so the Runner picks up
+            // the change on its next poll instead.
+            scheduled_tasks_wakeup_tx: None,
         };
 
         // Best-effort: pick up adapter manifests from

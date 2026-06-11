@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :current_milestone: S.4
+  :current_milestone: S.5
   :last_updated: 2026-06-11
   :executive_summary: Phase S implements the Scheduled Tasks subsystem per Scheduled-Tasks.md.  A Scheduled Task is a regular Agent Harbor task whose trigger is a time-based schedule (cron, interval, or RRULE subset) rather than a direct operator invocation.  Phase S subsumes the "delegated agent that wakes up periodically" use case (marketing hashtag scans, daily security checks, periodic competitor visits) while remaining orthogonal to AMPA (the manifest layer) and the Delegated Agent layer (event-driven sessions): a scheduled run can target a delegated agent's session machinery, or it can launch a regular workspace task with no delegated-agent involvement at all.  The plan groups Scheduled-Tasks.md's 26 verification entries across 8 milestones: S.1 DB schema + Rust types, S.2 REST CRUD, S.3 schedule parser + next-fire computation, S.4 scheduler runtime, S.5 run-history persistence + concurrency policy, S.6 pause/resume/trigger + cancellation, S.7 manager-agent tool surface, S.8 WebUI + TUI integration.  Reuses Phase F's JSON-blob persistence convention (postcard cannot round-trip adjacently-tagged enums without an envelope), Phase B M8.f executor placement, Phase A Notification Routing for failure alerts, and the regular task pipeline for downstream execution.
   :related_specs: [[file:Scheduled-Tasks.md][Scheduled Tasks]], [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Notification-Routing.md][Notification Routing]], [[file:CLI.md][CLI]], [[file:TUI-PRD.md][TUI-PRD]], [[file:WebUI-PRD.md][WebUI-PRD]]
@@ -363,7 +363,8 @@
 
 ** S.4: Scheduler runtime
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-11
    :depends_on: S.1, S.3
    :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Scheduler runtime"]]
    :END:
@@ -377,45 +378,115 @@
    =SessionReaper= pattern).
 
 *** Deliverables
-    - New crate =crates/ah-scheduled-tasks-runtime= with:
-      - =Runner= driver: polls the store every =poll_interval= (default
-        5 s), processes due rows, sleeps until the earliest next
-        fire (with a wakeup channel for PATCH-induced reschedules).
-      - =FireDispatcher= trait abstracting the
-        =POST /api/v1/tasks= call so tests can stub it.  Production
-        impl shells out via an in-process REST client.
-      - =Clock= trait abstracting time so tests can advance the
-        clock deterministically.
-      - =StubFireDispatcher= + =StubClock= in a public =stubs=
-        module so the S.5 / S.6 / S.7 tests reuse them without
-        external deps.
-      - Wakeup channel: when the REST CRUD path PATCHes a row, the
-        store notifies the runtime to recompute the sleep horizon
-        without waiting for the next poll interval.
-    - Integration: =ah-rest-server= startup wires the runtime
-      against the production store + REST dispatcher; tests use
-      stubs.
+    - New crate =crates/ah-scheduled-tasks-runtime= with the
+      following modules:
+      - =runner= -- =Runner<C: Clock, F: FireDispatcher>= driver +
+        =RunnerConfig= (=poll_interval=, =log_tag=) +
+        =RunnerHandle= (=wakeup_tx=, =shutdown_tx=) + =RunnerError=.
+        =Runner::new= returns the Runner + a handle; =Runner::run()=
+        loops until the handle's =shutdown_tx= fires.  Each
+        iteration:
+        - reads =ScheduledTasksStore::due_now(now)=,
+        - claims each fire by inserting a =Pending=
+          =scheduled_task_runs= row keyed
+          =(scheduled_task_id, fire_at)= -- on
+          =DbError::DuplicateFire= logs "claimed by another host"
+          and skips,
+        - flips the row to =Running=, calls
+          =FireDispatcher::dispatch=,
+        - writes =Succeeded= + =target_session_id= /
+          =target_task_id= / =metadata_json= on success, or
+          =Failed= + error string on dispatch error,
+        - recomputes =next_fire_at= anchored at =now + 1 second=
+          via =ah_scheduled_tasks_parser::next_fire= (so two fires
+          that landed in the same poll tick don't coalesce), then
+          updates =last_fire_at= / =last_run_state= /
+          =next_fire_at= via =ScheduledTasksStore::update_task=,
+        - sleeps until
+          =min(now + poll_interval, earliest next_fire_at across
+          enabled rows)= via =tokio::select!= over =sleep_until=,
+          =wakeup_rx.recv()=, and =shutdown_rx=.
+      - =clock= -- =Clock= trait + =SystemClock= production impl.
+      - =fire_dispatcher= -- =FireDispatcher= trait,
+        =DispatchOutcome= (=target_session_id=, =target_task_id=,
+        =metadata=), =DispatchError= (=Transport=, =Rejected=),
+        and =RestFireDispatcher= production impl.
+      - =stubs= -- =StubClock= (auto-advances with real wall-clock
+        time after the last =advance(d)= / =set(when)= call so the
+        Runner's sleep_until horizon naturally elapses without
+        needing a test thread to tick), =StubFireDispatcher=
+        (records each =(task_id, run_id)= pair, returns
+        configurable =DispatchOutcome= or =DispatchError= per
+        =always_succeeds= / =always_fails= / =custom= constructor).
+    - =ah-rest-server= integration:
+      - =Server::with_state= spawns one Runner via
+        =Runner::new(pool, SystemClock, RestFireDispatcher,
+        RunnerConfig::default())= and stashes the wake-up channel on
+        =AppState::scheduled_tasks_wakeup_tx=.
+      - =PATCH /api/v1/scheduled-tasks/{id}= handler sends =()= on
+        =AppState::scheduled_tasks_wakeup_tx= when the request body
+        touched the =schedule= field so the Runner re-polls
+        immediately instead of waiting out the natural poll interval.
 
 *** Verification
     - test_name: scheduler_fires_at_next_fire_at
       description: A scheduled task with next_fire_at = T fires within one poll-interval of T (StubClock advanced to T + delta); the FireDispatcher is called with the row's task_spec.
-      status: planned
+      status: passing
 
     - test_name: scheduler_recomputes_next_fire_after_each_fire
       description: After a fire, the store's next_fire_at advances to the next match of the schedule (verified for cron, interval, rrule).
-      status: planned
+      status: passing
 
     - test_name: scheduler_honors_pause_flag
       description: A paused row is not returned by due_now even when next_fire_at <= now; resume re-enables firing.  (Spec verification point 2.)
-      status: planned
+      status: passing
 
     - test_name: scheduler_handles_wakeup_on_patch
       description: A PATCH that changes the schedule wakes the runtime so the new fire is honored without waiting for the next poll interval.
-      status: planned
+      status: passing
 
     - test_name: multi_host_dedup_via_unique_index
       description: Two Runner instances racing on the same row see exactly one fire dispatch; the second's INSERT into scheduled_task_runs fails the UNIQUE (scheduled_task_id, fire_at) constraint and is logged as "claimed by another host".  (Spec §"Multi-host coordination".)
-      status: planned
+      status: passing
+
+*** Supplementary verification
+    - test_name: runner_shutdown_signal_is_respected
+      description: shutdown_tx.send(()) causes Runner::run() to resolve Ok within a short time.
+      status: passing
+
+    - test_name: runner_continues_after_dispatch_error
+      description: When the dispatcher returns Err, the run row is Failed with the error string and subsequent fires of other tasks proceed normally.
+      status: passing
+
+    - test_name: runner_does_not_double_fire_within_one_poll_interval
+      description: A row with an hourly cadence whose first fire just happened does NOT re-fire on the next poll tick -- the recompute correctly pushes next_fire_at past the poll interval.
+      status: passing
+
+    - test_name: runner_new_returns_handle_with_channels
+      description: Runner::new returns a RunnerHandle whose wakeup_tx + shutdown_tx are usable while the Runner is alive.
+      status: passing
+
+*** Deferred work
+    - =RestFireDispatcher::dispatch_delegated_inbound=: the
+      synthetic-engagement REST route
+      =POST /api/v1/delegated-agents/{agent_id}/inbound= does not
+      exist yet (it is scheduled alongside the Delegated Agent
+      operator surface).  Until that route lands the dispatcher
+      surfaces =DispatchError::Rejected= for
+      =ScheduledTaskSpec::DelegatedAgentInbound= variants, so a
+      scheduled fire targeting a delegated agent is recorded as
+      =Failed= with an explanatory error rather than silently
+      no-op'ing.  Tests use =StubFireDispatcher= and so are
+      unaffected; production wiring follows when the inbound POST
+      ships.
+    - =Runner::run= consumes its own =shutdown_rx= and exits
+      gracefully on receipt -- but at host-boot time
+      =Server::with_state= currently drops the
+      =RunnerHandle::shutdown_tx= immediately after spawning the
+      Runner (the comment in =server.rs= documents the rationale).
+      Production deployments that need a clean SIGTERM-driven
+      shutdown will replace that with a stored sender wired to the
+      server's shutdown signal in a follow-up.
 
 ** S.5: Run-history persistence + concurrency-policy enforcement
    :PROPERTIES:

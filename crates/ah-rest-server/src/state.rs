@@ -2164,6 +2164,19 @@ pub struct AppState {
     /// is wired.
     pub delegated_agent_outbound_audit_writer:
         Option<std::sync::Arc<dyn ah_delegated_agent_session::OutboundAuditWriter>>,
+
+    /// Scheduled Tasks subsystem (Phase S.4) — wakeup channel into the
+    /// background [`ah_scheduled_tasks_runtime::Runner`].  PATCH
+    /// handlers that change a row's `schedule` field send `()` on this
+    /// channel so the Runner re-polls immediately instead of waiting
+    /// out the natural poll interval.
+    ///
+    /// `None` when no scheduler Runner is spawned (e.g. the rest
+    /// server is started without a Runner — currently the default for
+    /// tests that don't exercise the schedule path).  In that case
+    /// PATCH handlers silently skip the wake-up step; the Runner will
+    /// pick up the change on its next poll.
+    pub scheduled_tasks_wakeup_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 /// Resolve a Telegram API client for one channel row.  Used by the

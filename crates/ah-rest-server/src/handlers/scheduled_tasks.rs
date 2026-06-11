@@ -354,6 +354,7 @@ pub async fn patch_scheduled_task(
     if let Some(paused_until) = payload.paused_until {
         current.paused_until = paused_until;
     }
+    let schedule_changed = payload.schedule.is_some();
     if let Some(schedule) = payload.schedule {
         current.schedule = schedule;
     }
@@ -371,11 +372,25 @@ pub async fn patch_scheduled_task(
     }
     current.updated_at = Utc::now();
     match store(&state).update_task(&current).await {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(&current).unwrap()),
-        )
-            .into_response(),
+        Ok(()) => {
+            // Phase S.4: if the PATCH touched the schedule field, wake
+            // the Runner so it re-polls immediately instead of waiting
+            // out the natural poll interval.  The wake-up channel is
+            // populated by `Server::bind` when the Runner is spawned;
+            // it's `None` in unit-test contexts that don't exercise the
+            // scheduler path, in which case the Runner (if any) picks
+            // up the change on its next poll.
+            if schedule_changed {
+                if let Some(tx) = state.scheduled_tasks_wakeup_tx.as_ref() {
+                    let _ = tx.send(());
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(&current).unwrap()),
+            )
+                .into_response()
+        }
         Err(e) => db_error(e),
     }
 }

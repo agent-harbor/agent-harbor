@@ -135,6 +135,8 @@ members = [
   "crates/ah-scenario-format",
   # Schedule-spec parser + next-fire computation (Phase S.3 of Scheduled Tasks)
   "crates/ah-scheduled-tasks-parser",
+  # Scheduler runtime (Phase S.4 of Scheduled Tasks)
+  "crates/ah-scheduled-tasks-runtime",
   "crates/ah-semantic-index",
   "crates/ah-snapshot-service",
   "crates/ah-ssh-bridge",
@@ -338,6 +340,7 @@ ah-sandbox-windows = { path = "./crates/ah-sandbox-windows" }
 ah-sandbox-windows-e2e-tests = { path = "./crates/ah-sandbox-windows-e2e-tests" }
 ah-scenario-format = { path = "./crates/ah-scenario-format" }
 ah-scheduled-tasks-parser = { path = "./crates/ah-scheduled-tasks-parser" }
+ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
