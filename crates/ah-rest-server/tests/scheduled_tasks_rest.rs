@@ -230,6 +230,7 @@ async fn tenant_isolation_on_rest() {
             },
             timezone: "UTC".into(),
             jitter_secs: 0,
+            natural_language_hint: None,
         },
         target: ScheduledTaskSpec::Task {
             task_payload_json: json!({ "prompt": "x" }),
@@ -544,6 +545,7 @@ async fn cross_tenant_get_returns_404() {
             },
             timezone: "UTC".into(),
             jitter_secs: 0,
+            natural_language_hint: None,
         },
         target: ScheduledTaskSpec::Task {
             task_payload_json: json!({ "prompt": "x" }),

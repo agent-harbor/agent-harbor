@@ -61,6 +61,7 @@ fn sample_task(tenant_id: &str, name: &str) -> ScheduledTask {
             },
             timezone: "Europe/Berlin".into(),
             jitter_secs: 30,
+            natural_language_hint: Some("daily marketing scan".into()),
         },
         target: ScheduledTaskSpec::Task {
             task_payload_json: json!({

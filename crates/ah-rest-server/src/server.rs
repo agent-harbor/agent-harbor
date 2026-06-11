@@ -1030,12 +1030,22 @@ impl Server {
                 delete(handlers::delegated_agents::delete_delegated_agent),
             )
             // Phase S.2: Scheduled Tasks CRUD.
+            // Phase S.3: Schedule parser endpoints (validate-schedule
+            // and next-fires).  The /validate-schedule literal must
+            // be registered before /:id so axum's matcher routes the
+            // longer literal correctly.
             //
-            // Routes the spec calls for (`POST` / `GET` collection,
-            // `GET` / `PATCH` / `DELETE` single resource).  The
-            // schedule-validation endpoint, lifecycle controls
-            // (`pause` / `resume` / `trigger`), and runs sub-resource
-            // land in later milestones (S.3 / S.5 / S.6).
+            // Lifecycle controls (`pause` / `resume` / `trigger`),
+            // and runs sub-resource land in later milestones (S.5 /
+            // S.6).
+            .route(
+                "/scheduled-tasks/validate-schedule",
+                post(handlers::scheduled_tasks::validate_schedule),
+            )
+            .route(
+                "/scheduled-tasks/:id/next-fires",
+                get(handlers::scheduled_tasks::next_fires),
+            )
             .route(
                 "/scheduled-tasks",
                 post(handlers::scheduled_tasks::create_scheduled_task),

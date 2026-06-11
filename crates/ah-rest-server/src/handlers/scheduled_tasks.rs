@@ -47,6 +47,7 @@ use ah_domain_types::scheduled_task::{
     ScheduledTaskSpec, ScheduledTaskStatus,
 };
 use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore, TenantContext};
+use ah_scheduled_tasks_parser::{ScheduleError, preview_fires};
 use axum::{
     Json,
     extract::{Extension, Path, Query, State},
@@ -401,6 +402,100 @@ pub async fn delete_scheduled_task(
     match store(&state).delete_task(tenant_id, &id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => db_error(e),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Phase S.3: schedule-validation + next-fires endpoints
+// ---------------------------------------------------------------------
+
+/// Body shape for `POST /api/v1/scheduled-tasks/validate-schedule`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ValidateScheduleRequest {
+    /// The schedule the client wants parsed.  Server parses cron /
+    /// interval / RRULE on the wire shape (no DB write).
+    pub schedule: ScheduleSpec,
+    /// Optional cursor; defaults to "now" when absent.
+    #[serde(default)]
+    pub after: Option<DateTime<Utc>>,
+    /// Optional preview count; defaults to 5, capped at 100 (the
+    /// parser-crate constant).
+    #[serde(default)]
+    pub count: Option<u32>,
+}
+
+/// Response shape for the validate-schedule endpoint.  Echoes the
+/// parsed spec so clients (e.g. WebUI) can confirm normalisation
+/// (e.g. timezone default, jitter cap), plus the preview fires.
+#[derive(Debug, Clone, Serialize)]
+pub struct ValidateScheduleResponse {
+    pub parsed: ScheduleSpec,
+    pub next_fires: Vec<DateTime<Utc>>,
+}
+
+/// Query string for `GET /api/v1/scheduled-tasks/{id}/next-fires`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NextFiresQuery {
+    /// Number of upcoming fires to return.  Defaults to 5, capped at
+    /// 100 by the parser-crate constant.
+    #[serde(default)]
+    pub count: Option<u32>,
+}
+
+fn schedule_error_response(err: ScheduleError) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "scheduled_task_schedule_invalid",
+            "kind": err.kind(),
+            "detail": err.to_string(),
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /api/v1/scheduled-tasks/validate-schedule` — parse a
+/// candidate schedule + return the next N fires.  Stateless; no DB
+/// write.  On parse error returns 400 with an `error.kind` tag.
+pub async fn validate_schedule(
+    Extension(_tenant_ctx): Extension<TenantContext>,
+    State(_state): State<AppState>,
+    Json(payload): Json<ValidateScheduleRequest>,
+) -> impl IntoResponse {
+    let after = payload.after.unwrap_or_else(Utc::now);
+    let count = payload.count.unwrap_or(5);
+    match preview_fires(&payload.schedule, after, count) {
+        Ok(next_fires) => {
+            let body = ValidateScheduleResponse {
+                parsed: payload.schedule,
+                next_fires,
+            };
+            (StatusCode::OK, Json(serde_json::to_value(body).unwrap())).into_response()
+        }
+        Err(e) => schedule_error_response(e),
+    }
+}
+
+/// `GET /api/v1/scheduled-tasks/{id}/next-fires?count=N` — return the
+/// next N upcoming fires for the persisted schedule.  404 on unknown
+/// id; 400 when the stored schedule fails to parse (the data was
+/// stored opaquely by S.2 because S.2 ships without the parser).
+pub async fn next_fires(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(params): Query<NextFiresQuery>,
+) -> impl IntoResponse {
+    let tenant_id = tenant_ctx.tenant_id().as_str();
+    let task = match store(&state).get_task(tenant_id, &id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return not_found(&id),
+        Err(e) => return db_error(e),
+    };
+    let count = params.count.unwrap_or(5);
+    match preview_fires(&task.schedule, Utc::now(), count) {
+        Ok(fires) => (StatusCode::OK, Json(serde_json::to_value(fires).unwrap())).into_response(),
+        Err(e) => schedule_error_response(e),
     }
 }
 

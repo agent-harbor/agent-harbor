@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :current_milestone: S.3
+  :current_milestone: S.4
   :last_updated: 2026-06-11
   :executive_summary: Phase S implements the Scheduled Tasks subsystem per Scheduled-Tasks.md.  A Scheduled Task is a regular Agent Harbor task whose trigger is a time-based schedule (cron, interval, or RRULE subset) rather than a direct operator invocation.  Phase S subsumes the "delegated agent that wakes up periodically" use case (marketing hashtag scans, daily security checks, periodic competitor visits) while remaining orthogonal to AMPA (the manifest layer) and the Delegated Agent layer (event-driven sessions): a scheduled run can target a delegated agent's session machinery, or it can launch a regular workspace task with no delegated-agent involvement at all.  The plan groups Scheduled-Tasks.md's 26 verification entries across 8 milestones: S.1 DB schema + Rust types, S.2 REST CRUD, S.3 schedule parser + next-fire computation, S.4 scheduler runtime, S.5 run-history persistence + concurrency policy, S.6 pause/resume/trigger + cancellation, S.7 manager-agent tool surface, S.8 WebUI + TUI integration.  Reuses Phase F's JSON-blob persistence convention (postcard cannot round-trip adjacently-tagged enums without an envelope), Phase B M8.f executor placement, Phase A Notification Routing for failure alerts, and the regular task pipeline for downstream execution.
   :related_specs: [[file:Scheduled-Tasks.md][Scheduled Tasks]], [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Notification-Routing.md][Notification Routing]], [[file:CLI.md][CLI]], [[file:TUI-PRD.md][TUI-PRD]], [[file:WebUI-PRD.md][WebUI-PRD]]
@@ -218,7 +218,8 @@
 
 ** S.3: Schedule parser + next-fire computation
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-06-11
    :depends_on: S.1
    :related_spec: [[file:Scheduled-Tasks.md][Scheduled-Tasks.md §"Schedule spec format"]]
    :END:
@@ -230,78 +231,135 @@
    (S.4) and the REST =validate-schedule= endpoint can share it.
 
 *** Deliverables
-    - New crate =crates/ah-scheduled-tasks-parser= with:
+    - New crate =crates/ah-scheduled-tasks-parser= wiring three
+      third-party parsers together behind a uniform internal API.
+      Crate-dep choices (the workspace =chrono-tz= was bumped from
+      =0.9= to =0.10= so the rrule crate shares the same major
+      version):
+      - =cron = "0.16"= -- POSIX cron parser; expects 6-7 fields, so
+        the wrapper module normalises 5-field input by prepending
+        =0= for the seconds field, and pre-scans for the disallowed
+        forms before handing canonical input to the crate.  The
+        crate's day-of-week ordinals (Sunday = 1, Saturday = 7)
+        differ from POSIX (Sunday = 0/7, Saturday = 6), so the
+        normaliser also translates numeric day-of-week ordinals on
+        the way in.
+      - =rrule = "0.14"= -- RFC 5545 parser; the wrapper module
+        pre-scans the body for =BYSECOND= and any other token
+        outside the spec allowlist (=FREQ=, =INTERVAL=, =BYDAY=,
+        =BYHOUR=, =BYMINUTE=, =BYMONTH=, =BYMONTHDAY=, =UNTIL=,
+        =COUNT=, =WKST=) before parsing.
+      - =iso8601-duration = "0.2"= -- ISO 8601 duration parser;
+        =P1M= and =P1Y= are rejected post-parse because they are
+        variable-length.
+      - =siphasher = "1"= -- deterministic per-fire jitter seed.
+    - The crate exposes:
       - =CronExpression::parse(&str) -> Result<CronExpression, ParseError>=
-        accepting 5-field POSIX cron, aliases (=@yearly=, =@monthly=,
-        =@weekly=, =@daily=, =@hourly=), step values, ranges, and
-        lists.  Tolerates the Quartz 7th-field (year) by silently
-        dropping it with a logged warning.  Rejects =@reboot= and
-        the 6-field seconds form.
-      - =IntervalSpec::parse(&str) -> Result<IntervalSpec, ParseError>=
-        accepting ISO 8601 durations (=PT2H=, =PT30M=, =P1D=).
+        accepting 5-field POSIX cron, aliases (=@yearly=, =@annually=,
+        =@monthly=, =@weekly=, =@daily=, =@midnight=, =@hourly=),
+        step values, ranges, and lists.  Tolerates the Quartz year
+        column by dropping it with a =tracing::warn!= log line.
+        Rejects =@reboot= (=ParseError::UnsupportedAlias=) and the
+        6-field seconds form (=ParseError::UnsupportedSecondsField=).
+      - =IntervalSpec::parse(&str, Option<DateTime<Utc>>) -> Result<IntervalSpec, ParseError>=
+        accepting =PT*H*M*S= and =P*D=.  Rejects =P1M= / =P1Y=
+        (=ParseError::UnsupportedIntervalUnit=).  Without anchor,
+        first-fire is the next epoch-aligned step strictly after the
+        cursor; with anchor, =anchor + N * duration= for the
+        smallest =N= placing the result strictly after the cursor.
       - =RRuleSpec::parse(&str) -> Result<RRuleSpec, ParseError>=
-        accepting the documented subset (FREQ + INTERVAL + BYDAY +
-        BYHOUR + BYMINUTE + BYMONTH + BYMONTHDAY + UNTIL + COUNT).
-        Rejects =BYSECOND=.
+        accepting the documented subset.  Rejects =BYSECOND=
+        (=ParseError::UnsupportedRRuleComponent=).
       - =next_fire(spec: &ScheduleSpec, after: DateTime<Utc>) ->
-        Result<DateTime<Utc>, ScheduleError>= -- the central
-        next-fire computation.  Loads the IANA timezone via
-        =chrono-tz=; interprets cron / RRule wall-clock fields in
-        the configured timezone; converts back to UTC.
-      - DST handling per spec: spring-forward → first valid
-        wall-clock time after the gap; fall-back → first match
-        only.
-      - =preview_fires(spec: &ScheduleSpec, after: DateTime<Utc>,
-        count: u32) -> Vec<DateTime<Utc>>= for the
-        =validate-schedule= / =/next-fires= endpoints.
-      - =apply_jitter(spec_id: &str, base: DateTime<Utc>,
-        jitter_secs: u32) -> DateTime<Utc>= -- deterministic per
-        (id, base) pair.
-    - REST endpoints registered by S.3 alongside the CRUD slice:
-      - =POST /api/v1/scheduled-tasks/validate-schedule= -- parses
-        + returns the next 5 fires in the configured timezone.
-      - =GET  /api/v1/scheduled-tasks/{id}/next-fires?count=N=
+        Result<DateTime<Utc>, ScheduleError>= -- dispatches on the
+        trigger variant, resolves the IANA timezone via =chrono-tz=,
+        interprets cron / RRULE wall-clock fields in that timezone,
+        and converts back to UTC.  =ScheduleError::UnknownTimezone=
+        for typos / fictional zones.
+      - =preview_fires(spec, after, count) -> Result<Vec<...>>= with
+        a hard cap of 100 fires.
+      - =apply_jitter(spec_id, base, jitter_secs) -> DateTime<Utc>=
+        with a deterministic siphash-13 seed of
+        =(spec_id, base.timestamp())=.
+    - DST handling per spec: spring-forward fires once at the first
+      valid wall-clock time after the gap (implicit in the cron
+      crate's NaiveDateTime iterator); fall-back fires once at the
+      first match (the chrono =LocalResult::Ambiguous(early, _)=
+      branch selects =early=).
+    - =ScheduleSpec= gained a =natural_language_hint: Option<String>=
+      field (defaulting to =None=) so the manager-agent tool surface
+      (S.7) can round-trip the operator-authored description.  The
+      field is preserved through serde but the scheduler does NOT
+      consult it for next-fire computation.
+    - REST endpoints registered by S.3 alongside the S.2 CRUD slice:
+      - =POST /api/v1/scheduled-tasks/validate-schedule= -- parses +
+        returns the next 5 fires in the configured timezone (400 on
+        parse error with an =error.kind= tag).
+      - =GET  /api/v1/scheduled-tasks/{id}/next-fires?count=N= --
+        404 on unknown id; 400 if the stored schedule fails to parse;
+        the =count= query is capped at 100 by the parser cap.
 
 *** Verification
     - test_name: cron_parser_accepts_documented_forms
-      description: 5-field POSIX cron, aliases (@yearly..@hourly), step values, ranges, lists all parse.  (Spec verification point 5.)
-      status: planned
+      description: 5-field POSIX cron, aliases (@yearly..@hourly + @annually + @midnight), step values, ranges, lists all parse.  (Spec verification point 5.)  Realised as the combined =cron_expr::tests::parses_five_field_posix= + =parses_aliases= + =supports_steps_ranges_lists= unit tests in the parser crate.
+      status: passing
 
     - test_name: cron_parser_rejects_at_reboot_and_seconds_field
-      description: "@reboot" returns ParseError::UnsupportedAlias; "* * * * * *" (6-field) returns ParseError::UnsupportedSecondsField.  (Spec verification point 5.)
-      status: planned
+      description: =@reboot= returns =ParseError::UnsupportedAlias=; the 6-field seconds form returns =ParseError::UnsupportedSecondsField=.  Realised as =cron_expr::tests::rejects_at_reboot= + =cron_expr::tests::rejects_six_field_seconds= + =cron_expr::tests::rejects_seven_field_quartz=.
+      status: passing
 
     - test_name: cron_parser_tolerates_quartz_year_field
-      description: A 6/7-field Quartz expression with the year column silently drops the year and logs a warning; the resulting CronExpression matches the 5-field equivalent.
-      status: planned
+      description: A 6-field Quartz expression with a 4-digit year as the trailing column drops the year and logs a warning; the resulting CronExpression yields the expected fires.  Realised as =cron_expr::tests::tolerates_quartz_year_column=.
+      status: passing
 
     - test_name: interval_parser_accepts_iso8601_durations
-      description: PT2H, PT30M, PT15S, P1D, P7D all parse; without anchor first-fire is now + duration rounded up to the next minute.  (Spec verification point 6.)
-      status: planned
+      description: PT2H, PT30M, PT15S, P1D, P7D all parse; the next fire is the next epoch-aligned step strictly after the cursor.  (Spec verification point 6.)  Realised as =interval::tests::parses_pt2h_and_steps= + =interval::tests::parses_pt30m_pt15s_p1d_p7d= + =interval::tests::anchorless_cadence_aligns_to_epoch= + =interval::tests::anchor_pinned_cadence=.  =P1M= / =P1Y= rejection covered by =interval::tests::rejects_month_and_year_units=.
+      status: passing
 
     - test_name: rrule_parser_accepts_subset_rejects_bysecond
-      description: FREQ=WEEKLY;BYDAY=MO + FREQ=MONTHLY;BYDAY=1MO parse; BYSECOND=30 returns ParseError::UnsupportedRRuleComponent.  UNTIL / COUNT honored.  (Spec verification point 7.)
-      status: planned
+      description: FREQ=WEEKLY;BYDAY=MO + FREQ=MONTHLY;BYDAY=1MO parse; BYSECOND=30 returns =ParseError::UnsupportedRRuleComponent("BYSECOND")=.  (Spec verification point 7.)  Realised as =rrule::tests::parses_weekly_monday= + =rrule::tests::parses_first_monday_each_month= + =rrule::tests::rejects_bysecond= + =rrule::tests::rejects_unknown_component=.  UNTIL / COUNT honored: =rrule::tests::count_caps_total=.
+      status: passing
 
     - test_name: natural_language_hint_round_trips_does_not_affect_fires
-      description: natural_language_hint stored verbatim via CRUD; mutating it does not change next_fire computation.  (Spec verification point 8.)
-      status: planned
+      description: ScheduleSpec gained a =natural_language_hint: Option<String>= field; it round-trips through serde; mutating it does not change =next_fire= output.  (Spec verification point 8.)  Realised as =next_fire::tests::natural_language_hint_round_trips_does_not_affect_fires=.
+      status: passing
 
     - test_name: validate_schedule_endpoint_returns_5_fires
-      description: POST /api/v1/scheduled-tasks/validate-schedule with a cron / interval / rrule body returns the parsed spec + 5 upcoming wall-clock fires in the configured timezone.  (Spec verification point 9.)
-      status: planned
+      description: POST /api/v1/scheduled-tasks/validate-schedule with cron / interval / rrule bodies returns the parsed spec + 5 upcoming wall-clock fires in the configured timezone.  (Spec verification point 9.)  Realised as the REST integration test =scheduled_tasks_validate_rest::validate_schedule_endpoint_returns_5_fires=.
+      status: passing
 
     - test_name: dst_spring_forward_fires_after_gap
-      description: cron "0 2 * * *" with timezone "America/New_York" on the spring-forward Sunday fires at 03:00 (first valid wall-clock time after the gap).  (Spec verification point 10.)
-      status: planned
+      description: cron "0 2 * * *" with timezone "America/New_York" on the spring-forward Sunday (2026-03-08) fires at the first valid wall-clock time after the gap (03:00 EDT == 07:00 UTC).  (Spec verification point 10.)  Realised as =next_fire::tests::dst_spring_forward_fires_after_gap=.
+      status: passing
 
     - test_name: dst_fall_back_fires_once_at_first_match
-      description: cron "30 1 * * *" with timezone "America/New_York" on the fall-back Sunday fires once at the first 01:30 match (not twice).  (Spec verification point 10.)
-      status: planned
+      description: cron "30 1 * * *" with timezone "America/New_York" on the fall-back Sunday (2026-11-01) fires once at the first 01:30 match (05:30 UTC), not twice.  (Spec verification point 10.)  Realised as =next_fire::tests::dst_fall_back_fires_once_at_first_match=.
+      status: passing
 
     - test_name: jitter_is_deterministic_per_seed
-      description: apply_jitter(scheduled_task_id, base, 600) returns the same offset on two calls; different scheduled_task_id with same base returns a different offset; jitter_secs=0 returns base unchanged.  (Spec verification point 11.)
-      status: planned
+      description: =apply_jitter(scheduled_task_id, base, 600)= returns the same offset on two calls; different =scheduled_task_id= with same base returns a different offset; =jitter_secs=0= returns base unchanged.  (Spec verification point 11.)  Realised as =jitter::tests::same_inputs_same_offset= + =jitter::tests::different_ids_different_offsets= + =jitter::tests::zero_jitter_returns_base= + =jitter::tests::offset_within_bounds=.
+      status: passing
+
+*** Verification (supplementary)
+    - test_name: preview_fires_caps_at_100
+      description: preview_fires(_, _, 1000) returns at most 100 fires.  Bounds the work done per request.  Realised as =next_fire::tests::preview_fires_caps_at_100=.
+      status: passing
+
+    - test_name: unknown_timezone_returns_error
+      description: A spec with =timezone= = "Africa/Atlantis" returns =ScheduleError::UnknownTimezone= and surfaces as =error.kind = "UnknownTimezone"= on the REST surface.  Realised as =next_fire::tests::unknown_timezone_returns_error= and the REST integration =validate_schedule_invalid_cron_returns_400=.
+      status: passing
+
+    - test_name: validate_schedule_invalid_cron_returns_400
+      description: POST /api/v1/scheduled-tasks/validate-schedule with =trigger.expression = "@reboot"= returns 400 with =error.kind = "UnsupportedAlias"=.  Realised as =scheduled_tasks_validate_rest::validate_schedule_invalid_cron_returns_400=.
+      status: passing
+
+    - test_name: next_fires_endpoint_404_on_unknown_id
+      description: GET /api/v1/scheduled-tasks/{unknown}/next-fires returns 404.  Realised as =scheduled_tasks_validate_rest::next_fires_endpoint_404_on_unknown_id=.
+      status: passing
+
+    - test_name: next_fires_endpoint_respects_count_query
+      description: =?count=N= honored up to the parser cap; default is 5; count=1000 returns 100.  Realised as =scheduled_tasks_validate_rest::next_fires_endpoint_respects_count_query=.
+      status: passing
 
 ** S.4: Scheduler runtime
    :PROPERTIES:

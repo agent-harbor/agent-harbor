@@ -149,6 +149,12 @@ pub struct ScheduleSpec {
     /// `[-jitter_secs/2, +jitter_secs/2]`).  `0` disables jitter.
     #[serde(default)]
     pub jitter_secs: u32,
+    /// Optional natural-language description authored by the operator
+    /// or the manager agent.  Stored verbatim for display and
+    /// manager-agent round-tripping; the scheduler never consults it
+    /// for next-fire computation.  See spec §"Schedule spec format".
+    #[serde(default)]
+    pub natural_language_hint: Option<String>,
 }
 
 fn default_tz() -> String {
@@ -494,6 +500,7 @@ mod tests {
             },
             timezone: "Europe/Berlin".into(),
             jitter_secs: 300,
+            natural_language_hint: Some("every weekday at 9am Berlin".into()),
         };
         let json_str = serde_json::to_string(&spec).unwrap();
         let parsed: ScheduleSpec = serde_json::from_str(&json_str).unwrap();

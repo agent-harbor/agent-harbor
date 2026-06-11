@@ -64,6 +64,9 @@ ah-rest-api-contract = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-sandbox-windows = { workspace = true }
 ah-scenario-format = { workspace = true }
+# Schedule-spec parser (Phase S.3) for the validate-schedule and
+# /next-fires REST endpoints.
+ah-scheduled-tasks-parser = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
